@@ -2647,7 +2647,10 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
         lean_col_idx > editor_form_end,
         "Lean pane must render outside the card save <form>"
     );
-    assert!(c1_html.contains(r#"src="/assets/js/core.js""#));
+    assert!(c1_html.contains(&format!(
+        r#"src="{}""#,
+        crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
+    )));
     assert!(c1_html.contains("class=\"lean-line is-target\" data-lean-line=\"3\""));
     assert!(c1_html.contains("Jump to target"));
     assert!(c1_html.contains("Inspect Lean"));
@@ -3333,7 +3336,10 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
             1,
             "{path} should render exactly one #sync-banner"
         );
-        assert!(html.contains(r#"src="/assets/js/core.js""#));
+        assert!(html.contains(&format!(
+            r#"src="{}""#,
+            crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
+        )));
         assert!(
             crate::web::assets::app_js("core.js")
                 .unwrap()
@@ -3351,7 +3357,10 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
     assert!(notes_html.contains("id=\"note-pdf-wrap\""));
     let ledger_html = app.get_ok("/t/t1/ledger").await;
     let ledger_js = crate::web::assets::app_js("ledger.js").unwrap();
-    assert!(ledger_html.contains(r#"src="/assets/js/ledger.js""#));
+    assert!(ledger_html.contains(&format!(
+        r#"src="{}""#,
+        crate::web::assets::app_js_url("ledger.js", AccessMode::LocalEdit)
+    )));
     assert!(ledger_js.contains("confirmDiscardConvEdits"));
     assert!(ledger_js.contains("dbtn.textContent = \"Confirm delete\""));
 }

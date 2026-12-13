@@ -40,13 +40,169 @@ impl AccessMode {
     }
 }
 
+/// Compact SSR summary for the global `#swarm-strip` bar so active or undismissed cook/swarm
+/// waves render pre-paint without shifting the workspace down after an async status fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmStripSummary {
+    pub tone: &'static str,
+    pub churning: bool,
+    pub title: String,
+    pub meta: String,
+}
+
+impl SwarmStripSummary {
+    pub fn from_snapshot(run: &crate::swarm::SwarmRunSnapshot) -> Option<Self> {
+        use crate::swarm::SwarmCardPhase as P;
+        if run.cards.is_empty() {
+            return None;
+        }
+        let total = run.cards.len();
+        let (mut active_ct, mut done_ct, mut landed_ct, mut passed_ct, mut review_ct) =
+            (0, 0, 0, 0, 0);
+        let (
+            mut gap_ct,
+            mut abstained_ct,
+            mut conflict_ct,
+            mut falsified_ct,
+            mut failed_ct,
+            mut cancelled_ct,
+        ) = (0, 0, 0, 0, 0, 0);
+        for c in &run.cards {
+            if c.phase.is_active() {
+                active_ct += 1;
+            } else {
+                done_ct += 1;
+                match c.phase {
+                    P::Landed => landed_ct += 1,
+                    P::Passed => passed_ct += 1,
+                    P::ReviewRequired => review_ct += 1,
+                    P::Gap => gap_ct += 1,
+                    P::Abstained => abstained_ct += 1,
+                    P::Conflict => conflict_ct += 1,
+                    P::Falsified => falsified_ct += 1,
+                    P::Failed => failed_ct += 1,
+                    P::Cancelled => cancelled_ct += 1,
+                    _ => {}
+                }
+            }
+        }
+        let is_single = total == 1;
+        let single_card = if is_single {
+            if !run.cards[0].card.is_empty() {
+                run.cards[0].card.as_str()
+            } else if !run.cards[0].key.is_empty() {
+                run.cards[0].key.as_str()
+            } else {
+                "card"
+            }
+        } else {
+            ""
+        };
+        let single_open_up = is_single && !run.cards[0].open_upstream_deps.is_empty();
+        if run.active {
+            return Some(Self {
+                tone: "live",
+                churning: true,
+                title: if is_single {
+                    format!("Cooking {single_card}")
+                } else {
+                    "Cooking frontier".to_string()
+                },
+                meta: format!("{active_ct} active \u{00b7} {done_ct}/{total} done"),
+            });
+        }
+        let ok_ct = landed_ct + passed_ct;
+        if ok_ct == total {
+            let meta = if landed_ct == total {
+                if single_open_up {
+                    "landed (DEPS)".to_string()
+                } else {
+                    format!("{landed_ct}/{total} landed")
+                }
+            } else if passed_ct == total {
+                if single_open_up {
+                    "passed (DEPS)".to_string()
+                } else {
+                    format!("{passed_ct}/{total} passed")
+                }
+            } else {
+                format!("{landed_ct} landed \u{00b7} {passed_ct} passed")
+            };
+            return Some(Self {
+                tone: "success",
+                churning: false,
+                title: if is_single {
+                    format!("Cook complete \u{00b7} {single_card}")
+                } else {
+                    "Cook complete".to_string()
+                },
+                meta,
+            });
+        }
+        let mut summary = Vec::new();
+        for (n, lbl) in [
+            (landed_ct, "landed"),
+            (passed_ct, "passed"),
+            (review_ct, "review"),
+            (falsified_ct, "falsified"),
+            (failed_ct, "failed"),
+            (gap_ct, "gap"),
+            (abstained_ct, "abstained"),
+            (conflict_ct, "conflict"),
+        ] {
+            if n > 0 {
+                summary.push(format!("{n} {lbl}"));
+            }
+        }
+        if cancelled_ct > 0 && cancelled_ct < total {
+            summary.push(format!("{cancelled_ct} cancelled"));
+        }
+        if failed_ct > 0 || falsified_ct > 0 {
+            return Some(Self {
+                tone: "error",
+                churning: false,
+                title: if is_single {
+                    format!("Cook failed \u{00b7} {single_card}")
+                } else {
+                    "Cook failed".to_string()
+                },
+                meta: summary.join(" \u{00b7} "),
+            });
+        }
+        if review_ct > 0 || gap_ct > 0 || abstained_ct > 0 || conflict_ct > 0 {
+            let title = if review_ct > 0 {
+                "Cook finished \u{00b7} review required"
+            } else {
+                "Cook finished \u{00b7} needs attention"
+            };
+            return Some(Self {
+                tone: "warning",
+                churning: false,
+                title: title.to_string(),
+                meta: summary.join(" \u{00b7} "),
+            });
+        }
+        Some(Self {
+            tone: "muted",
+            churning: false,
+            title: if is_single {
+                format!("Cook cancelled \u{00b7} {single_card}")
+            } else {
+                "Cook cancelled".to_string()
+            },
+            meta: format!("{ok_ct}/{total} completed"),
+        })
+    }
+}
+
 /// Per-request shell chrome passed into full-page SSR renderers so `page_shell`
 /// stays pure with zero blocking Git subprocesses on Tokio worker threads.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PageChrome<'a> {
     pub mode: AccessMode,
     pub csrf_token: &'a str,
     pub sync_indicator: crate::sync::SyncNavIndicator,
+    pub swarm_strip: Option<SwarmStripSummary>,
 }
 
 impl<'a> PageChrome<'a> {
@@ -59,7 +215,13 @@ impl<'a> PageChrome<'a> {
             mode,
             csrf_token,
             sync_indicator,
+            swarm_strip: None,
         }
+    }
+
+    pub fn with_swarm_strip(mut self, swarm_strip: Option<SwarmStripSummary>) -> Self {
+        self.swarm_strip = swarm_strip;
+        self
     }
 
     pub const fn local_edit(
@@ -215,9 +377,20 @@ impl AppState {
         }
     }
 
+    pub fn swarm_strip_summary(&self) -> Option<SwarmStripSummary> {
+        if self.mode.is_read_only() {
+            return None;
+        }
+        self.swarm
+            .snapshot()
+            .as_ref()
+            .and_then(SwarmStripSummary::from_snapshot)
+    }
+
     pub async fn page_chrome(&self) -> PageChrome<'_> {
         let sync_indicator = self.sync_indicator().await;
         PageChrome::new(self.mode, &self.csrf_token, sync_indicator)
+            .with_swarm_strip(self.swarm_strip_summary())
     }
 }
 

@@ -30,7 +30,7 @@ Run `./scripts/dev-serve.sh <workspace-dir> [--port 8770]` from the repo root.
 
 ## Architecture and goal invariants
 
-- **Local-first and offline web workbench:** `assets/app.css`, `assets/js/`, and rendered HTML pages must never depend on external CDN assets or inline scripts beyond `CRANK_HANDOFF_SCRIPT` and `application/json` data islands (enforced by `src/web/tests/security.rs`).
+- **Local-first and offline web workbench:** `assets/app.css`, `assets/js/`, and rendered HTML pages must never depend on external CDN assets or executable inline scripts (only local `src=` scripts and `application/json` data islands are permitted; enforced by `src/web/tests/security.rs`).
 - **CLI-owned evidence and Merkle integrity:** `.evidence/` receipts are owned exclusively by CLI commands, blind referees stay isolated from card notes and dead ends, and 3-way receipt/TOML mergers stay commutative, idempotent, and epistemically conservative (enforced by `src/harness.rs`, `src/referee/`, and `src/merge.rs`).
 - **Clean module boundaries:** pure arXiv/DOI normalization lives in `src/identifiers.rs`, shared HTTP/CSRF/partial helpers live in `src/web/http.rs`, cross-page URL builders live in `src/web/urls.rs`, and `src/frontier.rs` is imported directly rather than re-exported through `src/merkle.rs`.
 - **CLI reference parity:** every non-hidden top-level and nested `clap` subcommand must be documented in `docs/cli-reference.md` (enforced by `cli_reference_covers_all_clap_subcommands` in `src/main.rs`).

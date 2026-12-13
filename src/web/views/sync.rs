@@ -1,4 +1,4 @@
-use super::shell::{PageChrome, inline_wordmark_svg, page_shell};
+use super::shell::{PageChrome, inline_wordmark_svg, page_shell, render_fallback_head_and_body};
 use crate::markdown::escape_html;
 use crate::workspace::{ThreadData, Workspace};
 
@@ -983,13 +983,7 @@ fn render_sync_fallback_shell(
     };
     let eff_theme = escape_html(&fallback_eff.theme);
     let eff_scheme = fallback_eff.color_scheme.as_str();
-    let custom_theme_style = if fallback_eff.theme == "custom" {
-        fallback_eff.custom_theme.to_inline_css()
-    } else {
-        String::new()
-    };
-    let wordmark_svg = inline_wordmark_svg();
-
+    let (head_css, stamped_body) = render_fallback_head_and_body(fallback_eff, body_inner);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en" data-theme="{eff_theme}" data-color-scheme="{eff_scheme}">
@@ -998,8 +992,7 @@ fn render_sync_fallback_shell(
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sync — {proj} — autocrank</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="stylesheet" href="/assets/app.css" />
-  {custom_theme_style}
+  {head_css}
 </head>
 <body>
   <div class="app-frame">
@@ -1019,11 +1012,12 @@ fn render_sync_fallback_shell(
         <a href="/settings" class="settings-nav-link" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>
       </div>
     </header>
-    {body_inner}
+    {stamped_body}
   </div>
 </body>
 </html>"#,
         proj = escape_html(project_name),
+        wordmark_svg = inline_wordmark_svg(),
     )
 }
 

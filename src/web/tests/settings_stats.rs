@@ -1118,7 +1118,10 @@ async fn dual_custom_theme_palettes_and_wcag_warnings_work() {
         .await;
     assert_eq!(resp_ok.status(), StatusCode::SEE_OTHER);
     let clean_html = app.get_ok("/settings?t=t1&section=local&scope=repo").await;
-    assert!(clean_html.contains(r#"src="/assets/js/settings.js""#));
+    assert!(clean_html.contains(&format!(
+        r#"src="{}""#,
+        crate::web::assets::app_js_url("settings.js", AccessMode::LocalEdit)
+    )));
     assert!(
         !clean_html.contains(":1 low"),
         "passing custom hues must stay quiet in rendered SSR markup"

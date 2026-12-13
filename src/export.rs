@@ -51,7 +51,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             None,
             None,
             None,
-            chrome,
+            chrome.clone(),
         );
         write_page(out_dir, &format!("t/{slug}"), &index_html, &mut stats)?;
 
@@ -67,16 +67,22 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 None,
                 None,
                 None,
-                chrome,
+                chrome.clone(),
             );
             write_page(out_dir, &format!("t/{slug}/c/{cid}"), &html, &mut stats)?;
         }
 
-        let graph_html =
-            render_graph_page(&ws, td, &ws_eval, GraphScope::Thread(slug), None, chrome);
+        let graph_html = render_graph_page(
+            &ws,
+            td,
+            &ws_eval,
+            GraphScope::Thread(slug),
+            None,
+            chrome.clone(),
+        );
         write_page(out_dir, &format!("t/{slug}/graph"), &graph_html, &mut stats)?;
 
-        let ledger_html = render_ledger_page(&ws, td, None, None, chrome);
+        let ledger_html = render_ledger_page(&ws, td, None, None, chrome.clone());
         write_page(
             out_dir,
             &format!("t/{slug}/ledger"),
@@ -84,8 +90,17 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             &mut stats,
         )?;
 
-        let notes_default_html =
-            render_notes_workbench(&ws, td, &ws_eval, &drivers, None, None, None, None, chrome);
+        let notes_default_html = render_notes_workbench(
+            &ws,
+            td,
+            &ws_eval,
+            &drivers,
+            None,
+            None,
+            None,
+            None,
+            chrome.clone(),
+        );
         write_page(
             out_dir,
             &format!("t/{slug}/notes"),
@@ -103,7 +118,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 None,
                 None,
                 None,
-                chrome,
+                chrome.clone(),
             );
             let ns = note_file_slug(&n.slug);
             write_page(out_dir, &format!("t/{slug}/notes/{ns}"), &nh, &mut stats)?;
@@ -120,7 +135,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         &ws_eval,
         GraphScope::Workspace,
         None,
-        chrome,
+        chrome.clone(),
     );
     write_page(out_dir, "graph", &ws_graph_html, &mut stats)?;
 
@@ -133,7 +148,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         None,
         None,
         None,
-        chrome,
+        chrome.clone(),
     );
     write_page(out_dir, "library", &lib_index_html, &mut stats)?;
 
@@ -150,7 +165,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             None,
             None,
             None,
-            chrome,
+            chrome.clone(),
         );
         write_page(out_dir, &format!("library/{sid}"), &src_html, &mut stats)?;
 
@@ -165,7 +180,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                     None,
                     None,
                     None,
-                    chrome,
+                    chrome.clone(),
                 );
                 write_page(
                     out_dir,

@@ -1945,7 +1945,10 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
 
     // 1. Rendered pages expose global `htmx:responseError` handler and `expected_sha256` on notes & excerpts.
     let wb_html = app.get_ok("/t/t1/c/c1").await;
-    assert!(wb_html.contains(r#"src="/assets/js/core.js""#));
+    assert!(wb_html.contains(&format!(
+        r#"src="{}""#,
+        crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
+    )));
     assert!(
         crate::web::assets::app_js("core.js")
             .unwrap()

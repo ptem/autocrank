@@ -1497,23 +1497,20 @@ pub fn render_library_page(
 </aside>"#,
     );
     let has_pdf = partial.pdf_iframe_url.is_some();
-    let pdf_bar_hidden = if has_pdf && partial.mode == "excerpt" {
-        ""
+    let hid = |show: bool| if show { "" } else { " hidden" };
+    let pdf_bar_hidden = hid(has_pdf && partial.mode == "excerpt");
+    let pdf_stage_hidden = if has_pdf {
+        r#" data-pdf-ready="0""#
     } else {
         " hidden"
     };
-    let pdf_stage_hidden = if has_pdf { "" } else { " hidden" };
-    let pdf_empty_hidden = if has_pdf { " hidden" } else { "" };
+    let pdf_empty_hidden = hid(!has_pdf);
     let pdf_tab_href = partial
         .pdf_tab_url
         .as_deref()
         .map(escape_html)
-        .unwrap_or_else(|| "#".to_string());
-    let pdf_tab_hidden = if partial.pdf_tab_url.is_some() {
-        ""
-    } else {
-        " hidden"
-    };
+        .unwrap_or_else(|| "#".into());
+    let pdf_tab_hidden = hid(partial.pdf_tab_url.is_some());
     let initial_iframe = partial
         .pdf_iframe_url
         .as_deref()

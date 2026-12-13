@@ -49,6 +49,7 @@ function renderAutocrankMath(root, extraMacros) {
 }
 
 function applyRailState(side, hidden, persist) {
+  document.documentElement.removeAttribute("data-boot-hide-" + side);
   var isLib = side === "lib";
   var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
   if (!shell) return;
@@ -65,14 +66,7 @@ function applyRailState(side, hidden, persist) {
 }
 
 function setRailWidth(side, px, persist) {
-  var isLib = side === "lib";
-  var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
-  if (!shell) return;
-  var rail = side === "right"
-    ? shell.querySelector(":scope > .right-rail")
-    : shell.querySelector(":scope > .left-rail");
-  if (!rail) return;
-  rail.style.width = px + "px";
+  document.documentElement.style.setProperty("--rail-" + side + "-w", px + "px");
   if (persist) {
     try { localStorage.setItem("autocrank_" + side + "_w", String(px)); } catch (_) {}
   }
@@ -490,7 +484,10 @@ document.addEventListener("submit", function (e) {
     return;
   }
   if (form.classList && form.classList.contains("unlink-form") && form.dataset.confirmed !== "1") {
-    var dlg = document.getElementById("unlink-dialog");
+    ["left", "right", "lib"].forEach(function (s) {
+    document.documentElement.removeAttribute("data-boot-hide-" + s);
+  });
+  var dlg = document.getElementById("unlink-dialog");
     if (dlg && typeof dlg.showModal === "function") {
       e.preventDefault();
       pendingUnlinkForm = form;
@@ -942,6 +939,9 @@ document.addEventListener("DOMContentLoaded", function () {
       }
     }
   }
+  ["left", "right", "lib"].forEach(function (s) {
+    document.documentElement.removeAttribute("data-boot-hide-" + s);
+  });
   var dlg = document.getElementById("unlink-dialog");
   if (dlg) {
     var cancelBtn = document.getElementById("unlink-cancel");

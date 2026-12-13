@@ -130,8 +130,75 @@ fn render_cooking_pan_svg(extra_cls: &str, clip_id: &str) -> String {
     )
 }
 
-/// Synchronous pre-paint crank rotor handoff across full-page navigations.
-pub(crate) const CRANK_HANDOFF_SCRIPT: &str = r#"<script>(function(){try{var k="autocrank_crank_nav",raw=sessionStorage.getItem(k);if(!raw)return;sessionStorage.removeItem(k);if(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches)return;var p=JSON.parse(raw),now=Date.now(),t0=p&&typeof p.t==="number"?p.t:NaN,navAt=p&&typeof p.navAt==="number"?p.navAt:t0,cMs=p&&typeof p.cycle==="number"&&p.cycle>0&&p.cycle<=3000?p.cycle:650,el=now-t0;if(!isNaN(t0)&&el>=0&&el<30000){var ph=el%cMs,sn=Math.max(0,now-navAt),rem=cMs-ph,it=(sn+rem<Math.round(cMs*0.7))?2:1,r=document.documentElement;r.style.setProperty("--crank-dur",cMs+"ms");r.style.setProperty("--crank-delay","-"+ph+"ms");r.style.setProperty("--crank-iters",String(it));r.classList.add("is-busy");window.__autocrankCrankInit={activeCycleMs:cMs,spinOrigin:now-ph,remMs:(it*cMs)-ph};}}catch(_){}})();</script>"#;
+pub(super) fn render_fallback_head_and_body(
+    eff: &crate::settings::EffectiveSettings,
+    body_inner: &str,
+) -> (String, String) {
+    let custom = (eff.theme == "custom").then(|| eff.custom_theme.to_inline_css());
+    let head = render_head_theme_and_css(
+        eff.color_scheme.as_str(),
+        custom.as_deref().unwrap_or(""),
+        AccessMode::LocalEdit,
+    );
+    let body = crate::web::assets::stamp_versioned_app_js_tags(body_inner, AccessMode::LocalEdit);
+    (head, body)
+}
+
+pub(super) fn render_head_theme_and_css(
+    color_scheme: &str,
+    custom_theme_style: &str,
+    mode: AccessMode,
+) -> String {
+    let meta_cs = match color_scheme {
+        "dark" => "dark",
+        "light" => "light",
+        _ => "light dark",
+    };
+    let css_url = crate::web::assets::app_css_url(mode);
+    if custom_theme_style.is_empty() {
+        format!(
+            "<meta name=\"color-scheme\" content=\"{meta_cs}\" />\n  <link rel=\"stylesheet\" href=\"{css_url}\" />"
+        )
+    } else {
+        format!(
+            "<meta name=\"color-scheme\" content=\"{meta_cs}\" />\n  <link rel=\"stylesheet\" href=\"{css_url}\" />\n  {custom_theme_style}"
+        )
+    }
+}
+
+fn render_swarm_strip(
+    mode: AccessMode,
+    active_tab: &str,
+    slug_esc: &str,
+    summary: Option<&crate::web::state::SwarmStripSummary>,
+) -> String {
+    if mode.is_read_only() {
+        return String::new();
+    }
+    let pan_svg = render_cooking_pan_svg("swarm-strip-icon", "cook-pan-clip-strip");
+    let Some(info) = summary else {
+        return format!(
+            r##"<div id="swarm-strip" class="swarm-strip" role="status" aria-live="polite" hidden><div class="swarm-strip-left">{pan_svg}<span id="swarm-strip-title" class="swarm-strip-title"></span><span id="swarm-strip-meta" class="swarm-strip-meta tabular"></span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph" hidden>Open board</a><button type="button" id="swarm-strip-logs" class="btn swarm-strip-btn" aria-expanded="false" hidden>Open logs</button><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn" hidden>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn" hidden>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn" hidden>Dismiss</button></div></div>"##,
+        );
+    };
+    let on_board = active_tab == "graph";
+    let churn_cls = if info.churning { " is-churning" } else { "" };
+    let open_hid = if on_board { " hidden" } else { "" };
+    let logs_hid = if on_board { "" } else { " hidden" };
+    let cancel_hid = if info.churning { "" } else { " hidden" };
+    let refresh_hid = if info.churning || !on_board || info.tone == "muted" {
+        " hidden"
+    } else {
+        ""
+    };
+    let dismiss_hid = if info.churning { " hidden" } else { "" };
+    format!(
+        r##"<div id="swarm-strip" class="swarm-strip tone-{tone}{churn_cls}" role="status" aria-live="polite"><div class="swarm-strip-left">{pan_svg}<span id="swarm-strip-title" class="swarm-strip-title">{title}</span><span id="swarm-strip-meta" class="swarm-strip-meta tabular">{meta}</span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph"{open_hid}>Open board</a><button type="button" id="swarm-strip-logs" class="btn swarm-strip-btn" aria-expanded="false"{logs_hid}>Open logs</button><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn"{cancel_hid}>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn"{refresh_hid}>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn"{dismiss_hid}>Dismiss</button></div></div>"##,
+        tone = info.tone,
+        title = escape_html(&info.title),
+        meta = escape_html(&info.meta),
+    )
+}
 
 fn render_new_thread_popover(mode: AccessMode, csrf_token: &str) -> String {
     if mode.is_read_only() {
@@ -255,9 +322,13 @@ pub fn page_shell(
         "swarmPoll": !mode.is_read_only(),
     }));
     let cook_pan_tag = if mode.is_read_only() {
-        ""
+        String::new()
     } else {
-        "\n  <script src=\"/assets/js/swarm-strip.js\" defer></script>\n  <script src=\"/assets/js/cook-pan.js\" defer></script>"
+        format!(
+            "\n  <script src=\"{}\" defer></script>\n  <script src=\"{}\" defer></script>",
+            crate::web::assets::app_js_url("swarm-strip.js", mode),
+            crate::web::assets::app_js_url("cook-pan.js", mode),
+        )
     };
     let (initial_theme, custom_theme_style, color_scheme, editor_default, preview_width) =
         if mode.is_read_only() {
@@ -307,9 +378,15 @@ pub fn page_shell(
             ""
         };
         format!(
-            r#"<a href="/settings?t={slug_esc}" class="settings-nav-link {set_cls}"{set_cur} title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>"#
+            r#"<a href="/settings?t={slug_esc}" class="settings-nav-link {set_cls}"{set_cur} data-settings-trigger="1" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>"#
         )
     };
+    let head_color_css = render_head_theme_and_css(color_scheme, &custom_theme_style, mode);
+    let boot_js_url = crate::web::assets::app_js_url("boot.js", mode);
+    let appearance_js_url = crate::web::assets::app_js_url("appearance.js", mode);
+    let core_js_url = crate::web::assets::app_js_url("core.js", mode);
+    let nav_js_url = crate::web::assets::app_js_url("nav.js", mode);
+    let stamped_body = crate::web::assets::stamp_versioned_app_js_tags(body_inner, mode);
 
     format!(
         r#"<!DOCTYPE html>
@@ -322,15 +399,15 @@ pub fn page_shell(
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/assets/katex.min.css" />
-  <link rel="stylesheet" href="/assets/app.css" />
-  {custom_theme_style}
-  {crank_handoff_script}
+  {head_color_css}
+  <script src="{boot_js_url}"></script>
   <script type="application/json" id="autocrank-shell-config">{shell_cfg_json}</script>
   <script src="/assets/htmx.min.js" defer></script>
   <script src="/assets/katex.min.js" defer></script>
   <script src="/assets/auto-render.min.js" defer></script>
-  <script src="/assets/js/core.js" defer></script>
-  <script src="/assets/js/nav.js" defer></script>{cook_pan_tag}
+  <script src="{appearance_js_url}" defer></script>
+  <script src="{core_js_url}" defer></script>
+  <script src="{nav_js_url}" defer></script>{cook_pan_tag}
 </head>
 <body{hx_headers}{static_attr}>
   <div class="app-frame">
@@ -359,13 +436,12 @@ pub fn page_shell(
     {ro_strip}
     {swarm_strip}
     {sync_banner}
-    {body_inner}
+    {stamped_body}
   </div>
   {unlink_dialog}
 </body>
 </html>"#,
         title = escape_html(title),
-        crank_handoff_script = CRANK_HANDOFF_SCRIPT,
         shell_cfg_json = shell_cfg_json,
         cook_pan_tag = cook_pan_tag,
         hx_headers = hx_headers,
@@ -412,16 +488,7 @@ pub fn page_shell(
         sync_nav = sync_nav,
         new_thread_pop = new_thread_pop,
         tmode = active_thread.config.mode,
-        swarm_strip = if mode.is_read_only() {
-            String::new()
-        } else {
-            let pan_svg = render_cooking_pan_svg("swarm-strip-icon", "cook-pan-clip-strip");
-            format!(
-                r##"<div id="swarm-strip" class="swarm-strip" role="status" aria-live="polite" hidden><div class="swarm-strip-left">{pan_svg}<span id="swarm-strip-title" class="swarm-strip-title"></span><span id="swarm-strip-meta" class="swarm-strip-meta tabular"></span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph" hidden>Open board</a><button type="button" id="swarm-strip-logs" class="btn swarm-strip-btn" aria-expanded="false" hidden>Open logs</button><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn" hidden>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn" hidden>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn" hidden>Dismiss</button></div></div>"##,
-                pan_svg = pan_svg,
-                slug_esc = slug_esc,
-            )
-        },
+        swarm_strip = render_swarm_strip(mode, active_tab, &slug_esc, chrome.swarm_strip.as_ref()),
         sync_banner = if mode.is_static_export() || active_tab == "sync" || active_tab == "settings"
         {
             ""
@@ -437,7 +504,7 @@ pub fn page_shell(
             AccessMode::LocalEdit => "local",
         },
         ro_strip = ro_strip,
-        body_inner = body_inner,
+        stamped_body = stamped_body,
         unlink_dialog = if mode.is_read_only() {
             ""
         } else {

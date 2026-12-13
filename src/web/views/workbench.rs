@@ -965,49 +965,40 @@ fn render_center_pane(
         )
     };
 
-    let lean_mode_btn = if lean.has_pane {
-        if ctx.mode.is_read_only() {
-            r#"
-    <button type="button" data-mode-btn="lean" onclick="setViewMode('lean', false)">Lean</button>"#
-        } else {
-            r#"
-    <button type="button" data-mode-btn="lean" onclick="setViewMode('lean')">Lean</button>"#
-        }
-    } else {
-        ""
-    };
-
-    let view_toggle = if ctx.mode.is_static_export() {
-        if lean.has_pane {
-            format!(
-                r##"<div class="head-controls">
-  <div class="seg" aria-label="View mode">
-    <button type="button" data-mode-btn="preview" class="active" onclick="setViewMode('preview', false)">Preview</button>{lean_mode_btn}
-  </div>
-</div>"##
-            )
-        } else {
-            String::new()
-        }
-    } else if ctx.mode.is_read_only() {
+    let ro = ctx.mode.is_read_only();
+    let lean_btn = if lean.has_pane {
+        let a = if ro { ", false" } else { "" };
         format!(
-            r##"<div class="head-controls">
-  <div class="seg" aria-label="View mode">
-    <button type="button" data-mode-btn="preview" class="active" onclick="setViewMode('preview', false)">Preview</button>{lean_mode_btn}
-    <button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>
-  </div>
-</div>"##
+            r#"<button type="button" data-mode-btn="lean" onclick="setViewMode('lean'{a})">Lean</button>"#
+        )
+    } else {
+        String::new()
+    };
+    let diff_btn = if ctx.mode.is_static_export() {
+        String::new()
+    } else {
+        format!(
+            r##"<button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>"##
+        )
+    };
+    let init_preview = ctx
+        .effective_settings
+        .as_ref()
+        .is_some_and(|s| s.editor_default == crate::settings::EditorDefault::Preview);
+    let (sp_act, pr_act, init_mode) = if init_preview {
+        ("", r#" class="active""#, "preview")
+    } else {
+        (r#" class="active""#, "", "split")
+    };
+    let view_toggle = if ctx.mode.is_static_export() && !lean.has_pane {
+        String::new()
+    } else if ro {
+        format!(
+            r#"<div class="head-controls"><div class="seg" aria-label="View mode"><button type="button" data-mode-btn="preview" class="active" onclick="setViewMode('preview', false)">Preview</button>{lean_btn}{diff_btn}</div></div>"#
         )
     } else {
         format!(
-            r##"<div class="head-controls">
-  <div class="seg" aria-label="Editor layout">
-    <button type="button" data-mode-btn="split" class="active" onclick="setViewMode('split')">Split</button>
-    <button type="button" data-mode-btn="preview" onclick="setViewMode('preview')">Preview</button>
-    <button type="button" data-mode-btn="edit" onclick="setViewMode('edit')">Edit</button>{lean_mode_btn}
-    <button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>
-  </div>
-</div>"##
+            r#"<div class="head-controls"><div class="seg" aria-label="Editor layout"><button type="button" data-mode-btn="split"{sp_act} onclick="setViewMode('split')">Split</button><button type="button" data-mode-btn="preview"{pr_act} onclick="setViewMode('preview')">Preview</button><button type="button" data-mode-btn="edit" onclick="setViewMode('edit')">Edit</button>{lean_btn}{diff_btn}</div></div>"#
         )
     };
 
@@ -1022,7 +1013,7 @@ fn render_center_pane(
         )
     } else {
         format!(
-            r##"<div id="split-ws" class="split-workspace" data-view-mode="split">
+            r##"<div id="split-ws" class="split-workspace" data-view-mode="{init_mode}">
   <form method="post" action="/t/{slug}/c/{cid}/save" class="ws-editor-col" data-save-form="1" data-inline-save="1">
     <input type="hidden" name="csrf" value="{csrf}" />
     <input type="hidden" name="expected_sha256" value="{raw_sha}" />

@@ -1,6 +1,7 @@
 window.AUTOCRANK_MANUAL_MODE = false;
 
 function setViewMode(mode, persist) {
+  document.documentElement.removeAttribute("data-boot-wb-mode");
   var el = document.getElementById("split-ws");
   if (!el) return;
   if (mode === "lean" && !el.querySelector(".ws-lean-col")) {
@@ -293,6 +294,7 @@ function initLeftRail() {
 }
 
 document.addEventListener("DOMContentLoaded", function () {
+  document.documentElement.removeAttribute("data-boot-wb-mode");
   initRightRailTabs();
   applyResponsiveViewMode();
   window.addEventListener("resize", function () { applyResponsiveViewMode(); });

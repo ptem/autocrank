@@ -3,6 +3,9 @@
   --ctrl-h-sm: 28px;
   --ctrl-h-md: 32px;
   --radius: 2px;
+  --rail-left-w: 272px;
+  --rail-right-w: 336px;
+  --rail-lib-w: 296px;
   --bg: #ffffff;
   --surface: #f7f8fa;
   --card: #ffffff;
@@ -260,8 +263,41 @@ code, pre, textarea.code-ed {
   overflow: hidden;
 }
 
+/* Cross-document MPA View Transitions: pin topbar cleanly (instant cut so spinning crank
+   rotor never ghosts), crisp 110ms crossfade on workspace content below. */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+}
+::view-transition-group(app-topbar) {
+  z-index: 2;
+  animation: none;
+}
+::view-transition-old(app-topbar) {
+  display: none;
+}
+::view-transition-new(app-topbar) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 110ms;
+  animation-timing-function: ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
 .topbar {
   position: relative;
+  z-index: 40;
+  view-transition-name: app-topbar;
   flex: 0 0 auto;
   height: 50px;
   background: var(--bg);
@@ -678,17 +714,17 @@ html[data-theme="balmer"] .settings-nav-link.active { border-bottom-color: var(-
 
 .shell-3col > .left-rail {
   flex: 0 0 auto;
-  width: 272px;
+  width: var(--rail-left-w, 272px);
   border-right: 0;
 }
 .shell-3col > .right-rail {
   flex: 0 0 auto;
-  width: 336px;
+  width: var(--rail-right-w, 336px);
   border-left: 0;
 }
 .shell-lib > .left-rail {
   flex: 0 0 auto;
-  width: 296px;
+  width: var(--rail-lib-w, 296px);
   border-right: 0;
 }
 .shell-3col > .center-pane,
@@ -698,11 +734,85 @@ html[data-theme="balmer"] .settings-nav-link.active { border-bottom-color: var(-
 }
 
 .shell-3col[data-hide-left="1"] > .left-rail,
-.shell-lib[data-hide-left="1"] > .left-rail {
+.shell-lib[data-hide-left="1"] > .left-rail,
+html[data-boot-hide-left="1"] .shell-3col > .left-rail,
+html[data-boot-hide-lib="1"] .shell-lib > .left-rail {
   display: none;
 }
-.shell-3col[data-hide-right="1"] > .right-rail {
+.shell-3col[data-hide-right="1"] > .right-rail,
+html[data-boot-hide-right="1"] .shell-3col > .right-rail {
   display: none;
+}
+html[data-boot-hide-left="1"] .shell-3col > .sash[data-sash="left"],
+html[data-boot-hide-lib="1"] .shell-lib > .sash[data-sash="lib"],
+html[data-boot-hide-right="1"] .shell-3col > .sash[data-sash="right"] {
+  flex: 0 0 6px;
+  width: 6px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  cursor: ew-resize;
+}
+html[data-boot-hide-right="1"] .shell-3col > .sash[data-sash="right"] {
+  border-right: 0;
+  border-left: 1px solid var(--border);
+}
+
+/* Pre-paint Workbench auto Preview mode (<1720px), strictly scoped to Workbench */
+html[data-boot-wb-mode="preview"] .shell-3col[data-wb-thread] #split-ws:not([data-keep-editor]):not([data-readonly]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+html[data-boot-wb-mode="preview"] .shell-3col[data-wb-thread] #split-ws:not([data-keep-editor]):not([data-readonly]) .ws-editor-col {
+  display: none;
+}
+html[data-boot-wb-mode="preview"] .shell-3col[data-wb-thread] #split-ws:not([data-keep-editor]):not([data-readonly]) .ws-preview-col {
+  padding: 24px 32px;
+}
+html[data-boot-wb-mode="preview"] .shell-3col[data-wb-thread] #split-ws:not([data-keep-editor]):not([data-readonly]) .prose {
+  margin: 0 auto;
+  max-width: var(--prose-max-w);
+}
+html[data-boot-wb-mode="preview"] .shell-3col[data-wb-thread] .head-controls .seg button[data-mode-btn="split"] {
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+  box-shadow: none;
+}
+html[data-boot-wb-mode="preview"] .shell-3col[data-wb-thread] .head-controls .seg button[data-mode-btn="preview"] {
+  background: var(--accent-bg);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 0 var(--live);
+}
+
+/* Pre-paint Library filter buckets matching library.js auto-reset rules */
+html[data-boot-lib-filter="todo"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="todo"]))):not(:has(.lib-src-group[data-has-todo="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-todo="1"]) .lib-src-group[data-has-todo="0"],
+html[data-boot-lib-filter="todo"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="todo"]))):not(:has(.lib-src-group[data-has-todo="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-todo="1"]) .lib-ex-card:not([data-bucket="todo"]),
+html[data-boot-lib-filter="suspect"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="suspect"]))):not(:has(.lib-src-group[data-has-suspect="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-suspect="1"]) .lib-src-group[data-has-suspect="0"],
+html[data-boot-lib-filter="suspect"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="suspect"]))):not(:has(.lib-src-group[data-has-suspect="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-suspect="1"]) .lib-ex-card:not([data-bucket="suspect"]),
+html[data-boot-lib-filter="clean"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="clean"]))):not(:has(.lib-src-group[data-has-clean="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-clean="1"]) .lib-src-group[data-has-clean="0"],
+html[data-boot-lib-filter="clean"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="clean"]))):not(:has(.lib-src-group[data-has-clean="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-clean="1"]) .lib-ex-card:not([data-bucket="clean"]) {
+  display: none;
+}
+html[data-boot-lib-filter="todo"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="todo"]))):not(:has(.lib-src-group[data-has-todo="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-todo="1"]) .lib-src-group[data-has-todo="1"] > .ex-children.is-closed,
+html[data-boot-lib-filter="suspect"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="suspect"]))):not(:has(.lib-src-group[data-has-suspect="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-suspect="1"]) .lib-src-group[data-has-suspect="1"] > .ex-children.is-closed,
+html[data-boot-lib-filter="clean"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="clean"]))):not(:has(.lib-src-group[data-has-clean="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-clean="1"]) .lib-src-group[data-has-clean="1"] > .ex-children.is-closed {
+  display: flex;
+}
+html[data-boot-lib-filter="todo"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="todo"]))):not(:has(.lib-src-group[data-has-todo="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-todo="1"]) .rail-filters button[data-lib-filter="all"],
+html[data-boot-lib-filter="suspect"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="suspect"]))):not(:has(.lib-src-group[data-has-suspect="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-suspect="1"]) .rail-filters button[data-lib-filter="all"],
+html[data-boot-lib-filter="clean"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="clean"]))):not(:has(.lib-src-group[data-has-clean="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-clean="1"]) .rail-filters button[data-lib-filter="all"] {
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+  box-shadow: none;
+}
+html[data-boot-lib-filter="todo"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="todo"]))):not(:has(.lib-src-group[data-has-todo="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-todo="1"]) .rail-filters button[data-lib-filter="todo"],
+html[data-boot-lib-filter="suspect"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="suspect"]))):not(:has(.lib-src-group[data-has-suspect="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-suspect="1"]) .rail-filters button[data-lib-filter="suspect"],
+html[data-boot-lib-filter="clean"]:is([data-boot-lib-msg="1"], :not(:has(.lib-ex-card.active:not([data-bucket="clean"]))):not(:has(.lib-src-group[data-has-clean="0"] > .lib-src-card.active))):has(.lib-src-group[data-has-clean="1"]) .rail-filters button[data-lib-filter="clean"] {
+  background: var(--accent-bg);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 0 var(--live);
 }
 
 .head-controls {
@@ -3799,6 +3909,10 @@ tbody tr:last-child td { border-bottom: 0; }
   opacity: 1;
   pointer-events: auto;
   z-index: 1;
+}
+html.js-boot .pdf-stage[data-pdf-ready="0"] > .pdf-frame.is-active {
+  opacity: 0;
+  pointer-events: none;
 }
 
 pre.log-out {

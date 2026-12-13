@@ -1,9 +1,16 @@
+use crate::web::state::AccessMode;
 use axum::{
-    extract::Path as AxPath,
+    extract::{Path as AxPath, Query},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use serde::Deserialize;
 use std::sync::OnceLock;
+
+#[derive(Deserialize, Default)]
+pub(super) struct AssetVersionQuery {
+    v: Option<String>,
+}
 
 pub const APP_CSS: &str = include_str!("../../assets/app.css");
 pub const FAVICON_SVG: &[u8] = include_bytes!("../../assets/brand/favicon.svg");
@@ -24,6 +31,11 @@ pub const KATEX_CSS: &[u8] = include_bytes!("../../assets/vendor/katex.min.css")
 pub const KATEX_AUTORENDER_JS: &[u8] = include_bytes!("../../assets/vendor/auto-render.min.js");
 
 pub const APP_JS_FILES: &[(&str, &str)] = &[
+    ("boot.js", include_str!("../../assets/js/boot.js")),
+    (
+        "appearance.js",
+        include_str!("../../assets/js/appearance.js"),
+    ),
     ("core.js", include_str!("../../assets/js/core.js")),
     ("nav.js", include_str!("../../assets/js/nav.js")),
     ("workbench.js", include_str!("../../assets/js/workbench.js")),
@@ -154,29 +166,84 @@ pub fn katex_font(name: &str) -> Option<&'static [u8]> {
 // ---------- Static vendored assets ----------
 
 const VENDOR_CACHE: &str = "public, max-age=86400";
+const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
 
-fn app_css_etag() -> &'static str {
-    static ETAG: OnceLock<String> = OnceLock::new();
-    ETAG.get_or_init(|| {
-        let h = crate::merkle::sha256_bytes(APP_CSS.as_bytes());
-        format!("\"{}\"", &h[..16])
+pub fn app_css_version() -> &'static str {
+    static VER: OnceLock<String> = OnceLock::new();
+    VER.get_or_init(|| crate::merkle::sha256_bytes(APP_CSS.as_bytes())[..16].to_string())
+}
+
+pub fn app_css_url(mode: AccessMode) -> String {
+    if mode.is_static_export() {
+        "/assets/app.css".to_string()
+    } else {
+        format!("/assets/app.css?v={}", app_css_version())
+    }
+}
+
+fn app_js_versions() -> &'static std::collections::BTreeMap<&'static str, String> {
+    static VERS: OnceLock<std::collections::BTreeMap<&'static str, String>> = OnceLock::new();
+    VERS.get_or_init(|| {
+        APP_JS_FILES
+            .iter()
+            .map(|(name, src)| {
+                let h = crate::merkle::sha256_bytes(src.as_bytes());
+                (*name, h[..16].to_string())
+            })
+            .collect()
     })
 }
 
-pub(super) async fn serve_app_css(headers: HeaderMap) -> Response {
-    let etag = app_css_etag();
+pub fn app_js_version(name: &str) -> Option<&'static str> {
+    app_js_versions().get(name).map(String::as_str)
+}
+
+pub fn app_js_url(name: &str, mode: AccessMode) -> String {
+    if !mode.is_static_export()
+        && let Some(ver) = app_js_version(name)
+    {
+        return format!("/assets/js/{name}?v={ver}");
+    }
+    format!("/assets/js/{name}")
+}
+
+/// Stamp content-hashed `?v=<sha16>` query params on `<script src="/assets/js/...">` tags in
+/// live server mode while keeping static export URLs bare for offline link rewriting.
+pub fn stamp_versioned_app_js_tags(html: &str, mode: AccessMode) -> String {
+    if mode.is_static_export() || !html.contains("/assets/js/") {
+        return html.to_string();
+    }
+    let mut out = html.to_string();
+    for (name, ver) in app_js_versions() {
+        let bare = format!(r#"src="/assets/js/{name}""#);
+        if out.contains(&bare) {
+            let stamped = format!(r#"src="/assets/js/{name}?v={ver}""#);
+            out = out.replace(&bare, &stamped);
+        }
+    }
+    out
+}
+
+pub(super) async fn serve_app_css(
+    Query(q): Query<AssetVersionQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let ver = app_css_version();
+    let etag = format!("\"{ver}\"");
+    let cache = if q.v.as_deref() == Some(ver) {
+        IMMUTABLE_CACHE
+    } else {
+        "public, no-cache"
+    };
     let mut hdrs = HeaderMap::new();
-    hdrs.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, no-cache"),
-    );
-    if let Ok(v) = HeaderValue::from_str(etag) {
+    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
         hdrs.insert(header::ETAG, v);
     }
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|inm| super::http::etag_matches(inm, etag))
+        .is_some_and(|inm| super::http::etag_matches(inm, &etag))
     {
         return (StatusCode::NOT_MODIFIED, hdrs).into_response();
     }
@@ -187,36 +254,31 @@ pub(super) async fn serve_app_css(headers: HeaderMap) -> Response {
     (hdrs, APP_CSS).into_response()
 }
 
-fn app_js_etags() -> &'static std::collections::BTreeMap<&'static str, String> {
-    static ETAGS: OnceLock<std::collections::BTreeMap<&'static str, String>> = OnceLock::new();
-    ETAGS.get_or_init(|| {
-        APP_JS_FILES
-            .iter()
-            .map(|(name, src)| {
-                let h = crate::merkle::sha256_bytes(src.as_bytes());
-                (*name, format!("\"{}\"", &h[..16]))
-            })
-            .collect()
-    })
-}
-
-pub(super) async fn serve_app_js(AxPath(name): AxPath<String>, headers: HeaderMap) -> Response {
+pub(super) async fn serve_app_js(
+    AxPath(name): AxPath<String>,
+    Query(q): Query<AssetVersionQuery>,
+    headers: HeaderMap,
+) -> Response {
     let Some(src) = app_js(&name) else {
         return (StatusCode::NOT_FOUND, "script not found").into_response();
     };
+    let ver = app_js_version(name.as_str());
+    let cache = if ver.is_some() && q.v.as_deref() == ver {
+        IMMUTABLE_CACHE
+    } else {
+        "public, no-cache"
+    };
     let mut hdrs = HeaderMap::new();
-    hdrs.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, no-cache"),
-    );
-    if let Some(etag) = app_js_etags().get(name.as_str()) {
-        if let Ok(v) = HeaderValue::from_str(etag) {
+    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    if let Some(ver_str) = ver {
+        let etag = format!("\"{ver_str}\"");
+        if let Ok(v) = HeaderValue::from_str(&etag) {
             hdrs.insert(header::ETAG, v);
         }
         if headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|inm| super::http::etag_matches(inm, etag))
+            .is_some_and(|inm| super::http::etag_matches(inm, &etag))
         {
             return (StatusCode::NOT_MODIFIED, hdrs).into_response();
         }

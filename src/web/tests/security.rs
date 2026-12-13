@@ -329,9 +329,13 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
             "external CDN asset leaked on {uri}"
         );
 
-        // 1b. Strict inline-script invariant: every <script> element must either load a local
-        // asset via src="..." with an empty body, carry type="application/json" data, or match
-        // CRANK_HANDOFF_SCRIPT verbatim.
+        // 1b. Strict inline-script invariant: zero executable inline <script> elements on any
+        // rendered page; every <script> must either load a local asset via src="..." with an
+        // empty body or carry type="application/json" data.
+        assert!(
+            lower.contains(r#"<meta name="color-scheme""#),
+            "missing <meta name=\"color-scheme\"> on {uri}"
+        );
         let mut s_pos = 0usize;
         while let Some(rel) = lower[s_pos..].find("<script") {
             let start = s_pos + rel;
@@ -352,14 +356,13 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
             let full_elem = &html[start..close_end];
             let open_tag_lower = &lower[start..=open_end];
             let inner = &html[open_end + 1..close_start];
-            let is_handoff = full_elem == crate::web::views::CRANK_HANDOFF_SCRIPT;
             let is_local_src = open_tag_lower.contains("src=")
                 && inner.trim().is_empty()
                 && !open_tag_lower.contains("http://")
                 && !open_tag_lower.contains("https://");
             let is_json_data = open_tag_lower.contains(r#"type="application/json""#);
             assert!(
-                is_handoff || is_local_src || is_json_data,
+                is_local_src || is_json_data,
                 "unexpected inline <script> on {uri}: {full_elem}"
             );
             s_pos = close_end;
@@ -969,8 +972,7 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
     )
     .unwrap();
     assert!(!wb_html.contains("\nalert(1)"));
-    let script_part = wb_html.split("<script>").nth(1).unwrap_or("");
-    assert!(!script_part.contains("\nalert(1)"));
+    assert!(!wb_html.contains("<script>"));
     assert!(
         wb_html.contains(r#"data-job-stream-url="/api/jobs/bad%22%0Aalert%281%29%2F%2F/stream""#)
     );
@@ -1246,7 +1248,10 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
     // 1. KaTeX auto-render excludes raw diff views; Ctrl/Cmd+S targets `data-save-form="1"` only.
     let wb_html = app.get_ok("/t/t1/c/c1").await;
     let core_js = crate::web::assets::app_js("core.js").unwrap();
-    assert!(wb_html.contains(r#"src="/assets/js/core.js""#));
+    assert!(wb_html.contains(&format!(
+        r#"src="{}""#,
+        crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
+    )));
     assert!(core_js.contains(
         "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\"]"
     ));
@@ -1738,5 +1743,109 @@ fn app_js_files_match_assets_dir_and_stay_offline() {
     assert_eq!(
         on_disk, embedded,
         "assets/js/ directory and APP_JS_FILES must stay in 1:1 parity"
+    );
+}
+
+#[tokio::test]
+async fn versioned_assets_return_immutable_cache_and_unversioned_return_no_cache() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+    let st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(st);
+
+    let css_ver = assets::app_css_version();
+    let boot_ver = assets::app_js_version("boot.js").expect("boot.js registered");
+
+    // Matching ?v=<sha16> gets immutable long-lived caching.
+    for uri in [
+        format!("/assets/app.css?v={css_ver}"),
+        format!("/assets/js/boot.js?v={boot_ver}"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("host", "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "failed {uri}");
+        let cc = resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            cc.contains("immutable"),
+            "expected immutable for {uri}, got {cc}"
+        );
+    }
+
+    // Bare or stale ?v= stays public, no-cache and honors ETag 304.
+    for uri in [
+        "/assets/app.css",
+        "/assets/app.css?v=stale00000000000",
+        "/assets/js/boot.js",
+        "/assets/js/boot.js?v=stale00000000000",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "failed {uri}");
+        let cc = resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(cc, "public, no-cache", "unexpected cache-control for {uri}");
+        let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap();
+        let r304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "127.0.0.1:8765")
+                    .header(header::IF_NONE_MATCH, etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    // Static export stays bare (no ?v= query) so offline link rewriting works identically.
+    assert_eq!(
+        assets::app_css_url(AccessMode::StaticExport {
+            include_pdfs: false
+        }),
+        "/assets/app.css"
+    );
+    assert_eq!(
+        assets::app_js_url(
+            "boot.js",
+            AccessMode::StaticExport {
+                include_pdfs: false
+            }
+        ),
+        "/assets/js/boot.js"
     );
 }
