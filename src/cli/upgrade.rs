@@ -525,13 +525,27 @@ pub(crate) fn atomic_replace_binary(
     // Close the writable file descriptor before executing on Linux to avoid ETXTBSY.
     let temp_path = tmp.into_temp_path();
     let reported_version = if verify_version_cmd {
-        let out = Command::new(&temp_path)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| {
-                format!("staged binary failed to execute ({})", temp_path.display())
-            })?;
+        // Retry briefly on transient Linux ETXTBSY (can happen if another thread in a
+        // multi-threaded process forked before `into_temp_path()` closed the write fd).
+        let mut attempt = 0u32;
+        let out = loop {
+            match Command::new(&temp_path)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(o) => break o,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 6 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("staged binary failed to execute ({})", temp_path.display())
+                    });
+                }
+            }
+        };
         if !out.status.success() {
             bail!(
                 "staged binary `--version` failed (exit {:?}): {}",
