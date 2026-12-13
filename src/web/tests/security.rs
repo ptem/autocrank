@@ -329,6 +329,42 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
             "external CDN asset leaked on {uri}"
         );
 
+        // 1b. Strict inline-script invariant: every <script> element must either load a local
+        // asset via src="..." with an empty body, carry type="application/json" data, or match
+        // CRANK_HANDOFF_SCRIPT verbatim.
+        let mut s_pos = 0usize;
+        while let Some(rel) = lower[s_pos..].find("<script") {
+            let start = s_pos + rel;
+            let after_name = lower.as_bytes().get(start + 7).copied();
+            if !matches!(after_name, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+                s_pos = start + 7;
+                continue;
+            }
+            let open_end = lower[start..]
+                .find('>')
+                .map(|o| start + o)
+                .unwrap_or_else(|| panic!("unclosed <script> tag on {uri}"));
+            let close_start = lower[open_end + 1..]
+                .find("</script>")
+                .map(|o| open_end + 1 + o)
+                .unwrap_or_else(|| panic!("missing </script> closing tag on {uri}"));
+            let close_end = close_start + "</script>".len();
+            let full_elem = &html[start..close_end];
+            let open_tag_lower = &lower[start..=open_end];
+            let inner = &html[open_end + 1..close_start];
+            let is_handoff = full_elem == crate::web::views::CRANK_HANDOFF_SCRIPT;
+            let is_local_src = open_tag_lower.contains("src=")
+                && inner.trim().is_empty()
+                && !open_tag_lower.contains("http://")
+                && !open_tag_lower.contains("https://");
+            let is_json_data = open_tag_lower.contains(r#"type="application/json""#);
+            assert!(
+                is_handoff || is_local_src || is_json_data,
+                "unexpected inline <script> on {uri}: {full_elem}"
+            );
+            s_pos = close_end;
+        }
+
         // 2. Valid inline nesting: no <p> inside <summary class="conv-summary">
         for seg in html.split(r#"class="conv-summary""#).skip(1) {
             let sum_inner = seg.split("</summary>").next().unwrap_or("");
@@ -1666,4 +1702,41 @@ async fn invalid_path_slugs_return_400_and_host_origin_referer_fail_closed() {
         .await
         .unwrap();
     assert_eq!(ok_443.status(), StatusCode::OK);
+}
+
+#[test]
+fn app_js_files_match_assets_dir_and_stay_offline() {
+    let js_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/js");
+    let mut on_disk = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(&js_dir).expect("read assets/js") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("js") {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("utf-8 js filename")
+                .to_string();
+            on_disk.insert(name);
+        }
+    }
+
+    let mut embedded = std::collections::BTreeSet::new();
+    for (name, src) in assets::APP_JS_FILES {
+        assert!(
+            embedded.insert((*name).to_string()),
+            "duplicate entry `{name}` in APP_JS_FILES"
+        );
+        let scrubbed = src
+            .to_ascii_lowercase()
+            .replace("http://www.w3.org/2000/svg", "");
+        assert!(
+            !scrubbed.contains("http://") && !scrubbed.contains("https://"),
+            "external URL leaked in assets/js/{name}"
+        );
+    }
+
+    assert_eq!(
+        on_disk, embedded,
+        "assets/js/ directory and APP_JS_FILES must stay in 1:1 parity"
+    );
 }
