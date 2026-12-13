@@ -53,7 +53,7 @@ pub(crate) async fn run_manuscript_command(
                 .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
             let abs = crate::workspace::safe_join(&td.dir, &path)?;
             let raw = std::fs::read_to_string(&abs)?;
-            let pre = run_manuscript_prechecks_for_path(&raw, &path, Some(td));
+            let pre = run_manuscript_prechecks_for_path(&raw, &path, Some(&ws), Some(td));
             for b in &pre.blockers {
                 println!("[BLOCKER:{}] {}", b.code, b.message);
             }

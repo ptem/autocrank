@@ -68,14 +68,14 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank source fetch [--from <dir>...] [--symlink]` | Re-download missing arXiv/URL sources, match missing local PDFs by SHA-256 from `--from` folders, and list any local PDFs still missing. |
 | `autocrank source attach <id> <file.pdf> [--symlink] [--force]` | Attach a local PDF to an existing source ID in `library/index.toml` (verifies SHA-256 unless `--force` is passed). |
 | `autocrank source attach-transcript <id> <file>` | Attach a UTF-8 Markdown or plain-text transcript (`<= 5 MB`) to an existing registered source under tracked `library/transcripts/<id>.md`. |
-| `autocrank source edit <id> [--citation "<text>"] [--kind <kind>] [--doi <doi>] [--url <url>] [--identifier <id>] [--note "<text>"] [--force]` | Edit bibliographic metadata on an existing library source without replacing blobs or provenance (changing `--citation` requires `--force` when citing cards already hold receipts). |
+| `autocrank source edit <id> [--citation "<text>"] [--kind <kind>] [--doi <doi>] [--url <url>] [--identifier <id>] [--note "<text>"] [--clear-flags] [--force]` | Edit bibliographic metadata on an existing library source without replacing blobs or provenance (changing `--citation` requires `--force` when citing cards already hold receipts; `--clear-flags` is human-only and dismisses soft import scan flags). |
 | `autocrank source list` | List all registered sources and excerpts. |
 
 ## Whole-manuscript verification
 
 | Command | What it does |
 | --- | --- |
-| `autocrank manuscript precheck <thread> <rel-path>` | Run zero-token checks on a standalone `.tex` or `.typ` draft (stubs, unresolved refs, leaked notes). |
+| `autocrank manuscript precheck <thread> <rel-path>` | Run zero-token checks on a standalone `.tex` or `.typ` draft (stubs, unresolved refs, leaked notes, leftover LLM artifacts, offline citation and imported-source hygiene). |
 | `autocrank manuscript verify <thread> <rel-path> [--driver <name>] [--model <m>] [--effort low\|medium\|high\|max] [--skip-prechecks]` | Audit a standalone manuscript with zero claim-card side context (`MUST_FIX` vs `IGNORABLE`) and log usage to `.ledger/runs/`. |
 | `autocrank manuscript status <thread> <rel-path>` | Show the content-hashed verification status for a manuscript. |
 

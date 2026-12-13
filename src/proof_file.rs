@@ -444,7 +444,7 @@ fn strip_typst_proof_wrapper(masked_proof: &str) -> String {
 // TeX masking, label extraction, proof pairing, and transitive macro closure
 // ============================================================================
 
-fn is_escaped_by_backslashes(bytes: &[u8], idx: usize) -> bool {
+pub(crate) fn is_escaped_by_backslashes(bytes: &[u8], idx: usize) -> bool {
     let mut backslashes = 0usize;
     let mut j = idx;
     while j > 0 && bytes[j - 1] == b'\\' {
@@ -579,7 +579,7 @@ fn skip_hws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn parse_tex_cs(masked: &str, bs_pos: usize) -> Option<(&str, usize)> {
+pub(crate) fn parse_tex_cs(masked: &str, bs_pos: usize) -> Option<(&str, usize)> {
     let bytes = masked.as_bytes();
     if bs_pos >= bytes.len() || bytes[bs_pos] != b'\\' {
         return None;
@@ -1533,7 +1533,7 @@ pub(crate) fn mask_typst_comments(src: &str) -> String {
 /// `\}`, `\$`, `\\`) with ASCII spaces while keeping `$` delimiters, `\n`, and byte offsets intact.
 /// Callers keep `masked` (not this mask) for identifier scanning so math-mode `#let` references
 /// such as `$QQ$` remain tracked.
-fn mask_typst_math_and_escapes(masked_bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn mask_typst_math_and_escapes(masked_bytes: &[u8]) -> Vec<u8> {
     let len = masked_bytes.len();
     let mut out = masked_bytes.to_vec();
     let mut i = 0usize;

@@ -1,0 +1,441 @@
+use super::citations::check_citations_and_sources;
+use super::{ManuscriptPrecheckFinding, ManuscriptPrecheckReport, manuscript_char_budget};
+use crate::library::detect_llm_chat_artifact_line;
+use crate::workspace::{ThreadData, Workspace};
+use std::collections::BTreeSet;
+
+fn strip_tex_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'%' {
+            let mut bs = 0usize;
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                bs += 1;
+                j -= 1;
+            }
+            if bs.is_multiple_of(2) {
+                return &line[..i];
+            }
+        }
+    }
+    line
+}
+
+/// Extract `\begin{document}...\end{document}` body for LaTeX files together with the 1-based
+/// file line number where the extracted slice begins.
+pub(super) fn extract_document_body_with_line_offset(raw: &str) -> (&str, usize) {
+    let mut body_start: Option<(usize, usize)> = None;
+    let mut offset = 0usize;
+    let mut line_no = 1usize;
+    for raw_line in raw.split_inclusive('\n') {
+        let code = strip_tex_comment(raw_line);
+        if body_start.is_none() {
+            if let Some(pos) = code.find("\\begin{document}") {
+                let start = offset + pos + "\\begin{document}".len();
+                if let Some(end_rel) =
+                    code[pos + "\\begin{document}".len()..].find("\\end{document}")
+                {
+                    return (&raw[start..start + end_rel], line_no);
+                }
+                body_start = Some((start, line_no));
+            }
+        } else if let Some((start, start_line)) = body_start
+            && let Some(pos) = code.find("\\end{document}")
+        {
+            return (&raw[start..offset + pos], start_line);
+        }
+        offset += raw_line.len();
+        if raw_line.ends_with('\n') {
+            line_no += 1;
+        }
+    }
+    if let Some((start, start_line)) = body_start {
+        return (&raw[start..], start_line);
+    }
+    (raw, 1)
+}
+
+/// Extract `\begin{document}...\end{document}` body for LaTeX files so the preamble
+/// is not mis-parsed as mathematical prose; ignores `%`-commented markers and stops at the
+/// first uncommented `\end{document}` (matching TeX semantics). Falls back to full content
+/// for Typst or fragments.
+pub fn extract_document_body(raw: &str) -> &str {
+    extract_document_body_with_line_offset(raw).0
+}
+
+/// Slice LaTeX source up to the first uncommented `\end{document}` (preserving preamble and byte offsets).
+pub(super) fn slice_before_end_document(raw: &str) -> &str {
+    let mut offset = 0usize;
+    for raw_line in raw.split_inclusive('\n') {
+        let code = strip_tex_comment(raw_line);
+        if let Some(pos) = code.find("\\end{document}") {
+            return &raw[..offset + pos];
+        }
+        offset += raw_line.len();
+    }
+    raw
+}
+
+/// Mask Typst `//...` line comments and nested `/*...*/` block comments with ASCII spaces
+/// while preserving newlines, `%` characters, and `"..."` string contents.
+fn strip_typst_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                let end_str = bytes[i] == b'"';
+                i += 1;
+                if end_str {
+                    break;
+                }
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] != b'\n' {
+                        out[i] = b' ';
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "only ASCII comment bytes are replaced with ASCII spaces"
+    )]
+    String::from_utf8(out).expect("strip_typst_comments preserves valid UTF-8")
+}
+
+/// Mask Typst comments and raw backtick blocks while keeping `"..."` string literals intact
+/// so `#bibliography("...")` paths can be extracted safely.
+pub(super) fn strip_typst_comments_and_raw(src: &str) -> String {
+    let stripped = strip_typst_comments(src);
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                let end = bytes[i] == b'"';
+                i += 1;
+                if end {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < len && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            for b in &mut out[i..i + ticks] {
+                *b = b' ';
+            }
+            i += ticks;
+            while i < len {
+                if bytes[i] == b'`' {
+                    let mut run = 0usize;
+                    while i + run < len && bytes[i + run] == b'`' {
+                        run += 1;
+                    }
+                    if run >= ticks {
+                        for b in &mut out[i..i + ticks] {
+                            *b = b' ';
+                        }
+                        i += ticks;
+                        break;
+                    }
+                }
+                if out[i] != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "only ASCII backtick/raw bytes are replaced with ASCII spaces"
+    )]
+    String::from_utf8(out).expect("strip_typst_comments_and_raw preserves valid UTF-8")
+}
+
+fn is_slug_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn contains_slug_token(line: &str, slug: &str) -> bool {
+    if slug.is_empty() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = line[offset..].find(slug) {
+        let start = offset + rel;
+        let end = start + slug.len();
+        let left_ok = start == 0 || !is_slug_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_slug_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+        while offset < line.len() && !line.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    false
+}
+
+fn extract_braced_args<'a>(line: &'a str, cmd: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(idx) = rest.find(cmd) {
+        let after = &rest[idx + cmd.len()..];
+        if let Some(end) = after.find('}') {
+            let arg = after[..end].trim();
+            if !arg.is_empty() {
+                out.push(arg);
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Deterministic zero-token audit of a standalone LaTeX manuscript before spending LLM referee tokens.
+#[cfg(test)]
+pub fn run_manuscript_prechecks(raw: &str) -> ManuscriptPrecheckReport {
+    run_manuscript_prechecks_for_path(raw, "notes/paper.tex", None, None)
+}
+
+/// Path- and workspace-aware manuscript prechecks: uses Typst comment syntax (`//`, `/* ... */`)
+/// for `.typ` files and TeX comment syntax (`%`) otherwise, scans full raw text for unmistakable
+/// LLM chat artifacts, checks offline citation keys and imported-paper soft flags, and scans
+/// word-bounded dead-end card slugs.
+pub fn run_manuscript_prechecks_for_path(
+    raw: &str,
+    rel_path: &str,
+    ws: Option<&Workspace>,
+    td: Option<&ThreadData>,
+) -> ManuscriptPrecheckReport {
+    let is_typst = rel_path.to_ascii_lowercase().ends_with(".typ");
+    let budget = manuscript_char_budget();
+    let (body, body_start_line) = if is_typst {
+        (raw, 1)
+    } else {
+        extract_document_body_with_line_offset(raw)
+    };
+    let body_chars = body.chars().count();
+    let mut report = ManuscriptPrecheckReport {
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+        body_chars,
+        char_budget: budget,
+    };
+
+    let non_ws = body.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws < 80 {
+        report.blockers.push(ManuscriptPrecheckFinding {
+            code: "empty_manuscript".into(),
+            message: format!("Manuscript body is too short ({non_ws} non-whitespace chars)."),
+        });
+    }
+    if body_chars > budget {
+        report.blockers.push(ManuscriptPrecheckFinding {
+            code: "oversized_manuscript".into(),
+            message: format!(
+                "Manuscript body is {body_chars} chars, exceeding the {budget}-char whole-doc budget. Split into self-contained parts instead of silently truncating."
+            ),
+        });
+    }
+
+    let trimmed_raw = raw.trim_start_matches('\u{feff}').trim_start();
+    if trimmed_raw.starts_with("+++\n") || trimmed_raw.starts_with("+++\r\n") {
+        report.blockers.push(ManuscriptPrecheckFinding {
+            code: "metadata_leak".into(),
+            message: "File starts with `+++` TOML claim frontmatter; strip internal card metadata before manuscript verification.".into(),
+        });
+    }
+
+    let mut seen_blockers: BTreeSet<String> = BTreeSet::new();
+
+    // Scan full raw file (preamble, body, post-\end{document}, and raw comments) for unmistakable LLM chat artifacts.
+    for (idx, line) in raw.lines().enumerate() {
+        if let Some(pat) = detect_llm_chat_artifact_line(line)
+            && seen_blockers.insert(format!("llm:{pat}"))
+        {
+            report.blockers.push(ManuscriptPrecheckFinding {
+                code: "llm_artifact".into(),
+                message: format!(
+                    "Line {}: leftover LLM chat artifact (`{pat}`); strip before submission.",
+                    idx + 1
+                ),
+            });
+        }
+    }
+
+    let leak_needles = [
+        ("autocrank-verdict", "leaked `autocrank-verdict` block"),
+        ("claim_hash", "leaked `claim_hash` metadata"),
+        ("routes.toml", "leaked `routes.toml` workspace reference"),
+        (".evidence/", "leaked `.evidence/` internal path"),
+    ];
+    let unfinished_needles = [
+        ("[GAP", "unfinished `[GAP...]` marker"),
+        ("TODO", "unfinished `TODO` marker"),
+        ("FIXME", "unfinished `FIXME` marker"),
+        ("TBD", "unfinished `TBD` marker"),
+        ("\\cite{?}", "unresolved `\\cite{?}` placeholder"),
+        ("\\ref{?}", "unresolved `\\ref{?}` placeholder"),
+        ("???", "unfinished `???` placeholder"),
+    ];
+    let body_placeholder_lower = [
+        ("[citation needed]", "unfinished `[citation needed]` marker"),
+        (
+            "[insert citation",
+            "unfinished `[insert citation...]` marker",
+        ),
+        ("[add citation", "unfinished `[add citation...]` marker"),
+    ];
+
+    let mut labels: BTreeSet<String> = BTreeSet::new();
+    let mut refs: Vec<(usize, String)> = Vec::new();
+    let dead_slugs: Vec<&str> = td
+        .map(|t| {
+            t.claims
+                .iter()
+                .filter(|(_, d)| d.frontmatter.kind == crate::model::CardKind::DeadEnd)
+                .map(|(cid, _)| cid.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen_dead: BTreeSet<&str> = BTreeSet::new();
+
+    let typst_stripped;
+    let scan_body = if is_typst {
+        typst_stripped = strip_typst_comments(body);
+        typst_stripped.as_str()
+    } else {
+        body
+    };
+
+    for (idx, line) in scan_body.lines().enumerate() {
+        let code_line = if is_typst {
+            line
+        } else {
+            strip_tex_comment(line)
+        };
+        let lno = body_start_line + idx;
+
+        for (needle, desc) in &leak_needles {
+            if code_line.contains(needle) && seen_blockers.insert(format!("leak:{needle}")) {
+                report.blockers.push(ManuscriptPrecheckFinding {
+                    code: "metadata_leak".into(),
+                    message: format!("Line {lno}: {desc}."),
+                });
+            }
+        }
+        for (needle, desc) in &unfinished_needles {
+            if code_line.contains(needle) && seen_blockers.insert(format!("unf:{needle}")) {
+                report.blockers.push(ManuscriptPrecheckFinding {
+                    code: "unfinished_marker".into(),
+                    message: format!("Line {lno}: {desc}."),
+                });
+            }
+        }
+        let code_lower = code_line.to_ascii_lowercase();
+        for (needle, desc) in &body_placeholder_lower {
+            if code_lower.contains(needle) && seen_blockers.insert(format!("unf:{needle}")) {
+                report.blockers.push(ManuscriptPrecheckFinding {
+                    code: "unfinished_marker".into(),
+                    message: format!("Line {lno}: {desc}."),
+                });
+            }
+        }
+
+        if !is_typst {
+            for lbl in extract_braced_args(code_line, "\\label{") {
+                labels.insert(lbl.to_string());
+            }
+            for cmd in ["\\ref{", "\\eqref{"] {
+                for r in extract_braced_args(code_line, cmd) {
+                    refs.push((lno, r.to_string()));
+                }
+            }
+        }
+
+        for slug in &dead_slugs {
+            if !seen_dead.contains(slug) && contains_slug_token(code_line, slug) {
+                seen_dead.insert(slug);
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "dead_end_ref".into(),
+                    message: format!(
+                        "Line {lno}: references dead-end card `{slug}`; confirm this pruned approach is not cited as a proved result."
+                    ),
+                });
+            }
+        }
+    }
+
+    let mut reported_refs = BTreeSet::new();
+    for (lno, r) in refs {
+        if !labels.contains(&r) && reported_refs.insert(r.clone()) {
+            report.warnings.push(ManuscriptPrecheckFinding {
+                code: "unresolved_ref".into(),
+                message: format!(
+                    "Line {lno}: `\\ref{{{r}}}` has no matching `\\label{{{r}}}` in this file (check if defined in an `\\input` file or misspelled)."
+                ),
+            });
+        }
+    }
+
+    check_citations_and_sources(raw, body, body_start_line, rel_path, ws, td, &mut report);
+
+    report
+}

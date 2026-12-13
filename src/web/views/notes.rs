@@ -147,7 +147,7 @@ fn render_manuscript_audit_block(
 ) -> String {
     let rel_path = format!("notes/{}", note.slug);
     let cur_hash = sha256_file(&td.dir.join(&rel_path));
-    let pre = run_manuscript_prechecks_for_path(&note.raw_text, &rel_path, Some(td));
+    let pre = run_manuscript_prechecks_for_path(&note.raw_text, &rel_path, Some(ws), Some(td));
     let mut status_html = String::new();
     if pre.has_blockers() {
         let blist: String = pre
@@ -164,7 +164,8 @@ fn render_manuscript_audit_block(
         status_html.push_str(&format!(
             r#"<div class="alert inline error" style="margin-bottom:8px"><strong>Pre-check blockers:</strong><ul style="margin:4px 0 0 16px;padding:0">{blist}</ul></div>"#
         ));
-    } else if !pre.warnings.is_empty() {
+    }
+    if !pre.warnings.is_empty() {
         let wlist: String = pre
             .warnings
             .iter()
