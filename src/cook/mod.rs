@@ -4410,6 +4410,31 @@ mod tests {
             .unwrap_err();
         assert!(format!("{fake_pdf_err:#}").contains("unbacked `local_pdf`"));
 
+        // 2b. Stripping existing `scan_flags` from a pre-existing source is blocked and reverted.
+        std::fs::write(
+            root.join("library/index.toml"),
+            "[sources.pre1]\ncitation = \"Preprint\"\nprovenance = \"unrefereed_preprint\"\nscan_flags = [\"prompt_injection: test\"]\n",
+        )
+        .unwrap();
+        git(&["add", "library/index.toml"]);
+        git(&["commit", "-m", "seed scan flag"]);
+        let flag_sha = git(&["rev-parse", "HEAD"]);
+        std::fs::write(
+            root.join("library/index.toml"),
+            "[sources.pre1]\ncitation = \"Preprint\"\nprovenance = \"unrefereed_preprint\"\n",
+        )
+        .unwrap();
+        let strip_flag_err = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &flag_sha))
+            .unwrap_err();
+        assert!(format!("{strip_flag_err:#}").contains("remove `scan_flags`"));
+        assert!(
+            std::fs::read_to_string(root.join("library/index.toml"))
+                .unwrap()
+                .contains("prompt_injection: test")
+        );
+        let base_sha = flag_sha;
+
         // 3. Minting `local_pdf` inside a newly created `threads/t1/sources.toml` is blocked.
         std::fs::write(
             root.join("threads/t1/sources.toml"),

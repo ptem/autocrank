@@ -1,4 +1,4 @@
-use super::apply_source_metadata_overrides;
+use super::{apply_source_metadata_overrides, print_source_scan_warnings};
 use crate::identifiers::{normalize_arxiv_id, normalize_doi};
 use crate::library::{
     ManualSourceOpts, PdfAddOptions, add_arxiv_source, add_doi_source,
@@ -73,6 +73,7 @@ async fn run_source_add_local_path(
                     entry.provenance.label(),
                     entry.citation
                 );
+                print_source_scan_warnings(&slug, &entry.scan_flags);
             }
         }
     } else if local_path
@@ -97,8 +98,12 @@ async fn run_source_add_local_path(
             args.unrefereed,
         )?;
         for (slug, entry) in &rep.added {
+            let mut flags = entry.scan_flags.clone();
             if let Some(ref tr) = args.transcript {
                 attach_transcript(root, slug, tr)?;
+                if let Some(reloaded) = load_library(root).index.sources.get(slug) {
+                    flags = reloaded.scan_flags.clone();
+                }
             }
             println!(
                 "Added BibTeX source `{slug}` [{}, {}] — {}",
@@ -106,6 +111,7 @@ async fn run_source_add_local_path(
                 entry.provenance.label(),
                 entry.citation
             );
+            print_source_scan_warnings(slug, &flags);
         }
         for (key, reason) in &rep.skipped {
             println!("Skipped `{key}` ({reason})");
@@ -134,6 +140,7 @@ async fn run_source_add_local_path(
             entry.provenance.label(),
             entry.citation
         );
+        print_source_scan_warnings(&slug, &entry.scan_flags);
     }
     Ok(())
 }
@@ -170,6 +177,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 entry.provenance.label(),
                 entry.citation
             );
+            print_source_scan_warnings(&slug, &entry.scan_flags);
         } else if let Some(ref raw_doi) = args.doi {
             let (slug, mut entry) = add_doi_source(
                 root,
@@ -191,6 +199,9 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
             }
             if let Some(ref tr) = args.transcript {
                 attach_transcript(root, &slug, tr)?;
+                if let Some(reloaded) = load_library(root).index.sources.get(&slug).cloned() {
+                    entry = reloaded;
+                }
             }
             println!(
                 "Added DOI source `{slug}` [{}, {}] — {}",
@@ -198,6 +209,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 entry.provenance.label(),
                 entry.citation
             );
+            print_source_scan_warnings(&slug, &entry.scan_flags);
         } else {
             bail!(
                 "provide one or more targets (arXiv ID, DOI, `.bib`, `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, PDF path/URL) or pass `--citation \"...\"` / `--doi \"...\"`"
@@ -256,12 +268,16 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
             }
             if let Some(ref tr) = args.transcript {
                 attach_transcript(root, &slug, tr)?;
+                if let Some(reloaded) = load_library(root).index.sources.get(&slug).cloned() {
+                    entry = reloaded;
+                }
             }
             println!(
                 "Added arXiv source `{slug}` [{}] — {}",
                 entry.provenance.label(),
                 entry.citation
             );
+            print_source_scan_warnings(&slug, &entry.scan_flags);
         } else if let Some((grouped, label, loc)) = parse_grouped_ref_target(target) {
             let mut out = add_grouped_reference_excerpt(
                 root,
@@ -315,6 +331,9 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
             }
             if let Some(ref tr) = args.transcript {
                 attach_transcript(root, &slug, tr)?;
+                if let Some(reloaded) = load_library(root).index.sources.get(&slug).cloned() {
+                    entry = reloaded;
+                }
             }
             println!(
                 "Added DOI source `{slug}` [{}, {}] — {}",
@@ -322,6 +341,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 entry.provenance.label(),
                 entry.citation
             );
+            print_source_scan_warnings(&slug, &entry.scan_flags);
         } else if target.trim().starts_with("https://") || target.trim().starts_with("http://") {
             let (slug, entry) = add_url_pdf_with_options(
                 root,
@@ -346,6 +366,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 entry.provenance.label(),
                 entry.citation
             );
+            print_source_scan_warnings(&slug, &entry.scan_flags);
         } else {
             let (slug, entry) = add_local_pdf_with_options(
                 root,
@@ -370,6 +391,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 entry.provenance.label(),
                 entry.citation
             );
+            print_source_scan_warnings(&slug, &entry.scan_flags);
         }
     }
     Ok(())

@@ -4,6 +4,7 @@ mod library;
 mod notes;
 mod settings;
 mod shell;
+mod source_flags;
 mod stats;
 mod sync;
 mod workbench;

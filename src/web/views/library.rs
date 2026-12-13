@@ -380,19 +380,9 @@ fn render_library_tree(
             )
         };
 
-        let (src_tone, src_code) = if susp_ct > 0 {
-            ("err", format!("{susp_ct} SUSP"))
-        } else if todo_ct > 0 {
-            ("warn", format!("{ver_ct}/{ex_total} VER"))
-        } else if ex_total > 0 && src.provenance.is_caveat_source() {
-            ("warn", "CAVEAT".to_string())
-        } else if ex_total > 0 {
-            ("ok", String::new())
-        } else if src.provenance.is_tainted() {
-            ("warn", "0 EX".to_string())
-        } else {
-            ("mute", "0 EX".to_string())
-        };
+        let (src_tone, src_code) = super::source_flags::library_source_tree_status(
+            src, susp_ct, todo_ct, ver_ct, ex_total,
+        );
         let src_chip = render_status_chip(src_tone, &src_code, false);
         let blob_lbl = if src.tex_dir.is_some() {
             "TeX"
@@ -883,22 +873,7 @@ fn render_library_excerpt_partial(
     } else {
         String::new()
     };
-    let suspect_note = if is_suspect {
-        r#"<span class="meta-sep">|</span><span class="mono t-err">pauses frontier</span>"#
-    } else {
-        match eff_status {
-            crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
-                r#"<span class="meta-sep">|</span><span class="mono t-err">unreadable verification receipt</span>"#
-            }
-            crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
-                r#"<span class="meta-sep">|</span><span class="mono t-warn">modified after verify</span>"#
-            }
-            crate::library::EffectiveExcerptStatus::MissingReceipt => {
-                r#"<span class="meta-sep">|</span><span class="mono t-warn">missing verification receipt</span>"#
-            }
-            _ => "",
-        }
-    };
+    let suspect_note = super::source_flags::excerpt_header_status_note(is_suspect, eff_status);
     let pg_meta = ex_doc
         .frontmatter
         .display_locator()
@@ -920,6 +895,9 @@ fn render_library_excerpt_partial(
         })
         .unwrap_or_default();
 
+    let flag_note = src.map_or_else(String::new, |s| {
+        super::source_flags::render_source_scan_flags_inline(&s.scan_flags)
+    });
     let head_html = format!(
         r#"<div class="center-head lib-head lib-head-rule st-{tone}">
   <img class="lib-babel-head-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
@@ -932,6 +910,7 @@ fn render_library_excerpt_partial(
       <span{method_title}>{ex_chip}</span>
       {pg_meta}{signed_by_meta}{suspect_note}
     </div>
+    {flag_note}
   </div>
   <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0">{copy_btn}{edit_meta_btn}{suspect_btn}{verify_btn}</div>
 </div>
@@ -1041,16 +1020,13 @@ fn render_library_source_partial(
         .excerpts
         .get(sid)
         .is_some_and(|m| m.values().any(|d| d.frontmatter.suspect));
-    let src_head_tone = if src_has_suspect {
-        "err"
-    } else if unverified_count > 0
-        || src.provenance.is_caveat_source()
-        || (ex_total == 0 && src.provenance.is_tainted())
-    {
-        "warn"
-    } else {
-        "ok"
-    };
+    let src_head_tone = super::source_flags::library_source_head_tone(
+        src,
+        src_has_suspect,
+        unverified_count,
+        ex_total,
+    );
+    let flag_note = super::source_flags::render_source_scan_flags_inline(&src.scan_flags);
     let head_html = format!(
         r#"<div class="center-head lib-head lib-head-rule st-{src_head_tone}">
   <img class="lib-babel-head-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
@@ -1061,6 +1037,7 @@ fn render_library_source_partial(
     </div>
     <h1>{cit}</h1>
     <div class="small muted" style="margin-top:2px">{note}</div>
+    {flag_note}
   </div>
   {head_actions}
 </div>

@@ -247,6 +247,32 @@ pub(crate) fn run_check_command(
                 .is_none_or(|tf| adv.card.starts_with(&format!("{tf}/")))
         })
         .collect();
+    let thread_cited_sources: Option<std::collections::BTreeSet<&str>> =
+        thread.as_deref().map(|tf| {
+            let mut sids = std::collections::BTreeSet::new();
+            if let Some(td) = ws.threads.get(tf) {
+                for card in td.claims.values() {
+                    for raw_src in &card.frontmatter.sources {
+                        sids.insert(crate::library::parse_source_ref(raw_src).0);
+                    }
+                    if let Some(ref ae) = card.frontmatter.audited_excerpt {
+                        sids.insert(crate::library::parse_source_ref(ae).0);
+                    }
+                }
+            }
+            sids
+        });
+    let mut source_flag_warnings: Vec<String> = Vec::new();
+    for (sid, src) in &ws.library.index.sources {
+        if let Some(ref cited) = thread_cited_sources
+            && !cited.contains(sid.as_str())
+        {
+            continue;
+        }
+        for flag in &src.scan_flags {
+            source_flag_warnings.push(format!("library/{sid}: {flag}"));
+        }
+    }
     for w in &katex_warnings {
         eprintln!("[WARN] {w}");
     }
@@ -258,6 +284,9 @@ pub(crate) fn run_check_command(
     }
     for adv in &lean_advisories {
         eprintln!("[WARN] {}: [{}] {}", adv.card, adv.code, adv.message);
+    }
+    for w in &source_flag_warnings {
+        eprintln!("[WARN] {w}");
     }
 
     if total_errors > 0 {
@@ -272,7 +301,8 @@ pub(crate) fn run_check_command(
     let total_warnings = katex_warnings.len()
         + heading_warnings.len()
         + stale_warnings.len()
-        + lean_advisories.len();
+        + lean_advisories.len()
+        + source_flag_warnings.len();
     if total_warnings > 0 {
         println!(
             "OK: all threads, schemas, references, and DAG checks passed ({total_warnings} warning(s))."

@@ -101,12 +101,7 @@ fn format_bibtex_import_response(
                     format!(" ({} skipped)", rep.skipped.len())
                 };
                 let msg = format!("Imported {} BibTeX source(s){skip_part}", rep.added.len());
-                let url = append_thread_param(
-                    &format!("/library/{first_slug}?msg={}", percent_encode_query(&msg)),
-                    t_opt,
-                    root,
-                );
-                Redirect::to(&url).into_response()
+                redirect_added(first_slug, &percent_encode_query(&msg), false, t_opt, root)
             } else {
                 let reason = rep
                     .skipped
@@ -118,27 +113,6 @@ fn format_bibtex_import_response(
         }
         Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
     }
-}
-
-fn looks_like_bibtex(raw: &str) -> bool {
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    for line in stripped.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('%') {
-            continue;
-        }
-        let Some(rest) = t.strip_prefix('@') else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        let ident_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-        if ident_len == 0 {
-            return false;
-        }
-        let after = rest[ident_len..].trim_start();
-        return after.starts_with('{') || after.starts_with('(');
-    }
-    false
 }
 
 pub async fn library_index_handler(
@@ -346,6 +320,21 @@ pub async fn library_pdf_handler(
     Ok(serve_pdf_file(&path, &headers, true))
 }
 
+fn redirect_added(
+    slug: &str,
+    msg_q: &str,
+    flagged: bool,
+    t: Option<&str>,
+    root: &std::path::Path,
+) -> Response {
+    let base = if flagged {
+        format!("/library/{slug}")
+    } else {
+        format!("/library/{slug}?msg={msg_q}")
+    };
+    Redirect::to(&append_thread_param(&base, t, root)).into_response()
+}
+
 async fn handle_quick_source_target(
     root: &std::path::Path,
     raw_target: &str,
@@ -359,12 +348,12 @@ async fn handle_quick_source_target(
             root,
         );
     }
-    if looks_like_bibtex(target) {
+    if crate::bibtex::looks_like_bibtex(target) {
         return format_bibtex_import_response(root, target, false, t_opt);
     }
     if let Some(aid) = crate::identifiers::normalize_arxiv_id(target) {
         return match add_arxiv_source(root, &aid, None).await {
-            Ok((slug, _)) => {
+            Ok((slug, src)) => {
                 if let Some(d) = crate::identifiers::normalize_doi(target) {
                     match crate::library::load_library_index_strict(root) {
                         Ok(mut idx) => {
@@ -378,12 +367,13 @@ async fn handle_quick_source_target(
                         Err(e) => return redirect_lib_err_t(&e.to_string(), t_opt, root),
                     }
                 }
-                let url = append_thread_param(
-                    &format!("/library/{slug}?msg=Added%20arXiv%20source"),
+                redirect_added(
+                    &slug,
+                    "Added%20arXiv%20source",
+                    !src.scan_flags.is_empty(),
                     t_opt,
                     root,
-                );
-                Redirect::to(&url).into_response()
+                )
             }
             Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
         };
@@ -418,27 +408,25 @@ async fn handle_quick_source_target(
     }
     if crate::identifiers::normalize_doi(target).is_some() {
         return match add_doi_source(root, target, None, None, None, false).await {
-            Ok((slug, _)) => {
-                let url = append_thread_param(
-                    &format!("/library/{slug}?msg=Added%20DOI%20source"),
-                    t_opt,
-                    root,
-                );
-                Redirect::to(&url).into_response()
-            }
+            Ok((slug, src)) => redirect_added(
+                &slug,
+                "Added%20DOI%20source",
+                !src.scan_flags.is_empty(),
+                t_opt,
+                root,
+            ),
             Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
         };
     }
     if target.starts_with("https://") || target.starts_with("http://") {
         return match add_url_pdf(root, target, None, None).await {
-            Ok((slug, _)) => {
-                let url = append_thread_param(
-                    &format!("/library/{slug}?msg=Added%20PDF%20source"),
-                    t_opt,
-                    root,
-                );
-                Redirect::to(&url).into_response()
-            }
+            Ok((slug, src)) => redirect_added(
+                &slug,
+                "Added%20PDF%20source",
+                !src.scan_flags.is_empty(),
+                t_opt,
+                root,
+            ),
             Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
         };
     }

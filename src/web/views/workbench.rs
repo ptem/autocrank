@@ -2440,6 +2440,7 @@ fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
                 let ex_rendered = render_markdown_in_workspace(&ex_doc.body, ctx.ws, &ctx.td.slug);
                 let src_entry = ctx.ws.library.index.sources.get(sid);
                 let src_cit = src_entry.map_or(sid, |s| s.citation.as_str());
+                let flag_note = super::source_flags::source_scan_flags_for(ctx.ws, sid);
                 let loc_suffix = ex_doc
                     .frontmatter
                     .display_locator()
@@ -2463,6 +2464,7 @@ fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{st}</span>
   </div>
   <div class="small muted">{cit}{loc_suffix}</div>
+  {flag_note}
   <details class="rr-subform">
     <summary class="small">Read excerpt inline</summary>
     <div class="excerpt-inline">{ex_rendered}
@@ -2503,13 +2505,14 @@ fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
             } else {
                 format!(r#"<div class="premise-foot">{unlink}</div>"#)
             };
-            let href = match resolved {
+            let (href, flag_note) = match resolved {
                 crate::workspace::ResolvedSource::ThreadLocal(_) => {
-                    format!("/t/{}/ledger", ctx.slug)
+                    (format!("/t/{}/ledger", ctx.slug), String::new())
                 }
-                crate::workspace::ResolvedSource::Library(_) => {
-                    format!("/library/{}{lib_t_q}", escape_html(sid))
-                }
+                crate::workspace::ResolvedSource::Library(s) => (
+                    format!("/library/{}{lib_t_q}", escape_html(sid)),
+                    super::source_flags::render_source_scan_flags_inline(&s.scan_flags),
+                ),
             };
             sources_html.push_str(&format!(
                 r#"<div class="premise-item">
@@ -2517,7 +2520,7 @@ fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
     <a href="{href}">{cit}</a>
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{prov}</span>
   </div>
-  {foot}
+  {flag_note}{foot}
 </div>"#,
                 cit = escape_html(resolved.citation()),
                 prov = resolved.provenance().label(),
@@ -2771,8 +2774,9 @@ fn render_audited_excerpt_section(ctx: &ClaimPaneCtx<'_>) -> String {
     });
     let lib_t_q = ctx.lib_thread_query();
     let inner = if let Some((ex_slug, ex_doc)) = resolved_ex {
+        let flag_note = super::source_flags::source_scan_flags_for(ctx.ws, ae_sid);
         format!(
-            r#"<div class="premise-item"><div class="link-row"><a href="/library/{s}/e/{e}{lib_t_q}">{t}</a><span class="small muted"><code>{s}#{e}</code></span></div></div>"#,
+            r#"<div class="premise-item"><div class="link-row"><a href="/library/{s}/e/{e}{lib_t_q}">{t}</a><span class="small muted"><code>{s}#{e}</code></span></div>{flag_note}</div>"#,
             s = escape_html(ae_sid),
             e = escape_html(ex_slug),
             t = escape_html(&ex_doc.frontmatter.title),

@@ -482,6 +482,28 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Quick syntactic check for whether a pasted snippet starts with a BibTeX `@type{` / `@type(` entry.
+pub fn looks_like_bibtex(raw: &str) -> bool {
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    for line in stripped.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('%') {
+            continue;
+        }
+        let Some(rest) = t.strip_prefix('@') else {
+            return false;
+        };
+        let rest = rest.trim_start();
+        let ident_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        if ident_len == 0 {
+            return false;
+        }
+        let after = rest[ident_len..].trim_start();
+        return after.starts_with('{') || after.starts_with('(');
+    }
+    false
+}
+
 /// Parse one or more BibTeX entries from a `.bib` file or pasted snippet.
 pub fn parse_bibtex(input: &str) -> Result<Vec<BibEntry>> {
     let norm = input
@@ -494,6 +516,100 @@ pub fn parse_bibtex(input: &str) -> Result<Vec<BibEntry>> {
         bail!("no BibTeX entries found (expected `@article{{...}}`, `@book{{...}}`, etc.)");
     }
     Ok(entries)
+}
+
+/// Resilient, lightweight BibTeX citation-key extractor for offline manuscript prechecks.
+/// Skips `%` comments and `@comment`/`@preamble`/`@string` directives, avoids field-map
+/// allocations, imposes no 2,000-entry cap, and recovers past single-entry syntax quirks.
+pub(crate) fn extract_bibtex_cite_keys(input: &str) -> Vec<String> {
+    let src = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut keys = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'%' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let type_start = i;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+        {
+            i += 1;
+        }
+        if i == type_start {
+            continue;
+        }
+        let etype = &src[type_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || (bytes[i] != b'{' && bytes[i] != b'(') {
+            continue;
+        }
+        let open = bytes[i];
+        let close = if open == b'{' { b'}' } else { b')' };
+        i += 1;
+
+        let is_meta = etype.eq_ignore_ascii_case("comment")
+            || etype.eq_ignore_ascii_case("preamble")
+            || etype.eq_ignore_ascii_case("string");
+        if !is_meta {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let key_start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b','
+                && bytes[i] != close
+                && bytes[i] != b'{'
+                && bytes[i] != b'}'
+            {
+                i += 1;
+            }
+            let key = src[key_start..i].trim();
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if !key.is_empty() && i < len && (bytes[i] == b',' || bytes[i] == close) {
+                keys.push(key.to_string());
+            }
+        }
+
+        // Skip balanced entry body so nested `@` inside field values (e.g. emails) are ignored.
+        let mut depth = 1usize;
+        let mut in_quotes = false;
+        while i < len && depth > 0 {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == b'"' && depth == 1 {
+                in_quotes = !in_quotes;
+            } else if !in_quotes {
+                if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    keys
 }
 
 fn is_top_level_braced(s: &str) -> bool {

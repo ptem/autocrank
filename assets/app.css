@@ -1322,6 +1322,19 @@ a.chip-hairline:hover {
 }
 .premise-item:first-of-type { border-top: 0; padding-top: 0; }
 
+.source-scan-note {
+  margin-top: 5px;
+  padding: 4px 8px;
+  border-left: 2px solid var(--warning);
+  background: var(--bg);
+  color: var(--fg);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.source-scan-note .rr-status-inline {
+  margin-right: 6px;
+}
+
 .excerpt-inline {
   margin-top: 6px;
   padding: 8px 10px;

@@ -1,3 +1,7 @@
+use super::scan::{
+    dir_has_tex_files, scan_source_artifacts, scan_source_artifacts_sync_preserving_pdf,
+    try_extract_pdf_pages,
+};
 use super::{
     MAX_BIBTEX_FETCH_BYTES, MAX_TRANSCRIPT_BYTES, has_pdf_magic, is_kerodon_source, is_kerodon_url,
     is_mathlib_docs_url, is_mathlib_source, is_stacks_source, is_stacks_url, load_library,
@@ -644,7 +648,7 @@ pub async fn add_arxiv_source(
         SourceProvenance::AbstractOnly
     };
 
-    let entry = LibrarySource {
+    let mut entry = LibrarySource {
         citation,
         provenance,
         kind: Some(SourceKind::Arxiv),
@@ -666,80 +670,13 @@ pub async fn add_arxiv_source(
         text_cache,
         transcript: None,
         sha256,
+        scan_flags: Vec::new(),
     };
+    entry.scan_flags = scan_source_artifacts(root, &slug, &entry, None).await;
 
     index.sources.insert(slug.clone(), entry.clone());
     save_library_index(root, &index)?;
     Ok((slug, entry))
-}
-
-fn dir_has_tex_files_depth(dir: &Path, depth: usize) -> bool {
-    if depth > 6 {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    for e in entries.filter_map(|x| x.ok()) {
-        let Ok(ft) = e.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let p = e.path();
-        if ft.is_dir() {
-            if dir_has_tex_files_depth(&p, depth + 1) {
-                return true;
-            }
-        } else if p
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("tex"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub(super) fn dir_has_tex_files(dir: &Path) -> bool {
-    dir_has_tex_files_depth(dir, 0)
-}
-
-/// Extract page-indexed text using `pdftotext` if installed. Returns relative cache path only if
-/// the PDF actually has a usable text layer (not an image-only scan).
-async fn try_extract_pdf_pages(lib_dir: &Path, slug: &str, pdf_path: &Path) -> Option<String> {
-    if !is_valid_slug(slug) {
-        return None;
-    }
-    let out = Command::new("pdftotext")
-        .args([pdf_path.to_str()?, "-"])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
-    if non_ws < 120 {
-        // Likely scanned / image-only PDF
-        return None;
-    }
-    let cache_dir = lib_dir.join("cache");
-    fs::create_dir_all(&cache_dir).ok()?;
-    let rel = format!("cache/{slug}.pages.txt");
-    let dest = safe_join_strict_child(&cache_dir, &format!("{slug}.pages.txt")).ok()?;
-    let mut formatted = String::new();
-    for (idx, page) in text.split('\x0c').enumerate() {
-        if page.trim().is_empty() {
-            continue;
-        }
-        formatted.push_str(&format!("=== PAGE {} ===\n{}\n", idx + 1, page.trim()));
-    }
-    fs::write(dest, formatted).ok()?;
-    Some(rel)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -896,7 +833,9 @@ pub async fn add_local_pdf_with_options(
         text_cache,
         transcript: None,
         sha256: Some(sha),
+        scan_flags: Vec::new(),
     };
+    entry.scan_flags = scan_source_artifacts(root, &slug, &entry, Some(&bytes)).await;
 
     index.sources.insert(slug.clone(), entry.clone());
     save_library_index(root, &index)?;
@@ -1071,7 +1010,9 @@ pub(super) async fn persist_url_pdf_bytes(
         text_cache,
         transcript: None,
         sha256: Some(sha),
+        scan_flags: Vec::new(),
     };
+    entry.scan_flags = scan_source_artifacts(root, slug, &entry, Some(bytes)).await;
 
     index.sources.insert(slug.to_string(), entry.clone());
     save_library_index(root, index)?;
@@ -1244,6 +1185,7 @@ pub async fn attach_local_pdf(
         } else if text_cache.is_some() {
             updated.text_cache = text_cache;
         }
+        updated.scan_flags = scan_source_artifacts(root, source_id, &updated, Some(&bytes)).await;
         index.sources.insert(source_id.to_string(), updated.clone());
         save_library_index(root, &index)?;
     }
@@ -1456,6 +1398,7 @@ pub fn add_reference_source(
         text_cache: None,
         transcript: None,
         sha256: None,
+        scan_flags: Vec::new(),
     };
 
     index.sources.insert(slug.clone(), entry.clone());
@@ -1578,6 +1521,7 @@ pub fn import_bibtex_str(
             text_cache: None,
             transcript: None,
             sha256: None,
+            scan_flags: Vec::new(),
         };
         index.sources.insert(desired_slug.clone(), entry.clone());
         report.added.push((desired_slug, entry));
@@ -1707,6 +1651,7 @@ pub async fn add_doi_source(
                 text_cache: None,
                 transcript: None,
                 sha256: None,
+                scan_flags: Vec::new(),
             };
             fs::create_dir_all(root.join("library").join("excerpts"))?;
             index.sources.insert(slug.clone(), entry.clone());
@@ -1922,6 +1867,7 @@ pub fn add_grouped_reference_excerpt(
             text_cache: None,
             transcript: None,
             sha256: None,
+            scan_flags: Vec::new(),
         };
         index.sources.insert(slug.clone(), entry.clone());
         save_library_index(root, &index)?;
@@ -1957,6 +1903,7 @@ pub fn add_grouped_reference_excerpt(
             text_cache: None,
             transcript: None,
             sha256: None,
+            scan_flags: Vec::new(),
         };
         index
             .sources
@@ -2051,6 +1998,7 @@ pub fn attach_transcript(root: &Path, source_id: &str, src_path: &Path) -> Resul
         crate::workspace::atomic_write_bytes(&dest, text.replace("\r\n", "\n").as_bytes())?;
     }
     entry.transcript = Some(tr_rel);
+    entry.scan_flags = scan_source_artifacts_sync_preserving_pdf(root, source_id, entry);
     save_library_index(root, &index)?;
     Ok(dest)
 }

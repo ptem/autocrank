@@ -4,10 +4,10 @@ use crate::cli::resolve_root;
 use crate::frontier::source_citation_blast_radius;
 use crate::library::{
     CreateExcerptOpts, EditSourceOpts, attach_local_pdf, attach_transcript,
-    check_human_excerpt_verify_gate, check_human_only_gate, create_excerpt_with_meta,
-    edit_library_source, hydrate_local_pdfs_from_paths, hydrate_remote_sources, load_library,
-    render_pdf_pages, search_library_detailed, set_excerpt_status, set_excerpt_suspect_with_reason,
-    verify_all_source_excerpts,
+    check_human_excerpt_verify_gate, check_human_only_gate, clear_source_scan_flags,
+    create_excerpt_with_meta, edit_library_source, hydrate_local_pdfs_from_paths,
+    hydrate_remote_sources, load_library, render_pdf_pages, search_library_detailed,
+    set_excerpt_status, set_excerpt_suspect_with_reason, verify_all_source_excerpts,
 };
 use crate::model::{ExcerptDoc, ExcerptStatus, LibrarySource, SourceKind};
 use crate::workspace::Workspace;
@@ -182,6 +182,9 @@ pub(crate) enum SourceAction {
         /// Confirm changing `citation` even when citing cards already hold current receipts
         #[arg(long)]
         force: bool,
+        /// Dismiss soft import scan flags on this source (human-only interactive TTY)
+        #[arg(long)]
+        clear_flags: bool,
     },
     /// List registered library sources and excerpts
     List,
@@ -304,6 +307,12 @@ fn run_source_verify_excerpt(
     Ok(())
 }
 
+pub(super) fn print_source_scan_warnings(slug: &str, flags: &[String]) {
+    for flag in flags {
+        eprintln!("[WARN] library/{slug}: {flag}");
+    }
+}
+
 struct SourceEditArgs {
     id: String,
     citation: Option<String>,
@@ -313,6 +322,7 @@ struct SourceEditArgs {
     identifier: Option<String>,
     note: Option<String>,
     force: bool,
+    clear_flags: bool,
 }
 
 fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
@@ -325,16 +335,17 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
         identifier,
         note,
         force,
+        clear_flags,
     } = args;
-    if citation.is_none()
-        && kind.is_none()
-        && doi.is_none()
-        && url.is_none()
-        && identifier.is_none()
-        && note.is_none()
-    {
+    let has_meta_edits = citation.is_some()
+        || kind.is_some()
+        || doi.is_some()
+        || url.is_some()
+        || identifier.is_some()
+        || note.is_some();
+    if !has_meta_edits && !clear_flags {
         bail!(
-            "no metadata fields specified; pass at least one of --citation, --kind, --doi, --url, --identifier, --note"
+            "no metadata fields specified; pass at least one of --citation, --kind, --doi, --url, --identifier, --note, --clear-flags"
         );
     }
     let parsed_kind = match kind.as_deref() {
@@ -364,27 +375,37 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
             }
         }
     }
-    let (updated, citation_changed) = edit_library_source(
-        root,
-        &id,
-        &EditSourceOpts {
-            citation: citation.as_deref(),
-            kind: parsed_kind,
-            doi: doi.as_deref(),
-            url: url.as_deref(),
-            identifier: identifier.as_deref(),
-            ref_note: note.as_deref(),
-        },
-    )?;
-    println!(
-        "Updated `{id}` [{}] — {}",
-        updated.provenance.label(),
-        updated.citation
-    );
-    if citation_changed && let Some((direct, total)) = blast_note {
-        eprintln!(
-            "[note] `citation` changed on `{id}`; {total} citing card(s) ({direct} direct) will recompute Merkle hashes."
+    if has_meta_edits {
+        let (updated, citation_changed) = edit_library_source(
+            root,
+            &id,
+            &EditSourceOpts {
+                citation: citation.as_deref(),
+                kind: parsed_kind,
+                doi: doi.as_deref(),
+                url: url.as_deref(),
+                identifier: identifier.as_deref(),
+                ref_note: note.as_deref(),
+            },
+        )?;
+        println!(
+            "Updated `{id}` [{}] — {}",
+            updated.provenance.label(),
+            updated.citation
         );
+        if citation_changed && let Some((direct, total)) = blast_note {
+            eprintln!(
+                "[note] `citation` changed on `{id}`; {total} citing card(s) ({direct} direct) will recompute Merkle hashes."
+            );
+        }
+    }
+    if clear_flags {
+        let cleared = clear_source_scan_flags(root, &id)?;
+        if cleared > 0 {
+            println!("Cleared {cleared} import scan flag(s) on `{id}`.");
+        } else {
+            println!("No import scan flags to clear on `{id}`.");
+        }
     }
     Ok(())
 }
@@ -612,11 +633,15 @@ pub(crate) async fn run_source_command(
                 updated.provenance.label(),
                 path.display()
             );
+            print_source_scan_warnings(&id, &updated.scan_flags);
         }
         SourceAction::AttachTranscript { id, path } => {
             let root = resolve_root(cli_root)?;
             let dest = attach_transcript(&root, &id, &path)?;
             println!("Attached transcript for `{id}` at {}", dest.display());
+            if let Some(src) = load_library(&root).index.sources.get(&id) {
+                print_source_scan_warnings(&id, &src.scan_flags);
+            }
         }
         SourceAction::Edit {
             id,
@@ -627,7 +652,15 @@ pub(crate) async fn run_source_command(
             identifier,
             note,
             force,
+            clear_flags,
         } => {
+            if clear_flags {
+                check_human_only_gate(
+                    "source edit --clear-flags",
+                    std::io::stdin().is_terminal(),
+                    |k| std::env::var(k).ok(),
+                )?;
+            }
             let root = resolve_root(cli_root)?;
             run_source_edit(
                 &root,
@@ -640,6 +673,7 @@ pub(crate) async fn run_source_command(
                     identifier,
                     note,
                     force,
+                    clear_flags,
                 },
             )?;
         }
@@ -651,12 +685,18 @@ pub(crate) async fn run_source_command(
             } else {
                 for (slug, src) in &lib.index.sources {
                     let ex_count = lib.excerpts.get(slug).map_or(0, |m| m.len());
+                    let flag_suffix = if src.scan_flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [{} flag(s)]", src.scan_flags.len())
+                    };
                     println!(
-                        "  {:<26} {:<20} ({} excerpt(s))  {}",
+                        "  {:<26} {:<20} ({} excerpt(s))  {}{}",
                         slug,
                         src.provenance.label(),
                         ex_count,
-                        src.citation
+                        src.citation,
+                        flag_suffix
                     );
                 }
             }
@@ -745,6 +785,7 @@ mod tests {
                 identifier: None,
                 note: None,
                 force: false,
+                clear_flags: false,
             },
         )
         .unwrap_err();
@@ -766,6 +807,7 @@ mod tests {
                 identifier: None,
                 note: None,
                 force: false,
+                clear_flags: false,
             },
         )
         .unwrap_err();
@@ -783,6 +825,7 @@ mod tests {
                 identifier: Some("GTM 52".into()),
                 note: Some("Standard edition".into()),
                 force: false,
+                clear_flags: false,
             },
         )
         .unwrap();
@@ -850,6 +893,7 @@ mod tests {
                 identifier: None,
                 note: None,
                 force: false,
+                clear_flags: false,
             },
         )
         .unwrap_err();
@@ -867,6 +911,7 @@ mod tests {
                 identifier: None,
                 note: None,
                 force: true,
+                clear_flags: false,
             },
         )
         .unwrap();

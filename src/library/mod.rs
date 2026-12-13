@@ -1,7 +1,10 @@
 mod ingest;
+mod pdf_scan;
+mod scan;
 mod search;
 
 pub use ingest::*;
+pub use scan::*;
 pub use search::*;
 
 use crate::merkle::{canonicalize_text, sha256_bytes};
@@ -747,43 +750,6 @@ pub fn resolve_local_pdf_blob(root: &Path, slug: &str, src: &LibrarySource) -> R
 
 pub(super) const MAX_BIBTEX_FETCH_BYTES: usize = 512 * 1024;
 pub const MAX_TRANSCRIPT_BYTES: usize = 5 * 1024 * 1024;
-
-/// Check ISO 32000-1 `%PDF-` magic header within the first 1024 bytes (tolerant of leading UTF-8 BOM).
-pub fn has_pdf_magic(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(1024)];
-    head.windows(5).any(|w| w == b"%PDF-")
-}
-
-pub(super) fn non_pdf_guidance_error(path: &Path) -> anyhow::Error {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(slugify)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "source-id".to_string());
-    let detail = match ext.as_str() {
-        "pptx" | "ppt" | "key" | "odp" | "docx" | "doc" | "odt" => format!(
-            "`{}` is not a PDF (`.{ext}`). Register the source first (`autocrank source add --kind notes --id {stem} --citation \"...\"`), then export/convert to PDF (`soffice --headless --convert-to pdf ...` -> `autocrank source attach {stem} <file.pdf>`) or save a Markdown transcript (`autocrank source attach-transcript {stem} <transcript.md>`).",
-            path.display()
-        ),
-        "png" | "jpg" | "jpeg" | "webp" | "heic" | "tif" | "tiff" | "mp4" | "mov" | "mkv"
-        | "webm" | "mp3" | "m4a" | "wav" => format!(
-            "`{}` is a media file (`.{ext}`), not a PDF. Register the source (`autocrank source add --kind notes --id {stem} --citation \"...\"`), transcribe key statements into a Markdown transcript (`autocrank source attach-transcript {stem} <transcript.md>`), and capture load-bearing theorems via `autocrank source add-excerpt`.",
-            path.display()
-        ),
-        _ => format!(
-            "`{}` is not a valid PDF (missing `%PDF-` header). For BibTeX files use `.bib`; for Markdown/text transcripts register a source (`autocrank source add --kind notes --citation \"...\"`) and run `autocrank source attach-transcript <id> {}`.",
-            path.display(),
-            path.display()
-        ),
-    };
-    anyhow!("{detail}")
-}
 
 fn is_four_char_tag(s: &str) -> bool {
     s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -2218,9 +2184,9 @@ pub fn verify_all_source_excerpts(root: &Path, source_id: &str) -> Result<(usize
 #[cfg(test)]
 mod tests {
     use super::ingest::{
-        dir_has_tex_files, extract_arxiv_citation, is_safe_public_https_url,
-        unpack_arxiv_eprint_safe,
+        extract_arxiv_citation, is_safe_public_https_url, unpack_arxiv_eprint_safe,
     };
+    use super::scan::dir_has_tex_files;
     use super::search::search_tex_dir;
     use super::*;
     use crate::identifiers::{normalize_arxiv_id, normalize_doi};
@@ -2473,6 +2439,7 @@ mod tests {
                 text_cache: None,
                 transcript: None,
                 sha256: None,
+                scan_flags: Vec::new(),
             },
         );
         save_library_index(dir.path(), &idx).unwrap();
@@ -2796,6 +2763,7 @@ mod tests {
             tex_dir: None,
             text_cache: None,
             ref_note: String::new(),
+            scan_flags: Vec::new(),
         };
         let stacks_src = mk_src("https://stacks.math.columbia.edu");
         let kerodon_src = mk_src("https://kerodon.net");
@@ -3157,6 +3125,7 @@ mod tests {
                 transcript: Some("transcripts/legacy-pdf.md".to_string()),
                 bibtex: None,
                 ref_note: "old note".to_string(),
+                scan_flags: Vec::new(),
             },
         );
         save_library_index(root, &idx).unwrap();
@@ -3608,6 +3577,7 @@ mod tests {
                 text_cache: None,
                 transcript: None,
                 sha256: None,
+                scan_flags: Vec::new(),
             };
             let hyd_err = hydrate_url_pdf(root, "bad-src", &src)
                 .await
@@ -3702,6 +3672,7 @@ mod tests {
             text_cache: Some("index.toml".into()),
             transcript: None,
             sha256: None,
+            scan_flags: Vec::new(),
         };
         assert!(
             hydrate_arxiv_source(root, "hostile", &hostile_arxiv)
@@ -4123,6 +4094,7 @@ Trailing note after fence.
                 text_cache: None,
                 transcript: None,
                 sha256: None,
+                scan_flags: Vec::new(),
             },
         );
         save_library_index(root, &idx).unwrap();
@@ -4282,6 +4254,7 @@ Trailing note after fence.
                 text_cache: None,
                 transcript: None,
                 sha256: None,
+                scan_flags: Vec::new(),
             },
         );
         save_library_index(root, &idx).unwrap();
