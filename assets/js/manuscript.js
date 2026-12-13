@@ -192,6 +192,7 @@
       if (centerEl) renderAutocrankMath(centerEl);
       if (rightEl) renderAutocrankMath(rightEl);
     }
+    if (texCtl) requestAnimationFrame(function () { texCtl.markOverfullDisplayMath(centerEl); });
 
     var newScroller = centerEl && centerEl.querySelector('[data-ms-panel="paper"] .ms-pane-scroll');
     if (newScroller && !focusProseId) newScroller.scrollTop = prevScroll;
@@ -987,4 +988,9 @@
 
   applyUiState();
   bindManuscriptEvents();
+  if (texCtl) {
+    window.addEventListener("load", function () { texCtl.markOverfullDisplayMath(shell); });
+    window.addEventListener("resize", function () { texCtl.markOverfullDisplayMath(shell); });
+    setTimeout(function () { texCtl.markOverfullDisplayMath(shell); }, 60);
+  }
 })();

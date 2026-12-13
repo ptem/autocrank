@@ -1,6 +1,6 @@
 use super::model::{
     BibStyle, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig, PaperFontSize, PaperManifest,
-    PaperPreset, ResolvedManuscriptFormat, ThmNumbering,
+    PaperMargins, PaperPreset, ResolvedManuscriptFormat, ThmNumbering,
 };
 use crate::model::ProjectConfig;
 use crate::workspace::{Workspace, atomic_write_bytes};
@@ -78,6 +78,9 @@ pub fn resolve_manuscript_format(
         }
         if let Some(fs) = norm.font_size {
             out.font_size = fs;
+        }
+        if let Some(m) = norm.margins {
+            out.margins = m;
         }
         if let Some(eq) = norm.eq_numbering {
             out.eq_numbering = eq;
@@ -295,6 +298,12 @@ fn render_tex_preamble(
     match fmt.preset {
         PaperPreset::Amsart => {
             lines.push(format!("\\documentclass[{fsize},{eq}]{{amsart}}"));
+            if fmt.margins != PaperMargins::Default {
+                lines.push(format!(
+                    "\\usepackage[margin={}]{{geometry}}",
+                    fmt.margins.as_str()
+                ));
+            }
             lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
             lines.push(
                 "\\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}".into(),
@@ -302,7 +311,11 @@ fn render_tex_preamble(
         }
         PaperPreset::Article => {
             lines.push(format!("\\documentclass[{fsize},{eq}]{{article}}"));
-            lines.push("\\usepackage[margin=1in]{geometry}".into());
+            let m = match fmt.margins {
+                PaperMargins::Default => "1in",
+                other => other.as_str(),
+            };
+            lines.push(format!("\\usepackage[margin={m}]{{geometry}}"));
             lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
             lines.push(
                 "\\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}".into(),
@@ -377,6 +390,13 @@ fn render_typst_preamble(manifest: &PaperManifest, fmt: &ResolvedManuscriptForma
     let mut lines: Vec<String> = Vec::new();
     let title_esc = manifest.title.replace('\\', "\\\\").replace('"', "\\\"");
     lines.push(format!("#set document(title: \"{title_esc}\")"));
+    let margin_str = match fmt.margins {
+        PaperMargins::Default => "1in",
+        other => other.as_str(),
+    };
+    lines.push(format!(
+        "#set page(paper: \"us-letter\", margin: {margin_str})"
+    ));
     lines.push(format!(
         "#set text(size: {})",
         match fmt.font_size {
@@ -400,15 +420,136 @@ fn render_typst_preamble(manifest: &PaperManifest, fmt: &ResolvedManuscriptForma
     lines.join("\n")
 }
 
+/// Resolved physical page geometry projected to screen CSS pixels while preserving the exact
+/// dimensionless `textwidth / font-size` measure of the compiled LaTeX/Typst document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageGeometry {
+    pub text_width_px: u32,
+    pub body_font_px: f64,
+    pub label: String,
+}
+
+fn parse_tex_length_pt(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    let end = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    if end == 0 {
+        return None;
+    }
+    let val: f64 = s[..end].parse().ok()?;
+    let unit = s[end..].trim().to_ascii_lowercase();
+    let mult = if unit.starts_with("in") {
+        72.0
+    } else if unit.starts_with("cm") {
+        72.0 / 2.54
+    } else if unit.starts_with("mm") {
+        72.0 / 25.4
+    } else if unit.starts_with("pt") {
+        1.0
+    } else {
+        return None;
+    };
+    Some(val * mult)
+}
+
+fn extract_preamble_length_pt(extra: &str, key: &str, comment_pfx: &str) -> Option<f64> {
+    let needle = format!("{key}=");
+    for line in extra.lines() {
+        let code = line.split(comment_pfx).next().unwrap_or(line);
+        if let Some(pos) = code.find(&needle) {
+            let after = &code[pos + needle.len()..];
+            let token_end = after
+                .find([',', ']', '}', ')', ' ', '\t'])
+                .unwrap_or(after.len());
+            if let Some(pt) = parse_tex_length_pt(&after[..token_end]) {
+                return Some(pt);
+            }
+        }
+    }
+    None
+}
+
+pub fn compute_page_geometry(
+    engine: ManuscriptEngine,
+    fmt: &ResolvedManuscriptFormat,
+) -> PageGeometry {
+    let pfx = engine.comment_prefix();
+    let active_extra: String = fmt
+        .extra_preamble
+        .lines()
+        .map(|l| l.split(pfx).next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower_extra = active_extra.to_ascii_lowercase();
+
+    let is_a4 = lower_extra.contains("a4paper") || lower_extra.contains("paper: \"a4\"");
+    let page_w_pt = if is_a4 { 595.28 } else { 612.0 };
+    let font_pt = match fmt.font_size {
+        PaperFontSize::Pt10 => 10.0,
+        PaperFontSize::Pt11 => 11.0,
+        PaperFontSize::Pt12 => 12.0,
+    };
+
+    let text_w_pt = if let Some(tw) = extract_preamble_length_pt(&active_extra, "textwidth", pfx) {
+        tw
+    } else if let Some(m) = extract_preamble_length_pt(&active_extra, "margin", pfx) {
+        page_w_pt - 2.0 * m
+    } else if lower_extra.contains("fullpage") {
+        page_w_pt - 144.0
+    } else {
+        match fmt.margins {
+            PaperMargins::In075 => page_w_pt - 108.0,
+            PaperMargins::In1 => page_w_pt - 144.0,
+            PaperMargins::In125 => page_w_pt - 180.0,
+            PaperMargins::Default => match engine {
+                ManuscriptEngine::Typst => page_w_pt - 144.0,
+                ManuscriptEngine::Tex => match fmt.preset {
+                    // Authentic amsart \calclayout textwidth is 360pt (5.0in).
+                    PaperPreset::Amsart => 360.0,
+                    PaperPreset::Article | PaperPreset::Custom => page_w_pt - 144.0,
+                },
+            },
+        }
+    };
+    let clamped_tw = text_w_pt.clamp(288.0, 540.0);
+    let margin_in = ((page_w_pt - clamped_tw) / 2.0).max(18.0) / 72.0;
+    let text_in = clamped_tw / 72.0;
+
+    // 1.4 px/pt (1.05x CSS 96dpi) preserves exact LaTeX textwidth/font-size em proportions.
+    const PX_PER_PT: f64 = 1.4;
+    let text_width_px = (clamped_tw * PX_PER_PT).round() as u32;
+    let body_font_px = ((font_pt * PX_PER_PT) * 10.0).round() / 10.0;
+
+    let class_lbl = match engine {
+        ManuscriptEngine::Typst => "typst",
+        ManuscriptEngine::Tex => fmt.preset.as_str(),
+    };
+    let paper_tag = if is_a4 { "A4" } else { "Letter" };
+    let label = format!(
+        "{class_lbl} · {} · {paper_tag} · {text_in:.1}in text ({margin_in:.2}in margins)",
+        fmt.font_size.as_str()
+    );
+
+    PageGeometry {
+        text_width_px,
+        body_font_px,
+        label,
+    }
+}
+
+pub struct FormatFormFields<'a> {
+    pub preset: &'a str,
+    pub font_size: &'a str,
+    pub margins: &'a str,
+    pub eq_numbering: &'a str,
+    pub thm_numbering: &'a str,
+    pub bib_style: &'a str,
+    pub extra_preamble: &'a str,
+}
+
 /// Parse optional form strings into a `ManuscriptFormatConfig` (treating `"inherit"` / `""` as `None`).
-pub fn parse_format_config_fields(
-    preset: &str,
-    font_size: &str,
-    eq_numbering: &str,
-    thm_numbering: &str,
-    bib_style: &str,
-    extra_preamble: &str,
-) -> Result<ManuscriptFormatConfig> {
+pub fn parse_format_config_fields(fields: FormatFormFields<'_>) -> Result<ManuscriptFormatConfig> {
     fn opt_str(raw: &str) -> Option<&str> {
         let t = raw.trim();
         if t.is_empty() || t.eq_ignore_ascii_case("inherit") {
@@ -417,40 +558,46 @@ pub fn parse_format_config_fields(
             Some(t)
         }
     }
-    let preset = match opt_str(preset) {
+    let preset = match opt_str(fields.preset) {
         None => None,
         Some(v) => Some(
             PaperPreset::parse(v).ok_or_else(|| anyhow::anyhow!("invalid paper preset `{v}`"))?,
         ),
     };
-    let font_size = match opt_str(font_size) {
+    let font_size = match opt_str(fields.font_size) {
         None => None,
         Some(v) => Some(
             PaperFontSize::parse(v).ok_or_else(|| anyhow::anyhow!("invalid font size `{v}`"))?,
         ),
     };
-    let eq_numbering = match opt_str(eq_numbering) {
+    let margins = match opt_str(fields.margins) {
+        None => None,
+        Some(v) => Some(
+            PaperMargins::parse(v).ok_or_else(|| anyhow::anyhow!("invalid paper margins `{v}`"))?,
+        ),
+    };
+    let eq_numbering = match opt_str(fields.eq_numbering) {
         None => None,
         Some(v) => Some(
             EqNumbering::parse(v)
                 .ok_or_else(|| anyhow::anyhow!("invalid equation numbering `{v}`"))?,
         ),
     };
-    let thm_numbering = match opt_str(thm_numbering) {
+    let thm_numbering = match opt_str(fields.thm_numbering) {
         None => None,
         Some(v) => Some(
             ThmNumbering::parse(v)
                 .ok_or_else(|| anyhow::anyhow!("invalid theorem numbering `{v}`"))?,
         ),
     };
-    let bib_style = match opt_str(bib_style) {
+    let bib_style = match opt_str(fields.bib_style) {
         None => None,
         Some(v) => Some(
             BibStyle::parse(v)
                 .ok_or_else(|| anyhow::anyhow!("invalid bibliography style `{v}`"))?,
         ),
     };
-    let extra_clean = extra_preamble.replace("\r\n", "\n");
+    let extra_clean = fields.extra_preamble.replace("\r\n", "\n");
     let extra_preamble = if extra_clean.trim().is_empty() {
         None
     } else {
@@ -459,6 +606,7 @@ pub fn parse_format_config_fields(
     Ok(ManuscriptFormatConfig {
         preset,
         font_size,
+        margins,
         eq_numbering,
         thm_numbering,
         bib_style,

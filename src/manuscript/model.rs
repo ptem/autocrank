@@ -199,6 +199,49 @@ impl BibStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperMargins {
+    #[default]
+    Default,
+    #[serde(rename = "1in")]
+    In1,
+    #[serde(rename = "1.25in")]
+    In125,
+    #[serde(rename = "0.75in")]
+    In075,
+}
+
+impl PaperMargins {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "1in" | "1.0in" => Some(Self::In1),
+            "1.25in" => Some(Self::In125),
+            "0.75in" => Some(Self::In075),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::In1 => "1in",
+            Self::In125 => "1.25in",
+            Self::In075 => "0.75in",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Preset default",
+            Self::In1 => "1 in (6.5 in text)",
+            Self::In125 => "1.25 in (6.0 in text)",
+            Self::In075 => "0.75 in (7.0 in text)",
+        }
+    }
+}
+
 /// Optional paper formatting overrides layered across Global (`~/.config/autocrank/manuscript.toml`),
 /// Project (`project.toml` `[manuscript_format]`), and Per-paper (`paper.toml` `[format]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +250,8 @@ pub struct ManuscriptFormatConfig {
     pub preset: Option<PaperPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size: Option<PaperFontSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margins: Option<PaperMargins>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eq_numbering: Option<EqNumbering>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,6 +266,7 @@ impl ManuscriptFormatConfig {
     pub fn is_empty(&self) -> bool {
         self.preset.is_none()
             && self.font_size.is_none()
+            && self.margins.is_none()
             && self.eq_numbering.is_none()
             && self.thm_numbering.is_none()
             && self.bib_style.is_none()
@@ -234,6 +280,7 @@ impl ManuscriptFormatConfig {
         Self {
             preset: self.preset,
             font_size: self.font_size,
+            margins: self.margins,
             eq_numbering: self.eq_numbering,
             thm_numbering: self.thm_numbering,
             bib_style: self.bib_style,
@@ -250,6 +297,7 @@ impl ManuscriptFormatConfig {
 pub struct ResolvedManuscriptFormat {
     pub preset: PaperPreset,
     pub font_size: PaperFontSize,
+    pub margins: PaperMargins,
     pub eq_numbering: EqNumbering,
     pub thm_numbering: ThmNumbering,
     pub bib_style: BibStyle,
@@ -261,6 +309,7 @@ impl Default for ResolvedManuscriptFormat {
         Self {
             preset: PaperPreset::Amsart,
             font_size: PaperFontSize::Pt11,
+            margins: PaperMargins::Default,
             eq_numbering: EqNumbering::Reqno,
             thm_numbering: ThmNumbering::Section,
             bib_style: BibStyle::Amsalpha,

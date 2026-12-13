@@ -7793,14 +7793,45 @@ html[data-boot-hide-right="1"] .shell-3col [data-ms-toggle-rail="right"] .ms-col
 }
 .ms-view-host[hidden] { display: none; }
 
-/* Calm Editorial Paper Canvas */
+/* Calm Editorial Paper Canvas (sized to real LaTeX/Typst page textwidth & font size) */
 .ms-doc-canvas {
-  max-width: 780px;
+  width: 100%;
+  max-width: calc(var(--ms-text-w, 504px) + 72px);
   margin: 0 auto;
   padding: 20px 36px 72px;
 }
-.shell-3col[data-hide-left="1"][data-hide-right="1"] .ms-doc-canvas { max-width: 840px; }
-.ms-doc-canvas.is-split-mirror { padding: 16px 20px 48px; }
+.ms-doc-canvas.is-split-mirror {
+  max-width: calc(var(--ms-text-w, 504px) + 48px);
+  padding: 16px 24px 48px;
+}
+.ms-doc-canvas .katex { font-size: 1.06em; }
+.ms-doc-canvas .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding: 2px 0;
+}
+.ms-doc-canvas .katex-display.is-overfull {
+  border-right: 2px solid var(--warning);
+  background: linear-gradient(
+    to left,
+    color-mix(in srgb, var(--warning) 16%, transparent),
+    transparent 26px
+  );
+}
+.ms-doc-canvas:not(.is-compact) .ms-subsec-wrap {
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
+}
+.ms-doc-canvas:not(.is-compact) .ms-card-slab {
+  margin-left: -14px;
+  margin-right: -14px;
+}
+.ms-doc-canvas.is-split-mirror .ms-card-slab {
+  margin-left: -10px;
+  margin-right: -10px;
+}
 
 /* Hover insertion seams (zero visual noise at rest) */
 .ms-seam {
@@ -7865,12 +7896,22 @@ html[data-boot-hide-right="1"] .shell-3col [data-ms-toggle-rail="right"] .ms-col
   color: var(--muted);
   flex: 0 0 auto;
 }
-.ms-paper-subbar-hint {
+.ms-paper-measure {
+  background: transparent;
+  border: 0;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: var(--radius);
+  color: var(--muted);
+  font-size: 11px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  text-align: left;
 }
+button.ms-paper-measure { cursor: pointer; }
+button.ms-paper-measure:hover { color: var(--fg); background: var(--accent-bg); }
 .ms-paper-subbar-right {
   display: flex;
   align-items: center;
@@ -8022,8 +8063,9 @@ html[data-boot-hide-right="1"] .shell-3col [data-ms-toggle-rail="right"] .ms-col
   transition: opacity 110ms ease-out;
   flex-shrink: 0;
 }
+.ms-sec-head .ms-hover-tools { display: none; opacity: 1; }
 .ms-sec-head:hover .ms-hover-tools,
-.ms-sec-head:focus-within .ms-hover-tools,
+.ms-sec-head:focus-within .ms-hover-tools { display: inline-flex; }
 .ms-prose-block:hover .ms-hover-tools,
 .ms-prose-block:focus-within .ms-hover-tools,
 .ms-prose-block.is-editing .ms-hover-tools { opacity: 1; }
@@ -8068,8 +8110,8 @@ html[data-boot-hide-right="1"] .shell-3col [data-ms-toggle-rail="right"] .ms-col
 }
 .ms-prose-rendered {
   font-family: var(--serif, Georgia, "Times New Roman", serif);
-  font-size: 15.5px;
-  line-height: 1.66;
+  font-size: var(--ms-body-fs, 15.4px);
+  line-height: 1.62;
   color: var(--fg);
   cursor: text;
   padding: 4px 8px;
@@ -8175,14 +8217,14 @@ html[data-boot-hide-right="1"] .shell-3col [data-ms-toggle-rail="right"] .ms-col
 .ms-card-slab-body {
   padding: 0 14px 12px 14px;
   font-family: var(--serif, Georgia, "Times New Roman", serif);
-  font-size: 14.5px;
-  line-height: 1.58;
+  font-size: var(--ms-body-fs, 15.4px);
+  line-height: 1.6;
   color: var(--fg);
 }
 .ms-card-slab-body p:first-child { margin-top: 0; }
 .ms-card-slab-body p:last-child { margin-bottom: 0; }
 .ms-slab-stmt { font-style: italic; }
-.ms-slab-proof { margin-top: 6px; font-size: 13.5px; color: var(--muted); }
+.ms-slab-proof { margin-top: 6px; font-size: var(--ms-body-fs, 15.4px); color: var(--muted); }
 .ms-dep-note {
   padding: 5px 12px;
   border-top: 1px solid var(--border);

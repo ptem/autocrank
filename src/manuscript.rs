@@ -12,17 +12,19 @@ pub use compile::compile_manuscript_pdf;
 #[cfg(test)]
 pub use compile::derive_bibtex_command;
 pub use format::{
-    load_global_manuscript_format, parse_format_config_fields, resolve_manuscript_format,
-    save_global_manuscript_format, workspace_katex_macros_map,
+    FormatFormFields, compute_page_geometry, load_global_manuscript_format,
+    parse_format_config_fields, resolve_manuscript_format, save_global_manuscript_format,
+    workspace_katex_macros_map,
 };
 #[cfg(test)]
 pub use format::{load_global_manuscript_format_from_path, save_global_manuscript_format_to_path};
 pub use model::{
     BibStyle, CardEnvKind, CardRenderMode, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig,
-    ManuscriptSummary, PaperFontSize, PaperItem, PaperManifest, PaperPreset, PaperSection,
-    PaperSubsection, ProseStashFile, ResolvedManuscriptFormat, StashedProseEntry, ThmNumbering,
-    WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest, load_prose_stash,
-    manuscript_dir, save_paper_manifest, save_prose_stash, validate_manuscript_slug,
+    ManuscriptSummary, PaperFontSize, PaperItem, PaperManifest, PaperMargins, PaperPreset,
+    PaperSection, PaperSubsection, ProseStashFile, ResolvedManuscriptFormat, StashedProseEntry,
+    ThmNumbering, WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest,
+    load_prose_stash, manuscript_dir, save_paper_manifest, save_prose_stash,
+    validate_manuscript_slug,
 };
 #[cfg(test)]
 pub use precheck::run_manuscript_prechecks;
@@ -1132,6 +1134,45 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
             ]),
             vec!["/Library/TeX/texbin/bibtex"]
         );
+
+        // Real page geometry tracks preset, margins, font size, and geometry preamble overrides.
+        let ams_default =
+            compute_page_geometry(ManuscriptEngine::Tex, &ResolvedManuscriptFormat::default());
+        assert_eq!(ams_default.text_width_px, 504);
+        assert!(ams_default.label.contains("5.0in text"));
+
+        let art_1in = compute_page_geometry(
+            ManuscriptEngine::Tex,
+            &ResolvedManuscriptFormat {
+                preset: PaperPreset::Article,
+                ..Default::default()
+            },
+        );
+        assert_eq!(art_1in.text_width_px, 655);
+        assert!(art_1in.label.contains("6.5in text"));
+
+        let ams_1in = compute_page_geometry(
+            ManuscriptEngine::Tex,
+            &ResolvedManuscriptFormat {
+                preset: PaperPreset::Amsart,
+                margins: PaperMargins::In1,
+                font_size: PaperFontSize::Pt12,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ams_1in.text_width_px, 655);
+        assert!((ams_1in.body_font_px - 16.8).abs() < 0.05);
+
+        let custom_geom = compute_page_geometry(
+            ManuscriptEngine::Tex,
+            &ResolvedManuscriptFormat {
+                preset: PaperPreset::Amsart,
+                extra_preamble: "\\usepackage[a4paper,margin=2.5cm]{geometry}".into(),
+                ..Default::default()
+            },
+        );
+        assert!(custom_geom.label.contains("A4"));
+        assert!(custom_geom.text_width_px > 600);
     }
 
     #[test]

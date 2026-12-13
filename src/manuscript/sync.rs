@@ -4,8 +4,9 @@ use super::format::{
     resolve_effective_manuscript_format,
 };
 use super::model::{
-    CardRenderMode, ManuscriptEngine, PaperItem, PaperManifest, PaperSection, load_paper_manifest,
-    manuscript_dir, save_paper_manifest, validate_manuscript_slug,
+    CardRenderMode, ManuscriptEngine, PaperItem, PaperManifest, PaperSection,
+    ResolvedManuscriptFormat, load_paper_manifest, manuscript_dir, save_paper_manifest,
+    validate_manuscript_slug,
 };
 use super::render::{
     DiffHunk, build_structured_hunks, render_card_block, sanitize_fence_lines, short_sha12,
@@ -72,6 +73,7 @@ pub struct CardSlotInspection {
 pub struct ManuscriptInspection {
     pub slug: String,
     pub manifest: PaperManifest,
+    pub format: ResolvedManuscriptFormat,
     pub macros: CollectedMacros,
     pub source_raw: String,
     pub source_sha256: String,
@@ -296,6 +298,7 @@ pub fn inspect_manuscript(
     let manifest_sha256 = sha256_bytes(manifest_raw.as_bytes());
     let manifest: PaperManifest = toml::from_str(&manifest_raw)
         .with_context(|| format!("invalid manuscripts/{slug}/paper.toml"))?;
+    let format = resolve_effective_manuscript_format(&ws.config, manifest.format.as_ref());
     let macros = collect_manuscript_macros(ws, &manifest);
 
     let src_path = dir.join(manifest.engine.source_filename());
@@ -501,6 +504,7 @@ pub fn inspect_manuscript(
     Ok(ManuscriptInspection {
         slug: slug.to_string(),
         manifest,
+        format,
         macros,
         source_raw,
         source_sha256,

@@ -1,7 +1,7 @@
 use super::tex::{render_pdf_view, render_tex_view};
 use crate::manuscript::{
     CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptInspection,
-    ManuscriptPrecheckReport, ManuscriptSummary, PaperItem,
+    ManuscriptPrecheckReport, ManuscriptSummary, PaperItem, compute_page_geometry,
 };
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::web::state::AccessMode;
@@ -205,11 +205,19 @@ pub(super) fn render_center_inner(
         _ => String::new(),
     };
 
-    let paper_hint = if ro {
-        "Read-only view &middot; press O to switch Editor / Outline"
+    let page_geom = compute_page_geometry(insp.manifest.engine, &insp.format);
+    let geom_lbl_esc = escape_html(&page_geom.label);
+    let page_measure_html = if ro {
+        format!(r#"<span class="ms-paper-measure mono">{geom_lbl_esc}</span>"#)
     } else {
-        "Click prose to write &middot; drag handles to reorder &middot; O for Outline"
+        format!(
+            r#"<button type="button" class="ms-paper-measure mono" data-ms-open-format="1" title="Paper page width and margins (click to configure formatting)">{geom_lbl_esc}</button>"#
+        )
     };
+    let canvas_style = format!(
+        "--ms-text-w:{}px;--ms-body-fs:{:.1}px",
+        page_geom.text_width_px, page_geom.body_font_px
+    );
 
     let paper_doc_html = render_paper_document(insp, mode);
     let tex_pane_html = render_tex_view(insp, pre, mode);
@@ -245,7 +253,7 @@ pub(super) fn render_center_inner(
 {banner_html}
 <div class="ms-view-host" data-ms-panel="paper">
   <div class="ms-paper-subbar">
-    <span class="ms-paper-subbar-hint">{paper_hint}</span>
+    {page_measure_html}
     <div class="ms-paper-subbar-right">
       <button type="button" class="btn ms-xs ghost" id="ms-fold-all-btn" data-ms-fold-all="1" title="Fold or expand all sections">Fold all</button>
       <div class="ms-seg ms-seg-xs" id="ms-density-seg" role="group" aria-label="Paper view density">
@@ -255,7 +263,7 @@ pub(super) fn render_center_inner(
     </div>
   </div>
   <div class="ms-pane-scroll">
-    <div class="ms-doc-canvas" id="ms-paper-doc" data-slug="{slug_esc}">{paper_doc_html}</div>
+    <div class="ms-doc-canvas" id="ms-paper-doc" data-slug="{slug_esc}" style="{canvas_style}">{paper_doc_html}</div>
   </div>
 </div>
 <div class="ms-view-host" data-ms-panel="tex" hidden>

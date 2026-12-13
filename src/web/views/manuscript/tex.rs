@@ -240,10 +240,14 @@ pub(super) fn render_tex_view(
   <div class="ms-code-pane diff-view" id="ms-code-pane">{lines_html}</div>
   {raw_ta}
   <div class="ms-pane-scroll ms-split-preview-col" id="ms-split-preview-col">
-    <div class="ms-doc-canvas is-split-mirror">{mirror}</div>
+    <div class="ms-doc-canvas is-split-mirror" style="--ms-text-w:{tw}px;--ms-body-fs:{bfs:.1}px">{mirror}</div>
   </div>
 </div>"##,
         rel_esc = escape_html(&insp.manifest.rel_source_path(&insp.slug)),
+        tw = crate::manuscript::compute_page_geometry(insp.manifest.engine, &insp.format)
+            .text_width_px,
+        bfs = crate::manuscript::compute_page_geometry(insp.manifest.engine, &insp.format)
+            .body_font_px,
         mirror = render_paper_document(insp, AccessMode::ReadOnly),
     )
 }

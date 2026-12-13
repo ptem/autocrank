@@ -1,5 +1,5 @@
 use crate::manuscript::{
-    BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperPreset,
+    BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperMargins, PaperPreset,
     ResolvedManuscriptFormat, ThmNumbering,
 };
 use crate::markdown::escape_html;
@@ -122,6 +122,35 @@ pub(super) fn render_manuscript_dialogs(
             sel_opt(cur.font_size.map(PaperFontSize::as_str), "11pt", "11pt"),
             sel_opt(cur.font_size.map(PaperFontSize::as_str), "12pt", "12pt"),
         );
+        let margin_opts = format!(
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
+            if cur.margins.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+            escape_html(inh.margins.label()),
+            sel_opt(
+                cur.margins.map(PaperMargins::as_str),
+                "default",
+                "Preset default"
+            ),
+            sel_opt(
+                cur.margins.map(PaperMargins::as_str),
+                "1in",
+                "1 in (6.5 in text)"
+            ),
+            sel_opt(
+                cur.margins.map(PaperMargins::as_str),
+                "1.25in",
+                "1.25 in (6.0 in text)"
+            ),
+            sel_opt(
+                cur.margins.map(PaperMargins::as_str),
+                "0.75in",
+                "0.75 in (7.0 in text)"
+            ),
+        );
         let eq_opts = format!(
             r#"<option value="inherit"{}>Inherit ({})</option>{}{}"#,
             if cur.eq_numbering.is_none() {
@@ -192,6 +221,9 @@ pub(super) fn render_manuscript_dialogs(
       </label>
       <label>Font size
         <select name="font_size">{fsize_opts}</select>
+      </label>
+      <label>Page margins
+        <select name="margins">{margin_opts}</select>
       </label>
       <label>Equation numbers
         <select name="eq_numbering">{eq_opts}</select>

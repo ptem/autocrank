@@ -1,7 +1,7 @@
 use super::{fmt_effort, radio_opt, render_inline_row};
 use crate::manuscript::{
-    BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperPreset, ThmNumbering,
-    load_global_manuscript_format, resolve_manuscript_format,
+    BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperMargins, PaperPreset,
+    ThmNumbering, load_global_manuscript_format, resolve_manuscript_format,
 };
 use crate::markdown::escape_html;
 use crate::model::{EffortLevel, VerificationMode};
@@ -19,11 +19,7 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
                       heading: &str,
                       hint: &str,
                       cfg: &ManuscriptFormatConfig,
-                      inh_preset: &str,
-                      inh_fsize: &str,
-                      inh_eq: &str,
-                      inh_thm: &str,
-                      inh_bib: &str|
+                      inh: &crate::manuscript::ResolvedManuscriptFormat|
      -> String {
         let sel = |cur: Option<&str>, v: &str, lbl: &str| -> String {
             let s = if cur == Some(v) { " selected" } else { "" };
@@ -36,7 +32,7 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
             } else {
                 ""
             },
-            escape_html(inh_preset),
+            escape_html(inh.preset.label()),
             sel(
                 cfg.preset.map(PaperPreset::as_str),
                 "amsart",
@@ -54,23 +50,54 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
             ),
         );
         let f_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({inh_fsize})</option>{}{}{}"#,
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
             if cfg.font_size.is_none() {
                 " selected"
             } else {
                 ""
             },
+            inh.font_size.as_str(),
             sel(cfg.font_size.map(PaperFontSize::as_str), "10pt", "10pt"),
             sel(cfg.font_size.map(PaperFontSize::as_str), "11pt", "11pt"),
             sel(cfg.font_size.map(PaperFontSize::as_str), "12pt", "12pt"),
         );
+        let m_opts = format!(
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
+            if cfg.margins.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+            escape_html(inh.margins.label()),
+            sel(
+                cfg.margins.map(PaperMargins::as_str),
+                "default",
+                "Preset default"
+            ),
+            sel(
+                cfg.margins.map(PaperMargins::as_str),
+                "1in",
+                "1 in (6.5 in text)"
+            ),
+            sel(
+                cfg.margins.map(PaperMargins::as_str),
+                "1.25in",
+                "1.25 in (6.0 in text)"
+            ),
+            sel(
+                cfg.margins.map(PaperMargins::as_str),
+                "0.75in",
+                "0.75 in (7.0 in text)"
+            ),
+        );
         let e_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({inh_eq})</option>{}{}"#,
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}"#,
             if cfg.eq_numbering.is_none() {
                 " selected"
             } else {
                 ""
             },
+            inh.eq_numbering.as_str(),
             sel(
                 cfg.eq_numbering.map(EqNumbering::as_str),
                 "reqno",
@@ -83,12 +110,13 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
             ),
         );
         let t_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({inh_thm})</option>{}{}{}"#,
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
             if cfg.thm_numbering.is_none() {
                 " selected"
             } else {
                 ""
             },
+            inh.thm_numbering.as_str(),
             sel(
                 cfg.thm_numbering.map(ThmNumbering::as_str),
                 "section",
@@ -106,12 +134,13 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
             ),
         );
         let b_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({inh_bib})</option>{}{}{}{}"#,
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
             if cfg.bib_style.is_none() {
                 " selected"
             } else {
                 ""
             },
+            inh.bib_style.as_str(),
             sel(cfg.bib_style.map(BibStyle::as_str), "amsalpha", "amsalpha"),
             sel(cfg.bib_style.map(BibStyle::as_str), "amsplain", "amsplain"),
             sel(cfg.bib_style.map(BibStyle::as_str), "alpha", "alpha"),
@@ -119,7 +148,7 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
         );
         let extra = escape_html(cfg.extra_preamble.as_deref().unwrap_or(""));
         format!(
-            r#"<form method="post" action="/settings/manuscript-format" class="settings-stack-row" data-settings-ajax-form="manuscript-{scope}" data-no-dirty="1" data-search-item="1" data-search-terms="manuscript paper formatting latex tex header preamble amsart article font size bibliography equation theorem numbering {scope} project.toml global">
+            r#"<form method="post" action="/settings/manuscript-format" class="settings-stack-row" data-settings-ajax-form="manuscript-{scope}" data-no-dirty="1" data-search-item="1" data-search-terms="manuscript paper formatting latex tex header preamble amsart article margins page width font size bibliography equation theorem numbering {scope} project.toml global">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="scope" value="{scope}" />
   <div class="settings-subhead-row">
@@ -129,6 +158,7 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
   <div class="settings-grid-2">
     <label class="settings-field"><span>Document class preset</span><select name="preset">{p_opts}</select></label>
     <label class="settings-field"><span>Font size</span><select name="font_size">{f_opts}</select></label>
+    <label class="settings-field"><span>Page margins</span><select name="margins">{m_opts}</select></label>
     <label class="settings-field"><span>Equation numbering</span><select name="eq_numbering">{e_opts}</select></label>
     <label class="settings-field"><span>Theorem numbering</span><select name="thm_numbering">{t_opts}</select></label>
     <label class="settings-field"><span>Bibliography style</span><select name="bib_style">{b_opts}</select></label>
@@ -139,27 +169,20 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
         )
     };
 
+    let builtin_defaults = crate::manuscript::ResolvedManuscriptFormat::default();
     let proj_form = build_form(
         "project",
         "Project default (project.toml)",
         "Shared in Git across collaborators; overrides personal global defaults.",
         &proj_cfg,
-        eff_global.preset.label(),
-        eff_global.font_size.as_str(),
-        eff_global.eq_numbering.as_str(),
-        eff_global.thm_numbering.as_str(),
-        eff_global.bib_style.as_str(),
+        &eff_global,
     );
     let global_form = build_form(
         "global",
         "Personal global default (~/.config/autocrank/manuscript.toml)",
         "Used whenever project.toml and paper.toml leave a formatting field unset.",
         &global_cfg,
-        "AMS preprint (amsart)",
-        "11pt",
-        "reqno",
-        "section",
-        "amsalpha",
+        &builtin_defaults,
     );
 
     format!(

@@ -4,11 +4,11 @@ pub use structure::structure_manuscript_handler;
 
 use crate::drivers::load_drivers;
 use crate::manuscript::{
-    CardSyncAction, ManuscriptEngine, WORKSPACE_MANUSCRIPT_NAMESPACE, compile_manuscript_pdf,
-    create_manuscript, inspect_manuscript, list_manuscripts, load_paper_manifest, manuscript_dir,
-    parse_fenced_manuscript, parse_format_config_fields, save_global_manuscript_format,
-    save_paper_manifest, sync_manuscript_files, update_prose_block_in_file,
-    validate_manuscript_slug, verify_manuscript_with_lock,
+    CardSyncAction, FormatFormFields, ManuscriptEngine, WORKSPACE_MANUSCRIPT_NAMESPACE,
+    compile_manuscript_pdf, create_manuscript, inspect_manuscript, list_manuscripts,
+    load_paper_manifest, manuscript_dir, parse_fenced_manuscript, parse_format_config_fields,
+    save_global_manuscript_format, save_paper_manifest, sync_manuscript_files,
+    update_prose_block_in_file, validate_manuscript_slug, verify_manuscript_with_lock,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
@@ -405,6 +405,8 @@ pub struct SaveFormatForm {
     #[serde(default)]
     font_size: String,
     #[serde(default)]
+    margins: String,
+    #[serde(default)]
     eq_numbering: String,
     #[serde(default)]
     thm_numbering: String,
@@ -412,6 +414,20 @@ pub struct SaveFormatForm {
     bib_style: String,
     #[serde(default)]
     extra_preamble: String,
+}
+
+impl SaveFormatForm {
+    fn to_fields(&self) -> FormatFormFields<'_> {
+        FormatFormFields {
+            preset: &self.preset,
+            font_size: &self.font_size,
+            margins: &self.margins,
+            eq_numbering: &self.eq_numbering,
+            thm_numbering: &self.thm_numbering,
+            bib_style: &self.bib_style,
+            extra_preamble: &self.extra_preamble,
+        }
+    }
 }
 
 pub async fn save_paper_format_handler(
@@ -430,14 +446,7 @@ pub async fn save_paper_format_handler(
         Ok(w) => w,
         Err(resp) => return resp,
     };
-    let parsed_fmt = match parse_format_config_fields(
-        &form.preset,
-        &form.font_size,
-        &form.eq_numbering,
-        &form.thm_numbering,
-        &form.bib_style,
-        &form.extra_preamble,
-    ) {
+    let parsed_fmt = match parse_format_config_fields(form.to_fields()) {
         Ok(f) => f,
         Err(e) => {
             return form_error_response(
@@ -501,14 +510,7 @@ pub async fn save_settings_manuscript_format_handler(
     if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return json_err(code, msg);
     }
-    let parsed_fmt = match parse_format_config_fields(
-        &form.preset,
-        &form.font_size,
-        &form.eq_numbering,
-        &form.thm_numbering,
-        &form.bib_style,
-        &form.extra_preamble,
-    ) {
+    let parsed_fmt = match parse_format_config_fields(form.to_fields()) {
         Ok(f) => f,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };

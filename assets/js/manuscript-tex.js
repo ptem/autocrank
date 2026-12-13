@@ -116,12 +116,27 @@
       });
     }
 
+    function markOverfullDisplayMath(root) {
+      var host = root || document.getElementById("ms-paper-doc");
+      if (!host) return;
+      host.querySelectorAll(".katex-display").forEach(function (el) {
+        var over = el.scrollWidth > el.clientWidth + 2;
+        el.classList.toggle("is-overfull", over);
+        if (over) {
+          el.setAttribute("title", "Wider than configured page textwidth — may trigger Overfull \\hbox in PDF");
+        } else {
+          el.removeAttribute("title");
+        }
+      });
+    }
+
     return {
       clearSourceJump: clearSourceJump,
       jumpToSourceBlock: jumpToSourceBlock,
       scrollRawTextareaToLine: scrollRawTextareaToLine,
       consumeJumpLine: consumeJumpLine,
-      saveRawSource: saveRawSource
+      saveRawSource: saveRawSource,
+      markOverfullDisplayMath: markOverfullDisplayMath
     };
   };
 })();
