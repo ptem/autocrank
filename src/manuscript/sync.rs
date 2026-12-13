@@ -87,6 +87,7 @@ pub struct ManuscriptInspection {
     pub unverified_placed: Vec<String>,
     pub flagged_source_placed: Vec<(String, String)>,
     pub has_pdf: bool,
+    pub pdf_is_stale: bool,
 }
 
 impl ManuscriptInspection {
@@ -526,6 +527,15 @@ pub fn inspect_manuscript(
         }
     }
 
+    let pdf_path = dir.join("paper.pdf");
+    let has_pdf = pdf_path.is_file();
+    let pdf_is_stale = has_pdf
+        && fs::metadata(&src_path)
+            .and_then(|sm| sm.modified())
+            .ok()
+            .zip(fs::metadata(&pdf_path).and_then(|pm| pm.modified()).ok())
+            .is_some_and(|(src_t, pdf_t)| src_t > pdf_t);
+
     Ok(ManuscriptInspection {
         slug: slug.to_string(),
         manifest,
@@ -541,7 +551,8 @@ pub fn inspect_manuscript(
         missing_dep_pool,
         unverified_placed,
         flagged_source_placed,
-        has_pdf: dir.join("paper.pdf").is_file(),
+        has_pdf,
+        pdf_is_stale,
     })
 }
 

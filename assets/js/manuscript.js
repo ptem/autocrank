@@ -140,6 +140,11 @@
 
     // Pool filter
     applyPoolFilter();
+
+    // Re-check overfull display math whenever Paper or Split-TeX preview becomes visible.
+    if (texCtl && (ui.view === "paper" || (ui.view === "tex" && ui.texSplit))) {
+      requestAnimationFrame(function () { texCtl.markOverfullDisplayMath(shell); });
+    }
   }
 
   function applyFoldState() {
@@ -977,9 +982,5 @@
 
   applyUiState();
   bindManuscriptEvents();
-  if (texCtl) {
-    window.addEventListener("load", function () { texCtl.markOverfullDisplayMath(shell); });
-    window.addEventListener("resize", function () { texCtl.markOverfullDisplayMath(shell); });
-    setTimeout(function () { texCtl.markOverfullDisplayMath(shell); }, 60);
-  }
+  if (texCtl) texCtl.watchLayoutForOverfull(shell);
 })();

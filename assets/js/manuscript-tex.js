@@ -206,6 +206,7 @@
       var host = root || document.getElementById("ms-paper-doc");
       if (!host) return;
       host.querySelectorAll(".katex-display").forEach(function (el) {
+        if (!el.clientWidth) return;
         var over = el.scrollWidth > el.clientWidth + 2;
         el.classList.toggle("is-overfull", over);
         if (over) {
@@ -214,6 +215,25 @@
           el.removeAttribute("title");
         }
       });
+    }
+
+    function watchLayoutForOverfull(shellEl) {
+      var schedule = function () {
+        requestAnimationFrame(function () { markOverfullDisplayMath(shellEl); });
+      };
+      window.addEventListener("load", schedule);
+      window.addEventListener("resize", schedule);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(schedule);
+      }
+      if (typeof ResizeObserver === "function") {
+        var center = document.getElementById("ms-center");
+        if (center && !center._msOverfullRO) {
+          center._msOverfullRO = new ResizeObserver(schedule);
+          center._msOverfullRO.observe(center);
+        }
+      }
+      setTimeout(schedule, 60);
     }
 
     document.addEventListener("click", function (ev) {
@@ -232,7 +252,8 @@
       scrollRawTextareaToLine: scrollRawTextareaToLine,
       consumeJumpLine: consumeJumpLine,
       saveRawSource: saveRawSource,
-      markOverfullDisplayMath: markOverfullDisplayMath
+      markOverfullDisplayMath: markOverfullDisplayMath,
+      watchLayoutForOverfull: watchLayoutForOverfull
     };
   };
 })();

@@ -262,8 +262,16 @@ pub(super) fn render_pdf_view(insp: &ManuscriptInspection, mode: AccessMode) -> 
         return format!(r#"<div class="ms-pdf-empty"><div class="muted">{hint}</div></div>"#);
     }
     let pdf_url = format!("/manuscript/{}/pdf", escape_html(&insp.slug));
+    let stale_bar = if insp.pdf_is_stale && !mode.is_read_only() {
+        format!(
+            r#"<div class="ms-tex-subbar"><span class="mono t-warn">paper.pdf is older than {}</span><button type="button" class="btn ms-xs warn-quiet" data-ms-compile="1">Recompile</button></div>"#,
+            escape_html(insp.manifest.engine.source_filename())
+        )
+    } else {
+        String::new()
+    };
     format!(
-        r##"<div class="ms-pdf-stage" id="ms-pdf-stage" data-pdf-src="{pdf_url}">
+        r##"{stale_bar}<div class="ms-pdf-stage" id="ms-pdf-stage" data-pdf-src="{pdf_url}">
   <iframe class="pdf-frame ms-pdf-frame" id="ms-pdf-frame" src="{pdf_url}" title="Compiled manuscript PDF"></iframe>
 </div>"##
     )

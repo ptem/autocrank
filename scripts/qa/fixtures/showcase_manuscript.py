@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shutil
+import subprocess
 import textwrap
 from pathlib import Path
 
@@ -180,50 +182,61 @@ def seed_showcase_manuscript(target: Path, ac_bin: Path) -> None:
         encoding="utf-8",
     )
 
-    # Synthesize a clean 2-page preprint PDF so the PDF tab renders immediately offline.
-    write_academic_pdf(
-        ms_dir / "paper.pdf",
-        title="Uniform Spectral Gaps and Logarithmic Mixing in SL_2(F_p)",
-        authors="A. Bourgain and E. Gamburd",
-        journal_line="PREPRINT  --  ASSEMBLED WITH AUTOCRANK",
-        running_head="UNIFORM SPECTRAL GAPS IN SL_2(F_p)",
-        pages=[
-            [
-                ("h1", "1. Introduction and Setup"),
-                (
-                    "p",
-                    "We establish a uniform spectral gap for symmetric Cayley graphs G_p = Cay(SL_2(F_p), S) and deduce logarithmic total-variation mixing for the lazy simple random walk.",
-                ),
-                (
-                    "p",
-                    "Definition 1.1 (Normalized Laplacian). For an odd prime p and symmetric generating set S of size d, the normalized Laplacian on L^2(SL_2(F_p)) is L_{G_p} = I - (1/d) A_{G_p}.",
-                ),
-                (
-                    "p",
-                    "Lemma 1.2 (Discrete Cheeger Inequality). For every finite connected d-regular graph G, h(G)^2 / 2 <= lambda_1(L_G) <= 2 h(G).",
-                ),
-                ("h1", "2. Expansion and Parabolic Cancellation"),
-                (
-                    "p",
-                    "2.1 Non-commutative Flattening. Any symmetric non-concentrated probability measure mu on SL_2(F_p) satisfies ||mu * mu||_2 <= |G|^{-eps(delta)} ||mu||_2.",
-                ),
+    # Prefer compiling a real typeset LaTeX PDF when pdflatex is available; fall back to a
+    # minimal offline placeholder PDF only in TeX-less CI environments.
+    compiled_real = False
+    if shutil.which("pdflatex"):
+        res = subprocess.run(
+            [str(ac_bin), "--root", str(target), "manuscript", "compile", "sl2-spectral-gap"],
+            capture_output=True,
+            text=True,
+        )
+        compiled_real = res.returncode == 0 and (ms_dir / "paper.pdf").is_file()
+
+    if not compiled_real:
+        write_academic_pdf(
+            ms_dir / "paper.pdf",
+            title="Uniform Spectral Gaps and Logarithmic Mixing in SL_2(F_p)",
+            authors="A. Bourgain and E. Gamburd",
+            journal_line="PREPRINT  --  ASSEMBLED WITH AUTOCRANK",
+            running_head="UNIFORM SPECTRAL GAPS IN SL_2(F_p)",
+            pages=[
+                [
+                    ("h1", "1. Introduction and Setup"),
+                    (
+                        "p",
+                        "We establish a uniform spectral gap for symmetric Cayley graphs G_p = Cay(SL_2(F_p), S) and deduce logarithmic total-variation mixing for the lazy simple random walk.",
+                    ),
+                    (
+                        "p",
+                        "Definition 1.1 (Normalized Laplacian). For an odd prime p and symmetric generating set S of size d, the normalized Laplacian on L^2(SL_2(F_p)) is L_{G_p} = I - (1/d) A_{G_p}.",
+                    ),
+                    (
+                        "p",
+                        "Lemma 1.2 (Discrete Cheeger Inequality). For every finite connected d-regular graph G, h(G)^2 / 2 <= lambda_1(L_G) <= 2 h(G).",
+                    ),
+                    ("h1", "2. Expansion and Parabolic Cancellation"),
+                    (
+                        "p",
+                        "2.1 Non-commutative Flattening. Any symmetric non-concentrated probability measure mu on SL_2(F_p) satisfies ||mu * mu||_2 <= |G|^{-eps(delta)} ||mu||_2.",
+                    ),
+                ],
+                [
+                    ("h1", "3. Mixing Time Consequences"),
+                    (
+                        "p",
+                        "Lemma 3.1 (L2-to-L1 Reduction). For any reversible Markov chain with uniform stationary measure pi, ||P^t(x, .) - pi||_TV <= (1/2) sqrt(|V|) ||P^t(x, .) - pi||_2.",
+                    ),
+                    (
+                        "p",
+                        "Theorem 3.2 (Logarithmic Mixing). For every prime p >= 5, the lazy simple random walk on Cay(SL_2(F_p), S) mixes in time t_mix(1/4) <= C log p for an absolute constant C.",
+                    ),
+                    ("rule", ""),
+                    ("h1", "References"),
+                    (
+                        "p",
+                        "[BG08] J. Bourgain and A. Gamburd, Uniform expansion bounds for Cayley graphs of SL_2(F_p), Annals of Mathematics 167 (2008), 625-642.",
+                    ),
+                ],
             ],
-            [
-                ("h1", "3. Mixing Time Consequences"),
-                (
-                    "p",
-                    "Lemma 3.1 (L2-to-L1 Reduction). For any reversible Markov chain with uniform stationary measure pi, ||P^t(x, .) - pi||_TV <= (1/2) sqrt(|V|) ||P^t(x, .) - pi||_2.",
-                ),
-                (
-                    "p",
-                    "Theorem 3.2 (Logarithmic Mixing). For every prime p >= 5, the lazy simple random walk on Cay(SL_2(F_p), S) mixes in time t_mix(1/4) <= C log p for an absolute constant C.",
-                ),
-                ("rule", ""),
-                ("h1", "References"),
-                (
-                    "p",
-                    "[BG08] J. Bourgain and A. Gamburd, Uniform expansion bounds for Cayley graphs of SL_2(F_p), Annals of Mathematics 167 (2008), 625-642.",
-                ),
-            ],
-        ],
-    )
+        )

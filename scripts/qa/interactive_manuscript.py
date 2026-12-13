@@ -325,7 +325,8 @@ def run_manuscript_interactive_suite(
             if not split_ok:
                 problems.append("hover-seam split_heading did not create a new subsection in sec-1")
 
-    # 11. PDF representation tab renders cleanly.
+    # 11. PDF representation tab renders cleanly, and overfull display-math markers survive
+    #     soft-refresh while hidden on the PDF tab + returning to Paper.
     eval_js(cdp, "document.querySelector('[data-ms-view=\"pdf\"]').click()", return_by_value=False)
     pdf_vis = bool(
         eval_js(
@@ -335,6 +336,17 @@ def run_manuscript_interactive_suite(
     )
     if not pdf_vis:
         problems.append("PDF view tab did not show iframe")
+
+    eval_js(cdp, "window.autocrankSoftRefreshManuscript && window.autocrankSoftRefreshManuscript()", return_by_value=False)
+    wait_raf_settled(cdp, frames=3)
+    eval_js(cdp, "document.querySelector('[data-ms-view=\"paper\"]').click()", return_by_value=False)
+    overfull_persisted = wait_until(
+        cdp,
+        "document.querySelectorAll('#ms-paper-doc .katex-display.is-overfull').length >= 1",
+        timeout=4.0,
+    )
+    if not overfull_persisted:
+        problems.append("overfull display-math indicator disappeared after soft-refresh on PDF tab")
 
     net_errs, js_errs = drain_cdp_errors(cdp, base_url)
     if net_errs:
