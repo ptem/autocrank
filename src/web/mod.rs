@@ -594,16 +594,22 @@ pub async fn serve_on_listener(
     ));
 
     let app = build_router(state);
-    println!(
-        "autocrank server listening on http://{formatted_host}:{actual_port} ({})",
-        if mode.is_read_only() {
-            "READ-ONLY"
-        } else {
-            "local edit + CSRF protected"
+    {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(
+            stdout,
+            "autocrank server listening on http://{formatted_host}:{actual_port} ({})",
+            if mode.is_read_only() {
+                "READ-ONLY"
+            } else {
+                "local edit + CSRF protected"
+            }
+        );
+        if !is_background {
+            let _ = writeln!(stdout, "Press Ctrl+C to stop.");
         }
-    );
-    if !is_background {
-        println!("Press Ctrl+C to stop.");
+        let _ = stdout.flush();
     }
     if !mode.is_read_only()
         && let Ok(ws_boot) = Workspace::load(&root)
@@ -619,8 +625,11 @@ pub async fn serve_on_listener(
             })
             .collect();
         let env_pre = crate::swarm::inspect_targets_env_preflight(&ws_boot, &all_claims);
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
         for b in &env_pre.blockers {
-            println!(
+            let _ = writeln!(
+                stdout,
                 "[env] [warn] {}{}",
                 b.message,
                 b.fix_hint
@@ -630,7 +639,8 @@ pub async fn serve_on_listener(
             );
         }
         for w in &env_pre.warnings {
-            println!(
+            let _ = writeln!(
+                stdout,
                 "[env] [note] {}{}",
                 w.message,
                 w.fix_hint
@@ -639,8 +649,8 @@ pub async fn serve_on_listener(
                     .unwrap_or_default()
             );
         }
+        let _ = stdout.flush();
     }
-    let _ = std::io::Write::flush(&mut std::io::stdout());
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
