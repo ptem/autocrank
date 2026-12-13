@@ -23,6 +23,7 @@ from qa.cdp import (
 )
 from qa.fixtures import seed_hostile_workspace
 from qa.harness import start_isolated_server
+from qa.interactive_manuscript import run_manuscript_interactive_suite
 from qa.interactive_settings import run_settings_overlay_suite
 
 
@@ -496,6 +497,7 @@ def run_browser_flow_suites(
             _suite_c_library_verify_and_audit(cdp, mut_url, mut_ws, failures)
             _suite_d_settings_wcag_warning(cdp, mut_url, failures)
             run_settings_overlay_suite(cdp, mut_url, failures)
+            run_manuscript_interactive_suite(cdp, mut_url, mut_ws, failures)
             _suite_e_board_and_ledger_keyboard(cdp, mut_url, failures)
         finally:
             stop_proc(mut_proc)

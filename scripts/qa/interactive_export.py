@@ -191,6 +191,46 @@ def run_export_and_a11y_suites(
         elif not suite8b_errs:
             print(f"[PASS] static-export-board                -> {board_export_res['cardCount']} cards over file://, selection + inspector ok, 0 root-absolute links")
 
+        ms_file = export_dir / "manuscript" / "sl2-spectral-gap" / "index.html"
+        ms_loaded = navigate_and_wait(cdp, ms_file.as_uri())
+        ms_export_res = eval_js(
+            cdp,
+            """(() => {
+                  const rootLinks = Array.from(document.querySelectorAll('a[href^="/"], iframe[src^="/"]')).map(el => el.getAttribute('href') || el.getAttribute('src'));
+                  const slabs = document.querySelectorAll('.ms-card-slab').length;
+                  document.getElementById('ms-compact-btn')?.click();
+                  const compactOk = !!document.getElementById('ms-paper-doc')?.classList.contains('is-compact');
+                  const pdfFrame = document.getElementById('ms-pdf-frame');
+                  return {
+                    slabs,
+                    compactOk,
+                    hasPdfSrc: !!(pdfFrame && (pdfFrame.getAttribute('src') || '').endsWith('paper.pdf')),
+                    rootLinks,
+                  };
+                })()""",
+        ) or {}
+        suite8c_net, suite8c_js = drain_cdp_errors(cdp, export_dir.as_uri())
+        suite8c_errs: list[str] = []
+        if not ms_loaded:
+            suite8c_errs.append("load failed")
+        if suite8c_net:
+            suite8c_errs.append(f"network errors: {suite8c_net}")
+        if suite8c_js:
+            suite8c_errs.append(f"js errors: {suite8c_js}")
+        for msg in suite8c_errs:
+            failures.append(f"static-export-manuscript: {msg}")
+            print(f"[FAIL] static-export-manuscript           -> {msg}")
+        if (
+            ms_export_res.get("slabs", 0) < 4
+            or not ms_export_res.get("compactOk")
+            or not ms_export_res.get("hasPdfSrc")
+            or ms_export_res.get("rootLinks")
+        ):
+            failures.append(f"static-export-manuscript: {ms_export_res!r}")
+            print(f"[FAIL] static-export-manuscript           -> {ms_export_res!r}")
+        elif not suite8c_errs:
+            print(f"[PASS] static-export-manuscript           -> {ms_export_res['slabs']} cards + Compact + paper.pdf over file://, 0 root-absolute links")
+
     # 9. Narrow 760x900 responsive stacking, right-rail clamp, and keyboard :focus-visible outline
     navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
     rr_res = eval_js(

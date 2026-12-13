@@ -70,7 +70,8 @@ GEOMETRY_JS = r"""
     '.stats-actions',
     '.cb-modal-row-actions',
     '.rr-actions-row',
-    '.ex-toolbar'
+    '.ex-toolbar',
+    '.ms-center-controls'
   ];
   for (const sel of barSelectors) {
     for (const bar of document.querySelectorAll(sel)) {
