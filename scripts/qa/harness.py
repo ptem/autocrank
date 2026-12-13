@@ -197,6 +197,11 @@ def verify_view(
                 nav_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=load_timeout)
                 if not nav_loaded:
                     eval_errors.append("post-action Page.loadEventFired timed out")
+                wait_until(
+                    cdp,
+                    "document.getAnimations({ subtree: true }).every(a => a.playState !== 'running' || !(a.effect && a.effect.pseudoElement && a.effect.pseudoElement.startsWith('::view-transition')))",
+                    timeout=1.5,
+                )
                 wait_raf_settled(cdp, frames=2)
             if ready_js:
                 ready_ok = wait_until(cdp, ready_js, timeout=ready_timeout)
@@ -204,6 +209,11 @@ def verify_view(
                 wait_raf_settled(cdp, frames=2)
         except JSEvalError as exc:
             eval_errors.append(f"after_js/ready_js {exc}")
+    elif ready_js:
+        try:
+            ready_ok = wait_until(cdp, ready_js, timeout=ready_timeout)
+        except JSEvalError as exc:
+            eval_errors.append(f"ready_js {exc}")
 
     if extra_wait_s > 0:
         time.sleep(extra_wait_s)

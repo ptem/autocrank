@@ -420,3 +420,83 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
         print(f"[FAIL] workbench-lean-pane                -> lean_w={lean_w} lean={lean_res!r} fallback={lean_fallback!r}")
     elif not suite6_errs:
         print(f"[PASS] workbench-lean-pane                -> side-by-side {lean_res['prevW']}px|{lean_res['leanW']}px, {lean_res['targetLines']} target line(s), soft-nav fallback={lean_fallback['mode']}")
+
+    # 7. Pre-paint boot rail width, Library PDF reveal, live appearance API, and Settings trigger hook
+    eval_js(cdp, "localStorage.setItem('autocrank_lib_w', '340')", return_by_value=False)
+    navigate_and_wait(cdp, f"{base_url}/library/bourgain-gamburd-2008/e/prop-4-1-trace?t=spectral-gap")
+    pdf_ready = wait_until(
+        cdp,
+        "document.getElementById('lib-pdf-stage')?.getAttribute('data-pdf-ready') === '1'"
+        " && parseFloat(getComputedStyle(document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active')).opacity) >= 0.99",
+    )
+    coh_lib = eval_js(
+        cdp,
+        """(() => {
+              const rail = document.querySelector('.shell-lib > .left-rail');
+              const libW = rail ? Math.round(rail.getBoundingClientRect().width) : 0;
+              const selT = document.querySelector('header.topbar select[aria-label="Select thread"]')?.value || '';
+              localStorage.removeItem('autocrank_lib_w');
+              return { libW, selT, jsBoot: document.documentElement.classList.contains('js-boot') };
+            })()""",
+    ) or {}
+    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
+    coh_app = eval_js(
+        cdp,
+        """(() => {
+              const origTheme = document.documentElement.getAttribute('data-theme') || 'default';
+              const origScheme = document.documentElement.getAttribute('data-color-scheme') || 'system';
+              const origWidth = document.documentElement.getAttribute('data-preview-width') || 'wide';
+              const origEd = document.documentElement.getAttribute('data-editor-default') || 'auto';
+              let evFired = false;
+              const onEv = () => { evFired = true; };
+              document.addEventListener('autocrank:appearance', onEv, { once: true });
+              window.autocrankApplyAppearance({
+                theme: 'custom',
+                color_scheme: 'light',
+                preview_width: 'standard',
+                custom_theme: { light: { live: '#2800ff' }, dark: { live: '#00efff' } }
+              });
+              const styleText = document.getElementById('autocrank-custom-theme')?.textContent || '';
+              const metaCs = document.querySelector('meta[name="color-scheme"]')?.getAttribute('content') || '';
+              setViewMode('diff', false);
+              window.autocrankApplyAppearance({ editor_default: 'preview' });
+              const stayedDiff = document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'diff';
+              window.autocrankApplyAppearance({
+                theme: origTheme, color_scheme: origScheme, preview_width: origWidth, editor_default: origEd, custom_theme: null
+              });
+              let overlayOpened = false;
+              window.AUTOCRANK_DIRTY = true;
+              window.autocrankOpenSettingsOverlay = () => { overlayOpened = true; };
+              document.querySelector('[data-settings-trigger="1"]')?.click();
+              const keptDirty = window.AUTOCRANK_DIRTY === true;
+              delete window.autocrankOpenSettingsOverlay;
+              window.AUTOCRANK_DIRTY = false;
+              return {
+                evFired,
+                hasCustomCss: styleText.includes('#2800ff') && styleText.includes('#00efff'),
+                metaCs,
+                stayedDiff,
+                overlayOpened,
+                keptDirty,
+                restoredTheme: document.documentElement.getAttribute('data-theme') === origTheme
+              };
+            })()""",
+    ) or {}
+    suite7_errs = _check_errors(cdp, base_url, "cohesion-boot-and-appearance", failures)
+    if (
+        not pdf_ready
+        or abs(coh_lib.get("libW", 0) - 340) > 2
+        or coh_lib.get("selT") != "spectral-gap"
+        or not coh_lib.get("jsBoot")
+        or not coh_app.get("evFired")
+        or not coh_app.get("hasCustomCss")
+        or coh_app.get("metaCs") != "light"
+        or not coh_app.get("stayedDiff")
+        or not coh_app.get("overlayOpened")
+        or not coh_app.get("keptDirty")
+        or not coh_app.get("restoredTheme")
+    ):
+        failures.append(f"cohesion-boot-and-appearance: pdf_ready={pdf_ready} lib={coh_lib!r} app={coh_app!r}")
+        print(f"[FAIL] cohesion-boot-and-appearance       -> pdf_ready={pdf_ready} lib={coh_lib!r} app={coh_app!r}")
+    elif not suite7_errs:
+        print(f"[PASS] cohesion-boot-and-appearance       -> libW={coh_lib['libW']}px, PDF ready, live appearance + settings hook ok")
