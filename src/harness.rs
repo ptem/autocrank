@@ -1228,16 +1228,14 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
 }
 
 fn is_checked_workspace_path(rel: &Path) -> bool {
-    let mut comps = rel.components();
-    match comps.next() {
-        Some(Component::Normal(first)) => {
-            first == "threads"
-                || first == "library"
-                || first == "project.toml"
-                || first == "conventions.toml"
-        }
-        _ => false,
-    }
+    matches!(
+        rel.components().next(),
+        Some(Component::Normal(first))
+            if matches!(
+                first.to_str(),
+                Some("threads" | "manuscripts" | "library" | "project.toml" | "conventions.toml")
+            )
+    )
 }
 
 fn is_in_git_merge(ws_root: &Path) -> bool {

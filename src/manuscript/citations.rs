@@ -549,6 +549,10 @@ fn collect_local_bib_keys(
             bases.push(thread_rel.join(parent));
         }
         bases.push(thread_rel);
+    } else if let Some(parent) = Path::new(rel_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        bases.push(parent.to_path_buf());
     }
     bases.push(PathBuf::new());
 
@@ -654,17 +658,24 @@ pub(super) fn check_citations_and_sources(
             ws, td, rel_path, &bib_paths, is_typst,
         ));
     }
-    if let Some(td) = td {
-        for sid in td.sources.sources.keys() {
+    let mut thread_cited_excerpts: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let thread_iter: Vec<&ThreadData> = if let Some(td) = td {
+        vec![td]
+    } else if let Some(ws) = ws {
+        ws.threads.values().collect()
+    } else {
+        Vec::new()
+    };
+    for t in &thread_iter {
+        for sid in t.sources.sources.keys() {
             let low = sid.to_ascii_lowercase();
             known_keys.insert(low.clone());
-            thread_src_map.entry(low).or_default().push(sid.clone());
+            let entry = thread_src_map.entry(low).or_default();
+            if !entry.contains(sid) {
+                entry.push(sid.clone());
+            }
         }
-    }
-
-    let mut thread_cited_excerpts: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    if let Some(td) = td {
-        for card in td.claims.values() {
+        for card in t.claims.values() {
             for raw_src in &card.frontmatter.sources {
                 let (sid, ex_opt) = parse_source_ref(raw_src);
                 if let Some(ex) = ex_opt {

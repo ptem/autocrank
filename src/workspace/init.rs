@@ -247,12 +247,16 @@ pub fn init_workspace(
     Ok(())
 }
 
+pub fn is_reserved_thread_slug(slug: &str) -> bool {
+    matches!(slug, "_excerpts" | "_manuscripts" | "_workspace")
+}
+
 /// Initialize an `autocrank` math research repository with full CLI ergonomics
 /// (optional `flake.nix` + `.envrc`, theme, smart Lean runner, and `git init`).
 pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<InitReport> {
-    if !is_valid_slug(&opts.thread_slug) {
+    if !is_valid_slug(&opts.thread_slug) || is_reserved_thread_slug(&opts.thread_slug) {
         bail!(
-            "invalid thread slug `{}` (use lowercase letters, digits, `-`, `_`)",
+            "invalid thread slug `{}` (use lowercase letters, digits, `-`, `_`; cannot use reserved namespaces)",
             opts.thread_slug
         );
     }
@@ -387,7 +391,7 @@ pub fn create_thread(
     question: &str,
     mode: VerificationMode,
 ) -> Result<()> {
-    if !is_valid_slug(slug) || slug == "_excerpts" || slug == "_manuscripts" {
+    if !is_valid_slug(slug) || is_reserved_thread_slug(slug) {
         bail!("invalid thread slug `{slug}`");
     }
     let tdir = root.join("threads").join(slug);

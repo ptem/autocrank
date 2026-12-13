@@ -1,27 +1,69 @@
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
-    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_for_path,
-    verify_manuscript,
+    CardSyncAction, ManuscriptEngine, ManuscriptVerdict, WORKSPACE_MANUSCRIPT_NAMESPACE,
+    compile_manuscript_pdf, create_manuscript, export_manuscript_bib, inspect_manuscript,
+    list_manuscripts, load_manuscript_receipt, load_paper_manifest,
+    run_manuscript_prechecks_for_path, sync_manuscript_files, verify_manuscript,
 };
-use crate::merkle::sha256_file;
-use crate::workspace::Workspace;
+use crate::merkle::{evaluate_workspace, sha256_file};
+use crate::workspace::{ThreadData, Workspace, safe_join};
 use anyhow::{Result, anyhow, bail};
 use clap::Subcommand;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub(crate) enum ManuscriptAction {
-    /// Run zero-token deterministic pre-checks on a standalone .tex/.typ manuscript
+    /// Create a new workspace-level manuscript under manuscripts/<slug>/
+    New {
+        /// Manuscript slug (e.g. sl2-spectral-gap)
+        slug: String,
+        /// Paper title
+        #[arg(long)]
+        title: Option<String>,
+        /// Author name (repeat for multiple authors)
+        #[arg(long = "author")]
+        authors: Vec<String>,
+        /// Document engine: tex (default) or typst
+        #[arg(long, default_value = "tex")]
+        engine: String,
+    },
+    /// List all workspace-level manuscripts under manuscripts/
+    List,
+    /// Synchronize fenced card regions, macros, and references.bib for a manuscript
+    Sync {
+        /// Manuscript slug under manuscripts/
+        slug: String,
+        /// Accept clean upstream card updates (never overwrites local conflicts or prose)
+        #[arg(long)]
+        accept_clean: bool,
+        /// Check sync status and exit non-zero if any cards are stale or conflicting
+        #[arg(long)]
+        check: bool,
+    },
+    /// Regenerate manuscripts/<slug>/references.bib from library/index.toml
+    ExportBib {
+        /// Manuscript slug under manuscripts/
+        slug: String,
+    },
+    /// Compile manuscripts/<slug>/paper.tex (or paper.typ) to PDF
+    Compile {
+        /// Manuscript slug under manuscripts/
+        slug: String,
+    },
+    /// Run zero-token deterministic pre-checks on a workspace manuscript (<slug>) or thread draft (<thread> <path>)
     Precheck {
-        thread: String,
-        /// Path relative to the thread directory (e.g. notes/paper.tex)
-        path: String,
+        /// Workspace manuscript slug, or thread slug when `<path>` is also supplied
+        target: String,
+        /// Optional path relative to the thread directory (e.g. notes/paper.tex)
+        path: Option<String>,
     },
     /// Run standalone whole-manuscript seam verification (no claim-card side context)
     Verify {
-        thread: String,
-        /// Path relative to the thread directory (e.g. notes/paper.tex)
-        path: String,
+        /// Workspace manuscript slug, or thread slug when `<path>` is also supplied
+        target: String,
+        /// Optional path relative to the thread directory (e.g. notes/paper.tex)
+        path: Option<String>,
         /// Driver name from drivers.toml (defaults to project.toml default_referee_driver)
         #[arg(long)]
         driver: Option<String>,
@@ -36,7 +78,62 @@ pub(crate) enum ManuscriptAction {
         skip_prechecks: bool,
     },
     /// Show the latest content-hashed verification status for a manuscript
-    Status { thread: String, path: String },
+    Status {
+        /// Workspace manuscript slug, or thread slug when `<path>` is also supplied
+        target: String,
+        /// Optional path relative to the thread directory (e.g. notes/paper.tex)
+        path: Option<String>,
+    },
+}
+
+struct ResolvedTarget<'a> {
+    namespace: String,
+    rel_path: String,
+    abs_path: PathBuf,
+    display: String,
+    thread: Option<&'a ThreadData>,
+}
+
+fn resolve_manuscript_target<'a>(
+    ws: &'a Workspace,
+    target: &str,
+    path: Option<&str>,
+) -> Result<ResolvedTarget<'a>> {
+    if let Some(rel) = path {
+        let td = ws
+            .threads
+            .get(target)
+            .ok_or_else(|| anyhow!("unknown thread `{target}`"))?;
+        let abs = safe_join(&td.dir, rel)?;
+        return Ok(ResolvedTarget {
+            namespace: target.to_string(),
+            rel_path: rel.to_string(),
+            abs_path: abs,
+            display: format!("{target}/{rel}"),
+            thread: Some(td),
+        });
+    }
+    match load_paper_manifest(&ws.root, target) {
+        Ok(manifest) => {
+            let rel = manifest.rel_source_path(target);
+            let abs = safe_join(&ws.root, &rel)?;
+            Ok(ResolvedTarget {
+                namespace: WORKSPACE_MANUSCRIPT_NAMESPACE.to_string(),
+                rel_path: rel.clone(),
+                abs_path: abs,
+                display: rel,
+                thread: None,
+            })
+        }
+        Err(err) => {
+            if ws.threads.contains_key(target) {
+                bail!(
+                    "no workspace manuscript `manuscripts/{target}/paper.toml` found; `{target}` is a thread — pass a relative path too (e.g. `autocrank manuscript precheck {target} notes/paper.tex`)"
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 pub(crate) async fn run_manuscript_command(
@@ -44,16 +141,118 @@ pub(crate) async fn run_manuscript_command(
     action: ManuscriptAction,
 ) -> Result<()> {
     match action {
-        ManuscriptAction::Precheck { thread, path } => {
+        ManuscriptAction::New {
+            slug,
+            title,
+            authors,
+            engine,
+        } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
-            let td = ws
-                .threads
-                .get(&thread)
-                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-            let abs = crate::workspace::safe_join(&td.dir, &path)?;
-            let raw = std::fs::read_to_string(&abs)?;
-            let pre = run_manuscript_prechecks_for_path(&raw, &path, Some(&ws), Some(td));
+            let ws_eval = evaluate_workspace(&ws);
+            let eng = ManuscriptEngine::parse(&engine)
+                .ok_or_else(|| anyhow!("unknown engine `{engine}` (expected `tex` or `typst`)"))?;
+            let title_str = title.unwrap_or_else(|| slug.replace('-', " "));
+            let src = create_manuscript(&ws, &ws_eval, &slug, &title_str, authors, eng)?;
+            println!(
+                "Created manuscript `{slug}` ({})",
+                src.strip_prefix(&ws.root).unwrap_or(&src).display()
+            );
+        }
+        ManuscriptAction::List => {
+            let root = resolve_root(cli_root)?;
+            let items = list_manuscripts(&root)?;
+            if items.is_empty() {
+                println!("No manuscripts yet. Create one with `autocrank manuscript new <slug>`.");
+            } else {
+                for m in items {
+                    let pdf_note = if m.has_pdf { " [PDF]" } else { "" };
+                    println!(
+                        "{}  ({})  {} sec / {} cards / {} prose  \"{}\"{}",
+                        m.slug,
+                        m.engine.as_str(),
+                        m.section_count,
+                        m.card_count,
+                        m.prose_count,
+                        m.title,
+                        pdf_note
+                    );
+                }
+            }
+        }
+        ManuscriptAction::Sync {
+            slug,
+            accept_clean,
+            check,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let ws_eval = evaluate_workspace(&ws);
+            if check {
+                let insp = inspect_manuscript(&ws, &ws_eval, &slug)?;
+                let clean = insp.clean_update_slots();
+                let conflicts = insp.conflict_slots();
+                for s in &clean {
+                    println!("[UPDATE] {s}");
+                }
+                for s in &conflicts {
+                    println!("[CONFLICT] {s}");
+                }
+                if !clean.is_empty() || !conflicts.is_empty() {
+                    bail!(
+                        "manuscript `{slug}` has {} clean update(s) and {} local conflict(s)",
+                        clean.len(),
+                        conflicts.len()
+                    );
+                }
+                println!("OK: manuscript `{slug}` is in sync.");
+            } else {
+                let act = if accept_clean {
+                    CardSyncAction::AcceptAllClean
+                } else {
+                    CardSyncAction::PreserveExisting
+                };
+                let path = sync_manuscript_files(&ws, &ws_eval, &slug, &act, &BTreeMap::new())?;
+                let insp = inspect_manuscript(&ws, &ws_eval, &slug)?;
+                println!(
+                    "Synced {} ({} clean update(s) remaining, {} conflict(s)).",
+                    path.strip_prefix(&ws.root).unwrap_or(&path).display(),
+                    insp.clean_update_slots().len(),
+                    insp.conflict_slots().len()
+                );
+            }
+        }
+        ManuscriptAction::ExportBib { slug } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let manifest = load_paper_manifest(&root, &slug)?;
+            let (bib_path, count) = export_manuscript_bib(&ws, &slug, &manifest)?;
+            println!(
+                "Wrote {} ({count} BibTeX entries).",
+                bib_path
+                    .strip_prefix(&ws.root)
+                    .unwrap_or(&bib_path)
+                    .display()
+            );
+        }
+        ManuscriptAction::Compile { slug } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let (pdf_path, _) = compile_manuscript_pdf(&ws, &slug).await?;
+            println!(
+                "Compiled {}.",
+                pdf_path
+                    .strip_prefix(&ws.root)
+                    .unwrap_or(&pdf_path)
+                    .display()
+            );
+        }
+        ManuscriptAction::Precheck { target, path } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
+            let raw = std::fs::read_to_string(&res.abs_path)?;
+            let pre = run_manuscript_prechecks_for_path(&raw, &res.rel_path, Some(&ws), res.thread);
             for b in &pre.blockers {
                 println!("[BLOCKER:{}] {}", b.code, b.message);
             }
@@ -74,7 +273,7 @@ pub(crate) async fn run_manuscript_command(
             );
         }
         ManuscriptAction::Verify {
-            thread,
+            target,
             path,
             driver,
             model,
@@ -83,14 +282,15 @@ pub(crate) async fn run_manuscript_command(
         } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
+            let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
             let eff = crate::settings::load_effective_settings(&ws);
             let drv = resolve_driver_name(driver, eff.default_referee_driver);
             let eff_level =
                 parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
             let (pre, receipt, inv) = verify_manuscript(
                 &ws,
-                &thread,
-                &path,
+                &res.namespace,
+                &res.rel_path,
                 &drv,
                 model.as_deref(),
                 eff_level,
@@ -103,7 +303,8 @@ pub(crate) async fn run_manuscript_command(
                 }
             }
             println!(
-                "Manuscript `{thread}/{path}` (sha {}) -> {} [{}]",
+                "Manuscript `{}` (sha {}) -> {} [{}]",
+                res.display,
                 &receipt.file_hash[..7.min(receipt.file_hash.len())],
                 receipt.verdict,
                 receipt.reviewer
@@ -130,25 +331,25 @@ pub(crate) async fn run_manuscript_command(
                 bail!("manuscript verification did not pass ({})", receipt.verdict);
             }
         }
-        ManuscriptAction::Status { thread, path } => {
+        ManuscriptAction::Status { target, path } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
-            let td = ws
-                .threads
-                .get(&thread)
-                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-            let abs = crate::workspace::safe_join(&td.dir, &path)?;
-            let cur_hash = sha256_file(&abs);
-            match load_manuscript_receipt(&root, &thread, &path) {
+            let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
+            let cur_hash = sha256_file(&res.abs_path);
+            match load_manuscript_receipt(&root, &res.namespace, &res.rel_path) {
                 None => {
-                    println!("No manuscript verification receipt recorded for `{thread}/{path}`.")
+                    println!(
+                        "No manuscript verification receipt recorded for `{}`.",
+                        res.display
+                    )
                 }
                 Some(rec) => {
                     let fresh = cur_hash
                         .as_deref()
                         .is_some_and(|h| !h.is_empty() && rec.file_hash == h);
                     println!(
-                        "Manuscript `{thread}/{path}`: {} ({}) by {} at {}",
+                        "Manuscript `{}`: {} ({}) by {} at {}",
+                        res.display,
                         rec.verdict,
                         if fresh {
                             "current"

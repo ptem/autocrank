@@ -346,15 +346,25 @@ pub fn run_manuscript_prechecks_for_path(
 
     let mut labels: BTreeSet<String> = BTreeSet::new();
     let mut refs: Vec<(usize, String)> = Vec::new();
-    let dead_slugs: Vec<&str> = td
-        .map(|t| {
-            t.claims
-                .iter()
-                .filter(|(_, d)| d.frontmatter.kind == crate::model::CardKind::DeadEnd)
-                .map(|(cid, _)| cid.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let dead_slugs: Vec<&str> = if let Some(t) = td {
+        t.claims
+            .iter()
+            .filter(|(_, d)| d.frontmatter.kind == crate::model::CardKind::DeadEnd)
+            .map(|(cid, _)| cid.as_str())
+            .collect()
+    } else if let Some(w) = ws {
+        w.threads
+            .values()
+            .flat_map(|t| {
+                t.claims
+                    .iter()
+                    .filter(|(_, d)| d.frontmatter.kind == crate::model::CardKind::DeadEnd)
+                    .map(|(cid, _)| cid.as_str())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut seen_dead: BTreeSet<&str> = BTreeSet::new();
 
     let typst_stripped;

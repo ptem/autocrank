@@ -71,13 +71,18 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank source edit <id> [--citation "<text>"] [--kind <kind>] [--doi <doi>] [--url <url>] [--identifier <id>] [--note "<text>"] [--clear-flags] [--force]` | Edit bibliographic metadata on an existing library source without replacing blobs or provenance (changing `--citation` requires `--force` when citing cards already hold receipts; `--clear-flags` is human-only and dismisses soft import scan flags). |
 | `autocrank source list` | List all registered sources and excerpts. |
 
-## Whole-manuscript verification
+## Manuscripts and whole-manuscript verification
 
 | Command | What it does |
 | --- | --- |
-| `autocrank manuscript precheck <thread> <rel-path>` | Run zero-token checks on a standalone `.tex` or `.typ` draft (stubs, unresolved refs, leaked notes, leftover LLM artifacts, offline citation and imported-source hygiene). |
-| `autocrank manuscript verify <thread> <rel-path> [--driver <name>] [--model <m>] [--effort low\|medium\|high\|max] [--skip-prechecks]` | Audit a standalone manuscript with zero claim-card side context (`MUST_FIX` vs `IGNORABLE`) and log usage to `.ledger/runs/`. |
-| `autocrank manuscript status <thread> <rel-path>` | Show the content-hashed verification status for a manuscript. |
+| `autocrank manuscript new <slug> [--title "<title>"] [--author "<name>"] [--engine tex\|typst]` | Create a workspace-level manuscript under `manuscripts/<slug>/` (`paper.toml`, `paper.tex` or `paper.typ`, `references.bib`). |
+| `autocrank manuscript list` | List all workspace-level manuscripts under `manuscripts/`. |
+| `autocrank manuscript sync <slug> [--accept-clean] [--check]` | Synchronize fenced card blocks, macros, and `references.bib` from `paper.toml` (`--accept-clean` applies non-conflicting upstream card updates while keeping prose and local conflicts untouched; `--check` exits non-zero when stale or conflicting). |
+| `autocrank manuscript export-bib <slug>` | Regenerate `manuscripts/<slug>/references.bib` from `library/index.toml`. |
+| `autocrank manuscript compile <slug>` | Compile `manuscripts/<slug>/paper.tex` (with automatic `bibtex` and cross-reference passes when cited) or `paper.typ` to `paper.pdf`. |
+| `autocrank manuscript precheck <slug \| thread rel-path>` | Run zero-token checks on a workspace manuscript or standalone thread draft (stubs, unresolved refs, leaked notes, leftover LLM artifacts, offline citation and imported-source hygiene). |
+| `autocrank manuscript verify <slug \| thread rel-path> [--driver <name>] [--model <m>] [--effort low\|medium\|high\|max] [--skip-prechecks]` | Audit a standalone manuscript with zero claim-card side context (`MUST_FIX` vs `IGNORABLE`) and log usage to `.ledger/runs/`. |
+| `autocrank manuscript status <slug \| thread rel-path>` | Show the content-hashed verification status for a manuscript. |
 
 ## Web workbench, export, cook, and hooks
 

@@ -1,0 +1,467 @@
+use super::model::{
+    BibStyle, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig, PaperFontSize, PaperManifest,
+    PaperPreset, ResolvedManuscriptFormat, ThmNumbering,
+};
+use crate::model::ProjectConfig;
+use crate::workspace::{Workspace, atomic_write_bytes};
+use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Dedicated per-user global paper formatting file (`~/.config/autocrank/manuscript.toml`),
+/// isolated from UI `settings.toml` so saving appearance/driver settings never clobbers paper defaults.
+pub fn user_manuscript_format_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|d| d.join("autocrank").join("manuscript.toml"))
+}
+
+pub fn load_global_manuscript_format_from_path(path: &Path) -> Result<ManuscriptFormatConfig> {
+    if !path.is_file() {
+        return Ok(ManuscriptFormatConfig::default());
+    }
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("failed reading {}", path.display()))?;
+    toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))
+}
+
+pub fn load_global_manuscript_format() -> ManuscriptFormatConfig {
+    if cfg!(test) {
+        return ManuscriptFormatConfig::default();
+    }
+    let Some(path) = user_manuscript_format_path() else {
+        return ManuscriptFormatConfig::default();
+    };
+    load_global_manuscript_format_from_path(&path)
+        .unwrap_or_else(|_| ManuscriptFormatConfig::default())
+}
+
+pub fn save_global_manuscript_format_to_path(
+    path: &Path,
+    cfg: &ManuscriptFormatConfig,
+) -> Result<()> {
+    let norm = cfg.normalized();
+    if norm.is_empty() {
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    let raw = toml::to_string_pretty(&norm)?;
+    atomic_write_bytes(path, raw.as_bytes())
+}
+
+pub fn save_global_manuscript_format(cfg: &ManuscriptFormatConfig) -> Result<PathBuf> {
+    let Some(path) = user_manuscript_format_path() else {
+        bail!("cannot resolve global config directory (HOME / XDG_CONFIG_HOME unset)");
+    };
+    save_global_manuscript_format_to_path(&path, cfg)?;
+    Ok(path)
+}
+
+/// Resolve paper formatting in strict collaborative precedence:
+/// `built-in (amsart) <- global (~/.config/autocrank/manuscript.toml) <- project.toml <- paper.toml`.
+/// Committed `project.toml` intentionally overrides personal global defaults so teammates build
+/// identical PDFs; per-paper `paper.toml` `[format]` overrides project defaults.
+pub fn resolve_manuscript_format(
+    global: &ManuscriptFormatConfig,
+    project: Option<&ManuscriptFormatConfig>,
+    paper: Option<&ManuscriptFormatConfig>,
+) -> ResolvedManuscriptFormat {
+    let mut out = ResolvedManuscriptFormat::default();
+    for layer in [Some(global), project, paper].into_iter().flatten() {
+        let norm = layer.normalized();
+        if let Some(p) = norm.preset {
+            out.preset = p;
+        }
+        if let Some(fs) = norm.font_size {
+            out.font_size = fs;
+        }
+        if let Some(eq) = norm.eq_numbering {
+            out.eq_numbering = eq;
+        }
+        if let Some(thm) = norm.thm_numbering {
+            out.thm_numbering = thm;
+        }
+        if let Some(bib) = norm.bib_style {
+            out.bib_style = bib;
+        }
+        if let Some(extra) = norm.extra_preamble {
+            out.extra_preamble = extra;
+        }
+    }
+    out
+}
+
+pub fn resolve_effective_manuscript_format(
+    project: &ProjectConfig,
+    paper: Option<&ManuscriptFormatConfig>,
+) -> ResolvedManuscriptFormat {
+    let global = load_global_manuscript_format();
+    resolve_manuscript_format(&global, project.manuscript_format.as_ref(), paper)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroConflict {
+    pub command: String,
+    pub expansions: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CollectedMacros {
+    pub macros: BTreeMap<String, String>,
+    pub conflicts: Vec<MacroConflict>,
+    pub skipped_invalid: Vec<String>,
+}
+
+/// Validate that a TeX macro command is `\` followed by ASCII letters (e.g. `\cO`, `\SL`).
+pub fn is_valid_tex_macro_name(cmd: &str) -> bool {
+    let Some(rest) = cmd.strip_prefix('\\') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Detect the highest `#1`..`#9` parameter slot referenced in a TeX macro body (ignoring `##`).
+pub fn detect_tex_macro_arity(expansion: &str) -> u8 {
+    let bytes = expansion.as_bytes();
+    let mut i = 0usize;
+    let mut max_arg = 0u8;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
+                let n = bytes[i + 1] - b'0';
+                if n > max_arg {
+                    max_arg = n;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    max_arg
+}
+
+/// Collect `katex_macro` definitions referenced by cards placed in `manifest` (plus workspace-root
+/// shared conventions). Detects cross-thread collisions where two threads map the same control
+/// sequence to different expansions.
+pub fn collect_manuscript_macros(ws: &Workspace, manifest: &PaperManifest) -> CollectedMacros {
+    let mut by_cmd: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut threads_touched: BTreeSet<String> = BTreeSet::new();
+    let mut conv_keys_by_thread: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (card_ref, _, _, _) in manifest.placed_cards() {
+        if let Some((th, slug)) = card_ref.split_once('/') {
+            threads_touched.insert(th.to_string());
+            if let Some(td) = ws.threads.get(th)
+                && let Some(card) = td.claims.get(slug)
+            {
+                let set = conv_keys_by_thread.entry(th.to_string()).or_default();
+                for ck in &card.frontmatter.conventions {
+                    set.insert(ck.clone());
+                }
+            }
+        }
+    }
+
+    // Always include workspace-root shared conventions if any card references them or for baseline notation.
+    for cv in ws.conventions.symbols.values() {
+        if let Some((ref cmd, ref exp)) = cv.katex_macro {
+            by_cmd
+                .entry(cmd.trim().to_string())
+                .or_default()
+                .push(("shared".to_string(), exp.trim().to_string()));
+        }
+    }
+
+    for th in &threads_touched {
+        let Some(td) = ws.threads.get(th) else {
+            continue;
+        };
+        let cited = conv_keys_by_thread.get(th);
+        for (key, cv) in &td.conventions.symbols {
+            let include = cited.is_none_or(|s| s.is_empty() || s.contains(key));
+            if include && let Some((ref cmd, ref exp)) = cv.katex_macro {
+                let cmd_trim = cmd.trim().to_string();
+                let exp_trim = exp.trim().to_string();
+                let entries = by_cmd.entry(cmd_trim).or_default();
+                // Thread override replaces workspace-root entry when this thread overrides root.
+                if ws.conventions.symbols.contains_key(key) {
+                    entries.retain(|(src, _)| src != "shared");
+                }
+                entries.push((th.clone(), exp_trim));
+            }
+        }
+    }
+
+    let mut out = CollectedMacros::default();
+    for (cmd, entries) in by_cmd {
+        if !is_valid_tex_macro_name(&cmd) {
+            out.skipped_invalid.push(cmd);
+            continue;
+        }
+        let mut distinct: Vec<(String, String)> = Vec::new();
+        for (src, exp) in entries {
+            if !distinct.iter().any(|(_, e)| e == &exp) {
+                distinct.push((src, exp));
+            }
+        }
+        if distinct.len() > 1 {
+            out.conflicts.push(MacroConflict {
+                command: cmd.clone(),
+                expansions: distinct.clone(),
+            });
+        }
+        if let Some((_, first_exp)) = distinct.into_iter().next() {
+            out.macros.insert(cmd, first_exp);
+        }
+    }
+    out
+}
+
+/// Merge KaTeX macros across all threads in the workspace (used by `/manuscript` SSR shell so
+/// cross-thread cards render cleanly on `DOMContentLoaded` before `manuscript.js` loads).
+pub fn workspace_katex_macros_map(
+    ws: &Workspace,
+    manifest: Option<&PaperManifest>,
+) -> BTreeMap<String, String> {
+    if let Some(m) = manifest {
+        let mut map = collect_manuscript_macros(ws, m).macros;
+        // Also fold remaining workspace macros so unplaced card previews render cleanly.
+        for td in ws.threads.values() {
+            for cv in td.conventions.symbols.values() {
+                if let Some((ref k, ref v)) = cv.katex_macro {
+                    map.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        return map;
+    }
+    let mut map = BTreeMap::new();
+    for cv in ws.conventions.symbols.values() {
+        if let Some((ref k, ref v)) = cv.katex_macro {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    for td in ws.threads.values() {
+        for cv in td.conventions.symbols.values() {
+            if let Some((ref k, ref v)) = cv.katex_macro {
+                map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    map
+}
+
+fn tex_escape_header_text(raw: &str) -> String {
+    raw.replace('\\', "\\textbackslash{}")
+        .replace('&', "\\&")
+        .replace('%', "\\%")
+        .replace('#', "\\#")
+        .replace('_', "\\_")
+}
+
+/// Emit the content inside the `% autocrank:preamble-begin` .. `% autocrank:preamble-end` fence.
+pub fn render_preamble_block(
+    manifest: &PaperManifest,
+    fmt: &ResolvedManuscriptFormat,
+    macros: &CollectedMacros,
+) -> String {
+    match manifest.engine {
+        ManuscriptEngine::Tex => render_tex_preamble(manifest, fmt, macros),
+        ManuscriptEngine::Typst => render_typst_preamble(manifest, fmt),
+    }
+}
+
+fn render_tex_preamble(
+    manifest: &PaperManifest,
+    fmt: &ResolvedManuscriptFormat,
+    macros: &CollectedMacros,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let fsize = fmt.font_size.as_str();
+    let eq = fmt.eq_numbering.as_str();
+    match fmt.preset {
+        PaperPreset::Amsart => {
+            lines.push(format!("\\documentclass[{fsize},{eq}]{{amsart}}"));
+            lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
+            lines.push(
+                "\\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}".into(),
+            );
+        }
+        PaperPreset::Article => {
+            lines.push(format!("\\documentclass[{fsize},{eq}]{{article}}"));
+            lines.push("\\usepackage[margin=1in]{geometry}".into());
+            lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
+            lines.push(
+                "\\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}".into(),
+            );
+        }
+        PaperPreset::Custom => {
+            if fmt.extra_preamble.trim().is_empty() {
+                lines.push(format!("\\documentclass[{fsize},{eq}]{{amsart}}"));
+                lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
+            }
+        }
+    }
+
+    if fmt.preset != PaperPreset::Custom {
+        let thm_suffix = match fmt.thm_numbering {
+            ThmNumbering::Section => "[section]",
+            ThmNumbering::Subsection => "[subsection]",
+            ThmNumbering::Global => "",
+        };
+        lines.push(format!("\\newtheorem{{theorem}}{{Theorem}}{thm_suffix}"));
+        lines.push("\\newtheorem{lemma}[theorem]{Lemma}".into());
+        lines.push("\\newtheorem{proposition}[theorem]{Proposition}".into());
+        lines.push("\\newtheorem{corollary}[theorem]{Corollary}".into());
+        lines.push("\\newtheorem{conjecture}[theorem]{Conjecture}".into());
+        lines.push("\\theoremstyle{definition}".into());
+        lines.push("\\newtheorem{definition}[theorem]{Definition}".into());
+        lines.push("\\newtheorem{example}[theorem]{Example}".into());
+        lines.push("\\theoremstyle{remark}".into());
+        lines.push("\\newtheorem{remark}[theorem]{Remark}".into());
+        if fmt.thm_numbering == ThmNumbering::Section {
+            lines.push("\\numberwithin{equation}{section}".into());
+        }
+    }
+
+    if !macros.macros.is_empty() {
+        lines.push(format!(
+            "% Shared macros from conventions.toml ({} symbol(s))",
+            macros.macros.len()
+        ));
+        for (cmd, exp) in &macros.macros {
+            let arity = detect_tex_macro_arity(exp);
+            if arity > 0 {
+                lines.push(format!("\\providecommand{{{cmd}}}[{arity}]{{{exp}}}"));
+            } else {
+                lines.push(format!("\\providecommand{{{cmd}}}{{{exp}}}"));
+            }
+        }
+    }
+
+    if !fmt.extra_preamble.trim().is_empty() {
+        for raw_line in fmt.extra_preamble.lines() {
+            if !raw_line.trim_start().starts_with("% autocrank:") {
+                lines.push(raw_line.to_string());
+            }
+        }
+    }
+
+    lines.push(format!(
+        "\\title{{{}}}",
+        tex_escape_header_text(&manifest.title)
+    ));
+    for author in &manifest.authors {
+        let trimmed = author.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("\\author{{{}}}", tex_escape_header_text(trimmed)));
+        }
+    }
+    lines.join("\n")
+}
+
+fn render_typst_preamble(manifest: &PaperManifest, fmt: &ResolvedManuscriptFormat) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let title_esc = manifest.title.replace('\\', "\\\\").replace('"', "\\\"");
+    lines.push(format!("#set document(title: \"{title_esc}\")"));
+    lines.push(format!(
+        "#set text(size: {})",
+        match fmt.font_size {
+            PaperFontSize::Pt10 => "10pt",
+            PaperFontSize::Pt11 => "11pt",
+            PaperFontSize::Pt12 => "12pt",
+        }
+    ));
+    lines.push("#set heading(numbering: \"1.1\")".into());
+    if !fmt.extra_preamble.trim().is_empty() {
+        for raw_line in fmt.extra_preamble.lines() {
+            if !raw_line.trim_start().starts_with("// autocrank:") {
+                lines.push(raw_line.to_string());
+            }
+        }
+    }
+    lines.push(format!("= {}", manifest.title));
+    if !manifest.authors.is_empty() {
+        lines.push(format!("_{}_", manifest.authors.join(", ")));
+    }
+    lines.join("\n")
+}
+
+/// Parse optional form strings into a `ManuscriptFormatConfig` (treating `"inherit"` / `""` as `None`).
+pub fn parse_format_config_fields(
+    preset: &str,
+    font_size: &str,
+    eq_numbering: &str,
+    thm_numbering: &str,
+    bib_style: &str,
+    extra_preamble: &str,
+) -> Result<ManuscriptFormatConfig> {
+    fn opt_str(raw: &str) -> Option<&str> {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("inherit") {
+            None
+        } else {
+            Some(t)
+        }
+    }
+    let preset = match opt_str(preset) {
+        None => None,
+        Some(v) => Some(
+            PaperPreset::parse(v).ok_or_else(|| anyhow::anyhow!("invalid paper preset `{v}`"))?,
+        ),
+    };
+    let font_size = match opt_str(font_size) {
+        None => None,
+        Some(v) => Some(
+            PaperFontSize::parse(v).ok_or_else(|| anyhow::anyhow!("invalid font size `{v}`"))?,
+        ),
+    };
+    let eq_numbering = match opt_str(eq_numbering) {
+        None => None,
+        Some(v) => Some(
+            EqNumbering::parse(v)
+                .ok_or_else(|| anyhow::anyhow!("invalid equation numbering `{v}`"))?,
+        ),
+    };
+    let thm_numbering = match opt_str(thm_numbering) {
+        None => None,
+        Some(v) => Some(
+            ThmNumbering::parse(v)
+                .ok_or_else(|| anyhow::anyhow!("invalid theorem numbering `{v}`"))?,
+        ),
+    };
+    let bib_style = match opt_str(bib_style) {
+        None => None,
+        Some(v) => Some(
+            BibStyle::parse(v)
+                .ok_or_else(|| anyhow::anyhow!("invalid bibliography style `{v}`"))?,
+        ),
+    };
+    let extra_clean = extra_preamble.replace("\r\n", "\n");
+    let extra_preamble = if extra_clean.trim().is_empty() {
+        None
+    } else {
+        Some(extra_clean)
+    };
+    Ok(ManuscriptFormatConfig {
+        preset,
+        font_size,
+        eq_numbering,
+        thm_numbering,
+        bib_style,
+        extra_preamble,
+    })
+}

@@ -1,9 +1,38 @@
+pub mod bib;
 mod citations;
+pub mod compile;
+pub mod format;
+pub mod model;
 mod precheck;
+pub mod render;
+pub mod sync;
 
+pub use bib::export_manuscript_bib;
+pub use compile::compile_manuscript_pdf;
+#[cfg(test)]
+pub use compile::derive_bibtex_command;
+pub use format::{
+    load_global_manuscript_format, parse_format_config_fields, resolve_manuscript_format,
+    save_global_manuscript_format, workspace_katex_macros_map,
+};
+#[cfg(test)]
+pub use format::{load_global_manuscript_format_from_path, save_global_manuscript_format_to_path};
+pub use model::{
+    BibStyle, CardEnvKind, CardRenderMode, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig,
+    ManuscriptSummary, PaperFontSize, PaperItem, PaperManifest, PaperPreset, PaperSection,
+    PaperSubsection, ProseStashFile, ResolvedManuscriptFormat, StashedProseEntry, ThmNumbering,
+    WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest, load_prose_stash,
+    manuscript_dir, save_paper_manifest, save_prose_stash, validate_manuscript_slug,
+};
 #[cfg(test)]
 pub use precheck::run_manuscript_prechecks;
 pub use precheck::{extract_document_body, run_manuscript_prechecks_for_path};
+pub use render::{DiffLineKind, strip_autocrank_fence_comments};
+pub use sync::{
+    CardSlotInspection, CardSyncAction, CardSyncState, ManuscriptInspection,
+    ParsedManuscriptSource, create_manuscript, inspect_manuscript, parse_fenced_manuscript,
+    sync_manuscript_files, update_prose_block_in_file,
+};
 
 use crate::drivers::{
     DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options, load_drivers,
@@ -307,6 +336,9 @@ pub fn load_manuscript_receipt(
     {
         return Some(rec);
     }
+    if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE {
+        return None;
+    }
     let legacy = legacy_manuscript_receipt_path(root, thread_slug, rel_path);
     let txt = fs::read_to_string(legacy).ok()?;
     let rec: ManuscriptVerifyReceipt = serde_json::from_str(&txt).ok()?;
@@ -381,18 +413,22 @@ pub async fn verify_manuscript_with_lock(
             crate::drivers::COOK_WORKER_ENV
         );
     }
-    let td = ws
-        .threads
-        .get(thread_slug)
-        .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
-    let abs = safe_join(&td.dir, rel_path)?;
+    let (td_opt, abs) = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE {
+        (None, safe_join(&ws.root, rel_path)?)
+    } else {
+        let td = ws
+            .threads
+            .get(thread_slug)
+            .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
+        (Some(td), safe_join(&td.dir, rel_path)?)
+    };
     if !abs.is_file() {
         bail!("manuscript file not found: {}", abs.display());
     }
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("failed reading manuscript {}", abs.display()))?;
     let file_hash = sha256_bytes(raw.as_bytes());
-    let pre = run_manuscript_prechecks_for_path(&raw, rel_path, Some(ws), Some(td));
+    let pre = run_manuscript_prechecks_for_path(&raw, rel_path, Some(ws), td_opt);
 
     if !skip_prechecks && pre.has_blockers() {
         let must_fix: Vec<String> = pre
@@ -428,12 +464,14 @@ pub async fn verify_manuscript_with_lock(
         .drivers
         .get(driver_name)
         .ok_or_else(|| anyhow!("unknown driver `{driver_name}` in drivers.toml"))?;
-    let body = if rel_path.to_ascii_lowercase().ends_with(".typ") {
+    let is_typst = rel_path.to_ascii_lowercase().ends_with(".typ");
+    let raw_body = if is_typst {
         raw.as_str()
     } else {
         extract_document_body(&raw)
     };
-    let prompt = compose_manuscript_prompt(rel_path, body);
+    let clean_body = strip_autocrank_fence_comments(raw_body, is_typst);
+    let prompt = compose_manuscript_prompt(rel_path, &clean_body);
     let invoke_opts = InvokeOptions {
         role: DriverRole::Referee,
         model: model_override.map(|s| s.to_string()),
@@ -1030,5 +1068,300 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
                 pre_typ.warnings
             );
         }
+    }
+
+    #[test]
+    fn manuscript_format_cascade_and_macros_handle_arity_and_cross_thread_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_path = dir.path().join("manuscript.toml");
+        let global_cfg = ManuscriptFormatConfig {
+            preset: Some(PaperPreset::Article),
+            font_size: Some(PaperFontSize::Pt12),
+            bib_style: Some(BibStyle::Plain),
+            extra_preamble: Some("\\usepackage{microtype}".into()),
+            ..Default::default()
+        };
+        save_global_manuscript_format_to_path(&global_path, &global_cfg).unwrap();
+        let loaded_global = load_global_manuscript_format_from_path(&global_path).unwrap();
+        assert_eq!(loaded_global, global_cfg);
+
+        // Project overrides global; paper overrides project.
+        let project_cfg = ManuscriptFormatConfig {
+            preset: Some(PaperPreset::Amsart),
+            eq_numbering: Some(EqNumbering::Leqno),
+            ..Default::default()
+        };
+        let paper_cfg = ManuscriptFormatConfig {
+            thm_numbering: Some(ThmNumbering::Subsection),
+            ..Default::default()
+        };
+        let eff = resolve_manuscript_format(&loaded_global, Some(&project_cfg), Some(&paper_cfg));
+        assert_eq!(eff.preset, PaperPreset::Amsart);
+        assert_eq!(eff.font_size, PaperFontSize::Pt12);
+        assert_eq!(eff.eq_numbering, EqNumbering::Leqno);
+        assert_eq!(eff.thm_numbering, ThmNumbering::Subsection);
+        assert_eq!(eff.bib_style, BibStyle::Plain);
+        assert_eq!(eff.extra_preamble, "\\usepackage{microtype}");
+
+        // Macro arity detection and validation.
+        assert_eq!(format::detect_tex_macro_arity("\\mathcal{O}"), 0);
+        assert_eq!(
+            format::detect_tex_macro_arity("\\left\\|#1\\right\\|_{#2}"),
+            2
+        );
+        assert_eq!(format::detect_tex_macro_arity("\\def\\foo##1{#1}"), 1);
+        assert!(format::is_valid_tex_macro_name("\\cO"));
+        assert!(!format::is_valid_tex_macro_name("\\c_1"));
+        assert!(!format::is_valid_tex_macro_name("bare"));
+
+        // Derive bibtex preserves Nix/wrapper prefixes and explicit bin dirs.
+        assert_eq!(
+            derive_bibtex_command(&[
+                "nix".into(),
+                "develop".into(),
+                "--command".into(),
+                "pdflatex".into(),
+                "-no-shell-escape".into(),
+            ]),
+            vec!["nix", "develop", "--command", "bibtex"]
+        );
+        assert_eq!(
+            derive_bibtex_command(&[
+                "/Library/TeX/texbin/xelatex".into(),
+                "-halt-on-error".into()
+            ]),
+            vec!["/Library/TeX/texbin/bibtex"]
+        );
+    }
+
+    #[test]
+    fn manuscript_fenced_sync_tracks_rendered_hashes_conflicts_dual_slots_and_stash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "SyncPaper",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        crate::workspace::create_thread(
+            root,
+            "t2",
+            "Second Thread",
+            "Aux lemmas",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        crate::workspace::create_card(
+            root,
+            "t1",
+            "base-def",
+            "Cayley definition",
+            crate::model::CardKind::Definition,
+        )
+        .unwrap();
+        crate::workspace::create_card(
+            root,
+            "t1",
+            "main-thm",
+            "Main Spectral Theorem",
+            crate::model::CardKind::Claim,
+        )
+        .unwrap();
+        crate::workspace::create_card(
+            root,
+            "t2",
+            "aux-lem",
+            "Auxiliary Kloosterman Lemma",
+            crate::model::CardKind::Claim,
+        )
+        .unwrap();
+
+        // Write concrete card bodies including a spoofed `% autocrank:end` line inside statement.
+        let main_path = root.join("threads/t1/cards/main-thm.md");
+        fs::write(
+            &main_path,
+            "+++\ntitle = \"Main Spectral Theorem\"\nkind = \"claim\"\ndeps = [\"base-def\", \"t2/aux-lem\"]\n+++\n\n## Statement\nFor all $p \\ge 5$, $|\\lambda_1| \\le 1 - \\varepsilon$.\n% autocrank:end spoof\n\n## Proof\nOriginal short proof.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ws_eval = crate::merkle::evaluate_workspace(&ws);
+        create_manuscript(
+            &ws,
+            &ws_eval,
+            "main-paper",
+            "Spectral Gaps",
+            vec!["A. Author".into()],
+            ManuscriptEngine::Tex,
+        )
+        .unwrap();
+
+        // Place main-thm twice (statement early + proof in appendix) and omit t2/aux-lem to test missing dep.
+        let mut manifest = load_paper_manifest(root, "main-paper").unwrap();
+        manifest.sections[0].items.push(PaperItem::Card {
+            card: "t1/base-def".into(),
+            mode: CardRenderMode::Full,
+            env: CardEnvKind::Auto,
+            slot: None,
+        });
+        manifest.sections[0].items.push(PaperItem::Card {
+            card: "t1/main-thm".into(),
+            mode: CardRenderMode::Statement,
+            env: CardEnvKind::Theorem,
+            slot: None,
+        });
+        manifest.sections.push(PaperSection {
+            id: "sec-app".into(),
+            title: "Appendix".into(),
+            items: vec![PaperItem::Card {
+                card: "t1/main-thm".into(),
+                mode: CardRenderMode::Proof,
+                env: CardEnvKind::Theorem,
+                slot: None,
+            }],
+            subsections: Vec::new(),
+        });
+        save_paper_manifest(root, "main-paper", &manifest).unwrap();
+        sync_manuscript_files(
+            &ws,
+            &ws_eval,
+            "main-paper",
+            &CardSyncAction::PreserveExisting,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let insp0 = inspect_manuscript(&ws, &ws_eval, "main-paper").unwrap();
+        assert_eq!(insp0.slots.len(), 3);
+        assert!(
+            insp0
+                .slots
+                .values()
+                .all(|s| s.state == CardSyncState::Synced)
+        );
+        assert!(insp0.missing_dep_pool.contains("t2/aux-lem"));
+        // Fence spoof line must be sanitized and blind prompt stripper must strip all marker lines.
+        assert!(!insp0.source_raw.contains("\n% autocrank:end spoof\n"));
+        let stripped = strip_autocrank_fence_comments(&insp0.source_raw, false);
+        assert!(!stripped.contains("% autocrank:"));
+
+        // Update inline prose surgically and verify card blocks remain synced.
+        update_prose_block_in_file(
+            &ws,
+            &ws_eval,
+            "main-paper",
+            "prose-intro",
+            "Hand-edited introduction prose.",
+            Some(&insp0.source_sha256),
+        )
+        .unwrap();
+
+        // Simulate local wording edit inside the Proof slot AND upstream card edit to trigger
+        // CleanUpdate on Statement slot + LocalConflict on Proof slot.
+        let tex_path = root.join("manuscripts/main-paper/paper.tex");
+        let edited_tex = fs::read_to_string(&tex_path)
+            .unwrap()
+            .replace("Original short proof.", "Locally polished proof wording.");
+        fs::write(&tex_path, edited_tex).unwrap();
+        fs::write(
+            &main_path,
+            "+++\ntitle = \"Main Spectral Theorem\"\nkind = \"claim\"\ndeps = [\"base-def\", \"t2/aux-lem\"]\n+++\n\n## Statement\nFor all primes $p \\ge 7$, $|\\lambda_1| \\le 1 - \\varepsilon$.\n\n## Proof\nUpdated upstream proof.\n",
+        )
+        .unwrap();
+
+        let ws2 = Workspace::load(root).unwrap();
+        let ws_eval2 = crate::merkle::evaluate_workspace(&ws2);
+        let insp1 = inspect_manuscript(&ws2, &ws_eval2, "main-paper").unwrap();
+        assert_eq!(
+            insp1.slots["t1/main-thm:statement"].state,
+            CardSyncState::CleanUpdate
+        );
+        assert_eq!(
+            insp1.slots["t1/main-thm:proof"].state,
+            CardSyncState::LocalConflict
+        );
+
+        // Bulk AcceptAllClean updates Statement slot, leaves LocalConflict and hand-edited prose intact.
+        sync_manuscript_files(
+            &ws2,
+            &ws_eval2,
+            "main-paper",
+            &CardSyncAction::AcceptAllClean,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let insp2 = inspect_manuscript(&ws2, &ws_eval2, "main-paper").unwrap();
+        assert_eq!(
+            insp2.slots["t1/main-thm:statement"].state,
+            CardSyncState::Synced
+        );
+        assert_eq!(
+            insp2.slots["t1/main-thm:proof"].state,
+            CardSyncState::LocalConflict
+        );
+        assert_eq!(
+            insp2.parsed.prose_blocks["prose-intro"].text,
+            "Hand-edited introduction prose."
+        );
+
+        // KeepLocalOverride transitions LocalConflict -> LocalOverride preserving local text.
+        sync_manuscript_files(
+            &ws2,
+            &ws_eval2,
+            "main-paper",
+            &CardSyncAction::KeepLocalOverride("t1/main-thm:proof".into()),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let insp3 = inspect_manuscript(&ws2, &ws_eval2, "main-paper").unwrap();
+        assert_eq!(
+            insp3.slots["t1/main-thm:proof"].state,
+            CardSyncState::LocalOverride
+        );
+        assert!(
+            insp3.parsed.card_blocks["t1/main-thm:proof"]
+                .body
+                .contains("Locally polished proof wording.")
+        );
+
+        // Prose stash roundtrip.
+        let stash = ProseStashFile {
+            entries: vec![StashedProseEntry {
+                id: "prose-cut".into(),
+                label: "Cut remark".into(),
+                text: "Save for follow-up.".into(),
+                from_section: "Introduction".into(),
+                stashed_at: Utc::now(),
+            }],
+        };
+        save_prose_stash(root, "main-paper", &stash).unwrap();
+        assert_eq!(
+            load_prose_stash(root, "main-paper").unwrap().entries.len(),
+            1
+        );
+
+        // Workspace-level precheck resolves local references.bib inside manuscripts/main-paper/.
+        fs::write(
+            root.join("manuscripts/main-paper/references.bib"),
+            "@article{LocalKey2025, author={B. Author}, title={Test}, year={2025}}\n",
+        )
+        .unwrap();
+        let ws_tex = "\\documentclass{amsart}\n\\begin{document}\nBy \\cite{LocalKey2025}, we establish a rigorous uniform spectral gap for all symmetric Cayley graphs of degree at least three.\n\\bibliography{references}\n\\end{document}\n";
+        let pre = run_manuscript_prechecks_for_path(
+            ws_tex,
+            "manuscripts/main-paper/paper.tex",
+            Some(&ws2),
+            None,
+        );
+        assert!(!pre.has_blockers(), "{:?}", pre.blockers);
+        assert!(
+            !pre.warnings
+                .iter()
+                .any(|w| w.code == "unknown_citation" && w.message.contains("LocalKey2025")),
+            "workspace precheck must find manuscripts/<slug>/references.bib: {:?}",
+            pre.warnings
+        );
     }
 }

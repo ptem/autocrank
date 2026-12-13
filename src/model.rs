@@ -66,6 +66,9 @@ pub struct ProjectConfig {
     /// Optional UI theme: "default" | "balmer" (Hydrogen Balmer spectrography)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Optional project-wide paper formatting defaults (overrides user global defaults, overridden by paper.toml).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscript_format: Option<crate::manuscript::ManuscriptFormatConfig>,
 }
 
 impl Default for ProjectConfig {
@@ -85,6 +88,7 @@ impl Default for ProjectConfig {
             default_dev_effort: None,
             default_referee_effort: None,
             theme: None,
+            manuscript_format: None,
         }
     }
 }

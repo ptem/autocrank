@@ -365,6 +365,7 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
                     | "pyc"
                     | "aux"
                     | "log"
+                    | "out"
                     | "fls"
                     | "fdb_latexmk"
                     | "toc"
@@ -419,11 +420,12 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
                 ));
             }
             if file_name.to_ascii_lowercase().ends_with(".pdf") {
-                let is_compiled_note =
-                    parts.len() >= 4 && parts[0] == "threads" && parts[2] == "notes";
-                if !is_compiled_note {
+                let is_compiled =
+                    (parts.len() >= 4 && parts[0] == "threads" && parts[2] == "notes")
+                        || (parts.len() >= 3 && parts[0] == "manuscripts");
+                if !is_compiled {
                     return Err(
-                        "raw PDF outside threads/*/notes/ — use `autocrank source add <file>` instead"
+                        "raw PDF outside threads/*/notes/ or manuscripts/ — use `autocrank source add <file>` instead"
                             .into(),
                     );
                 }
@@ -451,6 +453,7 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
                 | "lean-toolchain"
         ) || norm.starts_with("threads/")
             || norm.starts_with("formal/")
+            || norm.starts_with("manuscripts/")
             || norm.starts_with("library/excerpts/")
             || norm.starts_with("library/transcripts/")
             || norm.starts_with(".evidence/")
@@ -2184,19 +2187,13 @@ pub(crate) async fn resolve_deferred_evidence(
                     .or(t.as_ref())
                     .or(b.as_ref())
                     .map(|r| r.rel_path.as_str());
-                let thread_slug = path.strip_prefix(".evidence/").and_then(|r| {
-                    let mut it = r.split('/');
-                    match it.next() {
-                        Some("_manuscripts") => it.next(),
-                        other => other,
-                    }
-                });
-                let cur_file_hash = match (thread_slug, rel_ms) {
-                    (Some(ts), Some(rel)) => safe_join(&root.join("threads").join(ts), rel)
-                        .ok()
-                        .and_then(|p| sha256_file(&p)),
-                    _ => None,
-                };
+                let cur_file_hash = rel_ms
+                    .and_then(|rel| {
+                        crate::manuscript::model::resolve_manuscript_receipt_source_path(
+                            root, path, rel,
+                        )
+                    })
+                    .and_then(|p| sha256_file(&p));
                 match merge_manuscript_3way(
                     b.as_ref(),
                     o.as_ref(),

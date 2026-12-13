@@ -82,6 +82,7 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
     for top in [
         "project.toml",
         "conventions.toml",
+        "library/index.toml",
         "lakefile.toml",
         "lakefile.lean",
         "flake.nix",
@@ -98,6 +99,7 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
     for dir in [
         "threads",
         "formal",
+        "manuscripts",
         "library/excerpts",
         "library/transcripts",
         ".evidence",
@@ -106,13 +108,6 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
         if p.is_dir() {
             walk(root, &p, &mut hits);
         }
-    }
-    let idx = root.join("library/index.toml");
-    if idx.is_file()
-        && let Ok(text) = fs::read_to_string(&idx)
-        && has_conflict_markers(&text)
-    {
-        hits.push("library/index.toml".to_string());
     }
     hits.sort();
     hits.dedup();
