@@ -43,7 +43,9 @@ jobs:
           sh -n install.sh
           shellcheck -S warning -s sh install.sh
           shellcheck -S warning scripts/*.sh
-          python3 -c 'import ast, glob; [ast.parse(open(p).read(), p) for p in sorted(glob.glob("scripts/*.py"))]'
+          python3 -c 'import ast, glob; [ast.parse(open(p).read(), p) for p in sorted(glob.glob("scripts/**/*.py", recursive=True))]'
+      - name: Check repository health ratchets
+        run: python3 ./scripts/repo-health.py
       - name: Test install.sh against local mock archive
         shell: bash
         run: |

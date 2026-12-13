@@ -1,0 +1,53 @@
+{
+  "default_ceilings": {
+    "src": 1000,
+    "assets_js": 1000,
+    "scripts": 550
+  },
+  "grandfathered_files": {
+    "assets/js/board.js": 1038,
+    "src/audit.rs": 2075,
+    "src/cook/guard.rs": 1653,
+    "src/cook/mod.rs": 2045,
+    "src/drivers/cli.rs": 1553,
+    "src/drivers/mod.rs": 1550,
+    "src/graph.rs": 1977,
+    "src/harness.rs": 1768,
+    "src/katex_lint.rs": 1275,
+    "src/lean.rs": 1853,
+    "src/ledger.rs": 1305,
+    "src/library/ingest.rs": 2387,
+    "src/library/mod.rs": 2478,
+    "src/main.rs": 2672,
+    "src/merge.rs": 1028,
+    "src/merkle.rs": 2047,
+    "src/model.rs": 2235,
+    "src/proof_file.rs": 2315,
+    "src/referee/fidelity.rs": 1459,
+    "src/referee/mod.rs": 1309,
+    "src/referee/prompt.rs": 1479,
+    "src/runners.rs": 1374,
+    "src/settings.rs": 1201,
+    "src/swarm/mod.rs": 2026,
+    "src/sync.rs": 3352,
+    "src/web/handlers/library.rs": 1150,
+    "src/web/handlers/workbench.rs": 1137,
+    "src/web/mod.rs": 1036,
+    "src/web/views/graph.rs": 2428,
+    "src/web/views/library.rs": 1557,
+    "src/web/views/settings.rs": 1372,
+    "src/web/views/sync.rs": 1173,
+    "src/web/views/workbench.rs": 3409,
+    "src/workspace/context.rs": 1134,
+    "src/workspace/mod.rs": 2500
+  },
+  "counts": {
+    "allow_attrs": 0,
+    "duplicate_html_escaper": 0,
+    "duplicate_js_globals": 0,
+    "serde_unwrap_default": 6,
+    "strict_loader_unwrap_default": 0,
+    "swallowed_run_git": 8,
+    "too_many_lines_expect": 1
+  }
+}

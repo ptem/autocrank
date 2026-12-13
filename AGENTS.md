@@ -3,12 +3,15 @@
 ## Local verification loop
 
 1. **Tight iteration:** `./scripts/check.sh --fast [test_filter]` (uses `mold` inside the Nix devShell; runs unit tests only and does not update `target/debug/autocrank`).
-2. **Full offline CI (before committing):** `./scripts/check.sh` (`fmt` + `clippy --all-targets -D warnings` + unit/HTML/security invariants + E2E tests).
-3. **Visual and geometry QA (after UI, CSS, or template changes):**
-   `nix develop .#qa -c python3 ./scripts/visual-qa.py --fast --views <views>` checks `1728x1080` dark first against the rich `spectral-expansion` showcase (`scripts/seed-demo.sh` / `scripts/seed_showcase.py`); drop `--fast` for full multi-viewport/theme coverage before pushing wide UI changes.
+2. **Core offline CI (before committing):** `./scripts/check.sh` (`fmt` + `clippy --all-targets -D warnings` + unit/HTML/security invariants + E2E tests + `scripts/repo-health.py` ratchets). Inspect live file-size and suppression debt anytime with `python3 ./scripts/repo-health.py --report`.
+3. **Pre-push QA (`--qa`) and release gate (`--release`):**
+   `./scripts/check.sh --qa` runs core CI, symlinked-`TMPDIR` tests, and `visual-qa.py --fast --interactive` (auto-entering `nix develop .#qa` when needed). `./scripts/check.sh --release` runs the full multi-viewport/theme/Balmer visual matrix plus `nix flake check --all-systems`.
+4. **Targeted visual QA and local branch diffing (after UI, CSS, or template changes):**
+   `nix develop .#qa -c python3 ./scripts/visual-qa.py --fast --views <views>` checks `1728x1080` dark against the `spectral-expansion` showcase (`scripts/seed-demo.sh` / `scripts/seed_showcase.py`, plus `--scenario hostile` for fail-closed browser diagnostics).
+   Before a wide UI refactor, capture a local baseline with `--save-baseline` and compare afterward with `--diff-baseline` (pass `--fail-on-diff` to gate on pixel changes; contact sheet writes to `<out-dir>/diff-report.html`).
    To refresh all 17 GitHub Pages screenshots in `docs/images/*.png`, run `nix develop .#qa -c python3 ./scripts/capture-docs-screenshots.py`.
-4. **CLI driver contract check (after driver or prompt changes):** `./scripts/cli-contract-check.sh` (Tier 2 zero-token; pass `--live` for a 1-turn canary).
-5. **Flake and template check (after `flake.nix` or `templates/` changes):** `nix flake check --all-systems`.
+5. **CLI driver contract check (after driver or prompt changes):** `./scripts/cli-contract-check.sh` (Tier 2 zero-token; pass `--live` for a 1-turn canary).
+6. **Flake and template check (after `flake.nix` or `templates/` changes):** `nix flake check --all-systems`.
 
 ## Live dogfood server
 
