@@ -464,3 +464,124 @@ title = "Old Sub"
     assert_eq!(legacy.sections[1].level, 2);
     assert!(legacy.sections[0].subsections.is_empty());
 }
+
+#[tokio::test]
+async fn manuscript_and_workspace_gerby_export_preserves_append_only_tags_and_verified_only() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_two_thread_ws(root);
+    create_card(
+        root,
+        "t1",
+        "setup-def",
+        "Setup Definition",
+        CardKind::Definition,
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let resp = app
+        .post_form(
+            "/manuscript/new",
+            "csrf=test-csrf&title=Gerby+Paper&slug=gerby-paper&authors=A.+One&engine=tex",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    for card_ref in ["t1/setup-def", "t1/base-lemma"] {
+        let r = app
+            .post_json(
+                "/manuscript/gerby-paper/structure",
+                &serde_json::json!({
+                    "op": "place_card",
+                    "container": "sec:sec-1",
+                    "card_ref": card_ref,
+                    "mode": "full"
+                })
+                .to_string(),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // 1. Export via POST /manuscript/gerby-paper/export-gerby
+    let r_exp = app
+        .post_json(
+            "/manuscript/gerby-paper/export-gerby",
+            r#"{"verified_only":false}"#,
+        )
+        .await;
+    assert_eq!(r_exp.status(), StatusCode::OK);
+    let exp_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_exp).await).unwrap();
+    assert_eq!(exp_json["ok"], true);
+    assert_eq!(exp_json["stats"]["cards_exported"], 2);
+    assert_eq!(exp_json["stats"]["newly_minted_tags"], 3); // chapter + 2 cards
+
+    let gerby_dir = root.join("manuscripts/gerby-paper/gerby");
+    assert!(gerby_dir.join("document.tex").is_file());
+    assert!(gerby_dir.join("preamble.tex").is_file());
+    assert!(gerby_dir.join("tags/tags").is_file());
+    let chap1 = std::fs::read_to_string(gerby_dir.join("chapters/01-sec-1.tex")).unwrap();
+    assert!(!chap1.contains("% autocrank:"));
+    assert!(chap1.contains(r"\label{definition-t1-setup-def}"));
+    assert!(chap1.contains(r"\label{lemma-t1-base-lemma}"));
+
+    let tags_v1 = std::fs::read_to_string(gerby_dir.join("tags/tags")).unwrap();
+    assert!(tags_v1.contains("0000,chapter-sec-1\n"));
+    assert!(tags_v1.contains("0001,definition-t1-setup-def\n"));
+    assert!(tags_v1.contains("0002,lemma-t1-base-lemma\n"));
+
+    // 2. Add another card and re-export: existing 4-char tags stay identical and only the new card mints 0003.
+    let _ = app
+        .post_json(
+            "/manuscript/gerby-paper/structure",
+            r#"{"op":"place_card","container":"sec:sec-1","card_ref":"t2/cross-corollary","mode":"full"}"#,
+        )
+        .await;
+    let r_exp2 = app
+        .post_json(
+            "/manuscript/gerby-paper/export-gerby",
+            r#"{"verified_only":false}"#,
+        )
+        .await;
+    assert_eq!(r_exp2.status(), StatusCode::OK);
+    let exp2_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_exp2).await).unwrap();
+    assert_eq!(exp2_json["stats"]["newly_minted_tags"], 1);
+    assert_eq!(exp2_json["stats"]["total_tags"], 4);
+    let tags_v2 = std::fs::read_to_string(gerby_dir.join("tags/tags")).unwrap();
+    assert!(tags_v2.starts_with(&tags_v1));
+    assert!(tags_v2.contains("0003,corollary-t2-cross-corollary\n"));
+
+    // 3. Re-export with verified_only=true skips unverified claims, keeps definitions, and never deletes minted tags.
+    let r_exp3 = app
+        .post_json(
+            "/manuscript/gerby-paper/export-gerby",
+            r#"{"verified_only":true}"#,
+        )
+        .await;
+    assert_eq!(r_exp3.status(), StatusCode::OK);
+    let exp3_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_exp3).await).unwrap();
+    assert_eq!(exp3_json["stats"]["cards_exported"], 1);
+    assert_eq!(exp3_json["stats"]["cards_skipped_unverified"], 2);
+    assert_eq!(exp3_json["stats"]["total_tags"], 4);
+    assert_eq!(
+        std::fs::read_to_string(gerby_dir.join("tags/tags")).unwrap(),
+        tags_v2
+    );
+
+    // 4. Whole-workspace Gerby export orders threads topologically (t1 before t2).
+    let ws_out = dir.path().join("gerby-ws");
+    let ws = Workspace::load(root).unwrap();
+    let ws_eval = evaluate_workspace(&ws);
+    let ws_stats =
+        crate::manuscript::export_workspace_to_gerby(&ws, &ws_eval, &ws_out, false).unwrap();
+    assert_eq!(ws_stats.chapters, 2);
+    assert_eq!(ws_stats.cards_exported, 3);
+    let ws_doc = std::fs::read_to_string(ws_out.join("document.tex")).unwrap();
+    let pos_t1 = ws_doc.find(r"\input{chapters/01-t1}").unwrap();
+    let pos_t2 = ws_doc.find(r"\input{chapters/02-t2}").unwrap();
+    assert!(pos_t1 < pos_t2);
+}

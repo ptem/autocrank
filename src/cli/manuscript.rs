@@ -1,8 +1,8 @@
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
     CardSyncAction, ManuscriptEngine, ManuscriptVerdict, WORKSPACE_MANUSCRIPT_NAMESPACE,
-    compile_manuscript_pdf, create_manuscript, export_manuscript_bib, inspect_manuscript,
-    list_manuscripts, load_manuscript_receipt, load_paper_manifest,
+    compile_manuscript_pdf, create_manuscript, export_manuscript_bib, export_manuscript_to_gerby,
+    inspect_manuscript, list_manuscripts, load_manuscript_receipt, load_paper_manifest,
     run_manuscript_prechecks_for_path, sync_manuscript_files, verify_manuscript,
 };
 use crate::merkle::{evaluate_workspace, sha256_file};
@@ -45,6 +45,17 @@ pub(crate) enum ManuscriptAction {
     ExportBib {
         /// Manuscript slug under manuscripts/
         slug: String,
+    },
+    /// Export a one-way Gerby / Stacks Project LaTeX + append-only tags/tags fileset
+    ExportGerby {
+        /// Manuscript slug under manuscripts/
+        slug: String,
+        /// Output directory for the Gerby LaTeX + tags/tags fileset
+        #[arg(long)]
+        out: PathBuf,
+        /// Skip unverified claim cards (definitions and examples are still included)
+        #[arg(long)]
+        verified_only: bool,
     },
     /// Compile manuscripts/<slug>/paper.tex (or paper.typ) to PDF
     Compile {
@@ -233,6 +244,30 @@ pub(crate) async fn run_manuscript_command(
                     .strip_prefix(&ws.root)
                     .unwrap_or(&bib_path)
                     .display()
+            );
+        }
+        ManuscriptAction::ExportGerby {
+            slug,
+            out,
+            verified_only,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let ws_eval = evaluate_workspace(&ws);
+            let stats = export_manuscript_to_gerby(&ws, &ws_eval, &slug, &out, verified_only)?;
+            println!(
+                "Exported Gerby fileset to {} ({} chapter(s), {} card(s), {} tag(s) total / {} newly minted, {} BibTeX entry(ies){}).",
+                stats.out_dir.display(),
+                stats.chapters,
+                stats.cards_exported,
+                stats.total_tags,
+                stats.newly_minted_tags,
+                stats.bib_entries,
+                if stats.cards_skipped_unverified > 0 {
+                    format!(", {} unverified skipped", stats.cards_skipped_unverified)
+                } else {
+                    String::new()
+                }
             );
         }
         ManuscriptAction::Compile { slug } => {

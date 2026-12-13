@@ -2,6 +2,7 @@ pub mod bib;
 mod citations;
 pub mod compile;
 pub mod format;
+pub mod gerby;
 pub mod headings;
 pub mod model;
 mod precheck;
@@ -19,6 +20,7 @@ pub use format::{
 };
 #[cfg(test)]
 pub use format::{load_global_manuscript_format_from_path, save_global_manuscript_format_to_path};
+pub use gerby::{export_manuscript_to_gerby, export_workspace_to_gerby};
 pub use headings::heading_kind_label;
 pub use model::{
     BibStyle, CardEnvKind, CardRenderMode, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig,

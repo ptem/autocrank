@@ -597,10 +597,44 @@ pub(crate) async fn run_serve_command(
 
 pub(crate) fn run_export_command(
     cli_root: Option<PathBuf>,
-    out: PathBuf,
+    out: Option<PathBuf>,
     include_pdfs: bool,
+    gerby: Option<PathBuf>,
+    manuscript: Option<String>,
+    verified_only: bool,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
+    if let Some(gerby_dir) = gerby {
+        let ws = Workspace::load(&root)?;
+        let ws_eval = evaluate_workspace(&ws);
+        let stats = if let Some(slug) = manuscript.as_deref() {
+            crate::manuscript::export_manuscript_to_gerby(
+                &ws,
+                &ws_eval,
+                slug,
+                &gerby_dir,
+                verified_only,
+            )?
+        } else {
+            crate::manuscript::export_workspace_to_gerby(&ws, &ws_eval, &gerby_dir, verified_only)?
+        };
+        println!(
+            "Exported Gerby fileset to {} ({} chapter(s), {} card(s), {} tag(s) total / {} newly minted, {} BibTeX entry(ies){}).",
+            stats.out_dir.display(),
+            stats.chapters,
+            stats.cards_exported,
+            stats.total_tags,
+            stats.newly_minted_tags,
+            stats.bib_entries,
+            if stats.cards_skipped_unverified > 0 {
+                format!(", {} unverified skipped", stats.cards_skipped_unverified)
+            } else {
+                String::new()
+            }
+        );
+        return Ok(());
+    }
+    let out = out.ok_or_else(|| anyhow!("either --out or --gerby must be provided"))?;
     let stats = crate::export::export_static_site(&root, &out, include_pdfs)?;
     println!(
         "Exported static bundle to {} ({} page(s), {} asset(s), {} PDF(s))",

@@ -244,6 +244,31 @@
       if (id === "ms-raw-card-confirm") saveRawSource(true);
     });
 
+    function runGerbyExport() {
+      var btn = document.getElementById("ms-gerby-btn");
+      var st = document.getElementById("ms-gerby-status");
+      var chk = document.getElementById("ms-gerby-verified");
+      if (btn) { btn.disabled = true; btn.textContent = "Exporting..."; }
+      if (st) st.textContent = "Generating Gerby fileset...";
+      ctx.postJson("/manuscript/" + encodeURIComponent(ctx.getSlug()) + "/export-gerby", {
+        verified_only: !!(chk && chk.checked)
+      }).then(function (res) {
+        if (btn) { btn.disabled = false; btn.textContent = "Export Gerby fileset"; }
+        if (res.ok && res.body) {
+          var msg = res.body.message || "Exported Gerby fileset.";
+          if (st) st.textContent = msg;
+          ctx.showToast(msg, false);
+        } else {
+          var err = (res.body && res.body.error) || "Gerby export failed";
+          if (st) st.textContent = err;
+          ctx.showToast(err, true);
+        }
+      }).catch(function (e) {
+        if (btn) { btn.disabled = false; btn.textContent = "Export Gerby fileset"; }
+        ctx.showToast("Gerby export error: " + (e.message || String(e)), true);
+      });
+    }
+
     return {
       clearSourceJump: clearSourceJump,
       jumpToSourceBlock: jumpToSourceBlock,
@@ -253,7 +278,8 @@
       consumeJumpLine: consumeJumpLine,
       saveRawSource: saveRawSource,
       markOverfullDisplayMath: markOverfullDisplayMath,
-      watchLayoutForOverfull: watchLayoutForOverfull
+      watchLayoutForOverfull: watchLayoutForOverfull,
+      runGerbyExport: runGerbyExport
     };
   };
 })();

@@ -566,37 +566,7 @@ pub(super) fn render_right_rail_inner(
 
     // 3. Export tab body.
     let src_name = insp.manifest.engine.source_filename();
-    let pdf_row = if insp.has_pdf {
-        r#"<div class="ms-gate-row is-ok"><div class="mono ms-gate-sub">paper.pdf</div><div class="subtle small">Compiled PDF ready</div></div>"#.to_string()
-    } else {
-        r#"<div class="ms-gate-row"><div class="mono ms-gate-sub">paper.pdf</div><div class="subtle small">Not compiled yet</div></div>"#.to_string()
-    };
-    let build_btns = if ro {
-        if insp.has_pdf {
-            format!(
-                r#"<a class="btn" href="/manuscript/{slug_esc}/pdf" target="_blank" rel="noopener">Open PDF</a>"#
-            )
-        } else {
-            String::new()
-        }
-    } else {
-        r#"<button type="button" class="btn primary" data-ms-compile="1">Compile PDF</button>
-<button type="button" class="btn" data-ms-accept-clean="1">Sync clean card updates</button>
-<button type="button" class="btn" data-ms-open-format="1">Paper formatting...</button>"#
-            .to_string()
-    };
-    let export_html = format!(
-        r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Manuscript files</span><span class="mono">{slug_esc}</span></div>
-  <div class="ms-gate-row"><div class="mono ms-gate-sub">{src_name}</div><div class="subtle small">Fenced cards + live prose</div></div>
-  <div class="ms-gate-row"><div class="mono ms-gate-sub">paper.toml</div><div class="subtle small">Sections, subsections &amp; modes</div></div>
-  <div class="ms-gate-row"><div class="mono ms-gate-sub">references.bib</div><div class="subtle small">From library/index.toml</div></div>
-  {pdf_row}
-</div>
-<div class="ms-rr-sec"><div class="ms-rr-head"><span>Actions</span></div>
-  <div class="ms-btn-stack">{build_btns}</div>
-  <div id="ms-compile-status" class="small muted ms-compile-status" role="status" aria-live="polite"></div>
-</div>"#
-    );
+    let export_html = render_right_rail_export_pane(insp, &slug_esc, src_name, ro);
 
     let active_seam = active_job.is_some();
     let checks_badge = if issue_count > 0 {
@@ -630,5 +600,64 @@ pub(super) fn render_right_rail_inner(
         s_act = if active_seam { " is-active" } else { "" },
         c_hid = if active_seam { " hidden" } else { "" },
         s_hid = if active_seam { "" } else { " hidden" },
+    )
+}
+
+fn render_right_rail_export_pane(
+    insp: &ManuscriptInspection,
+    slug_esc: &str,
+    src_name: &str,
+    ro: bool,
+) -> String {
+    let pdf_row = if insp.has_pdf && insp.pdf_is_stale {
+        format!(
+            r#"<div class="ms-gate-row is-warn"><div class="mono ms-gate-sub">paper.pdf</div><div class="t-warn small">Older than {src_name} &middot; recompile to refresh</div></div>"#
+        )
+    } else if insp.has_pdf {
+        r#"<div class="ms-gate-row is-ok"><div class="mono ms-gate-sub">paper.pdf</div><div class="subtle small">Compiled PDF up to date</div></div>"#.to_string()
+    } else {
+        r#"<div class="ms-gate-row"><div class="mono ms-gate-sub">paper.pdf</div><div class="subtle small">Not compiled yet</div></div>"#.to_string()
+    };
+    let open_pdf_link = if insp.has_pdf {
+        format!(
+            r#"<a class="btn" href="/manuscript/{slug_esc}/pdf" target="_blank" rel="noopener">Open PDF</a>"#
+        )
+    } else {
+        String::new()
+    };
+    let build_btns = if ro {
+        open_pdf_link
+    } else {
+        format!(
+            r#"<button type="button" class="btn primary" data-ms-compile="1">Compile PDF</button>
+{open_pdf_link}
+<button type="button" class="btn" data-ms-accept-clean="1">Sync clean card updates</button>
+<button type="button" class="btn" data-ms-open-format="1">Paper formatting...</button>"#
+        )
+    };
+    let gerby_sec = if ro {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Gerby / Stacks export</span><span class="mono subtle">tags/tags</span></div>
+  <div class="subtle small ms-gerby-desc">One-way chapter <code>.tex</code> tree + append-only 4-char tags under <span class="mono">manuscripts/{slug_esc}/gerby/</span>.</div>
+  <label class="ms-gerby-opt small"><input type="checkbox" id="ms-gerby-verified" /> Verified claims only</label>
+  <div class="ms-btn-stack ms-gerby-actions"><button type="button" class="btn" id="ms-gerby-btn" data-ms-export-gerby="1">Export Gerby fileset</button></div>
+  <div id="ms-gerby-status" class="small muted ms-compile-status" role="status" aria-live="polite"></div>
+</div>"#
+        )
+    };
+    format!(
+        r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Manuscript files</span><span class="mono">{slug_esc}</span></div>
+  <div class="ms-gate-row"><div class="mono ms-gate-sub">{src_name}</div><div class="subtle small">Fenced cards + live prose</div></div>
+  <div class="ms-gate-row"><div class="mono ms-gate-sub">paper.toml</div><div class="subtle small">Sections, subsections &amp; modes</div></div>
+  <div class="ms-gate-row"><div class="mono ms-gate-sub">references.bib</div><div class="subtle small">From library/index.toml</div></div>
+  {pdf_row}
+</div>
+<div class="ms-rr-sec"><div class="ms-rr-head"><span>Actions</span></div>
+  <div class="ms-btn-stack">{build_btns}</div>
+  <div id="ms-compile-status" class="small muted ms-compile-status" role="status" aria-live="polite"></div>
+</div>
+{gerby_sec}"#
     )
 }

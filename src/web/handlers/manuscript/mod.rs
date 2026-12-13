@@ -5,11 +5,11 @@ pub use structure::structure_manuscript_handler;
 use crate::drivers::load_drivers;
 use crate::manuscript::{
     CardSyncAction, FormatFormFields, ManuscriptEngine, WORKSPACE_MANUSCRIPT_NAMESPACE,
-    compile_manuscript_pdf, create_manuscript, inspect_manuscript, list_manuscripts,
-    load_paper_manifest, manuscript_dir, parse_compile_error_summary, parse_fenced_manuscript,
-    parse_format_config_fields, save_global_manuscript_format, save_paper_manifest,
-    sync_manuscript_files, update_prose_block_in_file, validate_manuscript_slug,
-    verify_manuscript_with_lock,
+    compile_manuscript_pdf, create_manuscript, export_manuscript_to_gerby, inspect_manuscript,
+    list_manuscripts, load_paper_manifest, manuscript_dir, parse_compile_error_summary,
+    parse_fenced_manuscript, parse_format_config_fields, save_global_manuscript_format,
+    save_paper_manifest, sync_manuscript_files, update_prose_block_in_file,
+    validate_manuscript_slug, verify_manuscript_with_lock,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
@@ -674,6 +674,61 @@ pub async fn save_source_handler(
     ) {
         Ok(partial) => Json(serde_json::json!({ "ok": true, "partial": partial })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ExportGerbyRequest {
+    #[serde(default)]
+    verified_only: bool,
+}
+
+pub async fn export_gerby_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(slug): AxPath<String>,
+    Json(req): Json<ExportGerbyRequest>,
+) -> Response {
+    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
+        return json_err(code, msg);
+    }
+    if validate_manuscript_slug(&slug).is_err() {
+        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+    }
+    let ws = match load_ws_api(&state) {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let dir = match manuscript_dir(&ws.root, &slug) {
+        Ok(d) => d,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let out_dir = dir.join("gerby");
+    let ws_eval = evaluate_workspace(&ws);
+    match export_manuscript_to_gerby(&ws, &ws_eval, &slug, &out_dir, req.verified_only) {
+        Ok(stats) => {
+            let rel_out = format!("manuscripts/{slug}/gerby/");
+            let skip_note = if stats.cards_skipped_unverified > 0 {
+                format!(", {} unverified skipped", stats.cards_skipped_unverified)
+            } else {
+                String::new()
+            };
+            Json(serde_json::json!({
+                "ok": true,
+                "out_rel": rel_out,
+                "stats": stats,
+                "message": format!(
+                    "Exported Gerby fileset to {} ({} chapter(s), {} card(s), {} tags / {} new{skip_note}).",
+                    rel_out,
+                    stats.chapters,
+                    stats.cards_exported,
+                    stats.total_tags,
+                    stats.newly_minted_tags
+                )
+            }))
+            .into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 

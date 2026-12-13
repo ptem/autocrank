@@ -231,6 +231,7 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/manuscript/{slug}/format" => (form, format!("csrf={csrf}&preset=amsart")),
         "/manuscript/{slug}/source/save" => (json, r#"{"raw_text":"hello"}"#.into()),
         "/manuscript/{slug}/compile" => (json, "{}".into()),
+        "/manuscript/{slug}/export-gerby" => (json, r#"{"verified_only":false}"#.into()),
         "/manuscript/{slug}/verify" => (form, format!("csrf={csrf}&driver=claude")),
         other => panic!("Add sample_post_payload entry for new LocalEdit POST route `{other}`"),
     }

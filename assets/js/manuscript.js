@@ -878,6 +878,7 @@
     if (el.hasAttribute("data-ms-accept-clean")) { sendCardSync({ action: "accept_all_clean" }); return; }
     if (el.hasAttribute("data-ms-strip-llm")) { sendStructure({ op: "strip_llm_blockers" }); return; }
     if (el.hasAttribute("data-ms-compile")) { runCompile(); return; }
+    if (el.hasAttribute("data-ms-export-gerby")) { if (texCtl) texCtl.runGerbyExport(); return; }
 
     if (el.hasAttribute("data-ms-open-new")) {
       var nd = document.getElementById("ms-new-dialog");

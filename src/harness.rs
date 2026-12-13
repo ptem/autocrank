@@ -112,7 +112,8 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
   - `threads/<thread>/cards/*.md`: atomic cards (`kind = "claim" | "definition" | "example" | "dead_end"`; `## Statement`/`## Definition`/`## Example`/`## Approach` + `## Proof`/`## Obstruction` hashed; `## Notes` unhashed)
   - `threads/<thread>/conventions.toml`: thread-local notation additions or overrides, KaTeX macros, and `source_notation` mappings
   - `threads/<thread>/checks/` & `formal/`: Python/Sage/PARI/Lean 4 checks bound in card frontmatter
-  - `threads/<thread>/notes/`: `scratch.md` and full `.tex`/`.typ` manuscripts
+  - `threads/<thread>/notes/`: `scratch.md` and standalone `.tex`/`.typ` drafts
+  - `manuscripts/<slug>/`: workspace-level manuscripts spanning threads (`paper.toml` outline, hash-fenced `paper.tex`/`paper.typ`, generated `references.bib`, `stash.toml`, compiled `paper.pdf`, optional one-way `gerby/` export)
   - `library/index.toml`, `library/excerpts/<source>/*.md`, & `library/transcripts/<source>.md`: registered sources (arXiv, DOIs, BibTeX, books, notes, Stacks/Kerodon/Mathlib, local PDFs), unified `SRC` theorem excerpts (`verbatim` statement + `locator`/`pages`, optional `context`, root `conventions`, unhashed `## Notes`, `suspect`), and optional git-tracked Markdown transcripts
   - `.evidence/`: CLI-owned JSON receipts (card checks/referee/sign-off + `.evidence/_excerpts/` content-bound excerpt verification receipts; read-only for agents)
 - **Live browser sync:** The user may already have `autocrank serve` open beside you. Your file edits
@@ -158,7 +159,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    `autocrank link <thread> <card> --dep <card-or-other-thread/card> --source ... --conv ... [--lean-file ...] [--lean-decl ...]`.
 8. **Honest source provenance, non-arXiv ingestion, transcripts & visual reading:** register any source via
    `autocrank source add`: arXiv IDs, DOIs (`10.xxxx/...`), `.bib` files, manual references (`--kind book|paper|notes|formal --citation "..."`), grouped references (`stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`), direct PDF URLs, or local PDFs/folders (`--scanned` for scans or handwriting). Update bibliographic metadata on an existing source safely via `autocrank source edit <id> [--citation ... --force] [--kind ...] [--doi ...] [--url ...] [--identifier ...] [--note ...]` rather than hand-editing `library/index.toml` or re-adding with the same ID. Non-PDF files (slides, `.docx`, images, talks) are rejected with guidance: register the citation first, then convert to PDF (`autocrank source attach <id> <file.pdf> [--scanned]`) or attach a git-tracked Markdown transcript (`autocrank source attach-transcript <id> <transcript.md>`). Never hand-copy into `library/blobs/`. To hydrate missing PDFs after `git clone`, run `autocrank source fetch` (or `autocrank source fetch --from <dir>`). For dense or scanned PDFs without `.tex`, render pages with `autocrank source render-page <source> <pages> --dpi 180` (use `--dpi 250` to `300` for cramped formulas or handwriting) and read the PNGs visually rather than trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --locator "..." --stdin <<'EOF'` (add `--ocr` for scanned PDFs).
-   **Human-only gates:** `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank verify`, `autocrank lock-statement --unlock`, and downgrading a `claim` via `autocrank card set-kind` are human-only (interactive TTY or `autocrank serve`). Leave newly transcribed excerpts in `draft`/`ocr_unverified` status (unless an exact `OpenedTex` theorem environment match auto-verifies them) and never flip `status = "verified"`, clear `suspect`, or alter `provenance` yourself.
+   **Human-only gates:** `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank source edit --clear-flags`, `autocrank verify`, `autocrank lock-statement --unlock`, and downgrading a `claim` via `autocrank card set-kind` are human-only (interactive TTY or `autocrank serve`). Leave newly transcribed excerpts in `draft`/`ocr_unverified` status (unless an exact `OpenedTex` theorem environment match auto-verifies them) and never flip `status = "verified"`, clear `suspect` or `scan_flags`, or alter `provenance` yourself.
 9. **Separate check scopes & Lean axiom hygiene:** tag scripts in card frontmatter as `falsification`
    (actively tries to break the claim on small/boundary/non-abelian cases with non-trivial actions),
    `sanity` (auxiliary check or example computation), or `formal_proof` (Lean 4 target; forbid
@@ -169,11 +170,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
     `autocrank new-card <thread> "<title>" --kind dead_end --target <claim>` (downgrading an existing
     `claim` card via `autocrank card set-kind` is human-only; ask the user if you want to convert one)
     and note errata in the affected card's `## Notes`.
-11. **Whole-manuscript seam check & team sync:** before sharing or submitting a `.tex`/`.typ` writeup, run
-    `autocrank manuscript precheck <thread> notes/<paper>.tex` and
-    `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero
-    card side context. To sync with collaborators over Git without `.evidence/` or TOML registry
-    conflicts, use `autocrank sync` (never force-push or hand-edit `.evidence/` during a merge).
+11. **Manuscript assembly, seam checks, Gerby export & team sync:** assemble cross-thread papers under `manuscripts/<slug>/` via `autocrank manuscript new|sync|compile|export-gerby` (or the Manuscript tab in `autocrank serve`), or export a whole workspace to Gerby via `autocrank export --gerby <dir>`. Before sharing or submitting any `.tex`/`.typ` writeup, run `autocrank manuscript precheck <slug>` and `autocrank manuscript verify <slug>` (or `<thread> notes/<paper>.tex` for standalone drafts) to audit with zero card side context. To sync with collaborators over Git without `.evidence/` or TOML registry conflicts, use `autocrank sync` (never force-push or hand-edit `.evidence/` during a merge).
 
 ## Workflows & repo skills
 

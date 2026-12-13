@@ -351,6 +351,21 @@ def run_manuscript_interactive_suite(
     if not overfull_persisted:
         problems.append("overfull display-math indicator disappeared after soft-refresh on PDF tab")
 
+    # 12. Right Rail Export tab -> one-way Gerby fileset export writes document.tex + tags/tags.
+    eval_js(
+        cdp,
+        "document.querySelector('[data-ms-rtab=\"export\"]')?.click(); document.getElementById('ms-gerby-btn')?.click()",
+        return_by_value=False,
+    )
+    gerby_ok = wait_until(
+        cdp,
+        "(document.getElementById('ms-gerby-status')?.textContent || '').includes('Exported Gerby fileset')",
+        timeout=4.0,
+    )
+    gerby_dir = mut_ws / "manuscripts" / "sl2-spectral-gap" / "gerby"
+    if not (gerby_ok and (gerby_dir / "document.tex").is_file() and (gerby_dir / "tags" / "tags").is_file()):
+        problems.append("Gerby fileset export from Manuscript Export tab failed")
+
     net_errs, js_errs = drain_cdp_errors(cdp, base_url)
     if net_errs:
         problems.append(f"network errors: {net_errs}")

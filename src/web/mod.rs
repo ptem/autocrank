@@ -386,6 +386,11 @@ fn manuscript_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc
             post(manuscript::compile_manuscript_handler),
         ),
         (
+            "/manuscript/{slug}/export-gerby",
+            Method::POST,
+            post(manuscript::export_gerby_handler),
+        ),
+        (
             "/manuscript/{slug}/verify",
             Method::POST,
             post(manuscript::verify_workspace_manuscript_handler),

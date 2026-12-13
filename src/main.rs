@@ -422,14 +422,23 @@ enum Commands {
         #[arg(long)]
         no_fetch_sources: bool,
     },
-    /// Export a self-contained static offline HTML bundle (for GitHub Pages or collaborator sharing)
+    /// Export a static offline HTML bundle (--out) or a one-way Gerby / Stacks Project LaTeX + tags fileset (--gerby)
     Export {
         /// Output directory for the static HTML bundle
-        #[arg(long)]
-        out: PathBuf,
-        /// Also bundle local library PDF blobs into the export (default: omitted; thread notes PDFs are always included)
+        #[arg(long, conflicts_with = "gerby", required_unless_present = "gerby")]
+        out: Option<PathBuf>,
+        /// Also bundle local library PDF blobs into the static HTML export (default: omitted; thread notes PDFs are always included)
         #[arg(long)]
         include_pdfs: bool,
+        /// Output directory for a one-way Gerby / Stacks Project LaTeX + append-only tags/tags fileset
+        #[arg(long, conflicts_with = "out", required_unless_present = "out")]
+        gerby: Option<PathBuf>,
+        /// Export a specific workspace manuscript (manuscripts/<slug>/) with --gerby instead of the entire workspace
+        #[arg(long, requires = "gerby")]
+        manuscript: Option<String>,
+        /// With --gerby, omit unverified claim cards (definitions and examples are still included)
+        #[arg(long, requires = "gerby")]
+        verified_only: bool,
     },
     /// Scaffold Claude Code and Antigravity repo skills, instructions, and fast hooks
     SetupHarness {
@@ -506,6 +515,7 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             ManuscriptAction::New { .. }
             | ManuscriptAction::Sync { .. }
             | ManuscriptAction::ExportBib { .. }
+            | ManuscriptAction::ExportGerby { .. }
             | ManuscriptAction::Compile { .. } => refuse(
                 "manuscript mutate/compile",
                 "workers must not mutate manuscripts/ or invoke external PDF compilers",
@@ -827,8 +837,21 @@ async fn main() -> Result<()> {
             )
             .await?;
         }
-        Commands::Export { out, include_pdfs } => {
-            cli::ops::run_export_command(cli.root, out, include_pdfs)?;
+        Commands::Export {
+            out,
+            include_pdfs,
+            gerby,
+            manuscript,
+            verified_only,
+        } => {
+            cli::ops::run_export_command(
+                cli.root,
+                out,
+                include_pdfs,
+                gerby,
+                manuscript,
+                verified_only,
+            )?;
         }
         Commands::SetupHarness { force } => {
             cli::ops::run_setup_harness_command(cli.root, force)?;
