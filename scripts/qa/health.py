@@ -142,10 +142,11 @@ def _skip_rust_attributes(src: str, idx: int) -> int:
     return i
 
 
-def strip_rust_tests(src: str) -> str:
-    """Remove `#[cfg(test)]` modules and test-gated items while keeping line numbers intact."""
+def _strip_rust_tests_impl(src: str) -> tuple[str, list[tuple[int, int]]]:
+    """Remove `#[cfg(test)]` modules/items (keeping line numbers) and return removed spans."""
     n = len(src)
     out: list[str] = []
+    spans: list[tuple[int, int]] = []
     i = 0
     while i < n:
         skipped = _skip_rust_string_or_comment(src, i)
@@ -178,30 +179,65 @@ def strip_rust_tests(src: str) -> str:
                     end += 1
                     break
                 end += 1
+        spans.append((i, end))
         removed = src[i:end]
         out.append("\n" * removed.count("\n"))
         i = end
-    return "".join(out)
+    return "".join(out), spans
 
 
-def prod_line_count(raw: str, stripped: str) -> int:
-    """Exact line count of `raw` excluding lines stripped as `#[cfg(test)]`."""
-    raw_lines = raw.splitlines()
+def strip_rust_tests(src: str) -> str:
+    """Remove `#[cfg(test)]` modules and test-gated items while keeping line numbers intact."""
+    stripped, _ = _strip_rust_tests_impl(src)
+    return stripped
+
+
+def prod_line_count(raw: str, stripped: str, removed_spans: list[tuple[int, int]] | None = None) -> int:
+    """Exact line count of `raw` excluding lines inside stripped `#[cfg(test)]` blocks."""
+    if removed_spans is None:
+        stripped, removed_spans = _strip_rust_tests_impl(raw)
+    raw_lines = raw.splitlines(keepends=True)
     stripped_lines = stripped.splitlines()
-    kept = 0
-    for idx, line in enumerate(raw_lines):
-        s_line = stripped_lines[idx] if idx < len(stripped_lines) else ""
-        # A line removed by strip_rust_tests became "" while the raw line was non-empty
-        if line == "" or s_line != "":
-            kept += 1
-    # Also exclude trailing empty lines solely separating code from a stripped tail `mod tests`
+    is_prod: list[bool] = []
+    pos = 0
+    span_idx = 0
+    n_spans = len(removed_spans)
+    for idx, full_line in enumerate(raw_lines):
+        line_start = pos
+        line_body = full_line.rstrip("\r\n")
+        line_end = line_start + len(line_body)
+        pos += len(full_line)
+
+        while span_idx < n_spans and removed_spans[span_idx][1] < line_start:
+            span_idx += 1
+
+        covered = False
+        k = span_idx
+        while k < n_spans and removed_spans[k][0] <= line_end:
+            s, e = removed_spans[k]
+            if s <= line_start and line_end <= e:
+                covered = True
+                break
+            k += 1
+
+        if covered:
+            is_prod.append(False)
+        else:
+            s_line = stripped_lines[idx] if idx < len(stripped_lines) else ""
+            # Keep untouched blank lines; drop lines whose only content was removed by stripping
+            is_prod.append(line_body == "" or s_line.strip() != "")
+
+    # Exclude blank separator lines immediately preceding a stripped trailing `mod tests`
     end = len(raw_lines)
-    while end > 0 and (end > len(stripped_lines) or stripped_lines[end - 1] == "") and raw_lines[end - 1] != "":
+    saw_tail_test = False
+    while end > 0 and not is_prod[end - 1]:
+        saw_tail_test = True
         end -= 1
-    while end > 0 and raw_lines[end - 1].strip() == "":
-        kept -= 1
-        end -= 1
-    return max(kept, 0)
+    if saw_tail_test:
+        while end > 0 and raw_lines[end - 1].strip() == "":
+            is_prod[end - 1] = False
+            end -= 1
+    return sum(1 for keep in is_prod if keep)
 
 
 def _strip_rust_comments(src: str) -> str:
@@ -265,9 +301,9 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         if any(rel.startswith(pref) for pref in TEST_ONLY_PREFIXES):
             continue
 
-        prod = strip_rust_tests(raw)
+        prod, spans = _strip_rust_tests_impl(raw)
         code = _strip_rust_comments(prod)
-        file_locs[rel] = prod_line_count(raw, prod)
+        file_locs[rel] = prod_line_count(raw, prod, spans)
 
         for m in _TOO_MANY_LINES_RE.finditer(code):
             hits["too_many_lines_expect"].append(f"{rel}:{_line_of(code, m.start())}")
