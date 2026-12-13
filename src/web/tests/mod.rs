@@ -144,7 +144,8 @@ pub(super) fn materialize_route_path(pattern: &str) -> String {
         .replace("{excerpt}", "theorem-1")
         .replace("{id}", "s1")
         .replace("{card}", "c1")
-        .replace("{job_id}", "j1");
+        .replace("{job_id}", "j1")
+        .replace("{slug}", "paper-1");
     assert!(
         !uri.contains('{'),
         "unsubstituted path parameter in route pattern `{pattern}` -> `{uri}`"
@@ -219,6 +220,18 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/settings/workspace" => (form, format!("csrf={csrf}&name=demo")),
         "/settings/runner" => (form, format!("csrf={csrf}&ext=py")),
         "/settings/thread" => (form, format!("csrf={csrf}&thread=t1&title=T&mode=hybrid")),
+        "/settings/manuscript-format" => (form, format!("csrf={csrf}&scope=global&preset=amsart")),
+        "/manuscript/new" => (form, format!("csrf={csrf}&title=Paper+One")),
+        "/manuscript/{slug}/structure" => (json, r#"{"op":"add_section","title":"Intro"}"#.into()),
+        "/manuscript/{slug}/prose/save" => (
+            json,
+            r#"{"prose_id":"prose-1","text":"Hello","expected_source_sha256":""}"#.into(),
+        ),
+        "/manuscript/{slug}/cards/sync" => (json, r#"{"action":"accept_all_clean"}"#.into()),
+        "/manuscript/{slug}/format" => (form, format!("csrf={csrf}&preset=amsart")),
+        "/manuscript/{slug}/source/save" => (json, r#"{"raw_text":"hello"}"#.into()),
+        "/manuscript/{slug}/compile" => (json, "{}".into()),
+        "/manuscript/{slug}/verify" => (form, format!("csrf={csrf}&driver=claude")),
         other => panic!("Add sample_post_payload entry for new LocalEdit POST route `{other}`"),
     }
 }
@@ -378,6 +391,7 @@ async fn cross_page_url_builders_resolve_cleanly_against_router() {
 
 mod board;
 mod library;
+mod manuscript;
 mod notes_sync;
 mod security;
 mod settings_stats;

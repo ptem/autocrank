@@ -63,6 +63,10 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
     ),
     ("ledger.js", include_str!("../../assets/js/ledger.js")),
     ("library.js", include_str!("../../assets/js/library.js")),
+    (
+        "manuscript.js",
+        include_str!("../../assets/js/manuscript.js"),
+    ),
     ("notes.js", include_str!("../../assets/js/notes.js")),
     ("settings.js", include_str!("../../assets/js/settings.js")),
     ("sync.js", include_str!("../../assets/js/sync.js")),

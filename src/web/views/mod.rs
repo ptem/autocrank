@@ -1,6 +1,7 @@
 mod graph;
 mod ledger;
 mod library;
+pub mod manuscript;
 mod notes;
 mod settings;
 mod shell;
@@ -16,6 +17,7 @@ pub use graph::{
 };
 pub use ledger::render_ledger_page;
 pub use library::{render_library_page, render_library_partial};
+pub use manuscript::{ManuscriptViewOpts, render_manuscript_page};
 pub use notes::render_notes_workbench;
 pub use settings::{
     normalize_settings_section, render_settings_overlay, render_settings_page, repo_override_keys,

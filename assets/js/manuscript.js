@@ -1,0 +1,983 @@
+(function () {
+  var cfgEl = document.getElementById("autocrank-manuscript-config");
+  var shell = document.getElementById("ms-shell");
+  if (!cfgEl || !shell) return;
+
+  var msCfg = {
+    slug: "",
+    sourceSha: "",
+    manifestSha: "",
+    hasPdf: false,
+    readOnly: false,
+    staticExport: false
+  };
+  try {
+    var parsed = JSON.parse(cfgEl.textContent || "{}");
+    if (parsed && typeof parsed === "object") {
+      msCfg.slug = String(parsed.slug || "");
+      msCfg.sourceSha = String(parsed.sourceSha || "");
+      msCfg.manifestSha = String(parsed.manifestSha || "");
+      msCfg.hasPdf = !!parsed.hasPdf;
+      msCfg.readOnly = !!parsed.readOnly;
+      msCfg.staticExport = !!parsed.staticExport;
+    }
+  } catch (_) {}
+
+  var ui = {
+    view: "paper",
+    compact: false,
+    texSplit: true,
+    rawEditing: false,
+    leftTab: "pool",
+    rightTab: "checks",
+    poolSearch: "",
+    poolFilter: "all",
+    foldedSecs: {},
+    pendingConfirm: null
+  };
+
+  try {
+    if (sessionStorage.getItem("autocrank_ms_compact") === "1") ui.compact = true;
+  } catch (_) {}
+
+  var csrf = function () { return window.AUTOCRANK_CSRF || ""; };
+
+  function isTypingEl(el) {
+    if (!el) return false;
+    var tag = el.tagName ? el.tagName.toUpperCase() : "";
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
+  }
+
+  function ackVersion() {
+    if (typeof window.autocrankAckWorkspaceVersion === "function") {
+      window.autocrankAckWorkspaceVersion();
+    }
+  }
+
+  function showToast(msg, isErr) {
+    var host = document.getElementById("ms-center");
+    if (!host) return;
+    var existing = host.querySelector(".ms-flash");
+    if (existing) existing.remove();
+    if (!msg) return;
+    var div = document.createElement("div");
+    div.className = "ms-flash " + (isErr ? "is-err" : "is-ok");
+    div.setAttribute("role", isErr ? "alert" : "status");
+    div.textContent = msg;
+    var head = host.querySelector(".ms-center-head");
+    if (head && head.nextSibling) host.insertBefore(div, head.nextSibling);
+    else host.prepend(div);
+    if (!isErr) {
+      setTimeout(function () { if (div.parentNode) div.remove(); }, 3200);
+    }
+  }
+
+  function applyUiState() {
+    // View tabs: paper | tex | pdf
+    shell.querySelectorAll("[data-ms-view]").forEach(function (b) {
+      var on = b.getAttribute("data-ms-view") === ui.view;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    shell.querySelectorAll("[data-ms-panel]").forEach(function (p) {
+      p.hidden = p.getAttribute("data-ms-panel") !== ui.view;
+    });
+
+    // Compact outline fold lens on Paper doc
+    var docEl = document.getElementById("ms-paper-doc");
+    if (docEl) docEl.classList.toggle("is-compact", ui.compact);
+    var cBtn = document.getElementById("ms-compact-btn");
+    if (cBtn) {
+      cBtn.classList.toggle("is-active", ui.compact);
+      cBtn.setAttribute("aria-pressed", ui.compact ? "true" : "false");
+      cBtn.hidden = ui.view !== "paper";
+    }
+
+    // TeX split toggle + raw edit mode
+    var splitHost = document.getElementById("ms-tex-split-host");
+    var previewCol = document.getElementById("ms-split-preview-col");
+    var codePane = document.getElementById("ms-code-pane");
+    var rawTa = document.getElementById("ms-raw-source-ta");
+    var rawSaveBtn = document.getElementById("ms-raw-save-btn");
+    var rawEditBtn = document.getElementById("ms-raw-edit-toggle");
+    if (splitHost) splitHost.classList.toggle("is-tex-only", !ui.texSplit);
+    if (previewCol) previewCol.hidden = !ui.texSplit;
+    if (codePane) codePane.hidden = ui.rawEditing;
+    if (rawTa) rawTa.hidden = !ui.rawEditing;
+    if (rawSaveBtn) rawSaveBtn.hidden = !ui.rawEditing;
+    if (rawEditBtn) rawEditBtn.textContent = ui.rawEditing ? "Cancel edit" : "Edit raw TeX";
+    shell.querySelectorAll("[data-ms-texsplit]").forEach(function (b) {
+      b.classList.toggle("is-active", (b.getAttribute("data-ms-texsplit") === "1") === ui.texSplit);
+    });
+
+    // Left / right rail tabs
+    shell.querySelectorAll("[data-ms-ltab]").forEach(function (b) {
+      var on = b.getAttribute("data-ms-ltab") === ui.leftTab;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    shell.querySelectorAll("[data-ms-lpanel]").forEach(function (p) {
+      p.hidden = p.getAttribute("data-ms-lpanel") !== ui.leftTab;
+    });
+
+    shell.querySelectorAll("[data-ms-rtab]").forEach(function (b) {
+      b.classList.toggle("is-active", b.getAttribute("data-ms-rtab") === ui.rightTab);
+    });
+    shell.querySelectorAll("[data-ms-rpanel]").forEach(function (p) {
+      p.hidden = p.getAttribute("data-ms-rpanel") !== ui.rightTab;
+    });
+
+    // Folded sections
+    Object.keys(ui.foldedSecs).forEach(function (sid) {
+      if (!ui.foldedSecs[sid]) return;
+      var body = shell.querySelector('[data-ms-sec-body="' + sid + '"]');
+      var btn = shell.querySelector('[data-ms-fold-sec="' + sid + '"]');
+      if (body) body.hidden = true;
+      if (btn) { btn.setAttribute("aria-expanded", "false"); btn.innerHTML = "&#9656;"; }
+    });
+
+    // Pool filter
+    applyPoolFilter();
+  }
+
+  function applyPoolFilter() {
+    var searchInp = document.getElementById("ms-pool-search");
+    if (searchInp && searchInp.value !== ui.poolSearch) searchInp.value = ui.poolSearch;
+    shell.querySelectorAll("[data-ms-pfilter]").forEach(function (b) {
+      b.classList.toggle("is-active", b.getAttribute("data-ms-pfilter") === ui.poolFilter);
+    });
+    var q = ui.poolSearch.trim().toLowerCase();
+    shell.querySelectorAll("[data-ms-pool-item]").forEach(function (el) {
+      var isMiss = el.getAttribute("data-ms-missing") === "1";
+      var isClean = el.getAttribute("data-ms-clean") === "1";
+      var hay = el.getAttribute("data-ms-hay") || "";
+      var show = true;
+      if (ui.poolFilter === "missing" && !isMiss) show = false;
+      if (ui.poolFilter === "clean" && !isClean) show = false;
+      if (q && hay.indexOf(q) < 0) show = false;
+      el.hidden = !show;
+    });
+  }
+
+  function applyPartial(partial, focusProseId) {
+    if (!partial) return;
+    var leftEl = document.getElementById("ms-left");
+    var centerEl = document.getElementById("ms-center");
+    var rightEl = document.getElementById("ms-right");
+    var prevScroll = centerEl && centerEl.querySelector(".ms-pane-scroll")
+      ? centerEl.querySelector(".ms-pane-scroll").scrollTop
+      : 0;
+
+    if (leftEl && typeof partial.left_html === "string") leftEl.innerHTML = partial.left_html;
+    if (centerEl && typeof partial.center_html === "string") centerEl.innerHTML = partial.center_html;
+    if (rightEl && typeof partial.right_html === "string") rightEl.innerHTML = partial.right_html;
+
+    if (partial.source_sha256) msCfg.sourceSha = partial.source_sha256;
+    if (partial.manifest_sha256) msCfg.manifestSha = partial.manifest_sha256;
+    if (typeof partial.has_pdf === "boolean") msCfg.hasPdf = partial.has_pdf;
+    if (partial.title) document.title = partial.title + " — Manuscript — autocrank";
+
+    window.AUTOCRANK_DIRTY = false;
+    ui.rawEditing = false;
+    applyUiState();
+    bindManuscriptEvents();
+
+    if (typeof renderAutocrankMath === "function") {
+      if (centerEl) renderAutocrankMath(centerEl);
+      if (rightEl) renderAutocrankMath(rightEl);
+    }
+
+    var newScroller = centerEl && centerEl.querySelector('[data-ms-panel="paper"] .ms-pane-scroll');
+    if (newScroller && !focusProseId) newScroller.scrollTop = prevScroll;
+
+    if (focusProseId) {
+      ui.view = "paper";
+      applyUiState();
+      openProseEditor(focusProseId);
+    }
+  }
+
+  function postJson(url, payload) {
+    return fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Autocrank-Csrf": csrf()
+      },
+      body: JSON.stringify(payload || {})
+    }).then(function (r) {
+      return r.json().catch(function () { return { ok: false, error: "HTTP " + r.status }; }).then(function (body) {
+        return { ok: r.ok && body && body.ok, status: r.status, body: body };
+      });
+    });
+  }
+
+  function sendStructure(payload) {
+    if (msCfg.readOnly) return Promise.resolve();
+    payload.expected_manifest_sha256 = msCfg.manifestSha;
+    return postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/structure", payload).then(function (res) {
+      if (res.ok && res.body && res.body.partial) {
+        applyPartial(res.body.partial, res.body.focus_prose_id || null);
+        ackVersion();
+      } else {
+        showToast((res.body && res.body.error) || "Update failed", true);
+      }
+    }).catch(function (e) {
+      showToast("Update failed: " + (e.message || String(e)), true);
+    });
+  }
+
+  function sendCardSync(payload) {
+    if (msCfg.readOnly) return Promise.resolve();
+    return postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/cards/sync", payload).then(function (res) {
+      if (res.ok && res.body && res.body.partial) {
+        applyPartial(res.body.partial, null);
+        ackVersion();
+      } else {
+        showToast((res.body && res.body.error) || "Card sync failed", true);
+      }
+    }).catch(function (e) {
+      showToast("Card sync failed: " + (e.message || String(e)), true);
+    });
+  }
+
+  function openProseEditor(proseId) {
+    if (msCfg.readOnly) return;
+    // Close any other open prose editor cleanly first
+    shell.querySelectorAll(".ms-prose-block.is-editing").forEach(function (blk) {
+      var oid = blk.getAttribute("data-ms-prose-id");
+      if (oid && oid !== proseId) closeProseEditor(oid, true);
+    });
+    var blk = shell.querySelector('.ms-prose-block[data-ms-prose-id="' + proseId + '"]');
+    if (!blk) return;
+    blk.classList.add("is-editing");
+    blk.setAttribute("draggable", "false");
+    var ren = blk.querySelector(".ms-prose-rendered");
+    var cmp = blk.querySelector(".ms-prose-compact-row");
+    var wrap = blk.querySelector(".ms-prose-edit-wrap");
+    var ta = blk.querySelector("textarea[data-ms-prose-ta]");
+    if (ren) ren.hidden = true;
+    if (cmp) cmp.hidden = true;
+    if (wrap) wrap.hidden = false;
+    if (ta) {
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    }
+  }
+
+  var proseSaveTimers = {};
+  function saveProseBlock(proseId, closeAfter) {
+    if (msCfg.readOnly) return Promise.resolve();
+    var blk = shell.querySelector('.ms-prose-block[data-ms-prose-id="' + proseId + '"]');
+    if (!blk) return Promise.resolve();
+    var ta = blk.querySelector("textarea[data-ms-prose-ta]");
+    if (!ta) return Promise.resolve();
+    var stEl = blk.querySelector('[data-ms-prose-status="' + proseId + '"]');
+    if (stEl) stEl.textContent = "saving...";
+    var textVal = ta.value;
+
+    return postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/prose/save", {
+      prose_id: proseId,
+      text: textVal,
+      expected_source_sha256: msCfg.sourceSha
+    }).then(function (res) {
+      if (res.ok && res.body) {
+        if (res.body.source_sha256) msCfg.sourceSha = res.body.source_sha256;
+        window.AUTOCRANK_DIRTY = false;
+        ackVersion();
+        if (stEl) stEl.textContent = "saved";
+        var ren = blk.querySelector(".ms-prose-rendered");
+        if (ren && typeof res.body.rendered_html === "string") {
+          ren.innerHTML = res.body.rendered_html;
+          if (typeof renderAutocrankMath === "function") renderAutocrankMath(ren);
+        }
+        var snip = blk.querySelector(".ms-prose-snippet");
+        if (snip) {
+          var firstLine = textVal.split("\n").find(function (l) { return l.trim().length > 0; }) || "Empty prose block";
+          snip.textContent = firstLine;
+        }
+        if (closeAfter) {
+          blk.classList.remove("is-editing");
+          blk.setAttribute("draggable", "true");
+          if (ren) ren.hidden = false;
+          var cmp = blk.querySelector(".ms-prose-compact-row");
+          if (cmp) cmp.hidden = false;
+          var wrap = blk.querySelector(".ms-prose-edit-wrap");
+          if (wrap) wrap.hidden = true;
+        }
+      } else {
+        if (stEl) stEl.textContent = "save failed";
+        showToast((res.body && res.body.error) || "Failed saving prose block", true);
+      }
+    }).catch(function (e) {
+      if (stEl) stEl.textContent = "save error";
+      showToast("Save error: " + (e.message || String(e)), true);
+    });
+  }
+
+  function closeProseEditor(proseId, saveFirst) {
+    if (proseSaveTimers[proseId]) {
+      clearTimeout(proseSaveTimers[proseId]);
+      delete proseSaveTimers[proseId];
+    }
+    if (saveFirst) {
+      saveProseBlock(proseId, true);
+      return;
+    }
+    var blk = shell.querySelector('.ms-prose-block[data-ms-prose-id="' + proseId + '"]');
+    if (!blk) return;
+    blk.classList.remove("is-editing");
+    blk.setAttribute("draggable", "true");
+    var ren = blk.querySelector(".ms-prose-rendered");
+    var cmp = blk.querySelector(".ms-prose-compact-row");
+    var wrap = blk.querySelector(".ms-prose-edit-wrap");
+    if (ren) ren.hidden = false;
+    if (cmp) cmp.hidden = false;
+    if (wrap) wrap.hidden = true;
+    window.AUTOCRANK_DIRTY = false;
+  }
+
+  function openConfirmModal(opts) {
+    var dlg = document.getElementById("ms-confirm-dialog");
+    if (!dlg || typeof dlg.showModal !== "function") return;
+    var titleEl = document.getElementById("ms-confirm-title");
+    var bodyEl = document.getElementById("ms-confirm-body");
+    var stashBtn = document.getElementById("ms-confirm-stash");
+    var delBtn = document.getElementById("ms-confirm-delete");
+    if (titleEl) titleEl.textContent = opts.title || "Remove item?";
+    if (bodyEl) bodyEl.textContent = opts.body || "";
+    if (stashBtn) {
+      stashBtn.hidden = !opts.allowStash;
+      if (opts.stashLabel) stashBtn.textContent = opts.stashLabel;
+    }
+    if (delBtn) {
+      delBtn.textContent = opts.deleteLabel || "Delete permanently";
+      delBtn.className = opts.softDelete ? "btn primary" : "btn-danger";
+    }
+    ui.pendingConfirm = opts;
+    dlg.showModal();
+  }
+
+  function toggleCardDiff(slotId, cardRef) {
+    var slotWrap = shell.querySelector('[data-ms-diff-slot="' + slotId + '"]');
+    var slab = shell.querySelector('.ms-card-slab[data-ms-slot="' + slotId + '"]');
+    if (!slotWrap) return;
+    if (!slotWrap.hidden) {
+      slotWrap.hidden = true;
+      if (slab) slab.classList.remove("is-open");
+      return;
+    }
+    var parts = (cardRef || "").split("/");
+    if (parts.length !== 2) return;
+    var url = "/manuscript/" + encodeURIComponent(msCfg.slug)
+      + "/diff/" + encodeURIComponent(parts[0])
+      + "/" + encodeURIComponent(parts[1])
+      + "?slot=" + encodeURIComponent(slotId);
+    slotWrap.innerHTML = '<div class="ms-diff-loading small muted">Loading diff...</div>';
+    slotWrap.hidden = false;
+    if (slab) slab.classList.add("is-open");
+    fetch(url, { headers: { "Accept": "text/html" } })
+      .then(function (r) { return r.ok ? r.text() : Promise.reject(new Error("HTTP " + r.status)); })
+      .then(function (html) {
+        slotWrap.innerHTML = html;
+      })
+      .catch(function (e) {
+        slotWrap.innerHTML = '<div class="ms-diff-loading small t-err">Could not load diff: ' + (e.message || String(e)) + "</div>";
+      });
+  }
+
+  function runCompile() {
+    if (msCfg.readOnly) return;
+    var btn = document.getElementById("ms-compile-btn");
+    var st = document.getElementById("ms-compile-status");
+    if (btn) { btn.disabled = true; btn.textContent = "Compiling..."; }
+    if (st) st.textContent = "Compiling manuscript...";
+    postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/compile", {}).then(function (res) {
+      if (btn) { btn.disabled = false; btn.textContent = "Compile"; }
+      if (res.ok && res.body) {
+        msCfg.hasPdf = true;
+        ackVersion();
+        if (st) st.textContent = res.body.message || "Compiled paper.pdf.";
+        showToast("Compiled paper.pdf.", false);
+        var pdfHost = shell.querySelector('[data-ms-panel="pdf"]');
+        if (pdfHost && res.body.pdf_url) {
+          var bustUrl = res.body.pdf_url + "?v=" + Date.now();
+          pdfHost.innerHTML = '<div class="ms-pdf-stage" id="ms-pdf-stage"><iframe class="pdf-frame ms-pdf-frame" id="ms-pdf-frame" src="' + bustUrl + '" title="Compiled manuscript PDF"></iframe></div>';
+        }
+      } else {
+        var msg = (res.body && res.body.error) || "Compilation failed";
+        if (st) st.textContent = msg;
+        showToast(msg, true);
+      }
+    }).catch(function (e) {
+      if (btn) { btn.disabled = false; btn.textContent = "Compile"; }
+      showToast("Compile error: " + (e.message || String(e)), true);
+    });
+  }
+
+  function jumpToSourceLine(needle) {
+    ui.view = "tex";
+    applyUiState();
+    var codePane = document.getElementById("ms-code-pane");
+    if (!codePane || !needle) return;
+    codePane.querySelectorAll(".ms-code-line.is-jump-flash").forEach(function (l) { l.classList.remove("is-jump-flash"); });
+    var lines = codePane.querySelectorAll(".ms-code-line");
+    for (var i = 0; i < lines.length; i++) {
+      if ((lines[i].textContent || "").indexOf(needle) >= 0) {
+        lines[i].classList.add("is-jump-flash");
+        lines[i].scrollIntoView({ block: "center" });
+        break;
+      }
+    }
+  }
+
+  function bindManuscriptEvents() {
+    var searchInp = document.getElementById("ms-pool-search");
+    if (searchInp && !searchInp._msBound) {
+      searchInp._msBound = true;
+      searchInp.addEventListener("input", function () {
+        ui.poolSearch = searchInp.value;
+        applyPoolFilter();
+      });
+    }
+
+    var paperSel = document.getElementById("ms-paper-select");
+    if (paperSel && !paperSel._msBound) {
+      paperSel._msBound = true;
+      paperSel.addEventListener("change", function () {
+        var nextSlug = paperSel.value;
+        if (!nextSlug || nextSlug === msCfg.slug) return;
+        if (msCfg.staticExport || location.protocol === "file:") {
+          var pref = paperSel.getAttribute("data-static-prefix") || "";
+          location.href = pref + "manuscript/" + encodeURIComponent(nextSlug) + "/index.html";
+        } else {
+          var q = new URLSearchParams(location.search || "");
+          var t = q.get("t");
+          location.href = "/manuscript/" + encodeURIComponent(nextSlug) + (t ? ("?t=" + encodeURIComponent(t)) : "");
+        }
+      });
+    }
+
+    // Inline prose textareas: dirty tracking + debounced live save + Esc/Ctrl+Enter
+    shell.querySelectorAll("textarea[data-ms-prose-ta]").forEach(function (ta) {
+      if (ta._msBound) return;
+      ta._msBound = true;
+      var pid = ta.getAttribute("data-ms-prose-ta");
+      ta.addEventListener("input", function () {
+        window.AUTOCRANK_DIRTY = true;
+        var stEl = shell.querySelector('[data-ms-prose-status="' + pid + '"]');
+        if (stEl) stEl.textContent = "unsaved...";
+        if (proseSaveTimers[pid]) clearTimeout(proseSaveTimers[pid]);
+        proseSaveTimers[pid] = setTimeout(function () {
+          saveProseBlock(pid, false);
+        }, 700);
+      });
+      ta.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" || ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter")) {
+          ev.preventDefault();
+          closeProseEditor(pid, true);
+        }
+      });
+    });
+
+    // Inline section & subsection title rename
+    shell.querySelectorAll("input[data-ms-sec-title]").forEach(function (inp) {
+      if (inp._msBound) return;
+      inp._msBound = true;
+      inp.addEventListener("change", function () {
+        sendStructure({
+          op: "rename_section",
+          sec_id: inp.getAttribute("data-ms-sec-title"),
+          title: inp.value
+        });
+      });
+    });
+    shell.querySelectorAll("input[data-ms-sub-title]").forEach(function (inp) {
+      if (inp._msBound) return;
+      inp._msBound = true;
+      inp.addEventListener("change", function () {
+        var parts = (inp.getAttribute("data-ms-sub-title") || "").split("|");
+        sendStructure({
+          op: "rename_subsection",
+          sec_id: parts[0],
+          sub_id: parts[1],
+          title: inp.value
+        });
+      });
+    });
+
+    // Card mode selector
+    shell.querySelectorAll("select[data-ms-card-mode]").forEach(function (sel) {
+      if (sel._msBound) return;
+      sel._msBound = true;
+      sel.addEventListener("change", function () {
+        var parts = (sel.getAttribute("data-ms-card-mode") || "").split("|");
+        sendStructure({
+          op: "set_card_mode",
+          container: parts[0],
+          index: parseInt(parts[1], 10),
+          mode: sel.value
+        });
+      });
+    });
+
+    // Drag and drop (pool cards + placed items onto sections/subsections)
+    if (!msCfg.readOnly) {
+      shell.querySelectorAll("[data-ms-drag-card]").forEach(function (el) {
+        if (el._msDrag) return;
+        el._msDrag = true;
+        el.addEventListener("dragstart", function (ev) {
+          ev.dataTransfer.setData("text/plain", "pool:" + el.getAttribute("data-ms-drag-card"));
+        });
+      });
+      shell.querySelectorAll("[data-ms-drag-item]").forEach(function (el) {
+        if (el._msDrag) return;
+        el._msDrag = true;
+        el.addEventListener("dragstart", function (ev) {
+          if (el.classList.contains("is-editing")) { ev.preventDefault(); return; }
+          ev.dataTransfer.setData("text/plain", "item:" + el.getAttribute("data-ms-drag-item"));
+        });
+      });
+      shell.querySelectorAll("[data-ms-drop]").forEach(function (grp) {
+        if (grp._msDrop) return;
+        grp._msDrop = true;
+        grp.addEventListener("dragover", function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          grp.classList.add("is-drop-target");
+        });
+        grp.addEventListener("dragleave", function () {
+          grp.classList.remove("is-drop-target");
+        });
+        grp.addEventListener("drop", function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          grp.classList.remove("is-drop-target");
+          var payload = ev.dataTransfer.getData("text/plain") || "";
+          var target = grp.getAttribute("data-ms-drop");
+          if (payload.indexOf("pool:") === 0) {
+            sendStructure({ op: "place_card", container: target, card_ref: payload.slice(5) });
+          } else if (payload.indexOf("item:") === 0) {
+            var p = payload.slice(5).split("|");
+            sendStructure({
+              op: "drag_move",
+              container: p[0],
+              index: parseInt(p[1], 10),
+              target_container: target
+            });
+          }
+        });
+      });
+    }
+
+    // Stream live seam audit job if #job-live-log is present
+    var jobLog = document.getElementById("job-live-log");
+    if (jobLog && !jobLog._msStreamed && typeof EventSource === "function") {
+      jobLog._msStreamed = true;
+      ui.rightTab = "seam";
+      applyUiState();
+      var jid = jobLog.getAttribute("data-job-id");
+      if (jid) {
+        var es = new EventSource("/api/jobs/" + encodeURIComponent(jid) + "/stream");
+        window.__autocrankJobES = es;
+        es.onmessage = function (ev) {
+          jobLog.textContent += ev.data + "\n";
+          jobLog.scrollTop = jobLog.scrollHeight;
+        };
+        es.onerror = function () {
+          es.close();
+          if (window.__autocrankJobES === es) window.__autocrankJobES = null;
+        };
+      }
+    }
+  }
+
+  // Click delegation on shell
+  shell.addEventListener("click", function (ev) {
+    var el = ev.target.closest("button, [data-ms-open-prose]");
+    if (!el) return;
+
+    var toggleRailSide = el.getAttribute("data-ms-toggle-rail");
+    if (toggleRailSide && typeof toggleRail === "function") {
+      toggleRail(toggleRailSide);
+      return;
+    }
+
+    var viewVal = el.getAttribute("data-ms-view");
+    if (viewVal) {
+      ui.view = viewVal;
+      applyUiState();
+      return;
+    }
+    if (el.hasAttribute("data-ms-toggle-compact")) {
+      ui.compact = !ui.compact;
+      try { sessionStorage.setItem("autocrank_ms_compact", ui.compact ? "1" : "0"); } catch (_) {}
+      applyUiState();
+      return;
+    }
+    var texSp = el.getAttribute("data-ms-texsplit");
+    if (texSp != null) {
+      ui.texSplit = texSp === "1";
+      applyUiState();
+      return;
+    }
+    if (el.id === "ms-raw-edit-toggle") {
+      ui.rawEditing = !ui.rawEditing;
+      applyUiState();
+      return;
+    }
+    if (el.id === "ms-raw-save-btn") {
+      var rawTa = document.getElementById("ms-raw-source-ta");
+      if (rawTa) {
+        postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/source/save", {
+          raw_text: rawTa.value,
+          expected_source_sha256: msCfg.sourceSha
+        }).then(function (res) {
+          if (res.ok && res.body && res.body.partial) {
+            applyPartial(res.body.partial, null);
+            ackVersion();
+            showToast("Saved manuscript source.", false);
+          } else {
+            showToast((res.body && res.body.error) || "Save failed", true);
+          }
+        });
+      }
+      return;
+    }
+
+    var ltab = el.getAttribute("data-ms-ltab");
+    if (ltab) { ui.leftTab = ltab; applyUiState(); return; }
+    var rtab = el.getAttribute("data-ms-rtab");
+    if (rtab) { ui.rightTab = rtab; applyUiState(); return; }
+    var pflt = el.getAttribute("data-ms-pfilter");
+    if (pflt) { ui.poolFilter = pflt; applyPoolFilter(); return; }
+
+    var foldSec = el.getAttribute("data-ms-fold-sec");
+    if (foldSec) {
+      var body = shell.querySelector('[data-ms-sec-body="' + foldSec + '"]');
+      if (body) {
+        var nextHidden = !body.hidden;
+        body.hidden = nextHidden;
+        ui.foldedSecs[foldSec] = nextHidden;
+        el.setAttribute("aria-expanded", nextHidden ? "false" : "true");
+        el.innerHTML = nextHidden ? "&#9656;" : "&#9662;";
+      }
+      return;
+    }
+
+    var jumpSec = el.getAttribute("data-ms-jump-sec");
+    if (jumpSec) {
+      ui.view = "paper";
+      applyUiState();
+      var secEl = document.getElementById("ms-sec-" + jumpSec);
+      if (secEl) secEl.scrollIntoView({ block: "start" });
+      return;
+    }
+    var jumpSlot = el.getAttribute("data-ms-jump-slot");
+    if (jumpSlot) {
+      ui.view = "paper";
+      applyUiState();
+      var slabEl = shell.querySelector('.ms-card-slab[data-ms-slot="' + jumpSlot + '"]');
+      if (slabEl) slabEl.scrollIntoView({ block: "center" });
+      return;
+    }
+    var jumpProse = el.getAttribute("data-ms-jump-prose");
+    if (jumpProse) { jumpToSourceLine("autocrank:prose " + jumpProse); return; }
+    var jumpSlotTex = el.getAttribute("data-ms-jump-slot-tex");
+    if (jumpSlotTex) { jumpToSourceLine("slot=" + jumpSlotTex); return; }
+
+    var openProse = el.getAttribute("data-ms-open-prose");
+    if (openProse) { openProseEditor(openProse); return; }
+    var doneProse = el.getAttribute("data-ms-prose-done");
+    if (doneProse) { closeProseEditor(doneProse, true); return; }
+
+    var insSec = el.getAttribute("data-ms-insert-sec");
+    if (insSec != null) { sendStructure({ op: "add_section", index: parseInt(insSec, 10) }); return; }
+    var insSub = el.getAttribute("data-ms-insert-sub");
+    if (insSub) {
+      var sp = insSub.split("|");
+      sendStructure({ op: "add_subsection", sec_id: sp[0], index: sp[1] === "end" ? null : parseInt(sp[1], 10) });
+      return;
+    }
+    var insProse = el.getAttribute("data-ms-insert-prose");
+    if (insProse) {
+      var pp = insProse.split("|");
+      sendStructure({ op: "add_prose", container: pp[0], index: parseInt(pp[1], 10) });
+      return;
+    }
+    var mvSec = el.getAttribute("data-ms-move-sec");
+    if (mvSec) {
+      var ms = mvSec.split("|");
+      sendStructure({ op: "move_section", index: parseInt(ms[0], 10), delta: parseInt(ms[1], 10) });
+      return;
+    }
+    var mvItem = el.getAttribute("data-ms-move-item");
+    if (mvItem) {
+      var mi = mvItem.split("|");
+      sendStructure({ op: "move_item", container: mi[0], index: parseInt(mi[1], 10), delta: parseInt(mi[2], 10) });
+      return;
+    }
+    var placeCard = el.getAttribute("data-ms-place-card");
+    if (placeCard) { sendStructure({ op: "place_card", card_ref: placeCard }); return; }
+    var placeDep = el.getAttribute("data-ms-place-dep");
+    if (placeDep) {
+      var pd = placeDep.split("|");
+      sendStructure({ op: "place_card", card_ref: pd[0], container: pd[1], index: parseInt(pd[2], 10) });
+      return;
+    }
+    var moveDep = el.getAttribute("data-ms-move-dep");
+    if (moveDep) {
+      var md = moveDep.split("|");
+      sendStructure({ op: "move_dep_before", card_ref: md[0], container: md[1], index: parseInt(md[2], 10) });
+      return;
+    }
+    var restoreStash = el.getAttribute("data-ms-restore-stash");
+    if (restoreStash) { sendStructure({ op: "restore_stash", stash_id: restoreStash }); return; }
+
+    // Modal delete/stash guards
+    var askDelProse = el.getAttribute("data-ms-ask-del-prose");
+    if (askDelProse) {
+      var dp = askDelProse.split("|");
+      var hasText = el.getAttribute("data-ms-has-text") === "1";
+      openConfirmModal({
+        title: "Remove prose block?",
+        body: hasText
+          ? "Stash this prose snippet under Card pool -> Stashed prose so you can restore it later, or delete it permanently from paper.tex."
+          : "This prose block is empty. Delete it permanently from paper.tex?",
+        allowStash: hasText,
+        stashLabel: "Stash prose",
+        deleteLabel: "Delete permanently",
+        onStash: function () {
+          sendStructure({ op: "delete_prose", container: dp[0], index: parseInt(dp[1], 10), stash_prose: true, title: "Prose snippet" });
+        },
+        onDelete: function () {
+          sendStructure({ op: "delete_prose", container: dp[0], index: parseInt(dp[1], 10), stash_prose: false });
+        }
+      });
+      return;
+    }
+    var askDelSec = el.getAttribute("data-ms-ask-del-sec");
+    if (askDelSec) {
+      var sTitle = el.getAttribute("data-ms-title") || "this section";
+      var pCt = parseInt(el.getAttribute("data-ms-prose-ct") || "0", 10);
+      var cCt = parseInt(el.getAttribute("data-ms-card-ct") || "0", 10);
+      var msg = 'Remove section "' + sTitle + '"? ';
+      if (cCt > 0) msg += cCt + " placed card(s) will safely return to the Card pool (files under threads/ are never deleted). ";
+      if (pCt > 0) msg += pCt + " prose block(s) can be stashed for later or deleted permanently.";
+      openConfirmModal({
+        title: "Remove section?",
+        body: msg,
+        allowStash: pCt > 0,
+        stashLabel: "Stash prose & remove section",
+        deleteLabel: pCt > 0 ? "Delete section & prose" : "Remove section",
+        softDelete: pCt === 0,
+        onStash: function () { sendStructure({ op: "delete_section", sec_id: askDelSec, stash_prose: true }); },
+        onDelete: function () { sendStructure({ op: "delete_section", sec_id: askDelSec, stash_prose: false }); }
+      });
+      return;
+    }
+    var askDelSub = el.getAttribute("data-ms-ask-del-sub");
+    if (askDelSub) {
+      var sb = askDelSub.split("|");
+      var sbTitle = el.getAttribute("data-ms-title") || "this subsection";
+      var spCt = parseInt(el.getAttribute("data-ms-prose-ct") || "0", 10);
+      var scCt = parseInt(el.getAttribute("data-ms-card-ct") || "0", 10);
+      var smsg = 'Remove subsection "' + sbTitle + '"? ';
+      if (scCt > 0) smsg += scCt + " placed card(s) will return to the Card pool (files under threads/ are never deleted). ";
+      if (spCt > 0) smsg += spCt + " prose block(s) can be stashed or deleted permanently.";
+      openConfirmModal({
+        title: "Remove subsection?",
+        body: smsg,
+        allowStash: spCt > 0,
+        stashLabel: "Stash prose & remove",
+        deleteLabel: spCt > 0 ? "Delete subsection & prose" : "Remove subsection",
+        softDelete: spCt === 0,
+        onStash: function () { sendStructure({ op: "delete_subsection", sec_id: sb[0], sub_id: sb[1], stash_prose: true }); },
+        onDelete: function () { sendStructure({ op: "delete_subsection", sec_id: sb[0], sub_id: sb[1], stash_prose: false }); }
+      });
+      return;
+    }
+    var askDelCard = el.getAttribute("data-ms-ask-del-card");
+    if (askDelCard) {
+      var dc = askDelCard.split("|");
+      var cTitle = el.getAttribute("data-ms-title") || "this card";
+      var localEd = el.getAttribute("data-ms-local-edit") === "1";
+      openConfirmModal({
+        title: "Remove card from manuscript?",
+        body: 'Return "' + cTitle + '" to the Card pool? The underlying card file under threads/ is untouched.'
+          + (localEd ? " Note: your local TeX wording override inside this fenced block will be discarded." : ""),
+        allowStash: false,
+        deleteLabel: "Return to Card pool",
+        softDelete: !localEd,
+        onDelete: function () { sendStructure({ op: "remove_card", container: dc[0], index: parseInt(dc[1], 10) }); }
+      });
+      return;
+    }
+    var askDelStash = el.getAttribute("data-ms-ask-delete-stash");
+    if (askDelStash) {
+      openConfirmModal({
+        title: "Delete stashed prose?",
+        body: "Permanently remove this stashed prose snippet from stash.toml? This cannot be undone.",
+        allowStash: false,
+        deleteLabel: "Delete permanently",
+        onDelete: function () { sendStructure({ op: "delete_stash", stash_id: askDelStash }); }
+      });
+      return;
+    }
+
+    // Diff triggers & sync actions
+    var togDiff = el.getAttribute("data-ms-toggle-diff");
+    if (togDiff) { toggleCardDiff(togDiff, el.getAttribute("data-ms-card-ref")); return; }
+    var openDiffFromRail = el.getAttribute("data-ms-open-diff");
+    if (openDiffFromRail) {
+      ui.view = "paper";
+      applyUiState();
+      var targetBtn = shell.querySelector('[data-ms-toggle-diff="' + openDiffFromRail + '"]');
+      if (targetBtn) {
+        targetBtn.scrollIntoView({ block: "center" });
+        var wrap = shell.querySelector('[data-ms-diff-slot="' + openDiffFromRail + '"]');
+        if (wrap && wrap.hidden) toggleCardDiff(openDiffFromRail, targetBtn.getAttribute("data-ms-card-ref"));
+      }
+      return;
+    }
+    var closeDiff = el.getAttribute("data-ms-close-diff");
+    if (closeDiff) {
+      var cw = shell.querySelector('[data-ms-diff-slot="' + closeDiff + '"]');
+      var cs = shell.querySelector('.ms-card-slab[data-ms-slot="' + closeDiff + '"]');
+      if (cw) cw.hidden = true;
+      if (cs) cs.classList.remove("is-open");
+      return;
+    }
+    var dmode = el.getAttribute("data-ms-dmode");
+    if (dmode) {
+      var drawer = el.closest("[data-ms-diff-body]");
+      if (drawer) {
+        drawer.querySelectorAll("[data-ms-dmode]").forEach(function (b) {
+          b.classList.toggle("is-active", b.getAttribute("data-ms-dmode") === dmode);
+        });
+        drawer.querySelectorAll("[data-ms-dview]").forEach(function (v) {
+          v.hidden = v.getAttribute("data-ms-dview") !== dmode;
+        });
+      }
+      return;
+    }
+    var accSlot = el.getAttribute("data-ms-accept-slot");
+    if (accSlot) { sendCardSync({ action: "accept_slot", slot: accSlot }); return; }
+    var keepLoc = el.getAttribute("data-ms-keep-local");
+    if (keepLoc) { sendCardSync({ action: "keep_local", slot: keepLoc }); return; }
+    if (el.hasAttribute("data-ms-accept-clean")) { sendCardSync({ action: "accept_all_clean" }); return; }
+    if (el.hasAttribute("data-ms-strip-llm")) { sendStructure({ op: "strip_llm_blockers" }); return; }
+    if (el.hasAttribute("data-ms-compile")) { runCompile(); return; }
+
+    if (el.hasAttribute("data-ms-open-new")) {
+      var nd = document.getElementById("ms-new-dialog");
+      if (nd && typeof nd.showModal === "function") nd.showModal();
+      return;
+    }
+    if (el.hasAttribute("data-ms-open-format")) {
+      var fd = document.getElementById("ms-format-dialog");
+      if (fd && typeof fd.showModal === "function") fd.showModal();
+      return;
+    }
+  });
+
+  // Modal dialog buttons
+  document.addEventListener("click", function (ev) {
+    var closeId = ev.target && ev.target.getAttribute && ev.target.getAttribute("data-ms-close-dialog");
+    if (closeId) {
+      var d = document.getElementById(closeId);
+      if (d && d.open) d.close();
+      return;
+    }
+    if (ev.target && ev.target.id === "ms-confirm-cancel") {
+      var cd = document.getElementById("ms-confirm-dialog");
+      if (cd && cd.open) cd.close();
+      ui.pendingConfirm = null;
+      return;
+    }
+    if (ev.target && ev.target.id === "ms-confirm-stash") {
+      var cd2 = document.getElementById("ms-confirm-dialog");
+      var cb = ui.pendingConfirm && ui.pendingConfirm.onStash;
+      ui.pendingConfirm = null;
+      if (cd2 && cd2.open) cd2.close();
+      if (typeof cb === "function") cb();
+      return;
+    }
+    if (ev.target && ev.target.id === "ms-confirm-delete") {
+      var cd3 = document.getElementById("ms-confirm-dialog");
+      var dcb = ui.pendingConfirm && ui.pendingConfirm.onDelete;
+      ui.pendingConfirm = null;
+      if (cd3 && cd3.open) cd3.close();
+      if (typeof dcb === "function") dcb();
+    }
+  });
+
+  // Format form AJAX submission (updates preamble + partial seamlessly)
+  var fmtForm = document.getElementById("ms-format-form");
+  if (fmtForm) {
+    fmtForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var fd = new URLSearchParams(new FormData(fmtForm));
+      fetch(fmtForm.getAttribute("action"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Accept": "application/json",
+          "X-Autocrank-Csrf": csrf()
+        },
+        body: fd.toString()
+      }).then(function (r) { return r.json().then(function (b) { return { ok: r.ok && b && b.ok, body: b }; }); })
+        .then(function (res) {
+          var dlg = document.getElementById("ms-format-dialog");
+          if (dlg && dlg.open) dlg.close();
+          if (res.ok && res.body && res.body.partial) {
+            applyPartial(res.body.partial, null);
+            ackVersion();
+            showToast("Paper formatting updated.", false);
+          } else {
+            showToast((res.body && res.body.error) || "Failed saving formatting", true);
+          }
+        }).catch(function (e) {
+          showToast("Format save failed: " + (e.message || String(e)), true);
+        });
+    });
+  }
+
+  // Hotkey: O toggles Compact outline fold (note: [ and ] are already handled globally by core.js!)
+  document.addEventListener("keydown", function (ev) {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (isTypingEl(ev.target) || document.querySelector("dialog[open]")) return;
+    if (ev.key === "o" || ev.key === "O") {
+      if (ui.view === "paper") {
+        ev.preventDefault();
+        ui.compact = !ui.compact;
+        try { sessionStorage.setItem("autocrank_ms_compact", ui.compact ? "1" : "0"); } catch (_) {}
+        applyUiState();
+      }
+    }
+  });
+
+  // Soft-refresh hook invoked by nav.js when paper.tex / paper.toml / cards change externally on disk.
+  window.autocrankSoftRefreshManuscript = function () {
+    if (!document.getElementById("ms-shell") || !msCfg.slug || msCfg.staticExport) return false;
+    if (window.AUTOCRANK_DIRTY || ui.rawEditing || document.querySelector("#ms-shell .ms-prose-block.is-editing")) {
+      return false;
+    }
+    fetch("/manuscript/" + encodeURIComponent(msCfg.slug) + "/partial", {
+      headers: { "Accept": "application/json" },
+      cache: "no-store"
+    })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (data && data.ok && data.partial) {
+          applyPartial(data.partial, null);
+        }
+      })
+      .catch(function () {});
+    return true;
+  };
+
+  applyUiState();
+  bindManuscriptEvents();
+})();

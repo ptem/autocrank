@@ -1003,6 +1003,7 @@ fn render_sync_fallback_shell(
         <nav class="nav" aria-label="Main navigation">
           <a href="/">Workbench</a>
           <a href="/graph">Board</a>
+          <a href="/manuscript">Manuscript</a>
           <a href="/library">Library</a>
           <a href="/sync" class="active sync-nav-link" aria-current="page">Sync{sync_dot}</a>
         </nav>

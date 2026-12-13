@@ -4,8 +4,8 @@ use crate::markdown::{escape_html, note_file_slug, rewrite_html_links};
 use crate::merkle::evaluate_workspace;
 use crate::web::assets;
 use crate::web::views::{
-    PageChrome, render_claim_workbench, render_graph_page, render_ledger_page, render_library_page,
-    render_notes_workbench,
+    ManuscriptViewOpts, PageChrome, render_claim_workbench, render_graph_page, render_ledger_page,
+    render_library_page, render_manuscript_page, render_notes_workbench,
 };
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Result, bail};
@@ -198,6 +198,57 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             fs::create_dir_all(&pdf_out_dir)?;
             let dest = safe_join(&pdf_out_dir, &format!("{sid}.pdf"))?;
             fs::copy(&src_pdf, &dest)?;
+            stats.pdfs += 1;
+        }
+    }
+
+    // 3b. Render workspace-wide Manuscripts index + individual manuscript pages and compiled PDFs
+    let ms_index_html = render_manuscript_page(
+        &ws,
+        active_thread,
+        &ws_eval,
+        &drivers,
+        ManuscriptViewOpts {
+            active_slug: None,
+            active_job: None,
+            msg: None,
+            err: None,
+        },
+        chrome.clone(),
+    );
+    write_page(out_dir, "manuscript", &ms_index_html, &mut stats)?;
+
+    for summary in crate::manuscript::list_manuscripts(&ws.root)? {
+        if !crate::workspace::is_valid_slug(&summary.slug) {
+            bail!(
+                "refusing to export invalid manuscript slug `{}`",
+                summary.slug
+            );
+        }
+        let ms_html = render_manuscript_page(
+            &ws,
+            active_thread,
+            &ws_eval,
+            &drivers,
+            ManuscriptViewOpts {
+                active_slug: Some(summary.slug.as_str()),
+                active_job: None,
+                msg: None,
+                err: None,
+            },
+            chrome.clone(),
+        );
+        write_page(
+            out_dir,
+            &format!("manuscript/{}", summary.slug),
+            &ms_html,
+            &mut stats,
+        )?;
+        let pdf_src = crate::manuscript::manuscript_dir(&ws.root, &summary.slug)?.join("paper.pdf");
+        if pdf_src.is_file() {
+            let pdf_out_dir = safe_join(out_dir, &format!("manuscript/{}", summary.slug))?;
+            fs::create_dir_all(&pdf_out_dir)?;
+            fs::copy(&pdf_src, pdf_out_dir.join("paper.pdf"))?;
             stats.pdfs += 1;
         }
     }

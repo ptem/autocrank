@@ -57,3 +57,14 @@ pub(crate) fn library_excerpt_url(source: &str, excerpt: &str, thread: Option<&s
         None => format!("/library/{source}/e/{excerpt}"),
     }
 }
+
+pub(crate) fn manuscript_url(slug: Option<&str>, thread: Option<&str>) -> String {
+    let base = match slug.filter(|s| !s.is_empty()) {
+        Some(s) => format!("/manuscript/{s}"),
+        None => "/manuscript".to_string(),
+    };
+    match thread.filter(|t| !t.is_empty()) {
+        Some(t) => format!("{base}?t={}", percent_encode_query(t)),
+        None => base,
+    }
+}

@@ -1,10 +1,175 @@
 use super::{fmt_effort, radio_opt, render_inline_row};
+use crate::manuscript::{
+    BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperPreset, ThmNumbering,
+    load_global_manuscript_format, resolve_manuscript_format,
+};
 use crate::markdown::escape_html;
 use crate::model::{EffortLevel, VerificationMode};
 use crate::settings::{
     DriverProbe, format_command_vec, inspect_env_tools, inspect_flake_nix, normalize_theme,
 };
 use crate::workspace::{ThreadData, Workspace};
+
+fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String {
+    let global_cfg = load_global_manuscript_format();
+    let proj_cfg = ws.config.manuscript_format.clone().unwrap_or_default();
+    let eff_global = resolve_manuscript_format(&global_cfg, None, None);
+
+    let build_form = |scope: &str,
+                      heading: &str,
+                      hint: &str,
+                      cfg: &ManuscriptFormatConfig,
+                      inh_preset: &str,
+                      inh_fsize: &str,
+                      inh_eq: &str,
+                      inh_thm: &str,
+                      inh_bib: &str|
+     -> String {
+        let sel = |cur: Option<&str>, v: &str, lbl: &str| -> String {
+            let s = if cur == Some(v) { " selected" } else { "" };
+            format!(r#"<option value="{v}"{s}>{lbl}</option>"#)
+        };
+        let p_opts = format!(
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
+            if cfg.preset.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+            escape_html(inh_preset),
+            sel(
+                cfg.preset.map(PaperPreset::as_str),
+                "amsart",
+                "AMS preprint (amsart)"
+            ),
+            sel(
+                cfg.preset.map(PaperPreset::as_str),
+                "article",
+                "Standard article"
+            ),
+            sel(
+                cfg.preset.map(PaperPreset::as_str),
+                "custom",
+                "Custom preamble"
+            ),
+        );
+        let f_opts = format!(
+            r#"<option value="inherit"{}>Inherit ({inh_fsize})</option>{}{}{}"#,
+            if cfg.font_size.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+            sel(cfg.font_size.map(PaperFontSize::as_str), "10pt", "10pt"),
+            sel(cfg.font_size.map(PaperFontSize::as_str), "11pt", "11pt"),
+            sel(cfg.font_size.map(PaperFontSize::as_str), "12pt", "12pt"),
+        );
+        let e_opts = format!(
+            r#"<option value="inherit"{}>Inherit ({inh_eq})</option>{}{}"#,
+            if cfg.eq_numbering.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+            sel(
+                cfg.eq_numbering.map(EqNumbering::as_str),
+                "reqno",
+                "Right (reqno)"
+            ),
+            sel(
+                cfg.eq_numbering.map(EqNumbering::as_str),
+                "leqno",
+                "Left (leqno)"
+            ),
+        );
+        let t_opts = format!(
+            r#"<option value="inherit"{}>Inherit ({inh_thm})</option>{}{}{}"#,
+            if cfg.thm_numbering.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+            sel(
+                cfg.thm_numbering.map(ThmNumbering::as_str),
+                "section",
+                "By section"
+            ),
+            sel(
+                cfg.thm_numbering.map(ThmNumbering::as_str),
+                "subsection",
+                "By subsection"
+            ),
+            sel(
+                cfg.thm_numbering.map(ThmNumbering::as_str),
+                "global",
+                "Global"
+            ),
+        );
+        let b_opts = format!(
+            r#"<option value="inherit"{}>Inherit ({inh_bib})</option>{}{}{}{}"#,
+            if cfg.bib_style.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+            sel(cfg.bib_style.map(BibStyle::as_str), "amsalpha", "amsalpha"),
+            sel(cfg.bib_style.map(BibStyle::as_str), "amsplain", "amsplain"),
+            sel(cfg.bib_style.map(BibStyle::as_str), "alpha", "alpha"),
+            sel(cfg.bib_style.map(BibStyle::as_str), "plain", "plain"),
+        );
+        let extra = escape_html(cfg.extra_preamble.as_deref().unwrap_or(""));
+        format!(
+            r#"<form method="post" action="/settings/manuscript-format" class="settings-stack-row" data-settings-ajax-form="manuscript-{scope}" data-no-dirty="1" data-search-item="1" data-search-terms="manuscript paper formatting latex tex header preamble amsart article font size bibliography equation theorem numbering {scope} project.toml global">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="scope" value="{scope}" />
+  <div class="settings-subhead-row">
+    <strong class="small">{heading}</strong>
+    <span class="small muted">{hint}</span>
+  </div>
+  <div class="settings-grid-2">
+    <label class="settings-field"><span>Document class preset</span><select name="preset">{p_opts}</select></label>
+    <label class="settings-field"><span>Font size</span><select name="font_size">{f_opts}</select></label>
+    <label class="settings-field"><span>Equation numbering</span><select name="eq_numbering">{e_opts}</select></label>
+    <label class="settings-field"><span>Theorem numbering</span><select name="thm_numbering">{t_opts}</select></label>
+    <label class="settings-field"><span>Bibliography style</span><select name="bib_style">{b_opts}</select></label>
+  </div>
+  <label class="settings-field"><span>Extra preamble lines</span><textarea name="extra_preamble" rows="2" class="mono" placeholder="\usepackage{{microtype}}">{extra}</textarea></label>
+  <div><button type="submit">Save {scope} formatting</button></div>
+</form>"#
+        )
+    };
+
+    let proj_form = build_form(
+        "project",
+        "Project default (project.toml)",
+        "Shared in Git across collaborators; overrides personal global defaults.",
+        &proj_cfg,
+        eff_global.preset.label(),
+        eff_global.font_size.as_str(),
+        eff_global.eq_numbering.as_str(),
+        eff_global.thm_numbering.as_str(),
+        eff_global.bib_style.as_str(),
+    );
+    let global_form = build_form(
+        "global",
+        "Personal global default (~/.config/autocrank/manuscript.toml)",
+        "Used whenever project.toml and paper.toml leave a formatting field unset.",
+        &global_cfg,
+        "AMS preprint (amsart)",
+        "11pt",
+        "reqno",
+        "section",
+        "amsalpha",
+    );
+
+    format!(
+        r#"  <div class="settings-group-block" data-search-group="1">
+    <div class="settings-subhead">Paper formatting <code class="settings-subhead-code">TeX &amp; Typst</code></div>
+    {proj_form}
+    {global_form}
+  </div>"#
+    )
+}
 
 pub(super) fn render_workspace_panel(
     ws: &Workspace,
@@ -205,7 +370,9 @@ pub(super) fn render_workspace_panel(
       <button type="submit">Add / update runner</button>
     </form>
   </div>
+  {ms_fmt_block}
 </section>"#,
+        ms_fmt_block = render_manuscript_format_settings_block(ws, csrf),
         pname = escape_html(&ws.config.name),
         pdesc = escape_html(&ws.config.description),
         pdf_cmd = escape_html(&pdf_cmd),

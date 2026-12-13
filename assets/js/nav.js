@@ -35,6 +35,7 @@ window.autocrankSyncLibraryThread = function () {
     else if (/^\/t\/[^\/]+\/graph$/.test(href)) a.setAttribute("href", "/t/" + enc + "/graph");
     else if (/^\/t\/[^\/]+\/ledger$/.test(href)) a.setAttribute("href", "/t/" + enc + "/ledger");
     else if (/^\/library(\?|$)/.test(href)) a.setAttribute("href", "/library?t=" + enc);
+    else if (/^\/manuscript(\/|\?|$)/.test(href)) a.setAttribute("href", "/manuscript?t=" + enc);
     else if (/^\/sync(\?|$)/.test(href)) a.setAttribute("href", "/sync?t=" + enc);
   });
   document.querySelectorAll("header.topbar .topbar-right a").forEach(function (a) {
@@ -99,6 +100,12 @@ window.autocrankSwitchThread = function (sel) {
     dest = "/t/" + enc + "/notes";
   } else if (/^\/t\/[^\/]+\/routes\/?$/.test(p)) {
     dest = "/t/" + enc + "/routes";
+  } else if (activeTab === "manuscript" || /^\/manuscript(\/|$)/.test(p)) {
+    var msp = new URLSearchParams(location.search || "");
+    msp.set("t", next);
+    msp.delete("msg");
+    msp.delete("err");
+    dest = p + "?" + msp.toString() + (location.hash || "");
   } else if (activeTab === "settings" || activeTab === "stats" || activeTab === "sync" || /^\/(settings|stats|sync)\/?$/.test(p)) {
     var sp = new URLSearchParams(location.search || "");
     sp.set("t", next);
@@ -164,6 +171,9 @@ document.addEventListener("DOMContentLoaded", function () {
           if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {
             return;
           }
+          if (typeof window.autocrankSoftRefreshManuscript === "function" && window.autocrankSoftRefreshManuscript()) {
+            return;
+          }
           if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
           reloadPreservingScroll();
           return;
@@ -195,6 +205,9 @@ document.addEventListener("DOMContentLoaded", function () {
               if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {
                 return;
               }
+              if (typeof window.autocrankSoftRefreshManuscript === "function" && window.autocrankSoftRefreshManuscript()) {
+                return;
+              }
               if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
               reloadPreservingScroll();
             }
@@ -202,6 +215,12 @@ document.addEventListener("DOMContentLoaded", function () {
         })
         .catch(function () {});
     }
+    window.autocrankAckWorkspaceVersion = function () {
+      fetch("/api/version", { cache: "no-store" })
+        .then(function (r) { return r.ok ? r.text() : null; })
+        .then(function (fp) { if (fp) lastFp = fp; })
+        .catch(function () {});
+    };
     window.autocrankEnsureLiveSync = function () {
       if (!pollTimer) {
         checkWorkspaceVersion();

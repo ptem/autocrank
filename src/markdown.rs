@@ -504,6 +504,14 @@ fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
     if let Some(sid) = path.strip_prefix("/library/pdf/") {
         return Some(format!("{prefix}library/pdf/{sid}.pdf{frag}"));
     }
+    if let Some(slug) = path
+        .strip_prefix("/manuscript/")
+        .and_then(|r| r.strip_suffix("/pdf"))
+        && !slug.is_empty()
+        && !slug.contains('/')
+    {
+        return Some(format!("{prefix}manuscript/{slug}/paper.pdf{frag}"));
+    }
     if path.starts_with("/t/") && path.ends_with("/notes") {
         if let Some(q) = query {
             for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {

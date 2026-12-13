@@ -97,7 +97,10 @@ pub fn render_live_chip(stage_code: &str) -> String {
     )
 }
 
-fn katex_macros_map(ws: &Workspace, td: &ThreadData) -> BTreeMap<String, String> {
+fn katex_macros_map(ws: &Workspace, td: &ThreadData, active_tab: &str) -> BTreeMap<String, String> {
+    if active_tab == "manuscript" {
+        return crate::manuscript::workspace_katex_macros_map(ws, None);
+    }
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     for (cv, _, _) in ws.effective_conventions(&td.slug).values() {
         if let Some((ref k, ref v)) = cv.katex_macro {
@@ -293,6 +296,10 @@ pub fn page_shell(
     } else {
         format!("/library?t={slug_esc}")
     };
+    let ms_href = escape_html(&crate::web::urls::manuscript_url(
+        None,
+        (!mode.is_static_export()).then_some(active_thread.slug.as_str()),
+    ));
 
     let ro_strip = match mode {
         AccessMode::StaticExport { .. } => {
@@ -316,7 +323,7 @@ pub fn page_shell(
     let live_sync_enabled =
         !mode.is_static_export() && active_tab != "sync" && active_tab != "settings";
     let shell_cfg_json = crate::web::state::json_for_script(&serde_json::json!({
-        "macros": katex_macros_map(ws, active_thread),
+        "macros": katex_macros_map(ws, active_thread, active_tab),
         "csrf": csrf_token,
         "liveSync": live_sync_enabled,
         "swarmPoll": !mode.is_read_only(),
@@ -430,6 +437,7 @@ pub fn page_shell(
           <a href="{board_href}" class="{gr_cls}"{gr_cur}>Board</a>
           <a href="{ledger_href}" class="{led_cls}"{led_cur}>Conventions</a>
           <a href="{lib_href}" class="{lib_cls}"{lib_cur}>Library</a>
+          <a href="{ms_href}" class="{ms_cls}"{ms_cur}>Manuscript</a>
           {sync_nav}
         </nav>
       </div>
@@ -487,6 +495,17 @@ pub fn page_shell(
             ""
         },
         lib_cur = if active_tab == "library" {
+            r#" aria-current="page""#
+        } else {
+            ""
+        },
+        ms_href = ms_href,
+        ms_cls = if active_tab == "manuscript" {
+            "active"
+        } else {
+            ""
+        },
+        ms_cur = if active_tab == "manuscript" {
             r#" aria-current="page""#
         } else {
             ""

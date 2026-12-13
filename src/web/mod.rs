@@ -66,7 +66,7 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
         jobs, ledger, library, notes, settings, stats, swarm, sync, workbench, workbench_jobs,
     };
 
-    vec![
+    let mut routes = vec![
         (
             "/threads/new",
             Method::POST,
@@ -337,6 +337,59 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             Method::POST,
             post(settings::save_thread_settings_handler),
         ),
+    ];
+    routes.extend(manuscript_local_edit_routes());
+    routes
+}
+
+fn manuscript_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
+    use handlers::manuscript;
+    vec![
+        (
+            "/settings/manuscript-format",
+            Method::POST,
+            post(manuscript::save_settings_manuscript_format_handler),
+        ),
+        (
+            "/manuscript/new",
+            Method::POST,
+            post(manuscript::new_manuscript_handler),
+        ),
+        (
+            "/manuscript/{slug}/structure",
+            Method::POST,
+            post(manuscript::structure_manuscript_handler),
+        ),
+        (
+            "/manuscript/{slug}/prose/save",
+            Method::POST,
+            post(manuscript::save_prose_handler),
+        ),
+        (
+            "/manuscript/{slug}/cards/sync",
+            Method::POST,
+            post(manuscript::sync_cards_handler),
+        ),
+        (
+            "/manuscript/{slug}/format",
+            Method::POST,
+            post(manuscript::save_paper_format_handler),
+        ),
+        (
+            "/manuscript/{slug}/source/save",
+            Method::POST,
+            post(manuscript::save_source_handler),
+        ),
+        (
+            "/manuscript/{slug}/compile",
+            Method::POST,
+            post(manuscript::compile_manuscript_handler),
+        ),
+        (
+            "/manuscript/{slug}/verify",
+            Method::POST,
+            post(manuscript::verify_workspace_manuscript_handler),
+        ),
     ]
 }
 
@@ -349,7 +402,7 @@ fn local_edit_route_specs() -> Vec<(&'static str, Method)> {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    use handlers::{ledger, library, notes, routes, workbench};
+    use handlers::{ledger, library, manuscript, notes, routes, workbench};
 
     let read_routes = Router::new()
         .route("/", get(workbench::index_redirect))
@@ -413,6 +466,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(library::library_excerpt_context_prompt_handler),
         )
         .route("/library/pdf/{source}", get(library::library_pdf_handler))
+        .route("/manuscript", get(manuscript::manuscript_index_handler))
+        .route(
+            "/manuscript/{slug}",
+            get(manuscript::manuscript_page_handler),
+        )
+        .route(
+            "/manuscript/{slug}/partial",
+            get(manuscript::manuscript_partial_handler),
+        )
+        .route(
+            "/manuscript/{slug}/pdf",
+            get(manuscript::manuscript_pdf_handler),
+        )
+        .route(
+            "/manuscript/{slug}/diff/{thread}/{card}",
+            get(manuscript::manuscript_diff_handler),
+        )
         .route("/favicon.svg", get(assets::serve_favicon_svg))
         .route("/apple-touch-icon.png", get(assets::serve_apple_touch_icon))
         .route("/assets/favicon-32.png", get(assets::serve_favicon_png))
@@ -579,7 +649,12 @@ fn hash_dir_metadata(
                 | ".venv"
                 | ".direnv"
                 | "node_modules"
-        ) {
+        ) || name.ends_with(".synctex.gz")
+            || matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("aux" | "log" | "toc" | "out" | "bbl" | "blg" | "fls" | "fdb_latexmk")
+            )
+        {
             continue;
         }
         name.hash(hasher);
@@ -630,6 +705,7 @@ fn workspace_fingerprint(root: &std::path::Path) -> u64 {
     for sub in [
         "threads",
         "formal",
+        "manuscripts",
         "library/excerpts",
         "library/transcripts",
         ".evidence",
