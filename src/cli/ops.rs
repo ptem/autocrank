@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::referee::{FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt};
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
-use crate::web::views::AccessMode;
+use crate::web::state::AccessMode;
 use crate::workspace::{Workspace, render_thread_context};
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
