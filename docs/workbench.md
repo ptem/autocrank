@@ -91,14 +91,17 @@ Click **Stats** next to **Settings** in the top-right corner (`/stats`, local mo
 
 ## Settings & Themes (`/settings`)
 
-Click **Settings** in the top-right corner to configure preferences without hand-editing TOML:
+Click **Settings** in the top-right corner to open the floating Settings dialog over your current view (with live `/` search across every section and `/settings` kept as a direct full-page route):
 
-- **This machine (`Global (~/.config)` vs `This repo (.autocrank)`):** two-tier local overrides stored in `~/.config/autocrank/settings.toml` and gitignored `.autocrank/local.toml` (never committed to Git). Configure sync upstream auto-check interval, default dev and blind-referee drivers, **default dev and blind-referee reasoning effort** (`Low`, `Medium`, `High`, `Max`), **unattended Cook worker permissions** (off by default; see [CLI permissions](./agents.md#cli-permissions-what-each-mode-needs-and-how-to-manage-them)), theme (`Hydrogen Balmer`, `Default`, or `Custom`), explicit color scheme (`System`, `Dark`, `Light`), default card view (`Auto`, `Preview`, `Split`), preview text width (`Standard 76ch`, `Wide 104ch`, `Full width`), and custom drivers (`drivers.toml`, including optional `model_family` overrides for cross-family referee tracking).
-- **Workspace (`project.toml`):** Git-tracked project name, description, fallback theme, fallback dev/referee drivers and effort levels, PDF compiler command, and check runners.
-- **Active thread (`thread.toml`):** thread title, research question, verification mode, and per-thread runner overrides.
-- **Environment & Nix:** read-only diagnostics of detected CLIs, math runners, PDF tools, and `flake.nix` tool keys.
+- **Preferences (`Global` vs `This repo`, instant-apply):** two-tier local overrides stored in `~/.config/autocrank/settings.toml` and gitignored `.autocrank/local.toml` (never committed to Git).
+  - **Appearance & Layout:** theme (`Default`, `Hydrogen Balmer`, or `Custom (Hex)`), color scheme (`System`, `Dark`, `Light`), default card view (`Auto`, `Preview`, `Split`), preview text width (`Standard 76ch`, `Wide 104ch`, `Full width`), runner model labels, Crank Board Layer −1 source grouping, and Board inline KaTeX preview default. Visual and sizing changes update the live workspace behind the dialog immediately and save automatically.
+  - **Drivers & Sync:** default dev and blind-referee drivers, default reasoning effort (`Low`, `Medium`, `High`, `Max`), unattended Cook worker permissions (off by default; see [CLI permissions](./agents.md#cli-permissions-what-each-mode-needs-and-how-to-manage-them)), sync upstream auto-check interval, and configured drivers (`drivers.toml`, including optional `model_family` overrides for cross-family referee tracking).
+- **Repository (Git-tracked, explicit save):**
+  - **Workspace (`project.toml`):** project name, description, fallback theme, fallback dev/referee drivers and effort levels, PDF compiler command, and check runners.
+  - **Active thread (`thread.toml`):** thread title, research question, and verification mode.
+- **System (`Environment`):** read-only diagnostics of detected CLIs, math runners, PDF tools, and `flake.nix` tool keys.
 
-![Settings page in dark mode showing Global vs This repo local overrides, driver defaults, dev and referee reasoning effort controls, unattended worker permissions, theme, color scheme, and preview text width](./images/settings-local.png)
+![Floating Settings dialog open over the dark Workbench showing live search, Global vs This repo scope toggle, Appearance & Layout instant-apply controls, and Repository and System sidebar groups](./images/settings-local.png)
 
 `autocrank` ships with two built-in themes plus a custom hex palette, all supporting `System`, `Dark`, and `Light` color schemes:
 

@@ -465,11 +465,12 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
                 theme: origTheme, color_scheme: origScheme, preview_width: origWidth, editor_default: origEd, custom_theme: null
               });
               let overlayOpened = false;
+              const origOpenOverlay = window.autocrankOpenSettingsOverlay;
               window.AUTOCRANK_DIRTY = true;
               window.autocrankOpenSettingsOverlay = () => { overlayOpened = true; };
               document.querySelector('[data-settings-trigger="1"]')?.click();
               const keptDirty = window.AUTOCRANK_DIRTY === true;
-              delete window.autocrankOpenSettingsOverlay;
+              window.autocrankOpenSettingsOverlay = origOpenOverlay;
               window.AUTOCRANK_DIRTY = false;
               return {
                 evFired,

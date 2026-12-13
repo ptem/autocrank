@@ -223,9 +223,9 @@ Headless Dev workers have no interactive terminal to answer approval prompts —
    - **Web UI (Board Cook modal):** check the inline consent box; submitting saves `allow_unattended_workers = true` to gitignored `.autocrank/local.toml`.
    - **CLI (`autocrank cook`):** answer `[y/N]` once on an interactive terminal, or pass `--allow-unattended` once in non-interactive shells.
    - Consent is **never** read from committed `project.toml`, so cloning someone else's repository cannot pre-enable unattended shell execution on your machine.
-2. **Global opt-in or per-repo revoke in `/settings`:** Open `/settings?section=local` and use **Unattended Cook worker permissions**:
-   - Under **Global (`~/.config`)** (`~/.config/autocrank/settings.toml`), switch to **Allow automatically** if you want all workspaces on this machine opted in.
-   - Under **This repo (`.autocrank`)** (`.autocrank/local.toml`), allow a single repo or set **Require opt-in** to override a global opt-in and block unattended workers for an untrusted repo.
+2. **Global opt-in or per-repo revoke in Settings:** Open **Settings** -> **Drivers & Sync** (or `/settings?section=drivers`) and use **Unattended Cook worker permissions**:
+   - Under **Global** (`~/.config/autocrank/settings.toml`), switch to **Allow automatically** if you want all workspaces on this machine opted in.
+   - Under **This repo** (`.autocrank/local.toml`), allow a single repo or set **Require opt-in** to override a global opt-in and block unattended workers for an untrusted repo.
 3. **Narrower custom permissions in `drivers.toml`:** If you do not want `--dangerously-skip-permissions` or `--approval-mode yolo`, configure your own permission flags in `~/.config/autocrank/drivers.toml` or gitignored repo `drivers.toml`. When `autocrank` sees an explicit permission flag on a driver (`--permission-mode`, `--allowedTools`/`--allowed-tools`, `--mode`, `--sandbox`/`-s`, `--approval-mode`, `--yolo`/`-y`), it leaves your flags intact, does **not** inject its default flag, and does not prompt for the default override:
 
 ```toml
