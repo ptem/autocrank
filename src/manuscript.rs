@@ -9,9 +9,9 @@ pub mod render;
 pub mod sync;
 
 pub use bib::export_manuscript_bib;
-pub use compile::compile_manuscript_pdf;
+pub use compile::{compile_manuscript_pdf, parse_compile_error_summary};
 #[cfg(test)]
-pub use compile::derive_bibtex_command;
+pub use compile::{derive_bibtex_command, summarize_compiler_failure};
 pub use format::{
     FormatFormFields, compute_page_geometry, load_global_manuscript_format,
     parse_format_config_fields, resolve_manuscript_format, save_global_manuscript_format,
@@ -1406,5 +1406,79 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
             "workspace precheck must find manuscripts/<slug>/references.bib: {:?}",
             pre.warnings
         );
+    }
+
+    #[test]
+    fn tex_escaping_protects_titles_headings_and_prose_while_preserving_math_and_envs() {
+        use super::render::{escape_tex_title_preserving_math, markdown_to_tex_preserving_math};
+
+        assert_eq!(
+            escape_tex_title_preserving_math(
+                "Cutoff window for lazy Cayley random walks on SL_2(F_p)",
+                true
+            ),
+            r"Cutoff window for lazy Cayley random walks on SL\_2(F\_p)"
+        );
+        assert_eq!(
+            escape_tex_title_preserving_math(
+                r"Spectral gap on $\mathrm{SL}_2(\mathbb{F}_p)$ & 100% [Part 1]",
+                true
+            ),
+            r"Spectral gap on $\mathrm{SL}_2(\mathbb{F}_p)$ \& 100\% {[}Part 1{]}"
+        );
+        // Already-escaped tokens are not double-escaped.
+        assert_eq!(
+            escape_tex_title_preserving_math(r"SL\_2(F\_p) \& 50\%", false),
+            r"SL\_2(F\_p) \& 50\%"
+        );
+
+        let body = concat!(
+            "For SL_2(F_p) and Bourgain & Gamburd (50%), see \\cite{bg_2008} and \\label{eq:a_b}.\n",
+            "\\begin{align*}\n  x_1 &= y_1^2 \\\\\n\\end{align*}\n",
+            "Inline $x_1^2$ and `my_var` and **bold_term**."
+        );
+        let converted = markdown_to_tex_preserving_math(body);
+        assert!(converted.contains(r"SL\_2(F\_p)"));
+        assert!(converted.contains(r"Bourgain \& Gamburd (50\%)"));
+        assert!(converted.contains(r"\cite{bg_2008}"));
+        assert!(converted.contains(r"\label{eq:a_b}"));
+        assert!(converted.contains("x_1 &= y_1^2"));
+        assert!(converted.contains("$x_1^2$"));
+        assert!(converted.contains(r"\texttt{my\_var}"));
+        assert!(converted.contains(r"\textbf{bold\_term}"));
+    }
+
+    #[test]
+    fn compiler_failure_summary_extracts_latex_and_typst_lines_without_nix_chatter() {
+        let noisy_pdflatex = "\
+This is pdfTeX, Version 3.141592653\n\
+(/nix/store/abc-texlive/texmf-dist/tex/latex/hyperref/hpdftex.def\n\
+(/nix/store/abc-texlive/texmf-dist/tex/latex/graphics/color.sty))\n\
+(./paper.out)\n\
+! Missing $ inserted.\n\
+<inserted text>\n\
+                $\n\
+l.31 ...for lazy Cayley random walks on SL_2(F_p)] \\label{lemma:cutoff-window}\n\
+!  ==> Fatal error occurred, no output PDF file produced!\n\
+Transcript written on paper.log.\n";
+        let sum = summarize_compiler_failure(noisy_pdflatex, false, Some(1));
+        assert_eq!(sum.error_line, Some(31));
+        assert_eq!(
+            sum.headline,
+            "LaTeX compile error at line 31: Missing $ inserted."
+        );
+        assert!(!sum.excerpt.contains("/nix/store/"));
+        assert!(sum.excerpt.contains("l.31"));
+
+        let roundtrip =
+            parse_compile_error_summary(&format!("{}\n\n{}", sum.headline, sum.excerpt));
+        assert_eq!(roundtrip.error_line, Some(31));
+        assert_eq!(roundtrip.headline, sum.headline);
+        assert_eq!(roundtrip.excerpt, sum.excerpt);
+
+        let typst_err = "error: unknown variable: foo\n  ┌─ paper.typ:14:5\n  │\n14 │ #foo\n";
+        let tsum = summarize_compiler_failure(typst_err, true, Some(1));
+        assert_eq!(tsum.error_line, Some(14));
+        assert!(tsum.headline.contains("Typst compile error at line 14"));
     }
 }

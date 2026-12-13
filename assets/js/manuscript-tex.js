@@ -43,6 +43,92 @@
       }
     }
 
+    function jumpToSourceLine(lineNo, label) {
+      if (!lineNo || lineNo < 1) return;
+      ctx.setTexReadView();
+      var codePane = document.getElementById("ms-code-pane");
+      if (!codePane) return;
+      clearSourceJump();
+      var ln = codePane.querySelector('.ms-code-line[data-ms-ln="' + lineNo + '"]');
+      if (!ln) return;
+      codePane.classList.add("has-jump-target");
+      ln.classList.add("is-jump-target", "is-jump-start", "is-jump-end");
+      ln.scrollIntoView({ block: "center" });
+      lastJumpLine = lineNo;
+      var chip = document.getElementById("ms-jump-chip");
+      var chipLbl = document.getElementById("ms-jump-chip-lbl");
+      if (chip && chipLbl) {
+        chipLbl.textContent = (label ? (label + " · ") : "") + "L" + lineNo;
+        chip.hidden = false;
+      }
+    }
+
+    function renderFlash(host, msg, isErr, opts) {
+      if (!host) return;
+      var existing = host.querySelector(".ms-flash");
+      if (existing) existing.remove();
+      if (!msg) return;
+      var o = opts || {};
+      var div = document.createElement("div");
+      div.className = "ms-flash " + (isErr ? "is-err" : "is-ok");
+      div.setAttribute("role", isErr ? "alert" : "status");
+
+      var row = document.createElement("div");
+      row.className = "ms-flash-row";
+      var txt = document.createElement("span");
+      txt.className = "ms-flash-msg";
+      txt.textContent = msg;
+      row.appendChild(txt);
+
+      var acts = document.createElement("div");
+      acts.className = "ms-flash-acts";
+      if (o.errorLine) {
+        var jBtn = document.createElement("button");
+        jBtn.type = "button";
+        jBtn.className = "btn ms-xs ghost";
+        jBtn.textContent = "View L" + o.errorLine + " in TeX";
+        jBtn.addEventListener("click", function () {
+          jumpToSourceLine(o.errorLine, "Compile error");
+        });
+        acts.appendChild(jBtn);
+      }
+      var pre = null;
+      if (o.logExcerpt) {
+        var lBtn = document.createElement("button");
+        lBtn.type = "button";
+        lBtn.className = "btn ms-xs ghost";
+        lBtn.textContent = "Show log";
+        pre = document.createElement("pre");
+        pre.className = "ms-flash-log mono";
+        pre.textContent = o.logExcerpt;
+        pre.hidden = true;
+        lBtn.addEventListener("click", function () {
+          pre.hidden = !pre.hidden;
+          lBtn.textContent = pre.hidden ? "Show log" : "Hide log";
+        });
+        acts.appendChild(lBtn);
+      }
+      if (isErr) {
+        var xBtn = document.createElement("button");
+        xBtn.type = "button";
+        xBtn.className = "ms-flash-x";
+        xBtn.setAttribute("aria-label", "Dismiss message");
+        xBtn.innerHTML = "&times;";
+        xBtn.addEventListener("click", function () { div.remove(); });
+        acts.appendChild(xBtn);
+      }
+      if (acts.childNodes.length) row.appendChild(acts);
+      div.appendChild(row);
+      if (pre) div.appendChild(pre);
+
+      var head = host.querySelector(".ms-center-head");
+      if (head && head.nextSibling) host.insertBefore(div, head.nextSibling);
+      else host.prepend(div);
+      if (!isErr) {
+        setTimeout(function () { if (div.parentNode) div.remove(); }, 3200);
+      }
+    }
+
     function scrollRawTextareaToLine(ta, lineNo) {
       if (!ta || !lineNo || lineNo < 1) return;
       var lines = (ta.value || "").split("\n");
@@ -141,6 +227,8 @@
     return {
       clearSourceJump: clearSourceJump,
       jumpToSourceBlock: jumpToSourceBlock,
+      jumpToSourceLine: jumpToSourceLine,
+      renderFlash: renderFlash,
       scrollRawTextareaToLine: scrollRawTextareaToLine,
       consumeJumpLine: consumeJumpLine,
       saveRawSource: saveRawSource,

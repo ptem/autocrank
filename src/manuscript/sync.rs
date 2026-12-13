@@ -9,7 +9,8 @@ use super::model::{
     save_paper_manifest, validate_manuscript_slug,
 };
 use super::render::{
-    DiffHunk, build_structured_hunks, render_card_block, sanitize_fence_lines, short_sha12,
+    DiffHunk, build_structured_hunks, escape_tex_title_preserving_math, render_card_block,
+    sanitize_fence_lines, short_sha12,
 };
 use crate::library::parse_source_ref;
 use crate::merkle::{WorkspaceEvaluation, sha256_bytes};
@@ -654,13 +655,12 @@ pub fn render_manuscript_source(
 
     for sec in &manifest.sections {
         let lvl = sec.level.clamp(1, 3);
+        let tex_title = escape_tex_title_preserving_math(&sec.title, false);
         match (engine, lvl) {
-            (ManuscriptEngine::Tex, 1) => out.push_str(&format!("\\section{{{}}}\n\n", sec.title)),
-            (ManuscriptEngine::Tex, 2) => {
-                out.push_str(&format!("\\subsection{{{}}}\n\n", sec.title))
-            }
+            (ManuscriptEngine::Tex, 1) => out.push_str(&format!("\\section{{{tex_title}}}\n\n")),
+            (ManuscriptEngine::Tex, 2) => out.push_str(&format!("\\subsection{{{tex_title}}}\n\n")),
             (ManuscriptEngine::Tex, _) => {
-                out.push_str(&format!("\\subsubsection{{{}}}\n\n", sec.title))
+                out.push_str(&format!("\\subsubsection{{{tex_title}}}\n\n"))
             }
             (ManuscriptEngine::Typst, 1) => out.push_str(&format!("= {}\n\n", sec.title)),
             (ManuscriptEngine::Typst, 2) => out.push_str(&format!("== {}\n\n", sec.title)),
@@ -670,9 +670,10 @@ pub fn render_manuscript_source(
             emit_item(item, &mut out);
         }
         for sub in &sec.subsections {
+            let sub_tex_title = escape_tex_title_preserving_math(&sub.title, false);
             match engine {
                 ManuscriptEngine::Tex => {
-                    out.push_str(&format!("\\subsection{{{}}}\n\n", sub.title))
+                    out.push_str(&format!("\\subsection{{{sub_tex_title}}}\n\n"))
                 }
                 ManuscriptEngine::Typst => out.push_str(&format!("== {}\n\n", sub.title)),
             }

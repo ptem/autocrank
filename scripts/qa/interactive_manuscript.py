@@ -201,10 +201,10 @@ def run_manuscript_interactive_suite(
     card_before = card_path.read_text(encoding="utf-8")
     eval_js(
         cdp,
-        """(() => {
+        r"""(() => {
               document.getElementById('ms-raw-edit-toggle').click();
               const ta = document.getElementById('ms-raw-source-ta');
-              ta.value = ta.value.replace('Normalized Laplacian on Cay(SL_2(F_p), S)', 'Normalized Laplacian (Paper Wording)');
+              ta.value = ta.value.replace('Normalized Laplacian on Cay(SL\\_2(F\\_p), S)', 'Normalized Laplacian (Paper Wording)');
               document.getElementById('ms-raw-save-btn').click();
             })()""",
         return_by_value=False,

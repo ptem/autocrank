@@ -55,22 +55,22 @@
     }
   }
 
-  function showToast(msg, isErr) {
+  function showToast(msg, isErr, opts) {
     var host = document.getElementById("ms-center");
     if (!host) return;
+    if (texCtl && typeof texCtl.renderFlash === "function") {
+      texCtl.renderFlash(host, msg, isErr, opts);
+      return;
+    }
     var existing = host.querySelector(".ms-flash");
     if (existing) existing.remove();
     if (!msg) return;
     var div = document.createElement("div");
     div.className = "ms-flash " + (isErr ? "is-err" : "is-ok");
-    div.setAttribute("role", isErr ? "alert" : "status");
     div.textContent = msg;
     var head = host.querySelector(".ms-center-head");
     if (head && head.nextSibling) host.insertBefore(div, head.nextSibling);
     else host.prepend(div);
-    if (!isErr) {
-      setTimeout(function () { if (div.parentNode) div.remove(); }, 3200);
-    }
   }
 
   function applyUiState() {
@@ -451,7 +451,10 @@
       } else {
         var msg = (res.body && res.body.error) || "Compilation failed";
         if (st) st.textContent = msg;
-        showToast(msg, true);
+        showToast(msg, true, {
+          errorLine: res.body && res.body.error_line,
+          logExcerpt: res.body && res.body.log_excerpt
+        });
       }
     }).catch(function (e) {
       if (btn) { btn.disabled = false; btn.textContent = "Compile"; }

@@ -268,11 +268,7 @@ pub fn workspace_katex_macros_map(
 }
 
 fn tex_escape_header_text(raw: &str) -> String {
-    raw.replace('\\', "\\textbackslash{}")
-        .replace('&', "\\&")
-        .replace('%', "\\%")
-        .replace('#', "\\#")
-        .replace('_', "\\_")
+    super::render::escape_tex_title_preserving_math(raw, false)
 }
 
 /// Emit the content inside the `% autocrank:preamble-begin` .. `% autocrank:preamble-end` fence.
@@ -298,6 +294,7 @@ fn render_tex_preamble(
     match fmt.preset {
         PaperPreset::Amsart => {
             lines.push(format!("\\documentclass[{fsize},{eq}]{{amsart}}"));
+            lines.push("\\usepackage[T1]{fontenc}".into());
             if fmt.margins != PaperMargins::Default {
                 lines.push(format!(
                     "\\usepackage[margin={}]{{geometry}}",
@@ -311,6 +308,7 @@ fn render_tex_preamble(
         }
         PaperPreset::Article => {
             lines.push(format!("\\documentclass[{fsize},{eq}]{{article}}"));
+            lines.push("\\usepackage[T1]{fontenc}".into());
             let m = match fmt.margins {
                 PaperMargins::Default => "1in",
                 other => other.as_str(),

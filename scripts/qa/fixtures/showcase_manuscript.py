@@ -162,7 +162,7 @@ def seed_showcase_manuscript(target: Path, ac_bin: Path) -> None:
     tex = _patch_card_block(
         tex,
         "character-sums/kloosterman-cancellation:full",
-        body_replace=("Bruhat decomposition", "the Bruhat decomposition of SL_2(F_p)"),
+        body_replace=("Bruhat decomposition", r"the Bruhat decomposition of $\mathrm{SL}_2(\mathbb{F}_p)$"),
         set_local_hash="00000000cafe",
     )
     tex_path.write_text(tex, encoding="utf-8")

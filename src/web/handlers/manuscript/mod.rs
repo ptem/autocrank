@@ -6,9 +6,10 @@ use crate::drivers::load_drivers;
 use crate::manuscript::{
     CardSyncAction, FormatFormFields, ManuscriptEngine, WORKSPACE_MANUSCRIPT_NAMESPACE,
     compile_manuscript_pdf, create_manuscript, inspect_manuscript, list_manuscripts,
-    load_paper_manifest, manuscript_dir, parse_fenced_manuscript, parse_format_config_fields,
-    save_global_manuscript_format, save_paper_manifest, sync_manuscript_files,
-    update_prose_block_in_file, validate_manuscript_slug, verify_manuscript_with_lock,
+    load_paper_manifest, manuscript_dir, parse_compile_error_summary, parse_fenced_manuscript,
+    parse_format_config_fields, save_global_manuscript_format, save_paper_manifest,
+    sync_manuscript_files, update_prose_block_in_file, validate_manuscript_slug,
+    verify_manuscript_with_lock,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
@@ -699,7 +700,19 @@ pub async fn compile_manuscript_handler(
             "log_tail": log_tail
         }))
         .into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => {
+            let sum = parse_compile_error_summary(&e.to_string());
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": sum.headline,
+                    "error_line": sum.error_line,
+                    "log_excerpt": sum.excerpt
+                })),
+            )
+                .into_response()
+        }
     }
 }
 

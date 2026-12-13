@@ -125,6 +125,26 @@ fn convert_tex_prose_chunk(chunk: &str) -> String {
         if matched {
             continue;
         }
+        let mut unescaped = false;
+        for (esc, plain) in [
+            ("\\textasciicircum{}", "^"),
+            ("\\_", "_"),
+            ("\\&", "&"),
+            ("\\%", "%"),
+            ("\\#", "#"),
+            ("{[}", "["),
+            ("{]}", "]"),
+        ] {
+            if let Some(after) = rest.strip_prefix(esc) {
+                out.push_str(plain);
+                rest = after;
+                unescaped = true;
+                break;
+            }
+        }
+        if unescaped {
+            continue;
+        }
         if let Some(after) = rest.strip_prefix('~') {
             out.push('\u{00A0}');
             rest = after;

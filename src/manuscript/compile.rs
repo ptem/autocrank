@@ -55,6 +55,176 @@ pub fn derive_bibtex_command(tex_cmd: &[String]) -> Vec<String> {
     vec!["bibtex".to_string()]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileFailureSummary {
+    pub headline: String,
+    pub error_line: Option<usize>,
+    pub excerpt: String,
+}
+
+fn parse_latex_line_number(line: &str) -> Option<usize> {
+    let t = line.trim_start();
+    let rest = t.strip_prefix("l.")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
+fn parse_typst_line_number(line: &str) -> Option<usize> {
+    let idx = line.find(".typ:")?;
+    let after = &line[idx + 5..];
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+fn is_tex_package_chatter(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    if low.contains("error") || low.contains("missing") || low.contains("undefined") {
+        return false;
+    }
+    t.contains("/nix/store/")
+        || t.contains("/texmf-dist/")
+        || t.contains("/texlive/")
+        || t.starts_with("This is pdfTeX")
+        || t.starts_with("restricted \\write18")
+        || t.starts_with("entering extended mode")
+        || t.starts_with("LaTeX2e <")
+        || t.starts_with("L3 programming layer")
+        || t.starts_with("Document Class:")
+        || t.starts_with("Transcript written on ")
+        || t.starts_with("No pages of output.")
+        || t.starts_with("Output written on ")
+}
+
+/// Extract a concise, user-readable error headline, optional source line number, and clean
+/// multi-line compiler excerpt from raw `pdflatex` / `bibtex` / `typst` output.
+pub fn summarize_compiler_failure(
+    output: &str,
+    is_typst: bool,
+    exit_code: Option<i32>,
+) -> CompileFailureSummary {
+    let norm = output.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm.lines().collect();
+
+    if is_typst {
+        if let Some(pos) = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("error:"))
+        {
+            let err_msg = lines[pos]
+                .trim_start()
+                .trim_start_matches("error:")
+                .trim()
+                .to_string();
+            let slice = &lines[pos..(pos + 6).min(lines.len())];
+            let err_line = slice.iter().find_map(|l| parse_typst_line_number(l));
+            let headline = match err_line {
+                Some(ln) => format!("Typst compile error at line {ln}: {err_msg}"),
+                None => format!("Typst compile error: {err_msg}"),
+            };
+            return CompileFailureSummary {
+                headline,
+                error_line: err_line,
+                excerpt: slice.join("\n").trim().to_string(),
+            };
+        }
+    } else if let Some(pos) = lines.iter().position(|l| {
+        let t = l.trim_start();
+        t.starts_with("! ") && !t.starts_with("!  ==>") && !t.starts_with("! ==>")
+    }) {
+        let err_msg = lines[pos]
+            .trim_start()
+            .trim_start_matches('!')
+            .trim()
+            .to_string();
+        let mut collected: Vec<&str> = Vec::new();
+        let mut err_line: Option<usize> = None;
+        for &ln in &lines[pos..(pos + 8).min(lines.len())] {
+            let t = ln.trim_start();
+            if !collected.is_empty()
+                && (t.starts_with("!  ==>")
+                    || t.starts_with("! ==>")
+                    || t.starts_with("Transcript written on "))
+            {
+                break;
+            }
+            if err_line.is_none() {
+                err_line = parse_latex_line_number(ln);
+            }
+            collected.push(ln);
+        }
+        let headline = match err_line {
+            Some(ln) => format!("LaTeX compile error at line {ln}: {err_msg}"),
+            None => format!("LaTeX compile error: {err_msg}"),
+        };
+        return CompileFailureSummary {
+            headline,
+            error_line: err_line,
+            excerpt: collected.join("\n").trim().to_string(),
+        };
+    }
+
+    let kept: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !is_tex_package_chatter(l))
+        .collect();
+    let tail: Vec<&str> = if kept.len() > 8 {
+        kept[kept.len() - 8..].to_vec()
+    } else {
+        kept
+    };
+    let excerpt = if tail.is_empty() {
+        tail_output(norm.trim(), 500)
+    } else {
+        tail.join("\n")
+    };
+    let code_lbl = exit_code
+        .map(|c| format!(" (exit {c})"))
+        .unwrap_or_default();
+    let first_hint = tail
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("check paper source and TeX log");
+    let truncated_hint: String = first_hint.chars().take(140).collect();
+    CompileFailureSummary {
+        headline: format!("PDF compilation failed{code_lbl}: {truncated_hint}"),
+        error_line: None,
+        excerpt,
+    }
+}
+
+/// Parse the structured headline, optional line number, and excerpt produced by
+/// `compile_manuscript_pdf` when returning an error to the web UI.
+pub fn parse_compile_error_summary(err_msg: &str) -> CompileFailureSummary {
+    let norm = err_msg.replace("\r\n", "\n");
+    let (headline, excerpt) = match norm.split_once("\n\n") {
+        Some((h, rest)) => (h.trim().to_string(), rest.trim().to_string()),
+        None => (norm.trim().to_string(), String::new()),
+    };
+    let error_line = headline
+        .split(" at line ")
+        .nth(1)
+        .and_then(|s| {
+            let d: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+            d.parse::<usize>().ok()
+        })
+        .or_else(|| excerpt.lines().find_map(parse_latex_line_number))
+        .or_else(|| excerpt.lines().find_map(parse_typst_line_number));
+    CompileFailureSummary {
+        headline,
+        error_line,
+        excerpt,
+    }
+}
+
 fn tail_output(s: &str, max_chars: usize) -> String {
     let total = s.chars().count();
     if total <= max_chars {
@@ -176,11 +346,11 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
                 combined.push('\n');
                 combined.push_str(&bout);
                 if !bok {
-                    bail!(
-                        "bibtex failed (exit {:?}):\n{}",
-                        bcode,
-                        tail_output(&combined, 2500)
-                    );
+                    let sum = summarize_compiler_failure(&bout, false, bcode);
+                    if sum.excerpt.is_empty() {
+                        bail!("bibtex failed: {}", sum.headline);
+                    }
+                    bail!("bibtex failed: {}\n\n{}", sum.headline, sum.excerpt);
                 }
                 // Two pdflatex passes to resolve bibliography + cross-references.
                 for _ in 0..2 {
@@ -204,11 +374,11 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
     }
 
     if !ok {
-        bail!(
-            "PDF compilation failed (exit {:?}):\n{}",
-            exit_code,
-            tail_output(&combined, 2500)
-        );
+        let sum = summarize_compiler_failure(&combined, is_typst, exit_code);
+        if sum.excerpt.is_empty() {
+            bail!("{}", sum.headline);
+        }
+        bail!("{}\n\n{}", sum.headline, sum.excerpt);
     }
     let pdf_path = dir.join("paper.pdf");
     if !pdf_path.is_file() {

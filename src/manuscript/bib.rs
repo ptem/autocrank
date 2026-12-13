@@ -1,4 +1,5 @@
 use super::model::{PaperManifest, manuscript_dir};
+use super::render::escape_tex_title_preserving_math;
 use crate::bibtex::extract_bibtex_cite_keys;
 use crate::library::parse_source_ref;
 use crate::model::LibrarySource;
@@ -8,10 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-fn escape_bib_value(raw: &str) -> String {
+fn escape_bib_text(raw: &str) -> String {
+    let escaped = escape_tex_title_preserving_math(raw, false);
+    escaped.replace(['\n', '\r'], " ").trim().to_string()
+}
+
+fn escape_bib_raw(raw: &str) -> String {
     raw.replace('{', "\\{")
         .replace('}', "\\}")
-        .replace('\n', " ")
+        .replace(['\n', '\r'], " ")
         .trim()
         .to_string()
 }
@@ -20,20 +26,20 @@ fn synthesize_bibtex_entry(sid: &str, src: &LibrarySource) -> String {
     let mut lines = Vec::new();
     lines.push(format!("@misc{{{sid},"));
     let title = if src.citation.trim().is_empty() {
-        sid.to_string()
+        escape_bib_text(sid)
     } else {
-        escape_bib_value(&src.citation)
+        escape_bib_text(&src.citation)
     };
     lines.push(format!("  title = {{{title}}},"));
     if let Some(ref doi) = src.doi
         && !doi.trim().is_empty()
     {
-        lines.push(format!("  doi = {{{}}},", escape_bib_value(doi)));
+        lines.push(format!("  doi = {{{}}},", escape_bib_raw(doi)));
     }
     if let Some(ref arxiv) = src.arxiv_id
         && !arxiv.trim().is_empty()
     {
-        lines.push(format!("  eprint = {{{}}},", escape_bib_value(arxiv)));
+        lines.push(format!("  eprint = {{{}}},", escape_bib_raw(arxiv)));
         lines.push("  archivePrefix = {arXiv},".to_string());
     }
     if let Some(ref url) = src.url
@@ -41,7 +47,7 @@ fn synthesize_bibtex_entry(sid: &str, src: &LibrarySource) -> String {
     {
         lines.push(format!(
             "  howpublished = {{\\url{{{}}}}},",
-            escape_bib_value(url)
+            escape_bib_raw(url)
         ));
     }
     lines.push("}".to_string());

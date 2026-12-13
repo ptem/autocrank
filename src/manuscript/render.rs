@@ -68,8 +68,213 @@ pub fn strip_autocrank_fence_comments(raw: &str, is_typst: bool) -> String {
     out
 }
 
-/// Convert simple Markdown emphasis/code outside math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`)
-/// into LaTeX while leaving mathematical TeX untouched.
+/// Escape LaTeX special characters (`_`, `&`, `%`, `#`, `^`, and optionally `[`/`]`) outside math
+/// spans (`$$...$$`, `$...$`, `\(...\)`, `\[...\]`) while preserving intentional inline math and
+/// already-escaped sequences (`\_`, `\&`, `\%`, `\#`, `\^`, `\\`).
+pub fn escape_tex_title_preserving_math(input: &str, inside_brackets: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut text_buf = String::new();
+    let mut i = 0usize;
+
+    let flush = |buf: &mut String, dst: &mut String| {
+        if !buf.is_empty() {
+            escape_tex_plain_chunk(buf, dst, inside_brackets, true);
+            buf.clear();
+        }
+    };
+
+    while i < bytes.len() {
+        if let Some(next_i) = consume_math_span(input, i) {
+            flush(&mut text_buf, &mut out);
+            out.push_str(&input[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        text_buf.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut text_buf, &mut out);
+    out
+}
+
+fn consume_math_span(input: &str, i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
+        let mut j = i + 2;
+        while j + 1 < bytes.len() && !(bytes[j] == b'$' && bytes[j + 1] == b'$') {
+            j += 1;
+        }
+        return Some((j + 2).min(bytes.len()));
+    }
+    if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+        let mut j = i + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'$' {
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        return Some(j);
+    }
+    if bytes[i] == b'\\' && i + 1 < bytes.len() && (bytes[i + 1] == b'(' || bytes[i + 1] == b'[') {
+        let close = if bytes[i + 1] == b'(' { b')' } else { b']' };
+        let mut j = i + 2;
+        while j + 1 < bytes.len() {
+            if bytes[j] == b'\\' && bytes[j + 1] == close {
+                j += 2;
+                break;
+            }
+            j += 1;
+        }
+        return Some(j);
+    }
+    None
+}
+
+fn consume_raw_tex_env(input: &str, i: usize) -> Option<usize> {
+    const RAW_ENVS: &[&str] = &[
+        "equation",
+        "equation*",
+        "align",
+        "align*",
+        "alignat",
+        "alignat*",
+        "gather",
+        "gather*",
+        "multline",
+        "multline*",
+        "flalign",
+        "flalign*",
+        "eqnarray",
+        "eqnarray*",
+        "tabular",
+    ];
+    let rest = input[i..].strip_prefix("\\begin{")?;
+    let end_name = rest.find('}')?;
+    let env_name = &rest[..end_name];
+    if !RAW_ENVS.contains(&env_name) {
+        return None;
+    }
+    let end_tag = format!("\\end{{{env_name}}}");
+    if let Some(rel) = input[i..].find(&end_tag) {
+        Some(i + rel + end_tag.len())
+    } else {
+        Some(input.len())
+    }
+}
+
+fn consume_key_bearing_tex_cmd(input: &str, i: usize) -> Option<usize> {
+    const KEY_CMDS: &[&str] = &[
+        "\\cite",
+        "\\ref",
+        "\\eqref",
+        "\\label",
+        "\\pageref",
+        "\\autoref",
+        "\\cref",
+        "\\Cref",
+        "\\url",
+        "\\href",
+        "\\input",
+        "\\include",
+    ];
+    let rest = &input[i..];
+    let matched = KEY_CMDS.iter().find(|&&cmd| {
+        rest.strip_prefix(cmd)
+            .and_then(|after| after.as_bytes().first())
+            .is_some_and(|&b| b == b'{' || b == b'[')
+    })?;
+    let mut j = i + matched.len();
+    let bytes = input.as_bytes();
+    // Skip optional [...] argument (e.g. \cite[Theorem 3.4]{key_name})
+    if j < bytes.len() && bytes[j] == b'[' {
+        j += 1;
+        while j < bytes.len() && bytes[j] != b']' {
+            j += 1;
+        }
+        if j < bytes.len() {
+            j += 1;
+        }
+    }
+    let brace_groups = if *matched == "\\href" { 2 } else { 1 };
+    for _ in 0..brace_groups {
+        if j < bytes.len() && bytes[j] == b'{' {
+            let mut depth = 0usize;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'{' {
+                    depth += 1;
+                } else if bytes[j] == b'}' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+        }
+    }
+    Some(j)
+}
+
+fn escape_tex_plain_chunk(
+    text: &str,
+    dst: &mut String,
+    inside_brackets: bool,
+    escape_all_percent: bool,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            let nxt = chars[i + 1];
+            if matches!(
+                nxt,
+                '_' | '&' | '%' | '#' | '^' | '$' | '{' | '}' | '\\' | '~'
+            ) {
+                dst.push('\\');
+                dst.push(nxt);
+                i += 2;
+                continue;
+            }
+        }
+        match c {
+            '\r' | '\n' if inside_brackets => dst.push(' '),
+            '_' => dst.push_str("\\_"),
+            '&' => dst.push_str("\\&"),
+            '#' => dst.push_str("\\#"),
+            '^' => dst.push_str("\\textasciicircum{}"),
+            '%' => {
+                let preceded_by_word = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+                if escape_all_percent || preceded_by_word {
+                    dst.push_str("\\%");
+                } else {
+                    dst.push('%');
+                }
+            }
+            '[' if inside_brackets => dst.push_str("{[}"),
+            ']' if inside_brackets => dst.push_str("{]}"),
+            other => dst.push(other),
+        }
+        i += 1;
+    }
+}
+
+/// Convert simple Markdown emphasis/code outside math spans (`$...$`, `$$...$$`, `\(...\)`,
+/// `\[...\]`), raw math/tabular environments, and key-bearing TeX commands into valid LaTeX while
+/// escaping bare text-mode specials (`_`, `&`, `#`, `^`, inline `%`).
 pub fn markdown_to_tex_preserving_math(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len() + 32);
@@ -84,51 +289,13 @@ pub fn markdown_to_tex_preserving_math(input: &str) -> String {
     };
 
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
-            flush_text(&mut text_buf, &mut out);
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'$' && bytes[i + 1] == b'$') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push_str(&input[start..i]);
-            continue;
-        }
-        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
-            flush_text(&mut text_buf, &mut out);
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'$' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&input[start..i]);
-            continue;
-        }
-        if bytes[i] == b'\\'
-            && i + 1 < bytes.len()
-            && (bytes[i + 1] == b'(' || bytes[i + 1] == b'[')
+        if let Some(next_i) = consume_math_span(input, i)
+            .or_else(|| consume_raw_tex_env(input, i))
+            .or_else(|| consume_key_bearing_tex_cmd(input, i))
         {
-            let close = if bytes[i + 1] == b'(' { b')' } else { b']' };
             flush_text(&mut text_buf, &mut out);
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'\\' && bytes[i + 1] == close {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&input[start..i]);
+            out.push_str(&input[i..next_i]);
+            i = next_i;
             continue;
         }
         let ch = input[i..].chars().next().unwrap_or(' ');
@@ -142,17 +309,24 @@ pub fn markdown_to_tex_preserving_math(input: &str) -> String {
 fn convert_prose_md_to_tex(text: &str) -> String {
     let mut s = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
+    let mut plain = String::new();
     let mut i = 0usize;
+    let flush_plain = |buf: &mut String, dst: &mut String| {
+        if !buf.is_empty() {
+            escape_tex_plain_chunk(buf, dst, false, false);
+            buf.clear();
+        }
+    };
     while i < chars.len() {
         if i + 1 < chars.len()
             && chars[i] == '*'
             && chars[i + 1] == '*'
             && let Some(rel) = find_char_pair(&chars[i + 2..], '*', '*')
         {
+            flush_plain(&mut plain, &mut s);
+            let inner: String = chars[i + 2..i + 2 + rel].iter().collect();
             s.push_str("\\textbf{");
-            for &c in &chars[i + 2..i + 2 + rel] {
-                s.push(c);
-            }
+            escape_tex_plain_chunk(&inner, &mut s, false, false);
             s.push('}');
             i = i + 2 + rel + 2;
             continue;
@@ -160,6 +334,7 @@ fn convert_prose_md_to_tex(text: &str) -> String {
         if chars[i] == '`'
             && let Some(rel) = chars[i + 1..].iter().position(|&c| c == '`')
         {
+            flush_plain(&mut plain, &mut s);
             s.push_str("\\texttt{");
             for &c in &chars[i + 1..i + 1 + rel] {
                 match c {
@@ -167,6 +342,7 @@ fn convert_prose_md_to_tex(text: &str) -> String {
                     '%' => s.push_str("\\%"),
                     '#' => s.push_str("\\#"),
                     '&' => s.push_str("\\&"),
+                    '^' => s.push_str("\\textasciicircum{}"),
                     other => s.push(other),
                 }
             }
@@ -174,9 +350,10 @@ fn convert_prose_md_to_tex(text: &str) -> String {
             i = i + 1 + rel + 1;
             continue;
         }
-        s.push(chars[i]);
+        plain.push(chars[i]);
         i += 1;
     }
+    flush_plain(&mut plain, &mut s);
     s
 }
 
@@ -258,7 +435,8 @@ pub fn render_card_block(
     let raw_pf = extract_card_proof_source(td, card, engine);
     let pf_tex = sanitize_fence_lines(&raw_pf, engine);
 
-    let title_clean = card.frontmatter.title.replace(['[', ']', '\n'], " ");
+    let title_tex = escape_tex_title_preserving_math(&card.frontmatter.title, true);
+    let title_typ = card.frontmatter.title.replace(['[', ']', '\n'], " ");
     let label_key = format!("{env_name}:{card_slug}");
     let mut parts: Vec<String> = Vec::new();
 
@@ -266,7 +444,7 @@ pub fn render_card_block(
         ManuscriptEngine::Tex => {
             if mode != CardRenderMode::Proof {
                 parts.push(format!(
-                    "\\begin{{{env_name}}}[{title_clean}]\\label{{{label_key}}}\n{stmt_tex}\n\\end{{{env_name}}}"
+                    "\\begin{{{env_name}}}[{title_tex}]\\label{{{label_key}}}\n{stmt_tex}\n\\end{{{env_name}}}"
                 ));
             }
             let include_full_proof = matches!(
@@ -291,7 +469,7 @@ pub fn render_card_block(
         ManuscriptEngine::Typst => {
             if mode != CardRenderMode::Proof {
                 parts.push(format!(
-                    "*{env_label} ({title_clean}).* <{label_key}>\n_{stmt_tex}_"
+                    "*{env_label} ({title_typ}).* <{label_key}>\n_{stmt_tex}_"
                 ));
             }
             if matches!(

@@ -7684,6 +7684,52 @@ html[data-boot-hide-right="1"] .shell-3col [data-ms-toggle-rail="right"] .ms-col
 }
 .ms-flash.is-ok { background: var(--success-bg); color: var(--success); }
 .ms-flash.is-err { background: var(--error-bg); color: var(--error); }
+.ms-flash-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ms-flash-msg {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ms-flash-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+button.ms-flash-x {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+button.ms-flash-x:hover { background: color-mix(in srgb, currentColor 14%, transparent); border-color: transparent; }
+.ms-flash-log {
+  margin: 7px 0 2px;
+  padding: 8px 10px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+}
 
 /* Left rail tray & stash */
 .ms-tray-controls {
