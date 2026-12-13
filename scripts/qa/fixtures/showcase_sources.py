@@ -9,7 +9,11 @@ import textwrap
 from pathlib import Path
 
 from qa.fixtures.common import run_cmd, write_excerpt_verified
-from qa.fixtures.pdfs import build_bourgain_gamburd_pdf, build_draft_note_pdf
+from qa.fixtures.pdfs import (
+    build_bourgain_gamburd_pdf,
+    build_cutoff_preprint_pdf,
+    build_draft_note_pdf,
+)
 
 
 def seed_conventions(target: Path) -> None:
@@ -78,8 +82,10 @@ def seed_sources_and_excerpts(target: Path, ac_bin: Path) -> None:
     tmp_src.mkdir(parents=True, exist_ok=True)
     bg_pdf = tmp_src / "bourgain-gamburd-2008.pdf"
     dn_pdf = tmp_src / "draft-note-2025.pdf"
+    cp_pdf = tmp_src / "cutoff-preprint-2026.pdf"
     build_bourgain_gamburd_pdf(bg_pdf)
     build_draft_note_pdf(dn_pdf)
+    build_cutoff_preprint_pdf(cp_pdf)
 
     run_cmd([
         str(ac_bin), "--root", str(target), "source", "add", str(bg_pdf),
@@ -90,6 +96,11 @@ def seed_sources_and_excerpts(target: Path, ac_bin: Path) -> None:
         str(ac_bin), "--root", str(target), "source", "add", str(dn_pdf),
         "--id", "draft-note-2025",
         "--citation", "Small-prime spectral gap note (Unrefereed draft, 2025)",
+    ])
+    run_cmd([
+        str(ac_bin), "--root", str(target), "source", "add", str(cp_pdf),
+        "--id", "cutoff-preprint-2026",
+        "--citation", "Mercer (2026), Cutoff profiles for lazy Cayley walks on SL_2(F_p) (Preprint)",
     ])
 
     # Offline BibTeX/DOI book source + tracked Markdown transcript with [?] doubts

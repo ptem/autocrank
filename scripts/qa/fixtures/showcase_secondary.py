@@ -166,7 +166,7 @@ def seed_secondary_cards(target: Path) -> None:
             lifecycle = "active"
             deps = ["l2-to-l1-reduction", "spectral-gap/mixing-time-corollary"]
             conventions = ["laplacian", "mixing_time"]
-            sources = []
+            sources = ["cutoff-preprint-2026"]
             checks = []
             +++
 
@@ -180,7 +180,7 @@ def seed_secondary_cards(target: Path) -> None:
 
             ## Notes
 
-            Downstream cross-thread target showing multi-thread blast radius on the Board.
+            Downstream cross-thread target showing multi-thread blast radius on the Board and an imported paper soft-flagged on ingestion (`cutoff-preprint-2026`).
         """),
         encoding="utf-8",
     )
