@@ -66,3 +66,13 @@ jobs:
           "${tmp}/bin/autocrank" --version
       - name: Run headless Chromium visual & interactive QA
         run: python3 ./scripts/visual-qa.py --fast --interactive --no-build --out-dir /tmp/visual-qa
+
+  msrv:
+    name: MSRV (Rust 1.88)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV compatibility
+        run: cargo check --locked --all-targets
