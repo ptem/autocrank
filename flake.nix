@@ -16,6 +16,7 @@
           fileset = pkgs.lib.fileset.unions [
             ./Cargo.toml
             ./Cargo.lock
+            ./clippy.toml
             ./src
             ./assets
             ./tests
@@ -154,6 +155,7 @@
               pkgs.rustfmt
               pkgs.clippy
               pkgs.git
+              pkgs.python3
               pkgs.watchexec
             ] ++ linuxDevPkgs;
           };
