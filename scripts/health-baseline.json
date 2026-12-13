@@ -33,7 +33,6 @@
     "src/web/handlers/workbench.rs": 1137,
     "src/web/views/graph.rs": 2425,
     "src/web/views/library.rs": 1556,
-    "src/web/views/settings.rs": 1372,
     "src/web/views/sync.rs": 1173,
     "src/web/views/workbench.rs": 3407,
     "src/workspace/context.rs": 1134,

@@ -88,11 +88,7 @@
   }
 
   function hasBlockingOverlay() {
-    return !!(
-      (overlays && overlays.isAnyModalOpen())
-      || (swarmApi && swarmApi.isModalOpen())
-      || isSwarmLogVisible()
-    );
+    return !!((overlays && overlays.isAnyModalOpen()) || (swarmApi && swarmApi.isModalOpen()) || isSwarmLogVisible() || document.querySelector("dialog[open]"));
   }
 
   function flushPendingBoardReload() {
@@ -916,8 +912,7 @@
   }
 
   document.addEventListener("keydown", function (ev) {
-    if (overlays && overlays.isAnyModalOpen()) return;
-    if (swarmApi && swarmApi.isModalOpen()) return;
+    if ((overlays && overlays.isAnyModalOpen()) || (swarmApi && swarmApi.isModalOpen()) || document.querySelector("dialog[open]")) return;
     if (ev.target && /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
     if (ev.key === "Shift" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
       if (!showSources) vp.setAttribute("data-peek-sources", "1");

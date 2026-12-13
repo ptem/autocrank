@@ -17,10 +17,12 @@
 
   function normHex(raw, fallback) {
     var s = typeof raw === "string" ? raw.trim() : "";
-    if (/^#[0-9a-f]{3}$/i.test(s)) {
-      s = "#" + s[1] + s[1] + s[2] + s[2] + s[3] + s[3];
+    if (!s) return fallback;
+    if (s.charAt(0) === "#") s = s.slice(1);
+    if (/^[0-9a-f]{3}$/i.test(s)) {
+      s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
     }
-    return HEX_RE.test(s) ? s.toLowerCase() : fallback;
+    return /^[0-9a-f]{6}$/i.test(s) ? ("#" + s.toLowerCase()) : fallback;
   }
 
   function resolvePalette(src, fallback) {

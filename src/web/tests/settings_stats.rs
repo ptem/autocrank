@@ -1133,3 +1133,245 @@ async fn dual_custom_theme_palettes_and_wcag_warnings_work() {
         "contrast summary must be hidden when all hues pass"
     );
 }
+
+#[tokio::test]
+async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "overlay-demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Card One", CardKind::Claim).unwrap();
+    let app = TestApp::local_edit(root);
+
+    // 1. GET /settings/overlay returns no-store HTML fragment with all 5 panels, search, zero <main>
+    let ov_resp = app
+        .get("/settings/overlay?t=t1&section=local&scope=repo")
+        .await;
+    assert_eq!(ov_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ov_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let ov_html = String::from_utf8(
+        ov_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(ov_html.contains(r#"data-settings-mode="overlay""#));
+    assert!(!ov_html.contains("<main "));
+    for panel in ["appearance", "drivers", "workspace", "thread", "env"] {
+        assert!(
+            ov_html.contains(&format!(r#"data-settings-panel="{panel}""#)),
+            "overlay missing panel {panel}"
+        );
+    }
+    assert!(ov_html.contains(">Environment<"));
+    assert!(!ov_html.contains("Environment &amp; Nix"));
+    assert!(ov_html.contains(r#"data-settings-search="1""#));
+
+    // Full-page /settings omits data-settings-trigger so topbar gear never stacks a duplicate dialog
+    let page_html = app.get_ok("/settings?t=t1&section=appearance").await;
+    assert!(!page_html.contains(r#"data-settings-trigger="1""#));
+    assert!(page_html.contains(r#"<main class="settings-main""#));
+
+    // Workbench emits #settings-dialog and data-settings-trigger in LocalEdit
+    let wb_html = app.get_ok("/t/t1/c/c1").await;
+    assert!(wb_html.contains(r#"id="settings-dialog""#));
+    assert!(wb_html.contains(r#"data-settings-trigger="1""#));
+
+    // 2. JSON POST /settings/local with header-only CSRF returns effective appearance & repo overrides
+    let r_custom = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/local")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", "test-csrf")
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "thread=t1&scope=repo&section=appearance&theme=custom&custom_dark_live=%2360a5fa&preview_width=standard",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_custom.status(), StatusCode::OK);
+    let custom_json: serde_json::Value =
+        serde_json::from_slice(&r_custom.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(custom_json["ok"], true);
+    assert_eq!(custom_json["effective"]["theme"], "custom");
+    assert_eq!(custom_json["effective"]["preview_width"], "standard");
+    assert!(custom_json["effective"]["custom_theme"].is_object());
+    assert_eq!(custom_json["repo_override_count"], 3);
+
+    // Switching to balmer returns custom_theme: null so appearance.js clears <style id="autocrank-custom-theme">
+    let r_balmer = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/local")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", "test-csrf")
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "thread=t1&scope=repo&section=appearance&theme=balmer&color_scheme=dark",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_balmer.status(), StatusCode::OK);
+    let balmer_json: serde_json::Value =
+        serde_json::from_slice(&r_balmer.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(balmer_json["effective"]["theme"], "balmer");
+    assert!(balmer_json["effective"]["custom_theme"].is_null());
+
+    // 3. Fail-closed on malformed .autocrank/local.toml (refuses to overwrite)
+    fs::write(root.join(".autocrank/local.toml"), "theme = [broken").unwrap();
+    let r_malformed = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/local")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", "test-csrf")
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("thread=t1&scope=repo&theme=default"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_malformed.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        fs::read_to_string(root.join(".autocrank/local.toml")).unwrap(),
+        "theme = [broken"
+    );
+    fs::remove_file(root.join(".autocrank/local.toml")).unwrap();
+
+    // 4. JSON POST /settings/workspace and /settings/thread persist and return JSON
+    let r_ws = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/workspace")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", "test-csrf")
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "thread=t1&name=Updated+WS&description=Desc&theme=balmer&default_dev_effort=high&default_referee_effort=max",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ws.status(), StatusCode::OK);
+    let ws_json: serde_json::Value =
+        serde_json::from_slice(&r_ws.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ws_json["ok"], true);
+    assert_eq!(ws_json["effective"]["theme"], "balmer");
+
+    let r_th = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/thread")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", "test-csrf")
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("thread=t1&title=Renamed&question=Q&mode=formal"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_th.status(), StatusCode::OK);
+
+    // 5. Fail-closed on Git-tracked .autocrank/local.toml (blocks both save and reset=1)
+    assert!(
+        std::process::Command::new("git")
+            .args(["-C", root.to_str().unwrap(), "init", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir_all(root.join(".autocrank")).unwrap();
+    fs::write(root.join(".autocrank/local.toml"), "theme = \"balmer\"\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                root.to_str().unwrap(),
+                "add",
+                "-f",
+                ".autocrank/local.toml",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let r_tracked_reset = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/local")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", "test-csrf")
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("thread=t1&scope=repo&reset=1"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tracked_reset.status(), StatusCode::CONFLICT);
+    assert!(root.join(".autocrank/local.toml").is_file());
+
+    // 6. Merge conflict returns 409 Conflict on /settings/overlay (never 303 -> /sync HTML)
+    fs::write(
+        root.join(".git/MERGE_HEAD"),
+        "0000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+    fs::write(root.join("project.toml"), "<<<<<<< HEAD\nbroken\n").unwrap();
+    let r_conflict = app.get("/settings/overlay?t=t1").await;
+    assert_eq!(r_conflict.status(), StatusCode::CONFLICT);
+    fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+    fs::write(root.join("project.toml"), "name = \"overlay-demo\"\n").unwrap();
+
+    // 7. ReadOnly mode hides /settings/overlay (404) and omits #settings-dialog + settings.js
+    let ro = TestApp::read_only(root);
+    let r_ro_ov = ro.get("/settings/overlay?t=t1").await;
+    assert_eq!(r_ro_ov.status(), StatusCode::NOT_FOUND);
+    let ro_wb = ro.get_ok("/t/t1/c/c1").await;
+    assert!(!ro_wb.contains(r#"id="settings-dialog""#));
+    assert!(!ro_wb.contains("settings.js"));
+}

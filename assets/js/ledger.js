@@ -888,6 +888,7 @@
 
   // Keyboard loop: / search, j/k or Up/Down navigate, e edit, n new, Esc exit
   document.addEventListener("keydown", function (ev) {
+    if (document.querySelector("dialog[open]")) return;
     var t = ev.target;
     var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
     var typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable);

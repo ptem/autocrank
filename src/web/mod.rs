@@ -308,6 +308,11 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             get(settings::settings_page_handler),
         ),
         (
+            "/settings/overlay",
+            Method::GET,
+            get(settings::settings_overlay_handler),
+        ),
+        (
             "/settings/local",
             Method::POST,
             post(settings::save_local_settings_handler),

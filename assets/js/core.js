@@ -468,7 +468,7 @@ document.addEventListener("input", function (e) {
 document.addEventListener("submit", function (e) {
   if (e.defaultPrevented) return;
   var form = e.target;
-  if (!form || !form.getAttribute) return;
+  if (!form || !form.getAttribute || (form.closest && form.closest("[data-no-dirty]"))) return;
   var msg = form.getAttribute("data-confirm-msg");
   if (msg && !window.confirm(msg)) {
     e.preventDefault();
@@ -529,7 +529,7 @@ document.addEventListener("keydown", function (e) {
       form = null;
       var saveForms = document.querySelectorAll('form[data-save-form="1"]');
       for (var si = 0; si < saveForms.length; si++) {
-        if (!saveForms[si].closest("[hidden]")) {
+        if (!saveForms[si].closest("[hidden]") && !saveForms[si].closest("dialog:not([open])") && !saveForms[si].closest("[data-no-dirty]")) {
           form = saveForms[si];
           break;
         }

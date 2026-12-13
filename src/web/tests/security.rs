@@ -1289,21 +1289,18 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
     );
 
     let settings_local = app.get_ok("/settings?t=t1&section=local").await;
-    assert!(
-        settings_local
-            .contains("<form method=\"post\" action=\"/settings/local\" data-save-form=\"1\">")
-    );
+    assert!(settings_local.contains(
+        "<form id=\"settings-local-form\" method=\"post\" action=\"/settings/local\" data-save-form=\"1\" data-no-dirty=\"1\""
+    ));
     assert!(!settings_local.contains("action=\"/settings/driver\" data-save-form=\"1\""));
     let settings_ws = app.get_ok("/settings?t=t1&section=workspace").await;
-    assert!(
-        settings_ws
-            .contains("<form method=\"post\" action=\"/settings/workspace\" data-save-form=\"1\">")
-    );
+    assert!(settings_ws.contains(
+        "<form method=\"post\" action=\"/settings/workspace\" data-save-form=\"1\" data-shared-form=\"workspace\""
+    ));
     let settings_thr = app.get_ok("/settings?t=t1&section=thread").await;
-    assert!(
-        settings_thr
-            .contains("<form method=\"post\" action=\"/settings/thread\" data-save-form=\"1\">")
-    );
+    assert!(settings_thr.contains(
+        "<form method=\"post\" action=\"/settings/thread\" data-save-form=\"1\" data-shared-form=\"thread\""
+    ));
 
     // 3. CSS defines `:focus-visible` rings (including `.settings-radio-opt`) and `.rr-pinned-stack` cap.
     let css = app.get_ok("/assets/app.css").await;
