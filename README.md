@@ -100,4 +100,4 @@ Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocran
 
 ## License
 
-Licensed under the [Mozilla Public License 2.0](./LICENSE.md).
+Licensed under the [Mozilla Public License 2.0](./LICENSE).
