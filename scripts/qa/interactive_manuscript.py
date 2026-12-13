@@ -340,8 +340,15 @@ def run_manuscript_interactive_suite(
     if not pdf_vis:
         problems.append("PDF view tab did not show iframe")
 
-    eval_js(cdp, "window.autocrankSoftRefreshManuscript && window.autocrankSoftRefreshManuscript()", return_by_value=False)
-    wait_raf_settled(cdp, frames=3)
+    eval_js(
+        cdp,
+        "window.__msSoftRefDone = false; "
+        "fetch('/manuscript/sl2-spectral-gap/partial', {headers:{Accept:'application/json'},cache:'no-store'})"
+        ".then(function(){ window.autocrankSoftRefreshManuscript && window.autocrankSoftRefreshManuscript(); })"
+        ".finally(function(){ setTimeout(function(){ window.__msSoftRefDone = true; }, 120); })",
+        return_by_value=False,
+    )
+    wait_until(cdp, "window.__msSoftRefDone === true", timeout=4.0)
     eval_js(cdp, "document.querySelector('[data-ms-view=\"paper\"]').click()", return_by_value=False)
     overfull_persisted = wait_until(
         cdp,
@@ -352,11 +359,9 @@ def run_manuscript_interactive_suite(
         problems.append("overfull display-math indicator disappeared after soft-refresh on PDF tab")
 
     # 12. Right Rail Export tab -> one-way Gerby fileset export writes document.tex + tags/tags.
-    eval_js(
-        cdp,
-        "document.querySelector('[data-ms-rtab=\"export\"]')?.click(); document.getElementById('ms-gerby-btn')?.click()",
-        return_by_value=False,
-    )
+    eval_js(cdp, "document.querySelector('[data-ms-rtab=\"export\"]')?.click()", return_by_value=False)
+    wait_until(cdp, "!!document.getElementById('ms-gerby-btn') && !document.querySelector('[data-ms-rpanel=\"export\"]').hidden", timeout=4.0)
+    eval_js(cdp, "document.getElementById('ms-gerby-btn')?.click()", return_by_value=False)
     gerby_ok = wait_until(
         cdp,
         "(document.getElementById('ms-gerby-status')?.textContent || '').includes('Exported Gerby fileset')",
@@ -364,7 +369,10 @@ def run_manuscript_interactive_suite(
     )
     gerby_dir = mut_ws / "manuscripts" / "sl2-spectral-gap" / "gerby"
     if not (gerby_ok and (gerby_dir / "document.tex").is_file() and (gerby_dir / "tags" / "tags").is_file()):
-        problems.append("Gerby fileset export from Manuscript Export tab failed")
+        st_txt = eval_js(cdp, "document.getElementById('ms-gerby-status')?.textContent || ''")
+        problems.append(
+            f"Gerby fileset export from Manuscript Export tab failed (status={st_txt!r}, doc={(gerby_dir / 'document.tex').is_file()}, tags={(gerby_dir / 'tags' / 'tags').is_file()})"
+        )
 
     net_errs, js_errs = drain_cdp_errors(cdp, base_url)
     if net_errs:

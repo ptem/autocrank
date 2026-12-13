@@ -245,16 +245,19 @@
     });
 
     function runGerbyExport() {
-      var btn = document.getElementById("ms-gerby-btn");
-      var st = document.getElementById("ms-gerby-status");
+      var btn0 = document.getElementById("ms-gerby-btn");
+      var st0 = document.getElementById("ms-gerby-status");
       var chk = document.getElementById("ms-gerby-verified");
-      if (btn) { btn.disabled = true; btn.textContent = "Exporting..."; }
-      if (st) st.textContent = "Generating Gerby fileset...";
+      if (btn0) { btn0.disabled = true; btn0.textContent = "Exporting..."; }
+      if (st0) st0.textContent = "Generating Gerby fileset...";
       ctx.postJson("/manuscript/" + encodeURIComponent(ctx.getSlug()) + "/export-gerby", {
         verified_only: !!(chk && chk.checked)
       }).then(function (res) {
+        var btn = document.getElementById("ms-gerby-btn");
+        var st = document.getElementById("ms-gerby-status");
         if (btn) { btn.disabled = false; btn.textContent = "Export Gerby fileset"; }
         if (res.ok && res.body) {
+          if (ctx.ackVersion) ctx.ackVersion();
           var msg = res.body.message || "Exported Gerby fileset.";
           if (st) st.textContent = msg;
           ctx.showToast(msg, false);
@@ -264,6 +267,7 @@
           ctx.showToast(err, true);
         }
       }).catch(function (e) {
+        var btn = document.getElementById("ms-gerby-btn");
         if (btn) { btn.disabled = false; btn.textContent = "Export Gerby fileset"; }
         ctx.showToast("Gerby export error: " + (e.message || String(e)), true);
       });

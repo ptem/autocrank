@@ -680,6 +680,7 @@ fn hash_dir_metadata(
             ".git"
                 | "blobs"
                 | "cache"
+                | "gerby"
                 | "target"
                 | ".autocrank-worktrees"
                 | ".lake"

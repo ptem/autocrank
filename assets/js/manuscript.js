@@ -472,6 +472,7 @@
         getSlug: function () { return msCfg.slug; },
         getSourceSha: function () { return msCfg.sourceSha; },
         postJson: postJson,
+        ackVersion: ackVersion,
         showToast: showToast,
         setTexReadView: function () {
           ui.view = "tex";
