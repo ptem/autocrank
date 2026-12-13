@@ -93,7 +93,7 @@ fn build_shadowed(
 ) -> ConvShadowedShared {
     let maybe_rewrite = |html: String| -> String {
         if is_static {
-            crate::export::rewrite_html_links(&html, 3)
+            crate::markdown::rewrite_html_links(&html, 3)
         } else {
             html
         }
@@ -353,7 +353,7 @@ fn build_ledger_items_and_sources(
             .to_string();
         let maybe_rewrite = |html: String| -> String {
             if is_static {
-                crate::export::rewrite_html_links(&html, 3)
+                crate::markdown::rewrite_html_links(&html, 3)
             } else {
                 html
             }

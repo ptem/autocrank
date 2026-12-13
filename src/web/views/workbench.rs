@@ -3004,11 +3004,9 @@ fn render_notation_tab(ctx: &ClaimPaneCtx<'_>) -> (String, String) {
                     })
                     .unwrap_or_default();
                 let scope_lbl = if is_shared { "shared" } else { "thread" };
-                let anchor = if is_shared {
-                    format!("shared-conv-{k_esc}")
-                } else {
-                    format!("conv-{k_esc}")
-                };
+                let anchor = format!("{}-{k}", if is_shared { "shared-conv" } else { "conv" });
+                let ledger_url = crate::web::urls::thread_ledger_url(&ctx.td.slug, Some(&anchor));
+                let ledger_href = escape_html(&ledger_url);
                 notation_html.push_str(&format!(
                     r#"<details class="conv-row">
   <summary class="conv-summary">
@@ -3019,7 +3017,7 @@ fn render_notation_tab(ctx: &ClaimPaneCtx<'_>) -> (String, String) {
     <div class="conv-def">{def_html}</div>
     {src_html}
     <div class="conv-foot">
-      <a href="/t/{slug}/ledger#{anchor}">View in ledger &rarr;</a>
+      <a href="{ledger_href}">View in ledger &rarr;</a>
       {unlink_form}
     </div>
   </div>

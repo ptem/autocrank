@@ -406,7 +406,7 @@ impl LibrarySource {
     /// Canonical `https://doi.org/<doi>` URL when `doi` is clean.
     pub fn canonical_doi_url(&self) -> Option<String> {
         let raw = self.doi.as_deref()?;
-        let clean = crate::library::normalize_doi(raw)?;
+        let clean = crate::identifiers::normalize_doi(raw)?;
         Some(format!("https://doi.org/{clean}"))
     }
 }
@@ -1002,7 +1002,7 @@ pub struct CheckReceipt {
 /// Structured status of one blind-referee sub-check (`PROOF_AUDIT`, `CHECK_AUDIT`,
 /// `EXCERPT_COVERAGE`). Stored optionally on `RefereeRecord` so check-script edits can only
 /// supersede check-only `GAP` verdicts without ever dropping mathematical proof `GAP`s or `ABSTAIN`s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubcheckStatus {
     Pass,

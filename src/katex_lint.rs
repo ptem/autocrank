@@ -1273,3 +1273,214 @@ pub fn lint_katex_conventions(conv: &crate::model::ConventionsFile) -> Vec<Strin
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn katex_linter_matches_katex_0_16_11_valid_and_invalid_matrix() {
+        // 1. Valid KaTeX expressions must yield ZERO warnings
+        let valid_md = r#"
+Valid primes and scripts: $a'^2$, $a''^2$, $a'_1$, $a_1'$, $a_1'^2$, $a^2_3$, $a_3^2$, $f'(x)^2$, $x^\mathbb{R}_0$, $a^2 {b}^3$.
+Valid spacing before script: $\ ^2$, $\enspace^2$, $~^2$, $\,{}^2$.
+Valid escaped braces & delimiters: $\{a, b\}$, $\left\{ x \right\}$, $\left. \frac{a}{b} \right|_0$, $\leftarrow$, $\rightarrow$.
+Valid nested math inside text: $\text{if $x^2 > 0$, don't stop}$, $\href{https://example.com/a_b_c}{link}$.
+Valid inline aligned: $\begin{aligned}a &= b\end{aligned}$ and $\begin{gathered}a \\ b\end{gathered}$.
+Valid display environments:
+$$\begin{align} a &= b \end{align}$$
+\[\begin{split} a &= b \end{split}\]
+$$\begin{CD} A @>f>> B \end{CD}$$
+Backslash parity before closing dollar: $\text{line}\\$ and literal \$100.
+Plain currency and shell vars: costs $100 and $200, range $100-$200, env $HOME and $MY_VAR.
+
+~~~~latex
+$$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
+~~~~
+
+   ```
+   $a^b^c$
+   ```
+"#;
+        let w_valid = lint_katex_markdown(valid_md);
+        assert!(
+            w_valid.is_empty(),
+            "valid KaTeX markdown produced unexpected warnings: {w_valid:?}"
+        );
+
+        // 2. Invalid KaTeX expressions must be caught with exact codes
+        for (expr, disp, expected_code) in [
+            ("a^2'", false, "double_superscript"),
+            ("a'_1^2", false, "double_superscript"),
+            ("a^2_3^4", false, "double_superscript"),
+            ("a^\\prime^2", false, "double_superscript"),
+            ("a^b^c", false, "double_superscript"),
+            ("a_1^2_3", false, "double_subscript"),
+            ("a_b_c", false, "double_subscript"),
+            ("\\,^2", false, "script_after_spacing"),
+            ("\\!_1", false, "script_after_spacing"),
+            ("\\hspace{1em}^2", false, "script_after_spacing"),
+            ("\\hspace*{1em}_1", false, "script_after_spacing"),
+            ("\\relax^2", false, "script_after_spacing"),
+            (
+                "\\begin{tikzcd}A \\rar & B\\end{tikzcd}",
+                true,
+                "unsupported_katex_env",
+            ),
+            (
+                "\\begin{align}a&=b\\end{align}",
+                false,
+                "display_only_env_inline",
+            ),
+            (
+                "\\begin{split}a&=b\\end{split}",
+                false,
+                "display_only_env_inline",
+            ),
+            (
+                "\\begin{CD}A @>f>> B\\end{CD}",
+                false,
+                "display_only_env_inline",
+            ),
+            ("\\begin{pmatrix}a\\end{bmatrix}", true, "mismatched_env"),
+            ("\\left( x", false, "unmatched_left_right"),
+            ("{\\left( x }\\right)", false, "unmatched_left_right"),
+            ("{a + b", false, "unbalanced_braces"),
+            ("a + b}", false, "unbalanced_braces"),
+        ] {
+            let ws = lint_katex_math_expr(expr, disp, 1);
+            assert!(
+                ws.iter().any(|w| w.code == expected_code),
+                "expected `{expected_code}` for `{expr}` (display={disp}), got {ws:?}"
+            );
+        }
+
+        // 3. Unclosed display math and card frontmatter line-offset accuracy
+        let card_raw = "+++\ntitle = \"Test\"\n+++\n\n## Statement\n\nBad: $\\,^2$\n\n$$x + 1\n";
+        let cw = lint_card_markdown_file(card_raw);
+        assert!(
+            cw.iter()
+                .any(|w| w.code == "script_after_spacing" && w.line == 7),
+            "expected line 7 for spacing error in card, got {cw:?}"
+        );
+        assert!(
+            cw.iter()
+                .any(|w| w.code == "unclosed_math_delimiter" && w.line == 9),
+            "expected line 9 for unclosed $$, got {cw:?}"
+        );
+    }
+
+    #[test]
+    fn unicode_math_and_non_ascii_verb_lint_without_panicking() {
+        let md = "Inline $α$, display $$x ∈ X$$, arrow $$A → B$$, and \\(\\verb§αβ§ + x\\).";
+        let warnings = lint_katex_markdown(md);
+        assert!(
+            warnings.is_empty(),
+            "unexpected KaTeX warnings: {warnings:?}"
+        );
+        let verb_warnings = lint_katex_math_expr("\\verb§α+β§ + x", false, 1);
+        assert!(
+            verb_warnings.is_empty(),
+            "unexpected \\verb warnings: {verb_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_card_frontmatter_conventions_and_math_branches() {
+        // 1. Frontmatter variants: `---`, trailing spaces on `+++`, and empty `+++\n+++`.
+        let dash_card = "---\ntitle = \"Dash\"\n---\n\nBad: $a^b^c$\n";
+        let w_dash = lint_card_markdown_file(dash_card);
+        assert!(
+            w_dash
+                .iter()
+                .any(|w| w.code == "double_superscript" && w.line == 5),
+            "expected line 5 for --- card, got {w_dash:?}"
+        );
+
+        let ws_card = "\u{feff}+++   \ntitle = \"Spaces\"\n+++  \n\nBad: $a_b_c$\n";
+        let w_ws = lint_card_markdown_file(ws_card);
+        assert!(
+            w_ws.iter()
+                .any(|w| w.code == "double_subscript" && w.line == 5),
+            "expected line 5 for trailing-space +++ card, got {w_ws:?}"
+        );
+
+        let empty_fm = "+++\n+++\nBad: $\\,^2$\n";
+        let w_empty = lint_card_markdown_file(empty_fm);
+        assert!(
+            w_empty
+                .iter()
+                .any(|w| w.code == "script_after_spacing" && w.line == 3),
+            "expected line 3 for empty frontmatter card, got {w_empty:?}"
+        );
+
+        // 2. lint_katex_conventions covers symbol, definition, macro name, and macro expansion.
+        let mut conv = crate::model::ConventionsFile::default();
+        conv.symbols.insert(
+            "bad_all".into(),
+            crate::model::Convention {
+                symbol: "$a^b^c$".into(),
+                definition: "See $\\,^2$".into(),
+                source_notation: None,
+                katex_macro: Some(("noSlash".into(), "x_1_2".into())),
+            },
+        );
+        let cw = lint_katex_conventions(&conv);
+        assert!(cw.iter().any(|m| m.contains("symbol:")), "{cw:?}");
+        assert!(cw.iter().any(|m| m.contains("definition:")), "{cw:?}");
+        assert!(
+            cw.iter().any(|m| m.contains("must start with `\\`")),
+            "{cw:?}"
+        );
+        assert!(cw.iter().any(|m| m.contains("expansion:")), "{cw:?}");
+
+        // 3. Previously uncovered lint_math_slice and unclosed delimiter branches.
+        for (expr, disp, expected) in [
+            ("x^", false, "missing_script_arg"),
+            ("{\\left}", false, "unmatched_left_right"),
+            ("\\left( x \\right", false, "unmatched_left_right"),
+            ("x \\right)", false, "unmatched_left_right"),
+            ("\\end{pmatrix}", true, "mismatched_env"),
+            ("\\begin{pmatrix} a", true, "mismatched_env"),
+            ("\\text{bad $a^b^c$ here}", false, "double_superscript"),
+        ] {
+            let ws = lint_katex_math_expr(expr, disp, 1);
+            assert!(
+                ws.iter().any(|w| w.code == expected),
+                "expected `{expected}` for `{expr}`, got {ws:?}"
+            );
+        }
+        assert!(lint_katex_math_expr("\\verb|$a^b^c$| + x", false, 1).is_empty());
+        assert!(
+            lint_katex_math_expr(r"x^\href{https://example.com/a_b_c}{hi}", false, 1).is_empty(),
+            "URL arg of \\href in script must not trigger double_subscript"
+        );
+        assert!(
+            lint_katex_math_expr(r"x^\textcolor{dark_red_1}{a_1}", false, 1).is_empty(),
+            "color arg of \\textcolor in script must not trigger double_subscript"
+        );
+        assert!(
+            lint_katex_math_expr(r"x^\colorbox{light_yellow_1}{a_b_c}", false, 1).is_empty(),
+            "color and text args of \\colorbox in script must not trigger math warnings"
+        );
+        assert!(
+            lint_katex_math_expr(r"x^\href{https://example.com/a_b_c}{bad $y_1_2$}", false, 1)
+                .iter()
+                .any(|w| w.code == "double_subscript"),
+            "nested math inside \\href label in script must still be linted"
+        );
+        assert!(
+            lint_katex_math_expr(r"x^\textcolor{red}{y_1_2}", false, 1)
+                .iter()
+                .any(|w| w.code == "double_subscript"),
+            "math arg of \\textcolor in script must still be linted"
+        );
+        for unclosed in ["\\[x + 1", "\\(x + 1", "foo $\\alpha + x^2"] {
+            let ws = lint_katex_markdown(unclosed);
+            assert!(
+                ws.iter().any(|w| w.code == "unclosed_math_delimiter"),
+                "expected unclosed_math_delimiter for `{unclosed}`, got {ws:?}"
+            );
+        }
+    }
+}

@@ -326,13 +326,7 @@ pub fn render_notes_workbench(
         ));
     }
 
-    let note_refresh_href = match active_slug {
-        Some(f) => format!(
-            "/t/{slug}/notes?file={}",
-            crate::web::state::percent_encode_query(f)
-        ),
-        None => format!("/t/{slug}/notes"),
-    };
+    let note_refresh_href = escape_html(&crate::web::urls::thread_notes_url(&td.slug, active_slug));
     let job_stream_html = active_job
         .map(|jid| {
             let stream_url = escape_html(&format!(

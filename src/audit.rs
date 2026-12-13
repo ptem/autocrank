@@ -1,9 +1,10 @@
 use crate::drivers::{DriversFile, resolve_record_model_family};
+use crate::frontier::{build_reverse_adjacency, collect_downstream_cards};
 use crate::library::{EffectiveExcerptStatus, parse_source_ref};
 use crate::merge::scan_workspace_conflict_markers;
 use crate::merkle::{
-    CardKey, WorkspaceEvaluation, build_reverse_adjacency, collect_downstream_cards,
-    current_check_file_hashes, is_check_receipt_current_for_state, parse_card_ref, sha256_file,
+    CardKey, WorkspaceEvaluation, current_check_file_hashes, is_check_receipt_current_for_state,
+    parse_card_ref, sha256_file,
 };
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace, safe_join};

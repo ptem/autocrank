@@ -1,4 +1,3 @@
-use crate::RefereeAction;
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env, load_drivers};
 use crate::merkle::evaluate_workspace;
@@ -12,8 +11,64 @@ use crate::referee::{
 };
 use crate::workspace::Workspace;
 use anyhow::{Result, anyhow, bail};
+use clap::Subcommand;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
+
+#[derive(Subcommand)]
+pub(crate) enum RefereeAction {
+    /// Run zero-token deterministic pre-checks (vacuous stubs, handwaves, unlinked conventions)
+    Precheck { thread: String, claim: String },
+    /// Record a verdict manually or parse a fenced `autocrank-verdict` block from stdin
+    Record {
+        thread: String,
+        claim: String,
+        /// PASS | GAP | FAIL | ABSTAIN (omit to auto-parse from stdin)
+        #[arg(long)]
+        verdict: Option<String>,
+        #[arg(long, default_value = "manual-hitl")]
+        reviewer: String,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Run deterministic pre-checks then a configured referee driver and record verdict
+    Run {
+        thread: String,
+        claim: String,
+        /// Driver name from drivers.toml (defaults to project.toml default_referee_driver)
+        #[arg(long)]
+        driver: Option<String>,
+        /// Optional model override passed to the referee driver (e.g. opus, sonnet, o3)
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort override: low | medium | high | max (defaults to configured referee effort)
+        #[arg(long)]
+        effort: Option<String>,
+        /// Bypass deterministic pre-check blockers and invoke the LLM referee anyway
+        #[arg(long)]
+        skip_prechecks: bool,
+    },
+    /// Opt-in blind statement-fidelity check comparing current statement against git history or audited excerpt
+    Fidelity {
+        thread: String,
+        claim: String,
+        /// Baseline git revision to compare against (e.g. HEAD~1 or commit SHA)
+        #[arg(long, conflicts_with = "against_excerpt")]
+        against: Option<String>,
+        /// Compare against the card's `audited_excerpt` verbatim text
+        #[arg(long, conflicts_with = "against")]
+        against_excerpt: bool,
+        /// Driver name from drivers.toml (defaults to project.toml default_referee_driver)
+        #[arg(long)]
+        driver: Option<String>,
+        /// Optional model override passed to the blind driver
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort override: low | medium | high | max (defaults to configured referee effort)
+        #[arg(long)]
+        effort: Option<String>,
+    },
+}
 
 pub(crate) async fn run_referee_command(
     cli_root: Option<PathBuf>,

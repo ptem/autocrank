@@ -1,0 +1,670 @@
+use crate::cli::{resolve_for_card_arg, resolve_prompt_args, resolve_root, validate_thread_filter};
+use crate::digest::render_digest;
+use crate::drivers::{is_cook_worker_env, load_drivers};
+use crate::frontier::{compute_next_frontier_for, compute_signoff_queue_for};
+use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
+use crate::library::check_human_only_gate;
+use crate::merkle::{CardKey, evaluate_workspace};
+use crate::model::{
+    CardKind, CardPriority, CheckFailureEntry, CheckKind, EpistemicState, Lifecycle,
+    is_dead_end_cx_witness,
+};
+use crate::referee::{FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt};
+use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
+use crate::web::views::AccessMode;
+use crate::workspace::{Workspace, render_thread_context};
+use anyhow::{Result, anyhow, bail};
+use clap::ValueEnum;
+use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum HookEventArg {
+    #[value(name = "claude-pre-edit")]
+    ClaudePre,
+    #[value(name = "claude-pre-bash")]
+    ClaudePreBash,
+    #[value(name = "claude-post-edit")]
+    ClaudePost,
+    #[value(name = "agy-post-edit")]
+    AgyPost,
+}
+
+impl From<HookEventArg> for EditHookEvent {
+    fn from(e: HookEventArg) -> Self {
+        match e {
+            HookEventArg::ClaudePre => EditHookEvent::ClaudePre,
+            HookEventArg::ClaudePreBash => EditHookEvent::ClaudePreBash,
+            HookEventArg::ClaudePost => EditHookEvent::ClaudePost,
+            HookEventArg::AgyPost => EditHookEvent::AgyPost,
+        }
+    }
+}
+
+pub(crate) fn run_next_command(
+    cli_root: Option<PathBuf>,
+    thread: Option<String>,
+    for_card: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    validate_thread_filter(&ws, thread.as_deref())?;
+    let for_target: Option<CardKey> = match for_card.as_deref() {
+        Some(raw) => Some(resolve_for_card_arg(&ws, thread.as_deref(), raw, false)?),
+        None => None,
+    };
+    let ws_eval = evaluate_workspace(&ws);
+    let frontier = compute_next_frontier_for(&ws, &ws_eval, thread.as_deref(), for_target.as_ref());
+    if json {
+        println!("{}", serde_json::to_string_pretty(&frontier)?);
+        return Ok(());
+    }
+    if frontier.is_empty() {
+        if let Some(ref tk) = for_target {
+            println!(
+                "No unblocked active cards need attention in cone of `{}/{}`.",
+                tk.thread, tk.card
+            );
+        } else {
+            println!("No unblocked active cards need attention.");
+        }
+    } else {
+        if let Some(ref tk) = for_target {
+            println!(
+                "== Next unblocked frontier for {}/{} ({} card(s)) ==",
+                tk.thread,
+                tk.card,
+                frontier.len()
+            );
+        } else {
+            println!("== Next unblocked frontier ({} card(s)) ==", frontier.len());
+        }
+        for (i, item) in frontier.iter().enumerate() {
+            let prio = match item.priority {
+                CardPriority::High => " [HIGH]",
+                CardPriority::Low => " [LOW]",
+                CardPriority::Normal => "",
+            };
+            let unb = if item.unblocks_count > 0 {
+                format!(" | unblocks {}", item.unblocks_count)
+            } else {
+                String::new()
+            };
+            println!(
+                "  {}. [{}]{prio} {}/{} ({}) [{}]{unb}",
+                i + 1,
+                item.reason.label(),
+                item.thread,
+                item.card,
+                item.title,
+                item.label
+            );
+            println!("     -> {}", item.suggested_action);
+        }
+    }
+    let signoff = compute_signoff_queue_for(&ws, &ws_eval, thread.as_deref(), for_target.as_ref());
+    if !signoff.is_empty() {
+        println!(
+            "\n== Human sign-off queue ({} root card(s)) ==",
+            signoff.len()
+        );
+        for (i, s) in signoff.iter().take(10).enumerate() {
+            let tag = if s.is_suspect {
+                "suspect source"
+            } else if s.is_abstained {
+                "referee abstained"
+            } else {
+                "draft excerpts"
+            };
+            let detail = if s.is_abstained {
+                s.abstain_reason
+                    .as_deref()
+                    .map(|r| format!("reason: {r}"))
+                    .unwrap_or_else(|| "human review required".into())
+            } else {
+                format!("{} direct", s.direct_count.max(s.suspect_excerpts.len()))
+            };
+            println!(
+                "  {}. [{}] {}/{} ({}) | {} · blocks clean green on {} downstream",
+                i + 1,
+                tag,
+                s.thread,
+                s.card,
+                s.title,
+                detail,
+                s.blast_radius
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_check_command(
+    cli_root: Option<PathBuf>,
+    thread: Option<String>,
+    strict_math: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let conflict_files = crate::merge::scan_workspace_conflict_markers(&root);
+    let mut total_errors = 0usize;
+    for cf in &conflict_files {
+        if let Some(ref tf) = thread
+            && cf.starts_with("threads/")
+            && !cf.starts_with(&format!("threads/{tf}/"))
+        {
+            continue;
+        }
+        eprintln!("[ERROR] {cf}: unresolved Git conflict markers (`<<<<<<<`)");
+        total_errors += 1;
+    }
+    let ws = Workspace::load(&root)?;
+    validate_thread_filter(&ws, thread.as_deref())?;
+    let ws_eval = evaluate_workspace(&ws);
+    let check_diags: &[String] = match thread.as_deref() {
+        Some(tf) => &ws_eval.threads[tf].diagnostics,
+        None => &ws_eval.diagnostics,
+    };
+    for d in check_diags {
+        eprintln!("[ERROR] {d}");
+        total_errors += 1;
+    }
+    let mut katex_warnings: Vec<String> = Vec::new();
+    let mut stale_warnings: Vec<String> = Vec::new();
+    let mut heading_warnings: Vec<String> = Vec::new();
+
+    if thread.is_none() {
+        for w in crate::markdown::lint_katex_conventions(&ws.conventions) {
+            katex_warnings.push(format!("conventions.toml: {w}"));
+        }
+    }
+
+    for (slug, td) in &ws.threads {
+        if let Some(ref tf) = thread
+            && tf != slug
+        {
+            continue;
+        }
+        let eval = &ws_eval.threads[slug];
+        for (cid, st) in &eval.states {
+            let is_active = td
+                .claims
+                .get(cid)
+                .is_some_and(|c| c.frontmatter.lifecycle == Lifecycle::Active);
+            if is_active {
+                if st.check_modified_since_referee {
+                    stale_warnings.push(format!(
+                        "{slug}/{cid}: bound check script modified since last blind referee pass (re-run referee)"
+                    ));
+                }
+                if st.state == EpistemicState::Stale {
+                    stale_warnings.push(format!(
+                        "{slug}/{cid}: stale ({}; receipts exist on an older revision)",
+                        st.label
+                    ));
+                }
+            }
+        }
+        for w in crate::markdown::lint_katex_conventions(&td.conventions) {
+            katex_warnings.push(format!("threads/{slug}/conventions.toml: {w}"));
+        }
+        for (cid, doc) in &td.claims {
+            if let Some((line_no, msg)) =
+                crate::workspace::statement_heading_qualifier_warning(&doc.body)
+            {
+                heading_warnings.push(format!(
+                    "threads/{slug}/cards/{cid}.md:L{line_no}: [statement_heading_qualifier] {msg}"
+                ));
+            }
+            for w in crate::markdown::lint_card_markdown_file(&doc.raw_text) {
+                katex_warnings.push(format!(
+                    "threads/{slug}/cards/{cid}.md:L{}: [{}] {}",
+                    w.line, w.code, w.message
+                ));
+            }
+        }
+        for note in &td.notes {
+            if !note.is_manuscript()
+                && std::path::Path::new(&note.slug)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                for w in crate::markdown::lint_katex_markdown(&note.raw_text) {
+                    katex_warnings.push(format!(
+                        "threads/{slug}/notes/{}:L{}: [{}] {}",
+                        note.slug, w.line, w.code, w.message
+                    ));
+                }
+            }
+        }
+    }
+
+    let lean_advisories: Vec<_> = crate::lean::collect_workspace_lean_advisories(&ws)
+        .into_iter()
+        .filter(|adv| {
+            thread
+                .as_deref()
+                .is_none_or(|tf| adv.card.starts_with(&format!("{tf}/")))
+        })
+        .collect();
+    for w in &katex_warnings {
+        eprintln!("[WARN] {w}");
+    }
+    for w in &heading_warnings {
+        eprintln!("[WARN] {w}");
+    }
+    for w in &stale_warnings {
+        eprintln!("[WARN] {w}");
+    }
+    for adv in &lean_advisories {
+        eprintln!("[WARN] {}: [{}] {}", adv.card, adv.code, adv.message);
+    }
+
+    if total_errors > 0 {
+        bail!("check failed with {total_errors} structural error(s)");
+    }
+    if strict_math && !katex_warnings.is_empty() {
+        bail!(
+            "check failed with {} KaTeX lint warning(s) (`--strict-math`)",
+            katex_warnings.len()
+        );
+    }
+    let total_warnings = katex_warnings.len()
+        + heading_warnings.len()
+        + stale_warnings.len()
+        + lean_advisories.len();
+    if total_warnings > 0 {
+        println!(
+            "OK: all threads, schemas, references, and DAG checks passed ({total_warnings} warning(s))."
+        );
+    } else {
+        println!("OK: all threads, schemas, references, and DAG checks passed.");
+    }
+    Ok(())
+}
+
+pub(crate) fn run_status_command(
+    cli_root: Option<PathBuf>,
+    thread: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    validate_thread_filter(&ws, thread.as_deref())?;
+    let ws_eval = evaluate_workspace(&ws);
+    if json {
+        let mut out = serde_json::Map::new();
+        for slug in ws.threads.keys() {
+            if let Some(ref tf) = thread
+                && tf != slug
+            {
+                continue;
+            }
+            let eval = &ws_eval.threads[slug];
+            out.insert(slug.clone(), serde_json::to_value(&eval.states)?);
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    for (slug, td) in &ws.threads {
+        if let Some(ref tf) = thread
+            && tf != slug
+        {
+            continue;
+        }
+        let eval = &ws_eval.threads[slug];
+        println!("== Thread: {slug} ({}) ==", td.config.mode);
+        for (cid, doc) in &td.claims {
+            let st = &eval.states[cid];
+            let kind_tag = doc
+                .frontmatter
+                .kind
+                .short_badge()
+                .map(|b| format!("[{b}] "))
+                .unwrap_or_default();
+            let mut extras = Vec::new();
+            if st.statement_lock_broken {
+                extras.push("LOCK BROKEN".to_string());
+            } else if st.statement_locked {
+                extras.push("LOCKED".to_string());
+            }
+            if st.check_modified_since_referee {
+                extras.push("CHECK MODIFIED".to_string());
+            }
+            if !st.taints.is_empty() {
+                extras.push(format!("FLAGS: {}", st.taints.join("; ")));
+            }
+            let tail = if extras.is_empty() {
+                "clean".to_string()
+            } else {
+                extras.join(" | ")
+            };
+            println!(
+                "  {:<24} {:<26} {}  [{}]  {}",
+                format!("{kind_tag}{cid}"),
+                st.label,
+                st.short_hash,
+                doc.frontmatter.lifecycle,
+                tail
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_check_script_command(
+    cli_root: Option<PathBuf>,
+    thread: String,
+    claim: String,
+    check: Option<String>,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let td = ws
+        .threads
+        .get(&thread)
+        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+    let doc = td
+        .claims
+        .get(&claim)
+        .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
+    let ids: Vec<String> = match check {
+        Some(c) => vec![c],
+        None => doc
+            .frontmatter
+            .checks
+            .iter()
+            .map(|c| c.id.clone())
+            .collect(),
+    };
+    if ids.is_empty() {
+        bail!("no checks declared on `{thread}/{claim}`");
+    }
+    let is_dead_end = doc.frontmatter.kind == CardKind::DeadEnd;
+    let cook_worker = is_cook_worker_env();
+    let mut any_failed = false;
+    for cid in ids {
+        let prev_failing = if cook_worker {
+            None
+        } else {
+            ws.load_evidence_strict(&thread, &claim)?.and_then(|ev| {
+                ev.checks
+                    .get(&cid)
+                    .filter(|p| !p.passed && !is_dead_end_cx_witness(doc.frontmatter.kind, p.kind))
+                    .cloned()
+            })
+        };
+        let rec = if cook_worker {
+            execute_bound_check(&ws, &thread, &claim, &cid).await?
+        } else {
+            run_bound_check(&ws, &thread, &claim, &cid).await?
+        };
+        let is_dead_cx = is_dead_end && rec.kind == CheckKind::Falsification;
+        let tag = if is_dead_cx {
+            if !rec.passed { "CX WITNESS" } else { "NO CX" }
+        } else if rec.passed {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        println!(
+            "[{tag}] {} ({}) exit={} {}ms hash={}{}",
+            rec.check_id,
+            rec.kind.label(),
+            rec.exit_code,
+            rec.duration_ms,
+            &rec.claim_hash[..7.min(rec.claim_hash.len())],
+            if cook_worker {
+                " [dry-run: worker mode; harness records .evidence/ after exit]"
+            } else {
+                ""
+            }
+        );
+        if let Some(ref prev) = prev_failing {
+            let prev_e = CheckFailureEntry::from_receipt(prev, None, None);
+            let cur_e = CheckFailureEntry::from_receipt(&rec, None, None);
+            if rec.passed || !prev_e.same_failure_payload(&cur_e) {
+                println!(
+                    "  (preserved prior failing receipt for `{}` in .evidence/ check_failure_history)",
+                    rec.check_id
+                );
+            }
+        }
+        if let Some(ref ax) = rec.lean_axioms {
+            println!("  Lean axioms: {ax:?}");
+        }
+        if let Some(ref sig) = rec.lean_signature {
+            println!("  Lean type:   {sig}");
+        }
+        if !rec.passed && !is_dead_cx {
+            any_failed = true;
+            if !rec.stderr_tail.trim().is_empty() {
+                eprintln!("{}", rec.stderr_tail.trim());
+            }
+            if !cook_worker && rec.kind == CheckKind::Falsification {
+                println!(
+                    "  Hint: counterexample saved in .evidence/ check_failure_history; to prune this approach, run: autocrank new-card {thread} \"<title>\" --kind dead_end --target {claim}"
+                );
+            }
+        }
+    }
+    if any_failed {
+        bail!("one or more checks failed");
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_compile_pdf_command(
+    cli_root: Option<PathBuf>,
+    thread: String,
+    source: String,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let (pdf, _) = compile_pdf(&ws, &thread, &source).await?;
+    println!("Compiled PDF: {}", pdf.display());
+    Ok(())
+}
+
+pub(crate) fn run_verify_command(
+    cli_root: Option<PathBuf>,
+    thread: String,
+    claim: String,
+    note: String,
+    waive_gap: bool,
+) -> Result<()> {
+    check_human_only_gate("verify", std::io::stdin().is_terminal(), |k| {
+        std::env::var(k).ok()
+    })?;
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let out = crate::workspace::record_human_signoff(&ws, &thread, &claim, &note, waive_gap)
+        .map_err(|e| anyhow!("{e}"))?;
+    let by_suffix = out
+        .signed_by
+        .as_deref()
+        .map(|s| format!(" by {s}"))
+        .unwrap_or_default();
+    let waived_suffix = if out.waived_gap {
+        " (waived referee gap)"
+    } else {
+        ""
+    };
+    println!(
+        "Recorded human sign-off on `{thread}/{claim}` (hash {}){by_suffix}{waived_suffix}",
+        out.short_hash
+    );
+    Ok(())
+}
+
+pub(crate) fn run_prompt_command(
+    cli_root: Option<PathBuf>,
+    role_flag: Option<String>,
+    args: &[String],
+    against: Option<String>,
+    against_excerpt: bool,
+) -> Result<()> {
+    let (role, thread, claim) = resolve_prompt_args(role_flag, args)?;
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let r = PromptRole::from_str(&role)?;
+    if r != PromptRole::Fidelity && (against.is_some() || against_excerpt) {
+        bail!("`--against` and `--against-excerpt` are only supported with role `fidelity`");
+    }
+    if r == PromptRole::Fidelity {
+        let cid = claim
+            .as_deref()
+            .ok_or_else(|| anyhow!("role `fidelity` requires a `<claim>` card slug"))?;
+        let target = if against_excerpt {
+            FidelityTarget::Excerpt
+        } else if let Some(ref_str) = against {
+            FidelityTarget::GitRef(ref_str)
+        } else {
+            FidelityTarget::Auto
+        };
+        let (prompt, _) = compose_fidelity_prompt(&ws, &thread, cid, &target, 50)?;
+        print!("{prompt}");
+    } else {
+        print!("{}", compose_prompt(&ws, &thread, claim.as_deref(), r)?);
+    }
+    Ok(())
+}
+
+pub(crate) fn run_context_command(
+    cli_root: Option<PathBuf>,
+    thread: String,
+    claim: Option<String>,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    print!("{}", render_thread_context(&ws, &thread, claim.as_deref())?);
+    Ok(())
+}
+
+pub(crate) fn run_digest_command(cli_root: Option<PathBuf>, thread: Option<String>) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    validate_thread_filter(&ws, thread.as_deref())?;
+    print!("{}", render_digest(&ws, thread.as_deref()));
+    Ok(())
+}
+
+pub(crate) async fn run_serve_command(
+    cli_root: Option<PathBuf>,
+    host: String,
+    port: u16,
+    read_only: bool,
+    allow_hosts: Vec<String>,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let mode = if read_only {
+        AccessMode::ReadOnly
+    } else {
+        AccessMode::LocalEdit
+    };
+    crate::web::serve(root, &host, port, mode, &allow_hosts).await
+}
+
+pub(crate) fn run_export_command(
+    cli_root: Option<PathBuf>,
+    out: PathBuf,
+    include_pdfs: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let stats = crate::export::export_static_site(&root, &out, include_pdfs)?;
+    println!(
+        "Exported static bundle to {} ({} page(s), {} asset(s), {} PDF(s))",
+        out.display(),
+        stats.pages,
+        stats.assets,
+        stats.pdfs
+    );
+    Ok(())
+}
+
+pub(crate) fn run_setup_harness_command(cli_root: Option<PathBuf>, force: bool) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let rep = write_harness_files(&root, &ws.config.name, force)?;
+    for p in &rep.written {
+        let rel = p.strip_prefix(&root).unwrap_or(p);
+        println!("Wrote {}", rel.display());
+    }
+    for p in &rep.skipped {
+        let rel = p.strip_prefix(&root).unwrap_or(p);
+        println!(
+            "Skipped {} (exists; pass --force to overwrite)",
+            rel.display()
+        );
+    }
+    println!(
+        "Harness pack ready ({} written, {} skipped).",
+        rep.written.len(),
+        rep.skipped.len()
+    );
+    Ok(())
+}
+
+/// Evaluates an agent hook event from stdin, prints its output, and returns the exit code
+/// for `main()` to forward.
+pub(crate) fn run_hook_command(event: HookEventArg) -> i32 {
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut buf);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let out = evaluate_hook(event.into(), &buf, &cwd);
+    if !out.stdout.is_empty() {
+        print!("{}", out.stdout);
+    }
+    if !out.stderr.is_empty() {
+        eprint!("{}", out.stderr);
+    }
+    out.exit_code
+}
+
+pub(crate) fn run_stats_command(
+    cli_root: Option<PathBuf>,
+    thread: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let entries = crate::ledger::load_run_ledger(&root, thread.as_deref());
+    let summary = crate::ledger::summarize_ledger(&entries);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        print!(
+            "{}",
+            crate::ledger::render_stats_table(&summary, thread.as_deref())
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn run_audit_command(
+    cli_root: Option<PathBuf>,
+    thread: Option<String>,
+    thread_flag: Option<String>,
+    json: bool,
+    strict: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let ws_eval = evaluate_workspace(&ws);
+    let drivers = load_drivers(&ws.root).unwrap_or_default();
+    let thread_filter = thread.or(thread_flag);
+    let report =
+        crate::audit::build_audit_report(&ws, &ws_eval, &drivers, thread_filter.as_deref())?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", crate::audit::render_audit_markdown(&report));
+    }
+    if strict && report.strict_failed {
+        bail!(
+            "audit --strict failed: {} structural/integrity error(s) and {} open claim blocker(s)",
+            report.integrity_errors.len(),
+            report.open_blockers.len()
+        );
+    }
+    Ok(())
+}

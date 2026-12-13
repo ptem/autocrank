@@ -1,0 +1,59 @@
+//! Canonical cross-page URL and query builders for the web workbench.
+//!
+//! All builders accept raw (non-HTML-escaped) slugs/paths and percent-encode query parameter
+//! values so handlers (`Redirect::to`) and HTML views (applying `escape_html` at attribute
+//! boundaries) share one route contract. Pass `None` for `thread` in static-export mode so
+//! exported `file://` bundles omit `?t=...` query strings.
+
+use crate::web::state::percent_encode_query;
+
+pub(crate) fn card_url(thread: &str, card: &str) -> String {
+    format!("/t/{thread}/c/{card}")
+}
+
+pub(crate) fn card_url_with_query(
+    thread: &str,
+    card: &str,
+    query_key: &str,
+    query_val: &str,
+) -> String {
+    format!(
+        "/t/{thread}/c/{card}?{query_key}={}",
+        percent_encode_query(query_val)
+    )
+}
+
+pub(crate) fn thread_board_url(thread: &str) -> String {
+    format!("/t/{thread}/graph")
+}
+
+pub(crate) fn thread_ledger_url(thread: &str, anchor: Option<&str>) -> String {
+    match anchor.filter(|a| !a.is_empty()) {
+        Some(a) => format!("/t/{thread}/ledger#{a}"),
+        None => format!("/t/{thread}/ledger"),
+    }
+}
+
+pub(crate) fn thread_notes_url(thread: &str, file: Option<&str>) -> String {
+    match file.filter(|f| !f.is_empty()) {
+        Some(f) => format!("/t/{thread}/notes?file={}", percent_encode_query(f)),
+        None => format!("/t/{thread}/notes"),
+    }
+}
+
+pub(crate) fn library_source_url(source: &str, thread: Option<&str>) -> String {
+    match thread.filter(|t| !t.is_empty()) {
+        Some(t) => format!("/library/{source}?t={}", percent_encode_query(t)),
+        None => format!("/library/{source}"),
+    }
+}
+
+pub(crate) fn library_excerpt_url(source: &str, excerpt: &str, thread: Option<&str>) -> String {
+    match thread.filter(|t| !t.is_empty()) {
+        Some(t) => format!(
+            "/library/{source}/e/{excerpt}?t={}",
+            percent_encode_query(t)
+        ),
+        None => format!("/library/{source}/e/{excerpt}"),
+    }
+}

@@ -1,19 +1,50 @@
+pub(crate) mod cards;
+pub(crate) mod cook;
 pub(crate) mod doctor;
+pub(crate) mod manuscript;
+pub(crate) mod ops;
 pub(crate) mod referee;
 pub(crate) mod source;
 pub(crate) mod sync;
 
 use crate::merkle::CardKey;
-use crate::model::EffortLevel;
+use crate::model::{EffortLevel, VerificationMode};
 use crate::workspace::Workspace;
 use anyhow::{Result, anyhow, bail};
+use clap::ValueEnum;
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum ModeArg {
+    Informal,
+    Hybrid,
+    Formal,
+}
+
+impl From<ModeArg> for VerificationMode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::Informal => VerificationMode::Informal,
+            ModeArg::Hybrid => VerificationMode::Hybrid,
+            ModeArg::Formal => VerificationMode::Formal,
+        }
+    }
+}
 
 pub(crate) fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     match explicit {
         Some(p) => Ok(p),
         None => Workspace::find_root(&std::env::current_dir()?),
     }
+}
+
+pub(crate) fn validate_thread_filter(ws: &Workspace, thread: Option<&str>) -> Result<()> {
+    if let Some(tf) = thread
+        && !ws.threads.contains_key(tf)
+    {
+        bail!("unknown thread `{tf}`");
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_for_card_arg(
@@ -71,6 +102,35 @@ pub(crate) fn resolve_for_card_arg(
     }
 }
 
+pub(crate) fn resolve_prompt_args(
+    role_flag: Option<String>,
+    args: &[String],
+) -> Result<(String, String, Option<String>)> {
+    match (role_flag, args) {
+        (Some(r), [t]) => Ok((r, t.clone(), None)),
+        (Some(r), [t, c]) => Ok((r, t.clone(), Some(c.clone()))),
+        (Some(_), [_, _, ..]) => bail!(
+            "too many positional arguments when `--role` is passed; expected `<THREAD> [CLAIM]`"
+        ),
+        (Some(_), []) => {
+            bail!(
+                "missing `<THREAD>` argument; expected `autocrank prompt --role <ROLE> <THREAD> [CLAIM]`"
+            )
+        }
+        (None, [r, t]) => Ok((r.clone(), t.clone(), None)),
+        (None, [r, t, c]) => Ok((r.clone(), t.clone(), Some(c.clone()))),
+        (None, [_]) => bail!(
+            "missing `<THREAD>` argument; expected `autocrank prompt <ROLE> <THREAD> [CLAIM]` or `--role <ROLE> <THREAD> [CLAIM]`"
+        ),
+        (None, []) => {
+            bail!("missing arguments; expected `autocrank prompt <ROLE> <THREAD> [CLAIM]`")
+        }
+        (None, [_, _, _, ..]) => {
+            bail!("too many positional arguments; expected `<ROLE> <THREAD> [CLAIM]`")
+        }
+    }
+}
+
 pub(crate) fn parse_effort_flag(
     flag_name: &str,
     raw: Option<&str>,
@@ -98,4 +158,160 @@ pub(crate) fn parse_optional_effort_flag(
 
 pub(crate) fn resolve_driver_name(explicit: Option<String>, default: Option<String>) -> String {
     explicit.or(default).unwrap_or_else(|| "claude-code".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CardKind;
+    use crate::workspace::{create_card_with_seed, create_thread, init_workspace};
+
+    #[test]
+    fn resolve_driver_name_prefers_explicit_then_default_then_claude_code() {
+        assert_eq!(
+            resolve_driver_name(Some("codex".into()), Some("gemini".into())),
+            "codex"
+        );
+        assert_eq!(resolve_driver_name(None, Some("gemini".into())), "gemini");
+        assert_eq!(resolve_driver_name(None, None), "claude-code");
+    }
+
+    #[test]
+    fn parse_effort_flags_accept_valid_values_and_reject_invalid() {
+        assert_eq!(
+            parse_effort_flag("--effort", None, EffortLevel::Medium).unwrap(),
+            EffortLevel::Medium
+        );
+        assert_eq!(
+            parse_effort_flag("--effort", Some("high"), EffortLevel::Low).unwrap(),
+            EffortLevel::High
+        );
+        assert_eq!(
+            parse_effort_flag("--effort", Some("MAX"), EffortLevel::Low).unwrap(),
+            EffortLevel::Max
+        );
+        let err = parse_effort_flag("--effort", Some("ultra"), EffortLevel::Low).unwrap_err();
+        assert!(err.to_string().contains("--effort"));
+
+        assert_eq!(parse_optional_effort_flag("--e", None).unwrap(), None);
+        assert_eq!(
+            parse_optional_effort_flag("--e", Some("low")).unwrap(),
+            Some(EffortLevel::Low)
+        );
+        assert!(parse_optional_effort_flag("--e", Some("nope")).is_err());
+    }
+
+    #[test]
+    fn resolve_prompt_args_handles_flag_and_positional_forms() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            resolve_prompt_args(Some("referee".into()), &s(&["main"])).unwrap(),
+            ("referee".into(), "main".into(), None)
+        );
+        assert_eq!(
+            resolve_prompt_args(Some("referee".into()), &s(&["main", "c1"])).unwrap(),
+            ("referee".into(), "main".into(), Some("c1".into()))
+        );
+        assert!(resolve_prompt_args(Some("referee".into()), &s(&[])).is_err());
+        assert!(resolve_prompt_args(Some("referee".into()), &s(&["main", "c1", "x"])).is_err());
+
+        assert_eq!(
+            resolve_prompt_args(None, &s(&["scout", "main"])).unwrap(),
+            ("scout".into(), "main".into(), None)
+        );
+        assert_eq!(
+            resolve_prompt_args(None, &s(&["scout", "main", "c1"])).unwrap(),
+            ("scout".into(), "main".into(), Some("c1".into()))
+        );
+        assert!(resolve_prompt_args(None, &s(&[])).is_err());
+        assert!(resolve_prompt_args(None, &s(&["scout"])).is_err());
+        assert!(resolve_prompt_args(None, &s(&["scout", "main", "c1", "x"])).is_err());
+    }
+
+    #[test]
+    fn validate_thread_filter_and_resolve_for_card_arg_cover_conflicts_and_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_thread(dir.path(), "t2", "T2", "Q2?", VerificationMode::Hybrid).unwrap();
+        create_card_with_seed(
+            dir.path(),
+            "t1",
+            "Unique card",
+            CardKind::Claim,
+            Some("unique"),
+            None,
+            None,
+        )
+        .unwrap();
+        create_card_with_seed(
+            dir.path(),
+            "t1",
+            "Shared card",
+            CardKind::Claim,
+            Some("shared"),
+            None,
+            None,
+        )
+        .unwrap();
+        create_card_with_seed(
+            dir.path(),
+            "t2",
+            "Shared card two",
+            CardKind::Claim,
+            Some("shared"),
+            None,
+            None,
+        )
+        .unwrap();
+        let ws = Workspace::load(dir.path()).unwrap();
+
+        assert!(validate_thread_filter(&ws, None).is_ok());
+        assert!(validate_thread_filter(&ws, Some("t1")).is_ok());
+        assert!(validate_thread_filter(&ws, Some("missing")).is_err());
+
+        // Qualified thread/card with conflict enforcement on vs off.
+        assert_eq!(
+            resolve_for_card_arg(&ws, Some("t1"), "t1/unique", true).unwrap(),
+            CardKey::new("t1", "unique")
+        );
+        let conflict = resolve_for_card_arg(&ws, Some("t2"), "t1/unique", true).unwrap_err();
+        assert!(conflict.to_string().contains("conflicting `--thread t2`"));
+        assert_eq!(
+            resolve_for_card_arg(&ws, Some("t2"), "t1/unique", false).unwrap(),
+            CardKey::new("t1", "unique")
+        );
+
+        // Missing thread / card errors.
+        assert!(
+            resolve_for_card_arg(&ws, None, "nope/unique", true)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown card `nope/unique`")
+        );
+        assert!(
+            resolve_for_card_arg(&ws, None, "nope/unique", false)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown thread `nope`")
+        );
+        assert!(resolve_for_card_arg(&ws, None, "t1/nope", true).is_err());
+
+        // Bare card with explicit thread filter.
+        assert_eq!(
+            resolve_for_card_arg(&ws, Some("t2"), "shared", true).unwrap(),
+            CardKey::new("t2", "shared")
+        );
+        assert!(resolve_for_card_arg(&ws, Some("t2"), "unique", true).is_err());
+
+        // Bare card across workspace: unique resolves, missing errors, duplicate reports ambiguity.
+        assert_eq!(
+            resolve_for_card_arg(&ws, None, "unique", true).unwrap(),
+            CardKey::new("t1", "unique")
+        );
+        assert!(resolve_for_card_arg(&ws, None, "missing", true).is_err());
+        let ambig = resolve_for_card_arg(&ws, None, "shared", true).unwrap_err();
+        let msg = ambig.to_string();
+        assert!(msg.contains("ambiguous card `shared`"));
+        assert!(msg.contains("t1/shared") && msg.contains("t2/shared"));
+    }
 }

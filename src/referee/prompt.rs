@@ -5,15 +5,14 @@ use super::{
 };
 use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
 use crate::merkle::{
-    CardKey, ThreadEvaluation, WorkspaceEvaluation, compute_next_frontier,
-    current_check_file_hashes, evaluate_workspace, parse_card_ref,
+    CardKey, ThreadEvaluation, WorkspaceEvaluation, current_check_file_hashes, evaluate_workspace,
+    parse_card_ref,
 };
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{ThreadData, Workspace, normalize_repo_rel_path, safe_join};
 use anyhow::{Result, anyhow, bail};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::{collections::BTreeMap, collections::BTreeSet, fs};
 
 /// Build a neutral, verdict-free `CHECK_MODIFIED` section for blind referees decoupled from
 /// `referee_current`: compares current bound check hashes against the latest non-precheck
@@ -390,7 +389,8 @@ fn render_frontier_and_dead_ends(ctx: &PromptCtx<'_>, claim_id: Option<&str>, ou
         ctx.role,
         PromptRole::Referee | PromptRole::Fix | PromptRole::Context
     ) {
-        let frontier = compute_next_frontier(ctx.ws, ctx.ws_eval, Some(thread_slug));
+        let frontier =
+            crate::frontier::compute_next_frontier(ctx.ws, ctx.ws_eval, Some(thread_slug));
         let target_in_frontier = claim_id.is_none_or(|cid| {
             frontier
                 .iter()

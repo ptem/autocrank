@@ -1,8 +1,8 @@
 use super::shell::{AccessMode, PageChrome, page_shell, render_status_chip};
+use crate::frontier::source_citation_blast_radius;
 use crate::graph::excerpt_status_glyph;
 use crate::library::{MAX_TRANSCRIPT_BYTES, SearchReport, excerpt_canonical_url, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_in_workspace};
-use crate::merkle::source_citation_blast_radius;
 use crate::model::{ExcerptFrontmatter, LibrarySource};
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use std::collections::BTreeMap;
@@ -527,19 +527,6 @@ fn render_library_excerpt_meta_strip(
                 let (s, e) = crate::library::parse_source_ref(raw);
                 s == sid && e == Some(ex_slug)
             });
-            if cites_direct {
-                if cdoc.frontmatter.lifecycle == crate::model::Lifecycle::Active
-                    && cdoc.frontmatter.kind != crate::model::CardKind::DeadEnd
-                {
-                    direct_active_citers += 1;
-                }
-                used_by_links.push(format!(
-                    r#"<a class="chip-hairline" href="/t/{t}/c/{c}" title="{title}">{t}/{c}</a>"#,
-                    t = escape_html(t_slug),
-                    c = escape_html(c_id),
-                    title = escape_html(&cdoc.frontmatter.title),
-                ));
-            }
             let audits_direct = cdoc.frontmatter.lifecycle == crate::model::Lifecycle::Active
                 && cdoc
                     .frontmatter
@@ -549,13 +536,25 @@ fn render_library_excerpt_meta_strip(
                         let (s, e) = crate::library::parse_source_ref(raw);
                         s == sid && e == Some(ex_slug)
                     });
-            if audits_direct {
-                audited_by_links.push(format!(
-                    r#"<a class="chip-hairline" href="/t/{t}/c/{c}" title="{title}">{t}/{c}</a>"#,
+            if cites_direct || audits_direct {
+                let chip = format!(
+                    r#"<a class="chip-hairline" href="{href}" title="{title}">{t}/{c}</a>"#,
+                    href = escape_html(&crate::web::urls::card_url(t_slug, c_id)),
                     t = escape_html(t_slug),
                     c = escape_html(c_id),
                     title = escape_html(&cdoc.frontmatter.title),
-                ));
+                );
+                if cites_direct {
+                    if cdoc.frontmatter.lifecycle == crate::model::Lifecycle::Active
+                        && cdoc.frontmatter.kind != crate::model::CardKind::DeadEnd
+                    {
+                        direct_active_citers += 1;
+                    }
+                    used_by_links.push(chip.clone());
+                }
+                if audits_direct {
+                    audited_by_links.push(chip);
+                }
             }
         }
     }

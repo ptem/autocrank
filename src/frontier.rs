@@ -930,3 +930,255 @@ pub fn compute_signoff_queue_for(
     });
     items
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::evaluate_workspace;
+    use crate::workspace::{create_card, create_thread, init_workspace};
+    use chrono::Utc;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn next_frontier_orders_bottom_up_by_priority_and_unblocks_count() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+        // leaf-big unblocks mid -> top (2 downstream)
+        // leaf-small unblocks nothing (0 downstream)
+        create_card(dir.path(), "t1", "leaf-big", "Big Leaf", CardKind::Claim).unwrap();
+        create_card(
+            dir.path(),
+            "t1",
+            "leaf-small",
+            "Small Leaf",
+            CardKind::Claim,
+        )
+        .unwrap();
+        create_card(dir.path(), "t1", "mid", "Mid Lemma", CardKind::Claim).unwrap();
+        create_card(dir.path(), "t1", "top", "Top Theorem", CardKind::Claim).unwrap();
+
+        let mid_p = dir.path().join("threads/t1/cards/mid.md");
+        fs::write(
+            &mid_p,
+            fs::read_to_string(&mid_p)
+                .unwrap()
+                .replace("deps = []", "deps = [\"leaf-big\"]"),
+        )
+        .unwrap();
+        let top_p = dir.path().join("threads/t1/cards/top.md");
+        fs::write(
+            &top_p,
+            fs::read_to_string(&top_p)
+                .unwrap()
+                .replace("deps = []", "deps = [\"mid\"]"),
+        )
+        .unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let ev = evaluate_workspace(&ws);
+        let f = compute_next_frontier(&ws, &ev, Some("t1"));
+        // Only the two leaves should appear; mid and top are blocked!
+        assert_eq!(f.len(), 2);
+        // leaf-big comes first because unblocks_count = 2 > 0!
+        assert_eq!(f[0].card, "leaf-big");
+        assert_eq!(f[0].unblocks_count, 2);
+        assert_eq!(f[1].card, "leaf-small");
+        assert_eq!(f[1].unblocks_count, 0);
+    }
+
+    #[test]
+    fn cone_frontier_high_inheritance_in_cone_unblocks_and_citation_blast_radius() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "cone-prio", "t1", VerificationMode::Informal).unwrap();
+        create_thread(
+            root,
+            "t2",
+            "Thread Two",
+            "Cone goal",
+            VerificationMode::Informal,
+        )
+        .unwrap();
+
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("serre"),
+                kind: SourceKind::Book,
+                citation: "J.-P. Serre, FAC (1955)",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_meta(
+            root,
+            "serre",
+            "Thm 1",
+            crate::library::CreateExcerptOpts {
+                locator: Some("§1"),
+                body: Some("Serre statement."),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("threads/t1/cards/root-a.md"),
+            "+++\ntitle = \"Root A\"\nsources = [\"serre#thm-1\"]\n+++\n\n## Statement\n\nRoot A.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/mid-a.md"),
+            "+++\ntitle = \"Mid A\"\ndeps = [\"root-a\"]\n+++\n\n## Statement\n\nMid A.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/root-b.md"),
+            "+++\ntitle = \"Root B\"\n+++\n\n## Statement\n\nRoot B.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/mid-b1.md"),
+            "+++\ntitle = \"Mid B1\"\ndeps = [\"root-b\"]\n+++\n\n## Statement\n\nMid B1.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/mid-b2.md"),
+            "+++\ntitle = \"Mid B2\"\ndeps = [\"root-b\"]\n+++\n\n## Statement\n\nMid B2.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/cards/goal.md"),
+            "+++\ntitle = \"Main Goal\"\npriority = \"high\"\ndeps = [\"t1/mid-a\", \"t1/mid-b1\", \"t1/mid-b2\"]\n+++\n\n## Statement\n\nGoal.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/cards/side1.md"),
+            "+++\ntitle = \"Side 1\"\ndeps = [\"t1/root-a\"]\n+++\n\n## Statement\n\nSide 1.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/cards/side2.md"),
+            "+++\ntitle = \"Side 2\"\ndeps = [\"t1/root-a\"]\n+++\n\n## Statement\n\nSide 2.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/cards/off-cone.md"),
+            "+++\ntitle = \"Off Cone\"\npriority = \"high\"\nsources = [\"serre#thm-1\"]\n+++\n\n## Statement\n\nOff cone.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/low-leaf.md"),
+            "+++\ntitle = \"Low Leaf\"\npriority = \"low\"\n+++\n\n## Statement\n\nLow leaf.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/normal-parent.md"),
+            "+++\ntitle = \"Normal Parent\"\ndeps = [\"low-leaf\"]\n+++\n\n## Statement\n\nParent.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        let ws_frontier = compute_next_frontier(&ws, &eval, None);
+        let root_a_ws = ws_frontier.iter().find(|f| f.card == "root-a").unwrap();
+        let root_b_ws = ws_frontier.iter().find(|f| f.card == "root-b").unwrap();
+        let low_ws = ws_frontier.iter().find(|f| f.card == "low-leaf").unwrap();
+        assert_eq!(root_a_ws.priority, CardPriority::High);
+        assert_eq!(root_b_ws.priority, CardPriority::High);
+        assert_eq!(root_a_ws.unblocks_count, 4);
+        assert_eq!(root_b_ws.unblocks_count, 3);
+        assert_eq!(
+            low_ws.priority,
+            CardPriority::Low,
+            "Normal dependent must not erase explicit Low priority"
+        );
+        let pos_a_ws = ws_frontier.iter().position(|f| f.card == "root-a").unwrap();
+        let pos_b_ws = ws_frontier.iter().position(|f| f.card == "root-b").unwrap();
+        let pos_low_ws = ws_frontier
+            .iter()
+            .position(|f| f.card == "low-leaf")
+            .unwrap();
+        assert!(pos_a_ws < pos_b_ws && pos_b_ws < pos_low_ws);
+
+        let target = CardKey::new("t2", "goal");
+        let cone_frontier = compute_next_frontier_for(&ws, &eval, Some("t2"), Some(&target));
+        let cone_ids: Vec<&str> = cone_frontier.iter().map(|f| f.card.as_str()).collect();
+        assert_eq!(cone_ids, vec!["root-b", "root-a"]);
+        assert_eq!(cone_frontier[0].unblocks_count, 3);
+        assert_eq!(cone_frontier[1].unblocks_count, 2);
+
+        let cone_signoff = compute_signoff_queue_for(&ws, &eval, Some("t2"), Some(&target));
+        assert!(cone_signoff.iter().any(|s| s.card == "root-a"));
+        assert!(!cone_signoff.iter().any(|s| s.card == "off-cone"));
+
+        let (direct, total, has_receipts) = source_citation_blast_radius(&ws, "serre");
+        assert_eq!((direct, total, has_receipts), (2, 6, false));
+
+        fs::write(
+            root.join("threads/t1/cards/dead-hi.md"),
+            "+++\ntitle = \"Dead High\"\nkind = \"dead_end\"\npriority = \"high\"\ndeps = [\"low-leaf\"]\n+++\n\n## Approach\n\nTried.\n\n## Obstruction\n\nFailed.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/parked-citer.md"),
+            "+++\ntitle = \"Parked Citer\"\nlifecycle = \"parked\"\nsources = [\"serre#thm-1\"]\n+++\n\n## Statement\n\nParked.\n\n## Proof\n\nParked.\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let ev_p = EvidenceFile {
+            referee: Some(RefereeRecord {
+                claim_hash: "H".into(),
+                verdict: RefereeVerdict::Pass,
+                reviewer: "r".into(),
+                driver: Some("d".into()),
+                model: None,
+                model_family: None,
+                effort: None,
+                recorded_at: Utc::now(),
+                notes: "ok".into(),
+                check_file_hashes: BTreeMap::new(),
+                unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
+            }),
+            ..Default::default()
+        };
+        ws2.save_evidence("t1", "parked-citer", &ev_p).unwrap();
+
+        let ws3 = Workspace::load(root).unwrap();
+        let eval3 = evaluate_workspace(&ws3);
+        let ws3_frontier = compute_next_frontier(&ws3, &eval3, None);
+        let low3 = ws3_frontier.iter().find(|f| f.card == "low-leaf").unwrap();
+        assert_eq!(
+            low3.priority,
+            CardPriority::Low,
+            "DeadEnd with high priority must not boost upstream leaf"
+        );
+        assert_eq!(
+            low3.unblocks_count, 1,
+            "DeadEnd must not inflate unblocks_count"
+        );
+        let dead_cone =
+            compute_next_frontier_for(&ws3, &eval3, None, Some(&CardKey::new("t1", "dead-hi")));
+        assert!(
+            dead_cone.is_empty(),
+            "next --for <dead_end> must return empty cone"
+        );
+        let (dir_p, tot_p, has_rec_p) = source_citation_blast_radius(&ws3, "serre");
+        assert_eq!(
+            (dir_p, tot_p, has_rec_p),
+            (3, 7, true),
+            "parked citer with receipt must count in source_citation_blast_radius"
+        );
+    }
+}

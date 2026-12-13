@@ -9,10 +9,10 @@ use crate::referee::{
     record_manual_referee_pass_with_subchecks,
 };
 use crate::runners::run_bound_check_with_lock;
-use crate::web::{
-    ActiveJobInfo, AppState, append_job_line, form_error_response, load_ws, next_job_id,
-    register_job, require_thread, snapshot_active_referee_details, snapshot_active_referees,
-    try_claim_active_job, verify_mutation,
+use crate::web::http::{form_error_response, load_ws, require_thread, verify_mutation};
+use crate::web::state::{
+    ActiveJobInfo, AppState, append_job_line, next_job_id, percent_encode_query, register_job,
+    snapshot_active_referee_details, snapshot_active_referees, try_claim_active_job,
 };
 use crate::workspace::{Workspace, is_valid_slug};
 use axum::{
@@ -423,7 +423,7 @@ pub async fn run_fidelity_handler(
         match parse_web_fidelity_target(Some(&form.mode), Some(&form.against), false) {
             Ok(v) => v,
             Err(msg) => {
-                let encoded = crate::web::percent_encode_query(&msg);
+                let encoded = percent_encode_query(&msg);
                 return Redirect::to(&format!("/t/{thread}/c/{claim}?err={encoded}"))
                     .into_response();
             }

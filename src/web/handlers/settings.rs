@@ -5,11 +5,9 @@ use crate::settings::{
     normalize_hex_color, normalize_theme, parse_command_vec, remove_driver_in_scope,
     save_local_settings, save_project_config, save_thread_config, upsert_driver_in_scope,
 };
+use crate::web::http::{load_ws, require_default_thread, require_thread, verify_mutation};
+use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views;
-use crate::web::{
-    AppState, load_ws, percent_encode_query, require_default_thread, require_thread,
-    verify_mutation,
-};
 use axum::{
     Form,
     extract::{Query, State},

@@ -474,10 +474,105 @@ fn protect_math_and_wikilinks(
     out
 }
 
+pub(crate) fn note_file_slug(note_slug: &str) -> String {
+    note_slug.replace(['/', '\\'], "__")
+}
+
+fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
+    if !raw_url.starts_with('/') || raw_url.starts_with("//") {
+        return None;
+    }
+    let (before_frag, frag) = match raw_url.split_once('#') {
+        Some((a, b)) => (a, format!("#{b}")),
+        None => (raw_url, String::new()),
+    };
+    let (path, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_frag, None),
+    };
+
+    if path.starts_with("/assets/") || path == "/favicon.svg" || path == "/apple-touch-icon.png" {
+        return Some(format!("{prefix}{}{frag}", &path[1..]));
+    }
+    if path
+        .strip_prefix("/t/")
+        .and_then(|r| r.split_once('/'))
+        .is_some_and(|(_, rest)| rest.starts_with("pdf/"))
+    {
+        return Some(format!("{prefix}{}{frag}", &path[1..]));
+    }
+    if let Some(sid) = path.strip_prefix("/library/pdf/") {
+        return Some(format!("{prefix}library/pdf/{sid}.pdf{frag}"));
+    }
+    if path.starts_with("/t/") && path.ends_with("/notes") {
+        if let Some(q) = query {
+            for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                if k == "file" && !v.is_empty() {
+                    let ns = note_file_slug(&v);
+                    return Some(format!("{prefix}{}/{ns}/index.html{frag}", &path[1..]));
+                }
+            }
+        }
+        return Some(format!("{prefix}{}/index.html{frag}", &path[1..]));
+    }
+    if path == "/" {
+        return Some(format!("{prefix}index.html{frag}"));
+    }
+    let trimmed = path.trim_matches('/');
+    Some(format!("{prefix}{trimmed}/index.html{frag}"))
+}
+
+/// Rewrite root-absolute `/...` links and the topbar thread selector into relative paths.
+pub fn rewrite_html_links(html: &str, depth: usize) -> String {
+    let prefix = "../".repeat(depth);
+    let step1 = html.replace(
+        r#"data-static-prefix="""#,
+        &format!(r#"data-static-prefix="{prefix}""#),
+    );
+
+    let mut out = String::with_capacity(step1.len() + 256);
+    let bytes = step1.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let matched = if step1[i..].starts_with("href=\"/") {
+            Some("href=\"")
+        } else if step1[i..].starts_with("src=\"/") {
+            Some("src=\"")
+        } else if step1[i..].starts_with("data-pdf-src=\"/") {
+            Some("data-pdf-src=\"")
+        } else {
+            None
+        };
+
+        if let Some(attr) = matched {
+            let val_start = i + attr.len();
+            if let Some(rel_end) = step1[val_start..].find('"') {
+                let val_end = val_start + rel_end;
+                let raw_url = &step1[val_start..val_end];
+                out.push_str(attr);
+                if let Some(mapped) = map_static_url(raw_url, &prefix) {
+                    out.push_str(&mapped);
+                } else {
+                    out.push_str(raw_url);
+                }
+                out.push('"');
+                i = val_end + 1;
+                continue;
+            }
+        }
+
+        let Some(ch) = step1[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::katex_lint::lint_katex_math_expr;
     use crate::library::{add_local_pdf, create_excerpt_with_body};
     use crate::model::{CardKind, ExcerptStatus, VerificationMode};
     use crate::workspace::{create_card, create_thread, init_workspace};
@@ -558,114 +653,29 @@ mod tests {
     }
 
     #[test]
-    fn katex_linter_matches_katex_0_16_11_valid_and_invalid_matrix() {
-        // 1. Valid KaTeX expressions must yield ZERO warnings
-        let valid_md = r#"
-Valid primes and scripts: $a'^2$, $a''^2$, $a'_1$, $a_1'$, $a_1'^2$, $a^2_3$, $a_3^2$, $f'(x)^2$, $x^\mathbb{R}_0$, $a^2 {b}^3$.
-Valid spacing before script: $\ ^2$, $\enspace^2$, $~^2$, $\,{}^2$.
-Valid escaped braces & delimiters: $\{a, b\}$, $\left\{ x \right\}$, $\left. \frac{a}{b} \right|_0$, $\leftarrow$, $\rightarrow$.
-Valid nested math inside text: $\text{if $x^2 > 0$, don't stop}$, $\href{https://example.com/a_b_c}{link}$.
-Valid inline aligned: $\begin{aligned}a &= b\end{aligned}$ and $\begin{gathered}a \\ b\end{gathered}$.
-Valid display environments:
-$$\begin{align} a &= b \end{align}$$
-\[\begin{split} a &= b \end{split}\]
-$$\begin{CD} A @>f>> B \end{CD}$$
-Backslash parity before closing dollar: $\text{line}\\$ and literal \$100.
-Plain currency and shell vars: costs $100 and $200, range $100-$200, env $HOME and $MY_VAR.
-
-~~~~latex
-$$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
-~~~~
-
-   ```
-   $a^b^c$
-   ```
-"#;
-        let w_valid = lint_katex_markdown(valid_md);
-        assert!(
-            w_valid.is_empty(),
-            "valid KaTeX markdown produced unexpected warnings: {w_valid:?}"
+    fn map_static_url_handles_pdf_named_thread_and_protocol_relative_urls() {
+        assert_eq!(
+            map_static_url("/t/pdf/c/c1", "../../"),
+            Some("../../t/pdf/c/c1/index.html".into())
         );
-
-        // 2. Invalid KaTeX expressions must be caught with exact codes
-        for (expr, disp, expected_code) in [
-            ("a^2'", false, "double_superscript"),
-            ("a'_1^2", false, "double_superscript"),
-            ("a^2_3^4", false, "double_superscript"),
-            ("a^\\prime^2", false, "double_superscript"),
-            ("a^b^c", false, "double_superscript"),
-            ("a_1^2_3", false, "double_subscript"),
-            ("a_b_c", false, "double_subscript"),
-            ("\\,^2", false, "script_after_spacing"),
-            ("\\!_1", false, "script_after_spacing"),
-            ("\\hspace{1em}^2", false, "script_after_spacing"),
-            ("\\hspace*{1em}_1", false, "script_after_spacing"),
-            ("\\relax^2", false, "script_after_spacing"),
-            (
-                "\\begin{tikzcd}A \\rar & B\\end{tikzcd}",
-                true,
-                "unsupported_katex_env",
-            ),
-            (
-                "\\begin{align}a&=b\\end{align}",
-                false,
-                "display_only_env_inline",
-            ),
-            (
-                "\\begin{split}a&=b\\end{split}",
-                false,
-                "display_only_env_inline",
-            ),
-            (
-                "\\begin{CD}A @>f>> B\\end{CD}",
-                false,
-                "display_only_env_inline",
-            ),
-            ("\\begin{pmatrix}a\\end{bmatrix}", true, "mismatched_env"),
-            ("\\left( x", false, "unmatched_left_right"),
-            ("{\\left( x }\\right)", false, "unmatched_left_right"),
-            ("{a + b", false, "unbalanced_braces"),
-            ("a + b}", false, "unbalanced_braces"),
-        ] {
-            let ws = lint_katex_math_expr(expr, disp, 1);
-            assert!(
-                ws.iter().any(|w| w.code == expected_code),
-                "expected `{expected_code}` for `{expr}` (display={disp}), got {ws:?}"
-            );
-        }
-
-        // 3. Unclosed display math and card frontmatter line-offset accuracy
-        let card_raw = "+++\ntitle = \"Test\"\n+++\n\n## Statement\n\nBad: $\\,^2$\n\n$$x + 1\n";
-        let cw = lint_card_markdown_file(card_raw);
-        assert!(
-            cw.iter()
-                .any(|w| w.code == "script_after_spacing" && w.line == 7),
-            "expected line 7 for spacing error in card, got {cw:?}"
+        assert_eq!(
+            map_static_url("/t/pdf/graph", "../../"),
+            Some("../../t/pdf/graph/index.html".into())
         );
-        assert!(
-            cw.iter()
-                .any(|w| w.code == "unclosed_math_delimiter" && w.line == 9),
-            "expected line 9 for unclosed $$, got {cw:?}"
+        assert_eq!(
+            map_static_url("/t/pdf/pdf/notes/paper.pdf#page=4", "../../"),
+            Some("../../t/pdf/pdf/notes/paper.pdf#page=4".into())
         );
+        assert_eq!(map_static_url("//cdn.example.com/app.js", "../"), None);
     }
 
     #[test]
-    fn unicode_math_and_non_ascii_verb_never_panic() {
+    fn unicode_math_and_non_ascii_verb_render_without_panicking() {
         let md = "Inline $α$, display $$x ∈ X$$, arrow $$A → B$$, and \\(\\verb§αβ§ + x\\).";
         let html = render_markdown_with_math(md);
         assert!(html.contains("$α$"));
         assert!(html.contains("$$x ∈ X$$"));
         assert!(html.contains("$$A → B$$"));
-        let warnings = lint_katex_markdown(md);
-        assert!(
-            warnings.is_empty(),
-            "unexpected KaTeX warnings: {warnings:?}"
-        );
-        let verb_warnings = lint_katex_math_expr("\\verb§α+β§ + x", false, 1);
-        assert!(
-            verb_warnings.is_empty(),
-            "unexpected \\verb warnings: {verb_warnings:?}"
-        );
     }
 
     #[test]
@@ -727,108 +737,13 @@ $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
     }
 
     #[test]
-    fn lint_card_frontmatter_conventions_math_branches_and_wikilink_edge_cases() {
-        // 1. Frontmatter variants: `---`, trailing spaces on `+++`, and empty `+++\n+++`.
-        let dash_card = "---\ntitle = \"Dash\"\n---\n\nBad: $a^b^c$\n";
-        let w_dash = lint_card_markdown_file(dash_card);
-        assert!(
-            w_dash
-                .iter()
-                .any(|w| w.code == "double_superscript" && w.line == 5),
-            "expected line 5 for --- card, got {w_dash:?}"
-        );
-
-        let ws_card = "\u{feff}+++   \ntitle = \"Spaces\"\n+++  \n\nBad: $a_b_c$\n";
-        let w_ws = lint_card_markdown_file(ws_card);
-        assert!(
-            w_ws.iter()
-                .any(|w| w.code == "double_subscript" && w.line == 5),
-            "expected line 5 for trailing-space +++ card, got {w_ws:?}"
-        );
-
-        let empty_fm = "+++\n+++\nBad: $\\,^2$\n";
-        let w_empty = lint_card_markdown_file(empty_fm);
-        assert!(
-            w_empty
-                .iter()
-                .any(|w| w.code == "script_after_spacing" && w.line == 3),
-            "expected line 3 for empty frontmatter card, got {w_empty:?}"
-        );
-
-        // 2. lint_katex_conventions covers symbol, definition, macro name, and macro expansion.
-        let mut conv = crate::model::ConventionsFile::default();
-        conv.symbols.insert(
-            "bad_all".into(),
-            crate::model::Convention {
-                symbol: "$a^b^c$".into(),
-                definition: "See $\\,^2$".into(),
-                source_notation: None,
-                katex_macro: Some(("noSlash".into(), "x_1_2".into())),
-            },
-        );
-        let cw = lint_katex_conventions(&conv);
-        assert!(cw.iter().any(|m| m.contains("symbol:")), "{cw:?}");
-        assert!(cw.iter().any(|m| m.contains("definition:")), "{cw:?}");
-        assert!(
-            cw.iter().any(|m| m.contains("must start with `\\`")),
-            "{cw:?}"
-        );
-        assert!(cw.iter().any(|m| m.contains("expansion:")), "{cw:?}");
-
-        // 3. Previously uncovered lint_math_slice and unclosed delimiter branches.
-        for (expr, disp, expected) in [
-            ("x^", false, "missing_script_arg"),
-            ("{\\left}", false, "unmatched_left_right"),
-            ("\\left( x \\right", false, "unmatched_left_right"),
-            ("x \\right)", false, "unmatched_left_right"),
-            ("\\end{pmatrix}", true, "mismatched_env"),
-            ("\\begin{pmatrix} a", true, "mismatched_env"),
-            ("\\text{bad $a^b^c$ here}", false, "double_superscript"),
-        ] {
-            let ws = lint_katex_math_expr(expr, disp, 1);
-            assert!(
-                ws.iter().any(|w| w.code == expected),
-                "expected `{expected}` for `{expr}`, got {ws:?}"
-            );
-        }
-        assert!(lint_katex_math_expr("\\verb|$a^b^c$| + x", false, 1).is_empty());
-        assert!(
-            lint_katex_math_expr(r"x^\href{https://example.com/a_b_c}{hi}", false, 1).is_empty(),
-            "URL arg of \\href in script must not trigger double_subscript"
-        );
-        assert!(
-            lint_katex_math_expr(r"x^\textcolor{dark_red_1}{a_1}", false, 1).is_empty(),
-            "color arg of \\textcolor in script must not trigger double_subscript"
-        );
-        assert!(
-            lint_katex_math_expr(r"x^\colorbox{light_yellow_1}{a_b_c}", false, 1).is_empty(),
-            "color and text args of \\colorbox in script must not trigger math warnings"
-        );
-        assert!(
-            lint_katex_math_expr(r"x^\href{https://example.com/a_b_c}{bad $y_1_2$}", false, 1)
-                .iter()
-                .any(|w| w.code == "double_subscript"),
-            "nested math inside \\href label in script must still be linted"
-        );
-        assert!(
-            lint_katex_math_expr(r"x^\textcolor{red}{y_1_2}", false, 1)
-                .iter()
-                .any(|w| w.code == "double_subscript"),
-            "math arg of \\textcolor in script must still be linted"
-        );
+    fn markdown_literal_sentinel_and_wikilink_edge_cases() {
         let literal_sentinel_html =
             render_markdown_with_math("Keep AUTOCRANKMATHSLOT0END and $x^2$ intact.");
         assert!(literal_sentinel_html.contains("AUTOCRANKMATHSLOT0END"));
         assert!(literal_sentinel_html.contains("$x^2$"));
-        for unclosed in ["\\[x + 1", "\\(x + 1", "foo $\\alpha + x^2"] {
-            let ws = lint_katex_markdown(unclosed);
-            assert!(
-                ws.iter().any(|w| w.code == "unclosed_math_delimiter"),
-                "expected unclosed_math_delimiter for `{unclosed}`, got {ws:?}"
-            );
-        }
 
-        // 4. resolve_wikilink_html edge cases (local source, broken refs, escaped, fenced, empty label).
+        // resolve_wikilink_html edge cases (local source, broken refs, escaped, fenced, empty label).
         let dir = tempdir().unwrap();
         let root = dir.path();
         init_workspace(root, "wiki-edge", "t1", VerificationMode::Informal).unwrap();

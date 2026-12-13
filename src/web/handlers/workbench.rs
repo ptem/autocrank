@@ -1,18 +1,21 @@
-use super::FlashQuery;
 use crate::drivers::load_drivers;
+use crate::frontier::compute_next_frontier;
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
-use crate::merkle::{compute_next_frontier, evaluate_workspace, sha256_bytes};
+use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::model::*;
 use crate::referee::{
     FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt, is_read_only_safe_git_ref,
 };
-use crate::web::views;
-use crate::web::{
-    AppState, form_error_response, html_partial_vary, is_job_running, is_partial_request,
-    json_partial_vary, load_ws, load_ws_api, merge_conflict_api_response, require_default_thread,
-    require_thread, save_err_response, save_ok_response, snapshot_active_referee_details,
-    snapshot_active_referees, verify_mutation, wants_html,
+use crate::web::http::{
+    FlashQuery, form_error_response, html_partial_vary, is_partial_request, json_partial_vary,
+    load_ws, load_ws_api, merge_conflict_api_response, require_default_thread, require_thread,
+    save_err_response, save_ok_response, verify_mutation, wants_html,
 };
+use crate::web::state::{
+    AppState, is_job_running, percent_encode_query, snapshot_active_referee_details,
+    snapshot_active_referees,
+};
+use crate::web::{urls, views};
 use crate::workspace::{
     CardLinkField, DeadEndCardSpec, Workspace, create_card_with_seed, create_dead_end_card,
     create_thread, is_valid_slug, lock_card_statement, set_card_kind, set_claim_lifecycle,
@@ -25,8 +28,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
-use std::fs;
-use std::sync::Arc;
+use std::{fs, sync::Arc};
 
 pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
@@ -584,16 +586,18 @@ pub async fn lock_statement_handler(
             .into_response()
     })?;
     match res {
-        Ok(Some(_)) => Ok(
-            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20locked")).into_response(),
-        ),
-        Ok(None) => Ok(
-            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20unlocked"))
-                .into_response(),
-        ),
+        Ok(opt) => {
+            let msg = if opt.is_some() {
+                "Statement locked"
+            } else {
+                "Statement unlocked"
+            };
+            let url = urls::card_url_with_query(&thread, &claim, "msg", msg);
+            Ok(Redirect::to(&url).into_response())
+        }
         Err(e) => Err(form_error_response(
             &headers,
-            &format!("/t/{thread}/c/{claim}"),
+            &urls::card_url(&thread, &claim),
             StatusCode::BAD_REQUEST,
             e.to_string(),
         )),
@@ -659,10 +663,7 @@ pub async fn set_priority_handler(
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
     let Some(prio) = CardPriority::parse(&form.priority) else {
-        let err_enc = crate::web::percent_encode_query(&format!(
-            "Invalid priority `{}`",
-            form.priority.trim()
-        ));
+        let err_enc = percent_encode_query(&format!("Invalid priority `{}`", form.priority.trim()));
         return Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response();
     };
     match set_claim_priority(&state.root, &thread, &claim, prio) {
@@ -670,7 +671,7 @@ pub async fn set_priority_handler(
             Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Priority%20updated")).into_response()
         }
         Err(e) => {
-            let err_enc = crate::web::percent_encode_query(&e.to_string());
+            let err_enc = percent_encode_query(&e.to_string());
             Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response()
         }
     }
@@ -697,8 +698,7 @@ pub async fn set_card_kind_handler(
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
     let Some(new_kind) = CardKind::parse(&form.kind) else {
-        let err_enc =
-            crate::web::percent_encode_query(&format!("Invalid card kind `{}`", form.kind.trim()));
+        let err_enc = percent_encode_query(&format!("Invalid card kind `{}`", form.kind.trim()));
         return Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response();
     };
     let force = form
@@ -725,11 +725,11 @@ pub async fn set_card_kind_handler(
                     ));
                 }
             }
-            let msg_enc = crate::web::percent_encode_query(&msg);
+            let msg_enc = percent_encode_query(&msg);
             Redirect::to(&format!("/t/{thread}/c/{claim}?msg={msg_enc}")).into_response()
         }
         Err(e) => {
-            let err_enc = crate::web::percent_encode_query(&e.to_string());
+            let err_enc = percent_encode_query(&e.to_string());
             Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response()
         }
     }
@@ -792,7 +792,7 @@ pub async fn new_claim_handler(
         Err(e) => {
             if let Some(sn) = src_note {
                 let err_clipped: String = e.to_string().chars().take(280).collect();
-                let err_enc = crate::web::percent_encode_query(&err_clipped);
+                let err_enc = percent_encode_query(&err_clipped);
                 let safe_note = !sn.contains('/')
                     && !sn.contains('\\')
                     && !sn.contains("..")
@@ -801,7 +801,7 @@ pub async fn new_claim_handler(
                 let url = if safe_note {
                     format!(
                         "/t/{thread}/notes?file={}&err={err_enc}",
-                        crate::web::percent_encode_query(sn)
+                        percent_encode_query(sn)
                     )
                 } else {
                     format!("/t/{thread}/notes?err={err_enc}")

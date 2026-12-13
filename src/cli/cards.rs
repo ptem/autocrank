@@ -1,0 +1,827 @@
+use crate::cli::{ModeArg, resolve_root};
+use crate::library::{backfill_excerpt_receipts, check_human_only_gate};
+use crate::merkle::{compute_card_statement_hash, evaluate_workspace, restamp_legacy_receipts};
+use crate::model::{CardKind, CardPriority, Lifecycle, RouteEntry, RouteStatus, VerificationMode};
+use crate::workspace::{
+    CardLinkField, DeadEndCardSpec, FromExcerptOptions, InitOptions, Workspace, add_convention,
+    add_route, add_shared_convention, create_card_from_excerpt, create_card_from_title,
+    create_dead_end_card, create_thread, find_executable, init_workspace_with_options,
+    is_valid_slug, lock_card_statement, migrate_routes, parse_claim_file, set_card_kind,
+    set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in, update_claim_link,
+    update_route,
+};
+use anyhow::{Result, anyhow, bail};
+use clap::Subcommand;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+#[derive(Subcommand)]
+pub(crate) enum RouteAction {
+    /// List active, parked, dead-end, and succeeded routes for a thread
+    List { thread: String },
+    /// Add a new route or dead end to `threads/<thread>/routes.toml`
+    Add {
+        thread: String,
+        title: String,
+        #[arg(long)]
+        slug: Option<String>,
+        /// active | parked | dead_end | succeeded
+        #[arg(long, default_value = "active")]
+        status: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long, default_value = "")]
+        obstacle: String,
+        #[arg(long, default_value = "")]
+        revisit_when: String,
+        /// Related claim slug(s) in this thread (repeatable)
+        #[arg(long = "claim")]
+        claims: Vec<String>,
+    },
+    /// Update status, obstacle, or revisit condition on an existing route
+    Set {
+        thread: String,
+        route_id: String,
+        /// active | parked | dead_end | succeeded
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        obstacle: Option<String>,
+        #[arg(long)]
+        revisit_when: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ConventionAction {
+    /// List conventions (for a thread, merged with workspace-root shared conventions; or `--shared` only)
+    List {
+        /// Thread slug (omit or pass `--shared` to list workspace-root `conventions.toml`)
+        #[arg(conflicts_with = "shared")]
+        thread: Option<String>,
+        /// List only workspace-root shared `conventions.toml`
+        #[arg(long)]
+        shared: bool,
+    },
+    /// Add or update a convention in `threads/<thread>/conventions.toml` or workspace-root `conventions.toml` (`--shared`)
+    Add {
+        /// Thread slug (or convention `<key>` directly when `--shared` is passed)
+        first: String,
+        /// Convention key (required for a thread; omit when `--shared` is passed)
+        second: Option<String>,
+        /// Write to workspace-root `conventions.toml` shared across all threads
+        #[arg(long)]
+        shared: bool,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long, alias = "definition")]
+        def: String,
+        /// Optional KaTeX macro mapping as `\\macro=\\expansion`
+        #[arg(long = "macro")]
+        katex_macro: Option<String>,
+        /// Optional original notation in the source paper (e.g. `D/E in kott5 §8`)
+        #[arg(long = "source-notation")]
+        source_notation: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ClaimAction {
+    /// Set lifecycle disposition (`active`, `parked`, `superseded`, `abandoned`)
+    SetLifecycle {
+        thread: String,
+        claim: String,
+        /// active | parked | superseded | abandoned
+        lifecycle: String,
+    },
+    /// Set unhashed frontier scheduling priority (`high`, `normal`, `low`)
+    SetPriority {
+        thread: String,
+        claim: String,
+        /// high | normal | low
+        priority: String,
+    },
+    /// Convert a card between `claim`, `definition`, `example`, and `dead_end`
+    SetKind {
+        thread: String,
+        claim: String,
+        /// claim | definition | example | dead_end
+        kind: String,
+        /// Allow converting a `claim` that already has an inline proof or `proof_file` (preserves text)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Create a new `claim` card auditing an ingested `library/excerpts/` theorem
+    FromExcerpt {
+        /// Target thread slug
+        thread: String,
+        /// Library excerpt reference (`<source>#<excerpt>`)
+        excerpt: String,
+        /// Optional custom card slug (defaults to unique slug derived from the excerpt)
+        #[arg(long)]
+        slug: Option<String>,
+        /// Optional custom card title (defaults to excerpt title)
+        #[arg(long)]
+        title: Option<String>,
+        /// Lock the seeded `## Statement` immediately
+        #[arg(long)]
+        lock: bool,
+        /// Create an additional audit card even if another active card already audits this excerpt
+        #[arg(long)]
+        force: bool,
+        /// Rewire direct active citers from `sources = ["<source>#<excerpt>"]` to `deps = ["<card>"]`
+        #[arg(long)]
+        rewire: bool,
+    },
+}
+
+pub(crate) struct InitCliArgs {
+    pub dir: PathBuf,
+    pub name: Option<String>,
+    pub thread: String,
+    pub mode: ModeArg,
+    pub theme: Option<String>,
+    pub tools: Vec<String>,
+    pub nix: bool,
+    pub no_nix: bool,
+    pub no_git: bool,
+}
+
+pub(crate) fn run_init_command(args: InitCliArgs) -> Result<()> {
+    let InitCliArgs {
+        dir,
+        name,
+        thread,
+        mode,
+        theme,
+        tools,
+        nix,
+        no_nix,
+        no_git,
+    } = args;
+    let inferred_name = name.unwrap_or_else(|| {
+        let abs = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            std::env::current_dir().map_or_else(|_| dir.clone(), |c| c.join(&dir))
+        };
+        abs.canonicalize()
+            .ok()
+            .or(Some(abs))
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .filter(|s| !s.is_empty() && s != "." && s != "..")
+            .unwrap_or_else(|| "math-research".to_string())
+    });
+    let with_nix = if no_nix {
+        false
+    } else if nix || !tools.is_empty() {
+        true
+    } else {
+        find_executable("nix").is_some()
+    };
+    let rep = init_workspace_with_options(
+        &dir,
+        &InitOptions {
+            name: inferred_name.clone(),
+            thread_slug: thread.clone(),
+            mode: mode.into(),
+            theme,
+            tools,
+            with_nix,
+            init_git: !no_git,
+        },
+    )?;
+    println!(
+        "Initialized autocrank workspace `{inferred_name}` at {} (thread `{thread}`, mode `{}`)",
+        dir.display(),
+        VerificationMode::from(mode)
+    );
+    if rep.nix_scaffolded {
+        println!(
+            "Scaffolded flake.nix + .envrc (tools: {})",
+            rep.tools.join(", ")
+        );
+    }
+    if rep.git_initialized {
+        println!("Initialized git repository (branch `main`).");
+    }
+    let dir_hint = if dir.as_os_str() == "." {
+        String::new()
+    } else {
+        format!("cd {} && ", dir.display())
+    };
+    if rep.nix_scaffolded {
+        if find_executable("direnv").is_some() {
+            println!("Next: {dir_hint}direnv allow && autocrank serve");
+        } else {
+            println!("Next: {dir_hint}nix develop --command autocrank serve");
+            println!("      (Tip: with direnv + nix-direnv, run `direnv allow` once.)");
+        }
+    } else {
+        println!("Next: {dir_hint}autocrank doctor && autocrank serve");
+    }
+    Ok(())
+}
+
+pub(crate) fn run_new_thread_command(
+    cli_root: Option<PathBuf>,
+    title: String,
+    slug: Option<String>,
+    question: String,
+    mode: ModeArg,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let threads_dir = root.join("threads");
+    std::fs::create_dir_all(&threads_dir)?;
+    let resolved_slug = match slug {
+        Some(s) => s,
+        None => unique_slug_in(&threads_dir, &slugify(&title), ""),
+    };
+    create_thread(&root, &resolved_slug, &title, &question, mode.into())?;
+    println!("Created thread `threads/{resolved_slug}`");
+    Ok(())
+}
+
+pub(crate) struct NewCardCliArgs {
+    pub thread: String,
+    pub title: String,
+    pub kind: String,
+    pub slug: Option<String>,
+    pub deps: Vec<String>,
+    pub targets: Vec<String>,
+    pub approach: Option<String>,
+    pub obstruction: Option<String>,
+    pub revisit_when: Option<String>,
+}
+
+pub(crate) fn run_new_card_command(cli_root: Option<PathBuf>, args: NewCardCliArgs) -> Result<()> {
+    let NewCardCliArgs {
+        thread,
+        title,
+        kind,
+        slug,
+        deps,
+        targets,
+        approach,
+        obstruction,
+        revisit_when,
+    } = args;
+    let root = resolve_root(cli_root)?;
+    let k_low = kind.trim().to_ascii_lowercase();
+    if matches!(k_low.as_str(), "reference" | "ref" | "external" | "cited") {
+        bail!(
+            "`kind = \"reference\"` was removed: put adopted external theorems once in `library/excerpts/<source>/<slug>.md` (`autocrank source add-excerpt`) and cite them via `sources = [\"source#slug\"]`, or use `--kind definition` / `--kind claim`."
+        );
+    }
+    let parsed_kind = CardKind::parse(&kind).ok_or_else(|| {
+        anyhow!("invalid card kind `{kind}` (expected claim | definition | example | dead_end)")
+    })?;
+    let (resolved_slug, p) = if parsed_kind == CardKind::DeadEnd {
+        create_dead_end_card(
+            &root,
+            &thread,
+            DeadEndCardSpec {
+                title: &title,
+                approach: approach.as_deref().unwrap_or(""),
+                obstruction: obstruction.as_deref().unwrap_or(""),
+                revisit_when: revisit_when.as_deref(),
+                deps,
+                targets,
+                explicit_slug: slug.as_deref(),
+                notes: None,
+            },
+        )?
+    } else {
+        if !targets.is_empty()
+            || approach.is_some()
+            || obstruction.is_some()
+            || revisit_when.is_some()
+        {
+            bail!(
+                "`--target`, `--approach`, `--obstruction`, and `--revisit-when` are only valid with `--kind dead_end`"
+            );
+        }
+        let res = create_card_from_title(&root, &thread, &title, parsed_kind, slug.as_deref())?;
+        for d in deps {
+            update_claim_link(&root, &thread, &res.0, CardLinkField::Deps, &d, true)?;
+        }
+        res
+    };
+    println!(
+        "Created {} card `{thread}/{resolved_slug}` at {}",
+        parsed_kind.label(),
+        p.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn run_migrate_routes_command(cli_root: Option<PathBuf>) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let out = migrate_routes(&root)?;
+    println!(
+        "Migrated {} legacy routes.toml file(s): created {} DEAD card(s) and archived {} active/succeeded note(s) into scratch.md.",
+        out.routes_files_removed,
+        out.dead_end_cards_created.len(),
+        out.scratch_notes_migrated
+    );
+    for card in &out.dead_end_cards_created {
+        println!("  + {card}");
+    }
+    Ok(())
+}
+
+pub(crate) fn run_migrate_hashes_command(cli_root: Option<PathBuf>) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let unreceipted = ws.library.unreceipted_verified_count();
+    if unreceipted > 0 {
+        check_human_only_gate(
+            "migrate-hashes (excerpt receipt backfill)",
+            std::io::stdin().is_terminal(),
+            |k| std::env::var(k).ok(),
+        )?;
+    }
+    let eval = evaluate_workspace(&ws);
+    let n = restamp_legacy_receipts(&ws, &eval, &eval)?;
+    let n_ex = if unreceipted > 0 {
+        backfill_excerpt_receipts(&root)?
+    } else {
+        0
+    };
+    println!(
+        "Re-stamped legacy receipts on {n} card(s) and backfilled {n_ex} excerpt verification receipt(s)."
+    );
+    Ok(())
+}
+
+pub(crate) fn run_lock_statement_command(
+    cli_root: Option<PathBuf>,
+    thread: String,
+    card: String,
+    unlock: bool,
+) -> Result<()> {
+    if unlock {
+        check_human_only_gate(
+            "lock-statement --unlock",
+            std::io::stdin().is_terminal(),
+            |k| std::env::var(k).ok(),
+        )?;
+    }
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    if !unlock
+        && let Some(td) = ws.threads.get(&thread)
+        && let Some(doc) = td.claims.get(&card)
+    {
+        let cur_sh = compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
+        let existing = ws
+            .load_evidence_strict(&thread, &card)?
+            .and_then(|ev| ev.locked_statement_hash);
+        if existing.as_deref().is_some_and(|old| old != cur_sh) {
+            check_human_only_gate(
+                "lock-statement (re-lock modified statement)",
+                std::io::stdin().is_terminal(),
+                |k| std::env::var(k).ok(),
+            )?;
+        }
+    }
+    match lock_card_statement(&ws, &thread, &card, unlock)? {
+        Some(h) => println!(
+            "Locked statement on `{thread}/{card}` (statement hash {})",
+            &h[..7.min(h.len())]
+        ),
+        None => println!("Unlocked statement on `{thread}/{card}`"),
+    }
+    Ok(())
+}
+
+pub(crate) struct LinkCliArgs {
+    pub thread: String,
+    pub claim: String,
+    pub deps: Vec<String>,
+    pub targets: Vec<String>,
+    pub sources: Vec<String>,
+    pub conventions: Vec<String>,
+    pub lean_file: Option<String>,
+    pub lean_decls: Vec<String>,
+    pub unlink: bool,
+}
+
+pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> Result<()> {
+    let LinkCliArgs {
+        thread,
+        claim,
+        deps,
+        targets,
+        sources,
+        conventions,
+        lean_file,
+        lean_decls,
+        unlink,
+    } = args;
+    let root = resolve_root(cli_root)?;
+    let add = !unlink;
+    let mut ops = 0usize;
+    for d in deps {
+        update_claim_link(&root, &thread, &claim, CardLinkField::Deps, &d, add)?;
+        ops += 1;
+    }
+    for t in targets {
+        update_claim_link(&root, &thread, &claim, CardLinkField::Targets, &t, add)?;
+        ops += 1;
+    }
+    for s in sources {
+        update_claim_link(&root, &thread, &claim, CardLinkField::Sources, &s, add)?;
+        ops += 1;
+    }
+    for c in conventions {
+        update_claim_link(&root, &thread, &claim, CardLinkField::Conventions, &c, add)?;
+        ops += 1;
+    }
+    if let Some(lf) = lean_file {
+        update_claim_link(&root, &thread, &claim, CardLinkField::LeanFile, &lf, add)?;
+        ops += 1;
+    }
+    for ld in lean_decls {
+        update_claim_link(&root, &thread, &claim, CardLinkField::LeanDecls, &ld, add)?;
+        ops += 1;
+    }
+    if ops == 0 {
+        bail!(
+            "pass at least one of --dep, --target, --source, --conv, --lean-file, or --lean-decl"
+        );
+    }
+    println!(
+        "{} {ops} premise link(s) on `{thread}/{claim}`",
+        if add { "Added" } else { "Removed" }
+    );
+    Ok(())
+}
+
+pub(crate) fn run_convention_command(
+    cli_root: Option<PathBuf>,
+    action: ConventionAction,
+) -> Result<()> {
+    match action {
+        ConventionAction::List { thread, shared } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            if shared || thread.is_none() {
+                if ws.conventions.symbols.is_empty() {
+                    println!("No workspace-shared conventions in `conventions.toml`.");
+                } else {
+                    println!("== Shared workspace conventions (`conventions.toml`) ==");
+                    for (k, cv) in &ws.conventions.symbols {
+                        let m = cv
+                            .katex_macro
+                            .as_ref()
+                            .map(|(a, b)| format!(" [macro {a} -> {b}]"))
+                            .unwrap_or_default();
+                        let s = cv
+                            .source_notation
+                            .as_deref()
+                            .filter(|x| !x.trim().is_empty())
+                            .map(|x| format!(" [source: {}]", x.trim()))
+                            .unwrap_or_default();
+                        println!("  {k:<18} {} — {}{s}{m}", cv.symbol, cv.definition);
+                    }
+                }
+            } else if let Some(t) = thread {
+                if !ws.threads.contains_key(&t) {
+                    bail!("unknown thread `{t}`");
+                }
+                let eff = ws.effective_conventions(&t);
+                if eff.is_empty() {
+                    println!("No conventions defined in `{t}` (or workspace root).");
+                } else {
+                    for (k, (cv, is_shared, shadows)) in eff {
+                        let scope = if is_shared {
+                            " [shared]"
+                        } else if shadows {
+                            " [overrides shared]"
+                        } else {
+                            ""
+                        };
+                        let m = cv
+                            .katex_macro
+                            .as_ref()
+                            .map(|(a, b)| format!(" [macro {a} -> {b}]"))
+                            .unwrap_or_default();
+                        let s = cv
+                            .source_notation
+                            .as_deref()
+                            .filter(|x| !x.trim().is_empty())
+                            .map(|x| format!(" [source: {}]", x.trim()))
+                            .unwrap_or_default();
+                        println!("  {k:<18} {} — {}{scope}{s}{m}", cv.symbol, cv.definition);
+                    }
+                }
+            }
+        }
+        ConventionAction::Add {
+            first,
+            second,
+            shared,
+            symbol,
+            def,
+            katex_macro,
+            source_notation,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let parsed_macro = match katex_macro {
+                Some(raw) => {
+                    let (k, v) = raw.split_once('=').ok_or_else(|| {
+                        anyhow!("--macro must be formatted as `\\macro=\\expansion`")
+                    })?;
+                    Some((k.trim().to_string(), v.trim().to_string()))
+                }
+                None => None,
+            };
+            if shared {
+                if second.is_some() {
+                    bail!(
+                        "with `--shared`, pass only `<key>` (no thread slug): `autocrank convention add --shared <key> --symbol ... --def ...`"
+                    );
+                }
+                add_shared_convention(&root, &first, &symbol, &def, parsed_macro, source_notation)?;
+                println!("Saved shared convention `{first}` in `conventions.toml`");
+            } else {
+                let key = second.ok_or_else(|| {
+                    anyhow!("missing `<key>`: pass `<thread> <key>` or pass `--shared <key>`")
+                })?;
+                add_convention(
+                    &root,
+                    &first,
+                    &key,
+                    &symbol,
+                    &def,
+                    parsed_macro,
+                    source_notation,
+                )?;
+                println!("Saved convention `{key}` in `threads/{first}/conventions.toml`");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -> Result<()> {
+    match action {
+        ClaimAction::SetLifecycle {
+            thread,
+            claim,
+            lifecycle,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let lc = Lifecycle::parse(&lifecycle).ok_or_else(|| {
+                anyhow!(
+                    "invalid lifecycle `{lifecycle}` (expected active | parked | superseded | abandoned)"
+                )
+            })?;
+            set_claim_lifecycle(&root, &thread, &claim, lc)?;
+            if lc != Lifecycle::Active
+                && let Ok(ws) = Workspace::load(&root)
+            {
+                let active_dependents = crate::graph::direct_card_uses(&ws, &thread, &claim);
+                if !active_dependents.is_empty() {
+                    eprintln!(
+                        "[warn] `{thread}/{claim}` is now `{lc}`, but active card(s) still depend on it: {} (unlink or re-activate to keep `autocrank audit` clean)",
+                        active_dependents.join(", ")
+                    );
+                }
+            }
+            println!("Updated `{thread}/{claim}` lifecycle -> {lc}");
+        }
+        ClaimAction::SetPriority {
+            thread,
+            claim,
+            priority,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let prio = CardPriority::parse(&priority).ok_or_else(|| {
+                anyhow!("invalid priority `{priority}` (expected high | normal | low)")
+            })?;
+            set_claim_priority(&root, &thread, &claim, prio)?;
+            println!("Updated `{thread}/{claim}` priority -> {prio}");
+        }
+        ClaimAction::SetKind {
+            thread,
+            claim,
+            kind,
+            force,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let new_kind = CardKind::parse(&kind).ok_or_else(|| {
+                anyhow!(
+                    "invalid card kind `{kind}` (expected claim | definition | example | dead_end)"
+                )
+            })?;
+            if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+                bail!("invalid thread or card slug");
+            }
+            let card_path = root
+                .join("threads")
+                .join(&thread)
+                .join("cards")
+                .join(format!("{claim}.md"));
+            if !card_path.is_file() {
+                bail!("unknown card `{thread}/{claim}`");
+            }
+            let cur_raw = std::fs::read_to_string(&card_path)?;
+            let cur_doc = parse_claim_file(&cur_raw)?;
+            if cur_doc.frontmatter.kind == CardKind::Claim && new_kind != CardKind::Claim {
+                check_human_only_gate(
+                    "card set-kind <claim -> non-claim>",
+                    std::io::stdin().is_terminal(),
+                    |k| std::env::var(k).ok(),
+                )?;
+            }
+            let out = set_card_kind(&root, &thread, &claim, new_kind, force)?;
+            if out.changed {
+                println!(
+                    "Updated `{thread}/{claim}` kind: {} -> {}",
+                    out.old_kind, out.new_kind
+                );
+                if out.new_kind == CardKind::DeadEnd
+                    && let Ok(ws) = Workspace::load(&root)
+                {
+                    let active_dependents = crate::graph::direct_card_uses(&ws, &thread, &claim);
+                    if !active_dependents.is_empty() {
+                        eprintln!(
+                            "[warn] `{thread}/{claim}` is now `dead_end`, but active card(s) still depend on it: {} (unlink them to clear broken-dependency taint)",
+                            active_dependents.join(", ")
+                        );
+                    }
+                }
+            } else {
+                println!(
+                    "`{thread}/{claim}` is already `kind = \"{}\"` (no change).",
+                    out.new_kind
+                );
+            }
+        }
+        ClaimAction::FromExcerpt {
+            thread,
+            excerpt,
+            slug,
+            title,
+            lock,
+            force,
+            rewire,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let out = create_card_from_excerpt(
+                &root,
+                &thread,
+                &excerpt,
+                FromExcerptOptions {
+                    explicit_slug: slug.as_deref(),
+                    explicit_title: title.as_deref(),
+                    lock,
+                    force,
+                    rewire,
+                },
+            )?;
+            for w in &out.warnings {
+                eprintln!("[warn] {w}");
+            }
+            println!(
+                "Created `{thread}/{}` auditing `{}` ({})",
+                out.slug,
+                out.audited_excerpt,
+                out.path.display()
+            );
+            if !out.conventions.is_empty() {
+                println!("  conventions: {}", out.conventions.join(", "));
+            }
+            if !out.sources.is_empty() {
+                println!("  context sources: {}", out.sources.join(", "));
+            }
+            if out.locked {
+                println!("  statement locked in .evidence/{thread}/{}.json", out.slug);
+            }
+            if rewire && !out.rewired_citers.is_empty() {
+                println!(
+                    "  rewired direct citers ({}): {}",
+                    out.rewired_citers.len(),
+                    out.rewired_citers.join(", ")
+                );
+            } else if !out.direct_citers.is_empty() {
+                println!(
+                    "  direct citers ({}): {}",
+                    out.direct_citers.len(),
+                    out.direct_citers.join(", ")
+                );
+                println!("  after this audit passes, rewire direct citers with:");
+                for citer in &out.direct_citers {
+                    if let Some((ct, cc)) = citer.split_once('/') {
+                        let dep_ref = if ct == thread {
+                            out.slug.clone()
+                        } else {
+                            format!("{thread}/{}", out.slug)
+                        };
+                        println!(
+                            "    autocrank link {ct} {cc} --dep {dep_ref} && autocrank link {ct} {cc} --source {} --unlink",
+                            out.audited_excerpt
+                        );
+                    }
+                }
+            }
+            if !out.transitive_citers.is_empty() {
+                println!(
+                    "  transitive dependents ({}): {} (manual review needed)",
+                    out.transitive_citers.len(),
+                    out.transitive_citers.join(", ")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_route_command(cli_root: Option<PathBuf>, action: RouteAction) -> Result<()> {
+    match action {
+        RouteAction::List { thread } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let td = ws
+                .threads
+                .get(&thread)
+                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+            if td.routes.routes.is_empty() {
+                println!(
+                    "No routes logged for `{thread}`. Run `autocrank route add {thread} \"...\"`."
+                );
+            } else {
+                for (rid, r) in &td.routes.routes {
+                    println!("  {:<24} [{:<9}] {}", rid, r.status.label(), r.title);
+                    if !r.summary.trim().is_empty() {
+                        println!("    summary:  {}", r.summary.trim());
+                    }
+                    if !r.obstacle.trim().is_empty() {
+                        println!("    obstacle: {}", r.obstacle.trim());
+                    }
+                    if !r.revisit_when.trim().is_empty() {
+                        println!("    revisit:  {}", r.revisit_when.trim());
+                    }
+                }
+            }
+        }
+        RouteAction::Add {
+            thread,
+            title,
+            slug,
+            status,
+            summary,
+            obstacle,
+            revisit_when,
+            claims,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let st = RouteStatus::from_str(&status).ok_or_else(|| {
+                anyhow!("invalid route status `{status}` (expected active | parked | dead_end | succeeded)")
+            })?;
+            let id = add_route(
+                &root,
+                &thread,
+                slug.as_deref(),
+                RouteEntry {
+                    title,
+                    status: st,
+                    summary,
+                    obstacle,
+                    revisit_when,
+                    claims,
+                    updated_at: None,
+                },
+            )?;
+            println!("Added route `{thread}/{id}` [{}]", st.label());
+        }
+        RouteAction::Set {
+            thread,
+            route_id,
+            status,
+            summary,
+            obstacle,
+            revisit_when,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let st = RouteStatus::from_str(&status).ok_or_else(|| {
+                anyhow!("invalid route status `{status}` (expected active | parked | dead_end | succeeded)")
+            })?;
+            update_route(
+                &root,
+                &thread,
+                &route_id,
+                st,
+                summary.as_deref(),
+                obstacle.as_deref(),
+                revisit_when.as_deref(),
+            )?;
+            println!("Updated route `{thread}/{route_id}` -> [{}]", st.label());
+        }
+    }
+    Ok(())
+}

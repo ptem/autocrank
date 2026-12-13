@@ -1,4 +1,4 @@
-use crate::library::{normalize_arxiv_id, normalize_doi};
+use crate::identifiers::{normalize_arxiv_id, normalize_doi};
 use crate::model::SourceKind;
 use anyhow::{Result, bail};
 use std::collections::BTreeMap;

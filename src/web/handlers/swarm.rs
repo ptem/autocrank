@@ -1,11 +1,13 @@
 use crate::drivers::{apply_cooldowns_to_catalog, load_drivers, probe_driver_catalog};
-use crate::merkle::{check_card_cookable, evaluate_workspace};
+use crate::frontier::check_card_cookable;
+use crate::merkle::evaluate_workspace;
 use crate::model::EffortLevel;
 use crate::swarm::{
     SwarmConfig, SwarmTarget, commit_workspace_changes_for_swarm, inspect_git_preflight,
     inspect_targets_env_preflight,
 };
-use crate::web::{AppState, json_error, verify_mutation_json};
+use crate::web::http::{json_error, verify_mutation_json};
+use crate::web::state::AppState;
 use crate::workspace::{Workspace, is_valid_slug};
 use axum::{
     Json,

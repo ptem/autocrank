@@ -1,4 +1,4 @@
-use crate::web::{AppState, lock_jobs};
+use crate::web::state::{AppState, lock_jobs};
 use axum::{
     extract::{Path as AxPath, State},
     http::StatusCode,

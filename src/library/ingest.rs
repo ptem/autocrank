@@ -2,17 +2,17 @@ use super::{
     MAX_BIBTEX_FETCH_BYTES, MAX_TRANSCRIPT_BYTES, has_pdf_magic, is_kerodon_source, is_kerodon_url,
     is_mathlib_docs_url, is_mathlib_source, is_stacks_source, is_stacks_url, load_library,
     load_library_index_strict, next_unique_pdf_source_slug, non_pdf_guidance_error,
-    normalize_arxiv_id, normalize_doi, resolve_local_pdf_blob, safe_join_strict_child,
-    save_library_index, validate_library_subpath, validate_library_tex_dir,
+    resolve_local_pdf_blob, safe_join_strict_child, save_library_index, validate_library_subpath,
+    validate_library_tex_dir,
 };
+use crate::identifiers::{normalize_arxiv_id, normalize_doi};
 use crate::merkle::sha256_bytes;
 use crate::model::*;
 use crate::workspace::{is_valid_slug, slugify, unique_slug_in};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
-use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, fs};
 use tokio::process::Command;
 
 const MAX_ARXIV_XML_BYTES: u64 = 2 * 1024 * 1024;

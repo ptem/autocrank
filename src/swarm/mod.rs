@@ -12,10 +12,8 @@ use crate::drivers::{
     DriverConfig, ProviderFailureKind, ProviderFailureSummary, classify_driver_error,
     format_duration_human, is_driver_runnable, load_drivers, probe_claude_cli_auth,
 };
-use crate::merkle::{
-    check_card_cookable, compute_card_ancestors, compute_card_statement_hash,
-    compute_open_upstream_deps, evaluate_workspace,
-};
+use crate::frontier::{check_card_cookable, compute_card_ancestors, compute_open_upstream_deps};
+use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::{EffortLevel, StatementAction};
 use crate::workspace::{Workspace, is_valid_slug};
 use anyhow::{Context, Result, anyhow, bail};

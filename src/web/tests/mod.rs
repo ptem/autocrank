@@ -1,10 +1,12 @@
+use super::http::*;
+use super::state::*;
 use super::*;
 use crate::merkle::evaluate_workspace;
 use crate::model::*;
 use crate::web::views::PageChrome;
-use crate::workspace::{create_card, init_workspace};
+use crate::workspace::{Workspace, create_card, init_workspace};
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use std::collections::BTreeMap;
 use tempfile::tempdir;
@@ -311,6 +313,66 @@ pub(super) async fn wait_for_file(path: &std::path::Path, timeout: std::time::Du
             return false;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn cross_page_url_builders_resolve_cleanly_against_router() {
+    use crate::web::urls;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "urls", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    std::fs::write(root.join("threads/t1/notes/a+b#1.md"), "Notes.\n").unwrap();
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("serre"),
+            kind: SourceKind::Book,
+            citation: "Serre (1955)",
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    crate::library::create_excerpt_with_meta(
+        root,
+        "serre",
+        "Thm 1",
+        crate::library::CreateExcerptOpts {
+            body: Some("Stmt."),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Query encoding preserves `+` and `#` in note filenames, and static `None` omits `?t=`.
+    let note_uri = urls::thread_notes_url("t1", Some("a+b#1.md"));
+    assert_eq!(note_uri, "/t/t1/notes?file=a%2Bb%231.md");
+    assert_eq!(urls::library_source_url("serre", None), "/library/serre");
+    assert_eq!(
+        urls::library_excerpt_url("serre", "thm-1", None),
+        "/library/serre/e/thm-1"
+    );
+
+    let app = TestApp::local_edit(root);
+    for uri in [
+        urls::card_url("t1", "c1"),
+        urls::card_url_with_query("t1", "c1", "msg", "Saved ok"),
+        urls::thread_board_url("t1"),
+        urls::thread_ledger_url("t1", None),
+        note_uri,
+        urls::library_source_url("serre", Some("t1")),
+        urls::library_excerpt_url("serre", "thm-1", Some("t1")),
+    ] {
+        let html = app.get_ok(&uri).await;
+        assert!(!html.is_empty(), "empty body for {uri}");
     }
 }
 

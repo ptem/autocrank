@@ -1,8 +1,6 @@
-use super::FlashQuery;
+use crate::web::http::{FlashQuery, form_error_response, load_ws, require_thread, verify_mutation};
+use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views;
-use crate::web::{
-    AppState, form_error_response, load_ws, percent_encode_query, require_thread, verify_mutation,
-};
 use crate::workspace::{
     add_convention, add_shared_convention, is_valid_slug, promote_convention, remove_convention,
     remove_shared_convention,

@@ -176,7 +176,7 @@ pub(super) async fn serve_app_css(headers: HeaderMap) -> Response {
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|inm| super::etag_matches(inm, etag))
+        .is_some_and(|inm| super::http::etag_matches(inm, etag))
     {
         return (StatusCode::NOT_MODIFIED, hdrs).into_response();
     }
@@ -216,7 +216,7 @@ pub(super) async fn serve_app_js(AxPath(name): AxPath<String>, headers: HeaderMa
         if headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|inm| super::etag_matches(inm, etag))
+            .is_some_and(|inm| super::http::etag_matches(inm, etag))
         {
             return (StatusCode::NOT_MODIFIED, hdrs).into_response();
         }

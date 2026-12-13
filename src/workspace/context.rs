@@ -570,7 +570,7 @@ fn render_thread_overview_context(
     out: &mut String,
 ) {
     let thread_slug = td.slug.as_str();
-    let frontier = crate::merkle::compute_next_frontier(ws, ws_eval, Some(thread_slug));
+    let frontier = crate::frontier::compute_next_frontier(ws, ws_eval, Some(thread_slug));
     if !frontier.is_empty() {
         out.push_str("\n## Next Unblocked Frontier\n");
         for item in frontier.iter().take(5) {

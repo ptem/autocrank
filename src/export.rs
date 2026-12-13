@@ -1,6 +1,6 @@
 use crate::drivers::DriversFile;
 use crate::graph::GraphScope;
-use crate::markdown::escape_html;
+use crate::markdown::{escape_html, note_file_slug, rewrite_html_links};
 use crate::merkle::evaluate_workspace;
 use crate::web::assets;
 use crate::web::views::{
@@ -17,10 +17,6 @@ pub struct ExportStats {
     pub pages: usize,
     pub assets: usize,
     pub pdfs: usize,
-}
-
-fn note_file_slug(note_slug: &str) -> String {
-    note_slug.replace(['/', '\\'], "__")
 }
 
 /// Export a self-contained static read-only HTML bundle that works both directly via
@@ -194,7 +190,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     // 4. Write root index.html redirecting to the first thread
     let target_raw = format!("t/{first_slug}/index.html");
     let target = escape_html(&target_raw);
-    let target_js = crate::web::json_for_script(&target_raw);
+    let target_js = crate::web::state::json_for_script(&target_raw);
     let root_html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -359,98 +355,6 @@ fn write_page(
     fs::write(target_dir.join("index.html"), rewritten)?;
     stats.pages += 1;
     Ok(())
-}
-
-fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
-    if !raw_url.starts_with('/') || raw_url.starts_with("//") {
-        return None;
-    }
-    let (before_frag, frag) = match raw_url.split_once('#') {
-        Some((a, b)) => (a, format!("#{b}")),
-        None => (raw_url, String::new()),
-    };
-    let (path, query) = match before_frag.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (before_frag, None),
-    };
-
-    if path.starts_with("/assets/") || path == "/favicon.svg" || path == "/apple-touch-icon.png" {
-        return Some(format!("{prefix}{}{frag}", &path[1..]));
-    }
-    if path
-        .strip_prefix("/t/")
-        .and_then(|r| r.split_once('/'))
-        .is_some_and(|(_, rest)| rest.starts_with("pdf/"))
-    {
-        return Some(format!("{prefix}{}{frag}", &path[1..]));
-    }
-    if let Some(sid) = path.strip_prefix("/library/pdf/") {
-        return Some(format!("{prefix}library/pdf/{sid}.pdf{frag}"));
-    }
-    if path.starts_with("/t/") && path.ends_with("/notes") {
-        if let Some(q) = query {
-            for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
-                if k == "file" && !v.is_empty() {
-                    let ns = note_file_slug(&v);
-                    return Some(format!("{prefix}{}/{ns}/index.html{frag}", &path[1..]));
-                }
-            }
-        }
-        return Some(format!("{prefix}{}/index.html{frag}", &path[1..]));
-    }
-    if path == "/" {
-        return Some(format!("{prefix}index.html{frag}"));
-    }
-    let trimmed = path.trim_matches('/');
-    Some(format!("{prefix}{trimmed}/index.html{frag}"))
-}
-
-/// Rewrite root-absolute `/...` links and the topbar thread selector into relative paths.
-pub fn rewrite_html_links(html: &str, depth: usize) -> String {
-    let prefix = "../".repeat(depth);
-    let step1 = html.replace(
-        r#"data-static-prefix="""#,
-        &format!(r#"data-static-prefix="{prefix}""#),
-    );
-
-    let mut out = String::with_capacity(step1.len() + 256);
-    let bytes = step1.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let matched = if step1[i..].starts_with("href=\"/") {
-            Some("href=\"")
-        } else if step1[i..].starts_with("src=\"/") {
-            Some("src=\"")
-        } else if step1[i..].starts_with("data-pdf-src=\"/") {
-            Some("data-pdf-src=\"")
-        } else {
-            None
-        };
-
-        if let Some(attr) = matched {
-            let val_start = i + attr.len();
-            if let Some(rel_end) = step1[val_start..].find('"') {
-                let val_end = val_start + rel_end;
-                let raw_url = &step1[val_start..val_end];
-                out.push_str(attr);
-                if let Some(mapped) = map_static_url(raw_url, &prefix) {
-                    out.push_str(&mapped);
-                } else {
-                    out.push_str(raw_url);
-                }
-                out.push('"');
-                i = val_end + 1;
-                continue;
-            }
-        }
-
-        let Some(ch) = step1[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 #[cfg(test)]
@@ -749,22 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn static_export_handles_pdf_named_thread_typst_notes_no_pdfs_and_map_static_url_edges() {
-        // Direct unit tests for `map_static_url` edge cases (including thread literally named `pdf`).
-        assert_eq!(
-            map_static_url("/t/pdf/c/c1", "../../"),
-            Some("../../t/pdf/c/c1/index.html".into())
-        );
-        assert_eq!(
-            map_static_url("/t/pdf/graph", "../../"),
-            Some("../../t/pdf/graph/index.html".into())
-        );
-        assert_eq!(
-            map_static_url("/t/pdf/pdf/notes/paper.pdf#page=4", "../../"),
-            Some("../../t/pdf/pdf/notes/paper.pdf#page=4".into())
-        );
-        assert_eq!(map_static_url("//cdn.example.com/app.js", "../"), None);
-
+    fn static_export_handles_pdf_named_thread_typst_notes_no_pdfs() {
         // 0-thread workspace fails cleanly.
         let empty = tempfile::tempdir().unwrap();
         init_workspace(empty.path(), "empty", "t1", VerificationMode::Informal).unwrap();

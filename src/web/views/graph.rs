@@ -3,13 +3,13 @@ use super::shell::{
     render_live_chip, render_priority_badge, render_status_chip,
 };
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
+use crate::frontier::{
+    check_card_cookable, compute_card_ancestors, compute_open_upstream_deps, compute_signoff_queue,
+};
 use crate::graph::{GraphScope, build_dag_layout};
 use crate::library::parse_source_ref;
 use crate::markdown::{escape_html, render_markdown_in_workspace};
-use crate::merkle::{
-    WorkspaceEvaluation, check_card_cookable, compute_card_ancestors, compute_open_upstream_deps,
-    compute_signoff_queue,
-};
+use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, CardPriority, CheckKind, TaintCategory};
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,11 +91,11 @@ fn render_excerpt_signoff_row(
         } else {
             String::new()
         };
-        let t_q = if mode.is_static_export() || thread_slug.is_empty() {
-            String::new()
-        } else {
-            format!("?t={}", escape_html(thread_slug))
-        };
+        let ex_href = escape_html(&crate::web::urls::library_excerpt_url(
+            sid,
+            ex,
+            (!mode.is_static_export() && !thread_slug.is_empty()).then_some(thread_slug),
+        ));
         format!(
             r#"<div class="cb-modal-row">
   <div class="cb-modal-row-head">
@@ -105,7 +105,7 @@ fn render_excerpt_signoff_row(
       {via_html}
     </div>
     <div class="cb-modal-row-actions">
-      <a class="btn btn-nav" href="/library/{s}/e/{e}{t_q}" target="_blank" rel="noopener">{open_verifier_lbl} &#8599;</a>
+      <a class="btn btn-nav" href="{ex_href}" target="_blank" rel="noopener">{open_verifier_lbl} &#8599;</a>
       {verify_btn}
     </div>
   </div>
@@ -115,18 +115,15 @@ fn render_excerpt_signoff_row(
     <div class="prose cb-modal-excerpt-body">{body_html}</div>
   </details>
 </div>"#,
-            s = escape_html(sid),
-            e = escape_html(ex),
             title = escape_html(&ex_doc.frontmatter.title),
             ex_ref_esc = escape_html(ex_ref),
             cit = escape_html(src_cit),
         )
     } else if let Some(ls) = ws.library.index.sources.get(sid) {
-        let t_q = if mode.is_static_export() || thread_slug.is_empty() {
-            String::new()
-        } else {
-            format!("?t={}", escape_html(thread_slug))
-        };
+        let src_href = escape_html(&crate::web::urls::library_source_url(
+            sid,
+            (!mode.is_static_export() && !thread_slug.is_empty()).then_some(thread_slug),
+        ));
         format!(
             r#"<div class="cb-modal-row">
   <div class="cb-modal-row-head">
@@ -136,7 +133,7 @@ fn render_excerpt_signoff_row(
       {via_html}
     </div>
     <div class="cb-modal-row-actions">
-      <a class="btn primary" href="/library/{s}{t_q}" target="_blank" rel="noopener">Open source &#8599;</a>
+      <a class="btn primary" href="{src_href}" target="_blank" rel="noopener">Open source &#8599;</a>
     </div>
   </div>
   <div class="cb-modal-row-meta small muted"><code>{s}</code> &middot; Pin and verify a <code>#excerpt</code> from this source to clear source sign-off.</div>
@@ -210,11 +207,11 @@ fn render_suspect_source_row(
             )
         })
         .unwrap_or_default();
-    let t_q = if mode.is_static_export() || thread_slug.is_empty() {
-        String::new()
-    } else {
-        format!("?t={}", escape_html(thread_slug))
-    };
+    let ex_href = escape_html(&crate::web::urls::library_excerpt_url(
+        sid,
+        ex,
+        (!mode.is_static_export() && !thread_slug.is_empty()).then_some(thread_slug),
+    ));
     format!(
         r#"<div class="cb-modal-row">
   <div class="cb-modal-row-head">
@@ -224,7 +221,7 @@ fn render_suspect_source_row(
       {via_html}
     </div>
     <div class="cb-modal-row-actions">
-      <a class="btn primary" href="/library/{s}/e/{e}{t_q}" target="_blank" rel="noopener">Open excerpt &#8599;</a>
+      <a class="btn primary" href="{ex_href}" target="_blank" rel="noopener">Open excerpt &#8599;</a>
       {clear_btn}
     </div>
   </div>

@@ -3,12 +3,15 @@ use crate::manuscript::verify_manuscript_with_lock;
 use crate::markdown::escape_html;
 use crate::merkle::evaluate_workspace;
 use crate::runners::compile_pdf;
-use crate::web::views;
-use crate::web::{
-    AppState, append_job_line, form_error_response, load_ws, load_ws_api, next_job_id,
-    percent_encode_query, register_job, require_thread, save_err_response, save_ok_response,
-    serve_pdf_file, try_claim_active_job, verify_mutation,
+use crate::web::http::{
+    form_error_response, load_ws, load_ws_api, require_thread, save_err_response, save_ok_response,
+    serve_pdf_file, verify_mutation,
 };
+use crate::web::state::{
+    AppState, append_job_line, next_job_id, percent_encode_query, register_job,
+    try_claim_active_job,
+};
+use crate::web::views;
 use crate::workspace::{Workspace, create_note, is_valid_slug, safe_join};
 use axum::{
     Form,

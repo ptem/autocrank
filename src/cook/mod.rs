@@ -8,10 +8,8 @@ use crate::drivers::{
     DriverConfig, DriverRole, InvokeOptions, infer_model_family,
     invoke_driver_with_options_streaming, is_driver_runnable, load_drivers,
 };
-use crate::merkle::{
-    CardKey, WorkspaceEvaluation, check_card_cookable, collect_upstream_cone,
-    compute_next_frontier_for, evaluate_workspace, parse_card_ref,
-};
+use crate::frontier::{check_card_cookable, collect_upstream_cone, compute_next_frontier_for};
+use crate::merkle::{CardKey, WorkspaceEvaluation, evaluate_workspace, parse_card_ref};
 use crate::model::*;
 use crate::referee::{
     PreparedRefereePass, PromptRole, RefereeExecOptions, RefereeExecResult, RefereePrep,

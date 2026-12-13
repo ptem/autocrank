@@ -1,8 +1,6 @@
+use crate::frontier::{compute_effective_priorities, compute_next_frontier, compute_signoff_queue};
 use crate::library::{EffectiveExcerptStatus, parse_source_ref};
-use crate::merkle::{
-    CardKey, WorkspaceEvaluation, compute_effective_priorities, compute_next_frontier,
-    compute_signoff_queue, parse_card_ref,
-};
+use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
 use crate::model::*;
 use crate::workspace::Workspace;
 use serde::Serialize;
@@ -2358,12 +2356,13 @@ mod tests {
         let g_def = card_status_glyph(st_def);
         assert_eq!((g_def.tone, g_def.header_code), ("err", "LINK"));
         assert_eq!(card_severity(st_def), EdgeSeverity::Blocker);
-        assert!(crate::merkle::check_card_cookable(&ws, &eval, "t1", "def-broken").is_err());
+        assert!(crate::frontier::check_card_cookable(&ws, &eval, "t1", "def-broken").is_err());
         let frontier = compute_next_frontier(&ws, &eval, Some("t1"));
         assert!(
-            frontier.iter().any(
-                |f| f.card == "def-broken" && f.reason == crate::merkle::FrontierReason::Broken
-            ),
+            frontier
+                .iter()
+                .any(|f| f.card == "def-broken"
+                    && f.reason == crate::frontier::FrontierReason::Broken),
             "broken `#label` Definition must surface on Frontier as Broken: {frontier:?}"
         );
 

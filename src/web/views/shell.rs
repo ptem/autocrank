@@ -1,5 +1,6 @@
+use crate::frontier::compute_next_frontier;
 use crate::markdown::escape_html;
-use crate::merkle::{WorkspaceEvaluation, compute_next_frontier};
+use crate::merkle::WorkspaceEvaluation;
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
@@ -130,7 +131,38 @@ fn render_cooking_pan_svg(extra_cls: &str, clip_id: &str) -> String {
 }
 
 /// Synchronous pre-paint crank rotor handoff across full-page navigations.
-const CRANK_HANDOFF_SCRIPT: &str = r#"<script>(function(){try{var k="autocrank_crank_nav",raw=sessionStorage.getItem(k);if(!raw)return;sessionStorage.removeItem(k);if(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches)return;var p=JSON.parse(raw),now=Date.now(),t0=p&&typeof p.t==="number"?p.t:NaN,navAt=p&&typeof p.navAt==="number"?p.navAt:t0,cMs=p&&typeof p.cycle==="number"&&p.cycle>0&&p.cycle<=3000?p.cycle:650,el=now-t0;if(!isNaN(t0)&&el>=0&&el<30000){var ph=el%cMs,sn=Math.max(0,now-navAt),rem=cMs-ph,it=(sn+rem<Math.round(cMs*0.7))?2:1,r=document.documentElement;r.style.setProperty("--crank-dur",cMs+"ms");r.style.setProperty("--crank-delay","-"+ph+"ms");r.style.setProperty("--crank-iters",String(it));r.classList.add("is-busy");window.__autocrankCrankInit={activeCycleMs:cMs,spinOrigin:now-ph,remMs:(it*cMs)-ph};}}catch(_){}})();</script>"#;
+pub(crate) const CRANK_HANDOFF_SCRIPT: &str = r#"<script>(function(){try{var k="autocrank_crank_nav",raw=sessionStorage.getItem(k);if(!raw)return;sessionStorage.removeItem(k);if(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches)return;var p=JSON.parse(raw),now=Date.now(),t0=p&&typeof p.t==="number"?p.t:NaN,navAt=p&&typeof p.navAt==="number"?p.navAt:t0,cMs=p&&typeof p.cycle==="number"&&p.cycle>0&&p.cycle<=3000?p.cycle:650,el=now-t0;if(!isNaN(t0)&&el>=0&&el<30000){var ph=el%cMs,sn=Math.max(0,now-navAt),rem=cMs-ph,it=(sn+rem<Math.round(cMs*0.7))?2:1,r=document.documentElement;r.style.setProperty("--crank-dur",cMs+"ms");r.style.setProperty("--crank-delay","-"+ph+"ms");r.style.setProperty("--crank-iters",String(it));r.classList.add("is-busy");window.__autocrankCrankInit={activeCycleMs:cMs,spinOrigin:now-ph,remMs:(it*cMs)-ph};}}catch(_){}})();</script>"#;
+
+fn render_new_thread_popover(mode: AccessMode, csrf_token: &str) -> String {
+    if mode.is_read_only() {
+        return String::new();
+    }
+    format!(
+        r#"<details class="pop-wrap">
+  <summary class="btn" title="Create new thread">+</summary>
+  <div class="pop-menu">
+    <form method="post" action="/threads/new" class="form-stack" data-no-dirty="1">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <label>Thread title
+        <input type="text" name="title" placeholder="e.g. Sphere packing bounds" required />
+      </label>
+      <label>Verification mode
+        <select name="mode">
+          <option value="hybrid">hybrid (Python/Sage + optional Lean 4)</option>
+          <option value="informal">informal (computational + referee)</option>
+          <option value="formal">formal (Lean 4 required)</option>
+        </select>
+      </label>
+      <label>Research question (optional)
+        <input type="text" name="question" placeholder="Main question for this thread" />
+      </label>
+      <button type="submit" class="primary">Create thread</button>
+    </form>
+  </div>
+</details>"#,
+        csrf = escape_html(csrf_token)
+    )
+}
 
 pub fn page_shell(
     ws: &Workspace,
@@ -160,35 +192,7 @@ pub fn page_shell(
         .collect();
 
     let slug_esc = escape_html(&active_thread.slug);
-    let new_thread_pop = if mode.is_read_only() {
-        String::new()
-    } else {
-        format!(
-            r#"<details class="pop-wrap">
-  <summary class="btn" title="Create new thread">+</summary>
-  <div class="pop-menu">
-    <form method="post" action="/threads/new" class="form-stack" data-no-dirty="1">
-      <input type="hidden" name="csrf" value="{csrf}" />
-      <label>Thread title
-        <input type="text" name="title" placeholder="e.g. Sphere packing bounds" required />
-      </label>
-      <label>Verification mode
-        <select name="mode">
-          <option value="hybrid">hybrid (Python/Sage + optional Lean 4)</option>
-          <option value="informal">informal (computational + referee)</option>
-          <option value="formal">formal (Lean 4 required)</option>
-        </select>
-      </label>
-      <label>Research question (optional)
-        <input type="text" name="question" placeholder="Main question for this thread" />
-      </label>
-      <button type="submit" class="primary">Create thread</button>
-    </form>
-  </div>
-</details>"#,
-            csrf = escape_html(csrf_token)
-        )
-    };
+    let new_thread_pop = render_new_thread_popover(mode, csrf_token);
     let sync_nav = if mode.is_read_only() {
         String::new()
     } else {
@@ -212,6 +216,11 @@ pub fn page_shell(
             },
         )
     };
+    let board_href = escape_html(&crate::web::urls::thread_board_url(&active_thread.slug));
+    let ledger_href = escape_html(&crate::web::urls::thread_ledger_url(
+        &active_thread.slug,
+        None,
+    ));
     let lib_href = if mode.is_static_export() {
         "/library".to_string()
     } else {
@@ -335,8 +344,8 @@ pub fn page_shell(
         {new_thread_pop}
         <nav class="nav" aria-label="Main navigation">
           <a href="/t/{slug_esc}" class="{wb_cls}"{wb_cur}>Workbench</a>
-          <a href="/t/{slug_esc}/graph" class="{gr_cls}"{gr_cur}>Board</a>
-          <a href="/t/{slug_esc}/ledger" class="{led_cls}"{led_cur}>Conventions</a>
+          <a href="{board_href}" class="{gr_cls}"{gr_cur}>Board</a>
+          <a href="{ledger_href}" class="{led_cls}"{led_cur}>Conventions</a>
           <a href="{lib_href}" class="{lib_cls}"{lib_cur}>Library</a>
           {sync_nav}
         </nav>

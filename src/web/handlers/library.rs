@@ -1,18 +1,18 @@
 use crate::library::{
     CreateExcerptOpts, EditSourceOpts, ManualSourceOpts, SaveExcerptError, add_arxiv_source,
     add_doi_source, add_grouped_reference_excerpt, add_reference_source, add_url_pdf,
-    create_excerpt_with_meta, edit_library_source, import_bibtex_str, normalize_arxiv_id,
-    normalize_doi, parse_grouped_ref_target, parse_locator_input, save_excerpt_raw,
-    search_library_in_data, set_excerpt_status, set_excerpt_suspect_with_reason,
-    verify_all_source_excerpts,
+    create_excerpt_with_meta, edit_library_source, import_bibtex_str, parse_grouped_ref_target,
+    parse_locator_input, save_excerpt_raw, search_library_in_data, set_excerpt_status,
+    set_excerpt_suspect_with_reason, verify_all_source_excerpts,
 };
 use crate::model::{ExcerptStatus, SourceKind};
-use crate::web::views;
-use crate::web::{
-    AppState, form_error_response, html_partial_vary, is_partial_request, json_error,
-    json_partial_vary, load_ws, load_ws_api, percent_encode_query, require_default_thread,
-    save_err_response, save_ok_response, serve_pdf_file, verify_mutation, wants_json,
+use crate::web::http::{
+    form_error_response, html_partial_vary, is_partial_request, json_error, json_partial_vary,
+    load_ws, load_ws_api, require_default_thread, save_err_response, save_ok_response,
+    serve_pdf_file, verify_mutation, wants_json,
 };
+use crate::web::state::{AppState, percent_encode_query};
+use crate::web::views;
 use crate::workspace::{find_active_audit_cards, is_valid_slug, safe_join};
 use axum::{
     Form,
@@ -362,10 +362,10 @@ async fn handle_quick_source_target(
     if looks_like_bibtex(target) {
         return format_bibtex_import_response(root, target, false, t_opt);
     }
-    if let Some(aid) = normalize_arxiv_id(target) {
+    if let Some(aid) = crate::identifiers::normalize_arxiv_id(target) {
         return match add_arxiv_source(root, &aid, None).await {
             Ok((slug, _)) => {
-                if let Some(d) = normalize_doi(target) {
+                if let Some(d) = crate::identifiers::normalize_doi(target) {
                     match crate::library::load_library_index_strict(root) {
                         Ok(mut idx) => {
                             if let Some(s) = idx.sources.get_mut(&slug) {
@@ -416,7 +416,7 @@ async fn handle_quick_source_target(
             Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
         };
     }
-    if normalize_doi(target).is_some() {
+    if crate::identifiers::normalize_doi(target).is_some() {
         return match add_doi_source(root, target, None, None, None, false).await {
             Ok((slug, _)) => {
                 let url = append_thread_param(

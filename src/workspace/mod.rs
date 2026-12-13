@@ -2070,10 +2070,10 @@ fn collect_excerpt_citers(
             }
         }
     }
-    let rev_adj = crate::merkle::build_reverse_adjacency(ws);
+    let rev_adj = crate::frontier::build_reverse_adjacency(ws);
     let seed_citers: Vec<crate::merkle::CardKey> =
         direct_set.iter().chain(trans_set.iter()).cloned().collect();
-    for dk in crate::merkle::collect_downstream_cards(&rev_adj, seed_citers) {
+    for dk in crate::frontier::collect_downstream_cards(&rev_adj, seed_citers) {
         if ws.card(&dk.thread, &dk.card).is_some_and(|d| {
             d.frontmatter.lifecycle == Lifecycle::Active && d.frontmatter.kind != CardKind::DeadEnd
         }) && !direct_set.contains(&dk)
