@@ -97,3 +97,7 @@ Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocran
 - [The web workbench](./docs/workbench.md): Board, Workbench, Library verifier, Stats, and themes
 - [Team workflow & sharing](./docs/sharing.md): collaborator setup, `autocrank sync`, CI, and static HTML export
 - [CLI reference](./docs/cli-reference.md)
+
+## License
+
+Licensed under the [Mozilla Public License 2.0](./LICENSE.md).

@@ -91,6 +91,11 @@
             # require Darwin local loopback access in the Nix macOS sandbox.
             __darwinAllowLocalNetworking = true;
             nativeBuildInputs = [ pkgs.git ];
+            meta = {
+              description = "Local-first, Merkle-verified iterative mathematics workbench";
+              homepage = "https://ptem.github.io/autocrank/";
+              license = pkgs.lib.licenses.mpl20;
+            };
           };
           default = autocrank;
         });

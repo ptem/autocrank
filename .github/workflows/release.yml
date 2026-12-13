@@ -167,6 +167,8 @@ jobs:
           cp README.md "$stage/README.md"
           if [ -f LICENSE ]; then
             cp LICENSE "$stage/LICENSE"
+          elif [ -f LICENSE.md ]; then
+            cp LICENSE.md "$stage/LICENSE.md"
           fi
           tar -C dist -czf "dist/${name}.tar.gz" "$name"
           rm -rf "$stage"

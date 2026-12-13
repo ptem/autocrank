@@ -4,6 +4,7 @@ version = "0.2.3"
 edition = "2024"
 rust-version = "1.88"
 description = "Local-first, Merkle-verified iterative mathematics workbench"
+license = "MPL-2.0"
 repository = "https://github.com/ptem/autocrank"
 homepage = "https://ptem.github.io/autocrank/"
 
