@@ -8015,7 +8015,7 @@ button.ms-nav-add-foot:hover {
 
 /* Calm Editorial Paper Canvas (sized to real LaTeX/Typst page textwidth & font size) */
 .ms-doc-canvas {
-  --ms-text-w: 504px;
+  --ms-text-w: 655px;
   --ms-body-fs: 15.4px;
   width: 100%;
   max-width: calc(var(--ms-text-w) + 72px);

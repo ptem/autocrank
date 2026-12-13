@@ -87,7 +87,7 @@ pub(super) fn render_manuscript_dialogs(
             format!(r#"<option value="{val}"{sel}>{lbl}</option>"#)
         };
         let preset_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
             if cur.preset.is_none() {
                 " selected"
             } else {
@@ -97,7 +97,12 @@ pub(super) fn render_manuscript_dialogs(
             sel_opt(
                 cur.preset.map(PaperPreset::as_str),
                 "amsart",
-                "AMS preprint (amsart)"
+                "AMS preprint (arXiv)"
+            ),
+            sel_opt(
+                cur.preset.map(PaperPreset::as_str),
+                "amsjournal",
+                "AMS journal (strict)"
             ),
             sel_opt(
                 cur.preset.map(PaperPreset::as_str),

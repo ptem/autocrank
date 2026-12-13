@@ -53,6 +53,8 @@ impl ManuscriptEngine {
 pub enum PaperPreset {
     #[default]
     Amsart,
+    #[serde(rename = "amsjournal")]
+    AmsJournal,
     Article,
     Custom,
 }
@@ -60,7 +62,8 @@ pub enum PaperPreset {
 impl PaperPreset {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "amsart" | "ams" => Some(Self::Amsart),
+            "amsart" | "ams" | "arxiv" => Some(Self::Amsart),
+            "amsjournal" | "ams-journal" | "journal" => Some(Self::AmsJournal),
             "article" => Some(Self::Article),
             "custom" => Some(Self::Custom),
             _ => None,
@@ -70,6 +73,7 @@ impl PaperPreset {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Amsart => "amsart",
+            Self::AmsJournal => "amsjournal",
             Self::Article => "article",
             Self::Custom => "custom",
         }
@@ -77,7 +81,8 @@ impl PaperPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Amsart => "AMS preprint (amsart)",
+            Self::Amsart => "AMS preprint (arXiv)",
+            Self::AmsJournal => "AMS journal (strict)",
             Self::Article => "Standard article",
             Self::Custom => "Custom preamble",
         }

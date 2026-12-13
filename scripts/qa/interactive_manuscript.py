@@ -232,7 +232,8 @@ def run_manuscript_interactive_suite(
         ):
             problems.append("raw TeX local override confirm did not persist safely")
 
-    # 9. Paper formatting modal opens and saves cleanly.
+    # 9. Paper formatting modal opens and saves cleanly (switching to strict AMS journal 12pt
+    #    updates paper.tex preamble and narrows measure to 5.0in so wide display math flags overfull).
     eval_js(cdp, "document.querySelector('[data-ms-open-format]').click()", return_by_value=False)
     fmt_open = bool(eval_js(cdp, "document.getElementById('ms-format-dialog').open"))
     if not fmt_open:
@@ -241,6 +242,8 @@ def run_manuscript_interactive_suite(
         eval_js(
             cdp,
             """(() => {
+                  const p = document.querySelector('#ms-format-form select[name="preset"]');
+                  if (p) p.value = 'amsjournal';
                   const sel = document.querySelector('#ms-format-form select[name="font_size"]');
                   if (sel) sel.value = '12pt';
                   document.querySelector('#ms-format-form button[type="submit"]').click();

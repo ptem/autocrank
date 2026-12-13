@@ -1137,10 +1137,22 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
         );
 
         // Real page geometry tracks preset, margins, font size, and geometry preamble overrides.
+        // Default arXiv amsart uses 1in margins (6.5in textwidth); strict AMS journal uses 5.0in.
         let ams_default =
             compute_page_geometry(ManuscriptEngine::Tex, &ResolvedManuscriptFormat::default());
-        assert_eq!(ams_default.text_width_px, 504);
-        assert!(ams_default.label.contains("5.0in text"));
+        assert_eq!(ams_default.text_width_px, 655);
+        assert!(ams_default.label.contains("6.5in text"));
+
+        let ams_journal = compute_page_geometry(
+            ManuscriptEngine::Tex,
+            &ResolvedManuscriptFormat {
+                preset: PaperPreset::AmsJournal,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ams_journal.text_width_px, 504);
+        assert!(ams_journal.label.contains("5.0in text"));
+        assert!(ams_journal.label.contains("1.75in margins"));
 
         let art_1in = compute_page_geometry(
             ManuscriptEngine::Tex,
@@ -1152,17 +1164,17 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
         assert_eq!(art_1in.text_width_px, 655);
         assert!(art_1in.label.contains("6.5in text"));
 
-        let ams_1in = compute_page_geometry(
+        let ams_125 = compute_page_geometry(
             ManuscriptEngine::Tex,
             &ResolvedManuscriptFormat {
                 preset: PaperPreset::Amsart,
-                margins: PaperMargins::In1,
+                margins: PaperMargins::In125,
                 font_size: PaperFontSize::Pt12,
                 ..Default::default()
             },
         );
-        assert_eq!(ams_1in.text_width_px, 655);
-        assert!((ams_1in.body_font_px - 16.8).abs() < 0.05);
+        assert_eq!(ams_125.text_width_px, 605);
+        assert!((ams_125.body_font_px - 16.8).abs() < 0.05);
 
         let custom_geom = compute_page_geometry(
             ManuscriptEngine::Tex,

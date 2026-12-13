@@ -295,6 +295,24 @@ fn render_tex_preamble(
         PaperPreset::Amsart => {
             lines.push(format!("\\documentclass[{fsize},{eq}]{{amsart}}"));
             lines.push("\\usepackage[T1]{fontenc}".into());
+            lines.push("\\usepackage{lmodern}".into());
+            let m = match fmt.margins {
+                PaperMargins::Default => "1in",
+                other => other.as_str(),
+            };
+            lines.push(format!("\\usepackage[margin={m}]{{geometry}}"));
+            lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
+            lines.push("\\usepackage{microtype}".into());
+            lines.push("\\usepackage{xcolor}".into());
+            lines.push(
+                "\\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black,bookmarksnumbered=true]{hyperref}".into(),
+            );
+            lines.push("\\allowdisplaybreaks[1]".into());
+        }
+        PaperPreset::AmsJournal => {
+            lines.push(format!("\\documentclass[{fsize},{eq}]{{amsart}}"));
+            lines.push("\\usepackage[T1]{fontenc}".into());
+            lines.push("\\usepackage{lmodern}".into());
             if fmt.margins != PaperMargins::Default {
                 lines.push(format!(
                     "\\usepackage[margin={}]{{geometry}}",
@@ -302,22 +320,27 @@ fn render_tex_preamble(
                 ));
             }
             lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
+            lines.push("\\usepackage{xcolor}".into());
             lines.push(
-                "\\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}".into(),
+                "\\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black,bookmarksnumbered=true]{hyperref}".into(),
             );
         }
         PaperPreset::Article => {
             lines.push(format!("\\documentclass[{fsize},{eq}]{{article}}"));
             lines.push("\\usepackage[T1]{fontenc}".into());
+            lines.push("\\usepackage{lmodern}".into());
             let m = match fmt.margins {
                 PaperMargins::Default => "1in",
                 other => other.as_str(),
             };
             lines.push(format!("\\usepackage[margin={m}]{{geometry}}"));
             lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
+            lines.push("\\usepackage{microtype}".into());
+            lines.push("\\usepackage{xcolor}".into());
             lines.push(
-                "\\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue]{hyperref}".into(),
+                "\\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black,bookmarksnumbered=true]{hyperref}".into(),
             );
+            lines.push("\\allowdisplaybreaks[1]".into());
         }
         PaperPreset::Custom => {
             if fmt.extra_preamble.trim().is_empty() {
@@ -343,8 +366,10 @@ fn render_tex_preamble(
         lines.push("\\newtheorem{example}[theorem]{Example}".into());
         lines.push("\\theoremstyle{remark}".into());
         lines.push("\\newtheorem{remark}[theorem]{Remark}".into());
-        if fmt.thm_numbering == ThmNumbering::Section {
-            lines.push("\\numberwithin{equation}{section}".into());
+        match fmt.thm_numbering {
+            ThmNumbering::Section => lines.push("\\numberwithin{equation}{section}".into()),
+            ThmNumbering::Subsection => lines.push("\\numberwithin{equation}{subsection}".into()),
+            ThmNumbering::Global => {}
         }
     }
 
@@ -503,9 +528,11 @@ pub fn compute_page_geometry(
             PaperMargins::Default => match engine {
                 ManuscriptEngine::Typst => page_w_pt - 144.0,
                 ManuscriptEngine::Tex => match fmt.preset {
-                    // Authentic amsart \calclayout textwidth is 360pt (5.0in).
-                    PaperPreset::Amsart => 360.0,
-                    PaperPreset::Article | PaperPreset::Custom => page_w_pt - 144.0,
+                    // Authentic bare amsart \calclayout textwidth is 360pt (5.0in / 1.75in margins).
+                    PaperPreset::AmsJournal => 360.0,
+                    PaperPreset::Amsart | PaperPreset::Article | PaperPreset::Custom => {
+                        page_w_pt - 144.0
+                    }
                 },
             },
         }
@@ -521,7 +548,10 @@ pub fn compute_page_geometry(
 
     let class_lbl = match engine {
         ManuscriptEngine::Typst => "typst",
-        ManuscriptEngine::Tex => fmt.preset.as_str(),
+        ManuscriptEngine::Tex => match fmt.preset {
+            PaperPreset::AmsJournal => "amsart (journal)",
+            other => other.as_str(),
+        },
     };
     let paper_tag = if is_a4 { "A4" } else { "Letter" };
     let label = format!(

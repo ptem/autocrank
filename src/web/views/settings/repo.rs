@@ -26,7 +26,7 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
             format!(r#"<option value="{v}"{s}>{lbl}</option>"#)
         };
         let p_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
+            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
             if cfg.preset.is_none() {
                 " selected"
             } else {
@@ -36,7 +36,12 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
             sel(
                 cfg.preset.map(PaperPreset::as_str),
                 "amsart",
-                "AMS preprint (amsart)"
+                "AMS preprint (arXiv)"
+            ),
+            sel(
+                cfg.preset.map(PaperPreset::as_str),
+                "amsjournal",
+                "AMS journal (strict)"
             ),
             sel(
                 cfg.preset.map(PaperPreset::as_str),
