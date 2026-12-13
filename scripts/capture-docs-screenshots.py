@@ -24,14 +24,16 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-import seed_showcase as seeder  # noqa: E402
-from _cdp_qa import (  # noqa: E402
+from qa import fixtures as seeder  # noqa: E402
+from qa.cdp import (  # noqa: E402
     SimpleCDPClient,
     find_chromium,
     launch_chromium,
+    stop_proc,
+)
+from qa.harness import (  # noqa: E402
     resolve_and_ensure_binary,
     start_isolated_server,
-    stop_proc,
     verify_view,
 )
 

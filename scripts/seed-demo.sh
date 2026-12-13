@@ -5,7 +5,21 @@ set -euo pipefail
 # (default: /tmp/autocrank-demo) via `scripts/seed_showcase.py`.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TARGET="${1:-/tmp/autocrank-demo}"
+TARGET="/tmp/autocrank-demo"
+SCENARIO="showcase"
+ORIG_ARGS=("$@")
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --scenario|--kind)
+      SCENARIO="${2:-showcase}"
+      shift 2
+      ;;
+    *)
+      TARGET="$1"
+      shift
+      ;;
+  esac
+done
 DEFAULT_BIN="$ROOT/target/debug/autocrank"
 EXPLICIT_BIN="${AUTOCRANK_BIN:-}"
 
@@ -38,7 +52,7 @@ fi
 if ! command -v python3 >/dev/null 2>&1 || ! command -v lean >/dev/null 2>&1 || { [[ "$NEED_CARGO" -eq 1 ]] && ! command -v cargo >/dev/null 2>&1; }; then
   if command -v nix >/dev/null 2>&1 && [[ -z "${AUTOCRANK_SEED_IN_NIX:-}" ]]; then
     export AUTOCRANK_SEED_IN_NIX=1
-    exec nix develop "$ROOT#qa" --command "$ROOT/scripts/seed-demo.sh" "$TARGET"
+    exec nix develop "$ROOT#qa" --command "$ROOT/scripts/seed-demo.sh" "${ORIG_ARGS[@]}"
   fi
 fi
 
@@ -56,4 +70,4 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-exec python3 "$ROOT/scripts/seed_showcase.py" --bin "$BIN" "$TARGET"
+exec python3 "$ROOT/scripts/seed_showcase.py" --bin "$BIN" --scenario "$SCENARIO" "$TARGET"
