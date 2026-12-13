@@ -198,7 +198,7 @@ def run_export_and_a11y_suites(
             """(() => {
                   const rootLinks = Array.from(document.querySelectorAll('a[href^="/"], iframe[src^="/"]')).map(el => el.getAttribute('href') || el.getAttribute('src'));
                   const slabs = document.querySelectorAll('.ms-card-slab').length;
-                  document.getElementById('ms-compact-btn')?.click();
+                  document.querySelector('[data-ms-density="outline"]')?.click();
                   const compactOk = !!document.getElementById('ms-paper-doc')?.classList.contains('is-compact');
                   const pdfFrame = document.getElementById('ms-pdf-frame');
                   return {

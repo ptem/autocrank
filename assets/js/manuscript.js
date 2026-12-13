@@ -83,14 +83,20 @@
       p.hidden = p.getAttribute("data-ms-panel") !== ui.view;
     });
 
-    // Compact outline fold lens on Paper doc
+    // Editor vs Outline view density on Paper doc
     var docEl = document.getElementById("ms-paper-doc");
     if (docEl) docEl.classList.toggle("is-compact", ui.compact);
-    var cBtn = document.getElementById("ms-compact-btn");
-    if (cBtn) {
-      cBtn.classList.toggle("is-active", ui.compact);
-      cBtn.setAttribute("aria-pressed", ui.compact ? "true" : "false");
-      cBtn.hidden = ui.view !== "paper";
+    shell.querySelectorAll("[data-ms-density]").forEach(function (b) {
+      var isOut = b.getAttribute("data-ms-density") === "outline";
+      var active = isOut === ui.compact;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    var foldAllBtn = document.getElementById("ms-fold-all-btn");
+    if (foldAllBtn) {
+      var bodies = Array.from(shell.querySelectorAll("[data-ms-sec-body]"));
+      var allFolded = bodies.length > 0 && bodies.every(function (el) { return !!ui.foldedSecs[el.getAttribute("data-ms-sec-body")]; });
+      foldAllBtn.textContent = allFolded ? "Expand all" : "Fold all";
     }
 
     // TeX split toggle + raw edit mode
@@ -416,21 +422,29 @@
     });
   }
 
-  function jumpToSourceLine(needle) {
-    ui.view = "tex";
-    applyUiState();
-    var codePane = document.getElementById("ms-code-pane");
-    if (!codePane || !needle) return;
-    codePane.querySelectorAll(".ms-code-line.is-jump-flash").forEach(function (l) { l.classList.remove("is-jump-flash"); });
-    var lines = codePane.querySelectorAll(".ms-code-line");
-    for (var i = 0; i < lines.length; i++) {
-      if ((lines[i].textContent || "").indexOf(needle) >= 0) {
-        lines[i].classList.add("is-jump-flash");
-        lines[i].scrollIntoView({ block: "center" });
-        break;
-      }
-    }
-  }
+  var texCtl = typeof window.autocrankCreateManuscriptTex === "function"
+    ? window.autocrankCreateManuscriptTex({
+        getSlug: function () { return msCfg.slug; },
+        getSourceSha: function () { return msCfg.sourceSha; },
+        postJson: postJson,
+        showToast: showToast,
+        setTexReadView: function () {
+          ui.view = "tex";
+          ui.rawEditing = false;
+          applyUiState();
+        },
+        onRawSaved: function (partial, ackCard) {
+          ui.rawEditing = false;
+          applyPartial(partial, null);
+          ackVersion();
+          showToast(ackCard ? "Saved TeX with local card wording override." : "Saved manuscript source.", false);
+        }
+      })
+    : null;
+
+  function clearSourceJump() { if (texCtl) texCtl.clearSourceJump(); }
+  function jumpToSourceBlock(blockKey, label) { if (texCtl) texCtl.jumpToSourceBlock(blockKey, label); }
+  function saveRawSource(ack) { if (texCtl) texCtl.saveRawSource(ack); }
 
   function bindManuscriptEvents() {
     var searchInp = document.getElementById("ms-pool-search");
@@ -522,52 +536,11 @@
       });
     });
 
-    // Drag and drop (pool cards + placed items onto sections/subsections)
-    if (!msCfg.readOnly) {
-      shell.querySelectorAll("[data-ms-drag-card]").forEach(function (el) {
-        if (el._msDrag) return;
-        el._msDrag = true;
-        el.addEventListener("dragstart", function (ev) {
-          ev.dataTransfer.setData("text/plain", "pool:" + el.getAttribute("data-ms-drag-card"));
-        });
-      });
-      shell.querySelectorAll("[data-ms-drag-item]").forEach(function (el) {
-        if (el._msDrag) return;
-        el._msDrag = true;
-        el.addEventListener("dragstart", function (ev) {
-          if (el.classList.contains("is-editing")) { ev.preventDefault(); return; }
-          ev.dataTransfer.setData("text/plain", "item:" + el.getAttribute("data-ms-drag-item"));
-        });
-      });
-      shell.querySelectorAll("[data-ms-drop]").forEach(function (grp) {
-        if (grp._msDrop) return;
-        grp._msDrop = true;
-        grp.addEventListener("dragover", function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          grp.classList.add("is-drop-target");
-        });
-        grp.addEventListener("dragleave", function () {
-          grp.classList.remove("is-drop-target");
-        });
-        grp.addEventListener("drop", function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          grp.classList.remove("is-drop-target");
-          var payload = ev.dataTransfer.getData("text/plain") || "";
-          var target = grp.getAttribute("data-ms-drop");
-          if (payload.indexOf("pool:") === 0) {
-            sendStructure({ op: "place_card", container: target, card_ref: payload.slice(5) });
-          } else if (payload.indexOf("item:") === 0) {
-            var p = payload.slice(5).split("|");
-            sendStructure({
-              op: "drag_move",
-              container: p[0],
-              index: parseInt(p[1], 10),
-              target_container: target
-            });
-          }
-        });
+    // Drag and drop (sections, subsections, pool cards, and placed items with live drop indicator)
+    if (typeof window.autocrankInitManuscriptDnd === "function") {
+      window.autocrankInitManuscriptDnd(shell, {
+        readOnly: msCfg.readOnly,
+        sendStructure: sendStructure
       });
     }
 
@@ -610,10 +583,33 @@
       applyUiState();
       return;
     }
-    if (el.hasAttribute("data-ms-toggle-compact")) {
-      ui.compact = !ui.compact;
+    var densityVal = el.getAttribute("data-ms-density");
+    if (densityVal) {
+      ui.compact = densityVal === "outline";
       try { sessionStorage.setItem("autocrank_ms_compact", ui.compact ? "1" : "0"); } catch (_) {}
       applyUiState();
+      return;
+    }
+    if (el.hasAttribute("data-ms-fold-all")) {
+      var bodies = Array.from(shell.querySelectorAll("[data-ms-sec-body]"));
+      var allFolded = bodies.length > 0 && bodies.every(function (b) { return !!ui.foldedSecs[b.getAttribute("data-ms-sec-body")]; });
+      var nextState = !allFolded;
+      bodies.forEach(function (b) {
+        var sid = b.getAttribute("data-ms-sec-body");
+        if (!sid) return;
+        ui.foldedSecs[sid] = nextState;
+        b.hidden = nextState;
+        var btn = shell.querySelector('[data-ms-fold-sec="' + sid + '"]');
+        if (btn) {
+          btn.setAttribute("aria-expanded", nextState ? "false" : "true");
+          btn.innerHTML = nextState ? "&#9656;" : "&#9662;";
+        }
+      });
+      applyUiState();
+      return;
+    }
+    if (el.id === "ms-jump-clear") {
+      clearSourceJump();
       return;
     }
     var texSp = el.getAttribute("data-ms-texsplit");
@@ -623,26 +619,16 @@
       return;
     }
     if (el.id === "ms-raw-edit-toggle") {
+      var savedLine = texCtl ? texCtl.consumeJumpLine() : null;
       ui.rawEditing = !ui.rawEditing;
       applyUiState();
+      if (ui.rawEditing && savedLine && texCtl) {
+        texCtl.scrollRawTextareaToLine(document.getElementById("ms-raw-source-ta"), savedLine);
+      }
       return;
     }
     if (el.id === "ms-raw-save-btn") {
-      var rawTa = document.getElementById("ms-raw-source-ta");
-      if (rawTa) {
-        postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/source/save", {
-          raw_text: rawTa.value,
-          expected_source_sha256: msCfg.sourceSha
-        }).then(function (res) {
-          if (res.ok && res.body && res.body.partial) {
-            applyPartial(res.body.partial, null);
-            ackVersion();
-            showToast("Saved manuscript source.", false);
-          } else {
-            showToast((res.body && res.body.error) || "Save failed", true);
-          }
-        });
-      }
+      saveRawSource(false);
       return;
     }
 
@@ -683,9 +669,15 @@
       return;
     }
     var jumpProse = el.getAttribute("data-ms-jump-prose");
-    if (jumpProse) { jumpToSourceLine("autocrank:prose " + jumpProse); return; }
+    if (jumpProse) {
+      jumpToSourceBlock("prose:" + jumpProse, el.getAttribute("data-ms-jump-label") || ("Prose · " + jumpProse));
+      return;
+    }
     var jumpSlotTex = el.getAttribute("data-ms-jump-slot-tex");
-    if (jumpSlotTex) { jumpToSourceLine("slot=" + jumpSlotTex); return; }
+    if (jumpSlotTex) {
+      jumpToSourceBlock("slot:" + jumpSlotTex, el.getAttribute("data-ms-jump-label") || jumpSlotTex);
+      return;
+    }
 
     var openProse = el.getAttribute("data-ms-open-prose");
     if (openProse) { openProseEditor(openProse); return; }
@@ -910,6 +902,17 @@
       ui.pendingConfirm = null;
       if (cd3 && cd3.open) cd3.close();
       if (typeof dcb === "function") dcb();
+      return;
+    }
+    if (ev.target && ev.target.id === "ms-raw-card-cancel") {
+      var rcd = document.getElementById("ms-raw-card-dialog");
+      if (rcd && rcd.open) rcd.close();
+      return;
+    }
+    if (ev.target && ev.target.id === "ms-raw-card-confirm") {
+      var rcd2 = document.getElementById("ms-raw-card-dialog");
+      if (rcd2 && rcd2.open) rcd2.close();
+      saveRawSource(true);
     }
   });
 
@@ -944,10 +947,14 @@
     });
   }
 
-  // Hotkey: O toggles Compact outline fold (note: [ and ] are already handled globally by core.js!)
+  // Hotkeys: O toggles Editor / Outline; Escape clears active TeX block jump highlight.
   document.addEventListener("keydown", function (ev) {
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (isTypingEl(ev.target) || document.querySelector("dialog[open]")) return;
+    if (ev.key === "Escape" && ui.view === "tex") {
+      clearSourceJump();
+      return;
+    }
     if (ev.key === "o" || ev.key === "O") {
       if (ui.view === "paper") {
         ev.preventDefault();

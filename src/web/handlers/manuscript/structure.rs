@@ -40,6 +40,8 @@ pub struct StructureRequest {
     #[serde(default)]
     index: Option<usize>,
     #[serde(default)]
+    target_index: Option<usize>,
+    #[serde(default)]
     delta: Option<isize>,
     #[serde(default)]
     title: String,
@@ -191,6 +193,45 @@ fn apply_section_op(
                     && (next as usize) < manifest.sections.len()
                 {
                     manifest.sections.swap(i, next as usize);
+                }
+            }
+            true
+        }
+        "drag_move_section" => {
+            if let (Some(src), Some(mut dst)) = (req.index, req.target_index)
+                && src < manifest.sections.len()
+            {
+                let moved = manifest.sections.remove(src);
+                if src < dst {
+                    dst = dst.saturating_sub(1);
+                }
+                let idx = dst.min(manifest.sections.len());
+                manifest.sections.insert(idx, moved);
+            }
+            true
+        }
+        "drag_move_subsection" => {
+            if let (Some(src_idx), Some(mut dst_idx)) = (req.index, req.target_index) {
+                let dst_sec_id = if req.target_container.is_empty() {
+                    req.sec_id.as_str()
+                } else {
+                    req.target_container.as_str()
+                };
+                let removed = manifest
+                    .sections
+                    .iter_mut()
+                    .find(|s| s.id == req.sec_id)
+                    .and_then(|s| {
+                        (src_idx < s.subsections.len()).then(|| s.subsections.remove(src_idx))
+                    });
+                if let Some(sub) = removed
+                    && let Some(dst_sec) = manifest.sections.iter_mut().find(|s| s.id == dst_sec_id)
+                {
+                    if req.sec_id == dst_sec_id && src_idx < dst_idx {
+                        dst_idx = dst_idx.saturating_sub(1);
+                    }
+                    let idx = dst_idx.min(dst_sec.subsections.len());
+                    dst_sec.subsections.insert(idx, sub);
                 }
             }
             true
@@ -403,9 +444,15 @@ fn apply_item_op(
                 && let Some(src_items) = container_items_mut(manifest, &req.container)
                 && src_idx < src_items.len()
             {
+                let same_container = req.container == req.target_container;
                 let moved = src_items.remove(src_idx);
                 if let Some(dst_items) = container_items_mut(manifest, &req.target_container) {
-                    dst_items.push(moved);
+                    let mut dst_idx = req.target_index.unwrap_or(dst_items.len());
+                    if same_container && src_idx < dst_idx {
+                        dst_idx = dst_idx.saturating_sub(1);
+                    }
+                    let clamped = dst_idx.min(dst_items.len());
+                    dst_items.insert(clamped, moved);
                 }
             }
             true

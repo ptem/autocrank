@@ -31,6 +31,20 @@ pub(super) fn render_manuscript_dialogs(
 </dialog>"##,
     );
 
+    // 1b. Raw TeX card-block edit notice modal (warns without forcing rigid DAG invalidation).
+    out.push_str(
+        r##"<dialog id="ms-raw-card-dialog" class="confirm-dialog ms-modal-wide" aria-labelledby="ms-raw-card-title">
+  <h2 id="ms-raw-card-title">Save edits inside synced card block?</h2>
+  <p id="ms-raw-card-lead" class="small muted"></p>
+  <ul id="ms-raw-card-list" class="ms-raw-card-list"></ul>
+  <p id="ms-raw-card-note" class="small muted">Card files under <code class="mono">threads/</code> and downstream Merkle hashes stay untouched. Modified block(s) will be marked as local paper wording so bulk card sync does not overwrite your wording, and you can diff or revert to the canonical card anytime.</p>
+  <div class="confirm-dialog-actions">
+    <button type="button" id="ms-raw-card-cancel" class="btn">Back to TeX editor</button>
+    <button type="button" id="ms-raw-card-confirm" class="btn primary">Save as local paper wording</button>
+  </div>
+</dialog>"##,
+    );
+
     // 2. Create new manuscript modal (data-no-dirty="1" so cancelling never marks page dirty).
     out.push_str(&format!(
         r##"<dialog id="ms-new-dialog" class="confirm-dialog ms-modal-wide" aria-labelledby="ms-new-title">

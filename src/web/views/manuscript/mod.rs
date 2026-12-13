@@ -1,6 +1,7 @@
 mod dialogs;
 mod editor;
 mod rails;
+mod tex;
 
 use crate::drivers::DriversFile;
 use crate::manuscript::{
@@ -36,7 +37,7 @@ pub struct ManuscriptViewOpts<'a> {
 }
 
 pub fn render_manuscript_diff_fragment(slot: &CardSlotInspection, ro: bool) -> String {
-    editor::render_diff_fragment(slot, ro)
+    tex::render_diff_fragment(slot, ro)
 }
 
 pub fn render_manuscript_prose_preview(input: &str) -> String {
@@ -194,6 +195,8 @@ pub fn render_manuscript_page(
 </div>
 {dialogs_html}
 <script type="application/json" id="autocrank-manuscript-config">{boot_cfg}</script>
+<script src="/assets/js/manuscript-dnd.js" defer></script>
+<script src="/assets/js/manuscript-tex.js" defer></script>
 <script src="/assets/js/manuscript.js" defer></script>"##,
         slug_esc = escape_html(slug),
     );

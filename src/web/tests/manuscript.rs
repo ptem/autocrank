@@ -67,7 +67,10 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     let page_html = app.get_ok("/manuscript/spectral-bounds").await;
     assert!(page_html.contains("Spectral Bounds"));
     assert!(page_html.contains(r#"id="ms-confirm-dialog""#));
-    assert!(page_html.contains(r#"id="ms-compact-btn""#));
+    assert!(page_html.contains(r#"id="ms-raw-card-dialog""#));
+    assert!(page_html.contains(r#"id="ms-density-seg""#));
+    assert!(page_html.contains("ms-grip-svg"));
+    assert!(!page_html.contains("&#8942;"));
 
     // 3. Structure ops: add section, add subsection, place cross-thread cards, add & save prose,
     //    then delete prose with stash_prose=true and restore from stash.
@@ -102,6 +105,28 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
         )
         .await;
     assert_eq!(r_c2.status(), StatusCode::OK);
+
+    // Drag-reorder sections (move sec-2 above sec-1, then back) and verify order in paper.toml.
+    let r_drag_sec = app
+        .post_json(
+            "/manuscript/spectral-bounds/structure",
+            r#"{"op":"drag_move_section","index":1,"target_index":0}"#,
+        )
+        .await;
+    assert_eq!(r_drag_sec.status(), StatusCode::OK);
+    let m_swapped = crate::manuscript::load_paper_manifest(root, "spectral-bounds").unwrap();
+    assert_eq!(m_swapped.sections[0].id, "sec-2");
+    assert_eq!(m_swapped.sections[1].id, "sec-1");
+    let r_drag_sec_back = app
+        .post_json(
+            "/manuscript/spectral-bounds/structure",
+            r#"{"op":"drag_move_section","index":0,"target_index":2}"#,
+        )
+        .await;
+    assert_eq!(r_drag_sec_back.status(), StatusCode::OK);
+    let m_restored = crate::manuscript::load_paper_manifest(root, "spectral-bounds").unwrap();
+    assert_eq!(m_restored.sections[0].id, "sec-1");
+    assert_eq!(m_restored.sections[1].id, "sec-2");
 
     // Save prose inline + verify 409 optimistic conflict guard.
     let r_prose_ok = app
@@ -241,6 +266,49 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     assert_eq!(r_paper_fmt.status(), StatusCode::SEE_OTHER);
     let tex_after_fmt = std::fs::read_to_string(&tex_path).unwrap();
     assert!(tex_after_fmt.contains("\\documentclass[11pt,reqno]{amsart}"));
+
+    // 5b. Raw TeX edit inside a synced card block requires explicit confirmation modal before saving,
+    //     and once acknowledged records LocalOverride without mutating threads/ card files.
+    let card1_before = std::fs::read_to_string(&card1).unwrap();
+    let tweaked_raw = tex_after_fmt.replace(
+        "Extra upstream statement detail.",
+        "Polished local paper phrasing.",
+    );
+    assert_ne!(tweaked_raw, tex_after_fmt);
+    let r_raw_warn = app
+        .post_json(
+            "/manuscript/spectral-bounds/source/save",
+            &serde_json::json!({ "raw_text": tweaked_raw }).to_string(),
+        )
+        .await;
+    assert_eq!(r_raw_warn.status(), StatusCode::OK);
+    let warn_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_raw_warn).await).unwrap();
+    assert_eq!(warn_json["ok"], false);
+    assert_eq!(warn_json["needs_confirmation"], true);
+    assert_eq!(warn_json["modified_cards"][0]["card_ref"], "t1/base-lemma");
+    // File on disk must remain untouched until user confirms.
+    assert_eq!(std::fs::read_to_string(&tex_path).unwrap(), tex_after_fmt);
+
+    let r_raw_ack = app
+        .post_json(
+            "/manuscript/spectral-bounds/source/save",
+            &serde_json::json!({ "raw_text": tweaked_raw, "acknowledge_card_edits": true })
+                .to_string(),
+        )
+        .await;
+    assert_eq!(r_raw_ack.status(), StatusCode::OK);
+    let ack_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_raw_ack).await).unwrap();
+    assert_eq!(ack_json["ok"], true);
+    assert_eq!(std::fs::read_to_string(&card1).unwrap(), card1_before);
+    let ws_after_raw = Workspace::load(root).unwrap();
+    let ws_eval_raw = evaluate_workspace(&ws_after_raw);
+    let insp_raw = inspect_manuscript(&ws_after_raw, &ws_eval_raw, "spectral-bounds").unwrap();
+    assert_eq!(
+        insp_raw.slots["t1/base-lemma:full"].state,
+        CardSyncState::LocalOverride
+    );
 
     // 6. Fake compiled PDF + ReadOnly check + static export (include_pdfs = false still copies paper.pdf).
     std::fs::write(

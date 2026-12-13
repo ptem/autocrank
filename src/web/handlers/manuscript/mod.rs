@@ -6,9 +6,9 @@ use crate::drivers::load_drivers;
 use crate::manuscript::{
     CardSyncAction, ManuscriptEngine, WORKSPACE_MANUSCRIPT_NAMESPACE, compile_manuscript_pdf,
     create_manuscript, inspect_manuscript, list_manuscripts, load_paper_manifest, manuscript_dir,
-    parse_format_config_fields, save_global_manuscript_format, save_paper_manifest,
-    sync_manuscript_files, update_prose_block_in_file, validate_manuscript_slug,
-    verify_manuscript_with_lock,
+    parse_fenced_manuscript, parse_format_config_fields, save_global_manuscript_format,
+    save_paper_manifest, sync_manuscript_files, update_prose_block_in_file,
+    validate_manuscript_slug, verify_manuscript_with_lock,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
@@ -551,6 +551,55 @@ pub struct SaveSourceRequest {
     raw_text: String,
     #[serde(default)]
     expected_source_sha256: String,
+    #[serde(default)]
+    acknowledge_card_edits: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ModifiedCardBlockNotice {
+    slot: String,
+    card_ref: String,
+    title: String,
+    kind: &'static str,
+}
+
+fn detect_modified_card_blocks(
+    ws: &Workspace,
+    manifest: &crate::manuscript::PaperManifest,
+    old_raw: &str,
+    new_raw: &str,
+) -> Vec<ModifiedCardBlockNotice> {
+    let old_parsed = parse_fenced_manuscript(old_raw, manifest.engine);
+    let new_parsed = parse_fenced_manuscript(new_raw, manifest.engine);
+    let mut out = Vec::new();
+    for (card_ref, slot_id, _, _) in manifest.placed_cards() {
+        let Some(old_blk) = old_parsed.card_blocks.get(&slot_id) else {
+            continue;
+        };
+        let title = card_ref
+            .split_once('/')
+            .and_then(|(th, cid)| ws.threads.get(th)?.claims.get(cid))
+            .map(|c| c.frontmatter.title.clone())
+            .unwrap_or_else(|| card_ref.clone());
+        match new_parsed.card_blocks.get(&slot_id) {
+            None => out.push(ModifiedCardBlockNotice {
+                slot: slot_id,
+                card_ref,
+                title,
+                kind: "fence_removed",
+            }),
+            Some(new_blk) if old_blk.body.trim() != new_blk.body.trim() => {
+                out.push(ModifiedCardBlockNotice {
+                    slot: slot_id,
+                    card_ref,
+                    title,
+                    kind: "edited",
+                });
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 pub async fn save_source_handler(
@@ -588,6 +637,19 @@ pub async fn save_source_handler(
         );
     }
     let normalized = req.raw_text.replace("\r\n", "\n");
+    if !req.acknowledge_card_edits {
+        let existing_str = String::from_utf8_lossy(&existing);
+        let modified_cards =
+            detect_modified_card_blocks(&ws, &manifest, &existing_str, &normalized);
+        if !modified_cards.is_empty() {
+            return Json(serde_json::json!({
+                "ok": false,
+                "needs_confirmation": true,
+                "modified_cards": modified_cards
+            }))
+            .into_response();
+        }
+    }
     if let Err(e) = atomic_write_bytes(&src_path, normalized.as_bytes()) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }

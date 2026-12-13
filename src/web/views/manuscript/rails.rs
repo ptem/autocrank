@@ -287,11 +287,12 @@ pub(super) fn render_right_rail_inner(
 
     let clean_slots = insp.clean_update_slots();
     let conflict_slots = insp.conflict_slots();
-    let override_count = insp
+    let override_slots: Vec<&str> = insp
         .slots
         .values()
         .filter(|s| s.state == CardSyncState::LocalOverride)
-        .count();
+        .map(|s| s.slot.as_str())
+        .collect();
 
     // 1. Checks tab body.
     let mut checks_html = String::new();
@@ -379,10 +380,21 @@ pub(super) fn render_right_rail_inner(
             ));
         }
     }
-    if override_count > 0 {
-        checks_html.push_str(&format!(
-            r#"<div class="ms-gate-row is-live">{override_count} card block(s) keeping local paper wording override.</div>"#
-        ));
+    for slot_id in &override_slots {
+        if let Some(s) = insp.slots.get(*slot_id) {
+            let jump = if ro {
+                String::new()
+            } else {
+                format!(
+                    r#"<button type="button" class="btn ms-xs ghost" data-ms-open-diff="{}">Diff</button>"#,
+                    escape_html(&s.slot)
+                )
+            };
+            checks_html.push_str(&format!(
+                r#"<div class="ms-gate-row is-live"><div class="ms-gate-top"><span class="fw-500">Local paper wording</span>{jump}</div><div class="mono subtle ms-gate-sub">{}</div></div>"#,
+                escape_html(&s.card_ref)
+            ));
+        }
     }
     checks_html.push_str("</div>");
 

@@ -1,9 +1,12 @@
+use super::tex::{render_pdf_view, render_tex_view};
 use crate::manuscript::{
-    CardRenderMode, CardSlotInspection, CardSyncState, DiffLineKind, ManuscriptInspection,
+    CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptInspection,
     ManuscriptPrecheckReport, ManuscriptSummary, PaperItem,
 };
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::web::state::AccessMode;
+
+const DRAG_GRIP_SVG: &str = r#"<svg class="ms-grip-svg" width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1.15"/><circle cx="7" cy="3" r="1.15"/><circle cx="3" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="3" cy="11" r="1.15"/><circle cx="7" cy="11" r="1.15"/></svg>"#;
 
 /// Convert lightweight LaTeX prose markup outside math spans (`\textbf{}`, `\emph{}`, `\textit{}`,
 /// `\texttt{}`, `\cite{}`, `\ref{}`, `\eqref{}`, and non-breaking `~`) into clean Markdown before
@@ -133,111 +136,6 @@ fn convert_tex_prose_chunk(chunk: &str) -> String {
     out
 }
 
-pub(super) fn render_diff_fragment(slot: &CardSlotInspection, ro: bool) -> String {
-    let is_conflict = slot.state == CardSyncState::LocalConflict;
-    let scope_cls = if is_conflict { " is-conflict" } else { "" };
-    let scope_lbl = if is_conflict {
-        "Local + upstream conflict"
-    } else if slot.diff_scope.is_empty() {
-        "Card update"
-    } else {
-        slot.diff_scope.as_str()
-    };
-
-    let mut unified_html = String::new();
-    let mut split_html = String::new();
-    for h in &slot.hunks {
-        let sec_esc = escape_html(&h.section);
-        unified_html.push_str(&format!(
-            r#"<div class="ms-diff-hunk-lbl">## {sec_esc}</div><div class="ms-diff-uni">"#
-        ));
-        let mut left_col = String::new();
-        let mut right_col = String::new();
-        for ln in &h.lines {
-            let (cls, sig) = match ln.kind {
-                DiffLineKind::Context => ("is-ctx", " "),
-                DiffLineKind::Del => ("is-del", "-"),
-                DiffLineKind::Add => ("is-add", "+"),
-            };
-            let txt = escape_html(&ln.text);
-            unified_html.push_str(&format!(
-                r#"<div class="ms-dline {cls}"><span class="ms-dln tabular">{}</span><span class="ms-dsig">{sig}</span><span class="ms-dtxt">{txt}</span></div>"#,
-                ln.line_no
-            ));
-            if ln.kind != DiffLineKind::Add {
-                left_col.push_str(&format!(r#"<div class="ms-dsline {cls}">{txt}</div>"#));
-            }
-            if ln.kind != DiffLineKind::Del {
-                right_col.push_str(&format!(r#"<div class="ms-dsline {cls}">{txt}</div>"#));
-            }
-        }
-        unified_html.push_str("</div>");
-        let left_hd = if is_conflict {
-            format!(
-                "In paper (local edit &middot; base {})",
-                escape_html(&slot.paper_hash)
-            )
-        } else {
-            format!("In paper ({})", escape_html(&slot.paper_hash))
-        };
-        let right_hd = format!("Upstream card ({})", escape_html(&slot.upstream_hash));
-        split_html.push_str(&format!(
-            r#"<div class="ms-diff-hunk-lbl">## {sec_esc}</div><div class="ms-diff-split"><div class="ms-diff-col"><div class="ms-diff-col-hd">{left_hd}</div>{left_col}</div><div class="ms-diff-col"><div class="ms-diff-col-hd">{right_hd}</div>{right_col}</div></div>"#
-        ));
-    }
-
-    let foot_note = if is_conflict {
-        "Local TeX edit detected inside this fenced block. Bulk sync skips conflicts."
-    } else if slot.diff_scope.contains("Statement") {
-        "Statement changed upstream. Review adjacent prose after accepting."
-    } else {
-        "Clean fast-forward inside fenced card block. Surrounding prose stays untouched."
-    };
-
-    let slot_esc = escape_html(&slot.slot);
-    let actions = if ro {
-        String::new()
-    } else {
-        let merge_btn = if is_conflict {
-            format!(
-                r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}">Merge in TeX</button>"#
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            r#"{merge_btn}<button type="button" class="btn ms-xs" data-ms-keep-local="{slot_esc}">Keep local</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}">Accept upstream</button>"#
-        )
-    };
-
-    format!(
-        r##"<div class="ms-diff-drawer diff-view" data-ms-diff-body="1">
-  <div class="ms-diff-head">
-    <div class="ms-diff-meta">
-      <span class="ms-diff-scope{scope_cls}">{scope_lbl}</span>
-      <span class="mono">{ph} &rarr; {uh}</span>
-    </div>
-    <div class="ms-diff-ctrls">
-      <div class="ms-seg ms-seg-xs">
-        <button type="button" class="is-active" data-ms-dmode="unified">Unified</button>
-        <button type="button" data-ms-dmode="split">Side-by-side</button>
-      </div>
-      <button type="button" class="btn ms-icon-xs" data-ms-close-diff="{slot_esc}" title="Close diff">&times;</button>
-    </div>
-  </div>
-  <div data-ms-dview="unified">{unified_html}</div>
-  <div data-ms-dview="split" hidden>{split_html}</div>
-  <div class="ms-diff-foot">
-    <span class="small muted">{foot_note}</span>
-    <div class="ms-diff-acts">{actions}</div>
-  </div>
-</div>"##,
-        scope_lbl = escape_html(scope_lbl),
-        ph = escape_html(&slot.paper_hash),
-        uh = escape_html(&slot.upstream_hash),
-    )
-}
-
 pub(super) fn render_center_inner(
     insp: &ManuscriptInspection,
     summaries: &[ManuscriptSummary],
@@ -307,6 +205,12 @@ pub(super) fn render_center_inner(
         _ => String::new(),
     };
 
+    let paper_hint = if ro {
+        "Read-only view &middot; press O to switch Editor / Outline"
+    } else {
+        "Click prose to write &middot; drag handles to reorder &middot; O for Outline"
+    };
+
     let paper_doc_html = render_paper_document(insp, mode);
     let tex_pane_html = render_tex_view(insp, pre, mode);
     let pdf_pane_html = render_pdf_view(insp, mode);
@@ -332,7 +236,6 @@ pub(super) fn render_center_inner(
       <button type="button" data-ms-view="tex" role="tab" aria-selected="false">TeX</button>
       <button type="button" data-ms-view="pdf" role="tab" aria-selected="false">PDF</button>
     </div>
-    <button type="button" class="btn" id="ms-compact-btn" data-ms-toggle-compact="1" aria-pressed="false" title="Toggle compact outline fold (O)">Compact</button>
     {compile_btn}
     <button type="button" class="btn ms-icon-btn" data-ms-toggle-rail="right" aria-label="Toggle right panel" title="Toggle gates panel (])">
       {right_badge}<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1"/><line x1="10.5" y1="2.5" x2="10.5" y2="13.5"/></svg>
@@ -341,6 +244,16 @@ pub(super) fn render_center_inner(
 </div>
 {banner_html}
 <div class="ms-view-host" data-ms-panel="paper">
+  <div class="ms-paper-subbar">
+    <span class="ms-paper-subbar-hint">{paper_hint}</span>
+    <div class="ms-paper-subbar-right">
+      <button type="button" class="btn ms-xs ghost" id="ms-fold-all-btn" data-ms-fold-all="1" title="Fold or expand all sections">Fold all</button>
+      <div class="ms-seg ms-seg-xs" id="ms-density-seg" role="group" aria-label="Paper view density">
+        <button type="button" class="is-active" data-ms-density="editor" aria-pressed="true" title="Full paper editor (O)">Editor</button>
+        <button type="button" data-ms-density="outline" aria-pressed="false" title="Compact outline view (O)">Outline</button>
+      </div>
+    </div>
+  </div>
   <div class="ms-pane-scroll">
     <div class="ms-doc-canvas" id="ms-paper-doc" data-slug="{slug_esc}">{paper_doc_html}</div>
   </div>
@@ -361,7 +274,7 @@ fn render_prose_seam(ro: bool, ckey: &str, idx: usize, empty_hint: bool) -> Stri
     }
     let hint_cls = if empty_hint { " is-empty-hint" } else { "" };
     format!(
-        r#"<div class="ms-seam{hint_cls}"><div class="ms-seam-acts"><button type="button" class="ms-seam-btn" data-ms-insert-prose="{ck}|{idx}">+ Prose</button></div></div>"#,
+        r#"<div class="ms-seam{hint_cls}" data-ms-item-seam="{ck}|{idx}"><div class="ms-seam-acts"><button type="button" class="ms-seam-btn" data-ms-insert-prose="{ck}|{idx}">+ Prose</button></div></div>"#,
         ck = escape_html(ckey)
     )
 }
@@ -378,11 +291,11 @@ fn render_sec_seam(ro: bool, sec_idx: usize, sub_parent: Option<&str>) -> String
         None => String::new(),
     };
     format!(
-        r#"<div class="ms-seam is-sec-seam"><div class="ms-seam-acts"><button type="button" class="ms-seam-btn" data-ms-insert-sec="{sec_idx}">+ Section</button>{sub_btn}</div></div>"#
+        r#"<div class="ms-seam is-sec-seam" data-ms-sec-seam="{sec_idx}"><div class="ms-seam-acts"><button type="button" class="ms-seam-btn" data-ms-insert-sec="{sec_idx}">+ Section</button>{sub_btn}</div></div>"#
     )
 }
 
-fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMode) -> String {
+pub(super) fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMode) -> String {
     let ro = mode.is_read_only();
     let mut out = String::new();
     out.push_str(&render_sec_seam(ro, 0, None));
@@ -420,6 +333,21 @@ fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMode) -> Strin
                 r#"<input type="text" class="ms-sec-title-inp" value="{title_esc}" data-ms-sec-title="{sec_id_esc}" aria-label="Section title" />"#
             )
         };
+        let sec_drag_attr = if ro {
+            String::new()
+        } else {
+            format!(r#" draggable="true" data-ms-drag-sec="{si}""#)
+        };
+        let sec_grip = if ro {
+            ""
+        } else {
+            r#"<span class="ms-drag-grip ms-sec-grip" title="Drag to reorder section">"#
+        };
+        let sec_grip_html = if ro {
+            String::new()
+        } else {
+            format!("{sec_grip}{DRAG_GRIP_SVG}</span>")
+        };
         let sec_tools = if ro {
             String::new()
         } else {
@@ -440,16 +368,17 @@ fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMode) -> Strin
         };
 
         out.push_str(&format!(
-            r##"<section class="ms-doc-group" id="ms-sec-{sec_id_esc}" data-ms-drop="sec:{sec_id_esc}">
-  <div class="ms-sec-head">
+            r##"<section class="ms-doc-group ms-sec-block" id="ms-sec-{sec_id_esc}" data-ms-sec-idx="{si}" data-ms-sec-id="{sec_id_esc}" data-ms-drop="sec:{sec_id_esc}">
+  <div class="ms-sec-head"{sec_drag_attr}>
     <div class="ms-sec-head-left">
+      {sec_grip_html}
       <button type="button" class="ms-fold-btn" data-ms-fold-sec="{sec_id_esc}" aria-expanded="true" title="Fold section">&#9662;</button>
       <span class="ms-sec-num">{n}.</span>
       {title_ctrl}
     </div>
     {sec_tools}
   </div>
-  <div class="ms-sec-body" data-ms-sec-body="{sec_id_esc}">"##,
+  <div class="ms-sec-body" data-ms-sec-body="{sec_id_esc}" data-ms-item-list="sec:{sec_id_esc}">"##,
             n = si + 1
         ));
 
@@ -478,6 +407,18 @@ fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMode) -> Strin
                     r#"<input type="text" class="ms-sec-title-inp is-sub" value="{sub_title_esc}" data-ms-sub-title="{sec_id_esc}|{sub_id_esc}" aria-label="Subsection title" />"#
                 )
             };
+            let sub_drag_attr = if ro {
+                String::new()
+            } else {
+                format!(r#" draggable="true" data-ms-drag-sub="{sec_id_esc}|{sbi}""#)
+            };
+            let sub_grip_html = if ro {
+                String::new()
+            } else {
+                format!(
+                    r#"<span class="ms-drag-grip ms-sec-grip" title="Drag to reorder subsection">{DRAG_GRIP_SVG}</span>"#
+                )
+            };
             let sub_tools = if ro {
                 String::new()
             } else {
@@ -491,16 +432,17 @@ fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMode) -> Strin
             };
             let sub_ckey = format!("sub:{}:{}", sec.id, sub.id);
             out.push_str(&format!(
-                r##"<div class="ms-subsec-wrap ms-doc-group" id="ms-sec-{sub_id_esc}" data-ms-drop="{sub_ckey_esc}">
-  <div class="ms-sec-head is-sub">
+                r##"<div class="ms-subsec-wrap ms-doc-group" id="ms-sec-{sub_id_esc}" data-ms-sub-sec="{sec_id_esc}" data-ms-sub-idx="{sbi}" data-ms-drop="{sub_ckey_esc}">
+  <div class="ms-sec-head is-sub"{sub_drag_attr}>
     <div class="ms-sec-head-left">
+      {sub_grip_html}
       <button type="button" class="ms-fold-btn" data-ms-fold-sec="{sub_id_esc}" aria-expanded="true" title="Fold subsection">&#9662;</button>
       <span class="ms-sec-num">{n}.{sn}</span>
       {sub_ctrl}
     </div>
     {sub_tools}
   </div>
-  <div class="ms-sec-body" data-ms-sec-body="{sub_id_esc}">{items_html}</div>
+  <div class="ms-sec-body" data-ms-sec-body="{sub_id_esc}" data-ms-item-list="{sub_ckey_esc}">{items_html}</div>
 </div>"##,
                 sub_ckey_esc = escape_html(&sub_ckey),
                 n = si + 1,
@@ -584,6 +526,11 @@ fn render_prose_block(
         .find(|l| !l.trim().is_empty())
         .or(label)
         .unwrap_or("Empty prose block");
+    let jump_label = label
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| format!("Prose · {l}"))
+        .unwrap_or_else(|| format!("Prose · {prose_id}"));
+    let jump_label_esc = escape_html(&jump_label);
     let rendered = if raw_text.trim().is_empty() {
         r#"<span class="subtle">Click to write prose...</span>"#.to_string()
     } else {
@@ -593,12 +540,19 @@ fn render_prose_block(
     let drag_attr = if ro {
         String::new()
     } else {
-        format!(r#" draggable="true" data-ms-drag-item="{ckey_esc}|{idx}""#)
+        format!(
+            r#" draggable="true" data-ms-drag-item="{ckey_esc}|{idx}" data-ms-item-container="{ckey_esc}" data-ms-item-idx="{idx}""#
+        )
     };
     let grip = if ro {
-        ""
+        String::new()
     } else {
-        r#"<div class="ms-prose-gutter" title="Drag to reorder">&#8942;&#8942;</div>"#
+        format!(r#"<div class="ms-prose-gutter" title="Drag to reorder">{DRAG_GRIP_SVG}</div>"#)
+    };
+    let compact_grip = if ro {
+        String::new()
+    } else {
+        format!(r#"<span class="ms-drag-grip" title="Drag to reorder">{DRAG_GRIP_SVG}</span>"#)
     };
     let tools = if ro {
         String::new()
@@ -607,7 +561,7 @@ fn render_prose_block(
         let dn_dis = if idx + 1 >= total { " disabled" } else { "" };
         format!(
             r#"<div class="ms-hover-tools ms-prose-tools">
-  <button type="button" class="btn ms-xs ghost" data-ms-jump-prose="{pid_esc}" title="Show in paper.tex">.tex</button>
+  <button type="button" class="btn ms-xs ghost" data-ms-jump-prose="{pid_esc}" data-ms-jump-label="{jump_label_esc}" title="Show in paper.tex">.tex</button>
   <button type="button" class="btn ms-icon-xs" data-ms-move-item="{ckey_esc}|{idx}|-1"{up_dis} title="Move up">&uarr;</button>
   <button type="button" class="btn ms-icon-xs" data-ms-move-item="{ckey_esc}|{idx}|1"{dn_dis} title="Move down">&darr;</button>
   <button type="button" class="btn ms-icon-xs" data-ms-ask-del-prose="{ckey_esc}|{idx}|{pid_esc}" data-ms-has-text="{has_txt}" title="Stash or delete prose">&times;</button>
@@ -624,7 +578,7 @@ fn render_prose_block(
   <div class="ms-prose-edit-bar">
     <span class="mono">{line_span} &middot; <span data-ms-prose-status="{pid_esc}">synced to {}</span></span>
     <div class="ms-prose-edit-acts">
-      <button type="button" class="btn ms-xs ghost" data-ms-jump-prose="{pid_esc}">View in TeX</button>
+      <button type="button" class="btn ms-xs ghost" data-ms-jump-prose="{pid_esc}" data-ms-jump-label="{jump_label_esc}">View in TeX</button>
       <button type="button" class="btn ms-xs primary" data-ms-prose-done="{pid_esc}">Done</button>
     </div>
   </div>
@@ -640,10 +594,11 @@ fn render_prose_block(
     };
 
     format!(
-        r##"<div class="ms-prose-block" data-ms-prose-id="{pid_esc}"{drag_attr}>
+        r##"<div class="ms-prose-block ms-reorder-item" data-ms-prose-id="{pid_esc}"{drag_attr}>
   {grip}
   {tools}
   <div class="ms-prose-compact-row"{open_attr}>
+    {compact_grip}
     <span class="ms-out-kind">&para;</span>
     <span class="ms-prose-snippet">{snip_esc}</span>
   </div>
@@ -667,6 +622,7 @@ fn render_card_slab(
     let slot_esc = escape_html(&slot.slot);
     let ckey_esc = escape_html(ckey);
     let title_esc = escape_html(&slot.title);
+    let jump_label_esc = escape_html(&format!("{} {}", slot.env_label, slot.display_number));
 
     let state_cls = match slot.state {
         CardSyncState::LocalConflict => " is-conflict",
@@ -685,8 +641,9 @@ fn render_card_slab(
             r#"<button type="button" class="btn ms-xs warn-quiet" data-ms-toggle-diff="{slot_esc}" data-ms-card-ref="{}"><span class="ms-dot warn"></span>Updated</button>"#,
             escape_html(&slot.card_ref)
         ),
-        CardSyncState::LocalOverride if !ro => format!(
-            r#"<button type="button" class="btn ms-xs ghost" data-ms-accept-slot="{slot_esc}" title="Keeping local wording override; click to sync upstream"><span class="ms-dot live"></span>Local</button>"#
+        CardSyncState::LocalOverride if !is_static => format!(
+            r#"<button type="button" class="btn ms-xs ghost" data-ms-toggle-diff="{slot_esc}" data-ms-card-ref="{}" title="Local paper wording override; click to diff against canonical card"><span class="ms-dot live"></span>Local wording</button>"#,
+            escape_html(&slot.card_ref)
         ),
         CardSyncState::MissingCard => {
             r#"<span class="ms-st err"><span class="ms-dot err"></span>Missing</span>"#.to_string()
@@ -721,7 +678,7 @@ fn render_card_slab(
         format!(
             r#"<div class="ms-hover-tools">
   <select class="ms-sel-xs" data-ms-card-mode="{ckey_esc}|{idx}" aria-label="Presentation detail">{mode_opts}</select>
-  <button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}">.tex</button>
+  <button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}" data-ms-jump-label="{jump_label_esc}">.tex</button>
   <button type="button" class="btn ms-icon-xs" data-ms-move-item="{ckey_esc}|{idx}|-1"{up_dis} title="Move up">&uarr;</button>
   <button type="button" class="btn ms-icon-xs" data-ms-move-item="{ckey_esc}|{idx}|1"{dn_dis} title="Move down">&darr;</button>
   <button type="button" class="btn ms-icon-xs" data-ms-ask-del-card="{ckey_esc}|{idx}" data-ms-title="{title_esc}" data-ms-local-edit="{le}" title="Remove from manuscript">&times;</button>
@@ -800,17 +757,19 @@ fn render_card_slab(
     let drag_attr = if ro {
         String::new()
     } else {
-        format!(r#" draggable="true" data-ms-drag-item="{ckey_esc}|{idx}""#)
+        format!(
+            r#" draggable="true" data-ms-drag-item="{ckey_esc}|{idx}" data-ms-item-container="{ckey_esc}" data-ms-item-idx="{idx}""#
+        )
     };
     let grip = if ro {
-        ""
+        String::new()
     } else {
-        r#"<span class="ms-drag-grip" title="Drag to reorder">&#8942;&#8942;</span>"#
+        format!(r#"<span class="ms-drag-grip" title="Drag to reorder">{DRAG_GRIP_SVG}</span>"#)
     };
     let thread_tag = slot.card_ref.split('/').next().unwrap_or("");
 
     format!(
-        r##"<div class="ms-card-slab{state_cls}" data-ms-slot="{slot_esc}"{drag_attr}>
+        r##"<div class="ms-card-slab ms-reorder-item{state_cls}" data-ms-slot="{slot_esc}"{drag_attr}>
   <div class="ms-card-slab-head">
     <div class="ms-card-slab-left">
       {grip}
@@ -833,114 +792,5 @@ fn render_card_slab(
         num = escape_html(&slot.display_number),
         env = escape_html(&slot.env_label),
         thread_esc = escape_html(thread_tag),
-    )
-}
-
-fn render_tex_view(
-    insp: &ManuscriptInspection,
-    _pre: &ManuscriptPrecheckReport,
-    mode: AccessMode,
-) -> String {
-    let ro = mode.is_read_only();
-    let pfx = insp.manifest.engine.comment_prefix();
-    let marker = format!("{pfx} autocrank:");
-
-    let mut lines_html = String::new();
-    let mut in_card: Option<CardSyncState> = None;
-    let mut in_prose = false;
-
-    for (idx, line) in insp.source_raw.replace("\r\n", "\n").lines().enumerate() {
-        let lno = idx + 1;
-        let trimmed = line.trim();
-        let mut cls = "is-prose-code";
-        if let Some(rest) = trimmed.strip_prefix(&marker) {
-            let rest = rest.trim();
-            if rest.starts_with("begin ") {
-                let slot_match = rest
-                    .split_whitespace()
-                    .find_map(|tok| tok.strip_prefix("slot="))
-                    .and_then(|s| insp.slots.get(s))
-                    .map(|s| s.state);
-                in_card = slot_match.or(Some(CardSyncState::Synced));
-                cls = "is-fence-card";
-            } else if rest.starts_with("end ") || rest == "end" {
-                in_card = None;
-                cls = "is-fence-card";
-            } else if rest.starts_with("prose ") {
-                in_prose = true;
-                cls = "is-fence-prose";
-            } else if rest.starts_with("end-prose") {
-                in_prose = false;
-                cls = "is-fence-prose";
-            } else {
-                cls = "is-fence-prose";
-            }
-        } else if let Some(st) = in_card {
-            cls = match st {
-                CardSyncState::LocalConflict => "is-conflict-code",
-                CardSyncState::CleanUpdate => "is-stale-code",
-                _ => "is-synced",
-            };
-        } else if in_prose {
-            cls = "is-prose-code";
-        }
-        lines_html.push_str(&format!(
-            r#"<div class="ms-code-line {cls}" data-ms-ln="{lno}"><span class="ms-code-ln tabular">{lno}</span><span class="ms-code-txt">{}</span></div>"#,
-            escape_html(line)
-        ));
-    }
-
-    let edit_ctrl = if ro {
-        String::new()
-    } else {
-        r#"<button type="button" class="btn ms-xs" id="ms-raw-edit-toggle">Edit raw TeX</button><button type="button" class="btn ms-xs primary" id="ms-raw-save-btn" hidden>Save TeX</button>"#
-            .to_string()
-    };
-    let raw_ta = if ro {
-        String::new()
-    } else {
-        format!(
-            r#"<textarea id="ms-raw-source-ta" class="ms-raw-ta mono" hidden>{}</textarea>"#,
-            escape_html(&insp.source_raw)
-        )
-    };
-
-    format!(
-        r##"<div class="ms-tex-subbar">
-  <span class="mono">{rel_esc}</span>
-  <div class="ms-tex-subbar-right">
-    {edit_ctrl}
-    <div class="ms-seg ms-seg-xs" id="ms-tex-split-seg">
-      <button type="button" class="is-active" data-ms-texsplit="1">Split preview</button>
-      <button type="button" data-ms-texsplit="0">TeX only</button>
-    </div>
-  </div>
-</div>
-<div class="ms-split-view" id="ms-tex-split-host">
-  <div class="ms-code-pane diff-view" id="ms-code-pane">{lines_html}</div>
-  {raw_ta}
-  <div class="ms-pane-scroll ms-split-preview-col" id="ms-split-preview-col">
-    <div class="ms-doc-canvas is-split-mirror">{mirror}</div>
-  </div>
-</div>"##,
-        rel_esc = escape_html(&insp.manifest.rel_source_path(&insp.slug)),
-        mirror = render_paper_document(insp, AccessMode::ReadOnly),
-    )
-}
-
-fn render_pdf_view(insp: &ManuscriptInspection, mode: AccessMode) -> String {
-    if !insp.has_pdf {
-        let hint = if mode.is_read_only() {
-            "No compiled PDF is present for this manuscript."
-        } else {
-            "No compiled PDF yet. Click Compile in the header to build paper.pdf."
-        };
-        return format!(r#"<div class="ms-pdf-empty"><div class="muted">{hint}</div></div>"#);
-    }
-    let pdf_url = format!("/manuscript/{}/pdf", escape_html(&insp.slug));
-    format!(
-        r##"<div class="ms-pdf-stage" id="ms-pdf-stage" data-pdf-src="{pdf_url}">
-  <iframe class="pdf-frame ms-pdf-frame" id="ms-pdf-frame" src="{pdf_url}" title="Compiled manuscript PDF"></iframe>
-</div>"##
     )
 }

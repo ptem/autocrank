@@ -20,30 +20,69 @@ def run_manuscript_interactive_suite(
     mut_ws: Path,
     failures: list[str],
 ) -> None:
-    """Verify Calm Editorial manuscript flows: Compact (O) fold, rail toggles, inline prose edit,
-    stash-or-delete modal, upstream diff drawer + sync, TeX/PDF tab switches, and Format modal."""
+    """Verify Manuscript flows: Editor/Outline subbar, SVG grips, section drag-and-drop with live
+    drop indicator, rail collapse, on-demand diff, inline prose edit, stash modal, TeX block jump,
+    raw TeX card-edit warning modal, Format modal, and PDF tab."""
     suite = "flow-g-manuscript-workbench"
     navigate_and_wait(cdp, f"{base_url}/manuscript/sl2-spectral-gap")
     wait_raf_settled(cdp, frames=2)
 
     problems: list[str] = []
 
-    # 1. Verify Compact (O) lens toggles smoothly and returns to expanded view.
-    eval_js(cdp, "document.getElementById('ms-compact-btn').click()", return_by_value=False)
-    compact_on = bool(
+    # 1. Verify Paper subbar Editor/Outline toggle + crisp SVG drag handles (no raw Unicode dots).
+    grip_ok = bool(
         eval_js(
             cdp,
-            "document.getElementById('ms-paper-doc').classList.contains('is-compact') && document.getElementById('ms-compact-btn').getAttribute('aria-pressed') === 'true'",
+            "document.querySelectorAll('.ms-grip-svg').length >= 6 && !document.getElementById('ms-paper-doc').textContent.includes('\\u22ee')",
         )
     )
-    eval_js(cdp, "document.getElementById('ms-compact-btn').click()", return_by_value=False)
-    compact_off = bool(
-        eval_js(cdp, "!document.getElementById('ms-paper-doc').classList.contains('is-compact')")
-    )
-    if not (compact_on and compact_off):
-        problems.append(f"compact toggle failed (on={compact_on}, off={compact_off})")
+    if not grip_ok:
+        problems.append("SVG drag grip icons missing or Unicode ellipsis grip still present")
 
-    # 2. Verify collapsible left/right rails via integrated header buttons.
+    eval_js(cdp, "document.querySelector('[data-ms-density=\"outline\"]').click()", return_by_value=False)
+    outline_on = bool(
+        eval_js(
+            cdp,
+            "document.getElementById('ms-paper-doc').classList.contains('is-compact') && document.querySelector('[data-ms-density=\"outline\"]').classList.contains('is-active')",
+        )
+    )
+    eval_js(cdp, "document.querySelector('[data-ms-density=\"editor\"]').click()", return_by_value=False)
+    outline_off = bool(
+        eval_js(
+            cdp,
+            "!document.getElementById('ms-paper-doc').classList.contains('is-compact') && document.querySelector('[data-ms-density=\"editor\"]').classList.contains('is-active')",
+        )
+    )
+    if not (outline_on and outline_off):
+        problems.append(f"Editor/Outline subbar toggle failed (on={outline_on}, off={outline_off})")
+
+    # 2. Verify live drag-and-drop section reordering shows .ms-drop-indicator and reorders paper.toml.
+    dnd_indicator_seen = bool(
+        eval_js(
+            cdp,
+            """(() => {
+                  const heads = document.querySelectorAll('#ms-paper-doc > section.ms-sec-block > .ms-sec-head');
+                  if (heads.length < 2) return false;
+                  const dt = new DataTransfer();
+                  heads[1].dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                  const r0 = heads[0].closest('section').getBoundingClientRect();
+                  heads[0].dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, clientY: r0.top + 4, dataTransfer: dt }));
+                  const hasInd = !!document.querySelector('#ms-paper-doc .ms-drop-indicator');
+                  heads[0].dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, clientY: r0.top + 4, dataTransfer: dt }));
+                  heads[1].dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+                  return hasInd;
+                })()""",
+        )
+    )
+    sec_reordered = wait_until(
+        cdp,
+        "document.querySelector('#ms-paper-doc > section.ms-sec-block')?.getAttribute('data-ms-sec-id') === 'sec-2'",
+        timeout=4.0,
+    )
+    if not (dnd_indicator_seen and sec_reordered):
+        problems.append(f"section drag-and-drop failed (indicator={dnd_indicator_seen}, reordered={sec_reordered})")
+
+    # 3. Verify collapsible left/right rails via integrated header buttons.
     eval_js(cdp, "document.querySelector('[data-ms-toggle-rail=\"left\"]').click()", return_by_value=False)
     left_collapsed = bool(eval_js(cdp, "document.getElementById('ms-shell').getAttribute('data-hide-left') === '1'"))
     eval_js(cdp, "document.querySelector('[data-ms-toggle-rail=\"left\"]').click()", return_by_value=False)
@@ -51,7 +90,7 @@ def run_manuscript_interactive_suite(
     if not (left_collapsed and left_restored):
         problems.append(f"rail collapse toggle failed (collapsed={left_collapsed}, restored={left_restored})")
 
-    # 3. Verify collapsed-by-default diff drawer opens on demand + switches Unified/Side-by-side.
+    # 4. Verify collapsed-by-default diff drawer opens on demand + switches Unified/Side-by-side.
     diff_closed_initially = bool(
         eval_js(
             cdp,
@@ -87,7 +126,7 @@ def run_manuscript_interactive_suite(
         if not split_visible:
             problems.append("side-by-side diff view did not open")
 
-    # 4. Inline prose edit persists to paper.tex on disk.
+    # 5. Inline prose edit persists to paper.tex on disk.
     eval_js(
         cdp,
         """(() => {
@@ -109,7 +148,7 @@ def run_manuscript_interactive_suite(
     if not prose_saved or "QA_PROSE_EDIT_OK" not in tex_path.read_text(encoding="utf-8"):
         problems.append("inline prose save did not persist to paper.tex")
 
-    # 5. Stash-or-delete modal guard when removing prose block -> Stash saves into stash.toml.
+    # 6. Stash-or-delete modal guard when removing prose block -> Stash saves into stash.toml.
     eval_js(
         cdp,
         "document.querySelector('.ms-prose-block[data-ms-prose-id=\"prose-sec2\"] [data-ms-ask-del-prose]').click()",
@@ -134,7 +173,66 @@ def run_manuscript_interactive_suite(
         if not stashed_ok or "QA_PROSE_EDIT_OK" not in stash_path.read_text(encoding="utf-8"):
             problems.append("stash prose action did not move snippet into stash.toml")
 
-    # 6. Paper formatting modal opens and saves cleanly.
+    # 7. .tex jump highlights the entire card block + shows jump chip + clears cleanly.
+    eval_js(
+        cdp,
+        "document.querySelector('[data-ms-jump-slot-tex=\"spectral-gap/cayley-laplacian-def:full\"]').click()",
+        return_by_value=False,
+    )
+    jump_ok = bool(
+        eval_js(
+            cdp,
+            "document.getElementById('ms-code-pane').classList.contains('has-jump-target') && document.querySelectorAll('#ms-code-pane .ms-code-line.is-jump-target').length >= 3 && !document.getElementById('ms-jump-chip').hidden",
+        )
+    )
+    eval_js(cdp, "document.getElementById('ms-jump-clear').click()", return_by_value=False)
+    jump_cleared = bool(
+        eval_js(
+            cdp,
+            "!document.getElementById('ms-code-pane').classList.contains('has-jump-target') && document.getElementById('ms-jump-chip').hidden",
+        )
+    )
+    if not (jump_ok and jump_cleared):
+        problems.append(f"TeX block jump highlight failed (ok={jump_ok}, cleared={jump_cleared})")
+
+    # 8. Edit Raw TeX modifying a synced card block pops #ms-raw-card-dialog before writing;
+    #    confirming saves as local paper wording without modifying card files under threads/.
+    card_path = mut_ws / "threads" / "spectral-gap" / "cards" / "cayley-laplacian-def.md"
+    card_before = card_path.read_text(encoding="utf-8")
+    eval_js(
+        cdp,
+        """(() => {
+              document.getElementById('ms-raw-edit-toggle').click();
+              const ta = document.getElementById('ms-raw-source-ta');
+              ta.value = ta.value.replace('Normalized Laplacian on Cay(SL_2(F_p), S)', 'Normalized Laplacian (Paper Wording)');
+              document.getElementById('ms-raw-save-btn').click();
+            })()""",
+        return_by_value=False,
+    )
+    raw_warn_open = wait_until(
+        cdp,
+        "document.getElementById('ms-raw-card-dialog').open && document.querySelectorAll('#ms-raw-card-list li').length === 1",
+        timeout=4.0,
+    )
+    if not raw_warn_open:
+        problems.append("raw TeX card-edit confirmation modal did not open")
+    else:
+        if "Paper Wording" in tex_path.read_text(encoding="utf-8"):
+            problems.append("raw TeX edit wrote to paper.tex before confirmation")
+        eval_js(cdp, "document.getElementById('ms-raw-card-confirm').click()", return_by_value=False)
+        raw_saved = wait_until(
+            cdp,
+            "!document.getElementById('ms-raw-card-dialog').open && document.getElementById('ms-raw-source-ta').hidden",
+            timeout=4.0,
+        )
+        if (
+            not raw_saved
+            or "Paper Wording" not in tex_path.read_text(encoding="utf-8")
+            or card_path.read_text(encoding="utf-8") != card_before
+        ):
+            problems.append("raw TeX local override confirm did not persist safely")
+
+    # 9. Paper formatting modal opens and saves cleanly.
     eval_js(cdp, "document.querySelector('[data-ms-open-format]').click()", return_by_value=False)
     fmt_open = bool(eval_js(cdp, "document.getElementById('ms-format-dialog').open"))
     if not fmt_open:
@@ -153,9 +251,7 @@ def run_manuscript_interactive_suite(
         if not fmt_closed or "12pt" not in tex_path.read_text(encoding="utf-8"):
             problems.append("paper formatting modal did not update paper.tex preamble")
 
-    # 7. TeX and PDF representation tabs render cleanly.
-    eval_js(cdp, "document.querySelector('[data-ms-view=\"tex\"]').click()", return_by_value=False)
-    tex_vis = bool(eval_js(cdp, "!document.querySelector('[data-ms-panel=\"tex\"]').hidden"))
+    # 10. PDF representation tab renders cleanly.
     eval_js(cdp, "document.querySelector('[data-ms-view=\"pdf\"]').click()", return_by_value=False)
     pdf_vis = bool(
         eval_js(
@@ -163,8 +259,8 @@ def run_manuscript_interactive_suite(
             "!document.querySelector('[data-ms-panel=\"pdf\"]').hidden && !!document.getElementById('ms-pdf-frame')",
         )
     )
-    if not (tex_vis and pdf_vis):
-        problems.append(f"view tab switching failed (tex={tex_vis}, pdf={pdf_vis})")
+    if not pdf_vis:
+        problems.append("PDF view tab did not show iframe")
 
     net_errs, js_errs = drain_cdp_errors(cdp, base_url)
     if net_errs:
@@ -178,5 +274,5 @@ def run_manuscript_interactive_suite(
             print(f"[FAIL] {suite:34s} -> {p}")
     else:
         print(
-            f"[PASS] {suite:34s} -> Compact (O), rail collapse, on-demand diff, inline prose, stash modal, Format modal, TeX/PDF ok"
+            f"[PASS] {suite:34s} -> Editor/Outline subbar, SVG grips, section DnD, diff, inline prose, stash, TeX jump, raw-card modal, Format, PDF ok"
         )
