@@ -455,6 +455,14 @@ impl PaperItem {
     }
 }
 
+fn default_heading_level() -> u8 {
+    1
+}
+
+fn is_default_heading_level(level: &u8) -> bool {
+    *level <= 1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperSubsection {
     pub id: String,
@@ -467,8 +475,14 @@ pub struct PaperSubsection {
 pub struct PaperSection {
     pub id: String,
     pub title: String,
+    #[serde(
+        default = "default_heading_level",
+        skip_serializing_if = "is_default_heading_level"
+    )]
+    pub level: u8,
     #[serde(default)]
     pub items: Vec<PaperItem>,
+    /// Legacy nested subsections (auto-flattened into `level = 2` headings on load).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subsections: Vec<PaperSubsection>,
 }
@@ -523,6 +537,9 @@ impl PaperManifest {
         let mut cards = 0usize;
         let mut prose = 0usize;
         for sec in &self.sections {
+            if sec.level > 1 {
+                subsecs += 1;
+            }
             subsecs += sec.subsections.len();
             for it in &sec.items {
                 match it {
@@ -649,8 +666,10 @@ pub fn load_paper_manifest(root: &Path, slug: &str) -> Result<PaperManifest> {
     let path = dir.join("paper.toml");
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("failed reading manuscript manifest {}", path.display()))?;
-    toml::from_str(&raw)
-        .with_context(|| format!("failed parsing manuscript manifest {}", path.display()))
+    let mut manifest: PaperManifest = toml::from_str(&raw)
+        .with_context(|| format!("failed parsing manuscript manifest {}", path.display()))?;
+    manifest.normalize_headings();
+    Ok(manifest)
 }
 
 pub fn save_paper_manifest(root: &Path, slug: &str, manifest: &PaperManifest) -> Result<PathBuf> {
@@ -714,7 +733,7 @@ pub fn list_manuscripts(root: &Path) -> Result<Vec<ManuscriptSummary>> {
         out.push(ManuscriptSummary {
             rel_source_path: manifest.rel_source_path(&slug),
             has_pdf: dir.join("paper.pdf").is_file(),
-            section_count: manifest.sections.len(),
+            section_count: manifest.top_level_section_count(),
             subsection_count,
             card_count,
             prose_count,

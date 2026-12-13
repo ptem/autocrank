@@ -2,6 +2,7 @@ use super::tex::{render_pdf_view, render_tex_view};
 use crate::manuscript::{
     CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptInspection,
     ManuscriptPrecheckReport, ManuscriptSummary, PaperItem, compute_page_geometry,
+    heading_kind_label,
 };
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::web::state::AccessMode;
@@ -148,10 +149,11 @@ pub(super) fn render_center_inner(
     let ro = mode.is_read_only();
     let slug_esc = escape_html(&insp.slug);
     let (sub_ct, card_ct, prose_ct) = insp.manifest.count_blocks();
+    let top_sec_ct = insp.manifest.top_level_section_count();
     let meta_line = format!(
-        "{} &middot; {} sec &middot; {} subsec &middot; {} cards &middot; {} prose",
+        "{} &middot; {} sec &middot; {} sub &middot; {} cards &middot; {} prose",
         escape_html(insp.manifest.engine.source_filename()),
-        insp.manifest.sections.len(),
+        top_sec_ct,
         sub_ct,
         card_ct,
         prose_ct
@@ -276,69 +278,69 @@ pub(super) fn render_center_inner(
     )
 }
 
-fn render_prose_seam(ro: bool, ckey: &str, idx: usize, empty_hint: bool) -> String {
+fn render_item_seam(ro: bool, ckey: &str, idx: usize, level: u8, empty_hint: bool) -> String {
     if ro {
         return String::new();
     }
+    let ck = escape_html(ckey);
     let hint_cls = if empty_hint { " is-empty-hint" } else { "" };
+    let heading_btns = match level {
+        1 => format!(
+            r#"<button type="button" class="ms-seam-btn ms-seam-sec-btn" data-ms-split-heading="{ck}|{idx}|2" title="Insert subsection here">+ Subsection</button>"#
+        ),
+        2 => format!(
+            r#"<button type="button" class="ms-seam-btn ms-seam-sec-btn" data-ms-split-heading="{ck}|{idx}|2" title="Insert sibling subsection here">+ Subsection</button><button type="button" class="ms-seam-btn ms-seam-sec-btn" data-ms-split-heading="{ck}|{idx}|3" title="Insert subsubsection here">+ Subsubsection</button>"#
+        ),
+        _ => format!(
+            r#"<button type="button" class="ms-seam-btn ms-seam-sec-btn" data-ms-split-heading="{ck}|{idx}|3" title="Insert subsubsection here">+ Subsubsection</button>"#
+        ),
+    };
     format!(
-        r#"<div class="ms-seam{hint_cls}" data-ms-item-seam="{ck}|{idx}"><div class="ms-seam-acts"><button type="button" class="ms-seam-btn" data-ms-insert-prose="{ck}|{idx}">+ Prose</button></div></div>"#,
-        ck = escape_html(ckey)
+        r#"<div class="ms-seam{hint_cls}" data-ms-item-seam="{ck}|{idx}"><div class="ms-seam-acts"><button type="button" class="ms-seam-btn ms-seam-prose-btn" data-ms-insert-prose="{ck}|{idx}">+ Prose</button>{heading_btns}</div></div>"#
     )
 }
 
-fn render_sec_seam(ro: bool, sec_idx: usize, sub_parent: Option<&str>) -> String {
+fn render_sec_seam(ro: bool, sec_idx: usize) -> String {
     if ro {
         return String::new();
     }
-    let sub_btn = match sub_parent {
-        Some(sid) => format!(
-            r#"<button type="button" class="ms-seam-btn" data-ms-insert-sub="{sid}|end">+ Subsection</button>"#,
-            sid = escape_html(sid)
-        ),
-        None => String::new(),
-    };
     format!(
-        r#"<div class="ms-seam is-sec-seam" data-ms-sec-seam="{sec_idx}"><div class="ms-seam-acts"><button type="button" class="ms-seam-btn" data-ms-insert-sec="{sec_idx}">+ Section</button>{sub_btn}</div></div>"#
+        r#"<div class="ms-seam is-sec-seam" data-ms-sec-seam="{sec_idx}"><div class="ms-seam-acts"><button type="button" class="ms-seam-btn" data-ms-insert-sec="{sec_idx}">+ Section</button></div></div>"#
     )
 }
 
 pub(super) fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMode) -> String {
     let ro = mode.is_read_only();
+    let metas = insp.manifest.heading_metas();
+    let total = insp.manifest.sections.len();
     let mut out = String::new();
-    out.push_str(&render_sec_seam(ro, 0, None));
+    out.push_str(&render_sec_seam(ro, 0));
 
     for (si, sec) in insp.manifest.sections.iter().enumerate() {
+        let meta = &metas[si];
+        let lvl = meta.level;
+        let kind_lbl = heading_kind_label(lvl);
+        let lvl_cls = match lvl {
+            1 => "",
+            2 => " is-sub",
+            _ => " is-subsub",
+        };
         let sec_id_esc = escape_html(&sec.id);
         let title_esc = escape_html(&sec.title);
-        let prose_in_sec = sec
-            .items
-            .iter()
-            .filter(|i| matches!(i, PaperItem::Prose { .. }))
-            .count()
-            + sec
-                .subsections
-                .iter()
-                .flat_map(|sb| sb.items.iter())
-                .filter(|i| matches!(i, PaperItem::Prose { .. }))
-                .count();
-        let cards_in_sec = sec
-            .items
-            .iter()
-            .filter(|i| matches!(i, PaperItem::Card { .. }))
-            .count()
-            + sec
-                .subsections
-                .iter()
-                .flat_map(|sb| sb.items.iter())
-                .filter(|i| matches!(i, PaperItem::Card { .. }))
-                .count();
+        let num_disp = if lvl == 1 {
+            format!("{}.", meta.number)
+        } else {
+            meta.number.clone()
+        };
+        let num_esc = escape_html(&num_disp);
 
         let title_ctrl = if ro {
-            format!(r#"<span class="ms-sec-title-ro">{title_esc}</span>"#)
+            format!(r#"<span class="ms-sec-title-ro{lvl_cls}">{title_esc}</span>"#)
         } else {
             format!(
-                r#"<input type="text" class="ms-sec-title-inp" value="{title_esc}" data-ms-sec-title="{sec_id_esc}" aria-label="Section title" />"#
+                r#"<input type="text" class="ms-sec-title-inp{lvl_cls}" value="{title_esc}" data-ms-sec-title="{sec_id_esc}" data-ms-can-promote="{cp}" data-ms-can-demote="{cd}" aria-label="{kind_lbl} title" />"#,
+                cp = if meta.can_promote { "1" } else { "0" },
+                cd = if meta.can_demote { "1" } else { "0" },
             )
         };
         let sec_drag_attr = if ro {
@@ -346,121 +348,71 @@ pub(super) fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMod
         } else {
             format!(r#" draggable="true" data-ms-drag-sec="{si}""#)
         };
-        let sec_grip = if ro {
-            ""
-        } else {
-            r#"<span class="ms-drag-grip ms-sec-grip" title="Drag to reorder section">"#
-        };
         let sec_grip_html = if ro {
             String::new()
         } else {
-            format!("{sec_grip}{DRAG_GRIP_SVG}</span>")
+            format!(
+                r#"<span class="ms-drag-grip ms-sec-grip" title="Drag to reorder {kind_lbl}">{DRAG_GRIP_SVG}</span>"#
+            )
         };
         let sec_tools = if ro {
             String::new()
         } else {
-            let up_dis = if si == 0 { " disabled" } else { "" };
-            let dn_dis = if si + 1 == insp.manifest.sections.len() {
-                " disabled"
+            let prom_dis = if meta.can_promote { "" } else { " disabled" };
+            let prom_tip = if meta.can_promote {
+                format!("Promote to {} (Shift+Tab)", heading_kind_label(lvl - 1))
             } else {
-                ""
+                "Already a top-level section".to_string()
             };
+            let dem_dis = if meta.can_demote { "" } else { " disabled" };
+            let dem_tip = if meta.can_demote {
+                format!("Demote to {} (Tab)", heading_kind_label(lvl + 1))
+            } else {
+                meta.demote_block_reason
+                    .unwrap_or("Cannot demote")
+                    .to_string()
+            };
+            let up_dis = if meta.can_move_up { "" } else { " disabled" };
+            let dn_dis = if meta.can_move_down { "" } else { " disabled" };
             format!(
                 r#"<div class="ms-hover-tools">
-  <button type="button" class="btn ms-xs ghost" data-ms-insert-sub="{sec_id_esc}|end">+ Subsection</button>
-  <button type="button" class="btn ms-icon-xs" data-ms-move-sec="{si}|-1"{up_dis} title="Move section up">&uarr;</button>
-  <button type="button" class="btn ms-icon-xs" data-ms-move-sec="{si}|1"{dn_dis} title="Move section down">&darr;</button>
-  <button type="button" class="btn ms-icon-xs" data-ms-ask-del-sec="{sec_id_esc}" data-ms-title="{title_esc}" data-ms-prose-ct="{prose_in_sec}" data-ms-card-ct="{cards_in_sec}" title="Remove section">&times;</button>
-</div>"#
+  <button type="button" class="btn ms-icon-xs" data-ms-promote-sec="{sec_id_esc}"{prom_dis} title="{prom_tip_esc}" aria-label="Promote {kind_lbl}">&larr;</button>
+  <button type="button" class="btn ms-icon-xs" data-ms-demote-sec="{sec_id_esc}"{dem_dis} title="{dem_tip_esc}" aria-label="Demote {kind_lbl}">&rarr;</button>
+  <button type="button" class="btn ms-icon-xs" data-ms-move-sec="{si}|-1"{up_dis} title="Move {kind_lbl} up">&uarr;</button>
+  <button type="button" class="btn ms-icon-xs" data-ms-move-sec="{si}|1"{dn_dis} title="Move {kind_lbl} down">&darr;</button>
+  <button type="button" class="btn ms-icon-xs" data-ms-ask-del-sec="{sec_id_esc}" data-ms-level="{lvl}" data-ms-title="{title_esc}" data-ms-child-ct="{child_ct}" data-ms-prose-ct="{prose_ct}" data-ms-card-ct="{card_ct}" title="Remove {kind_lbl}">&times;</button>
+</div>"#,
+                prom_tip_esc = escape_html(&prom_tip),
+                dem_tip_esc = escape_html(&dem_tip),
+                child_ct = meta.child_count,
+                prose_ct = meta.subtree_prose_count,
+                card_ct = meta.subtree_card_count,
             )
         };
 
+        let ckey = format!("sec:{}", sec.id);
+        let has_children = meta.child_count > 0;
+        let items_html = render_item_list(&sec.items, &ckey, lvl, !has_children, insp, mode);
+
         out.push_str(&format!(
-            r##"<section class="ms-doc-group ms-sec-block" id="ms-sec-{sec_id_esc}" data-ms-sec-idx="{si}" data-ms-sec-id="{sec_id_esc}" data-ms-drop="sec:{sec_id_esc}">
-  <div class="ms-sec-head"{sec_drag_attr}>
+            r##"<section class="ms-doc-group ms-sec-block is-l{lvl}" id="ms-sec-{sec_id_esc}" data-ms-sec-idx="{si}" data-ms-sec-id="{sec_id_esc}" data-ms-sec-level="{lvl}" data-ms-drop="sec:{sec_id_esc}">
+  <div class="ms-sec-head{lvl_cls}"{sec_drag_attr}>
     <div class="ms-sec-head-left">
       {sec_grip_html}
-      <button type="button" class="ms-fold-btn" data-ms-fold-sec="{sec_id_esc}" aria-expanded="true" title="Fold section">&#9662;</button>
-      <span class="ms-sec-num">{n}.</span>
+      <button type="button" class="ms-fold-btn" data-ms-fold-sec="{sec_id_esc}" aria-expanded="true" title="Fold {kind_lbl}">&#9662;</button>
+      <span class="ms-sec-num{lvl_cls}">{num_esc}</span>
       {title_ctrl}
     </div>
     {sec_tools}
   </div>
-  <div class="ms-sec-body" data-ms-sec-body="{sec_id_esc}" data-ms-item-list="sec:{sec_id_esc}">"##,
-            n = si + 1
+  <div class="ms-sec-body" data-ms-sec-body="{sec_id_esc}" data-ms-item-list="sec:{sec_id_esc}">{items_html}</div>
+</section>"##
         ));
 
-        let ckey = format!("sec:{}", sec.id);
-        if !sec.items.is_empty() || sec.subsections.is_empty() {
-            out.push_str(&render_item_list(&sec.items, &ckey, insp, mode));
+        let next_is_major = si + 1 == total || metas[si + 1].level == 1;
+        if next_is_major {
+            out.push_str(&render_sec_seam(ro, si + 1));
         }
-
-        for (sbi, sub) in sec.subsections.iter().enumerate() {
-            let sub_id_esc = escape_html(&sub.id);
-            let sub_title_esc = escape_html(&sub.title);
-            let sub_prose = sub
-                .items
-                .iter()
-                .filter(|i| matches!(i, PaperItem::Prose { .. }))
-                .count();
-            let sub_cards = sub
-                .items
-                .iter()
-                .filter(|i| matches!(i, PaperItem::Card { .. }))
-                .count();
-            let sub_ctrl = if ro {
-                format!(r#"<span class="ms-sec-title-ro is-sub">{sub_title_esc}</span>"#)
-            } else {
-                format!(
-                    r#"<input type="text" class="ms-sec-title-inp is-sub" value="{sub_title_esc}" data-ms-sub-title="{sec_id_esc}|{sub_id_esc}" aria-label="Subsection title" />"#
-                )
-            };
-            let sub_drag_attr = if ro {
-                String::new()
-            } else {
-                format!(r#" draggable="true" data-ms-drag-sub="{sec_id_esc}|{sbi}""#)
-            };
-            let sub_grip_html = if ro {
-                String::new()
-            } else {
-                format!(
-                    r#"<span class="ms-drag-grip ms-sec-grip" title="Drag to reorder subsection">{DRAG_GRIP_SVG}</span>"#
-                )
-            };
-            let sub_tools = if ro {
-                String::new()
-            } else {
-                format!(
-                    r#"<div class="ms-hover-tools">
-  <button type="button" class="btn ms-xs ghost" data-ms-insert-sub="{sec_id_esc}|{next_idx}">+ Subsection below</button>
-  <button type="button" class="btn ms-icon-xs" data-ms-ask-del-sub="{sec_id_esc}|{sub_id_esc}" data-ms-title="{sub_title_esc}" data-ms-prose-ct="{sub_prose}" data-ms-card-ct="{sub_cards}" title="Remove subsection">&times;</button>
-</div>"#,
-                    next_idx = sbi + 1
-                )
-            };
-            let sub_ckey = format!("sub:{}:{}", sec.id, sub.id);
-            out.push_str(&format!(
-                r##"<div class="ms-subsec-wrap ms-doc-group" id="ms-sec-{sub_id_esc}" data-ms-sub-sec="{sec_id_esc}" data-ms-sub-idx="{sbi}" data-ms-drop="{sub_ckey_esc}">
-  <div class="ms-sec-head is-sub"{sub_drag_attr}>
-    <div class="ms-sec-head-left">
-      {sub_grip_html}
-      <button type="button" class="ms-fold-btn" data-ms-fold-sec="{sub_id_esc}" aria-expanded="true" title="Fold subsection">&#9662;</button>
-      <span class="ms-sec-num">{n}.{sn}</span>
-      {sub_ctrl}
-    </div>
-    {sub_tools}
-  </div>
-  <div class="ms-sec-body" data-ms-sec-body="{sub_id_esc}" data-ms-item-list="{sub_ckey_esc}">{items_html}</div>
-</div>"##,
-                sub_ckey_esc = escape_html(&sub_ckey),
-                n = si + 1,
-                sn = sbi + 1,
-                items_html = render_item_list(&sub.items, &sub_ckey, insp, mode)
-            ));
-        }
-
-        out.push_str("</div></section>");
-        out.push_str(&render_sec_seam(ro, si + 1, Some(&sec.id)));
     }
     out
 }
@@ -468,14 +420,16 @@ pub(super) fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMod
 fn render_item_list(
     items: &[PaperItem],
     ckey: &str,
+    level: u8,
+    show_empty_hint: bool,
     insp: &ManuscriptInspection,
     mode: AccessMode,
 ) -> String {
     let ro = mode.is_read_only();
     if items.is_empty() {
-        return render_prose_seam(ro, ckey, 0, true);
+        return render_item_seam(ro, ckey, 0, level, show_empty_hint);
     }
-    let mut out = render_prose_seam(ro, ckey, 0, false);
+    let mut out = render_item_seam(ro, ckey, 0, level, false);
     for (ii, item) in items.iter().enumerate() {
         match item {
             PaperItem::Prose { prose, label } => {
@@ -508,7 +462,7 @@ fn render_item_list(
                 }
             }
         }
-        out.push_str(&render_prose_seam(ro, ckey, ii + 1, false));
+        out.push_str(&render_item_seam(ro, ckey, ii + 1, level, false));
     }
     out
 }

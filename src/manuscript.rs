@@ -2,6 +2,7 @@ pub mod bib;
 mod citations;
 pub mod compile;
 pub mod format;
+pub mod headings;
 pub mod model;
 mod precheck;
 pub mod render;
@@ -18,13 +19,13 @@ pub use format::{
 };
 #[cfg(test)]
 pub use format::{load_global_manuscript_format_from_path, save_global_manuscript_format_to_path};
+pub use headings::heading_kind_label;
 pub use model::{
     BibStyle, CardEnvKind, CardRenderMode, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig,
     ManuscriptSummary, PaperFontSize, PaperItem, PaperManifest, PaperMargins, PaperPreset,
-    PaperSection, PaperSubsection, ProseStashFile, ResolvedManuscriptFormat, StashedProseEntry,
-    ThmNumbering, WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest,
-    load_prose_stash, manuscript_dir, save_paper_manifest, save_prose_stash,
-    validate_manuscript_slug,
+    PaperSection, ProseStashFile, ResolvedManuscriptFormat, StashedProseEntry, ThmNumbering,
+    WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest, load_prose_stash,
+    manuscript_dir, save_paper_manifest, save_prose_stash, validate_manuscript_slug,
 };
 #[cfg(test)]
 pub use precheck::run_manuscript_prechecks;
@@ -1256,6 +1257,7 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
         manifest.sections.push(PaperSection {
             id: "sec-app".into(),
             title: "Appendix".into(),
+            level: 1,
             items: vec![PaperItem::Card {
                 card: "t1/main-thm".into(),
                 mode: CardRenderMode::Proof,

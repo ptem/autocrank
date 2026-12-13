@@ -130,6 +130,14 @@
       });
     }
 
+    document.addEventListener("click", function (ev) {
+      var id = ev.target && ev.target.id;
+      if (id !== "ms-raw-card-cancel" && id !== "ms-raw-card-confirm") return;
+      var dlg = document.getElementById("ms-raw-card-dialog");
+      if (dlg && dlg.open) dlg.close();
+      if (id === "ms-raw-card-confirm") saveRawSource(true);
+    });
+
     return {
       clearSourceJump: clearSourceJump,
       jumpToSourceBlock: jumpToSourceBlock,

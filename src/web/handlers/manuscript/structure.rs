@@ -3,9 +3,9 @@ use crate::drivers::load_drivers;
 use crate::library::detect_llm_chat_artifact_line;
 use crate::manuscript::{
     CardEnvKind, CardRenderMode, CardSyncAction, PaperItem, PaperManifest, PaperSection,
-    PaperSubsection, ParsedManuscriptSource, ProseStashFile, StashedProseEntry, load_prose_stash,
-    manuscript_dir, parse_fenced_manuscript, save_paper_manifest, save_prose_stash,
-    sync_manuscript_files, validate_manuscript_slug,
+    ParsedManuscriptSource, ProseStashFile, StashedProseEntry, heading_kind_label,
+    load_prose_stash, manuscript_dir, parse_fenced_manuscript, save_paper_manifest,
+    save_prose_stash, sync_manuscript_files, validate_manuscript_slug,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{load_ws_api, verify_mutation};
@@ -44,6 +44,8 @@ pub struct StructureRequest {
     #[serde(default)]
     delta: Option<isize>,
     #[serde(default)]
+    level: Option<u8>,
+    #[serde(default)]
     title: String,
     #[serde(default)]
     card_ref: String,
@@ -56,7 +58,7 @@ pub struct StructureRequest {
 }
 
 fn next_unique_id(prefix: &str, existing: &[String]) -> String {
-    let mut n = existing.len() + 1;
+    let mut n = 1usize;
     loop {
         let cand = format!("{prefix}-{n}");
         if !existing.iter().any(|x| x == &cand) {
@@ -97,16 +99,43 @@ fn container_items_mut<'a>(
             .map(|s| &mut s.items);
     }
     if let Some(rest) = ckey.strip_prefix("sub:")
-        && let Some((sec_id, sub_id)) = rest.split_once(':')
+        && let Some((_sec_id, sub_id)) = rest.split_once(':')
     {
         return manifest
             .sections
             .iter_mut()
-            .find(|s| s.id == sec_id)
-            .and_then(|s| s.subsections.iter_mut().find(|sb| sb.id == sub_id))
-            .map(|sb| &mut sb.items);
+            .find(|s| s.id == sub_id)
+            .map(|s| &mut s.items);
     }
     None
+}
+
+fn default_heading_title(level: u8) -> String {
+    format!("New {}", heading_kind_label(level))
+}
+
+fn heading_id_prefix(level: u8) -> &'static str {
+    match level {
+        1 => "sec",
+        2 => "sub",
+        _ => "subsub",
+    }
+}
+
+fn resolve_target_heading_id(req: &StructureRequest) -> &str {
+    if !req.sub_id.is_empty() {
+        &req.sub_id
+    } else if !req.sec_id.is_empty() {
+        &req.sec_id
+    } else if let Some(sec_id) = req.container.strip_prefix("sec:") {
+        sec_id
+    } else if let Some(rest) = req.container.strip_prefix("sub:")
+        && let Some((_, sub_id)) = rest.split_once(':')
+    {
+        sub_id
+    } else {
+        ""
+    }
 }
 
 fn remove_card_everywhere(manifest: &mut PaperManifest, card_ref: &str) {
@@ -151,13 +180,15 @@ fn apply_section_op(
     manifest: &mut PaperManifest,
     parsed: &ParsedManuscriptSource,
     stash: &mut ProseStashFile,
+    focus_sec_id: &mut Option<String>,
 ) -> bool {
     match req.op.as_str() {
         "add_section" => {
+            let level = req.level.unwrap_or(1).clamp(1, 3);
             let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
-            let sid = next_unique_id("sec", &ids);
+            let sid = next_unique_id(heading_id_prefix(level), &ids);
             let title = if req.title.trim().is_empty() {
-                "New section".to_string()
+                default_heading_title(level)
             } else {
                 req.title.trim().to_string()
             };
@@ -168,16 +199,104 @@ fn apply_section_op(
             manifest.sections.insert(
                 idx,
                 PaperSection {
-                    id: sid,
+                    id: sid.clone(),
                     title,
+                    level,
                     items: Vec::new(),
                     subsections: Vec::new(),
                 },
             );
+            manifest.normalize_headings();
+            *focus_sec_id = Some(sid);
             true
         }
-        "rename_section" => {
-            if let Some(s) = manifest.sections.iter_mut().find(|s| s.id == req.sec_id) {
+        "add_child_heading" => {
+            let target_id = resolve_target_heading_id(req);
+            if let Some(pos) = manifest.sections.iter().position(|s| s.id == target_id) {
+                let parent_lvl = manifest.sections[pos].level.clamp(1, 3);
+                let level = req
+                    .level
+                    .unwrap_or((parent_lvl + 1).min(3))
+                    .clamp(1, (parent_lvl + 1).min(3));
+                let insert_pos = manifest.subtree_end(pos);
+                let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
+                let nid = next_unique_id(heading_id_prefix(level), &ids);
+                let title = if req.title.trim().is_empty() {
+                    default_heading_title(level)
+                } else {
+                    req.title.trim().to_string()
+                };
+                manifest.sections.insert(
+                    insert_pos,
+                    PaperSection {
+                        id: nid.clone(),
+                        title,
+                        level,
+                        items: Vec::new(),
+                        subsections: Vec::new(),
+                    },
+                );
+                manifest.normalize_headings();
+                *focus_sec_id = Some(nid);
+            }
+            true
+        }
+        "split_heading" => {
+            let target_id = resolve_target_heading_id(req);
+            if let Some(pos) = manifest.sections.iter().position(|s| s.id == target_id) {
+                let parent_lvl = manifest.sections[pos].level.clamp(1, 3);
+                let level = req
+                    .level
+                    .unwrap_or((parent_lvl + 1).min(3))
+                    .clamp(1, (parent_lvl + 1).min(3));
+                let split_at = req
+                    .index
+                    .unwrap_or(manifest.sections[pos].items.len())
+                    .min(manifest.sections[pos].items.len());
+                let tail = manifest.sections[pos].items.split_off(split_at);
+                let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
+                let nid = next_unique_id(heading_id_prefix(level), &ids);
+                let title = if req.title.trim().is_empty() {
+                    default_heading_title(level)
+                } else {
+                    req.title.trim().to_string()
+                };
+                manifest.sections.insert(
+                    pos + 1,
+                    PaperSection {
+                        id: nid.clone(),
+                        title,
+                        level,
+                        items: tail,
+                        subsections: Vec::new(),
+                    },
+                );
+                manifest.normalize_headings();
+                *focus_sec_id = Some(nid);
+            }
+            true
+        }
+        "promote_heading" => {
+            let target_id = resolve_target_heading_id(req).to_string();
+            if let Some(pos) = manifest.sections.iter().position(|s| s.id == target_id)
+                && manifest.promote_heading(pos)
+            {
+                *focus_sec_id = Some(target_id);
+            }
+            true
+        }
+        "demote_heading" => {
+            let target_id = resolve_target_heading_id(req).to_string();
+            if let Some(pos) = manifest.sections.iter().position(|s| s.id == target_id)
+                && manifest.demote_heading(pos)
+            {
+                *focus_sec_id = Some(target_id);
+            }
+            true
+        }
+        "rename_section" | "rename_subsection" => {
+            let target_id = resolve_target_heading_id(req);
+            if let Some(s) = manifest.sections.iter_mut().find(|s| s.id == target_id) {
                 let t = req.title.trim();
                 if !t.is_empty() {
                     s.title = t.to_string();
@@ -187,110 +306,58 @@ fn apply_section_op(
         }
         "move_section" => {
             if let (Some(i), Some(d)) = (req.index, req.delta) {
-                let next = i as isize + d;
-                if i < manifest.sections.len()
-                    && next >= 0
-                    && (next as usize) < manifest.sections.len()
-                {
-                    manifest.sections.swap(i, next as usize);
-                }
+                manifest.move_heading_sibling(i, d);
             }
             true
         }
         "drag_move_section" => {
-            if let (Some(src), Some(mut dst)) = (req.index, req.target_index)
-                && src < manifest.sections.len()
-            {
-                let moved = manifest.sections.remove(src);
-                if src < dst {
-                    dst = dst.saturating_sub(1);
-                }
-                let idx = dst.min(manifest.sections.len());
-                manifest.sections.insert(idx, moved);
+            if let (Some(src), Some(dst)) = (req.index, req.target_index) {
+                manifest.drag_move_heading_subtree(src, dst);
             }
             true
         }
-        "drag_move_subsection" => {
-            if let (Some(src_idx), Some(mut dst_idx)) = (req.index, req.target_index) {
-                let dst_sec_id = if req.target_container.is_empty() {
-                    req.sec_id.as_str()
-                } else {
-                    req.target_container.as_str()
-                };
-                let removed = manifest
-                    .sections
-                    .iter_mut()
-                    .find(|s| s.id == req.sec_id)
-                    .and_then(|s| {
-                        (src_idx < s.subsections.len()).then(|| s.subsections.remove(src_idx))
-                    });
-                if let Some(sub) = removed
-                    && let Some(dst_sec) = manifest.sections.iter_mut().find(|s| s.id == dst_sec_id)
-                {
-                    if req.sec_id == dst_sec_id && src_idx < dst_idx {
-                        dst_idx = dst_idx.saturating_sub(1);
-                    }
-                    let idx = dst_idx.min(dst_sec.subsections.len());
-                    dst_sec.subsections.insert(idx, sub);
-                }
-            }
-            true
-        }
-        "delete_section" => {
-            if let Some(pos) = manifest.sections.iter().position(|s| s.id == req.sec_id) {
-                let removed = manifest.sections.remove(pos);
+        "delete_section" | "delete_subsection" => {
+            let target_id = resolve_target_heading_id(req);
+            if let Some(pos) = manifest.sections.iter().position(|s| s.id == target_id) {
+                let end = manifest.subtree_end(pos);
+                let removed: Vec<PaperSection> = manifest.sections.drain(pos..end).collect();
                 if req.stash_prose {
-                    stash_prose_items(&removed.items, parsed, &removed.title, stash);
-                    for sb in &removed.subsections {
-                        stash_prose_items(&sb.items, parsed, &sb.title, stash);
+                    for sec in &removed {
+                        stash_prose_items(&sec.items, parsed, &sec.title, stash);
                     }
                 }
+                manifest.normalize_headings();
             }
             true
         }
         "add_subsection" => {
-            if let Some(sec) = manifest.sections.iter_mut().find(|s| s.id == req.sec_id) {
-                let ids: Vec<String> = sec.subsections.iter().map(|sb| sb.id.clone()).collect();
-                let sbid = next_unique_id(&format!("sub-{}", sec.id), &ids);
+            if let Some(pos) = manifest.sections.iter().position(|s| s.id == req.sec_id) {
+                let parent_lvl = manifest.sections[pos].level.clamp(1, 3);
+                let level = (parent_lvl + 1).min(3);
+                let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
+                let sbid = next_unique_id(&format!("sub-{}", req.sec_id), &ids);
                 let title = if req.title.trim().is_empty() {
-                    "New subsection".to_string()
+                    default_heading_title(level)
                 } else {
                     req.title.trim().to_string()
                 };
-                let idx = req
-                    .index
-                    .unwrap_or(sec.subsections.len())
-                    .min(sec.subsections.len());
-                sec.subsections.insert(
-                    idx,
-                    PaperSubsection {
-                        id: sbid,
+                let end = manifest.subtree_end(pos);
+                let insert_pos = match req.index {
+                    None => end,
+                    Some(rel) => (pos + 1 + rel).min(end),
+                };
+                manifest.sections.insert(
+                    insert_pos,
+                    PaperSection {
+                        id: sbid.clone(),
                         title,
+                        level,
                         items: Vec::new(),
+                        subsections: Vec::new(),
                     },
                 );
-            }
-            true
-        }
-        "rename_subsection" => {
-            if let Some(sec) = manifest.sections.iter_mut().find(|s| s.id == req.sec_id)
-                && let Some(sb) = sec.subsections.iter_mut().find(|x| x.id == req.sub_id)
-            {
-                let t = req.title.trim();
-                if !t.is_empty() {
-                    sb.title = t.to_string();
-                }
-            }
-            true
-        }
-        "delete_subsection" => {
-            if let Some(sec) = manifest.sections.iter_mut().find(|s| s.id == req.sec_id)
-                && let Some(pos) = sec.subsections.iter().position(|x| x.id == req.sub_id)
-            {
-                let removed = sec.subsections.remove(pos);
-                if req.stash_prose {
-                    stash_prose_items(&removed.items, parsed, &removed.title, stash);
-                }
+                manifest.normalize_headings();
+                *focus_sec_id = Some(sbid);
             }
             true
         }
@@ -345,6 +412,7 @@ fn apply_item_op(
                     manifest.sections.push(PaperSection {
                         id: "sec-1".into(),
                         title: "Introduction".into(),
+                        level: 1,
                         items: Vec::new(),
                         subsections: Vec::new(),
                     });
@@ -368,6 +436,7 @@ fn apply_item_op(
                     manifest.sections.push(PaperSection {
                         id: "sec-1".into(),
                         title: "Introduction".into(),
+                        level: 1,
                         items: Vec::new(),
                         subsections: Vec::new(),
                     });
@@ -497,6 +566,7 @@ pub async fn structure_manuscript_handler(
         Ok(m) => m,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    manifest.normalize_headings();
     let src_path = dir.join(manifest.engine.source_filename());
     let existing_src = fs::read_to_string(&src_path).unwrap_or_default();
 
@@ -539,8 +609,9 @@ pub async fn structure_manuscript_handler(
     let mut stash = load_prose_stash(&ws.root, &slug).unwrap_or_default();
     let mut prose_overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut new_prose_id: Option<String> = None;
+    let mut focus_sec_id: Option<String> = None;
 
-    let handled = apply_section_op(&req, &mut manifest, &parsed, &mut stash)
+    let handled = apply_section_op(&req, &mut manifest, &parsed, &mut stash, &mut focus_sec_id)
         || apply_item_op(
             &req,
             &mut manifest,
@@ -589,7 +660,8 @@ pub async fn structure_manuscript_handler(
         Ok(partial) => Json(serde_json::json!({
             "ok": true,
             "partial": partial,
-            "focus_prose_id": new_prose_id
+            "focus_prose_id": new_prose_id,
+            "focus_sec_id": focus_sec_id
         }))
         .into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

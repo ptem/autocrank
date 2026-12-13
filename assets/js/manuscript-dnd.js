@@ -16,9 +16,6 @@
       shell.querySelectorAll(".is-dragging").forEach(function (el) {
         el.classList.remove("is-dragging");
       });
-      shell.querySelectorAll(".is-drop-zone-active").forEach(function (el) {
-        el.classList.remove("is-drop-zone-active");
-      });
       dropPlan = null;
     }
 
@@ -35,6 +32,24 @@
       return !!(target && target.closest && target.closest("input, textarea, select, button, a"));
     }
 
+    function headingLevelLabel(lvl) {
+      if (lvl === 1) return "section";
+      if (lvl === 2) return "subsection";
+      return "subsubsection";
+    }
+
+    function computeSubtreeEnd(nodes, srcIdx) {
+      if (srcIdx < 0 || srcIdx >= nodes.length) return srcIdx + 1;
+      var lvl = parseInt(nodes[srcIdx].getAttribute("data-ms-sec-level") || "1", 10);
+      var end = srcIdx + 1;
+      while (end < nodes.length) {
+        var nl = parseInt(nodes[end].getAttribute("data-ms-sec-level") || "1", 10);
+        if (nl <= lvl) break;
+        end += 1;
+      }
+      return end;
+    }
+
     // Track mousedown so dragging from text inside an input/button never hijacks text selection.
     var lastDownInteractive = false;
     shell.addEventListener("mousedown", function (ev) {
@@ -43,11 +58,16 @@
 
     shell.addEventListener("dragstart", function (ev) {
       var target = ev.target && ev.target.closest
-        ? ev.target.closest("[data-ms-drag-card], [data-ms-drag-item], [data-ms-drag-sub], [data-ms-drag-sec]")
+        ? ev.target.closest("[data-ms-drag-card], [data-ms-drag-item], [data-ms-drag-sec]")
         : null;
       if (!target) return;
 
-      if (lastDownInteractive && !ev.target.closest(".ms-drag-grip, .ms-prose-gutter")) {
+      var isNavRow = target.classList.contains("ms-nav-row");
+      if (lastDownInteractive && !isNavRow && !ev.target.closest(".ms-drag-grip, .ms-prose-gutter")) {
+        ev.preventDefault();
+        return;
+      }
+      if (isNavRow && ev.target.closest(".ms-nav-acts")) {
         ev.preventDefault();
         return;
       }
@@ -80,41 +100,31 @@
         return;
       }
 
-      var subAttr = target.getAttribute("data-ms-drag-sub");
-      if (subAttr) {
-        var sp = subAttr.split("|");
-        var subWrap = target.closest(".ms-subsec-wrap");
-        dragState = {
-          kind: "sub",
-          secId: sp[0],
-          index: parseInt(sp[1], 10),
-          srcEl: subWrap || target
-        };
-        if (subWrap) {
-          subWrap.classList.add("is-dragging");
-          if (ev.dataTransfer && typeof ev.dataTransfer.setDragImage === "function") {
-            ev.dataTransfer.setDragImage(subWrap, 20, 16);
-          }
-        }
-        ev.dataTransfer.effectAllowed = "move";
-        ev.dataTransfer.setData("text/plain", "sub:" + subAttr);
-        return;
-      }
-
       var secAttr = target.getAttribute("data-ms-drag-sec");
       if (secAttr != null) {
-        var secWrap = target.closest(".ms-sec-block");
+        var srcIdx = parseInt(secAttr, 10);
+        var host = isNavRow
+          ? document.getElementById("ms-nav-list")
+          : document.getElementById("ms-paper-doc");
+        var nodes = host
+          ? Array.from(host.querySelectorAll(isNavRow ? ":scope > .ms-nav-row" : ":scope > section.ms-sec-block"))
+          : [];
+        var endIdx = computeSubtreeEnd(nodes, srcIdx);
+        var srcNode = nodes[srcIdx] || target.closest(".ms-sec-block") || target;
+        var lvl = parseInt(srcNode.getAttribute("data-ms-sec-level") || "1", 10);
+        for (var d = srcIdx; d < endIdx && d < nodes.length; d++) {
+          nodes[d].classList.add("is-dragging");
+        }
+        if (!isNavRow && srcNode && ev.dataTransfer && typeof ev.dataTransfer.setDragImage === "function") {
+          ev.dataTransfer.setDragImage(srcNode, 20, 18);
+        }
         dragState = {
           kind: "sec",
-          index: parseInt(secAttr, 10),
-          srcEl: secWrap || target
+          index: srcIdx,
+          endIndex: endIdx,
+          level: lvl,
+          srcEl: srcNode
         };
-        if (secWrap) {
-          secWrap.classList.add("is-dragging");
-          if (ev.dataTransfer && typeof ev.dataTransfer.setDragImage === "function") {
-            ev.dataTransfer.setDragImage(secWrap, 20, 18);
-          }
-        }
         ev.dataTransfer.effectAllowed = "move";
         ev.dataTransfer.setData("text/plain", "sec:" + secAttr);
       }
@@ -123,58 +133,49 @@
     shell.addEventListener("dragover", function (ev) {
       if (!dragState) return;
       var canvas = document.getElementById("ms-paper-doc");
-      if (!canvas || !canvas.contains(ev.target)) return;
+      var navList = document.getElementById("ms-nav-list");
 
+      if (dragState.kind === "sec") {
+        var inNav = !!(navList && navList.contains(ev.target));
+        var inCanvas = !!(canvas && canvas.contains(ev.target));
+        if (!inNav && !inCanvas) return;
+
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = "move";
+
+        var container = inNav ? navList : canvas;
+        var nodes = Array.from(
+          container.querySelectorAll(inNav ? ":scope > .ms-nav-row" : ":scope > section.ms-sec-block")
+        );
+        if (!nodes.length) return;
+
+        var chosenIdx = nodes.length;
+        var refEl = inNav ? container.querySelector(":scope > .ms-nav-foot") : null;
+        for (var i = 0; i < nodes.length; i++) {
+          if (nodes[i].hidden) continue;
+          var r = nodes[i].getBoundingClientRect();
+          if (ev.clientY < r.top + r.height / 2) {
+            chosenIdx = i;
+            refEl = nodes[i];
+            break;
+          }
+        }
+        if (chosenIdx > dragState.index && chosenIdx < dragState.endIndex) {
+          chosenIdx = dragState.endIndex;
+          refEl = chosenIdx < nodes.length
+            ? nodes[chosenIdx]
+            : (inNav ? container.querySelector(":scope > .ms-nav-foot") : null);
+        }
+        dropPlan = { op: "drag_move_section", index: dragState.index, target_index: chosenIdx };
+        placeIndicator(container, refEl, "Move " + headingLevelLabel(dragState.level) + " here");
+        return;
+      }
+
+      if (!canvas || !canvas.contains(ev.target)) return;
       ev.preventDefault();
       ev.dataTransfer.dropEffect = dragState.kind === "pool" ? "copy" : "move";
 
-      if (dragState.kind === "sec") {
-        var secs = Array.from(canvas.querySelectorAll(":scope > section.ms-sec-block"));
-        if (!secs.length) return;
-        var chosenIdx = secs.length;
-        var refEl = null;
-        for (var i = 0; i < secs.length; i++) {
-          var r = secs[i].getBoundingClientRect();
-          if (ev.clientY < r.top + r.height / 2) {
-            chosenIdx = i;
-            refEl = secs[i];
-            break;
-          }
-        }
-        dropPlan = { op: "drag_move_section", index: dragState.index, target_index: chosenIdx };
-        placeIndicator(canvas, refEl, "Move section here");
-        return;
-      }
-
-      if (dragState.kind === "sub") {
-        var hostSec = ev.target.closest("section.ms-sec-block");
-        if (!hostSec) return;
-        var targetSecId = hostSec.getAttribute("data-ms-sec-id");
-        var secBody = hostSec.querySelector(':scope > .ms-sec-body');
-        if (!targetSecId || !secBody) return;
-        var subs = Array.from(secBody.querySelectorAll(":scope > .ms-subsec-wrap"));
-        var subIdx = subs.length;
-        var subRef = null;
-        for (var j = 0; j < subs.length; j++) {
-          var sr = subs[j].getBoundingClientRect();
-          if (ev.clientY < sr.top + sr.height / 2) {
-            subIdx = j;
-            subRef = subs[j];
-            break;
-          }
-        }
-        dropPlan = {
-          op: "drag_move_subsection",
-          sec_id: dragState.secId,
-          index: dragState.index,
-          target_container: targetSecId,
-          target_index: subIdx
-        };
-        placeIndicator(secBody, subRef, "Move subsection here");
-        return;
-      }
-
-      // Pool card or placed item (card / prose): resolve exact container and index.
+      // Pool card or placed item (card / prose): resolve exact heading container and index.
       var listEl = ev.target.closest("[data-ms-item-list]");
       if (!listEl) {
         var grp = ev.target.closest("[data-ms-drop]");
@@ -196,11 +197,6 @@
           refNode = items[k];
           break;
         }
-      }
-      if (!refNode) {
-        // Insert before any trailing subsections inside a section body.
-        var firstSub = listEl.querySelector(":scope > .ms-subsec-wrap");
-        if (firstSub) refNode = firstSub;
       }
 
       if (dragState.kind === "pool") {
@@ -237,12 +233,8 @@
       clearDragVisuals();
       dragState = null;
 
-      // Skip no-op drops onto the exact same position.
-      if (plan.op === "drag_move_section" && (plan.target_index === st.index || plan.target_index === st.index + 1)) {
-        return;
-      }
-      if (plan.op === "drag_move_subsection" && plan.target_container === st.secId
-        && (plan.target_index === st.index || plan.target_index === st.index + 1)) {
+      // Skip no-op drops onto the exact same position or inside own subtree.
+      if (plan.op === "drag_move_section" && plan.target_index >= st.index && plan.target_index <= st.endIndex) {
         return;
       }
       if (plan.op === "drag_move" && plan.target_container === st.container

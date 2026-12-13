@@ -187,7 +187,7 @@ pub fn render_manuscript_page(
 
     let body = format!(
         r##"<div class="shell-3col ms-shell" id="ms-shell" data-ms-slug="{slug_esc}">
-  <aside class="left-rail ms-left-rail" id="ms-left" aria-label="Card pool and sections">{left_html}</aside>
+  <aside class="left-rail ms-left-rail" id="ms-left" aria-label="Card pool and navigation">{left_html}</aside>
   <div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize card pool" title="Drag to resize &middot; &lt;120px to collapse &middot; double-click to reset ([)"><span class="sash-tip"></span></div>
   <main class="center-pane ms-center-pane" id="ms-center">{center_html}</main>
   <div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize publication gates" title="Drag to resize &middot; &lt;120px to collapse &middot; double-click to reset (])"><span class="sash-tip"></span></div>

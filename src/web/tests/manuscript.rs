@@ -106,7 +106,7 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
         .await;
     assert_eq!(r_c2.status(), StatusCode::OK);
 
-    // Drag-reorder sections (move sec-2 above sec-1, then back) and verify order in paper.toml.
+    // Drag-reorder sections (move sec-2 + its child sub-sec-2-1 above sec-1, then back) and verify order in paper.toml.
     let r_drag_sec = app
         .post_json(
             "/manuscript/spectral-bounds/structure",
@@ -116,17 +116,21 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     assert_eq!(r_drag_sec.status(), StatusCode::OK);
     let m_swapped = crate::manuscript::load_paper_manifest(root, "spectral-bounds").unwrap();
     assert_eq!(m_swapped.sections[0].id, "sec-2");
-    assert_eq!(m_swapped.sections[1].id, "sec-1");
+    assert_eq!(m_swapped.sections[0].level, 1);
+    assert_eq!(m_swapped.sections[1].id, "sub-sec-2-1");
+    assert_eq!(m_swapped.sections[1].level, 2);
+    assert_eq!(m_swapped.sections[2].id, "sec-1");
     let r_drag_sec_back = app
         .post_json(
             "/manuscript/spectral-bounds/structure",
-            r#"{"op":"drag_move_section","index":0,"target_index":2}"#,
+            r#"{"op":"drag_move_section","index":0,"target_index":3}"#,
         )
         .await;
     assert_eq!(r_drag_sec_back.status(), StatusCode::OK);
     let m_restored = crate::manuscript::load_paper_manifest(root, "spectral-bounds").unwrap();
     assert_eq!(m_restored.sections[0].id, "sec-1");
     assert_eq!(m_restored.sections[1].id, "sec-2");
+    assert_eq!(m_restored.sections[2].id, "sub-sec-2-1");
 
     // Save prose inline + verify 409 optimistic conflict guard.
     let r_prose_ok = app
@@ -339,4 +343,124 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     );
     assert!(stats.pdfs >= 1);
     assert_static_export_valid(&out_one);
+}
+
+#[tokio::test]
+async fn manuscript_three_level_headings_split_promote_demote_and_legacy_migration() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_two_thread_ws(root);
+    let app = TestApp::local_edit(root);
+
+    let resp = app
+        .post_form(
+            "/manuscript/new",
+            "csrf=test-csrf&title=Hierarchy+Test&slug=hier-paper&engine=tex",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    // Place 2 cards into sec-1 (after prose-intro), then split_heading at index 2 -> trailing card moves into new level-2 subsection.
+    let _ = app
+        .post_json(
+            "/manuscript/hier-paper/structure",
+            r#"{"op":"place_card","container":"sec:sec-1","card_ref":"t1/base-lemma","mode":"full"}"#,
+        )
+        .await;
+    let _ = app
+        .post_json(
+            "/manuscript/hier-paper/structure",
+            r#"{"op":"place_card","container":"sec:sec-1","card_ref":"t2/cross-corollary","mode":"full"}"#,
+        )
+        .await;
+
+    let r_split = app
+        .post_json(
+            "/manuscript/hier-paper/structure",
+            r#"{"op":"split_heading","container":"sec:sec-1","index":2,"level":2,"title":"Split Subsection"}"#,
+        )
+        .await;
+    assert_eq!(r_split.status(), StatusCode::OK);
+    let split_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_split).await).unwrap();
+    let sub_id = split_json["focus_sec_id"].as_str().unwrap().to_string();
+
+    let m1 = crate::manuscript::load_paper_manifest(root, "hier-paper").unwrap();
+    assert_eq!(m1.sections.len(), 2);
+    assert_eq!(m1.sections[0].items.len(), 2);
+    assert_eq!(m1.sections[1].id, sub_id);
+    assert_eq!(m1.sections[1].level, 2);
+    assert_eq!(m1.sections[1].items.len(), 1);
+
+    // Add a level-3 child subsubsection under the subsection and verify \subsubsection in paper.tex.
+    let r_child = app
+        .post_json(
+            "/manuscript/hier-paper/structure",
+            &serde_json::json!({
+                "op": "add_child_heading",
+                "sec_id": sub_id,
+                "level": 3,
+                "title": "Deep Detail"
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_child.status(), StatusCode::OK);
+    let child_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_child).await).unwrap();
+    let subsub_id = child_json["focus_sec_id"].as_str().unwrap().to_string();
+
+    let tex1 = std::fs::read_to_string(root.join("manuscripts/hier-paper/paper.tex")).unwrap();
+    assert!(tex1.contains("\\subsection{Split Subsection}"));
+    assert!(tex1.contains("\\subsubsection{Deep Detail}"));
+
+    // Promote the level-2 subsection -> becomes level 1, cascading its level-3 child to level 2.
+    let r_prom = app
+        .post_json(
+            "/manuscript/hier-paper/structure",
+            &serde_json::json!({ "op": "promote_heading", "sec_id": sub_id }).to_string(),
+        )
+        .await;
+    assert_eq!(r_prom.status(), StatusCode::OK);
+    let m2 = crate::manuscript::load_paper_manifest(root, "hier-paper").unwrap();
+    assert_eq!(m2.sections[1].level, 1);
+    assert_eq!(m2.sections[2].id, subsub_id);
+    assert_eq!(m2.sections[2].level, 2);
+
+    // Demote it back -> becomes level 2, cascading its level-2 child back to level 3.
+    let r_dem = app
+        .post_json(
+            "/manuscript/hier-paper/structure",
+            &serde_json::json!({ "op": "demote_heading", "sec_id": sub_id }).to_string(),
+        )
+        .await;
+    assert_eq!(r_dem.status(), StatusCode::OK);
+    let m3 = crate::manuscript::load_paper_manifest(root, "hier-paper").unwrap();
+    assert_eq!(m3.sections[1].level, 2);
+    assert_eq!(m3.sections[2].level, 3);
+    // Max depth is 3, so demoting sec[1] again is blocked cleanly.
+    let metas = m3.heading_metas();
+    assert!(!metas[1].can_demote);
+    assert_eq!(metas[2].number, "1.1.1");
+
+    // Verify legacy [[sections.subsections]] TOML loads and flattens transparently.
+    let legacy_toml = r#"
+title = "Legacy Paper"
+engine = "tex"
+
+[[sections]]
+id = "sec-1"
+title = "Intro"
+
+[[sections.subsections]]
+id = "sub-1"
+title = "Old Sub"
+"#;
+    let mut legacy: crate::manuscript::PaperManifest = toml::from_str(legacy_toml).unwrap();
+    legacy.normalize_headings();
+    assert_eq!(legacy.sections.len(), 2);
+    assert_eq!(legacy.sections[0].level, 1);
+    assert_eq!(legacy.sections[1].id, "sub-1");
+    assert_eq!(legacy.sections[1].level, 2);
+    assert!(legacy.sections[0].subsections.is_empty());
 }

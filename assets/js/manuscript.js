@@ -32,6 +32,7 @@
     rightTab: "checks",
     poolSearch: "",
     poolFilter: "all",
+    activeNavSec: "",
     foldedSecs: {},
     pendingConfirm: null
   };
@@ -133,17 +134,41 @@
       p.hidden = p.getAttribute("data-ms-rpanel") !== ui.rightTab;
     });
 
-    // Folded sections
-    Object.keys(ui.foldedSecs).forEach(function (sid) {
-      if (!ui.foldedSecs[sid]) return;
-      var body = shell.querySelector('[data-ms-sec-body="' + sid + '"]');
-      var btn = shell.querySelector('[data-ms-fold-sec="' + sid + '"]');
-      if (body) body.hidden = true;
-      if (btn) { btn.setAttribute("aria-expanded", "false"); btn.innerHTML = "&#9656;"; }
-    });
+    // Folded sections & active Navigation highlight
+    applyFoldState();
+    applyActiveNav();
 
     // Pool filter
     applyPoolFilter();
+  }
+
+  function applyFoldState() {
+    var foldedAtLevel = null;
+    shell.querySelectorAll("#ms-paper-doc > section.ms-sec-block").forEach(function (sec) {
+      var sid = sec.getAttribute("data-ms-sec-id");
+      var lvl = parseInt(sec.getAttribute("data-ms-sec-level") || "1", 10);
+      if (foldedAtLevel !== null && lvl > foldedAtLevel) {
+        sec.hidden = true;
+        return;
+      }
+      foldedAtLevel = null;
+      sec.hidden = false;
+      var isFolded = !!(sid && ui.foldedSecs[sid]);
+      var body = sec.querySelector(':scope > [data-ms-sec-body]');
+      var btn = sec.querySelector('[data-ms-fold-sec="' + sid + '"]');
+      if (body) body.hidden = isFolded;
+      if (btn) {
+        btn.setAttribute("aria-expanded", isFolded ? "false" : "true");
+        btn.innerHTML = isFolded ? "&#9656;" : "&#9662;";
+      }
+      if (isFolded) foldedAtLevel = lvl;
+    });
+  }
+
+  function applyActiveNav() {
+    shell.querySelectorAll(".ms-nav-row[data-ms-nav-sec]").forEach(function (row) {
+      row.classList.toggle("is-active", row.getAttribute("data-ms-nav-sec") === ui.activeNavSec);
+    });
   }
 
   function applyPoolFilter() {
@@ -165,7 +190,7 @@
     });
   }
 
-  function applyPartial(partial, focusProseId) {
+  function applyPartial(partial, focusProseId, focusSecId) {
     if (!partial) return;
     var leftEl = document.getElementById("ms-left");
     var centerEl = document.getElementById("ms-center");
@@ -185,6 +210,7 @@
 
     window.AUTOCRANK_DIRTY = false;
     ui.rawEditing = false;
+    if (focusSecId) ui.activeNavSec = focusSecId;
     applyUiState();
     bindManuscriptEvents();
 
@@ -195,12 +221,22 @@
     if (texCtl) requestAnimationFrame(function () { texCtl.markOverfullDisplayMath(centerEl); });
 
     var newScroller = centerEl && centerEl.querySelector('[data-ms-panel="paper"] .ms-pane-scroll');
-    if (newScroller && !focusProseId) newScroller.scrollTop = prevScroll;
+    if (newScroller && !focusProseId && !focusSecId) newScroller.scrollTop = prevScroll;
 
     if (focusProseId) {
       ui.view = "paper";
       applyUiState();
       openProseEditor(focusProseId);
+    } else if (focusSecId) {
+      ui.view = "paper";
+      applyUiState();
+      var secEl = document.getElementById("ms-sec-" + focusSecId);
+      if (secEl) secEl.scrollIntoView({ block: "nearest" });
+      var inp = shell.querySelector('input[data-ms-sec-title="' + focusSecId + '"]');
+      if (inp) {
+        inp.focus();
+        if (inp.value.indexOf("New ") === 0) inp.select();
+      }
     }
   }
 
@@ -225,7 +261,7 @@
     payload.expected_manifest_sha256 = msCfg.manifestSha;
     return postJson("/manuscript/" + encodeURIComponent(msCfg.slug) + "/structure", payload).then(function (res) {
       if (res.ok && res.body && res.body.partial) {
-        applyPartial(res.body.partial, res.body.focus_prose_id || null);
+        applyPartial(res.body.partial, res.body.focus_prose_id || null, res.body.focus_sec_id || null);
         ackVersion();
       } else {
         showToast((res.body && res.body.error) || "Update failed", true);
@@ -443,10 +479,6 @@
       })
     : null;
 
-  function clearSourceJump() { if (texCtl) texCtl.clearSourceJump(); }
-  function jumpToSourceBlock(blockKey, label) { if (texCtl) texCtl.jumpToSourceBlock(blockKey, label); }
-  function saveRawSource(ack) { if (texCtl) texCtl.saveRawSource(ack); }
-
   function bindManuscriptEvents() {
     var searchInp = document.getElementById("ms-pool-search");
     if (searchInp && !searchInp._msBound) {
@@ -496,29 +528,35 @@
       });
     });
 
-    // Inline section & subsection title rename
+    // Inline heading rename + Tab / Shift+Tab promote/demote + Enter/Esc commit
     shell.querySelectorAll("input[data-ms-sec-title]").forEach(function (inp) {
       if (inp._msBound) return;
       inp._msBound = true;
+      var sid = inp.getAttribute("data-ms-sec-title");
       inp.addEventListener("change", function () {
-        sendStructure({
-          op: "rename_section",
-          sec_id: inp.getAttribute("data-ms-sec-title"),
-          title: inp.value
-        });
+        sendStructure({ op: "rename_section", sec_id: sid, title: inp.value });
       });
-    });
-    shell.querySelectorAll("input[data-ms-sub-title]").forEach(function (inp) {
-      if (inp._msBound) return;
-      inp._msBound = true;
-      inp.addEventListener("change", function () {
-        var parts = (inp.getAttribute("data-ms-sub-title") || "").split("|");
-        sendStructure({
-          op: "rename_subsection",
-          sec_id: parts[0],
-          sub_id: parts[1],
-          title: inp.value
-        });
+      inp.addEventListener("keydown", function (ev) {
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        if (ev.key === "Tab") {
+          var canProm = inp.getAttribute("data-ms-can-promote") === "1";
+          var canDem = inp.getAttribute("data-ms-can-demote") === "1";
+          if (ev.shiftKey && canProm) {
+            ev.preventDefault();
+            sendStructure({ op: "promote_heading", sec_id: sid });
+          } else if (!ev.shiftKey && canDem) {
+            ev.preventDefault();
+            sendStructure({ op: "demote_heading", sec_id: sid });
+          } else if (ui.compact) {
+            ev.preventDefault();
+          }
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          inp.blur();
+        } else if (ev.key === "Escape") {
+          inp.value = inp.defaultValue;
+          inp.blur();
+        }
       });
     });
 
@@ -593,32 +631,17 @@
     }
     if (el.hasAttribute("data-ms-fold-all")) {
       var bodies = Array.from(shell.querySelectorAll("[data-ms-sec-body]"));
-      var allFolded = bodies.length > 0 && bodies.every(function (b) { return !!ui.foldedSecs[b.getAttribute("data-ms-sec-body")]; });
-      var nextState = !allFolded;
+      var nextState = !(bodies.length > 0 && bodies.every(function (b) { return !!ui.foldedSecs[b.getAttribute("data-ms-sec-body")]; }));
       bodies.forEach(function (b) {
         var sid = b.getAttribute("data-ms-sec-body");
-        if (!sid) return;
-        ui.foldedSecs[sid] = nextState;
-        b.hidden = nextState;
-        var btn = shell.querySelector('[data-ms-fold-sec="' + sid + '"]');
-        if (btn) {
-          btn.setAttribute("aria-expanded", nextState ? "false" : "true");
-          btn.innerHTML = nextState ? "&#9656;" : "&#9662;";
-        }
+        if (sid) ui.foldedSecs[sid] = nextState;
       });
       applyUiState();
       return;
     }
-    if (el.id === "ms-jump-clear") {
-      clearSourceJump();
-      return;
-    }
+    if (el.id === "ms-jump-clear") { if (texCtl) texCtl.clearSourceJump(); return; }
     var texSp = el.getAttribute("data-ms-texsplit");
-    if (texSp != null) {
-      ui.texSplit = texSp === "1";
-      applyUiState();
-      return;
-    }
+    if (texSp != null) { ui.texSplit = texSp === "1"; applyUiState(); return; }
     if (el.id === "ms-raw-edit-toggle") {
       var savedLine = texCtl ? texCtl.consumeJumpLine() : null;
       ui.rawEditing = !ui.rawEditing;
@@ -628,10 +651,7 @@
       }
       return;
     }
-    if (el.id === "ms-raw-save-btn") {
-      saveRawSource(false);
-      return;
-    }
+    if (el.id === "ms-raw-save-btn") { if (texCtl) texCtl.saveRawSource(false); return; }
 
     var ltab = el.getAttribute("data-ms-ltab");
     if (ltab) { ui.leftTab = ltab; applyUiState(); return; }
@@ -642,20 +662,16 @@
 
     var foldSec = el.getAttribute("data-ms-fold-sec");
     if (foldSec) {
-      var body = shell.querySelector('[data-ms-sec-body="' + foldSec + '"]');
-      if (body) {
-        var nextHidden = !body.hidden;
-        body.hidden = nextHidden;
-        ui.foldedSecs[foldSec] = nextHidden;
-        el.setAttribute("aria-expanded", nextHidden ? "false" : "true");
-        el.innerHTML = nextHidden ? "&#9656;" : "&#9662;";
-      }
+      ui.foldedSecs[foldSec] = !ui.foldedSecs[foldSec];
+      applyUiState();
       return;
     }
 
     var jumpSec = el.getAttribute("data-ms-jump-sec");
     if (jumpSec) {
+      ui.activeNavSec = jumpSec;
       ui.view = "paper";
+      ui.foldedSecs[jumpSec] = false;
       applyUiState();
       var secEl = document.getElementById("ms-sec-" + jumpSec);
       if (secEl) secEl.scrollIntoView({ block: "start" });
@@ -671,12 +687,12 @@
     }
     var jumpProse = el.getAttribute("data-ms-jump-prose");
     if (jumpProse) {
-      jumpToSourceBlock("prose:" + jumpProse, el.getAttribute("data-ms-jump-label") || ("Prose · " + jumpProse));
+      if (texCtl) texCtl.jumpToSourceBlock("prose:" + jumpProse, el.getAttribute("data-ms-jump-label") || ("Prose · " + jumpProse));
       return;
     }
     var jumpSlotTex = el.getAttribute("data-ms-jump-slot-tex");
     if (jumpSlotTex) {
-      jumpToSourceBlock("slot:" + jumpSlotTex, el.getAttribute("data-ms-jump-label") || jumpSlotTex);
+      if (texCtl) texCtl.jumpToSourceBlock("slot:" + jumpSlotTex, el.getAttribute("data-ms-jump-label") || jumpSlotTex);
       return;
     }
 
@@ -686,13 +702,23 @@
     if (doneProse) { closeProseEditor(doneProse, true); return; }
 
     var insSec = el.getAttribute("data-ms-insert-sec");
-    if (insSec != null) { sendStructure({ op: "add_section", index: parseInt(insSec, 10) }); return; }
-    var insSub = el.getAttribute("data-ms-insert-sub");
-    if (insSub) {
-      var sp = insSub.split("|");
-      sendStructure({ op: "add_subsection", sec_id: sp[0], index: sp[1] === "end" ? null : parseInt(sp[1], 10) });
+    if (insSec != null) { sendStructure({ op: "add_section", index: parseInt(insSec, 10), level: 1 }); return; }
+    var splitHd = el.getAttribute("data-ms-split-heading");
+    if (splitHd) {
+      var sh = splitHd.split("|");
+      sendStructure({ op: "split_heading", container: sh[0], index: parseInt(sh[1], 10), level: parseInt(sh[2], 10) });
       return;
     }
+    var addChild = el.getAttribute("data-ms-add-child");
+    if (addChild) {
+      var ac = addChild.split("|");
+      sendStructure({ op: "add_child_heading", sec_id: ac[0], level: parseInt(ac[1], 10) });
+      return;
+    }
+    var promSec = el.getAttribute("data-ms-promote-sec");
+    if (promSec) { sendStructure({ op: "promote_heading", sec_id: promSec }); return; }
+    var demSec = el.getAttribute("data-ms-demote-sec");
+    if (demSec) { sendStructure({ op: "demote_heading", sec_id: demSec }); return; }
     var insProse = el.getAttribute("data-ms-insert-prose");
     if (insProse) {
       var pp = insProse.split("|");
@@ -753,41 +779,23 @@
     var askDelSec = el.getAttribute("data-ms-ask-del-sec");
     if (askDelSec) {
       var sTitle = el.getAttribute("data-ms-title") || "this section";
+      var lvlNum = parseInt(el.getAttribute("data-ms-level") || "1", 10);
+      var kindLbl = lvlNum === 1 ? "section" : (lvlNum === 2 ? "subsection" : "subsubsection");
+      var chCt = parseInt(el.getAttribute("data-ms-child-ct") || "0", 10);
       var pCt = parseInt(el.getAttribute("data-ms-prose-ct") || "0", 10);
       var cCt = parseInt(el.getAttribute("data-ms-card-ct") || "0", 10);
-      var msg = 'Remove section "' + sTitle + '"? ';
+      var msg = 'Remove ' + kindLbl + ' "' + sTitle + '"' + (chCt > 0 ? (" (and " + chCt + " nested heading" + (chCt === 1 ? "" : "s") + ")") : "") + "? ";
       if (cCt > 0) msg += cCt + " placed card(s) will safely return to the Card pool (files under threads/ are never deleted). ";
       if (pCt > 0) msg += pCt + " prose block(s) can be stashed for later or deleted permanently.";
       openConfirmModal({
-        title: "Remove section?",
+        title: "Remove " + kindLbl + "?",
         body: msg,
         allowStash: pCt > 0,
-        stashLabel: "Stash prose & remove section",
-        deleteLabel: pCt > 0 ? "Delete section & prose" : "Remove section",
+        stashLabel: "Stash prose & remove",
+        deleteLabel: pCt > 0 ? ("Delete " + kindLbl + " & prose") : ("Remove " + kindLbl),
         softDelete: pCt === 0,
         onStash: function () { sendStructure({ op: "delete_section", sec_id: askDelSec, stash_prose: true }); },
         onDelete: function () { sendStructure({ op: "delete_section", sec_id: askDelSec, stash_prose: false }); }
-      });
-      return;
-    }
-    var askDelSub = el.getAttribute("data-ms-ask-del-sub");
-    if (askDelSub) {
-      var sb = askDelSub.split("|");
-      var sbTitle = el.getAttribute("data-ms-title") || "this subsection";
-      var spCt = parseInt(el.getAttribute("data-ms-prose-ct") || "0", 10);
-      var scCt = parseInt(el.getAttribute("data-ms-card-ct") || "0", 10);
-      var smsg = 'Remove subsection "' + sbTitle + '"? ';
-      if (scCt > 0) smsg += scCt + " placed card(s) will return to the Card pool (files under threads/ are never deleted). ";
-      if (spCt > 0) smsg += spCt + " prose block(s) can be stashed or deleted permanently.";
-      openConfirmModal({
-        title: "Remove subsection?",
-        body: smsg,
-        allowStash: spCt > 0,
-        stashLabel: "Stash prose & remove",
-        deleteLabel: spCt > 0 ? "Delete subsection & prose" : "Remove subsection",
-        softDelete: spCt === 0,
-        onStash: function () { sendStructure({ op: "delete_subsection", sec_id: sb[0], sub_id: sb[1], stash_prose: true }); },
-        onDelete: function () { sendStructure({ op: "delete_subsection", sec_id: sb[0], sub_id: sb[1], stash_prose: false }); }
       });
       return;
     }
@@ -877,43 +885,21 @@
 
   // Modal dialog buttons
   document.addEventListener("click", function (ev) {
-    var closeId = ev.target && ev.target.getAttribute && ev.target.getAttribute("data-ms-close-dialog");
+    var t = ev.target;
+    if (!t) return;
+    var closeId = t.getAttribute && t.getAttribute("data-ms-close-dialog");
     if (closeId) {
       var d = document.getElementById(closeId);
       if (d && d.open) d.close();
       return;
     }
-    if (ev.target && ev.target.id === "ms-confirm-cancel") {
+    if (t.id === "ms-confirm-cancel" || t.id === "ms-confirm-stash" || t.id === "ms-confirm-delete") {
       var cd = document.getElementById("ms-confirm-dialog");
+      var pend = ui.pendingConfirm;
+      ui.pendingConfirm = null;
       if (cd && cd.open) cd.close();
-      ui.pendingConfirm = null;
-      return;
-    }
-    if (ev.target && ev.target.id === "ms-confirm-stash") {
-      var cd2 = document.getElementById("ms-confirm-dialog");
-      var cb = ui.pendingConfirm && ui.pendingConfirm.onStash;
-      ui.pendingConfirm = null;
-      if (cd2 && cd2.open) cd2.close();
-      if (typeof cb === "function") cb();
-      return;
-    }
-    if (ev.target && ev.target.id === "ms-confirm-delete") {
-      var cd3 = document.getElementById("ms-confirm-dialog");
-      var dcb = ui.pendingConfirm && ui.pendingConfirm.onDelete;
-      ui.pendingConfirm = null;
-      if (cd3 && cd3.open) cd3.close();
-      if (typeof dcb === "function") dcb();
-      return;
-    }
-    if (ev.target && ev.target.id === "ms-raw-card-cancel") {
-      var rcd = document.getElementById("ms-raw-card-dialog");
-      if (rcd && rcd.open) rcd.close();
-      return;
-    }
-    if (ev.target && ev.target.id === "ms-raw-card-confirm") {
-      var rcd2 = document.getElementById("ms-raw-card-dialog");
-      if (rcd2 && rcd2.open) rcd2.close();
-      saveRawSource(true);
+      var fn = t.id === "ms-confirm-stash" ? (pend && pend.onStash) : (t.id === "ms-confirm-delete" ? (pend && pend.onDelete) : null);
+      if (typeof fn === "function") fn();
     }
   });
 
@@ -953,7 +939,7 @@
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (isTypingEl(ev.target) || document.querySelector("dialog[open]")) return;
     if (ev.key === "Escape" && ui.view === "tex") {
-      clearSourceJump();
+      if (texCtl) texCtl.clearSourceJump();
       return;
     }
     if (ev.key === "o" || ev.key === "O") {

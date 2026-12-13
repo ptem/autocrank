@@ -5,8 +5,8 @@ use super::format::{
 };
 use super::model::{
     CardRenderMode, ManuscriptEngine, PaperItem, PaperManifest, PaperSection,
-    ResolvedManuscriptFormat, load_paper_manifest, manuscript_dir, save_paper_manifest,
-    validate_manuscript_slug,
+    ResolvedManuscriptFormat, ThmNumbering, load_paper_manifest, manuscript_dir,
+    save_paper_manifest, validate_manuscript_slug,
 };
 use super::render::{
     DiffHunk, build_structured_hunks, render_card_block, sanitize_fence_lines, short_sha12,
@@ -276,12 +276,14 @@ fn is_generated_structural_line(trimmed: &str, engine: ManuscriptEngine) -> bool
             trimmed == "\\maketitle"
                 || trimmed.starts_with("\\section{")
                 || trimmed.starts_with("\\subsection{")
+                || trimmed.starts_with("\\subsubsection{")
                 || trimmed.starts_with("\\bibliographystyle{")
                 || trimmed.starts_with("\\bibliography{")
         }
         ManuscriptEngine::Typst => {
             trimmed.starts_with("= ")
                 || trimmed.starts_with("== ")
+                || trimmed.starts_with("=== ")
                 || trimmed.starts_with("#bibliography(")
         }
     }
@@ -296,8 +298,9 @@ pub fn inspect_manuscript(
     let manifest_raw = fs::read_to_string(dir.join("paper.toml"))
         .with_context(|| format!("missing manuscripts/{slug}/paper.toml"))?;
     let manifest_sha256 = sha256_bytes(manifest_raw.as_bytes());
-    let manifest: PaperManifest = toml::from_str(&manifest_raw)
+    let mut manifest: PaperManifest = toml::from_str(&manifest_raw)
         .with_context(|| format!("invalid manuscripts/{slug}/paper.toml"))?;
+    manifest.normalize_headings();
     let format = resolve_effective_manuscript_format(&ws.config, manifest.format.as_ref());
     let macros = collect_manuscript_macros(ws, &manifest);
 
@@ -315,13 +318,26 @@ pub fn inspect_manuscript(
     let mut placed_order: Vec<String> = Vec::new();
     let mut placed_pos: BTreeMap<String, usize> = BTreeMap::new();
 
+    let metas = manifest.heading_metas();
+    let mut global_seq = 0usize;
+    let mut major_seq = 0usize;
+    let mut sub_seq = 0usize;
+    let mut prev_major = 0usize;
+    let mut prev_sub = 0usize;
+
     for (si, sec) in manifest.sections.iter().enumerate() {
-        let mut seq = 1usize;
-        let all_items = sec
-            .items
-            .iter()
-            .chain(sec.subsections.iter().flat_map(|sb| sb.items.iter()));
-        for item in all_items {
+        let meta = &metas[si];
+        if meta.major_number != prev_major {
+            prev_major = meta.major_number;
+            major_seq = 0;
+            prev_sub = 0;
+            sub_seq = 0;
+        }
+        if meta.sub_number != prev_sub {
+            prev_sub = meta.sub_number;
+            sub_seq = 0;
+        }
+        for item in &sec.items {
             let PaperItem::Card {
                 card,
                 mode,
@@ -332,8 +348,16 @@ pub fn inspect_manuscript(
                 continue;
             };
             let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
-            let disp_num = format!("{}.{}", si + 1, seq);
-            seq += 1;
+            global_seq += 1;
+            major_seq += 1;
+            sub_seq += 1;
+            let disp_num = match format.thm_numbering {
+                ThmNumbering::Global => format!("{global_seq}"),
+                ThmNumbering::Subsection if meta.sub_number > 0 => {
+                    format!("{}.{}.{}", meta.major_number, meta.sub_number, sub_seq)
+                }
+                _ => format!("{}.{}", meta.major_number.max(1), major_seq),
+            };
 
             let pos = placed_order.len();
             placed_order.push(card.clone());
@@ -629,9 +653,18 @@ pub fn render_manuscript_source(
     };
 
     for sec in &manifest.sections {
-        match engine {
-            ManuscriptEngine::Tex => out.push_str(&format!("\\section{{{}}}\n\n", sec.title)),
-            ManuscriptEngine::Typst => out.push_str(&format!("= {}\n\n", sec.title)),
+        let lvl = sec.level.clamp(1, 3);
+        match (engine, lvl) {
+            (ManuscriptEngine::Tex, 1) => out.push_str(&format!("\\section{{{}}}\n\n", sec.title)),
+            (ManuscriptEngine::Tex, 2) => {
+                out.push_str(&format!("\\subsection{{{}}}\n\n", sec.title))
+            }
+            (ManuscriptEngine::Tex, _) => {
+                out.push_str(&format!("\\subsubsection{{{}}}\n\n", sec.title))
+            }
+            (ManuscriptEngine::Typst, 1) => out.push_str(&format!("= {}\n\n", sec.title)),
+            (ManuscriptEngine::Typst, 2) => out.push_str(&format!("== {}\n\n", sec.title)),
+            (ManuscriptEngine::Typst, _) => out.push_str(&format!("=== {}\n\n", sec.title)),
         }
         for item in &sec.items {
             emit_item(item, &mut out);
@@ -796,6 +829,7 @@ pub fn create_manuscript(
         sections: vec![PaperSection {
             id: "sec-1".to_string(),
             title: "Introduction".to_string(),
+            level: 1,
             items: vec![PaperItem::Prose {
                 prose: "prose-intro".to_string(),
                 label: Some("Introduction".to_string()),

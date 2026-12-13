@@ -1,7 +1,7 @@
 use crate::drivers::DriversFile;
 use crate::manuscript::{
     CardSyncState, ManuscriptInspection, ManuscriptPrecheckReport, ManuscriptVerdict,
-    ManuscriptVerifyReceipt, ProseStashFile,
+    ManuscriptVerifyReceipt, ProseStashFile, heading_kind_label,
 };
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
@@ -47,7 +47,10 @@ pub(super) fn render_left_rail_inner(
         }
     }
 
-    let sec_count = insp.manifest.sections.len();
+    let heading_count = insp.manifest.sections.len();
+    let top_sec_count = insp.manifest.top_level_section_count();
+    let placed_count = placed_cards.len();
+    let metas = insp.manifest.heading_metas();
     let mut pool_rows = String::new();
     if unplaced_total == 0 {
         pool_rows.push_str(
@@ -170,45 +173,85 @@ pub(super) fn render_left_rail_inner(
         )
     };
 
-    // Sections jump map (TOC).
-    let mut toc_html = String::from(r#"<div class="ms-toc-list">"#);
+    // Hierarchical Navigation pane with inline promote/demote and + child/section actions.
+    let mut nav_rows = String::new();
     for (si, sec) in insp.manifest.sections.iter().enumerate() {
-        toc_html.push_str(&format!(
-            r#"<button type="button" class="ms-toc-sec" data-ms-jump-sec="{sid}"><span class="mono subtle">{n}</span><span class="truncate">{title}</span></button>"#,
-            sid = escape_html(&sec.id),
-            n = si + 1,
-            title = escape_html(&sec.title),
+        let meta = &metas[si];
+        let lvl = meta.level;
+        let sid = escape_html(&sec.id);
+        let title_esc = escape_html(&sec.title);
+        let num_esc = escape_html(&meta.number);
+        let drag_attr = if ro {
+            String::new()
+        } else {
+            format!(r#" draggable="true" data-ms-drag-sec="{si}""#)
+        };
+        let nav_acts = if ro {
+            String::new()
+        } else {
+            let mut acts = String::from(r#"<span class="ms-nav-acts">"#);
+            if meta.can_promote {
+                acts.push_str(&format!(
+                    r#"<button type="button" class="ms-nav-act" data-ms-promote-sec="{sid}" title="Promote to {}" aria-label="Promote heading">&larr;</button>"#,
+                    heading_kind_label(lvl - 1)
+                ));
+            }
+            if meta.can_demote {
+                acts.push_str(&format!(
+                    r#"<button type="button" class="ms-nav-act" data-ms-demote-sec="{sid}" title="Demote to {}" aria-label="Demote heading">&rarr;</button>"#,
+                    heading_kind_label(lvl + 1)
+                ));
+            }
+            let (add_lvl, add_title) = match lvl {
+                1 => (2u8, format!("Add subsection under {}", meta.number)),
+                2 => (3u8, format!("Add subsubsection under {}", meta.number)),
+                _ => (3u8, format!("Add subsubsection below {}", meta.number)),
+            };
+            acts.push_str(&format!(
+                r#"<button type="button" class="ms-nav-act is-add" data-ms-add-child="{sid}|{add_lvl}" title="{}" aria-label="{}">+</button>"#,
+                escape_html(&add_title),
+                escape_html(&add_title)
+            ));
+            acts.push_str("</span>");
+            acts
+        };
+        nav_rows.push_str(&format!(
+            r#"<div class="ms-nav-row is-l{lvl}" data-ms-nav-sec="{sid}" data-ms-sec-idx="{si}" data-ms-sec-level="{lvl}"{drag_attr}>
+  <button type="button" class="ms-nav-jump" data-ms-jump-sec="{sid}" title="{num_esc} {title_esc}"><span class="ms-nav-num mono">{num_esc}</span><span class="ms-nav-title">{title_esc}</span></button>
+  {nav_acts}
+</div>"#
         ));
         for it in &sec.items {
             if let Some(slot_id) = it.effective_slot_id()
                 && let Some(slot) = insp.slots.get(&slot_id)
             {
-                toc_html.push_str(&render_toc_card_row(slot));
-            }
-        }
-        for (sbi, sub) in sec.subsections.iter().enumerate() {
-            toc_html.push_str(&format!(
-                r#"<button type="button" class="ms-toc-sub" data-ms-jump-sec="{sid}"><span class="mono subtle">{n}.{sn}</span><span class="truncate">{title}</span></button>"#,
-                sid = escape_html(&sub.id),
-                n = si + 1,
-                sn = sbi + 1,
-                title = escape_html(&sub.title),
-            ));
-            for it in &sub.items {
-                if let Some(slot_id) = it.effective_slot_id()
-                    && let Some(slot) = insp.slots.get(&slot_id)
-                {
-                    toc_html.push_str(&render_toc_card_row(slot));
-                }
+                nav_rows.push_str(&render_nav_card_row(slot, lvl));
             }
         }
     }
-    toc_html.push_str("</div>");
+    let nav_add_head = if ro {
+        String::new()
+    } else {
+        format!(
+            r#"<button type="button" class="btn ms-xs ghost" data-ms-insert-sec="{heading_count}" title="Add top-level section">+ Section</button>"#
+        )
+    };
+    let nav_add_foot = if ro {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="ms-nav-foot"><button type="button" class="ms-nav-add-foot" data-ms-insert-sec="{heading_count}">+ Add section</button></div>"#
+        )
+    };
+    let toc_html = format!(
+        r#"<div class="ms-nav-head"><span class="mono subtle">{top_sec_count} sec &middot; {placed_count} cards</span>{nav_add_head}</div>
+<div class="ms-pane-scroll"><nav class="ms-nav-list" id="ms-nav-list" aria-label="Manuscript navigation">{nav_rows}{nav_add_foot}</nav></div>"#
+    );
 
     format!(
         r##"<div class="ms-rail-tabs" role="tablist">
   <button type="button" class="ms-rail-tab is-active" data-ms-ltab="pool" role="tab" aria-selected="true">Card pool <span class="mono subtle tabular">{unplaced_total}</span></button>
-  <button type="button" class="ms-rail-tab" data-ms-ltab="map" role="tab" aria-selected="false">Sections <span class="mono subtle tabular">{sec_count}</span></button>
+  <button type="button" class="ms-rail-tab" data-ms-ltab="map" role="tab" aria-selected="false">Navigation <span class="mono subtle tabular">{heading_count}</span></button>
 </div>
 <div class="ms-rail-panel" data-ms-lpanel="pool">
   <div class="ms-tray-controls">
@@ -221,24 +264,28 @@ pub(super) fn render_left_rail_inner(
   </div>
   <div class="ms-pane-scroll">{pool_rows}{stash_html}</div>
 </div>
-<div class="ms-rail-panel" data-ms-lpanel="map" hidden>
-  <div class="ms-pane-scroll">{toc_html}</div>
-</div>"##
+<div class="ms-rail-panel" data-ms-lpanel="map" hidden>{toc_html}</div>"##
     )
 }
 
-fn render_toc_card_row(slot: &crate::manuscript::CardSlotInspection) -> String {
+fn render_nav_card_row(slot: &crate::manuscript::CardSlotInspection, parent_level: u8) -> String {
     let dot = match slot.state {
-        CardSyncState::LocalConflict => r#"<span class="ms-dot err" title="Conflict"></span>"#,
+        CardSyncState::LocalConflict | CardSyncState::MissingCard => {
+            r#"<span class="ms-dot err" title="Conflict"></span>"#
+        }
         CardSyncState::CleanUpdate => {
             r#"<span class="ms-dot warn" title="Upstream update"></span>"#
         }
-        _ => "",
+        CardSyncState::LocalOverride => {
+            r#"<span class="ms-dot live" title="Local paper wording"></span>"#
+        }
+        CardSyncState::Synced => "",
     };
     format!(
-        r#"<button type="button" class="ms-toc-card" data-ms-jump-slot="{slot_esc}"><span class="truncate">{env} {num} &middot; {title}</span>{dot}</button>"#,
+        r#"<button type="button" class="ms-nav-card is-under-l{parent_level}" data-ms-jump-slot="{slot_esc}" title="{env} {num}: {title}"><span class="ms-nav-card-code mono">{kind} {num}</span><span class="ms-nav-title">{title}</span>{dot}</button>"#,
         slot_esc = escape_html(&slot.slot),
         env = escape_html(&slot.env_label),
+        kind = escape_html(&slot.kind_code),
         num = escape_html(&slot.display_number),
         title = escape_html(&slot.title),
     )

@@ -251,7 +251,81 @@ def run_manuscript_interactive_suite(
         if not fmt_closed or "12pt" not in tex_path.read_text(encoding="utf-8"):
             problems.append("paper formatting modal did not update paper.tex preamble")
 
-    # 10. PDF representation tab renders cleanly.
+    # 10. Navigation pane alignment, inline + subsection/subsubsection, split-seam, and promote/demote.
+    eval_js(cdp, "document.querySelector('[data-ms-view=\"paper\"]').click(); document.querySelector('[data-ms-ltab=\"map\"]').click()", return_by_value=False)
+    nav_diag = eval_js(
+        cdp,
+        """(() => {
+              const tab = document.querySelector('[data-ms-ltab="map"]');
+              const l1 = document.querySelector('#ms-nav-list .ms-nav-row.is-l1 button.ms-nav-jump');
+              const l2 = document.querySelector('#ms-nav-list .ms-nav-row.is-l2 button.ms-nav-jump');
+              const n1 = l1?.querySelector('.ms-nav-num');
+              const n2 = l2?.querySelector('.ms-nav-num');
+              if (!tab || !l1 || !l2 || !n1 || !n2) return { ok: false, missing: true };
+              const r1 = l1.getBoundingClientRect();
+              const r2 = l2.getBoundingClientRect();
+              const nr1 = n1.getBoundingClientRect();
+              const nr2 = n2.getBoundingClientRect();
+              const leftAligned = (nr1.left - r1.left) <= 4 && (nr2.left - r2.left) <= 4;
+              return {
+                ok: tab.textContent.includes('Navigation') && leftAligned && nr2.left > nr1.left + 8 && r1.height > 0 && r1.height <= 34,
+                tab: tab.textContent.trim(),
+                nr1Left: Math.round(nr1.left),
+                nr2Left: Math.round(nr2.left),
+                r1Left: Math.round(r1.left),
+                r1H: Math.round(r1.height)
+              };
+            })()""",
+    )
+    if not isinstance(nav_diag, dict) or not nav_diag.get("ok"):
+        problems.append(f"Navigation pane alignment or indentation check failed ({nav_diag})")
+
+    # Add a level-3 subsubsection inline from Navigation pane on sub-sec-2-1, then promote it via Shift+Tab and demote via Tab.
+    eval_js(
+        cdp,
+        "document.querySelector('#ms-nav-list [data-ms-add-child=\"sub-sec-2-1|3\"]')?.click()",
+        return_by_value=False,
+    )
+    subsub_added = wait_until(
+        cdp,
+        "document.querySelectorAll('#ms-paper-doc > section.ms-sec-block.is-l3').length === 1",
+        timeout=4.0,
+    )
+    if not subsub_added or "\\subsubsection{" not in tex_path.read_text(encoding="utf-8"):
+        problems.append("inline Navigation + did not add level-3 subsubsection to paper.tex")
+    else:
+        eval_js(
+            cdp,
+            """(() => {
+                  const inp = document.querySelector('#ms-paper-doc > section.ms-sec-block.is-l3 input[data-ms-sec-title]');
+                  if (!inp) return;
+                  inp.focus();
+                  inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+                })()""",
+            return_by_value=False,
+        )
+        promoted_ok = wait_until(
+            cdp,
+            "document.querySelectorAll('#ms-paper-doc > section.ms-sec-block.is-l3').length === 0",
+            timeout=4.0,
+        )
+        if not promoted_ok:
+            problems.append("Shift+Tab on heading title did not promote level-3 heading to level 2")
+        else:
+            eval_js(
+                cdp,
+                "document.querySelector('#ms-paper-doc [data-ms-split-heading^=\"sec:sec-1|1|2\"]')?.click()",
+                return_by_value=False,
+            )
+            split_ok = wait_until(
+                cdp,
+                "document.querySelectorAll('#ms-paper-doc > section.ms-sec-block.is-l2').length >= 4",
+                timeout=4.0,
+            )
+            if not split_ok:
+                problems.append("hover-seam split_heading did not create a new subsection in sec-1")
+
+    # 11. PDF representation tab renders cleanly.
     eval_js(cdp, "document.querySelector('[data-ms-view=\"pdf\"]').click()", return_by_value=False)
     pdf_vis = bool(
         eval_js(
