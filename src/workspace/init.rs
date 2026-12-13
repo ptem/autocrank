@@ -296,7 +296,17 @@ pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<In
     fs::create_dir_all(root)?;
     let proj_path = root.join("project.toml");
     if proj_path.exists() {
-        bail!("workspace already initialized at {}", proj_path.display());
+        let dir_hint = if root == Path::new(".") {
+            String::new()
+        } else {
+            format!("cd {} && ", root.display())
+        };
+        bail!(
+            "workspace already initialized at {}\n\
+             To open it: {dir_hint}autocrank serve\n\
+             To refresh AGENTS.md, skills, and hooks after upgrading autocrank: {dir_hint}autocrank setup-harness --force",
+            proj_path.display()
+        );
     }
 
     let (dev_drv, ref_drv) = detect_default_drivers();

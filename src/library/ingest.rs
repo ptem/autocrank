@@ -96,7 +96,7 @@ fn is_safe_arxiv_https_url(u: &url::Url) -> bool {
 
 /// DNS resolver that rejects loopback, private, link-local, ULA, and CGNAT addresses
 /// at connection time (closing DNS-rebinding and private-DNS SSRF vectors).
-struct SafePublicDnsResolver;
+pub(crate) struct SafePublicDnsResolver;
 
 impl reqwest::dns::Resolve for SafePublicDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -155,7 +155,7 @@ fn build_safe_library_http_client(
         .build()?)
 }
 
-async fn read_bounded_bytes(
+pub(crate) async fn read_bounded_bytes(
     mut resp: reqwest::Response,
     max_bytes: u64,
     label: &str,
@@ -187,7 +187,7 @@ fn remove_local_text_cache(lib_dir: &Path, slug: &str) {
 
 /// Decompress gzip bytes using `gunzip -c` with a strict output byte cap and timeout
 /// (blocking decompression bombs before touching disk). Returns `Ok(None)` if input is not gzip.
-async fn bounded_gunzip(raw_bytes: &[u8], max_bytes: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) async fn bounded_gunzip(raw_bytes: &[u8], max_bytes: u64) -> Result<Option<Vec<u8>>> {
     if raw_bytes.len() < 2 || raw_bytes[0] != 0x1f || raw_bytes[1] != 0x8b {
         return Ok(None);
     }
@@ -224,7 +224,7 @@ async fn bounded_gunzip(raw_bytes: &[u8], max_bytes: u64) -> Result<Option<Vec<u
         let out = read_res?;
         if (out.len() as u64) > max_bytes {
             let _ = child.kill().await;
-            bail!("arXiv e-print decompressed payload exceeded {max_bytes} byte limit");
+            bail!("gzip payload exceeded {max_bytes} byte limit");
         }
         let status = child.wait().await?;
         if !status.success() {
@@ -234,7 +234,7 @@ async fn bounded_gunzip(raw_bytes: &[u8], max_bytes: u64) -> Result<Option<Vec<u
     };
     tokio::time::timeout(std::time::Duration::from_secs(30), work)
         .await
-        .map_err(|_| anyhow!("gunzip timed out while unpacking arXiv e-print"))?
+        .map_err(|_| anyhow!("gunzip timed out while unpacking gzip archive"))?
 }
 
 fn parse_tar_octal(field: &[u8]) -> Option<u64> {

@@ -85,11 +85,15 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank manuscript verify <slug \| thread rel-path> [--driver <name>] [--model <m>] [--effort low\|medium\|high\|max] [--skip-prechecks]` | Audit a standalone manuscript with zero claim-card side context (`MUST_FIX` vs `IGNORABLE`) and log usage to `.ledger/runs/`. |
 | `autocrank manuscript status <slug \| thread rel-path>` | Show the content-hashed verification status for a manuscript. |
 
-## Web workbench, export, cook, and hooks
+## Web workbench, export, cook, upgrade, and hooks
 
 | Command | What it does |
 | --- | --- |
-| `autocrank serve [--host 127.0.0.1] [--port 8765] [--read-only] [--allow-host <host>]` | Run the local offline HTMX + KaTeX web workbench (repeat `--allow-host` for reverse-proxy domains). |
+| `autocrank serve [--host 127.0.0.1] [--port 8765] [--read-only] [--allow-host <host>] [--replace] [--background \| -d]` | Run the local offline HTMX + KaTeX web workbench in the foreground (`Ctrl+C` to stop) or detached in the background (`--background` / `-d`, printing URL, PID, and log path). Pass `--replace` to stop a tracked server on that port before starting; repeat `--allow-host` for reverse-proxy domains. |
+| `autocrank serve status [--json]` | List running `autocrank serve` instances (URL, PID, workspace, start time, log path) and prune stale entries. Works from any directory. |
+| `autocrank serve stop [--port <port> \| --all]` | Verify process identity and gracefully stop a tracked `autocrank serve` instance (or all instances with `--all`). |
+| `autocrank serve restart [--port <port>]` | Stop a running `autocrank serve` instance and relaunch it in the background with its saved flags and workspace. |
+| `autocrank upgrade [--check] [--version vX.Y.Z] [--refresh-harness]` | Opt-in self-updater for prebuilt installs: resolves the target GitHub release, verifies `SHA256SUMS` over HTTPS, smoke-tests the binary, and swaps it atomically. Detects Nix store and Cargo/dev builds and prints their update command instead of overwriting. Pass `--refresh-harness` inside a workspace to refresh `AGENTS.md`, skills, and hooks with the new binary. |
 | `autocrank sync [--status] [--pull-only] [--no-pull-main] [--allow-broken-lock] [--resolve <path> --keep mine\|theirs] [--abort]` | Sync local workspace edits with `origin`, auto-merging `.evidence/` and TOML registries, hydrating remote papers read-only, and printing a math changelog. |
 | `autocrank export --out <dir> [--include-pdfs]` | Export a self-contained static offline HTML bundle. |
 | `autocrank export --gerby <dir> [--manuscript <slug>] [--verified-only]` | Export the whole workspace (topologically ordered threads and cards) or one manuscript to a one-way Gerby / Stacks Project LaTeX tree with append-only 4-character `tags/tags`. |

@@ -4,8 +4,10 @@ pub(crate) mod doctor;
 pub(crate) mod manuscript;
 pub(crate) mod ops;
 pub(crate) mod referee;
+pub(crate) mod serve;
 pub(crate) mod source;
 pub(crate) mod sync;
+pub(crate) mod upgrade;
 
 use crate::merkle::CardKey;
 use crate::model::{EffortLevel, VerificationMode};

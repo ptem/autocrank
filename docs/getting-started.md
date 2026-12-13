@@ -2,7 +2,7 @@
 
 # Getting started
 
-Each `autocrank` workspace is a self-contained Git repository — either a single paper decompilation or a broader research space with one shared `library/` and multiple `threads/`.
+Each `autocrank` workspace is a self-contained folder and Git repository, either a single paper decompilation or a broader research space with one shared `library/` and multiple `threads/`. Moving, renaming, or deleting a workspace folder never leaves stale database state behind.
 
 ## 1. Install `autocrank` and start a workspace
 
@@ -59,6 +59,15 @@ In one step, `autocrank init`:
 - Writes `project.toml` with `lean = ["lean"]` for standalone Lean 4 files (or `["lake", "env", "lean"]` if a `lakefile.lean` / `lakefile.toml` already exists) and auto-detected default drivers preferring installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) over metered API keys.
 - Scaffolds `README.md` (collaborator quickstart), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `library/blobs/`, `library/cache/`, `drivers.toml`, `.lake/`), and the initial thread under `threads/main/`.
 - Runs `git init -b main` (if not already inside a Git repo) and stages `flake.nix` (if created) so Nix sees it immediately.
+
+### Upgrading `autocrank` later
+
+You never need to re-run `autocrank init` on an existing workspace after upgrading.
+
+- **Prebuilt binary installs:** run `autocrank upgrade` (or `autocrank upgrade --check` to inspect the latest GitHub release without modifying disk, or `--version vX.Y.Z` to target a specific tag). `autocrank upgrade` verifies `SHA256SUMS` over HTTPS, smoke-checks the downloaded binary, and swaps it atomically.
+- **Nix workspaces:** run `nix flake update autocrank` inside the workspace (then `direnv reload` or re-enter `nix develop`). Running `autocrank upgrade` on a Nix or Cargo install detects the package manager and prints the matching command without attempting an in-place overwrite.
+- **Cargo installs:** run `cargo install --git https://github.com/ptem/autocrank --locked`.
+- **Refreshing workspace skills and hooks:** inside existing workspaces, run `autocrank setup-harness --force` (or `autocrank upgrade --refresh-harness`) to pick up updated `AGENTS.md`, skills, and hooks, and run `autocrank serve restart` if a background server is running.
 
 ## 2. Verification modes and workspace layout
 
@@ -133,13 +142,21 @@ sh = ["bash"]
 lean = ["lean"]
 ```
 
-## 4. Start the local workbench and daily loop
+## 4. Start and manage the local workbench
 
 ```bash
-autocrank serve
+autocrank serve                 # foreground (Ctrl+C to stop)
+autocrank serve --background    # headless background mode (prints URL, PID, log path)
 ```
 
-Open `http://127.0.0.1:8765` in your browser (pass `--port 8766` if running a second project alongside it).
+Open `http://127.0.0.1:8765` in your browser (pass `--port 8766` if running a second workspace alongside it). Tracked server metadata lives under your user state directory (`$XDG_STATE_HOME/autocrank/servers` or `~/.local/state/autocrank/servers`) and verifies process identity before signaling:
+
+```bash
+autocrank serve status                  # list running servers and prune stale entries
+autocrank serve --replace               # stop an existing tracked server on the port and start here
+autocrank serve restart [--port 8765]   # restart a running server in the background with its saved flags
+autocrank serve stop [--port 8765 | --all]
+```
 
 Most sessions follow a short 4-step loop: **Orient** (`autocrank next` or Board **Frontier (`F`)**) → **Work the math** (cards, conventions, checks, statement locks) → **Audit & sign off** (blind referee + side-by-side PDF excerpt checks + human verify) → **Wrap up** (`## Notes`, `autocrank check`, `autocrank sync`).
 

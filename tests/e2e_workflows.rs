@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use tempfile::tempdir;
 
@@ -757,9 +757,11 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
         .unwrap();
     assert!(init.status.success());
 
+    let state_dir = root.join(".test-state");
     let spawn_server = |read_only: bool| -> (ChildGuard, String) {
         let mut cmd = ac_cmd(root);
-        cmd.args(["serve", "--host", "127.0.0.1", "--port", "0"])
+        cmd.env("AUTOCRANK_STATE_DIR", &state_dir)
+            .args(["serve", "--host", "127.0.0.1", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if read_only {
@@ -3267,4 +3269,200 @@ fn e2e_cli_export_digest_harness_source_compile_sync_and_cook_merge() {
         !branch_gone.status.success(),
         "cook merge should delete the merged cook branch by default"
     );
+}
+
+#[test]
+fn e2e_serve_lifecycle_background_replace_restart_stop_upgrade_and_init_hints() {
+    let dir = tempdir().unwrap();
+    let ws_a = dir.path().join("ws-a");
+    let ws_b = dir.path().join("ws-b");
+    let state_dir = dir.path().join("state");
+
+    // 1. Initialize two workspaces and verify re-running `init` prints actionable open/refresh hints.
+    for (ws, name) in [(&ws_a, "ws-a"), (&ws_b, "ws-b")] {
+        let init = ac_raw_cmd(dir.path())
+            .args(["init", "--no-nix", "--no-git", "--name", name])
+            .arg(ws)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+    }
+    let reinit = ac_raw_cmd(dir.path())
+        .args(["init", "--no-nix", "--no-git"])
+        .arg(&ws_a)
+        .output()
+        .unwrap();
+    assert!(!reinit.status.success());
+    let reinit_err = String::from_utf8_lossy(&reinit.stderr);
+    assert!(reinit_err.contains("workspace already initialized at"));
+    assert!(reinit_err.contains("autocrank serve"));
+    assert!(reinit_err.contains("autocrank setup-harness --force"));
+
+    // Safety guard ensuring any background servers in `state_dir` are stopped even on panic.
+    struct BgCleanup(PathBuf);
+    impl Drop for BgCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_autocrank"))
+                .env("AUTOCRANK_STATE_DIR", &self.0)
+                .args(["serve", "stop", "--all"])
+                .output();
+        }
+    }
+    let _cleanup = BgCleanup(state_dir.clone());
+
+    // Pick a free ephemeral port for deterministic background/replace/restart checks.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let port_s = port.to_string();
+    let addr = format!("127.0.0.1:{port}");
+
+    let run_serve = |ws: Option<&Path>, args: &[&str]| -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_autocrank"));
+        cmd.env("AUTOCRANK_STATE_DIR", &state_dir);
+        if let Some(root) = ws {
+            cmd.arg("--root").arg(root);
+        }
+        cmd.args(args).output().unwrap()
+    };
+
+    // 2. Start ws-a headless in the background.
+    let start_a = run_serve(
+        Some(&ws_a),
+        &[
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_s,
+            "--background",
+        ],
+    );
+    assert!(
+        start_a.status.success(),
+        "background serve failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&start_a.stdout),
+        String::from_utf8_lossy(&start_a.stderr)
+    );
+    let start_out = String::from_utf8_lossy(&start_a.stdout);
+    assert!(start_out.contains(&format!("http://{addr}")));
+    assert!(start_out.contains("PID:"));
+    assert!(start_out.contains("Log:"));
+
+    // Verify the detached server answers HTTP immediately.
+    let resp = http_request(
+        &addr,
+        &format!("GET /t/main HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+
+    // 3. `serve status --json` works outside any workspace and reports the running server.
+    let st1 = run_serve(None, &["serve", "status", "--json"]);
+    assert!(st1.status.success());
+    let entries1: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
+    let arr1 = entries1.as_array().unwrap();
+    assert_eq!(arr1.len(), 1);
+    let pid1 = arr1[0]["pid"].as_u64().unwrap();
+    assert_eq!(arr1[0]["port"].as_u64().unwrap(), u64::from(port));
+    assert_eq!(arr1[0]["background"].as_bool(), Some(true));
+
+    // 4. Starting on the same port without `--replace` fails with an actionable hint.
+    let conflict = run_serve(
+        Some(&ws_b),
+        &["serve", "--host", "127.0.0.1", "--port", &port_s],
+    );
+    assert!(!conflict.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_err.contains("autocrank serve status"),
+        "got: {conflict_err}"
+    );
+    assert!(
+        conflict_err.contains("autocrank serve --replace"),
+        "got: {conflict_err}"
+    );
+    assert!(
+        conflict_err.contains(&format!("--port {}", port + 1)),
+        "got: {conflict_err}"
+    );
+
+    // 5. `--replace --background` takes over the port cleanly for ws-b.
+    let repl = run_serve(
+        Some(&ws_b),
+        &[
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_s,
+            "--replace",
+            "--background",
+        ],
+    );
+    assert!(
+        repl.status.success(),
+        "serve --replace failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&repl.stdout),
+        String::from_utf8_lossy(&repl.stderr)
+    );
+    let st2 = run_serve(None, &["serve", "status", "--json"]);
+    let entries2: serde_json::Value = serde_json::from_slice(&st2.stdout).unwrap();
+    let pid2 = entries2[0]["pid"].as_u64().unwrap();
+    assert_ne!(pid1, pid2, "--replace should start a fresh process");
+    assert_eq!(
+        PathBuf::from(entries2[0]["workspace"].as_str().unwrap()),
+        ws_b.canonicalize().unwrap()
+    );
+
+    // 6. `serve restart --port <port>` stops pid2 and starts pid3 with saved flags.
+    let rest = run_serve(None, &["serve", "restart", "--port", &port_s]);
+    assert!(
+        rest.status.success(),
+        "serve restart failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&rest.stdout),
+        String::from_utf8_lossy(&rest.stderr)
+    );
+    let st3 = run_serve(None, &["serve", "status", "--json"]);
+    let entries3: serde_json::Value = serde_json::from_slice(&st3.stdout).unwrap();
+    let pid3 = entries3[0]["pid"].as_u64().unwrap();
+    assert_ne!(pid2, pid3, "restart should start a new process");
+    let resp3 = http_request(
+        &addr,
+        &format!("GET /t/main HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(resp3.starts_with("HTTP/1.1 200 OK"));
+
+    // 7. `serve stop --port <port>` stops pid3 and clears status.
+    let stop = run_serve(None, &["serve", "stop", "--port", &port_s]);
+    assert!(
+        stop.status.success(),
+        "serve stop failed:\n{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let st4 = run_serve(None, &["serve", "status", "--json"]);
+    let entries4: serde_json::Value = serde_json::from_slice(&st4.stdout).unwrap();
+    assert!(entries4.as_array().unwrap().is_empty());
+
+    // 8. `autocrank upgrade` on a local Cargo dev build prints source-update guidance without overwriting,
+    //    and is blocked inside AUTOCRANK_COOK_WORKER=1.
+    let upg = Command::new(env!("CARGO_BIN_EXE_autocrank"))
+        .arg("upgrade")
+        .output()
+        .unwrap();
+    assert!(
+        upg.status.success(),
+        "upgrade on cargo dev build failed:\n{}",
+        String::from_utf8_lossy(&upg.stderr)
+    );
+    let upg_out = String::from_utf8_lossy(&upg.stdout);
+    assert!(upg_out.contains("local Cargo build"), "got: {upg_out}");
+    assert!(upg_out.contains("cargo build --release"), "got: {upg_out}");
+
+    let upg_worker = Command::new(env!("CARGO_BIN_EXE_autocrank"))
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .arg("upgrade")
+        .output()
+        .unwrap();
+    assert!(!upg_worker.status.success());
+    assert!(String::from_utf8_lossy(&upg_worker.stderr).contains("workers must not self-update"));
 }

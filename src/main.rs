@@ -40,6 +40,7 @@ use crate::cli::cook::CookAction;
 use crate::cli::manuscript::ManuscriptAction;
 use crate::cli::ops::HookEventArg;
 use crate::cli::referee::RefereeAction;
+use crate::cli::serve::{ServeAction, ServeCliArgs};
 use crate::cli::source::SourceAction;
 use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env};
 
@@ -350,8 +351,11 @@ enum Commands {
         #[command(subcommand)]
         action: ManuscriptAction,
     },
-    /// Launch the local HTMX + offline KaTeX web workbench
+    /// Launch or manage the local HTMX + offline KaTeX web workbench
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Serve {
+        #[command(subcommand)]
+        action: Option<ServeAction>,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 8765)]
@@ -362,6 +366,24 @@ enum Commands {
         /// Additional allowed Host header values (repeatable; e.g. --allow-host math.example.com)
         #[arg(long = "allow-host")]
         allow_hosts: Vec<String>,
+        /// Stop any existing tracked autocrank server occupying the target port before starting
+        #[arg(long)]
+        replace: bool,
+        /// Detach and run the server in the background (prints URL, PID, and log path)
+        #[arg(long, short = 'd', alias = "detach")]
+        background: bool,
+    },
+    /// Check for or install a prebuilt autocrank release (verifies SHA256SUMS over HTTPS)
+    Upgrade {
+        /// Check the latest published release without modifying the installed binary
+        #[arg(long)]
+        check: bool,
+        /// Target a specific release tag (e.g. v0.2.4)
+        #[arg(long)]
+        version: Option<String>,
+        /// Also run `setup-harness --force` in the current workspace after upgrading
+        #[arg(long)]
+        refresh_harness: bool,
     },
     /// Sync local math workspace changes with `origin` (auto-merges `.evidence/` & TOML registries)
     Sync {
@@ -481,7 +503,11 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             "verify",
             "human sign-off cannot run inside an automated worker",
         ),
-        Commands::Serve { .. } => refuse("serve", "workers must not spawn a web server"),
+        Commands::Serve { .. } => refuse("serve", "workers must not spawn or signal web servers"),
+        Commands::Upgrade { .. } => refuse(
+            "upgrade",
+            "workers must not self-update the autocrank binary",
+        ),
         Commands::SetupHarness { .. } => refuse(
             "setup-harness",
             "workers must not modify harness hooks or configs",
@@ -805,12 +831,34 @@ async fn main() -> Result<()> {
             cli::manuscript::run_manuscript_command(cli.root, action).await?;
         }
         Commands::Serve {
+            action,
             host,
             port,
             read_only,
             allow_hosts,
+            replace,
+            background,
         } => {
-            cli::ops::run_serve_command(cli.root, host, port, read_only, allow_hosts).await?;
+            cli::serve::run_serve_command(
+                cli.root,
+                ServeCliArgs {
+                    action,
+                    host,
+                    port,
+                    read_only,
+                    allow_hosts,
+                    replace,
+                    background,
+                },
+            )
+            .await?;
+        }
+        Commands::Upgrade {
+            check,
+            version,
+            refresh_harness,
+        } => {
+            cli::upgrade::run_upgrade_command(cli.root, check, version, refresh_harness).await?;
         }
         Commands::Sync {
             status,

@@ -11,7 +11,6 @@ use crate::model::{
 };
 use crate::referee::{FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt};
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
-use crate::web::state::AccessMode;
 use crate::workspace::{Workspace, render_thread_context};
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
@@ -577,22 +576,6 @@ pub(crate) fn run_digest_command(cli_root: Option<PathBuf>, thread: Option<Strin
     validate_thread_filter(&ws, thread.as_deref())?;
     print!("{}", render_digest(&ws, thread.as_deref()));
     Ok(())
-}
-
-pub(crate) async fn run_serve_command(
-    cli_root: Option<PathBuf>,
-    host: String,
-    port: u16,
-    read_only: bool,
-    allow_hosts: Vec<String>,
-) -> Result<()> {
-    let root = resolve_root(cli_root)?;
-    let mode = if read_only {
-        AccessMode::ReadOnly
-    } else {
-        AccessMode::LocalEdit
-    };
-    crate::web::serve(root, &host, port, mode, &allow_hosts).await
 }
 
 pub(crate) fn run_export_command(

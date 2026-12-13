@@ -527,12 +527,36 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-pub async fn serve(
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+pub async fn serve_on_listener(
     root: PathBuf,
+    listener: tokio::net::TcpListener,
     host: &str,
-    port: u16,
     mode: AccessMode,
     extra_allow_hosts: &[String],
+    is_background: bool,
 ) -> Result<()> {
     validate_serve_bind_policy(host, mode)?;
     let trimmed_host = host.trim();
@@ -540,11 +564,6 @@ pub async fn serve(
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed_host);
-    let listener = if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
-        tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, port)).await?
-    } else {
-        tokio::net::TcpListener::bind((bare_host, port)).await?
-    };
     let actual_port = listener.local_addr()?.port();
     let csrf_token = generate_csrf_token();
     let formatted_host = match bare_host.parse::<std::net::IpAddr>() {
@@ -583,6 +602,9 @@ pub async fn serve(
             "local edit + CSRF protected"
         }
     );
+    if !is_background {
+        println!("Press Ctrl+C to stop.");
+    }
     if !mode.is_read_only()
         && let Ok(ws_boot) = Workspace::load(&root)
     {
@@ -619,7 +641,9 @@ pub async fn serve(
         }
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
 }
 

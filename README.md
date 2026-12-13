@@ -51,6 +51,10 @@ autocrank serve
 
 To build from source instead (requires Rust 1.88+), run `cargo install --git https://github.com/ptem/autocrank --locked`. Run `autocrank doctor` (or `autocrank doctor --probe` to check live CLI auth and models) anytime to see OS-specific install commands for optional PDF, Python, Sage, PARI/GP, or Lean 4 tools.
 
+Each workspace is a self-contained folder (safe to move or delete without touching global state). `autocrank serve` runs in the foreground (`Ctrl+C` to stop); for headless sessions or multiple repos, use `autocrank serve --background`, `autocrank serve status`, `autocrank serve --replace`, `autocrank serve restart`, and `autocrank serve stop`.
+
+**Upgrading later** (you do not need to re-run `init`): run `autocrank upgrade` (or `autocrank upgrade --check`) for prebuilt installs, `nix flake update autocrank` in a Nix workspace, or re-run `cargo install --git https://github.com/ptem/autocrank --locked`. Inside existing workspaces, run `autocrank setup-harness --force` (or pass `autocrank upgrade --refresh-harness`) to refresh `AGENTS.md`, skills, and hooks.
+
 Open `http://127.0.0.1:8765`, pull in a paper or create a card, and work by hand, with a web chatbot, or with a coding agent:
 
 ```bash
