@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducibly regenerate all 17 `docs/images/*.png` screenshots from the showcase fixtures.
+"""Reproducibly regenerate all 18 `docs/images/*.png` screenshots from the showcase fixtures.
 
 Run inside `nix develop .#qa`:
     python3 ./scripts/capture-docs-screenshots.py [--only stats-share,cards-workbench-anatomy]
@@ -218,6 +218,16 @@ def main() -> int:
                 "name": "library-verifier",
                 "path": "/library/bourgain-gamburd-2008/e/thm-3-4-flattening",
                 "extra_wait_s": 1.4,
+            },
+            {
+                "name": "manuscript-editor",
+                "path": "/manuscript/sl2-spectral-gap",
+                "after_js": (
+                    "sessionStorage.removeItem('autocrank_ms_compact');"
+                    "document.querySelector('[data-ms-density=\"editor\"]')?.click();"
+                    "document.querySelector('[data-ms-ltab=\"map\"]')?.click();"
+                ),
+                "ready_js": "!document.querySelector('[data-ms-lpanel=\"map\"]').hidden && document.querySelectorAll('#ms-paper-doc .katex').length > 0",
             },
             {
                 "name": "stats-share",

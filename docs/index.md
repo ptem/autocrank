@@ -24,7 +24,7 @@ Most math projects break down in the same way: you edit a definition in lemma 2,
 
 ## One continuous research loop
 
-Most real math work mixes reading dense papers with pushing past them into new claims. `autocrank` keeps both in the same workspace: pull in PDFs or arXiv papers, map awkward paper symbols into shared or thread-local `conventions.toml`, extract setups into `definition` cards, test ideas and edge cases in `example` cards and falsification scripts, prove new `claim` cards across threads, lock fixed theorem statements against drift, and audit every proof plus its check scripts with a fresh blind referee.
+Most real math work mixes reading dense papers with pushing past them into new claims and writing them up. `autocrank` keeps the whole loop in one workspace: pull in PDFs or arXiv papers (with offline hygiene scanning on import), map awkward paper symbols into shared or thread-local `conventions.toml`, extract setups into `definition` cards, test ideas and edge cases in `example` cards and falsification scripts, prove new `claim` cards across threads, lock fixed theorem statements against drift, audit every proof plus its check scripts with a fresh blind referee, and assemble finished cards into compilable LaTeX/Typst manuscripts or one-way Gerby / Stacks Project chapter trees.
 
 ## Where to go next
 

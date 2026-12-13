@@ -23,9 +23,10 @@ At the same time, a good chunk of research work is mechanical enough to automate
 ## How it works
 
 - You split a project into small cards (`CLAIM`, `DEF`, `EX`, `DEAD`), and `autocrank` hashes each card with its dependencies, linked notation (`conventions.toml`), and cited excerpts. When you edit a definition or sign convention, `autocrank` marks downstream cards `STALE` or `DEPS`. You log refuted approaches as `DEAD` cards (with optional runnable counterexample scripts) and keep rough scratch work in `## Notes` and `scratch.md` outside the hash.
-- You store external papers in the Library as `SRC` excerpts tied to exact pages. Cite a theorem as accepted truth, or unpack its proof into `CLAIM` cards to audit it yourself. An agent can transcribe an excerpt as `draft`, and only you can mark it verified against the original source.
+- You store external papers in the Library as `SRC` excerpts tied to exact pages. Cite a theorem as accepted truth, or unpack its proof into `CLAIM` cards to audit it yourself. Imported PDFs and TeX sources are scanned offline for leftover LLM artifacts or suspicious metadata (shown as non-blocking soft flags), and only you can mark excerpts verified or dismiss scan flags.
 - You lock fixed theorem statements (`autocrank lock-statement`) so an agent cannot weaken what it is trying to prove. `autocrank` blocks agent shells from running human signoff or excerpt verification.
 - You bind computation or verification scripts to any card, and `autocrank` writes JSON receipts under `.evidence/` tied to the exact card hash. When you run a blind referee, it starts in a fresh process with no prior chat history and reads both your proof and the check script source.
+- You assemble verified cards across threads into compilable LaTeX or Typst papers in the **Manuscript** workbench (`manuscripts/<slug>/`) with inline prose, hash-tracked card sync, offline prechecks, blind seam audits, and one-way Gerby / Stacks Project chapter + tag exports.
 - You can export a static offline Crank Board (or run `autocrank serve --read-only`) so collaborators see which frontier cards are open before they clone. When working with a group, `autocrank sync` merges Git history, TOML registries, and `.evidence/` receipts conservatively.
 
 ## Quick start
@@ -70,6 +71,12 @@ Library source verifier (side-by-side comparison of transcribed `SRC` excerpts a
 
 <p align="center">
   <img alt="autocrank Library" src="./docs/images/library-verifier.png" width="960" />
+</p>
+
+Manuscript workbench (cross-thread card assembly, inline prose synced bidirectionally to `paper.tex`, 3-level structure, arXiv `amsart` formatting, local `pdflatex` compilation, offline prechecks, and one-way Gerby export):
+
+<p align="center">
+  <img alt="autocrank Manuscript" src="./docs/images/manuscript-editor.png" width="960" />
 </p>
 
 You can work entirely by hand, paste **Copy card context** or **Copy blind referee prompt** from any card into a plain web chatbot, or open the repo in a coding agent (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or pi). `autocrank init` adds `AGENTS.md`, skills, and edit hooks automatically. Optional Board **Cook** and **Cook card** actions let you run isolated-worktree passes directly from the dependency graph.

@@ -70,9 +70,20 @@ Even at 56 cards and 72 dependencies across 5 interacting research threads, the 
 
 ## Library and side-by-side excerpt verifier
 
-Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` URL, run offline full-text search across excerpts, arXiv `.tex`, and PDF caches (with exact per-source hit counts and truncation notices), inspect **Used by** and **Audited by** backlinks, or verify an excerpt side by side against its PDF page. Excerpt verification is human-only: agents leave newly created excerpts `draft` or `ocr_unverified` for you to confirm here or in an interactive terminal.
+Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` URL, run offline full-text search across excerpts, arXiv `.tex`, and PDF caches (with exact per-source hit counts and truncation notices), inspect **Used by** and **Audited by** backlinks, review non-blocking PDF/TeX import hygiene flags (dismissible only by a human), or verify an excerpt side by side against its PDF page. Excerpt verification is human-only: agents leave newly created excerpts `draft` or `ocr_unverified` for you to confirm here or in an interactive terminal.
 
 ![Library excerpt verifier showing a verified excerpt with Audited by backlinks and live KaTeX preview on the left and the source PDF open to page 10 on the right](./images/library-verifier.png)
+
+## Manuscript workbench (`/manuscript`)
+
+Open the **Manuscript** tab to assemble verified cards from any thread into a compilable LaTeX (`paper.tex`) or Typst (`paper.typ`) paper under `manuscripts/<slug>/`, without copying proofs by hand or cluttering active scratch notes.
+
+![Manuscript workbench showing the Card pool and Navigation rail on the left, the page-proportioned Paper editor in the center, and upstream sync and precheck gates on the right](./images/manuscript-editor.png)
+
+- **Left rail (`Card pool` and `Navigation`):** drag unplaced cards from any thread into the paper, filter by `All`, `Missing` prerequisites, or `Clean`, restore stashed prose snippets from `stash.toml`, or switch to **Navigation** for a 3-level tree (`\section`, `\subsection`, `\subsubsection`) with inline `+`, promote/demote (`←`/`→`), and drag reordering.
+- **Center pane (`Paper`, `TeX`, `PDF`):** write prose inline on a page-proportioned canvas sized to the configured LaTeX/Typst text width and margins (with overfull display-math markers), toggle **Editor** and **Outline** (`O`), insert prose or split into nested headings on any hover seam, promote or demote headings with `Tab`/`Shift+Tab`, inspect on-demand unified or side-by-side upstream card diffs without overwriting local prose, jump straight from any block to its highlighted lines in **TeX**, edit raw TeX with a confirmation guard that saves card wording changes as `LocalOverride` without mutating `threads/` cards or Merkle hashes, and compile to **PDF** with concise line-indexed error jumps.
+- **Formatting cascade:** configure default paper styling globally (`~/.config/autocrank/manuscript.toml`), per project (`project.toml`), or per paper (`Format` modal), choosing between **AMS preprint (arXiv)** (`1in` margins, `lmodern`, `microtype`, `\allowdisplaybreaks[1]`), **AMS journal (strict)** (`5.0in` textwidth), **Standard article**, or **Custom preamble**.
+- **Right rail (`Checks`, `Seam audit`, `Export`):** review upstream card updates and local conflicts, offline `manuscript precheck` blockers and warnings (leftover LLM artifacts, unresolved citations, flagged or unverified sources), standalone blind **Seam audit** runs (`manuscript verify`), local PDF compilation, and one-way **Gerby / Stacks export** (`chapters/*.tex` + append-only 4-character `tags/tags`).
 
 ## Team Sync (`/sync`)
 
@@ -97,7 +108,7 @@ Click **Settings** in the top-right corner to open the floating Settings dialog 
   - **Appearance & Layout:** theme (`Default`, `Hydrogen Balmer`, or `Custom (Hex)`), color scheme (`System`, `Dark`, `Light`), default card view (`Auto`, `Preview`, `Split`), preview text width (`Standard 76ch`, `Wide 104ch`, `Full width`), runner model labels, Crank Board Layer −1 source grouping, and Board inline KaTeX preview default. Visual and sizing changes update the live workspace behind the dialog immediately and save automatically.
   - **Drivers & Sync:** default dev and blind-referee drivers, default reasoning effort (`Low`, `Medium`, `High`, `Max`), unattended Cook worker permissions (off by default; see [CLI permissions](./agents.md#cli-permissions-what-each-mode-needs-and-how-to-manage-them)), sync upstream auto-check interval, and configured drivers (`drivers.toml`, including optional `model_family` overrides for cross-family referee tracking).
 - **Repository (Git-tracked, explicit save):**
-  - **Workspace (`project.toml`):** project name, description, fallback theme, fallback dev/referee drivers and effort levels, PDF compiler command, and check runners.
+  - **Workspace (`project.toml`):** project name, description, fallback theme, fallback dev/referee drivers and effort levels, PDF compiler command, global and project manuscript formatting defaults, and check runners.
   - **Active thread (`thread.toml`):** thread title, research question, and verification mode.
 - **System (`Environment`):** read-only diagnostics of detected CLIs, math runners, PDF tools, and `flake.nix` tool keys.
 

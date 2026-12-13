@@ -9,7 +9,7 @@
 4. **Targeted visual QA and local branch diffing (after UI, CSS, or template changes):**
    `nix develop .#qa -c python3 ./scripts/visual-qa.py --fast --views <views>` checks `1728x1080` dark against the `spectral-expansion` showcase (`scripts/seed-demo.sh` / `scripts/seed_showcase.py`, plus `--scenario hostile` for fail-closed browser diagnostics).
    Before a wide UI refactor, capture a local baseline with `--save-baseline` and compare afterward with `--diff-baseline` (pass `--fail-on-diff` to gate on pixel changes; contact sheet writes to `<out-dir>/diff-report.html`).
-   To refresh all 17 GitHub Pages screenshots in `docs/images/*.png`, run `nix develop .#qa -c python3 ./scripts/capture-docs-screenshots.py`.
+   To refresh all 18 GitHub Pages screenshots in `docs/images/*.png`, run `nix develop .#qa -c python3 ./scripts/capture-docs-screenshots.py`.
 5. **CLI driver contract check (after driver or prompt changes):** `./scripts/cli-contract-check.sh` (Tier 2 zero-token; pass `--live` for a 1-turn canary).
 6. **Flake and template check (after `flake.nix` or `templates/` changes):** `nix flake check --all-systems`.
 
