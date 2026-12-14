@@ -23,7 +23,7 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
    claude
    ```
 2. Run `/autocrank-orient` at the start of a session to get the bottom-up frontier (`autocrank next`), blockers, and logged dead ends without burning tokens reading every file.
-3. Use `/autocrank-ingest` to register background papers as `SRC` excerpts taken as given, `/autocrank-decompile` to unpack and audit a paper's proofs into `CLAIM` cards and checks, and `/autocrank-referee` to run a fresh-context blind proof audit.
+3. Use `/autocrank-ingest` to register background papers as `SRC` excerpts taken as given, `/autocrank-decompile` to unpack and audit a paper's proofs into `CLAIM` cards and checks, `/autocrank-explore` to push past known results in `notes/` without premature cards, `/autocrank-triage` to audit exploration dossiers, cards, or external slop dumps into `S / A / B / C / D / F` tiers, and `/autocrank-referee` to run a fresh-context blind proof audit.
 4. Direct edits to `.evidence/`, edits flipping `status = "verified"` in `library/excerpts/`, and shell calls to `source verify-excerpt` are blocked automatically by `.claude/settings.json` (`exit 2`), and every card/convention edit automatically triggers `autocrank check`.
 
 ### OpenAI Codex (CLI / desktop app) quickstart
@@ -32,11 +32,13 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
    cd my-math-project
    codex
    ```
-2. Codex automatically reads `AGENTS.md` (directory map, Nix/non-Nix shell rules, hard rules, CLI recipes) and the four skills under `.agents/skills/autocrank-{orient,ingest,decompile,referee}/SKILL.md`.
+2. Codex automatically reads `AGENTS.md` (directory map, Nix/non-Nix shell rules, hard rules, CLI recipes) and the six skills under `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee}/SKILL.md`.
 3. Good opening prompts in Codex:
    - *"Use `autocrank-orient` to inspect this workspace and tell me the highest-leverage unblocked card."*
    - *"Use `autocrank-ingest` on arXiv `2412.04241` to capture the main theorem as an `SRC` excerpt."*
    - *"Use `autocrank-decompile` on `kott5` pages 76–83 and add checks."*
+   - *"Use `autocrank-explore` in full-cycle sweep mode on open questions from `anible-keith-2018` and bring back a clean tiered report."*
+   - *"Use `autocrank-triage` to audit this draft preprint / LLM dump and grade every claim on S/A/B/C/D/F."*
    - *"Use `autocrank-referee` to run a blind audit on `cocycles/transfer-twist-commutation`."*
 4. **Two Codex-specific notes:**
    - **Hooks:** Codex does not execute `.claude/settings.json` or `.agents/hooks.json`. Have Codex run `autocrank check` after edits (instructed in `AGENTS.md`) and enforce `autocrank check` in PR CI (see [Team workflow & sharing](./sharing.md#gate-pull-requests-with-github-actions-ci-and-optional-static-crank-board)).
@@ -44,7 +46,7 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
 
 ### Antigravity quickstart
 1. Open the cloned `my-math-project/` folder directly in Antigravity (not `ptem/autocrank`).
-2. Antigravity automatically loads `AGENTS.md`, discovers `.agents/skills/autocrank-{orient,ingest,decompile,referee}/SKILL.md`, and activates `.agents/hooks.json` so file edits automatically run `autocrank hook agy-post-edit`.
+2. Antigravity automatically loads `AGENTS.md`, discovers `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee}/SKILL.md`, and activates `.agents/hooks.json` so file edits automatically run `autocrank hook agy-post-edit`.
 
 ---
 
@@ -62,8 +64,8 @@ This writes:
 
 - `AGENTS.md` — environment/shell rules, directory map, hard rules, and CLI recipes read by Claude Code, OpenAI Codex, Antigravity, and any other `AGENTS.md`-aware agent.
 - `CLAUDE.md` — short pointer to `AGENTS.md` plus the Claude Code slash-skill index.
-- `.claude/skills/autocrank-{orient,ingest,decompile,referee}/SKILL.md` — slash skills for **Claude Code**.
-- `.agents/skills/autocrank-{orient,ingest,decompile,referee}/SKILL.md` — identical skills for **OpenAI Codex** and **Antigravity**.
+- `.claude/skills/autocrank-{orient,ingest,decompile,explore,triage,referee}/SKILL.md`: slash skills for **Claude Code**.
+- `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee}/SKILL.md`: identical skills for **OpenAI Codex** and **Antigravity**.
 - `.claude/settings.json` — deterministic `PreToolUse` and `PostToolUse` hooks for Claude Code.
 - `.agents/hooks.json` — deterministic `PostToolUse` hook for Antigravity.
 
@@ -71,7 +73,7 @@ This writes:
 
 ## 3. Per-project Nix shells and non-Nix safety
 
-`AGENTS.md` and all four skills instruct agents to resolve `autocrank` and math tools cleanly without ever installing global packages:
+`AGENTS.md` and all six skills instruct agents to resolve `autocrank` and math tools cleanly without ever installing global packages:
 
 1. If `autocrank` and the needed runners (`python3`, `lean`, `pdftoppm`, etc.) are already on `PATH`, run `autocrank ...` directly.
 2. Otherwise, if `flake.nix` is present **and `nix` is installed**:
@@ -81,9 +83,9 @@ This writes:
 
 ---
 
-## 4. The four built-in skills
+## 4. The six built-in skills
 
-In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-referee`). In OpenAI Codex and Antigravity they load automatically from `.agents/skills/`.
+In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-explore`, `/autocrank-triage`, `/autocrank-referee`). In OpenAI Codex and Antigravity they load automatically from `.agents/skills/`.
 
 ### `autocrank-orient`
 Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]` (including the transitive upstream cone, bound check failure tails, and linked `DEAD` cards), checks open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
@@ -93,6 +95,12 @@ Default workflow for background papers taken as fact: registers the PDF or arXiv
 
 ### `autocrank-decompile`
 Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding shared or thread `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs (leaving them `draft`/`ocr_unverified` for owner verification; agents never call `source verify-excerpt` or set `status = "verified"`), promoting excerpts into audited `claim` cards via `autocrank card from-excerpt` or creating atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wiring local or cross-thread dependencies, locking fixed statements (`autocrank lock-statement`), binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
+
+### `autocrank-explore`
+Runs structured, computationally grounded divergent research inside `threads/<thread>/notes/` without creating premature `CLAIM` cards. Optionally calibrates a short `threads/<thread>/notes/charter.md` (goal shape, native dialect, taste priors, anti-goals, neighboring fields, and databases) via the harness's native interactive question setup, fans out 2 to 4 complementary exploration lenses (boundary/obstruction, mechanism/dual representation, negative space/defects, uniqueness/phase change, cross-field probes) with probe scripts under `notes/scripts/`, and writes a readable report with minimal inline diagrams (`notes/explore-<topic>.md`). Supports an optional **full-cycle sweep** mode that pipes stripped explorer candidates straight into a fresh zero-history `/autocrank-triage` pass and returns one clean report with surviving `S`/`A` signal on top and `C`/`D`/`F` items tucked into a compact graveyard appendix.
+
+### `autocrank-triage`
+Standalone adversarial audit for `autocrank-explore` dossiers, existing `threads/<thread>/cards/`, or arbitrary external preprints and LLM slop dumps without mutating `cards/`, `library/`, or `.evidence/`. Runs in strict cheap-to-expensive order on an `S / A / B / C / D / F` scale: Stage 1 atomizes claims and runs fast small-case/vacuity falsification (`F`); Stage 2 runs a fresh blind deflation pass (naked-object reduction, 5-line kill attempt from baselines, and an eliminative low-taste checklist catching machinery cosplay, tautologies, parameter-turning, definition inflation, dialect drift, and headline inflation -> `D`); Stage 3 computes language-independent fingerprints, queries domain databases (OEIS, LMFDB, FindStat, zbMATH, Stacks, Mathlib, arXiv TeX), and runs separate single-dialect prior-art searches across neighboring subfields (`S`, `A [New]`, `A [Bridge]`, `B`, `C`), ending with a 2 to 3 question jargon-free shortlist for human folklore vetting.
 
 ### `autocrank-referee`
 Runs a strict blind adversarial audit without confirmation bias:

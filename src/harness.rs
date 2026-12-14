@@ -1,3 +1,7 @@
+mod skills;
+
+pub use skills::*;
+
 use crate::merkle::evaluate_workspace;
 use crate::model::{CardKind, EpistemicState, ExcerptStatus, LibraryIndex, SourceProvenance};
 use crate::workspace::Workspace;
@@ -39,6 +43,14 @@ pub fn write_harness_files(
             skill_decompile_md(),
         ),
         (
+            ".claude/skills/autocrank-explore/SKILL.md",
+            skill_explore_md(),
+        ),
+        (
+            ".claude/skills/autocrank-triage/SKILL.md",
+            skill_triage_md(),
+        ),
+        (
             ".claude/skills/autocrank-referee/SKILL.md",
             skill_referee_md(),
         ),
@@ -54,6 +66,14 @@ pub fn write_harness_files(
         (
             ".agents/skills/autocrank-decompile/SKILL.md",
             skill_decompile_md(),
+        ),
+        (
+            ".agents/skills/autocrank-explore/SKILL.md",
+            skill_explore_md(),
+        ),
+        (
+            ".agents/skills/autocrank-triage/SKILL.md",
+            skill_triage_md(),
         ),
         (
             ".agents/skills/autocrank-referee/SKILL.md",
@@ -85,6 +105,8 @@ Repo skills in `.claude/skills/`:
 - `/autocrank-orient`: cheap orientation dump, active blockers, dead ends, and next-step recommendation
 - `/autocrank-ingest`: literature ingest and triage (default for adopted papers, textbooks, notes, talks, Stacks/Kerodon/Mathlib): register sources, optional tracked transcripts, shared conventions, selective verbatim `SRC` excerpts, optional `EX` sanity checks, zero `claim` cards
 - `/autocrank-decompile`: proof audit and reconstruction (dedicated thread for 3+ audited lemmas or a full section/lecture): atomic prose-titled `claim` cards, `DEF`/`EX` cards, and Lean 4/Python falsification checks
+- `/autocrank-explore`: structured divergent exploration in `notes/` without premature `claim` cards (optional charter grilling, parallel lenses, optional full-cycle explore-and-triage sweep)
+- `/autocrank-triage`: standalone adversarial S/A/B/C/D/F triage for exploration dossiers, existing cards, or external preprint/LLM slop dumps (fast falsification, blind 5-line deflation, low-taste checks, invariant DB fingerprints, and single-dialect prior-art search)
 - `/autocrank-referee`: blind fresh-context adversarial proof audit and Merkle-bound verdict recording
 "#
     .to_string()
@@ -112,7 +134,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
   - `threads/<thread>/cards/*.md`: atomic cards (`kind = "claim" | "definition" | "example" | "dead_end"`; `## Statement`/`## Definition`/`## Example`/`## Approach` + `## Proof`/`## Obstruction` hashed; `## Notes` unhashed)
   - `threads/<thread>/conventions.toml`: thread-local notation additions or overrides, KaTeX macros, and `source_notation` mappings
   - `threads/<thread>/checks/` & `formal/`: Python/Sage/PARI/Lean 4 checks bound in card frontmatter
-  - `threads/<thread>/notes/`: `scratch.md` and standalone `.tex`/`.typ` drafts
+  - `threads/<thread>/notes/`: `scratch.md`, optional `charter.md`, `explore-*.md` / `triage-*.md` reports (plus `scripts/` and `figures/`), and standalone `.tex`/`.typ` drafts
   - `manuscripts/<slug>/`: workspace-level manuscripts spanning threads (`paper.toml` outline, hash-fenced `paper.tex`/`paper.typ`, generated `references.bib`, `stash.toml`, compiled `paper.pdf`, optional one-way `gerby/` export)
   - `library/index.toml`, `library/excerpts/<source>/*.md`, & `library/transcripts/<source>.md`: registered sources (arXiv, DOIs, BibTeX, books, notes, Stacks/Kerodon/Mathlib, local PDFs), unified `SRC` theorem excerpts (`verbatim` statement + `locator`/`pages`, optional `context`, root `conventions`, unhashed `## Notes`, `suspect`), and optional git-tracked Markdown transcripts
   - `.evidence/`: CLI-owned JSON receipts (card checks/referee/sign-off + `.evidence/_excerpts/` content-bound excerpt verification receipts; read-only for agents)
@@ -185,227 +207,27 @@ Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agen
 - **`autocrank-decompile`** (`/autocrank-decompile`): **Proof Audit and Reconstruction**; when auditing or reconstructing proofs
   from a paper, textbook section, or handwritten lecture notes line-by-line, create a **dedicated thread** whenever auditing 3+
   lemmas/theorems from one source, split audited proofs into atomic prose-titled `claim` cards, and bind Lean 4 + Python falsification checks.
+- **`autocrank-explore`** (`/autocrank-explore`): **Divergent Research Exploration**; push past known results in `threads/<thread>/notes/`
+  without creating premature `claim` cards, with optional charter grilling (`notes/charter.md`), parallel computational lenses,
+  minimal inline visuals, and an optional full-cycle sweep that auto-triages explorer output into one non-garbage report.
+- **`autocrank-triage`** (`/autocrank-triage`): **Adversarial Novelty, Deflation, and Taste Triage**; audit exploration dossiers,
+  existing cards, or external preprint/LLM slop dumps into `S / A / B / C / D / F` tiers via fast falsification, blind 5-line deflation,
+  eliminative low-taste checks, invariant DB fingerprinting, and single-dialect prior-art fan-out without mutating `cards/`.
 - **`autocrank-referee`** (`/autocrank-referee`): **Blind Adversarial Referee**; run prechecks, invoke a fresh
   zero-history reviewer (`autocrank referee run` or `autocrank prompt referee` in a fresh read-only subagent),
   and record the verdict via `autocrank referee record`.
 
 ### Original research loop
 
-- **Scout:** Run `autocrank context <thread>` first so you do not repeat logged dead ends. Map 3 to 5
-  candidate approaches in `notes/scratch.md` with cheapest falsification tests, and log refuted paths as `dead_end` cards.
-- **Falsify:** Try to break the claim on small, boundary, or degenerate cases. Bind a runnable script
+- **Explore (`/autocrank-explore`):** Calibrate `notes/charter.md` (optional grilling pass), check logged `dead_end` cards, and fan out computationally backed scouts in `threads/<thread>/notes/explore-<topic>.md` (zero `claim` cards yet). Use full-cycle sweep mode when you want automated explorers plus blind triage distilled into one non-garbage report.
+- **Triage (`/autocrank-triage`):** Before promoting anything to `cards/` (or when auditing existing cards or an external slop dump), run cheap-to-expensive `S / A / B / C / D / F` triage: smoke-test (`F`), blind 5-line deflation and low-taste filter (`D`), invariant DB fingerprints and single-dialect prior-art search (`S / A / B / C`). Promote only approved `S` / `A [New]` candidates to `claim` cards and ingest `A [Bridge]` / `C` prior art as `SRC` excerpts.
+- **Falsify:** Try to break each promoted claim on small, boundary, or degenerate cases. Bind a runnable script
   under `threads/<thread>/checks/` with `kind = "falsification"` and run `autocrank run-check`.
 - **Develop:** Develop the proof in `## Proof` (or `proof_file` `.tex`, or `formal/*.lean`), then run
   `autocrank check` and `autocrank run-check <thread> <claim>`.
 - **Referee (fresh context ONLY):** Run `autocrank-referee` for a bug-report-only review without rewriting.
 "#
     )
-}
-
-pub fn skill_orient_md() -> &'static str {
-    r#"---
-name: autocrank-orient
-description: "Orient cheaply in an autocrank mathematics repository using autocrank check, autocrank next, autocrank status, and autocrank context; summarize active blockers, dead ends, open questions, and recommend the next concrete step."
----
-
-# Orient in an `autocrank` workspace
-
-Use this skill at the start of a session or before switching threads/cards.
-Stay read-only during orientation unless the user asks for an edit.
-
-## Steps
-
-1. **Shell check:** If `autocrank` is not on `PATH` and both `flake.nix` and `nix` are present, prefix
-   `autocrank` commands with `direnv exec .` (when `.direnv/` exists and `direnv` is installed) or
-   `nix develop --command` (e.g. `nix develop --command autocrank check`). On non-Nix machines, run `autocrank` directly.
-2. Run `autocrank check`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus on one target theorem's upstream cone), and `autocrank status` from the repository root.
-   `autocrank next` surfaces unblocked frontier cards ordered by urgency and effective priority (`autocrank card set-priority <thread> <card> high|normal|low`) as well as broken links to `dead_end`, `parked`, or `abandoned` cards.
-3. For the active thread (or a specific card), run `autocrank context <thread> [card]`
-   instead of reading every card file by hand. When looking up prior literature notes or theorems,
-   use `autocrank source search "<query>"` (searches excerpts, unpacked `.tex`, tracked transcripts, and PDF text caches).
-4. Check logged `dead_end` cards and any open `?` questions in `threads/<thread>/notes/scratch.md`.
-5. Report concisely:
-   - Current epistemic state of active cards and any blockers or flags.
-   - Logged dead ends or source errata so we do not repeat refuted work.
-   - The single highest-leverage next action (e.g. falsify, formal check, blind referee, or decompile next section).
-"#
-}
-
-pub fn skill_ingest_md() -> &'static str {
-    r#"---
-name: autocrank-ingest
-description: "Ingest or skim background mathematics literature (arXiv, DOIs, BibTeX, books, notes, talks, Stacks/Kerodon/Mathlib, or PDFs) as adopted sources: register the source, optionally attach a tracked transcript, map shared conventions, capture selective verbatim SRC excerpts, and optionally add EX sanity checks without creating claim cards."
----
-
-# Literature Ingest and Triage (`autocrank`)
-
-Use this skill whenever external literature is **taken as fact** or **skimmed for triage**
-(zero proof re-auditing, zero `Needs referee` clutter on the Crank Board).
-If the user explicitly wants to audit, re-prove, or reconstruct proofs from the source line-by-line, use `/autocrank-decompile` instead.
-
-## Choose the right depth first
-
-- **Skim / triage only:** Register the source, capture a short relevance summary or reading map in `--note` or `threads/<thread>/notes/scratch.md` (and optionally attach a Markdown transcript), then stop. Do not create excerpts or cards for material nothing cites yet.
-- **Adopted reference (cited by active research):** Register the source, map shared symbols into root `conventions.toml`, and pin **only load-bearing theorems and standing assumptions** as `SRC` excerpts.
-
-## Steps
-
-0. **Shell check:** If `flake.nix` and `nix` are present and `autocrank` or `pdftoppm` are not on `PATH`,
-   run commands inside the project shell (`direnv exec . autocrank ...` if `.direnv/` + `direnv` exist, else
-   `nix develop --command ...`). On non-Nix machines, run natively.
-1. **Register the source (unified `source add`):**
-   - arXiv, DOI, `.bib`, PDF URL, or local PDF:
-     `autocrank source add <arxiv-id|doi|refs.bib|https://...pdf|local.pdf> [--id <slug>] [--citation "..."] [--scanned]`
-   - Manual textbook, journal paper, course notes, or formal reference without a PDF:
-     `autocrank source add --kind book|paper|notes|formal --id <slug> --citation "..." [--doi ...] [--url ...] [--identifier "ISBN ..."]`
-   - Living reference tags and Mathlib declarations (auto-grouped under `stacks-project`, `kerodon`, `mathlib4`):
-     `autocrank source add stacks:004Z` / `kerodon:0003` / `mathlib:Mathlib.Data.Nat.Prime#Nat.prime_def_lt`
-   - Non-PDF material (slides `.pptx`, `.docx`, images, audio/video talks): register the citation first (`--kind notes`), then either convert to PDF and run `autocrank source attach <slug> <file.pdf> [--scanned]`, or save a clean Markdown transcript using `=== PAGE N ===`, `=== SLIDE N ===`, `=== TIME MM:SS ===`, or `=== SECTION ... ===` anchors and run `autocrank source attach-transcript <slug> <transcript.md>` (git-tracked, rendered in Library, and searchable via `autocrank source search`).
-   - To fix bibliographic metadata on an existing source without disturbing blobs or provenance, run `autocrank source edit <slug> [--citation ... --force] [--kind ...] [--doi ...] [--url ...] [--identifier ...] [--note ...]`.
-2. **Visual reading for dense or scanned PDFs (never trust `pdftotext` alone):**
-   - Pass `--scanned` on scans or handwritten notes so OCR text is never trusted silently, and never edit `library/index.toml` to alter `provenance`.
-   - For born-digital PDFs without arXiv `.tex`, render target pages with `autocrank source render-page <slug> <pages> --dpi 180` and read the PNGs visually.
-   - For handwritten or dense scans, use a quick two-pass read: skim batches of 8 to 10 pages at `--dpi 140` to build a page outline and handwriting glossary in `notes/scratch.md`, then re-render target pages at `--dpi 250` to `300`. Never guess illegible symbols silently; mark every unclear glyph inline as `[? <slug> p. N: unclear whether X or Y]`.
-3. **Map shared notation & ambient setups:**
-   - Add reusable notation to workspace-root `conventions.toml` with `--source-notation` as the Rosetta Stone:
-     `autocrank convention add --shared <key> --symbol '$...$' --def '...' --source-notation '<source symbol and section>'`
-   - Only if the source introduces a multi-paragraph ambient construction needed across cards, create a `DEF` card:
-     `autocrank new-card <thread> "<clean prose title>" --kind definition`
-   - Keep formulas KaTeX-safe (`\begin{CD}...\end{CD}` or explicit arrow equations rather than raw `tikz-cd` inside cards/excerpts).
-4. **Capture selective verbatim `SRC` excerpts (`library/excerpts/<slug>/*.md`):**
-   - Pin only standing assumptions and statements that cards will actually cite (do not mirror whole chapters into `SRC` excerpts).
-   - Always pass `--stdin` with a single-quoted heredoc so TeX backslashes are preserved, use `--locator` for non-page references (`"§II.5, p. 112"`, `"Tag 004Z"`, `"Slide 4"`, `"Prop. 4.1.2"`) or `--pages` for plain page ranges, and pass `--ocr` on scanned sources:
-     ```bash
-     autocrank source add-excerpt <slug> "<Theorem/Prop title>" --locator "§II.5, p. 112" --context "<standing-notation-slug>" --conv "<shared-key>" --stdin <<'EOF'
-     Exact verbatim statement from the source.
-
-     ## Notes
-
-     Notation bridge, usage reminder, or `[? ...]` scan questions (unhashed; hidden from blind referees).
-     EOF
-     ```
-   - Exact theorem-environment matches on `OpenedTex` papers auto-verify with a content-hashed receipt; all other excerpts stay `draft` / `ocr_unverified` for human sign-off (`autocrank serve` or interactive terminal). Never self-verify!
-5. **Optional computational sanity survey (`EX`):**
-   - If helpful, add a `kind = "example"` card (`autocrank new-card <thread> "<title>" --kind example`) citing the `SRC` excerpts (`sources = ["<slug>#<ex>"]`) with a runnable Python/Sage `sanity` script to check concrete small cases.
-6. **Do NOT create `claim` cards for adopted background theorems:**
-   - Cite `sources = ["<slug>#<ex>"]` directly from your own `claim` cards.
-   - If you later doubt a published result, flag it with `autocrank source suspect <slug> <ex> [--reason "..."]` (pauses downstream Frontier/Swarm) and escalate it to an audited claim via `autocrank card from-excerpt <audit-thread> <slug>#<ex> [--rewire]` (seeds `## Statement` from the excerpt, sets `audited_excerpt` without circular `sources`, copies root + transitive context conventions, and optionally rewires direct citers in one step) or `/autocrank-decompile`.
-"#
-}
-
-pub fn skill_decompile_md() -> &'static str {
-    r#"---
-name: autocrank-decompile
-description: "Decompile, audit, or reconstruct proofs line-by-line from a paper, textbook section, or scanned lecture notes in a dedicated thread with shared conventions, selective verbatim SRC excerpts, atomic prose-titled cards, and runnable Lean 4 or Python falsification checks."
----
-
-# Proof Decompilation, Audit, and Reconstruction (`autocrank`)
-
-Use this skill ONLY when explicitly auditing, re-proving, reconstructing, or formalizing proofs from a
-paper, textbook section, or lecture notes (catching hidden hypotheses, filling skipped steps, finding errata,
-or formalizing into Lean 4).
-If the user only wants to skim a source or cite its theorems as adopted background facts, use `/autocrank-ingest` instead.
-
-## Dedicated-thread rule (important!)
-
-- **Auditing 1 to 2 isolated lemmas:** keeping them in the active thread is fine.
-- **Auditing 3+ lemmas/theorems from one source (or a full section/lecture):** ALWAYS recommend and create
-  a **dedicated thread** first (`autocrank new-thread "<Source short title or Lecture NN>" --slug <slug>`).
-  Put shared notation in workspace-root `conventions.toml` (`--shared`) so your main research thread can depend on
-  audited cards cleanly via cross-thread `deps = ["<audit-thread>/<card>"]` without cluttering its Crank Board.
-
-## Steps
-
-0. **Shell check:** If `flake.nix` and `nix` are present and `autocrank`, `pdftoppm`, `python3`, or `lean` are not on `PATH`,
-   run commands inside the project shell (`direnv exec . autocrank ...` if `.direnv/` + `direnv` exist, else
-   `nix develop --command autocrank ...` or `nix develop --command bash -c '...'` for heredocs). On non-Nix machines, run natively.
-1. **Register and read the source honestly:**
-   - Register via `autocrank source add` (arXiv, DOI, `.bib`, `--kind book|notes`, `stacks:`/`kerodon:`/`mathlib:`, or local PDF with `--scanned` for scans/handwriting).
-   - For non-PDF material (slides, `.docx`, images, talks), convert to PDF (`autocrank source attach <slug> <file.pdf> [--scanned]`) or attach an anchored Markdown transcript (`autocrank source attach-transcript <slug> <transcript.md>`).
-   - For PDFs without arXiv `.tex`, render pages to PNG (`autocrank source render-page <slug> <range> --dpi 180`, or `--dpi 140` coarse map followed by `--dpi 250` to `300` for handwritten/cramped math) and inspect visually. Never trust `pdftotext` alone, never guess illegible handwriting silently (`[? <slug> p. N: unclear whether X or Y]`), and never edit `provenance` in `library/index.toml`.
-2. **Build the notation Rosetta stone (`conventions.toml`):**
-   - Put cross-thread symbols in workspace-root `conventions.toml` (`autocrank convention add --shared ... --source-notation '...'`);
-     put audit-local notation in `threads/<audit-thread>/conventions.toml`.
-   - Keep definitions crisp and KaTeX-safe (avoid brace-less superscripts like `\,^{(x)}`; use `\,{}^{(x)}`, and use `\begin{CD}...\end{CD}` or explicit arrow equations rather than raw `tikz-cd` inside cards).
-3. **Capture selective verbatim `SRC` excerpts:**
-   - Pin standing assumptions, black-box results cited without proof, and audited statements verbatim via `--stdin` single-quoted heredoc with `--locator` (or `--pages`) and `--ocr` on scanned PDFs:
-     ```bash
-     autocrank source add-excerpt <slug> "<Section & lemma title>" --locator "§3.2, pp. 77-83" --context "<prereq-slug>" --conv "<shared-key>" --stdin <<'EOF'
-     ...
-     EOF
-     ```
-   - Earlier sections or black-box results you trust without auditing stay **ONLY as `SRC` excerpts** (cite via `sources = ["<slug>#<ex>"]`).
-   - Never run `autocrank source verify-excerpt` or set `status = "verified"` yourself.
-4. **Split ONLY the audited or reconstructed material into atomic, prose-titled cards:**
-   - `autocrank card from-excerpt <thread> <slug>#<excerpt> [--rewire]` to promote an ingested `SRC` excerpt directly into a `claim` card (records `audited_excerpt`, links prerequisite `context` excerpts in `sources`, copies root + transitive context conventions, and optionally rewires direct citers).
-   - `autocrank new-card <thread> "<clean prose title>" --kind definition` for setups/constructions (`DEF`).
-   - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for each lemma/theorem whose proof you are auditing or reconstructing. Put terse source/lecture proof sketches and `[? ...]` doubts in unhashed `## Notes` and write a complete, gap-free proof in `## Proof`.
-   - `autocrank new-card <thread> "<clean prose title>" --kind example` for worked computations, exercises, or toy models (`EX`).
-   - Keep titles in plain prose (put dense formulas in the card body, not the title).
-   - Wire dependencies, excerpts, conventions, and optional Lean definitions using `autocrank link <thread> <card> --dep ... --source <slug>#<excerpt> --conv ... [--lean-file formal/Defs.lean --lean-decl Foo.bar]`.
-   - Fix bibliographic metadata on an existing source via `autocrank source edit <slug> ...`, and steer critical-path focus with `autocrank next --for <thread>/<card>`, `autocrank cook --for <thread>/<card>`, or `autocrank card set-priority <thread> <card> high|normal|low`.
-   - Lock fixed theorem statements against silent drift with `autocrank lock-statement <thread> <card>`.
-5. **Bind computational falsification and/or formal Lean 4 checks:**
-   - Write a fast Python script under `threads/<thread>/checks/` (`kind = "falsification"`, or `sanity` for `EX` cards) that tests exact formulas on non-trivial finite/non-abelian cases and explicitly checks any suspected source typo.
-   - Where an algebraic/cohomological identity isolates cleanly, write a standalone Lean 4 file (`checks/*.lean`, `kind = "formal_proof"`) with zero `sorry`/`admit`/custom axioms.
-   - Run `autocrank run-check <thread> <claim>` and `autocrank check` to record receipts and verify DAG integrity.
-6. **Re-check scans before mutating statements, and log errata explicitly:**
-   - Whenever a check fails or a proof stalls on a scanned/handwritten source, re-render the exact page at `--dpi 300` first to separate a transcription slip from a real blackboard or printed typo.
-   - If the source itself has a typo or omitted hypothesis, prove the discrepancy via counterexample or Lean witness, flag the `SRC` excerpt (`autocrank source suspect <slug> <ex>`), and record the exact page/locator discrepancy in `## Notes` and as a `dead_end` card (`autocrank new-card <thread> "<title>" --kind dead_end --target <claim>`).
-"#
-}
-
-pub fn skill_referee_md() -> &'static str {
-    r#"---
-name: autocrank-referee
-description: "Run a strict blind adversarial referee pass on an autocrank claim card using a fresh zero-history context and record the Merkle-bound verdict."
----
-
-# Blind Adversarial Referee (`autocrank`)
-
-Use this skill to audit a claim card's proof adversarially without confirmation bias.
-
-## Hard rule
-
-Never grade a proof you drafted or edited in the current conversation history.
-The referee MUST run in a fresh zero-history process or subagent and see ONLY the blind prompt packet.
-
-## Steps
-
-0. **Shell check:** If `autocrank` is not on `PATH` and both `flake.nix` and `nix` are present, prefix commands below with
-   `direnv exec .` (if `.direnv/` + `direnv` exist) or `nix develop --command` (use `bash -c '...'` when piping verdicts on stdin).
-1. Run `autocrank referee precheck <thread> <claim>` to catch mechanical blockers first
-   (missing checks, `sorry` markers, unverified excerpts, or broken links).
-2. Choose the strongest isolated execution path:
-   - **Preferred (external CLI/API configured):** check `autocrank doctor`; if a separate or cross-family
-     driver is available (e.g. `claude-code`, `codex-cli`, `gemini-cli`), run
-     `autocrank referee run <thread> <claim> --driver <driver>` (this spawns a fresh zero-history subprocess).
-   - **Harness-native (Claude Code / OpenAI Codex / Antigravity without separate CLI):**
-     a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and uncited `dead_end` cards,
-        tags every auditable line with section anchors `[S:N]`, `[P:N]`, `[PF:N]`, `[DEP:N]`,
-        `[CONV:N]`, `[EX:N]`, `[CHK:N]`, `[DIFF:N]`, and inlines bound check scripts plus cross-thread
-        upstream conventions and excerpt locators):
-        `autocrank prompt referee <thread> <card>`
-     b. Spawn a **fresh, zero-history, read-only subagent** and paste the ENTIRE prompt packet inline
-        into the subagent's initial prompt. Explicitly forbid tool calls: tell the subagent that all
-        relevant statements, proofs, conventions, excerpts, and anchored check scripts are already
-        inlined, so it MUST complete the audit in a single turn with zero tool calls and end with the
-        fenced `autocrank-verdict` block (including `VERDICT: PASS | GAP | FAIL | ABSTAIN`,
-        `PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`, `CRITICAL_ERRORS`, `GAPS`, `ABSTAIN_REASON`,
-        `UNUSED_HYPOTHESES`, and `SUMMARY`). Require every finding in `CRITICAL_ERRORS` and `GAPS` to
-        cite its `[SECTION:LINE]` anchor and a verbatim `"quoted snippet"` from the packet, and audit
-        check scripts for oracle circularity or degenerate/hardcoded inputs. Do not give it our scratch
-        notes or chat history.
-     c. Pipe the subagent's verdict output directly into:
-        `autocrank referee record <thread> <card> --reviewer "<model-or-harness>"`
-3. Never rewrite the proof inside the referee step. If the verdict is `GAP` or `FAIL`, present the
-   concrete defects so the author or a separate development turn can address them. If the verdict is
-   `ABSTAIN`, pause for human review of the missing definition, excerpt, or external computation.
-4. **Opt-in statement fidelity check:** after editing a card statement, verify semantic equivalence
-   against an earlier git revision or audited excerpt via
-   `autocrank referee fidelity <thread> <card> --against <git-ref>|--against-excerpt`
-   (or `autocrank prompt fidelity ...` in a fresh zero-history subagent).
-"#
 }
 
 pub fn claude_settings_json() -> &'static str {
@@ -1729,11 +1551,15 @@ mod tests {
             ".claude/skills/autocrank-orient/SKILL.md",
             ".claude/skills/autocrank-ingest/SKILL.md",
             ".claude/skills/autocrank-decompile/SKILL.md",
+            ".claude/skills/autocrank-explore/SKILL.md",
+            ".claude/skills/autocrank-triage/SKILL.md",
             ".claude/skills/autocrank-referee/SKILL.md",
             ".agents/hooks.json",
             ".agents/skills/autocrank-orient/SKILL.md",
             ".agents/skills/autocrank-ingest/SKILL.md",
             ".agents/skills/autocrank-decompile/SKILL.md",
+            ".agents/skills/autocrank-explore/SKILL.md",
+            ".agents/skills/autocrank-triage/SKILL.md",
             ".agents/skills/autocrank-referee/SKILL.md",
         ] {
             assert!(dir.path().join(rel).is_file(), "missing {rel}");
@@ -1765,10 +1591,14 @@ mod tests {
             ".claude/skills/autocrank-orient/SKILL.md",
             ".claude/skills/autocrank-ingest/SKILL.md",
             ".claude/skills/autocrank-decompile/SKILL.md",
+            ".claude/skills/autocrank-explore/SKILL.md",
+            ".claude/skills/autocrank-triage/SKILL.md",
             ".claude/skills/autocrank-referee/SKILL.md",
             ".agents/skills/autocrank-orient/SKILL.md",
             ".agents/skills/autocrank-ingest/SKILL.md",
             ".agents/skills/autocrank-decompile/SKILL.md",
+            ".agents/skills/autocrank-explore/SKILL.md",
+            ".agents/skills/autocrank-triage/SKILL.md",
             ".agents/skills/autocrank-referee/SKILL.md",
         ] {
             let txt = fs::read_to_string(dir.path().join(rel)).unwrap();
@@ -1789,14 +1619,14 @@ mod tests {
         fs::write(dir.path().join("AGENTS.md"), "custom instructions\n").unwrap();
         let rep1 = write_harness_files(dir.path(), "demo-proj", false).unwrap();
         assert!(rep1.written.is_empty());
-        assert_eq!(rep1.skipped.len(), 12);
+        assert_eq!(rep1.skipped.len(), 16);
         assert_eq!(
             fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),
             "custom instructions\n"
         );
 
         let rep2 = write_harness_files(dir.path(), "demo-proj", true).unwrap();
-        assert_eq!(rep2.written.len(), 12);
+        assert_eq!(rep2.written.len(), 16);
         let agents_txt = fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
         assert!(agents_txt.contains("Literature Ingest"));
         assert!(agents_txt.contains("library/transcripts/"));
@@ -1836,6 +1666,25 @@ mod tests {
                 .unwrap();
         assert!(ref_txt.contains("dead_end"));
         assert!(!ref_txt.contains("route history"));
+
+        let explore_txt =
+            fs::read_to_string(dir.path().join(".agents/skills/autocrank-explore/SKILL.md"))
+                .unwrap();
+        assert!(explore_txt.contains("charter.md"));
+        assert!(explore_txt.contains("Full-cycle sweep"));
+        assert!(explore_txt.contains("/autocrank-triage"));
+        assert!(explore_txt.contains("user-facing artifact"));
+        assert!(explore_txt.contains("AUTOCRANK_COOK_WORKER=1"));
+
+        let triage_txt =
+            fs::read_to_string(dir.path().join(".agents/skills/autocrank-triage/SKILL.md"))
+                .unwrap();
+        assert!(triage_txt.contains("slop dump"));
+        assert!(triage_txt.contains("5-line kill attempt"));
+        assert!(triage_txt.contains("A [Bridge]"));
+        assert!(triage_txt.contains("S/A/B/C/D/F"));
+        assert!(triage_txt.contains("user-facing artifact"));
+        assert!(triage_txt.contains("AUTOCRANK_COOK_WORKER=1"));
     }
 
     #[test]
