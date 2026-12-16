@@ -307,6 +307,90 @@ pub async fn sync_run_handler(
 }
 
 #[derive(Deserialize)]
+pub struct SyncCommitForm {
+    csrf: String,
+    #[serde(default)]
+    t: Option<String>,
+    #[serde(default)]
+    message: String,
+}
+
+pub async fn sync_commit_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncCommitForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if state.swarm.snapshot().is_some_and(|s| s.active) {
+        return (
+            StatusCode::CONFLICT,
+            "Cannot commit local changes while a Swarm wave is active; wait for it to finish or cancel it first.",
+        )
+            .into_response();
+    }
+    let custom_msg = form.message.replace("\r\n", "\n");
+    let custom_opt = {
+        let trimmed = custom_msg.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+    let report = match crate::swarm::commit_workspace_changes_with_message(
+        &state.root,
+        &state.sync_lock,
+        Some(&state.evidence_lock),
+        &state.swarm,
+        custom_opt,
+    )
+    .await
+    {
+        Ok(outcome) if outcome.committed => {
+            let sha_part = outcome
+                .commit_sha
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            views::SyncWebReport {
+                ok: true,
+                headline: format!(
+                    "Committed {} local file(s){sha_part}.",
+                    outcome.files_committed.len()
+                ),
+                committed_message: outcome.commit_message,
+                auto_resolved: Vec::new(),
+                warnings: Vec::new(),
+                skipped_files: outcome.skipped_tracked,
+                changelog: crate::sync::SyncChangelog::default(),
+            }
+        }
+        Ok(outcome) => views::SyncWebReport {
+            ok: true,
+            headline: "Working tree is already clean; nothing to commit.".into(),
+            committed_message: None,
+            auto_resolved: Vec::new(),
+            warnings: Vec::new(),
+            skipped_files: outcome.skipped_tracked,
+            changelog: crate::sync::SyncChangelog::default(),
+        },
+        Err(e) => views::SyncWebReport {
+            ok: false,
+            headline: e.to_string(),
+            committed_message: None,
+            auto_resolved: Vec::new(),
+            warnings: Vec::new(),
+            skipped_files: Vec::new(),
+            changelog: crate::sync::SyncChangelog::default(),
+        },
+    };
+    *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    Redirect::to(&sync_redirect_url(form.t.as_deref(), None)).into_response()
+}
+
+#[derive(Deserialize)]
 pub struct SyncResolveForm {
     csrf: String,
     #[serde(default)]

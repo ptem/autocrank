@@ -331,20 +331,19 @@ fn render_sync_bar(
     } else if status.in_merge_conflict {
         format!(
             r#"<div class="sync-actions">
-  <form method="post" action="/sync/abort" style="display:inline">
-    <input type="hidden" name="csrf" value="{csrf_esc}" />
-    {thread_hidden}
-    <button type="submit">Cancel sync</button>
-  </form>
-  <form method="post" action="/sync/run" style="display:inline">
-    <input type="hidden" name="csrf" value="{csrf_esc}" />
-    {thread_hidden}
-    <button type="submit" class="primary">Finish sync &amp; push</button>
-  </form>
+  <form method="post" action="/sync/abort" style="display:inline"><input type="hidden" name="csrf" value="{csrf_esc}" />{thread_hidden}<button type="submit">Cancel sync</button></form>
+  <form method="post" action="/sync/run" style="display:inline"><input type="hidden" name="csrf" value="{csrf_esc}" />{thread_hidden}<button type="submit" class="primary">Finish sync &amp; push</button></form>
 </div>"#
         )
     } else if !status.has_origin {
-        String::new()
+        let dis = if status.dirty_paths.is_empty() {
+            " disabled"
+        } else {
+            ""
+        };
+        format!(
+            r#"<div class="sync-actions"><form method="post" action="/sync/commit" class="sync-commit-form"><input type="hidden" name="csrf" value="{csrf_esc}" />{thread_hidden}<input type="text" name="message" class="sync-commit-input" placeholder="Commit message (optional)" aria-label="Optional commit message"{dis} /><button type="submit" class="primary"{dis}>Commit local changes</button></form></div>"#
+        )
     } else {
         let check_lbl = if probe_failed {
             "Retry check"

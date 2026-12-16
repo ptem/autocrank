@@ -6329,6 +6329,32 @@ button:disabled,
   gap: 10px;
   flex-wrap: wrap;
 }
+.sync-commit-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sync-commit-input {
+  width: 240px;
+  max-width: 42vw;
+  height: var(--ctrl-h-md);
+  padding: 0 9px;
+  font-size: 12.5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+}
+.sync-commit-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.cb-swarm-err-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 10px;
+}
 .sync-opt {
   display: inline-flex;
   align-items: center;

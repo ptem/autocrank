@@ -327,6 +327,11 @@ fn swarm_sync_settings_local_edit_routes()
         ),
         ("/sync", Method::GET, get(sync::sync_page_handler)),
         ("/sync/check", Method::POST, post(sync::sync_check_handler)),
+        (
+            "/sync/commit",
+            Method::POST,
+            post(sync::sync_commit_handler),
+        ),
         ("/sync/run", Method::POST, post(sync::sync_run_handler)),
         (
             "/sync/resolve",

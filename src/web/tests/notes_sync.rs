@@ -758,3 +758,77 @@ async fn local_edit_sync_and_swarm_route_contracts() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn local_only_sync_commit_supports_default_and_custom_messages() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "local-demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "First Claim", CardKind::Claim).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (k, v) in [("user.name", "Test User"), ("user.email", "t@example.com")] {
+        assert!(
+            std::process::Command::new("git")
+                .args(["config", k, v])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let app = TestApp::local_edit(root);
+
+    // Local-only dirty repo shows enabled Commit local changes form with optional message input.
+    let sync_dirty = app.get_ok("/sync?t=t1").await;
+    assert!(sync_dirty.contains(r#"action="/sync/commit""#));
+    assert!(sync_dirty.contains(r#"name="message""#));
+    assert!(
+        sync_dirty
+            .contains(r#"<button type="submit" class="primary">Commit local changes</button>"#)
+    );
+
+    // Auto-generated commit message path (blank message).
+    let r1 = app.post_form("/sync/commit", "csrf=test-csrf&t=t1").await;
+    assert_eq!(r1.status(), StatusCode::SEE_OTHER);
+    let log1 = std::process::Command::new("git")
+        .args(["log", "-1", "--pretty=%s"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let subj1 = String::from_utf8_lossy(&log1.stdout).trim().to_string();
+    assert!(
+        subj1.starts_with("init:"),
+        "expected initial auto-generated commit message, got: {subj1:?}"
+    );
+
+    // Clean tree disables the button.
+    let sync_clean = app.get_ok("/sync?t=t1").await;
+    assert!(sync_clean.contains(
+        r#"<button type="submit" class="primary" disabled>Commit local changes</button>"#
+    ));
+    assert!(sync_clean.contains("Committed"));
+
+    // Custom commit message path.
+    create_card(root, "t1", "c2", "Second Claim", CardKind::Claim).unwrap();
+    let r2 = app
+        .post_form(
+            "/sync/commit",
+            "csrf=test-csrf&t=t1&message=Record+second+claim+snapshot",
+        )
+        .await;
+    assert_eq!(r2.status(), StatusCode::SEE_OTHER);
+    let log2 = std::process::Command::new("git")
+        .args(["log", "-1", "--pretty=%s"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let subj2 = String::from_utf8_lossy(&log2.stdout).trim().to_string();
+    assert_eq!(subj2, "Record second claim snapshot");
+}

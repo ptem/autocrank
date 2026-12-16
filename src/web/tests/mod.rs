@@ -171,6 +171,7 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         | "/t/{thread}/c/{claim}/run-fidelity"
         | "/t/{thread}/c/{claim}/verify"
         | "/sync/check"
+        | "/sync/commit"
         | "/sync/run"
         | "/sync/abort"
         | "/settings/local" => (form, format!("csrf={csrf}")),

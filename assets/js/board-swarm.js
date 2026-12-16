@@ -117,11 +117,45 @@
       swarmDrawerErr.textContent = "";
     }
   }
-  function reportSwarmDrawerError(msg) {
+  function reportSwarmDrawerError(msg, opts) {
     var text = "Error: " + (msg || "Request failed.");
     if (swarmDrawerErr) {
       swarmDrawerErr.hidden = false;
       swarmDrawerErr.textContent = text;
+      if (opts && opts.offerCommitMain) {
+        var wrap = document.createElement("span");
+        wrap.className = "cb-swarm-err-inline";
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn ctrl-sm primary";
+        btn.textContent = "Commit main & retry";
+        btn.addEventListener("click", function () {
+          btn.disabled = true;
+          btn.textContent = "Committing\u2026";
+          fetch("/api/swarm/commit-workspace", {
+            method: "POST",
+            headers: { "X-Autocrank-Csrf": DATA.csrf }
+          })
+            .then(window.autocrankParseJsonResponse)
+            .then(function (r) {
+              if (!r.ok) {
+                reportSwarmDrawerError((r.body && r.body.error) || ("Commit failed (HTTP " + r.status + ")."));
+                return;
+              }
+              runSwarmLand();
+            })
+            .catch(function (err) {
+              reportSwarmDrawerError("Commit failed: " + err);
+            });
+        });
+        var syncLink = document.createElement("a");
+        syncLink.className = "btn ctrl-sm";
+        syncLink.href = "/sync" + (DATA.activeThread ? ("?t=" + encodeURIComponent(DATA.activeThread)) : "");
+        syncLink.textContent = "Open Sync";
+        wrap.appendChild(btn);
+        wrap.appendChild(syncLink);
+        swarmDrawerErr.appendChild(wrap);
+      }
       return;
     }
     var metaEl = document.getElementById("swarm-strip-meta");
@@ -361,7 +395,9 @@
           window.location.reload();
         } else {
           if (res.body && res.body.run) renderSwarmState(res.body.run);
-          reportSwarmDrawerError((res.body && res.body.error) || ("Land failed (HTTP " + res.status + ")."));
+          var errMsg = (res.body && res.body.error) || ("Land failed (HTTP " + res.status + ").");
+          var dirtyMain = /uncommitted changes/i.test(errMsg);
+          reportSwarmDrawerError(errMsg, dirtyMain ? { offerCommitMain: true } : null);
         }
       })
       .catch(function (err) {

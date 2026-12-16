@@ -686,7 +686,21 @@ pub async fn commit_workspace_changes_for_swarm(
     sync_lock: &AsyncMutex<()>,
     swarm: &SwarmManager,
 ) -> Result<CommitWorkspaceOutcome> {
+    commit_workspace_changes_with_message(ws_root, sync_lock, None, swarm, None).await
+}
+
+pub async fn commit_workspace_changes_with_message(
+    ws_root: &Path,
+    sync_lock: &AsyncMutex<()>,
+    evidence_lock: Option<&AsyncMutex<()>>,
+    swarm: &SwarmManager,
+    custom_message: Option<&str>,
+) -> Result<CommitWorkspaceOutcome> {
     let _guard = sync_lock.lock().await;
+    let _ev_guard = match evidence_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
 
     if let Some(snap) = swarm.snapshot()
         && snap.active
@@ -761,17 +775,22 @@ pub async fn commit_workspace_changes_for_swarm(
         }
     }
 
-    let raw_msg = crate::sync::generate_math_commit_message(&wt, &[]);
-    let msg = if !has_head {
-        raw_msg
-            .strip_prefix("sync: ")
-            .map(|rest| format!("init: {rest}"))
-            .unwrap_or_else(|| "init: initial autocrank workspace".into())
+    let custom_msg = custom_message.map(str::trim).filter(|s| !s.is_empty());
+    let msg = if let Some(m) = custom_msg {
+        m.to_string()
     } else {
-        raw_msg
-            .strip_prefix("sync: ")
-            .map(|rest| format!("workspace: {rest}"))
-            .unwrap_or(raw_msg)
+        let raw_msg = crate::sync::generate_math_commit_message(&wt, &[]);
+        if !has_head {
+            raw_msg
+                .strip_prefix("sync: ")
+                .map(|rest| format!("init: {rest}"))
+                .unwrap_or_else(|| "init: initial autocrank workspace".into())
+        } else {
+            raw_msg
+                .strip_prefix("sync: ")
+                .map(|rest| format!("workspace: {rest}"))
+                .unwrap_or(raw_msg)
+        }
     };
 
     let mut all_paths: Vec<String> = wt
