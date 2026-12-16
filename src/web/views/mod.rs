@@ -3,22 +3,27 @@ mod ledger;
 mod library;
 pub mod manuscript;
 mod notes;
+mod premise_peek;
+mod project_map;
 mod settings;
 mod shell;
 mod source_flags;
 mod stats;
 mod sync;
+mod thread_nav;
 mod workbench;
 
 pub use graph::{
     GraphLiveControls, SignoffModalScope, render_card_preview_drawer,
-    render_excerpt_preview_drawer, render_graph_page, render_signoff_modal_fragment,
-    render_source_preview_drawer,
+    render_excerpt_preview_drawer, render_graph_page, render_graph_page_with_opts,
+    render_signoff_modal_fragment, render_source_preview_drawer,
 };
 pub use ledger::render_ledger_page;
 pub use library::{render_library_page, render_library_partial};
 pub use manuscript::{ManuscriptViewOpts, render_manuscript_page};
 pub use notes::render_notes_workbench;
+pub use premise_peek::render_premise_peek_fragment;
+pub use project_map::{render_project_map_page, render_thread_inspector_drawer};
 pub use settings::{
     normalize_settings_section, render_settings_overlay, render_settings_page, repo_override_keys,
 };

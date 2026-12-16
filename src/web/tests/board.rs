@@ -1174,3 +1174,109 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(notes_job.contains(r#"data-job-stream-url="/api/jobs/j1/stream""#));
     assert!(wb_js.contains("window.__autocrankJobES = es;"));
 }
+
+#[tokio::test]
+async fn multi_thread_project_map_active_threads_lifecycle_and_premise_peek() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "mt-ui", "base", VerificationMode::Informal).unwrap();
+    create_card(root, "base", "def1", "Base Setup", CardKind::Definition).unwrap();
+    create_card(root, "base", "lem1", "Core Lemma", CardKind::Claim).unwrap();
+
+    // 1. Single-thread workspace omits `#cb-scope-hud` completely.
+    let app = TestApp::local_edit_with_csrf(root, "mt-csrf");
+    let single_board = app.get_ok("/t/base/graph").await;
+    assert!(!single_board.contains(r#"id="cb-scope-hud""#));
+
+    // 2. Add downstream active thread + parked thread; wire cross-thread dep + wikilink.
+    crate::workspace::create_thread_with_imports(
+        root,
+        "app",
+        "Application",
+        "Apply base lemma",
+        VerificationMode::Informal,
+        Vec::new(),
+    )
+    .unwrap();
+    crate::workspace::create_thread_with_imports(
+        root,
+        "side",
+        "Side branch",
+        "Paused exploration",
+        VerificationMode::Informal,
+        vec!["base".into()],
+    )
+    .unwrap();
+    create_card(root, "app", "thm1", "Main Theorem", CardKind::Claim).unwrap();
+    std::fs::write(
+        root.join("threads/app/cards/thm1.md"),
+        "+++\ntitle = \"Main Theorem\"\ndeps = [\"base/lem1\"]\n+++\n\n## Statement\n\nResult.\n\n## Proof\n\nFollows from [[base/lem1]].\n",
+    )
+    .unwrap();
+
+    // 3. Settle `base`, export `def1` while settled (allowed!), and park `side` via web POST endpoints.
+    let r_settle = app
+        .post_form_with_csrf(
+            "/t/base/settle",
+            "csrf=mt-csrf&allow_unrefereed=1",
+            Some("mt-csrf"),
+        )
+        .await;
+    assert_eq!(r_settle.status(), StatusCode::OK);
+    let r_exp = app
+        .post_form_with_csrf(
+            "/t/base/exports",
+            "csrf=mt-csrf&card=def1&action=add",
+            Some("mt-csrf"),
+        )
+        .await;
+    assert_eq!(r_exp.status(), StatusCode::OK);
+    let r_park = app
+        .post_form_with_csrf("/t/side/park", "csrf=mt-csrf&parked=1", Some("mt-csrf"))
+        .await;
+    assert_eq!(r_park.status(), StatusCode::OK);
+
+    // 4. Multi-thread Board shows bottom-left scope HUD, grouped topbar optgroups, and `<thread> + upstream` filter.
+    let active_html = app.get_ok("/graph").await;
+    assert!(active_html.contains(r#"id="cb-scope-hud""#));
+    assert!(active_html.contains("This thread"));
+    assert!(active_html.contains("Active threads"));
+    assert!(active_html.contains("Project map"));
+    assert!(active_html.contains(r#"<optgroup label="Active">"#));
+    assert!(active_html.contains(r#"<optgroup label="Settled foundations">"#));
+    assert!(active_html.contains(r#"<optgroup label="Parked">"#));
+    assert!(active_html.contains("app + upstream (2)"));
+    assert!(active_html.contains(r#"src="/assets/js/board-multithread.js?v="#));
+
+    // Filtered + user-collapsed `Active threads` view collapses `app` to a header-only lane.
+    let collapsed_html = app.get_ok("/graph?filter=upstream:app&collapse=app").await;
+    assert!(collapsed_html.contains(r#"data-lane-slug="app""#));
+    assert!(collapsed_html.contains("is-header-only"));
+    assert!(!collapsed_html.contains(r#"data-lane-slug="side""#));
+
+    // 5. Project map (`/graph/map`) and Thread Inspector partial (`/t/base/inspector-drawer`).
+    let map_html = app.get_ok("/graph/map").await;
+    assert!(map_html.contains(r#"id="pm-map-data""#));
+    assert!(map_html.contains(r#"data-pm-node="base""#));
+    assert!(map_html.contains(r#"data-pm-node="app""#));
+    assert!(map_html.contains(r#"class="pm-parked-tray""#));
+    let insp = app.get_ok("/t/base/inspector-drawer").await;
+    assert!(insp.contains("PUBLIC INTERFACE"));
+    assert!(insp.contains("USED BY (2)"));
+    assert!(insp.contains("Reopen"));
+
+    // 6. Workbench cross-thread premise peek (right rail `<details>` + inline `data-cross-thread="1"` + partial).
+    let wb_html = app.get_ok("/t/app/c/thm1").await;
+    assert!(wb_html.contains(r#"class="premise-peek-details""#));
+    assert!(wb_html.contains(r#"data-cross-thread="1""#));
+    assert!(wb_html.contains(r#"src="/assets/js/premise-peek.js?v="#));
+    let peek_html = app.get_ok("/t/base/c/lem1/premise-peek").await;
+    assert!(peek_html.contains(r#"data-peek-key="base/lem1""#));
+    assert!(peek_html.contains("Settled"));
+
+    // 7. Reopen `base` via web POST endpoint.
+    let r_reopen = app
+        .post_form_with_csrf("/t/base/reopen", "csrf=mt-csrf", Some("mt-csrf"))
+        .await;
+    assert_eq!(r_reopen.status(), StatusCode::OK);
+}

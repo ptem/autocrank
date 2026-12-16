@@ -63,14 +63,35 @@ async fn security_headers_middleware(
 /// Drives both the live Axum router and the automated ReadOnly / CSRF security sweeps in `tests`.
 fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
     use handlers::{
-        jobs, ledger, library, notes, settings, stats, swarm, sync, workbench, workbench_jobs,
+        jobs, ledger, library, notes, settings, stats, swarm, sync, threads, workbench,
+        workbench_jobs,
     };
 
     let mut routes = vec![
         (
             "/threads/new",
             Method::POST,
-            post(workbench::new_thread_handler),
+            post(threads::new_thread_handler),
+        ),
+        (
+            "/t/{thread}/settle",
+            Method::POST,
+            post(threads::settle_thread_handler),
+        ),
+        (
+            "/t/{thread}/reopen",
+            Method::POST,
+            post(threads::reopen_thread_handler),
+        ),
+        (
+            "/t/{thread}/park",
+            Method::POST,
+            post(threads::park_thread_handler),
+        ),
+        (
+            "/t/{thread}/exports",
+            Method::POST,
+            post(threads::toggle_thread_export_handler),
         ),
         (
             "/library/add-source",
@@ -407,11 +428,20 @@ fn local_edit_route_specs() -> Vec<(&'static str, Method)> {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    use handlers::{ledger, library, manuscript, notes, routes, workbench};
+    use handlers::{ledger, library, manuscript, notes, routes, threads, workbench};
 
     let read_routes = Router::new()
         .route("/", get(workbench::index_redirect))
         .route("/graph", get(workbench::workspace_graph_handler))
+        .route("/graph/map", get(threads::project_map_handler))
+        .route(
+            "/t/{thread}/inspector-drawer",
+            get(threads::thread_inspector_drawer_handler),
+        )
+        .route(
+            "/t/{thread}/c/{claim}/premise-peek",
+            get(threads::premise_peek_handler),
+        )
         .route(
             "/signoff-modal",
             get(workbench::workspace_signoff_modal_handler),

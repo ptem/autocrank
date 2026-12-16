@@ -37,7 +37,18 @@ pub fn render_markdown_with_math(input: &str) -> String {
 /// Math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) and code spans/fences are skipped so
 /// formal power series rings such as `$\mathbb{Z}_p[[T]]$` are never touched.
 pub fn render_markdown_in_workspace(input: &str, ws: &Workspace, active_thread: &str) -> String {
-    render_markdown_inner(input, Some((ws, active_thread)))
+    render_markdown_inner(input, Some((ws, active_thread, None)))
+}
+
+/// Variant of `render_markdown_in_workspace` scoped to a specific card so bare `[[slug]]` links
+/// also resolve unambiguously against that card's cross-thread `deps` after card relocation.
+pub fn render_markdown_for_card(
+    input: &str,
+    ws: &Workspace,
+    active_thread: &str,
+    card_id: &str,
+) -> String {
+    render_markdown_inner(input, Some((ws, active_thread, Some(card_id))))
 }
 
 /// Allowlist-filter Markdown link and image URLs to block `javascript:`, `vbscript:`,
@@ -134,7 +145,7 @@ fn parse_slot_marker(text: &str, after_prefix: usize) -> Option<(u8, usize, usiz
     Some((kind, idx, k + 1))
 }
 
-fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str)>) -> String {
+fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str, Option<&str>)>) -> String {
     let norm = input.replace("\r\n", "\n");
     let mut sentinel = "ACSLOT".to_string();
     while norm.contains(&sentinel) {
@@ -302,7 +313,12 @@ fn is_valid_wikilink_target(target: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'#'))
 }
 
-fn resolve_wikilink_html(raw_inner: &str, ws: &Workspace, active_thread: &str) -> Option<String> {
+fn resolve_wikilink_html(
+    raw_inner: &str,
+    ws: &Workspace,
+    active_thread: &str,
+    active_card: Option<&str>,
+) -> Option<String> {
     let (raw_target, raw_label) = match raw_inner.split_once('|') {
         Some((t, l)) => (t.trim(), Some(l.trim())),
         None => (raw_inner.trim(), None),
@@ -350,8 +366,13 @@ fn resolve_wikilink_html(raw_inner: &str, ws: &Workspace, active_thread: &str) -
             let href = format!("/t/{}/c/{}", escape_html(t_slug), escape_html(c_slug));
             let text = custom_label.unwrap_or(doc.frontmatter.title.as_str());
             let tip = format!("{t_slug}/{c_slug} — {}", doc.frontmatter.title);
+            let cross_attr = if t_slug != active_thread {
+                r#" data-cross-thread="1""#
+            } else {
+                ""
+            };
             return Some(format!(
-                r#"<a class="wikilink wikilink-card" href="{href}" title="{tip}">{label}</a>"#,
+                r#"<a class="wikilink wikilink-card" href="{href}"{cross_attr} title="{tip}">{label}</a>"#,
                 tip = escape_html(&tip),
                 label = escape_html(text),
             ));
@@ -378,6 +399,37 @@ fn resolve_wikilink_html(raw_inner: &str, ws: &Workspace, active_thread: &str) -
             tip = escape_html(&tip),
             label = escape_html(text),
         ));
+    }
+
+    // 3b. Unique cross-thread dependency match on the active card (`[[slug]]` preserved after relocation)
+    if let Some(cid) = active_card
+        && let Some(card_doc) = ws.card(active_thread, cid)
+    {
+        let mut dep_matches: Vec<(&str, &str)> = Vec::new();
+        for raw_dep in &card_doc.frontmatter.deps {
+            let (dt, dc) = crate::merkle::parse_card_ref(active_thread, raw_dep);
+            if dc == raw_target && ws.card(dt, dc).is_some() && !dep_matches.contains(&(dt, dc)) {
+                dep_matches.push((dt, dc));
+            }
+        }
+        if dep_matches.len() == 1 {
+            let (dt, dc) = dep_matches[0];
+            if let Some(doc) = ws.card(dt, dc) {
+                let href = format!("/t/{}/c/{}", escape_html(dt), escape_html(dc));
+                let text = custom_label.unwrap_or(doc.frontmatter.title.as_str());
+                let tip = format!("{dt}/{dc} — {}", doc.frontmatter.title);
+                let cross_attr = if dt != active_thread {
+                    r#" data-cross-thread="1""#
+                } else {
+                    ""
+                };
+                return Some(format!(
+                    r#"<a class="wikilink wikilink-card" href="{href}"{cross_attr} title="{tip}">{label}</a>"#,
+                    tip = escape_html(&tip),
+                    label = escape_html(text),
+                ));
+            }
+        }
     }
 
     // 4. Thread-local (`sources.toml`) or whole library source (`source-id`), matching `merkle.rs`
@@ -411,7 +463,7 @@ fn resolve_wikilink_html(raw_inner: &str, ws: &Workspace, active_thread: &str) -
 fn protect_math_and_wikilinks(
     src: &str,
     sentinel: &str,
-    ctx: Option<(&Workspace, &str)>,
+    ctx: Option<(&Workspace, &str, Option<&str>)>,
     math_slots: &mut Vec<(String, String)>,
     wiki_slots: &mut Vec<(String, String)>,
 ) -> String {
@@ -445,7 +497,7 @@ fn protect_math_and_wikilinks(
         }
 
         // nLab-style wiki-links [[target]] / [[target|label]] (skip when backslash-escaped)
-        if let Some((ws, active_thread)) = ctx
+        if let Some((ws, active_thread, active_card)) = ctx
             && src[i..].starts_with("[[")
             && !is_escaped_backslash_parity(bytes, i)
             && let Some(rel_end) = src[i + 2..].find("]]")
@@ -454,7 +506,8 @@ fn protect_math_and_wikilinks(
             if !inner.contains('\n')
                 && !inner.contains('[')
                 && !inner.contains(']')
-                && let Some(html_link) = resolve_wikilink_html(inner, ws, active_thread)
+                && let Some(html_link) =
+                    resolve_wikilink_html(inner, ws, active_thread, active_card)
             {
                 let idx = wiki_slots.len();
                 let raw_wiki = &src[i..i + 2 + rel_end + 2];

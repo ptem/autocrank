@@ -1,3 +1,6 @@
+mod workspace_lanes;
+pub use workspace_lanes::WorkspaceViewOpts;
+
 use crate::frontier::{compute_effective_priorities, compute_next_frontier, compute_signoff_queue};
 use crate::library::{EffectiveExcerptStatus, parse_source_ref};
 use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
@@ -535,6 +538,7 @@ pub struct GraphNode {
     pub short_hash: String,
     pub href: String,
     pub is_external: bool,
+    pub thread_settled: bool,
     pub statement_locked: bool,
     pub statement_lock_broken: bool,
     pub check_modified_since_referee: bool,
@@ -593,6 +597,11 @@ pub struct ThreadLane {
     pub slug: String,
     pub title: String,
     pub mode: String,
+    pub status: crate::model::ThreadStatus,
+    pub collapsed: bool,
+    pub total_cards: usize,
+    pub progress_label: String,
+    pub unsettled_upstreams: Vec<String>,
     pub card_count: usize,
     pub clean_count: usize,
     pub x: f64,
@@ -771,21 +780,15 @@ struct CardGeometry {
 fn collect_scope_cards(
     ws: &Workspace,
     scope: GraphScope<'_>,
+    tg: &crate::workspace::ThreadGraph,
+    ws_opts: &WorkspaceViewOpts,
 ) -> (BTreeSet<CardKey>, BTreeSet<CardKey>, BTreeSet<CardKey>) {
     let mut primary_cards: BTreeSet<CardKey> = BTreeSet::new();
     let mut external_cards: BTreeSet<CardKey> = BTreeSet::new();
 
     match scope {
         GraphScope::Workspace => {
-            for (t_slug, td) in &ws.threads {
-                for (cid, doc) in &td.claims {
-                    if doc.frontmatter.lifecycle == Lifecycle::Active
-                        && doc.frontmatter.kind != CardKind::DeadEnd
-                    {
-                        primary_cards.insert(CardKey::new(t_slug, cid));
-                    }
-                }
-            }
+            workspace_lanes::collect_workspace_scope_cards(ws, tg, ws_opts, &mut primary_cards);
         }
         GraphScope::Thread(slug) => {
             if let Some(td) = ws.threads.get(slug) {
@@ -844,6 +847,8 @@ fn assign_layers_and_positions(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
     scope: GraphScope<'_>,
+    tg: &crate::workspace::ThreadGraph,
+    ws_opts: &WorkspaceViewOpts,
     all_cards: &BTreeSet<CardKey>,
     external_cards: &BTreeSet<CardKey>,
 ) -> CardGeometry {
@@ -970,97 +975,19 @@ fn assign_layers_and_positions(
             }
         }
         GraphScope::Workspace => {
-            let mut lane_y = 0.0f64;
-            let lane_w =
-                ((max_layer + 1).max(1) as f64 - 1.0) * COL_STEP + CARD_W + LANE_PAD_X * 2.0;
-
-            let mut ordered_threads: Vec<(
-                &String,
-                &crate::workspace::ThreadData,
-                Vec<CardKey>,
-                f64,
-                i32,
-            )> = ws
-                .threads
-                .iter()
-                .filter_map(|(t_slug, td)| {
-                    let t_cards: Vec<CardKey> = all_cards
-                        .iter()
-                        .filter(|k| &k.thread == t_slug)
-                        .cloned()
-                        .collect();
-                    if t_cards.is_empty() {
-                        return None;
-                    }
-                    let sum_l: f64 = t_cards.iter().map(|k| layer_of[k] as f64).sum();
-                    let avg_l = sum_l / (t_cards.len() as f64);
-                    let max_l = t_cards.iter().map(|k| layer_of[k]).max().unwrap_or(0);
-                    Some((t_slug, td, t_cards, avg_l, max_l))
-                })
-                .collect();
-            ordered_threads.sort_by(|a, b| {
-                a.3.partial_cmp(&b.3)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.4.cmp(&b.4))
-                    .then_with(|| a.0.cmp(b.0))
-            });
-
-            for (t_slug, td, t_cards, _, _) in ordered_threads {
-                let mut cols: BTreeMap<i32, Vec<CardKey>> = BTreeMap::new();
-                for k in &t_cards {
-                    cols.entry(layer_of[k]).or_default().push(k.clone());
-                }
-                for vec in cols.values_mut() {
-                    vec.sort_by(|a, b| {
-                        let ka = td
-                            .claims
-                            .get(&a.card)
-                            .map_or(1, |d| kind_sort_rank(d.frontmatter.kind));
-                        let kb = td
-                            .claims
-                            .get(&b.card)
-                            .map_or(1, |d| kind_sort_rank(d.frontmatter.kind));
-                        ka.cmp(&kb).then_with(|| a.card.cmp(&b.card))
-                    });
-                }
-                barycenter_order(&mut cols, &preds, &succs, &back_edges, 3);
-
-                let max_rows = cols.values().map(|v| v.len()).max().unwrap_or(1);
-                let inner_h = (max_rows as f64 - 1.0) * ROW_STEP + CARD_H;
-                let lane_h = LANE_PAD_TOP + inner_h + LANE_PAD_BOT;
-
-                let clean_count = t_cards
-                    .iter()
-                    .filter(|k| {
-                        ws_eval
-                            .card(&k.thread, &k.card)
-                            .is_some_and(|st| st.is_clean_green)
-                    })
-                    .count();
-
-                for (l, keys) in &cols {
-                    let col_h = (keys.len() as f64 - 1.0) * ROW_STEP + CARD_H;
-                    let y_offset = lane_y + LANE_PAD_TOP + (inner_h - col_h) * 0.5;
-                    let x = (*l as f64) * COL_STEP;
-                    for (row_idx, k) in keys.iter().enumerate() {
-                        let y = y_offset + (row_idx as f64) * ROW_STEP;
-                        pos_of.insert(k.clone(), (x, y));
-                    }
-                }
-
-                lanes.push(ThreadLane {
-                    slug: t_slug.clone(),
-                    title: td.config.title.clone(),
-                    mode: td.config.mode.to_string(),
-                    card_count: t_cards.len(),
-                    clean_count,
-                    x: -LANE_PAD_X,
-                    y: lane_y,
-                    w: lane_w,
-                    h: lane_h,
-                });
-                lane_y += lane_h + LANE_GAP;
-            }
+            let lctx = workspace_lanes::WorkspaceLaneLayoutCtx {
+                ws,
+                ws_eval,
+                tg,
+                ws_opts,
+                all_cards,
+                layer_of: &layer_of,
+                preds: &preds,
+                succs: &succs,
+                back_edges: &back_edges,
+                max_layer,
+            };
+            workspace_lanes::layout_workspace_lanes(&lctx, &mut pos_of, &mut lanes);
         }
     }
 
@@ -1158,6 +1085,10 @@ fn build_card_nodes(
             short_hash: st.short_hash.clone(),
             href: format!("/t/{}/c/{}", k.thread, k.card),
             is_external: external_cards.contains(k),
+            thread_settled: ws
+                .threads
+                .get(&k.thread)
+                .is_some_and(|td| td.config.status == crate::model::ThreadStatus::Settled),
             statement_locked: st.statement_locked,
             statement_lock_broken: st.statement_lock_broken,
             check_modified_since_referee: st.check_modified_since_referee,
@@ -1560,6 +1491,7 @@ fn append_source_nodes(
             short_hash: "src".into(),
             href: cls.href,
             is_external: false,
+            thread_settled: false,
             statement_locked: false,
             statement_lock_broken: false,
             check_modified_since_referee: false,
@@ -1734,12 +1666,23 @@ fn build_edges_and_cones(
     }
 }
 
+#[cfg(test)]
 pub fn build_dag_layout(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
     scope: GraphScope<'_>,
 ) -> DagLayout {
-    let (primary_cards, external_cards, all_cards) = collect_scope_cards(ws, scope);
+    build_dag_layout_with_opts(ws, ws_eval, scope, &WorkspaceViewOpts::default())
+}
+
+pub fn build_dag_layout_with_opts(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+    ws_opts: &WorkspaceViewOpts,
+) -> DagLayout {
+    let tg = crate::workspace::compute_thread_graph(ws);
+    let (primary_cards, external_cards, all_cards) = collect_scope_cards(ws, scope, &tg, ws_opts);
 
     let thread_filter = match scope {
         GraphScope::Thread(slug) => Some(slug),
@@ -1765,7 +1708,15 @@ pub fn build_dag_layout(
         direct_uses: precompute_direct_uses(ws),
     };
 
-    let geom = assign_layers_and_positions(ws, ws_eval, scope, &all_cards, &external_cards);
+    let geom = assign_layers_and_positions(
+        ws,
+        ws_eval,
+        scope,
+        &tg,
+        ws_opts,
+        &all_cards,
+        &external_cards,
+    );
     let (mut nodes, mut node_index, blocker_count) =
         build_card_nodes(ws, ws_eval, &all_cards, &external_cards, &geom, &ranks);
     let SourceNodesOutput {
@@ -2085,6 +2036,7 @@ mod tests {
             DerivedClaimState {
                 merkle_hash: "abcdef1234567".into(),
                 legacy_merkle_hash: None,
+                extra_legacy_hashes: Vec::new(),
                 short_hash: "abcdef1".into(),
                 statement_hash: "1111111".into(),
                 kind,
@@ -2694,6 +2646,7 @@ mod tests {
         let base = || DerivedClaimState {
             merkle_hash: "h".into(),
             legacy_merkle_hash: None,
+            extra_legacy_hashes: Vec::new(),
             short_hash: "h".into(),
             statement_hash: "s".into(),
             kind: CardKind::Claim,

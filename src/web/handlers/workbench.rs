@@ -9,7 +9,7 @@ use crate::referee::{
 use crate::web::http::{
     FlashQuery, form_error_response, html_partial_vary, is_partial_request, json_partial_vary,
     load_ws, load_ws_api, merge_conflict_api_response, require_default_thread, require_thread,
-    save_err_response, save_ok_response, verify_mutation, wants_html,
+    save_err_response, save_ok_response, verify_mutation,
 };
 use crate::web::state::{
     AppState, is_job_running, percent_encode_query, snapshot_active_referee_details,
@@ -18,8 +18,8 @@ use crate::web::state::{
 use crate::web::{urls, views};
 use crate::workspace::{
     CardLinkField, DeadEndCardSpec, Workspace, create_card_with_seed, create_dead_end_card,
-    create_thread, is_valid_slug, lock_card_statement, set_card_kind, set_claim_lifecycle,
-    set_claim_priority, slugify, split_frontmatter, unique_slug_in, update_claim_link,
+    is_valid_slug, lock_card_statement, set_card_kind, set_claim_lifecycle, set_claim_priority,
+    split_frontmatter, update_claim_link,
 };
 use axum::{
     Form,
@@ -32,7 +32,7 @@ use std::{fs, sync::Arc};
 
 pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
-    if let Some(first) = ws.threads.keys().next() {
+    if let Some(first) = crate::workspace::default_landing_thread_slug(&ws) {
         Ok(Redirect::temporary(&format!("/t/{first}")).into_response())
     } else {
         Ok(Html("<h1>autocrank</h1><p>No threads found. Run <code>autocrank new-thread &lt;slug&gt;</code>.</p>").into_response())
@@ -103,9 +103,20 @@ pub async fn thread_workbench_handler(
     Ok(html_partial_vary(html))
 }
 
+#[derive(Deserialize, Default)]
+pub struct WorkspaceGraphQuery {
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub expand: Option<String>,
+    #[serde(default)]
+    pub collapse: Option<String>,
+}
+
 async fn render_graph_for_scope(
     state: &AppState,
     thread: Option<&str>,
+    ws_opts: crate::graph::WorkspaceViewOpts,
 ) -> Result<Response, Response> {
     let ws = load_ws(state)?;
     let (td, scope) = match thread {
@@ -140,7 +151,7 @@ async fn render_graph_for_scope(
         _ => None,
     };
     let chrome = state.page_chrome().await;
-    let html = views::render_graph_page(&ws, td, &ws_eval, scope, live, chrome);
+    let html = views::render_graph_page_with_opts(&ws, td, &ws_eval, scope, &ws_opts, live, chrome);
     Ok(Html(html).into_response())
 }
 
@@ -148,13 +159,27 @@ pub async fn thread_graph_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
 ) -> Result<Response, Response> {
-    render_graph_for_scope(&state, Some(&thread)).await
+    render_graph_for_scope(&state, Some(&thread), Default::default()).await
 }
 
 pub async fn workspace_graph_handler(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<WorkspaceGraphQuery>,
 ) -> Result<Response, Response> {
-    render_graph_for_scope(&state, None).await
+    let parse_csv = |s: Option<String>| -> std::collections::BTreeSet<String> {
+        s.unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && is_valid_slug(v))
+            .map(str::to_string)
+            .collect()
+    };
+    let opts = crate::graph::WorkspaceViewOpts {
+        filter_spec: q.filter.filter(|s| !s.trim().is_empty()),
+        expand_threads: parse_csv(q.expand),
+        collapse_threads: parse_csv(q.collapse),
+    };
+    render_graph_for_scope(&state, None, opts).await
 }
 
 pub async fn card_preview_drawer_handler(
@@ -1036,51 +1061,6 @@ pub async fn preview_excerpt_handler(
             escape_html(&e.to_string())
         ))
         .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-pub struct NewThreadForm {
-    csrf: String,
-    title: String,
-    mode: String,
-    #[serde(default)]
-    question: String,
-}
-
-pub async fn new_thread_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Form(form): Form<NewThreadForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
-    }
-    let mode = VerificationMode::parse(&form.mode).unwrap_or(VerificationMode::Hybrid);
-    let threads_dir = state.root.join("threads");
-    let _ = fs::create_dir_all(&threads_dir);
-    let slug = unique_slug_in(&threads_dir, &slugify(form.title.trim()), "");
-    let q = if form.question.trim().is_empty() {
-        "State the main research question for this thread."
-    } else {
-        form.question.trim()
-    };
-    match create_thread(&state.root, &slug, form.title.trim(), q, mode) {
-        Ok(_) => Redirect::to(&format!("/t/{slug}")).into_response(),
-        Err(e) => {
-            if wants_html(&headers)
-                && let Ok(ws) = Workspace::load(&state.root)
-                && let Some(first) = ws.threads.keys().next()
-            {
-                return form_error_response(
-                    &headers,
-                    &format!("/t/{first}"),
-                    StatusCode::BAD_REQUEST,
-                    e.to_string(),
-                );
-            }
-            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
-        }
     }
 }
 

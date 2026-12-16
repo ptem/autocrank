@@ -1,0 +1,294 @@
+use crate::merkle::evaluate_workspace;
+use crate::model::VerificationMode;
+use crate::web::http::{
+    form_error_response, load_ws, load_ws_api, require_default_thread, require_thread,
+    verify_mutation, wants_html,
+};
+use crate::web::state::AppState;
+use crate::web::views;
+use crate::workspace::{
+    Workspace, create_thread_with_imports, is_valid_slug, reopen_thread, set_thread_parked,
+    settle_thread, slugify, unique_slug_in, update_thread_exports,
+};
+use axum::{
+    Json,
+    extract::{Form, Path as AxPath, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use serde::Deserialize;
+use std::fs;
+use std::sync::Arc;
+
+#[derive(Deserialize, Default)]
+pub struct ProjectMapQuery {
+    #[serde(default)]
+    pub thread: Option<String>,
+}
+
+/// Full-page Project Map (`GET /graph/map`): headerless left-to-right thread dependency graph
+/// with settled vs. active upstream edge styling and unified bottom Thread Inspector drawer.
+pub async fn project_map_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ProjectMapQuery>,
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = match q.thread.as_deref().filter(|s| ws.threads.contains_key(*s)) {
+        Some(t) => require_thread(&ws, t)?,
+        None => require_default_thread(&ws)?,
+    };
+    let ws_eval = evaluate_workspace(&ws);
+    let chrome = state.page_chrome().await;
+    let html = views::render_project_map_page(&ws, td, &ws_eval, chrome);
+    Ok(Html(html).into_response())
+}
+
+/// Read-only Thread Inspector bottom-drawer partial (`GET /t/{thread}/inspector-drawer`).
+pub async fn thread_inspector_drawer_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
+    }
+    let ws = load_ws_api(&state)?;
+    let _td = require_thread(&ws, &thread)?;
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_thread_inspector_drawer(
+        &ws,
+        &ws_eval,
+        &thread,
+        state.mode,
+        &state.csrf_token,
+    );
+    Ok(Html(html).into_response())
+}
+
+/// Read-only inline cross-thread premise peek partial (`GET /t/{thread}/c/{claim}/premise-peek`).
+pub async fn premise_peek_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
+    }
+    let ws = load_ws_api(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    if !td.claims.contains_key(&claim) {
+        return Err((StatusCode::NOT_FOUND, "Card not found").into_response());
+    }
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_premise_peek_fragment(&ws, &ws_eval, &thread, &claim);
+    Ok(Html(html).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct SettleThreadForm {
+    csrf: String,
+    #[serde(default)]
+    allow_unrefereed: Option<String>,
+}
+
+pub async fn settle_thread_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    headers: HeaderMap,
+    Form(form): Form<SettleThreadForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
+    let allow_unrefereed = matches!(
+        form.allow_unrefereed.as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    );
+    match settle_thread(&state.root, &thread, allow_unrefereed) {
+        Ok(rep) => {
+            let msg = if rep.already_settled {
+                format!("Thread `{thread}` is already settled.")
+            } else {
+                format!(
+                    "Settled `{thread}` (locked {} statement(s)).",
+                    rep.newly_locked
+                )
+            };
+            Json(serde_json::json!({ "ok": true, "message": msg, "report": rep })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ReopenThreadForm {
+    csrf: String,
+    #[serde(default)]
+    unlock_statements: Option<String>,
+}
+
+pub async fn reopen_thread_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    headers: HeaderMap,
+    Form(form): Form<ReopenThreadForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
+    let unlock = matches!(
+        form.unlock_statements.as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    );
+    match reopen_thread(&state.root, &thread, unlock) {
+        Ok(rep) => Json(serde_json::json!({
+            "ok": true,
+            "message": format!("Reopened `{thread}`."),
+            "report": rep
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ParkThreadForm {
+    csrf: String,
+    #[serde(default)]
+    parked: Option<String>,
+}
+
+pub async fn park_thread_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    headers: HeaderMap,
+    Form(form): Form<ParkThreadForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
+    let parked = matches!(
+        form.parked.as_deref(),
+        Some("1" | "true" | "on" | "yes") | None
+    );
+    match set_thread_parked(&state.root, &thread, parked) {
+        Ok(()) => {
+            let verb = if parked { "Parked" } else { "Unparked" };
+            Json(serde_json::json!({ "ok": true, "message": format!("{verb} `{thread}`.") }))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ToggleExportForm {
+    csrf: String,
+    card: String,
+    #[serde(default)]
+    action: String,
+}
+
+pub async fn toggle_thread_export_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    headers: HeaderMap,
+    Form(form): Form<ToggleExportForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
+    let remove = form.action.eq_ignore_ascii_case("remove");
+    match update_thread_exports(
+        &state.root,
+        &thread,
+        std::slice::from_ref(&form.card),
+        remove,
+    ) {
+        Ok(exports) => Json(serde_json::json!({
+            "ok": true,
+            "exports": exports,
+            "exported": !remove,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NewThreadForm {
+    csrf: String,
+    title: String,
+    mode: String,
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    import_thread: String,
+}
+
+pub async fn new_thread_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<NewThreadForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let mode = VerificationMode::parse(&form.mode).unwrap_or(VerificationMode::Hybrid);
+    let threads_dir = state.root.join("threads");
+    let _ = fs::create_dir_all(&threads_dir);
+    let slug = unique_slug_in(&threads_dir, &slugify(form.title.trim()), "");
+    let q = if form.question.trim().is_empty() {
+        "State the main research question for this thread."
+    } else {
+        form.question.trim()
+    };
+    let imports: Vec<String> = if form.import_thread.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![form.import_thread.trim().to_string()]
+    };
+    match create_thread_with_imports(&state.root, &slug, form.title.trim(), q, mode, imports) {
+        Ok(_) => Redirect::to(&format!("/t/{slug}")).into_response(),
+        Err(e) => {
+            if wants_html(&headers)
+                && let Ok(ws) = Workspace::load(&state.root)
+                && let Some(first) = ws.threads.keys().next()
+            {
+                return form_error_response(
+                    &headers,
+                    &format!("/t/{first}"),
+                    StatusCode::BAD_REQUEST,
+                    e.to_string(),
+                );
+            }
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
+    }
+}

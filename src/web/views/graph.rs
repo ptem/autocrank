@@ -6,7 +6,7 @@ use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::frontier::{
     check_card_cookable, compute_card_ancestors, compute_open_upstream_deps, compute_signoff_queue,
 };
-use crate::graph::{GraphScope, build_dag_layout};
+use crate::graph::GraphScope;
 use crate::library::parse_source_ref;
 use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::merkle::WorkspaceEvaluation;
@@ -510,7 +510,7 @@ pub fn render_card_preview_drawer(
         return r#"<div class="cb-preview-math-col small muted">Card state unavailable.</div>"#
             .into();
     };
-    let rendered = render_markdown_in_workspace(&doc.body, ws, &td.slug);
+    let rendered = crate::markdown::render_markdown_for_card(&doc.body, ws, &td.slug, card_id);
 
     // Right column: active blockers (or dead-end metadata) + cited SRC excerpts + upstream/downstream jump buttons
     let mut ctx_html = String::new();
@@ -1083,64 +1083,6 @@ struct BoardNodesRender<'a> {
     non_frontier_claims: Vec<(&'a crate::graph::GraphNode, Vec<String>, bool)>,
 }
 
-fn render_board_lanes_and_edges(
-    layout: &crate::graph::DagLayout,
-    shift_x: f64,
-    shift_y: f64,
-) -> (String, String) {
-    let mut lanes_html = String::new();
-    for lane in &layout.lanes {
-        lanes_html.push_str(&format!(
-            r#"<div class="cb-lane" style="left:{x:.1}px;top:{y:.1}px;width:{w:.1}px;height:{h:.1}px">
-  <div class="cb-lane-head">
-    <a href="/t/{ls}/graph" class="cb-lane-slug">{ls}</a>
-    <span class="cb-lane-title">{lt}</span>
-    <span class="cb-lane-meta tabular">{lm} &middot; {cc} cards &middot; {cl} clean</span>
-  </div>
-</div>"#,
-            x = lane.x + shift_x,
-            y = lane.y + shift_y,
-            w = lane.w,
-            h = lane.h,
-            ls = escape_html(&lane.slug),
-            lt = escape_html(&lane.title),
-            lm = escape_html(&lane.mode),
-            cc = lane.card_count,
-            cl = lane.clean_count,
-        ));
-    }
-
-    let mut edges_svg = String::new();
-    for e in &layout.edges {
-        let mut cls = format!("cb-edge {}", e.severity.css_class());
-        if e.is_cross_thread {
-            cls.push_str(" edge-cross");
-        }
-        if e.is_cycle {
-            cls.push_str(" edge-cycle");
-        }
-        if e.is_source {
-            cls.push_str(" edge-source");
-        }
-        if e.is_suspect_source {
-            cls.push_str(" edge-suspect-source");
-        }
-        let marker = match e.severity {
-            crate::graph::EdgeSeverity::Blocker => "url(#cb-arr-blocker)",
-            crate::graph::EdgeSeverity::Clean => "url(#cb-arr-clean)",
-            crate::graph::EdgeSeverity::Warn => "url(#cb-arr-warn)",
-            crate::graph::EdgeSeverity::Muted => "url(#cb-arr-muted)",
-        };
-        edges_svg.push_str(&format!(
-            r#"<path class="{cls}" data-from="{from}" data-to="{to}" d="{d}" marker-end="{marker}" />"#,
-            from = escape_html(&e.from),
-            to = escape_html(&e.to),
-            d = e.path_d,
-        ));
-    }
-    (lanes_html, edges_svg)
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "internal board node HTML and metadata serializer"
@@ -1353,6 +1295,8 @@ fn render_board_nodes_and_meta<'a>(
                 r#"<span class="c-lock is-err" title="Statement lock broken">&#x1F513;</span>"#
             } else if n.statement_locked {
                 r#"<span class="c-lock" title="Statement locked">&#x1F512;</span>"#
+            } else if n.is_external && n.thread_settled {
+                r#"<span class="c-lock" title="Settled foundation thread">&#x1F512;</span>"#
             } else {
                 ""
             };
@@ -1777,40 +1721,6 @@ fn render_board_swarm_modal(
     )
 }
 
-fn render_board_datalist_opts(
-    layout: &crate::graph::DagLayout,
-    dead_ends_json: &[serde_json::Value],
-) -> String {
-    let mut datalist_opts: String = layout
-        .nodes
-        .iter()
-        .filter(|n| n.node_kind == "card")
-        .map(|n| {
-            format!(
-                r#"<option value="{t} ({th}/{sl})"></option>"#,
-                t = escape_html(&n.title),
-                th = escape_html(&n.thread),
-                sl = escape_html(&n.slug),
-            )
-        })
-        .collect();
-    for d in dead_ends_json {
-        if let (Some(t), Some(th), Some(sl)) = (
-            d.get("title").and_then(|v| v.as_str()),
-            d.get("thread").and_then(|v| v.as_str()),
-            d.get("slug").and_then(|v| v.as_str()),
-        ) {
-            datalist_opts.push_str(&format!(
-                r#"<option value="[DEAD] {t} ({th}/{sl})"></option>"#,
-                t = escape_html(t),
-                th = escape_html(th),
-                sl = escape_html(sl),
-            ));
-        }
-    }
-    datalist_opts
-}
-
 fn render_board_footer_and_modals(
     has_live: bool,
     mode: AccessMode,
@@ -2004,8 +1914,9 @@ fn render_board_footer_and_modals(
 )]
 fn render_board_toolbar_and_hud(
     ws: &Workspace,
-    slug_esc: &str,
+    active_thread: &ThreadData,
     is_workspace: bool,
+    ws_opts: &crate::graph::WorkspaceViewOpts,
     mode: AccessMode,
     layout: &crate::graph::DagLayout,
     dead_ends_json: &[serde_json::Value],
@@ -2045,8 +1956,6 @@ fn render_board_toolbar_and_hud(
         String::new()
     };
 
-    let scope_thread_cls = if !is_workspace { " active" } else { "" };
-    let scope_all_cls = if is_workspace { " active" } else { "" };
     let signoff_btn = if layout.signoff_count > 0 && !mode.is_static_export() {
         format!(
             r#"<button type="button" id="cb-signoff-btn" class="btn-warn" title="Open human sign-off queue (V)"><span class="st-dot warn" aria-hidden="true"></span><span>Sign-off ({})</span></button>"#,
@@ -2065,15 +1974,32 @@ fn render_board_toolbar_and_hud(
     } else {
         String::new()
     };
-    let datalist_opts = render_board_datalist_opts(layout, dead_ends_json);
+    let ctx_title = if is_workspace {
+        format!(
+            r#"<span class="cb-toolbar-title">Active threads ({})</span>"#,
+            ws.threads.len()
+        )
+    } else {
+        let st_badge = match active_thread.config.status {
+            crate::model::ThreadStatus::Settled => {
+                r#" <span class="pm-st-ok mono small">&middot; settled</span>"#
+            }
+            crate::model::ThreadStatus::Parked => {
+                r#" <span class="muted mono small">&middot; parked</span>"#
+            }
+            crate::model::ThreadStatus::Active => "",
+        };
+        format!(
+            r#"<span class="cb-toolbar-title">{}{st_badge}</span>"#,
+            escape_html(&active_thread.slug)
+        )
+    };
+    let datalist_opts = super::project_map::render_board_datalist_opts(layout, dead_ends_json);
     let toolbar_html = format!(
         r#"  <div class="cb-toolbar">
     <div class="cb-toolbar-left">
-      <div class="seg" role="group" aria-label="Board scope">
-        <a href="/t/{slug_esc}/graph" class="seg-link{scope_thread_cls}">This thread</a>
-        <a href="/graph" class="seg-link{scope_all_cls}">All threads ({n_threads})</a>
-      </div>
-      <span class="small muted tabular cb-stats">{cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
+      {ctx_title}
+      <span class="small muted tabular cb-stats">&middot; {cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
     </div>
     <div class="cb-toolbar-right">
       <input type="search" id="cb-find" class="cb-find" list="cb-card-list" placeholder="Jump to card... (/)" aria-label="Jump to card" />
@@ -2083,13 +2009,24 @@ fn render_board_toolbar_and_hud(
       {swarm_btn}
     </div>
   </div>"#,
-        n_threads = ws.threads.len(),
         cc = layout.card_count,
         ec = layout.edge_count,
         bc = layout.blocker_count,
         fc = layout.frontier_count,
     );
 
+    let zoom = if is_workspace {
+        super::project_map::BoardZoomLevel::ActiveThreads
+    } else {
+        super::project_map::BoardZoomLevel::ThisThread
+    };
+    let scope_hud = super::project_map::render_board_scope_hud(
+        ws,
+        &active_thread.slug,
+        zoom,
+        is_workspace.then_some(ws_opts),
+        mode,
+    );
     let src_hud_btn = if layout.source_count > 0 {
         let lbl = if layout.suspect_source_count > 0 {
             format!(
@@ -2117,7 +2054,8 @@ fn render_board_toolbar_and_hud(
         String::new()
     };
     let hud_html = format!(
-        r#"    <div id="cb-canvas-hud" class="cb-canvas-hud" role="toolbar" aria-label="Canvas display controls">
+        r#"{scope_hud}
+    <div id="cb-canvas-hud" class="cb-canvas-hud" role="toolbar" aria-label="Canvas display controls">
       <button type="button" id="cb-frontier-btn" class="cb-hud-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F, or hold Ctrl to peek)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">F</span>rontier ({fc})</span></button>
       {src_hud_btn}
       {dead_hud_btn}
@@ -2151,9 +2089,29 @@ pub fn render_graph_page(
     live: Option<GraphLiveControls<'_>>,
     chrome: PageChrome<'_>,
 ) -> String {
+    render_graph_page_with_opts(
+        ws,
+        active_thread,
+        ws_eval,
+        scope,
+        &crate::graph::WorkspaceViewOpts::default(),
+        live,
+        chrome,
+    )
+}
+
+pub fn render_graph_page_with_opts(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+    ws_opts: &crate::graph::WorkspaceViewOpts,
+    live: Option<GraphLiveControls<'_>>,
+    chrome: PageChrome<'_>,
+) -> String {
     let mode = chrome.mode;
     let csrf_token = chrome.csrf_token;
-    let layout = build_dag_layout(ws, ws_eval, scope);
+    let layout = crate::graph::build_dag_layout_with_opts(ws, ws_eval, scope, ws_opts);
     let slug_esc = escape_html(&active_thread.slug);
     let is_workspace = matches!(scope, GraphScope::Workspace);
     let live_ctx = if mode.is_read_only() { None } else { live };
@@ -2205,7 +2163,8 @@ pub fn render_graph_page(
     let stage_w = (all_max_x - all_min_x + 144.0).max(800.0);
     let stage_h = (all_max_y - all_min_y + 184.0).max(460.0);
 
-    let (lanes_html, edges_svg) = render_board_lanes_and_edges(&layout, shift_x, shift_y);
+    let (lanes_html, edges_svg) =
+        super::thread_nav::render_board_lanes_and_edges(&layout, shift_x, shift_y, mode);
     let BoardNodesRender {
         nodes_html,
         mut meta_map,
@@ -2292,7 +2251,7 @@ pub fn render_graph_page(
             "minX": layout.min_x + shift_x,
             "minY": layout.min_y + shift_y,
             "maxX": layout.max_x + shift_x,
-            "maxY": layout.max_y + shift_y,
+            "maxY": layout.max_y + shift_y + if is_workspace { 56.0 } else { 0.0 },
         },
         "allBounds": {
             "minX": 72.0,
@@ -2331,8 +2290,9 @@ pub fn render_graph_page(
         .is_some_and(|s| s.active);
     let (toolbar_html, hud_html) = render_board_toolbar_and_hud(
         ws,
-        &slug_esc,
+        active_thread,
         is_workspace,
+        ws_opts,
         mode,
         &layout,
         &dead_ends_json,
@@ -2367,13 +2327,18 @@ pub fn render_graph_page(
     } else {
         ""
     };
+    let mt_tag = if is_workspace {
+        "\n<script src=\"/assets/js/board-multithread.js\" defer></script>"
+    } else {
+        ""
+    };
     let board_swarm_tag = if mode.is_read_only() {
         ""
     } else {
         "\n<script src=\"/assets/js/board-swarm-preflight.js\" defer></script>\n<script src=\"/assets/js/board-swarm.js\" defer></script>"
     };
     let title = if is_workspace {
-        format!("Crank Board — {} (all threads)", ws.config.name)
+        format!("Active threads — {}", ws.config.name)
     } else {
         format!("Crank Board — {}", active_thread.slug)
     };
@@ -2418,7 +2383,7 @@ pub fn render_graph_page(
 <script type="application/json" id="cb-board-data">{payload_json}</script>
 <script src="/assets/js/board-layers.js" defer></script>
 <script src="/assets/js/board-overlays.js" defer></script>
-<script src="/assets/js/board.js" defer></script>{board_swarm_tag}"##,
+<script src="/assets/js/board.js" defer></script>{mt_tag}{board_swarm_tag}"##,
     );
 
     page_shell(ws, active_thread, "graph", &title, chrome, &body_inner)

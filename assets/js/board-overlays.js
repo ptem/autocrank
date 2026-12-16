@@ -131,7 +131,7 @@ window.__autocrankBoardOverlays = function (ctx) {
     if (!previewDrawer || !id || !DATA.nodes[id]) return;
     var url = previewUrlForNode(id, DATA.nodes[id]);
     if (!url) return;
-    if (previewLoadedId === id && previewCache[id]) return;
+    if (previewLoadedId === id && previewCache[id] && !previewDrawer.querySelector(".pm-inline-drawer")) return;
     if (previewCache[id]) {
       previewLoadedId = id;
       previewDrawer.innerHTML = previewCache[id];

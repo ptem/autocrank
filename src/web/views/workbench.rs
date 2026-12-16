@@ -888,7 +888,8 @@ fn render_center_pane(
     let slug = &ctx.slug;
     let cid = &ctx.cid;
     let raw_sha = sha256_bytes(ctx.doc.raw_text.as_bytes());
-    let rendered_body = render_markdown_in_workspace(&ctx.doc.body, ctx.ws, &ctx.td.slug);
+    let rendered_body =
+        crate::markdown::render_markdown_for_card(&ctx.doc.body, ctx.ws, &ctx.td.slug, ctx.cid_raw);
 
     let mut diags_html = String::new();
     if !ctx.eval.diagnostics.is_empty() {
@@ -2363,18 +2364,22 @@ fn render_upstream_cards(ctx: &ClaimPaneCtx<'_>) -> String {
                 dc.frontmatter.title.clone()
             };
             let unlink = ctx.unlink_form("deps", d, "upstream card", &disp_title);
+            if dep_t != ctx.td.slug
+                && let Some(cross_html) = super::premise_peek::render_cross_thread_premise_item(
+                    ctx.ws,
+                    ctx.ws_eval,
+                    dep_t,
+                    dep_c,
+                    &unlink,
+                )
+            {
+                upstream_html.push_str(&cross_html);
+                continue;
+            }
             let foot = if unlink.is_empty() {
                 String::new()
             } else {
                 format!(r#"<div class="premise-foot">{unlink}</div>"#)
-            };
-            let thread_prefix = if dep_t != ctx.td.slug {
-                format!(
-                    r#"<span class="rr-tag-prefix">{}/</span>"#,
-                    escape_html(dep_t)
-                )
-            } else {
-                String::new()
             };
             let ktag = dc
                 .frontmatter
@@ -2386,7 +2391,7 @@ fn render_upstream_cards(ctx: &ClaimPaneCtx<'_>) -> String {
             upstream_html.push_str(&format!(
                 r#"<div class="premise-item">
   <div class="link-row">
-    <a href="/t/{dt}/c/{dc}">{thread_prefix}{ktag}{title}</a>
+    <a href="/t/{dt}/c/{dc}">{ktag}{title}</a>
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{lbl}</span>
   </div>
   {foot}
@@ -3354,7 +3359,7 @@ pub fn render_claim_workbench(
     );
     let slug_esc = escape_html(&td.slug);
     let body_inner = format!(
-        r#"<div class="shell-3col" data-wb-thread="{slug_esc}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><main class="center-pane" id="wb-center">{center}</main><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div><script src="/assets/js/workbench.js" defer></script>"#,
+        r#"<div class="shell-3col" data-wb-thread="{slug_esc}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><main class="center-pane" id="wb-center">{center}</main><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div><script src="/assets/js/workbench.js" defer></script><script src="/assets/js/premise-peek.js" defer></script>"#,
         center = panes.center_html,
         right = panes.right_html,
     );

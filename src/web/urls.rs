@@ -27,6 +27,14 @@ pub(crate) fn thread_board_url(thread: &str) -> String {
     format!("/t/{thread}/graph")
 }
 
+pub(crate) fn active_threads_board_url() -> &'static str {
+    "/graph"
+}
+
+pub(crate) fn project_map_url() -> &'static str {
+    "/graph/map"
+}
+
 pub(crate) fn thread_ledger_url(thread: &str, anchor: Option<&str>) -> String {
     match anchor.filter(|a| !a.is_empty()) {
         Some(a) => format!("/t/{thread}/ledger#{a}"),

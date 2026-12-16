@@ -40,6 +40,10 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
     ("nav.js", include_str!("../../assets/js/nav.js")),
     ("workbench.js", include_str!("../../assets/js/workbench.js")),
     (
+        "premise-peek.js",
+        include_str!("../../assets/js/premise-peek.js"),
+    ),
+    (
         "swarm-strip.js",
         include_str!("../../assets/js/swarm-strip.js"),
     ),
@@ -53,6 +57,10 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
         include_str!("../../assets/js/board-overlays.js"),
     ),
     ("board.js", include_str!("../../assets/js/board.js")),
+    (
+        "board-multithread.js",
+        include_str!("../../assets/js/board-multithread.js"),
+    ),
     (
         "board-swarm-preflight.js",
         include_str!("../../assets/js/board-swarm-preflight.js"),

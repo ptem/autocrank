@@ -23,9 +23,10 @@ pub struct ExportStats {
 /// `file://.../index.html` and when hosted under any HTTP subpath (e.g. GitHub Pages).
 pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Result<ExportStats> {
     let ws = Workspace::load(root)?;
-    let Some((first_slug, active_thread)) = ws.threads.iter().next() else {
+    let Some(first_slug) = crate::workspace::default_landing_thread_slug(&ws) else {
         bail!("workspace has no threads to export");
     };
+    let active_thread = &ws.threads[&first_slug];
 
     fs::create_dir_all(out_dir)?;
     let mut stats = ExportStats::default();
@@ -138,6 +139,9 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         chrome.clone(),
     );
     write_page(out_dir, "graph", &ws_graph_html, &mut stats)?;
+    let pm_html =
+        crate::web::views::render_project_map_page(&ws, active_thread, &ws_eval, chrome.clone());
+    write_page(out_dir, "graph/map", &pm_html, &mut stats)?;
 
     let lib_index_html = render_library_page(
         &ws,

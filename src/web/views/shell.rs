@@ -203,37 +203,6 @@ fn render_swarm_strip(
     )
 }
 
-fn render_new_thread_popover(mode: AccessMode, csrf_token: &str) -> String {
-    if mode.is_read_only() {
-        return String::new();
-    }
-    format!(
-        r#"<details class="pop-wrap">
-  <summary class="btn" title="Create new thread">+</summary>
-  <div class="pop-menu">
-    <form method="post" action="/threads/new" class="form-stack" data-no-dirty="1">
-      <input type="hidden" name="csrf" value="{csrf}" />
-      <label>Thread title
-        <input type="text" name="title" placeholder="e.g. Sphere packing bounds" required />
-      </label>
-      <label>Verification mode
-        <select name="mode">
-          <option value="hybrid">hybrid (Python/Sage + optional Lean 4)</option>
-          <option value="informal">informal (computational + referee)</option>
-          <option value="formal">formal (Lean 4 required)</option>
-        </select>
-      </label>
-      <label>Research question (optional)
-        <input type="text" name="question" placeholder="Main question for this thread" />
-      </label>
-      <button type="submit" class="primary">Create thread</button>
-    </form>
-  </div>
-</details>"#,
-        csrf = escape_html(csrf_token)
-    )
-}
-
 pub fn page_shell(
     ws: &Workspace,
     active_thread: &ThreadData,
@@ -244,25 +213,10 @@ pub fn page_shell(
 ) -> String {
     let mode = chrome.mode;
     let csrf_token = chrome.csrf_token;
-    let thread_opts: String = ws
-        .threads
-        .iter()
-        .map(|(slug, td)| {
-            let sel = if slug == &active_thread.slug {
-                " selected"
-            } else {
-                ""
-            };
-            format!(
-                r#"<option value="{s}" data-mode="{m}"{sel}>{s} ({m})</option>"#,
-                s = escape_html(slug),
-                m = td.config.mode
-            )
-        })
-        .collect();
+    let thread_opts = super::thread_nav::render_grouped_thread_options(ws, &active_thread.slug);
 
     let slug_esc = escape_html(&active_thread.slug);
-    let new_thread_pop = render_new_thread_popover(mode, csrf_token);
+    let new_thread_pop = super::thread_nav::render_new_thread_popover(ws, mode, csrf_token);
     let sync_nav = if mode.is_read_only() {
         String::new()
     } else {
@@ -434,7 +388,7 @@ pub fn page_shell(
         {new_thread_pop}
         <nav class="nav" aria-label="Main navigation">
           <a href="/t/{slug_esc}" class="{wb_cls}"{wb_cur}>Workbench</a>
-          <a href="{board_href}" class="{gr_cls}"{gr_cur}>Board</a>
+          <a href="{board_href}" data-nav="board" class="{gr_cls}"{gr_cur}>Board</a>
           <a href="{ledger_href}" class="{led_cls}"{led_cur}>Conventions</a>
           <a href="{lib_href}" class="{lib_cls}"{lib_cur}>Library</a>
           <a href="{ms_href}" class="{ms_cls}"{ms_cur}>Manuscript</a>

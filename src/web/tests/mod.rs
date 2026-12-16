@@ -158,6 +158,10 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
     let json = "application/json";
     match pattern {
         "/threads/new" => (form, format!("csrf={csrf}&title=T&mode=hybrid")),
+        "/t/{thread}/settle" | "/t/{thread}/reopen" | "/t/{thread}/park" => {
+            (form, format!("csrf={csrf}"))
+        }
+        "/t/{thread}/exports" => (form, format!("csrf={csrf}&card=c1&action=add")),
         "/library/add-source"
         | "/library/{source}/edit"
         | "/library/{source}/excerpts/verify-all"

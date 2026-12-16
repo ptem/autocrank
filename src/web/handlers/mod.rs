@@ -8,5 +8,6 @@ pub(super) mod settings;
 pub(super) mod stats;
 pub(super) mod swarm;
 pub(super) mod sync;
+pub(super) mod threads;
 pub(super) mod workbench;
 pub(super) mod workbench_jobs;

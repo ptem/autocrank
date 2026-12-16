@@ -56,6 +56,48 @@ window.autocrankSyncLibraryThread = function () {
       if (window.htmx && typeof window.htmx.process === "function") window.htmx.process(ta);
     }
   });
+  if (typeof window.autocrankSyncBoardScope === "function") {
+    window.autocrankSyncBoardScope();
+  }
+};
+
+window.autocrankSyncBoardScope = function () {
+  if (!document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return;
+  var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
+  if (!sel || sel.options.length <= 1) return;
+  var p = location.pathname || "";
+  try {
+    if (p === "/graph/map" || p === "/graph/map/") {
+      localStorage.setItem("autocrank_board_scope", "map");
+    } else if (p === "/graph" || p === "/graph/") {
+      localStorage.setItem("autocrank_board_scope", "active");
+      localStorage.setItem("autocrank_board_active_qs", location.search || "");
+    } else if (/^\/t\/[^\/]+\/graph\/?$/.test(p)) {
+      localStorage.setItem("autocrank_board_scope", "this");
+    }
+  } catch (_) {}
+
+  var scope = "this";
+  var activeQs = "";
+  try {
+    scope = localStorage.getItem("autocrank_board_scope") || "this";
+    activeQs = localStorage.getItem("autocrank_board_active_qs") || "";
+  } catch (_) {}
+
+  var curThread = sel.value || "";
+  var boardLink = document.querySelector('header.topbar nav.nav a[data-nav="board"]');
+  if (!boardLink) return;
+  if (scope === "map") {
+    boardLink.setAttribute(
+      "href",
+      curThread ? "/graph/map?thread=" + encodeURIComponent(curThread) : "/graph/map"
+    );
+  } else if (scope === "active") {
+    var qs = activeQs && activeQs.charAt(0) === "?" ? activeQs : "";
+    boardLink.setAttribute("href", "/graph" + qs);
+  } else if (curThread) {
+    boardLink.setAttribute("href", "/t/" + encodeURIComponent(curThread) + "/graph");
+  }
 };
 
 window.autocrankSwitchThread = function (sel) {
@@ -92,6 +134,8 @@ window.autocrankSwitchThread = function (sel) {
     else if (activeTab === "ledger") dest = pref + "t/" + enc + "/ledger/index.html";
     else if (/\/notes(\/|$)/.test(p)) dest = pref + "t/" + enc + "/notes/index.html";
     else dest = pref + "t/" + enc + "/index.html";
+  } else if (p === "/graph/map" || p === "/graph/map/") {
+    dest = "/graph/map?thread=" + enc;
   } else if (activeTab === "graph" || p === "/graph" || /^\/t\/[^\/]+\/graph\/?$/.test(p)) {
     dest = "/t/" + enc + "/graph";
   } else if (activeTab === "ledger" || /^\/t\/[^\/]+\/ledger\/?$/.test(p)) {
@@ -126,12 +170,14 @@ document.addEventListener("DOMContentLoaded", function () {
     if (tm && tm[1]) {
       try { sessionStorage.setItem("autocrank_last_thread", decodeURIComponent(tm[1])); } catch (_) {}
     } else {
-      var qt = new URLSearchParams(location.search || "").get("t");
+      var spInit = new URLSearchParams(location.search || "");
+      var qt = spInit.get("t") || spInit.get("thread");
       if (qt) {
         try { sessionStorage.setItem("autocrank_last_thread", qt); } catch (_) {}
       }
       window.autocrankSyncLibraryThread();
     }
+    window.autocrankSyncBoardScope();
   }
 
   var cfg = window.__autocrankShellConfig || {};
