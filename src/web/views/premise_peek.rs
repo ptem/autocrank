@@ -1,4 +1,4 @@
-use super::shell::badge_class;
+use super::ui::badge_class;
 use crate::markdown::{escape_html, render_markdown_for_card};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, EpistemicState, ThreadStatus};

@@ -1,4 +1,5 @@
-use super::shell::{PageChrome, card_kind_code, page_shell};
+use super::shell::{PageChrome, page_shell};
+use super::ui::card_kind_code;
 use crate::graph::excerpt_status_glyph;
 use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::model::Convention;

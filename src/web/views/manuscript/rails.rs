@@ -7,7 +7,7 @@ use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, Lifecycle};
 use crate::web::state::AccessMode;
-use crate::web::views::shell::{card_kind_code, render_driver_options};
+use crate::web::views::ui::{card_kind_code, render_driver_options};
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 

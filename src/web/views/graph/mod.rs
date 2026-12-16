@@ -1,0 +1,501 @@
+mod drawer;
+mod modals;
+mod nodes;
+mod signoff;
+
+pub use drawer::{
+    render_card_preview_drawer, render_excerpt_preview_drawer, render_source_preview_drawer,
+};
+pub use signoff::{SignoffModalScope, render_signoff_modal_fragment};
+
+use super::shell::{AccessMode, PageChrome, page_shell};
+use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
+use crate::frontier::compute_card_ancestors;
+use crate::graph::GraphScope;
+use crate::markdown::escape_html;
+use crate::merkle::WorkspaceEvaluation;
+use crate::workspace::{ThreadData, Workspace};
+use nodes::BoardNodesRender;
+use std::collections::BTreeMap;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal board toolbar and canvas HUD renderer"
+)]
+fn render_board_toolbar_and_hud(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    is_workspace: bool,
+    ws_opts: &crate::graph::WorkspaceViewOpts,
+    mode: AccessMode,
+    layout: &crate::graph::DagLayout,
+    dead_ends_json: &[serde_json::Value],
+    has_cookable_cli: bool,
+    frontier_count_cookable: usize,
+    non_frontier_count_cookable: usize,
+    swarm_active_now: bool,
+) -> (String, String) {
+    let swarm_btn = if has_cookable_cli {
+        let (btn_cls, tb_mode, idle_lbl, title_txt) = if frontier_count_cookable > 0 {
+            (
+                r#" class="primary""#,
+                "frontier",
+                format!("Cook ({frontier_count_cookable})"),
+                "Cook frontier claims in parallel isolated git worktrees",
+            )
+        } else {
+            (
+                "",
+                "non-frontier",
+                format!("Cook ({non_frontier_count_cookable})"),
+                "Cook selected non-frontier claims in isolated git worktrees (upstream deps open)",
+            )
+        };
+        let (dis_attr, lbl) = if swarm_active_now {
+            (" disabled", "Cooking…".to_string())
+        } else {
+            ("", idle_lbl.clone())
+        };
+        format!(
+            r#"<button type="button" id="cb-swarm-btn"{btn_cls} data-toolbar-mode="{tb_mode}" data-idle-label="{idle}" title="{title_txt}"{dis}>{lbl}</button>"#,
+            idle = escape_html(&idle_lbl),
+            dis = dis_attr,
+            lbl = escape_html(&lbl),
+        )
+    } else {
+        String::new()
+    };
+
+    let signoff_btn = if layout.signoff_count > 0 && !mode.is_static_export() {
+        format!(
+            r#"<button type="button" id="cb-signoff-btn" class="btn-warn" title="Open human sign-off queue (V)"><span class="st-dot warn" aria-hidden="true"></span><span>Sign-off ({})</span></button>"#,
+            layout.signoff_count
+        )
+    } else {
+        String::new()
+    };
+    let toolbar_sep = if !signoff_btn.is_empty() || !swarm_btn.is_empty() {
+        r#"<div class="vsep" aria-hidden="true"></div>"#
+    } else {
+        ""
+    };
+    let extra_stats = if layout.signoff_count > 0 {
+        format!(" &middot; {} sign-off", layout.signoff_count)
+    } else {
+        String::new()
+    };
+    let ctx_title = if is_workspace {
+        format!(
+            r#"<span class="cb-toolbar-title">Active threads ({})</span>"#,
+            ws.threads.len()
+        )
+    } else {
+        let st_badge = match active_thread.config.status {
+            crate::model::ThreadStatus::Settled => {
+                r#" <span class="pm-st-ok mono small">&middot; settled</span>"#
+            }
+            crate::model::ThreadStatus::Parked => {
+                r#" <span class="muted mono small">&middot; parked</span>"#
+            }
+            crate::model::ThreadStatus::Active => "",
+        };
+        format!(
+            r#"<span class="cb-toolbar-title">{}{st_badge}</span>"#,
+            escape_html(&active_thread.slug)
+        )
+    };
+    let datalist_opts = super::project_map::render_board_datalist_opts(layout, dead_ends_json);
+    let toolbar_html = format!(
+        r#"  <div class="cb-toolbar">
+    <div class="cb-toolbar-left">
+      {ctx_title}
+      <span class="small muted tabular cb-stats">&middot; {cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
+    </div>
+    <div class="cb-toolbar-right">
+      <input type="search" id="cb-find" class="cb-find" list="cb-card-list" placeholder="Jump to card... (/)" aria-label="Jump to card" />
+      <datalist id="cb-card-list">{datalist_opts}</datalist>
+      {toolbar_sep}
+      {signoff_btn}
+      {swarm_btn}
+    </div>
+  </div>"#,
+        cc = layout.card_count,
+        ec = layout.edge_count,
+        bc = layout.blocker_count,
+        fc = layout.frontier_count,
+    );
+
+    let zoom = if is_workspace {
+        super::project_map::BoardZoomLevel::ActiveThreads
+    } else {
+        super::project_map::BoardZoomLevel::ThisThread
+    };
+    let scope_hud = super::project_map::render_board_scope_hud(
+        ws,
+        &active_thread.slug,
+        zoom,
+        is_workspace.then_some(ws_opts),
+        mode,
+    );
+    let src_hud_btn = if layout.source_count > 0 {
+        let lbl = if layout.suspect_source_count > 0 {
+            format!(
+                r#"<span class="hk">S</span>ources ({} &middot; {} susp)"#,
+                layout.source_count, layout.suspect_source_count
+            )
+        } else {
+            format!(
+                r#"<span class="hk">S</span>ources ({})"#,
+                layout.source_count
+            )
+        };
+        format!(
+            r#"<button type="button" id="cb-sources-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle Layer -1 library SRC excerpts (S, or hold Shift to peek)"><span class="hud-led" aria-hidden="true"></span><span>{lbl}</span></button>"#,
+        )
+    } else {
+        String::new()
+    };
+    let dead_hud_btn = if !dead_ends_json.is_empty() {
+        format!(
+            r#"<button type="button" id="cb-dead-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle pruned dead-end approaches (D)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">D</span>ead ends ({})</span></button>"#,
+            dead_ends_json.len(),
+        )
+    } else {
+        String::new()
+    };
+    let hud_html = format!(
+        r#"{scope_hud}
+    <div id="cb-canvas-hud" class="cb-canvas-hud" role="toolbar" aria-label="Canvas display controls">
+      <button type="button" id="cb-frontier-btn" class="cb-hud-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F, or hold Ctrl to peek)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">F</span>rontier ({fc})</span></button>
+      {src_hud_btn}
+      {dead_hud_btn}
+      <div class="vsep" style="height:14px" aria-hidden="true"></div>
+      <div class="cb-hud-zoom" role="group" aria-label="Zoom controls">
+        <button type="button" id="cb-zoom-out" title="Zoom out">&minus;</button>
+        <button type="button" id="cb-zoom-fit" title="Fit board to view (0)"><span id="cb-zoom-pct" class="mono">100%</span></button>
+        <button type="button" id="cb-zoom-in" title="Zoom in">+</button>
+      </div>
+    </div>"#,
+        fc = layout.frontier_count,
+    );
+
+    (toolbar_html, hud_html)
+}
+
+/// Optional live controls passed to the Crank Board in local-edit mode.
+pub struct GraphLiveControls<'a> {
+    pub drivers: &'a DriversFile,
+    pub active_referees: &'a BTreeMap<String, String>,
+    pub active_details: &'a BTreeMap<String, crate::web::state::ActiveJobInfo>,
+    pub swarm_snapshot: Option<&'a crate::swarm::SwarmRunSnapshot>,
+}
+
+/// Deterministic "Crank Board" layered topological DAG audit view (`/t/{thread}/graph` and `/graph`).
+pub fn render_graph_page(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+    live: Option<GraphLiveControls<'_>>,
+    chrome: PageChrome<'_>,
+) -> String {
+    render_graph_page_with_opts(
+        ws,
+        active_thread,
+        ws_eval,
+        scope,
+        &crate::graph::WorkspaceViewOpts::default(),
+        live,
+        chrome,
+    )
+}
+
+pub fn render_graph_page_with_opts(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+    ws_opts: &crate::graph::WorkspaceViewOpts,
+    live: Option<GraphLiveControls<'_>>,
+    chrome: PageChrome<'_>,
+) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
+    let layout = crate::graph::build_dag_layout_with_opts(ws, ws_eval, scope, ws_opts);
+    let slug_esc = escape_html(&active_thread.slug);
+    let is_workspace = matches!(scope, GraphScope::Workspace);
+    let live_ctx = if mode.is_read_only() { None } else { live };
+    let runnable = live_ctx
+        .as_ref()
+        .map(|ctx| runnable_drivers(ctx.drivers))
+        .unwrap_or_default();
+    let eff_settings = if !mode.is_static_export() {
+        Some(crate::settings::load_effective_settings(ws))
+    } else {
+        None
+    };
+    let default_ref_driver = eff_settings
+        .as_ref()
+        .and_then(|s| s.default_referee_driver.clone());
+    let active_refs = live_ctx.as_ref().map(|ctx| ctx.active_referees);
+    let active_details = live_ctx.as_ref().map(|ctx| ctx.active_details);
+    let show_full_slugs = eff_settings
+        .as_ref()
+        .is_some_and(|s| s.show_full_model_slugs);
+    let board_group_sources = eff_settings
+        .as_ref()
+        .map(|s| s.board_group_sources)
+        .unwrap_or(true);
+    let board_preview_default_open = !mode.is_static_export()
+        && eff_settings
+            .as_ref()
+            .map(|s| s.board_preview_default_open)
+            .unwrap_or(true);
+    let cli_dev_drivers: Vec<(&str, &DriverConfig)> = runnable
+        .iter()
+        .copied()
+        .filter(|(_, cfg)| matches!(cfg, DriverConfig::Cli { .. }))
+        .collect();
+
+    // Compute positive stage coordinate shift so Layer -1 sources & top cycle arcs never clip.
+    let mut all_min_x = layout.min_x;
+    let mut all_min_y = layout.min_y;
+    let mut all_max_x = layout.max_x;
+    let mut all_max_y = layout.max_y;
+    for n in &layout.nodes {
+        all_min_x = all_min_x.min(n.x);
+        all_min_y = all_min_y.min(n.y);
+        all_max_x = all_max_x.max(n.x + n.w);
+        all_max_y = all_max_y.max(n.y + n.h);
+    }
+    let shift_x = -all_min_x + 72.0;
+    let shift_y = -all_min_y + 92.0;
+    let stage_w = (all_max_x - all_min_x + 144.0).max(800.0);
+    let stage_h = (all_max_y - all_min_y + 184.0).max(460.0);
+
+    let (lanes_html, edges_svg) =
+        super::thread_nav::render_board_lanes_and_edges(&layout, shift_x, shift_y, mode);
+    let BoardNodesRender {
+        nodes_html,
+        mut meta_map,
+        mut frontier_claims,
+        mut non_frontier_claims,
+    } = nodes::render_board_nodes_and_meta(
+        ws,
+        active_thread,
+        ws_eval,
+        &layout,
+        shift_x,
+        shift_y,
+        is_workspace,
+        mode,
+        active_refs,
+        active_details,
+        show_full_slugs,
+    );
+    let card_ancestors = compute_card_ancestors(ws);
+    let dead_ends_json = nodes::collect_board_dead_ends(ws, ws_eval, scope, mode, &mut meta_map);
+
+    let empty_refs: BTreeMap<String, String> = BTreeMap::new();
+    let initial_ref_details: BTreeMap<String, serde_json::Value> = active_details
+        .map(|m| {
+            m.iter()
+                .map(|(k, info)| {
+                    (
+                        k.clone(),
+                        serde_json::json!({
+                            "job_id": info.job_id,
+                            "stage_code": info.stage_code,
+                            "label": crate::settings::format_model_label(&info.model_raw, show_full_slugs),
+                            "full_label": info.model_raw,
+                            "started_ms": info.started_ms,
+                        }),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let signoff_scope_url = if is_workspace {
+        "/signoff-modal".to_string()
+    } else {
+        format!("/t/{slug_esc}/signoff-modal")
+    };
+    let source_edges_json: Vec<serde_json::Value> = layout
+        .edges
+        .iter()
+        .filter(|e| e.is_source)
+        .map(|e| {
+            serde_json::json!({
+                "from": e.from,
+                "to": e.to,
+                "severity": e.severity.css_class(),
+                "isSuspect": e.is_suspect_source,
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "nodes": meta_map,
+        "deadEnds": dead_ends_json,
+        "sourceEdges": source_edges_json,
+        "shiftX": shift_x,
+        "shiftY": shift_y,
+        "liveRef": live_ctx.is_some(),
+        "staticExport": mode.is_static_export(),
+        "hasRunnableDriver": !runnable.is_empty(),
+        "hasCliDevDriver": !cli_dev_drivers.is_empty(),
+        "isWorkspace": is_workspace,
+        "activeThread": active_thread.slug,
+        "cardAncestors": card_ancestors,
+        "frontierCount": frontier_claims.len(),
+        "nonFrontierCount": non_frontier_claims.len(),
+        "showFullModelSlugs": show_full_slugs,
+        "boardGroupSources": board_group_sources,
+        "boardPreviewDefaultOpen": board_preview_default_open,
+        "activeReferees": active_refs.unwrap_or(&empty_refs),
+        "activeRefDetails": initial_ref_details,
+        "swarmRun": live_ctx.as_ref().and_then(|ctx| ctx.swarm_snapshot),
+        "csrf": if live_ctx.is_some() { csrf_token } else { "" },
+        "signoffScopeUrl": signoff_scope_url,
+        "cardBounds": {
+            "minX": layout.min_x + shift_x,
+            "minY": layout.min_y + shift_y,
+            "maxX": layout.max_x + shift_x,
+            "maxY": layout.max_y + shift_y + if is_workspace { 56.0 } else { 0.0 },
+        },
+        "allBounds": {
+            "minX": 72.0,
+            "minY": 92.0,
+            "maxX": stage_w - 72.0,
+            "maxY": stage_h - 92.0,
+        }
+    });
+    let payload_json = crate::web::state::json_for_script(&payload);
+
+    frontier_claims.sort_by(|(a, _), (b, _)| {
+        a.frontier_rank
+            .unwrap_or(usize::MAX)
+            .cmp(&b.frontier_rank.unwrap_or(usize::MAX))
+            .then_with(|| {
+                a.effective_priority
+                    .rank()
+                    .cmp(&b.effective_priority.rank())
+            })
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    non_frontier_claims.sort_by(|(a, _, _), (b, _, _)| {
+        a.effective_priority
+            .rank()
+            .cmp(&b.effective_priority.rank())
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+
+    let total_cookable = frontier_claims.len() + non_frontier_claims.len();
+    let has_cookable_cli = live_ctx.is_some() && !cli_dev_drivers.is_empty() && total_cookable > 0;
+    let swarm_active_now = live_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.swarm_snapshot)
+        .is_some_and(|s| s.active);
+    let (toolbar_html, hud_html) = render_board_toolbar_and_hud(
+        ws,
+        active_thread,
+        is_workspace,
+        ws_opts,
+        mode,
+        &layout,
+        &dead_ends_json,
+        has_cookable_cli,
+        frontier_claims.len(),
+        non_frontier_claims.len(),
+        swarm_active_now,
+    );
+
+    let swarm_modal_html = if has_cookable_cli {
+        modals::render_board_swarm_modal(
+            &frontier_claims,
+            &non_frontier_claims,
+            &cli_dev_drivers,
+            &runnable,
+            eff_settings.as_ref(),
+        )
+    } else {
+        String::new()
+    };
+    let footer_and_modals_html = modals::render_board_footer_and_modals(
+        live_ctx.is_some(),
+        mode,
+        &runnable,
+        default_ref_driver.as_deref(),
+        has_cookable_cli,
+        &swarm_modal_html,
+    );
+
+    let empty_hint = if layout.card_count == 0 {
+        r#"<div class="cb-empty">No active cards in this view yet. Add a card from the Workbench or CLI (<code>autocrank new-card</code>).</div>"#
+    } else {
+        ""
+    };
+    let mt_tag = if is_workspace {
+        "\n<script src=\"/assets/js/board-multithread.js\" defer></script>"
+    } else {
+        ""
+    };
+    let board_swarm_tag = if mode.is_read_only() {
+        ""
+    } else {
+        "\n<script src=\"/assets/js/board-swarm-preflight.js\" defer></script>\n<script src=\"/assets/js/board-swarm.js\" defer></script>"
+    };
+    let title = if is_workspace {
+        format!("Active threads — {}", ws.config.name)
+    } else {
+        format!("Crank Board — {}", active_thread.slug)
+    };
+    let title_esc = escape_html(&title);
+    let body_inner = format!(
+        r##"<main class="cb-shell">
+  <h1 class="sr-only">{title_esc}</h1>
+{toolbar_html}
+  <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0" data-show-dead="0">
+    {empty_hint}
+    <div id="cb-stage" class="cb-stage" style="width:{stage_w:.1}px;height:{stage_h:.1}px">
+      {lanes_html}
+      <svg class="cb-svg" width="{stage_w:.1}" height="{stage_h:.1}" viewBox="0 0 {stage_w:.1} {stage_h:.1}" aria-hidden="true">
+        <defs>
+          <marker id="cb-arr-blocker" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-blocker" />
+          </marker>
+          <marker id="cb-arr-clean" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-clean" />
+          </marker>
+          <marker id="cb-arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-warn" />
+          </marker>
+          <marker id="cb-arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-muted" />
+          </marker>
+        </defs>
+        <g id="cb-static-edges" transform="translate({shift_x:.1} {shift_y:.1})">
+          {edges_svg}
+        </g>
+        <g id="cb-stack-edges"></g>
+      </svg>
+      <div id="cb-src-frames" class="cb-src-frames"></div>
+      <div class="cb-nodes">{nodes_html}</div>
+      <div id="cb-dead-layer" class="cb-dead-layer"></div>
+    </div>
+    <div id="cb-dead-unattached" class="cb-dead-unattached" hidden></div>
+{hud_html}
+  </div>
+{footer_and_modals_html}
+</main>
+<script type="application/json" id="cb-board-data">{payload_json}</script>
+<script src="/assets/js/board-layers.js" defer></script>
+<script src="/assets/js/referee-modal.js" defer></script>
+<script src="/assets/js/board-overlays.js" defer></script>
+<script src="/assets/js/board.js" defer></script>{mt_tag}{board_swarm_tag}"##,
+    );
+
+    page_shell(ws, active_thread, "graph", &title, chrome, &body_inner)
+}

@@ -14,6 +14,7 @@ mod source_flags;
 mod stats;
 mod sync;
 mod thread_nav;
+mod ui;
 mod workbench;
 
 pub use graph::{
