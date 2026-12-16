@@ -40,6 +40,10 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
     ("nav.js", include_str!("../../assets/js/nav.js")),
     ("workbench.js", include_str!("../../assets/js/workbench.js")),
     (
+        "referee-modal.js",
+        include_str!("../../assets/js/referee-modal.js"),
+    ),
+    (
         "premise-peek.js",
         include_str!("../../assets/js/premise-peek.js"),
     ),

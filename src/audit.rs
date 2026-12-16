@@ -2811,7 +2811,11 @@ mod tests {
             git_sha: None,
             unanchored_quote: false,
             summary: String::new(),
+            notes: None,
             check_file_hashes: BTreeMap::new(),
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let mk_st = |sh: &str| DerivedClaimState {
             merkle_hash: "h".into(),

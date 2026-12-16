@@ -22,6 +22,9 @@ window.__autocrankBoardOverlays = function (ctx) {
   var refLogClose = ctx.refLogClose;
   var refLogPre = ctx.refLogPre;
   var refLogCancel = document.getElementById("cb-ref-log-cancel");
+  var inspRefReportsBtn = document.getElementById("cb-insp-ref-reports");
+  var refReportModal = document.getElementById("cb-ref-report-modal");
+  var refReportSeq = 0;
 
   var previewOpen = false;
   var previewH = 220;
@@ -623,6 +626,47 @@ window.__autocrankBoardOverlays = function (ctx) {
     });
   }
 
+  function syncRefReportsBtn(info) {
+    if (!inspRefReportsBtn) return;
+    var count = (info && info.kind === "card" && !DATA.staticExport) ? (info.refereeReportCount || 0) : 0;
+    inspRefReportsBtn.hidden = count <= 0;
+    if (count > 0) {
+      inspRefReportsBtn.textContent = count === 1 ? "Report" : ("Reports (" + count + ")");
+      inspRefReportsBtn.disabled = false;
+    }
+  }
+  if (inspRefReportsBtn) {
+    inspRefReportsBtn.addEventListener("click", function () {
+      var activeId = ctx.getFocusId();
+      var info = activeId ? DATA.nodes[activeId] : null;
+      if (!info || info.kind !== "card" || !refReportModal) return;
+      ctx.setPinnedId(activeId);
+      var mySeq = ++refReportSeq;
+      var origLabel = inspRefReportsBtn.textContent;
+      inspRefReportsBtn.disabled = true;
+      inspRefReportsBtn.textContent = "Loading\u2026";
+      var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/referee-report";
+      fetch(url, { cache: "no-store" })
+        .then(function (r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        })
+        .then(function (data) {
+          if (mySeq !== refReportSeq) return;
+          inspRefReportsBtn.disabled = false;
+          inspRefReportsBtn.textContent = origLabel;
+          if (typeof window.autocrankOpenRefereeReportModal === "function") {
+            window.autocrankOpenRefereeReportModal(refReportModal, data, null);
+          }
+        })
+        .catch(function () {
+          if (mySeq !== refReportSeq) return;
+          inspRefReportsBtn.disabled = false;
+          inspRefReportsBtn.textContent = origLabel;
+        });
+    });
+  }
+
   return {
     getPreviewOpen: function () { return previewOpen; },
     setPreviewOpenRaw: function (v) { previewOpen = !!v; },
@@ -630,10 +674,11 @@ window.__autocrankBoardOverlays = function (ctx) {
     getBottomTab: function () { return bottomTab; },
     setBottomTab: function (v) { bottomTab = v; },
     syncBottomDrawer: syncBottomDrawer,
+    syncRefReportsBtn: syncRefReportsBtn,
     loadPreviewForNode: loadPreviewForNode,
     renderEmptyPreview: renderEmptyPreview,
     isAnyModalOpen: function () {
-      return !!((signoffModal && signoffModal.open) || (refLogModal && refLogModal.open));
+      return !!((signoffModal && signoffModal.open) || (refLogModal && refLogModal.open) || (refReportModal && refReportModal.open));
     }
   };
 };

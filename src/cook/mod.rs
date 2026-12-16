@@ -3840,9 +3840,13 @@ mod tests {
             effort: None,
             recorded_at: Utc::now(),
             summary: "Prior gap".into(),
+            notes: None,
             git_sha: None,
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         });
         std::fs::create_dir_all(root.join(".evidence/t1")).unwrap();
         std::fs::write(

@@ -85,6 +85,7 @@ function setRightRailTab(tab, persist) {
   if (persist !== false) {
     try { sessionStorage.setItem("autocrank_rr_tab", tab); } catch (_) {}
   }
+  syncRefereeReportClamps();
 }
 
 function jumpToRefereeReport() {
@@ -109,6 +110,53 @@ function initRightRailTabs() {
   } catch (_) {}
   setRightRailTab(chosen, false);
 }
+
+function readRefereeReportData() {
+  var el = document.getElementById("wb-ref-report-data");
+  if (!el) return null;
+  try { return JSON.parse(el.textContent || "null"); } catch (_) { return null; }
+}
+
+function syncRefereeReportClamps() {
+  document.querySelectorAll(".rr-verdict-notes[data-ref-notes-clamp='1']").forEach(function (el) {
+    var clamped = el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 4;
+    el.classList.toggle("is-clamped", clamped);
+    if (clamped) el.title = "Click to open full referee report";
+    else el.removeAttribute("title");
+  });
+}
+
+document.addEventListener("click", function (ev) {
+  var t = ev.target;
+  if (!t || !t.closest) return;
+  var openBtn = t.closest("[data-ref-report-open]");
+  if (openBtn) {
+    ev.preventDefault();
+    var dlg = document.getElementById("wb-ref-report-modal");
+    var data = readRefereeReportData();
+    if (dlg && data && typeof window.autocrankOpenRefereeReportModal === "function") {
+      window.autocrankOpenRefereeReportModal(dlg, data, openBtn.getAttribute("data-ref-report-open") || "0");
+    }
+    return;
+  }
+  var copyBtn = t.closest("[data-ref-report-copy]");
+  if (copyBtn) {
+    ev.preventDefault();
+    var cData = readRefereeReportData();
+    if (cData && typeof window.autocrankFormatRefereeReportMarkdown === "function" && typeof window.autocrankCopyWithFeedback === "function") {
+      window.autocrankCopyWithFeedback(copyBtn, window.autocrankFormatRefereeReportMarkdown(cData, copyBtn.getAttribute("data-ref-report-copy") || "0"), "Copied");
+    }
+    return;
+  }
+  var clampedNotes = t.closest(".rr-verdict-notes.is-clamped");
+  if (clampedNotes && !t.closest("a")) {
+    var cDlg = document.getElementById("wb-ref-report-modal");
+    var rData = readRefereeReportData();
+    if (cDlg && rData && typeof window.autocrankOpenRefereeReportModal === "function") {
+      window.autocrankOpenRefereeReportModal(cDlg, rData, clampedNotes.getAttribute("data-ref-report-idx") || "0");
+    }
+  }
+});
 
 function syncWorkbenchFidelityForm() {
   var modeEl = document.getElementById("wb-fid-mode");

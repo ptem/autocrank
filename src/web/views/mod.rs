@@ -7,6 +7,7 @@ pub mod manuscript;
 mod notes;
 mod premise_peek;
 mod project_map;
+pub(crate) mod referee_report;
 mod settings;
 mod shell;
 mod source_flags;

@@ -3465,3 +3465,107 @@ async fn job_cancel_endpoint_cancels_running_referee_and_enforces_states() {
         "job log should conclude with [done] cancelled: {lines:?}"
     );
 }
+
+#[tokio::test]
+async fn workbench_referee_report_renders_markdown_subchecks_and_modal_safely() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Rich Report Claim", CardKind::Claim).unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let eval = crate::merkle::evaluate_workspace(&ws);
+    let cur_hash = eval.card("t1", "c1").unwrap().merkle_hash.clone();
+    let rec = crate::model::RefereeRecord {
+        verdict: crate::model::RefereeVerdict::Gap,
+        claim_hash: cur_hash.clone(),
+        reviewer: "claude-opus".into(),
+        driver: Some("claude".into()),
+        model: Some("claude-opus".into()),
+        model_family: Some("anthropic".into()),
+        effort: Some("high".into()),
+        notes: "**Step 2 gap:** Need $\\lambda_1 > 0$ and <script>alert(1)</script>.\n\n- Check boundary $n=1$.".into(),
+        recorded_at: chrono::Utc::now(),
+        check_file_hashes: std::collections::BTreeMap::new(),
+        unanchored_quote: false,
+        proof_audit: Some(crate::model::SubcheckStatus::Fail),
+        check_audit: Some(crate::model::SubcheckStatus::Pass),
+        excerpt_coverage: Some(crate::model::SubcheckStatus::Na),
+    };
+    let hist_cur = crate::model::RefereeHistoryEntry::from_record(&rec, None, None);
+    assert!(
+        hist_cur
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.contains("Check boundary")),
+        "new history entries must retain full notes text"
+    );
+    let legacy_prior = crate::model::RefereeHistoryEntry {
+        claim_hash: "0000000legacy".into(),
+        statement_hash: None,
+        verdict: crate::model::RefereeVerdict::Fail,
+        reviewer: "codex".into(),
+        driver: Some("codex".into()),
+        model: Some("gpt-5".into()),
+        model_family: Some("openai".into()),
+        effort: Some("high".into()),
+        recorded_at: rec.recorded_at - chrono::Duration::hours(2),
+        summary: "Legacy summary-only finding on prior revision.".into(),
+        notes: None,
+        git_sha: None,
+        check_file_hashes: std::collections::BTreeMap::new(),
+        unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
+    };
+    let ev = crate::model::EvidenceFile {
+        referee: Some(rec),
+        referee_history: vec![legacy_prior, hist_cur],
+        ..Default::default()
+    };
+    let ev_dir = root.join(".evidence/t1");
+    std::fs::create_dir_all(&ev_dir).unwrap();
+    std::fs::write(
+        ev_dir.join("c1.json"),
+        serde_json::to_string_pretty(&ev).unwrap(),
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let html = app.get_ok("/t/t1/c/c1").await;
+    assert!(html.contains(r#"class="rr-verdict-notes md-rendered""#));
+    assert!(html.contains("<strong>Step 2 gap:</strong>"));
+    assert!(html.contains("<li>Check boundary"));
+    assert!(html.contains("PROOF <strong>FAIL</strong>"));
+    assert!(html.contains("CHECK <strong>PASS</strong>"));
+    assert!(html.contains(r#"id="wb-ref-report-modal""#));
+    assert!(html.contains(r#"id="wb-ref-report-data""#));
+    assert!(html.contains(r#"data-ref-report-open="0""#));
+    assert!(html.contains(r#"data-ref-report-open="history""#));
+    assert!(!html.contains("<script>alert(1)</script>"));
+
+    // Board renders Reports button, report modal, and refereeReportCount metadata.
+    let board_html = app.get_ok("/t/t1/graph").await;
+    assert!(board_html.contains(r#"id="cb-insp-ref-reports""#));
+    assert!(board_html.contains(r#"id="cb-ref-report-modal""#));
+    assert!(board_html.contains(r#""refereeReportCount":2"#));
+
+    // GET /t/{thread}/c/{claim}/referee-report works in both LocalEdit and ReadOnly modes.
+    for test_app in [&app, &TestApp::read_only(root)] {
+        let rep_body = test_app.get_ok("/t/t1/c/c1/referee-report").await;
+        let rep: serde_json::Value = serde_json::from_str(&rep_body).unwrap();
+        assert_eq!(rep["passes"].as_array().unwrap().len(), 1);
+        let hist = rep["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0]["summary_only"], false);
+        assert_eq!(hist[0]["is_current_hash"], true);
+        assert_eq!(hist[1]["summary_only"], true);
+        assert_eq!(hist[1]["is_current_hash"], false);
+        assert!(
+            hist[1]["notes_md"]
+                .as_str()
+                .unwrap()
+                .contains("Legacy summary-only finding")
+        );
+    }
+}

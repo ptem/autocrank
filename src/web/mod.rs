@@ -62,7 +62,9 @@ async fn security_headers_middleware(
 /// Single-source table of every LocalEdit-only route mounted by `build_router`.
 /// Drives both the live Axum router and the automated ReadOnly / CSRF security sweeps in `tests`.
 fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
-    use handlers::{jobs, ledger, library, notes, threads, workbench, workbench_jobs};
+    use handlers::{
+        jobs, ledger, library, library_erratum, notes, threads, workbench, workbench_jobs,
+    };
 
     let mut routes = vec![
         (
@@ -443,7 +445,7 @@ fn local_edit_route_specs() -> Vec<(&'static str, Method)> {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    use handlers::{ledger, library, manuscript, notes, routes, threads, workbench};
+    use handlers::{jobs, ledger, library, manuscript, notes, routes, threads, workbench};
 
     let read_routes = Router::new()
         .route("/", get(workbench::index_redirect))
@@ -475,6 +477,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/t/{thread}/c/{claim}/preview-drawer",
             get(workbench::card_preview_drawer_handler),
+        )
+        .route(
+            "/t/{thread}/c/{claim}/referee-report",
+            get(jobs::claim_referee_report_handler),
         )
         .route(
             "/t/{thread}/c/{claim}/diff",

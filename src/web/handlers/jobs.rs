@@ -1,9 +1,12 @@
-use crate::web::http::{json_error, verify_mutation_json};
+use crate::merkle::evaluate_workspace;
+use crate::web::http::{json_error, load_ws_api, require_thread, verify_mutation_json};
 use crate::web::state::{AppState, JobCancelOutcome, cancel_job, lock_jobs};
+use crate::web::views::referee_report::build_referee_report_payload;
+use crate::workspace::is_valid_slug;
 use axum::{
     Json,
     extract::{Path as AxPath, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -118,4 +121,48 @@ pub async fn cancel_job_handler(
         }
         JobCancelOutcome::NotFound => json_error(StatusCode::NOT_FOUND, "Job not found"),
     }
+}
+
+/// Read-only-safe JSON endpoint returning current referee passes and chronological audit history
+/// for a card (used by the Board inspector Reports modal).
+pub async fn claim_referee_report_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+) -> Response {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid thread or claim slug");
+    }
+    let ws = match load_ws_api(&state) {
+        Ok(w) => w,
+        Err(resp) => return resp,
+    };
+    let td = match require_thread(&ws, &thread) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    if !td.claims.contains_key(&claim) {
+        return json_error(StatusCode::NOT_FOUND, "Claim not found");
+    }
+    let ws_eval = evaluate_workspace(&ws);
+    let body = match build_referee_report_payload(td, &ws_eval, &claim) {
+        Some(payload) => serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
+        None => serde_json::json!({
+            "card_title": td.claims[&claim].frontmatter.title,
+            "card_ref": format!("{thread}/{claim}"),
+            "governing_heading": "No referee reports yet",
+            "governing_tone": "muted",
+            "outdated_note": null,
+            "passes": [],
+            "history": [],
+        })
+        .to_string(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }

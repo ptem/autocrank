@@ -2143,93 +2143,27 @@ fn render_referee_and_signoff_section(ctx: &ClaimPaneCtx<'_>, fid_prompt_url: &s
         };
         ref_html.push_str(&format!(r#"<div class="small muted">{msg}</div>"#));
         if let Some(r) = ctx.ref_rec() {
-            ref_html.push_str(&format!(
-                r#"<details class="rr-subform">
-  <summary class="small muted">Prior claim referee record ({v}, historical)</summary>
-  <div class="rr-verdict-notes">{notes}</div>
-</details>"#,
-                v = r.verdict,
-                notes = escape_html(&r.notes),
-            ));
+            ref_html.push_str(&super::referee_report::render_historical_referee_record(r));
         }
     } else if let Some(r) = ctx.ref_rec() {
-        if ctx.st.referee_stale {
-            let short_ref_hash: String = r.claim_hash.chars().take(7).collect();
-            ref_html.push_str(&format!(
-                r#"<div class="rr-blocker-line">Outdated: bound to <code>{}</code>, current hash is <code>{}</code>.</div>"#,
-                escape_html(&short_ref_hash),
-                escape_html(&ctx.st.short_hash)
-            ));
-        }
-        let v_cls = match r.verdict {
-            RefereeVerdict::Pass => "success",
-            RefereeVerdict::Gap | RefereeVerdict::Abstain => "warning",
-            RefereeVerdict::Fail => "error",
-        };
-        let passes = ctx.ev.map(|e| e.all_referee_passes()).unwrap_or_default();
-        let verdict_heading = if r.is_precheck() {
-            if ctx.st.referee_gap_waived {
-                "Pre-check blocked (waived)".to_string()
-            } else {
-                "Pre-check blocked".to_string()
-            }
-        } else if ctx.st.referee_gap_waived {
-            format!("Verdict: {} (waived)", r.verdict)
-        } else if passes.len() > 1 {
-            format!("Governing: {} ({} passes)", r.verdict, passes.len())
-        } else {
-            format!("Verdict: {}", r.verdict)
-        };
-        if passes.len() > 1 {
-            ref_html.push_str(&format!(
-                r#"<div class="rr-verdict-head">
-  <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>{verdict_heading}</span>
-  <span class="small muted">strictest wins</span>
-</div>"#
-            ));
-            for (idx, p) in passes.iter().enumerate() {
-                let p_cls = match p.verdict {
-                    RefereeVerdict::Pass => "success",
-                    RefereeVerdict::Gap | RefereeVerdict::Abstain => "warning",
-                    RefereeVerdict::Fail => "error",
-                };
-                let unanch = if p.unanchored_quote {
-                    r#" &middot; <span class="rr-status-inline warning" title="Referee finding lacked a verified line anchor and verbatim quote from the blind packet">unanchored quote</span>"#
-                } else {
-                    ""
-                };
-                ref_html.push_str(&format!(
-                    r#"<div class="rr-subform">
-  <div class="rr-verdict-head">
-    <span class="rr-status-inline {p_cls}"><span class="rr-dot {p_cls}"></span>Pass #{n}: {v}</span>
-    <span class="small muted">{meta}{unanch}</span>
-  </div>
-  <div class="rr-verdict-notes">{notes}</div>
-</div>"#,
-                    n = idx + 1,
-                    v = p.verdict,
-                    meta = escape_html(&p.meta_summary()),
-                    notes = escape_html(&p.notes),
-                ));
-            }
-        } else {
-            let unanch = if r.unanchored_quote {
-                r#" &middot; <span class="rr-status-inline warning" title="Referee finding lacked a verified line anchor and verbatim quote from the blind packet">unanchored quote</span>"#
-            } else {
-                ""
-            };
-            ref_html.push_str(&format!(
-                r#"<div class="rr-verdict-head">
-  <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>{verdict_heading}</span>
-  <span class="small muted">{}{unanch}</span>
-</div>
-<div class="rr-verdict-notes">{}</div>"#,
-                escape_html(&r.meta_summary()),
-                escape_html(&r.notes)
-            ));
-        }
+        ref_html.push_str(&super::referee_report::render_claim_referee_reports(
+            ctx.td,
+            ctx.ws_eval,
+            ctx.cid_raw,
+            r,
+            ctx.st,
+        ));
     } else {
         ref_html.push_str(r#"<div class="small muted">No referee record yet.</div>"#);
+        if let Some(payload) =
+            super::referee_report::build_referee_report_payload(ctx.td, ctx.ws_eval, ctx.cid_raw)
+        {
+            let json = crate::web::state::json_for_script(&payload);
+            ref_html.push_str(&format!(
+                r#"<script type="application/json" id="wb-ref-report-data">{json}</script>{}"#,
+                super::referee_report::render_referee_report_modal_shell("wb-ref-report"),
+            ));
+        }
     }
 
     if ctx.doc.frontmatter.kind == CardKind::Claim
@@ -2277,8 +2211,13 @@ fn render_referee_and_signoff_section(ctx: &ClaimPaneCtx<'_>, fid_prompt_url: &s
                 }
                 FamilyCoverage::None => String::new(),
             };
+            let hist_btn = if e.referee_history.iter().any(|h| !h.is_precheck()) {
+                r#" &middot; <button type="button" class="rr-link-btn" data-ref-report-open="history">View history</button>"#
+            } else {
+                ""
+            };
             ref_html.push_str(&format!(
-                r#"<div class="rr-subform small muted">Audit history: {attempts_lbl}{rej_suffix}{fam_html}</div>"#
+                r#"<div class="rr-subform small muted">Audit history: {attempts_lbl}{rej_suffix}{fam_html}{hist_btn}</div>"#
             ));
         }
     }
@@ -3338,7 +3277,7 @@ pub fn render_claim_workbench(
     );
     let slug_esc = escape_html(&td.slug);
     let body_inner = format!(
-        r#"<div class="shell-3col" data-wb-thread="{slug_esc}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><main class="center-pane" id="wb-center">{center}</main><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div><script src="/assets/js/workbench.js" defer></script><script src="/assets/js/premise-peek.js" defer></script>"#,
+        r#"<div class="shell-3col" data-wb-thread="{slug_esc}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><main class="center-pane" id="wb-center">{center}</main><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div><script src="/assets/js/referee-modal.js" defer></script><script src="/assets/js/workbench.js" defer></script><script src="/assets/js/premise-peek.js" defer></script>"#,
         center = panes.center_html,
         right = panes.right_html,
     );

@@ -1010,6 +1010,10 @@ pub struct RefereeHistoryEntry {
     pub recorded_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+    /// Full referee report text retained across revisions (absent on legacy receipts written
+    /// before full-history retention; UI falls back cleanly to `summary`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_sha: Option<String>,
     /// SHA-256 of each bound check script at the moment this blind referee pass ran.
@@ -1017,6 +1021,12 @@ pub struct RefereeHistoryEntry {
     pub check_file_hashes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unanchored_quote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_audit: Option<SubcheckStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_audit: Option<SubcheckStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt_coverage: Option<SubcheckStatus>,
 }
 
 impl RefereeHistoryEntry {
@@ -1032,6 +1042,14 @@ impl RefereeHistoryEntry {
         let summary = rec
             .lead_finding(300)
             .unwrap_or_else(|| truncate_finding_text(rec.notes.trim(), 300));
+        let notes = {
+            let trimmed = rec.notes.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         Self {
             claim_hash: rec.claim_hash.clone(),
             statement_hash,
@@ -1043,10 +1061,30 @@ impl RefereeHistoryEntry {
             effort: rec.effort.clone(),
             recorded_at: rec.recorded_at,
             summary,
+            notes,
             git_sha,
             check_file_hashes: rec.check_file_hashes.clone(),
             unanchored_quote: rec.unanchored_quote,
+            proof_audit: rec.proof_audit,
+            check_audit: rec.check_audit,
+            excerpt_coverage: rec.excerpt_coverage,
         }
+    }
+
+    pub fn meta_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref d) = self.driver {
+            parts.push(format!("driver:{d}"));
+        } else if !self.reviewer.is_empty() {
+            parts.push(self.reviewer.clone());
+        }
+        if let Some(ref m) = self.model {
+            parts.push(m.clone());
+        }
+        if let Some(ref e) = self.effort {
+            parts.push(format!("effort={e}"));
+        }
+        parts.join(" · ")
     }
 
     pub fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
@@ -1062,8 +1100,12 @@ impl RefereeHistoryEntry {
             .then_with(|| self.statement_hash.cmp(&other.statement_hash))
             .then_with(|| self.git_sha.cmp(&other.git_sha))
             .then_with(|| self.summary.cmp(&other.summary))
+            .then_with(|| self.notes.cmp(&other.notes))
             .then_with(|| self.check_file_hashes.cmp(&other.check_file_hashes))
             .then_with(|| self.unanchored_quote.cmp(&other.unanchored_quote))
+            .then_with(|| self.proof_audit.cmp(&other.proof_audit))
+            .then_with(|| self.check_audit.cmp(&other.check_audit))
+            .then_with(|| self.excerpt_coverage.cmp(&other.excerpt_coverage))
     }
 }
 

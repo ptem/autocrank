@@ -276,6 +276,7 @@
       }
     }
 
+    if (overlays && overlays.syncRefReportsBtn) overlays.syncRefReportsBtn(info);
     if (!inspRefWrap || !DATA.liveRef) return;
     if (!info || !info.canReferee || !info.cardKey || (signoffPrimary && !jid && !swCard)) {
       inspRefWrap.hidden = true;

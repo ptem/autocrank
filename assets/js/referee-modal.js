@@ -1,0 +1,191 @@
+(function () {
+  function escHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function renderSubchecksHtml(subs) {
+    if (!subs || !subs.length) return "";
+    return '<div class="rr-subchecks">' + subs.map(function (s) {
+      return '<span class="rr-subcheck tone-' + escHtml(s.tone) + '">'
+        + escHtml(s.label) + " <strong>" + escHtml(s.status) + "</strong></span>";
+    }).join("") + "</div>";
+  }
+
+  function renderMathInside(el) {
+    if (!el) return;
+    if (typeof window.renderAutocrankMath === "function") {
+      window.renderAutocrankMath(el);
+    } else if (typeof window.renderMathInElement === "function") {
+      try {
+        window.renderMathInElement(el, {
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "$", right: "$", display: false }
+          ],
+          throwOnError: false
+        });
+      } catch (_) {}
+    }
+  }
+
+  function copyWithFeedback(btn, text, doneLabel) {
+    if (!text) return;
+    var orig = btn ? btn.textContent : "";
+    var finish = function () {
+      if (!btn) return;
+      btn.textContent = doneLabel || "Copied";
+      setTimeout(function () { btn.textContent = orig; }, 1200);
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(finish).catch(function () {});
+    }
+  }
+
+  function formatReportMarkdown(data, target) {
+    if (!data) return "";
+    if (target === "history") {
+      var hist = Array.isArray(data.history) ? data.history : [];
+      return hist.map(function (h) {
+        var rev = h.is_current_hash ? "current hash " + h.short_hash : "prior hash " + h.short_hash;
+        var head = "## Audit #" + h.index + ": " + h.verdict + " (" + rev + (h.meta ? " · " + h.meta : "") + ")";
+        var subs = (h.subchecks || []).map(function (s) { return s.label + "=" + s.status; }).join(", ");
+        var body = h.notes_md || "(no notes recorded)";
+        return head + (h.recorded_at ? "\nRecorded: " + h.recorded_at : "")
+          + (subs ? "\nSub-checks: " + subs : "") + "\n\n" + body;
+      }).join("\n\n---\n\n");
+    }
+    var passes = Array.isArray(data.passes) ? data.passes : [];
+    var list = target === "all" ? passes : [passes[parseInt(target, 10) || 0]].filter(Boolean);
+    return list.map(function (p) {
+      var head = "## Pass #" + p.index + ": " + p.verdict + (p.meta ? " (" + p.meta + ")" : "");
+      var subs = (p.subchecks || []).map(function (s) { return s.label + "=" + s.status; }).join(", ");
+      return head + (subs ? "\nSub-checks: " + subs : "") + "\n\n" + (p.notes_md || "");
+    }).join("\n\n---\n\n");
+  }
+
+  function renderPassBlock(p) {
+    var unanch = p.unanchored_quote ? ' &middot; <span class="rr-status-inline warning">unanchored quote</span>' : "";
+    return '<section class="wb-ref-pass-block">'
+      + '<div class="wb-ref-pass-head">'
+      + '<span class="rr-status-inline ' + escHtml(p.tone) + '"><span class="rr-dot ' + escHtml(p.tone) + '"></span>Pass #' + p.index + ": " + escHtml(p.verdict) + "</span>"
+      + '<span class="small muted">' + escHtml(p.meta) + (p.recorded_at ? " &middot; " + escHtml(p.recorded_at) : "") + unanch + "</span>"
+      + "</div>"
+      + renderSubchecksHtml(p.subchecks)
+      + '<div class="wb-ref-pass-notes md-rendered">' + (p.notes_html || '<p class="muted">No notes recorded.</p>') + "</div>"
+      + "</section>";
+  }
+
+  function renderHistoryBlock(h) {
+    var revCls = h.is_current_hash ? "wb-ref-rev-tag is-cur" : "wb-ref-rev-tag";
+    var revLbl = (h.is_current_hash ? "current " : "prior ") + escHtml(h.short_hash);
+    var unanch = h.unanchored_quote ? ' &middot; <span class="rr-status-inline warning">unanchored quote</span>' : "";
+    var sumHint = h.summary_only
+      ? '<div class="small muted wb-ref-summary-hint">Summary only (recorded before full-text audit history retention).</div>'
+      : "";
+    return '<section class="wb-ref-pass-block">'
+      + '<div class="wb-ref-pass-head">'
+      + '<span class="wb-ref-pass-left">'
+      + '<span class="rr-status-inline ' + escHtml(h.tone) + '"><span class="rr-dot ' + escHtml(h.tone) + '"></span>Audit #' + h.index + ": " + escHtml(h.verdict) + "</span>"
+      + '<code class="' + revCls + '">' + revLbl + "</code>"
+      + "</span>"
+      + '<span class="small muted">' + escHtml(h.meta) + (h.recorded_at ? " &middot; " + escHtml(h.recorded_at) : "") + unanch + "</span>"
+      + "</div>"
+      + renderSubchecksHtml(h.subchecks)
+      + sumHint
+      + '<div class="wb-ref-pass-notes md-rendered">' + (h.notes_html || '<p class="muted">No notes recorded.</p>') + "</div>"
+      + "</section>";
+  }
+
+  function openRefereeReportModal(dlg, data, initialTarget) {
+    if (!dlg || !data) return;
+    var titleEl = dlg.querySelector("h2");
+    var subEl = dlg.querySelector(".wb-ref-modal-head-main .small");
+    var tabsEl = dlg.querySelector("[data-ref-modal-tabs]");
+    var bodyEl = dlg.querySelector("[data-ref-modal-body]");
+    var copyBtn = dlg.querySelector("[data-ref-modal-copy]");
+    var closeBtn = dlg.querySelector("[data-ref-modal-close]");
+    var passes = Array.isArray(data.passes) ? data.passes : [];
+    var history = Array.isArray(data.history) ? data.history : [];
+
+    if (titleEl) titleEl.textContent = "Referee report \u00b7 " + (data.card_title || data.card_ref || "");
+    if (subEl) subEl.textContent = (data.governing_heading || "") + (data.outdated_note ? " \u00b7 " + data.outdated_note : "");
+
+    var defaultTab = passes.length > 1 ? "all" : (passes.length === 1 ? "0" : "history");
+    var activeTarget = initialTarget || defaultTab;
+    if (activeTarget === "history" && !history.length) activeTarget = defaultTab;
+    if (activeTarget === "all" && passes.length <= 1) activeTarget = defaultTab;
+
+    function renderTab(sel) {
+      activeTarget = sel;
+      if (tabsEl) {
+        tabsEl.querySelectorAll(".wb-ref-modal-tab").forEach(function (b) {
+          b.classList.toggle("active", b.getAttribute("data-pass-sel") === sel);
+        });
+      }
+      var html;
+      if (sel === "history") {
+        html = history.length
+          ? history.map(renderHistoryBlock).join("")
+          : '<div class="small muted">No audit history entries recorded.</div>';
+      } else {
+        var list = sel === "all" ? passes : [passes[parseInt(sel, 10) || 0]].filter(Boolean);
+        html = list.length
+          ? list.map(renderPassBlock).join("")
+          : '<div class="small muted">No current referee pass recorded.</div>';
+      }
+      if (bodyEl) {
+        bodyEl.innerHTML = html;
+        renderMathInside(bodyEl);
+        bodyEl.scrollTop = 0;
+      }
+    }
+
+    if (tabsEl) {
+      var tabBtns = [];
+      if (passes.length > 1) {
+        tabBtns.push('<button type="button" class="wb-ref-modal-tab" data-pass-sel="all">All current (' + passes.length + ")</button>");
+        passes.forEach(function (p, i) {
+          tabBtns.push('<button type="button" class="wb-ref-modal-tab" data-pass-sel="' + i + '">Pass #' + p.index + " (" + escHtml(p.verdict) + ")</button>");
+        });
+      } else if (passes.length === 1 && history.length > 0) {
+        tabBtns.push('<button type="button" class="wb-ref-modal-tab" data-pass-sel="0">Current (' + escHtml(passes[0].verdict) + ")</button>");
+      }
+      if (history.length > 0) {
+        tabBtns.push('<button type="button" class="wb-ref-modal-tab" data-pass-sel="history">Audit history (' + history.length + ")</button>");
+      }
+      if (tabBtns.length > 1) {
+        tabsEl.hidden = false;
+        tabsEl.innerHTML = tabBtns.join("");
+        tabsEl.querySelectorAll(".wb-ref-modal-tab").forEach(function (b) {
+          b.addEventListener("click", function () { renderTab(b.getAttribute("data-pass-sel") || defaultTab); });
+        });
+      } else {
+        tabsEl.hidden = true;
+        tabsEl.innerHTML = "";
+      }
+    }
+    if (copyBtn) {
+      copyBtn.onclick = function () {
+        copyWithFeedback(copyBtn, formatReportMarkdown(data, activeTarget), "Copied");
+      };
+    }
+    if (closeBtn) {
+      closeBtn.onclick = function () { if (dlg.open) dlg.close(); };
+    }
+    if (!dlg.__autocrankBackdropBound) {
+      dlg.__autocrankBackdropBound = true;
+      dlg.addEventListener("click", function (ev) {
+        if (ev.target === dlg && dlg.open) dlg.close();
+      });
+    }
+    renderTab(activeTarget);
+    if (!dlg.open && typeof dlg.showModal === "function") dlg.showModal();
+  }
+
+  window.autocrankFormatRefereeReportMarkdown = formatReportMarkdown;
+  window.autocrankCopyWithFeedback = copyWithFeedback;
+  window.autocrankOpenRefereeReportModal = openRefereeReportModal;
+})();

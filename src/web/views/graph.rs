@@ -1074,6 +1074,7 @@ struct BoardNodeMeta<'a> {
     upstream: Vec<String>,
     downstream: Vec<String>,
     blast_cards: usize,
+    referee_report_count: usize,
 }
 
 struct BoardNodesRender<'a> {
@@ -1150,6 +1151,15 @@ fn render_board_nodes_and_meta<'a>(
         } else {
             n.href.clone()
         };
+        let referee_report_count = if n.node_kind == "card" {
+            ws.threads
+                .get(&n.thread)
+                .and_then(|td| td.evidence.get(&n.slug))
+                .map(|ev| super::referee_report::count_card_referee_reports(Some(ev)))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let meta = BoardNodeMeta {
             kind: &n.node_kind,
             card_kind: n.card_kind.map(|k| k.label()),
@@ -1203,6 +1213,7 @@ fn render_board_nodes_and_meta<'a>(
             upstream: up,
             downstream: down,
             blast_cards: down_cards,
+            referee_report_count,
         };
         meta_map.insert(
             n.id.clone(),
@@ -1840,6 +1851,16 @@ fn render_board_footer_and_modals(
     <div id="cb-modal-body" class="cb-modal-body"></div>
   </dialog>"#
     };
+    let ref_reports_btn_html = if mode.is_static_export() {
+        ""
+    } else {
+        r#"<button type="button" id="cb-insp-ref-reports" hidden>Reports</button>"#
+    };
+    let ref_report_modal_html = if mode.is_static_export() {
+        String::new()
+    } else {
+        super::referee_report::render_referee_report_modal_shell("cb-ref-report")
+    };
     let ref_log_modal_html = if has_live {
         r##"<dialog id="cb-ref-log-modal" class="cb-modal cb-ref-log-modal" aria-labelledby="cb-ref-log-title">
     <div class="cb-modal-head">
@@ -1893,6 +1914,7 @@ fn render_board_footer_and_modals(
           </div>
         </div>
         <div class="cb-insp-actions">
+          {ref_reports_btn_html}
           {ref_action_html}
           {insp_cook_btn_html}
           {insp_signoff_btn_html}
@@ -1905,6 +1927,7 @@ fn render_board_footer_and_modals(
   </div>
   {signoff_modal_html}
   {ref_log_modal_html}
+  {ref_report_modal_html}
   {swarm_modal_html}"##
     )
 }
@@ -2383,6 +2406,7 @@ pub fn render_graph_page_with_opts(
 </main>
 <script type="application/json" id="cb-board-data">{payload_json}</script>
 <script src="/assets/js/board-layers.js" defer></script>
+<script src="/assets/js/referee-modal.js" defer></script>
 <script src="/assets/js/board-overlays.js" defer></script>
 <script src="/assets/js/board.js" defer></script>{mt_tag}{board_swarm_tag}"##,
     );

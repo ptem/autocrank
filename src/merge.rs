@@ -1319,9 +1319,13 @@ mod tests {
             effort: Some("high".into()),
             recorded_at: t0,
             summary: "Missing bound.".into(),
+            notes: None,
             git_sha: Some("sha1".into()),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let e2 = RefereeHistoryEntry {
             claim_hash: "H2".into(),
@@ -1334,9 +1338,13 @@ mod tests {
             effort: Some("high".into()),
             recorded_at: t0, // deliberately tied timestamp
             summary: "Clean.".into(),
+            notes: None,
             git_sha: Some("sha2".into()),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let s1 = StatementHistoryEntry {
             from_statement_hash: None,
