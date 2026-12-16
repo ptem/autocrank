@@ -12,8 +12,8 @@ use crate::web::http::{
     save_err_response, save_ok_response, verify_mutation,
 };
 use crate::web::state::{
-    AppState, is_job_running, percent_encode_query, snapshot_active_referee_details,
-    snapshot_active_referees,
+    AppState, is_job_cancellable, is_job_running, percent_encode_query,
+    snapshot_active_referee_details, snapshot_active_referees,
 };
 use crate::web::{urls, views};
 use crate::workspace::{
@@ -281,11 +281,14 @@ pub async fn workbench_handler(
     } else {
         q.job.clone().or_else(|| {
             let key = format!("{thread}/{claim}");
-            state
+            let fid_key = format!("fidelity:{thread}/{claim}");
+            let active = state
                 .active_referees
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|e| e.into_inner());
+            active
                 .get(&key)
+                .or_else(|| active.get(&fid_key))
                 .map(|j| j.job_id.clone())
         })
     };
@@ -304,9 +307,11 @@ pub async fn workbench_handler(
         );
         return Ok(json_partial_vary(panes));
     }
-    let active_job = active_job_id
-        .as_deref()
-        .map(|jid| (jid, is_job_running(&state, jid)));
+    let active_job = active_job_id.as_deref().map(|jid| views::ActiveJobView {
+        id: jid,
+        auto_refresh: is_job_running(&state, jid),
+        cancellable: is_job_cancellable(&state, jid),
+    });
     let chrome = state.page_chrome().await;
     let html = views::render_claim_workbench(
         &ws,

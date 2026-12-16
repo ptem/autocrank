@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
 pub(crate) const MAX_JOBS_RETAINED: usize = 50;
 pub(crate) const MAX_JOB_LOG_LINES: usize = 4_000;
@@ -256,6 +256,7 @@ pub(crate) struct JobRecord {
     pub bytes: usize,
     pub truncated: bool,
     pub tx: Option<broadcast::Sender<String>>,
+    pub cancel_tx: Option<watch::Sender<bool>>,
 }
 pub(crate) type JobStore = (VecDeque<String>, HashMap<String, JobRecord>);
 
@@ -269,6 +270,7 @@ impl Drop for JobFinishGuard {
         let mut guard = lock_jobs(&self.state);
         if let Some(rec) = guard.1.get_mut(&self.job_id) {
             rec.tx = None;
+            rec.cancel_tx = None;
         }
     }
 }
@@ -446,7 +448,56 @@ pub(crate) fn is_job_running(state: &AppState, job_id: &str) -> bool {
         .is_some_and(|rec| rec.tx.is_some())
 }
 
-pub(crate) fn register_job(state: &Arc<AppState>, job_id: String) -> JobFinishGuard {
+pub(crate) fn is_job_cancellable(state: &AppState, job_id: &str) -> bool {
+    lock_jobs(state)
+        .1
+        .get(job_id)
+        .is_some_and(|rec| rec.tx.is_some() && rec.cancel_tx.is_some())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobCancelOutcome {
+    Signalled,
+    AlreadyCancelled,
+    NotRunning,
+    NotCancellable,
+    NotFound,
+}
+
+pub(crate) fn cancel_job(state: &AppState, job_id: &str) -> JobCancelOutcome {
+    let outcome = {
+        let guard = lock_jobs(state);
+        match guard.1.get(job_id) {
+            None => JobCancelOutcome::NotFound,
+            Some(rec) if rec.tx.is_none() => JobCancelOutcome::NotRunning,
+            Some(rec) => match rec.cancel_tx.as_ref() {
+                None => JobCancelOutcome::NotCancellable,
+                Some(cancel_tx) => {
+                    if *cancel_tx.borrow() {
+                        JobCancelOutcome::AlreadyCancelled
+                    } else {
+                        let _ = cancel_tx.send(true);
+                        JobCancelOutcome::Signalled
+                    }
+                }
+            },
+        }
+    };
+    if outcome == JobCancelOutcome::Signalled {
+        append_job_line(
+            state,
+            job_id,
+            "[autocrank] cancellation requested ...".to_string(),
+        );
+    }
+    outcome
+}
+
+fn insert_job_record(
+    state: &Arc<AppState>,
+    job_id: String,
+    cancel_tx: Option<watch::Sender<bool>>,
+) -> JobFinishGuard {
     let (tx, _) = broadcast::channel::<String>(256);
     {
         let mut guard = lock_jobs(state);
@@ -464,6 +515,7 @@ pub(crate) fn register_job(state: &Arc<AppState>, job_id: String) -> JobFinishGu
                 bytes: 0,
                 truncated: false,
                 tx: Some(tx),
+                cancel_tx,
             },
         );
     }
@@ -471,6 +523,19 @@ pub(crate) fn register_job(state: &Arc<AppState>, job_id: String) -> JobFinishGu
         state: Arc::clone(state),
         job_id,
     }
+}
+
+pub(crate) fn register_job(state: &Arc<AppState>, job_id: String) -> JobFinishGuard {
+    insert_job_record(state, job_id, None)
+}
+
+pub(crate) fn register_cancellable_job(
+    state: &Arc<AppState>,
+    job_id: String,
+) -> (JobFinishGuard, watch::Receiver<bool>) {
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let guard = insert_job_record(state, job_id, Some(cancel_tx));
+    (guard, cancel_rx)
 }
 
 pub(crate) fn append_job_line(state: &AppState, job_id: &str, line: String) {

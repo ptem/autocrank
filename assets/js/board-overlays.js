@@ -21,6 +21,7 @@ window.__autocrankBoardOverlays = function (ctx) {
   var refLogOpen = ctx.refLogOpen;
   var refLogClose = ctx.refLogClose;
   var refLogPre = ctx.refLogPre;
+  var refLogCancel = document.getElementById("cb-ref-log-cancel");
 
   var previewOpen = false;
   var previewH = 220;
@@ -476,6 +477,11 @@ window.__autocrankBoardOverlays = function (ctx) {
     if (!same) {
       closeRefLogStream();
       refLogPre.textContent = "";
+      if (refLogCancel) {
+        refLogCancel.hidden = false;
+        refLogCancel.disabled = false;
+        refLogCancel.textContent = "Cancel";
+      }
       if (refLogStatus) {
         var prefix = (det && det.label) ? (det.label + " \u00b7 ") : "";
         refLogStatus.textContent = prefix + "Running\u2026";
@@ -486,10 +492,14 @@ window.__autocrankBoardOverlays = function (ctx) {
         refLogPre.textContent += ev.data + "\n";
         if (atBottom) refLogPre.scrollTop = refLogPre.scrollHeight;
         if (ev.data.indexOf("[done]") === 0) {
-          if (refLogStatus) refLogStatus.textContent = "Finished";
+          if (refLogCancel) refLogCancel.hidden = true;
+          if (refLogStatus) {
+            refLogStatus.textContent = ev.data.indexOf("[done] cancelled") === 0 ? "Cancelled" : "Finished";
+          }
           ctx.markBoardReloadPending();
           closeRefLogStream();
         } else if (ev.data.indexOf("[error]") === 0) {
+          if (refLogCancel) refLogCancel.hidden = true;
           if (refLogStatus) refLogStatus.textContent = "Failed";
           ctx.markBoardReloadPending();
           closeRefLogStream();
@@ -497,11 +507,45 @@ window.__autocrankBoardOverlays = function (ctx) {
       };
       refLogEs.onerror = function () {
         closeRefLogStream();
+        if (refLogCancel) refLogCancel.hidden = true;
         if (refLogStatus && refLogStatus.textContent.indexOf("Running") !== -1) {
           refLogStatus.textContent = "Stream closed";
         }
       };
     }
+  }
+
+  if (refLogCancel) {
+    refLogCancel.addEventListener("click", function () {
+      if (!refLogJobId || refLogCancel.disabled) return;
+      var jid = refLogJobId;
+      refLogCancel.disabled = true;
+      refLogCancel.textContent = "Cancelling\u2026";
+      if (refLogStatus) refLogStatus.textContent = "Cancelling\u2026";
+      fetch("/api/jobs/" + encodeURIComponent(jid) + "/cancel", {
+        method: "POST",
+        headers: { "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }
+      })
+        .then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (body) {
+            return { ok: r.ok, status: r.status, body: body };
+          });
+        })
+        .then(function (res) {
+          if (!res.ok) {
+            refLogCancel.disabled = false;
+            refLogCancel.textContent = "Cancel";
+            if (refLogStatus) {
+              refLogStatus.textContent = (res.body && res.body.error) || ("Cancel failed (HTTP " + res.status + ")");
+            }
+          }
+        })
+        .catch(function () {
+          refLogCancel.disabled = false;
+          refLogCancel.textContent = "Cancel";
+          if (refLogStatus) refLogStatus.textContent = "Cancel request failed";
+        });
+    });
   }
 
   function closeRefLogModal() {

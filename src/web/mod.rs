@@ -62,10 +62,7 @@ async fn security_headers_middleware(
 /// Single-source table of every LocalEdit-only route mounted by `build_router`.
 /// Drives both the live Axum router and the automated ReadOnly / CSRF security sweeps in `tests`.
 fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
-    use handlers::{
-        jobs, ledger, library, notes, settings, stats, swarm, sync, threads, workbench,
-        workbench_jobs,
-    };
+    use handlers::{jobs, ledger, library, notes, threads, workbench, workbench_jobs};
 
     let mut routes = vec![
         (
@@ -254,10 +251,25 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             get(jobs::stream_job_handler),
         ),
         (
+            "/api/jobs/{job_id}/cancel",
+            Method::POST,
+            post(jobs::cancel_job_handler),
+        ),
+        (
             "/api/referee-status",
             Method::GET,
             get(workbench_jobs::referee_status_handler),
         ),
+    ];
+    routes.extend(swarm_sync_settings_local_edit_routes());
+    routes.extend(manuscript_local_edit_routes());
+    routes
+}
+
+fn swarm_sync_settings_local_edit_routes()
+-> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
+    use handlers::{settings, stats, swarm, sync};
+    vec![
         (
             "/api/swarm/start",
             Method::POST,
@@ -358,9 +370,7 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             Method::POST,
             post(settings::save_thread_settings_handler),
         ),
-    ];
-    routes.extend(manuscript_local_edit_routes());
-    routes
+    ]
 }
 
 fn manuscript_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {

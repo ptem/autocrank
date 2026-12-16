@@ -11,8 +11,9 @@ use crate::referee::{
 use crate::runners::run_bound_check_with_lock;
 use crate::web::http::{form_error_response, load_ws, require_thread, verify_mutation};
 use crate::web::state::{
-    ActiveJobInfo, AppState, append_job_line, next_job_id, percent_encode_query, register_job,
-    snapshot_active_referee_details, snapshot_active_referees, try_claim_active_job,
+    ActiveJobInfo, AppState, append_job_line, next_job_id, percent_encode_query,
+    register_cancellable_job, register_job, snapshot_active_referee_details,
+    snapshot_active_referees, try_claim_active_job,
 };
 use crate::workspace::{Workspace, is_valid_slug};
 use axum::{
@@ -204,7 +205,7 @@ pub async fn run_referee_handler(
         key: card_key.clone(),
         job_id: job_id.clone(),
     };
-    let job_guard = register_job(&state, job_id.clone());
+    let (job_guard, cancel_rx) = register_cancellable_job(&state, job_id.clone());
     append_job_line(
         &state,
         &job_id,
@@ -230,6 +231,10 @@ pub async fn run_referee_handler(
     tokio::spawn(async move {
         let _active_guard = active_guard;
         let _job_guard = job_guard;
+        if *cancel_rx.borrow() {
+            append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+            return;
+        }
         let ws = match Workspace::load(&state_bg.root) {
             Ok(w) => w,
             Err(e) => {
@@ -304,6 +309,10 @@ pub async fn run_referee_handler(
             );
             return;
         };
+        if *cancel_rx.borrow() {
+            append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+            return;
+        }
         let eff_settings = crate::settings::load_effective_settings(&ws);
         let eff_level = effort_bg.unwrap_or(eff_settings.default_referee_effort);
         let (ref_tx, stream_pump) = spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
@@ -316,7 +325,7 @@ pub async fn run_referee_handler(
             effort: eff_level,
             step_timeout: Some(std::time::Duration::from_secs(900)),
             log_tx: Some(&ref_tx),
-            cancel_rx: None,
+            cancel_rx: Some(cancel_rx),
             evidence_lock: Some(&state_bg.evidence_lock),
         };
         let ref_res = execute_prepared_referee_pass(&prepared, &exec_opts).await;
@@ -487,7 +496,7 @@ pub async fn run_fidelity_handler(
         key: fid_key,
         job_id: job_id.clone(),
     };
-    let job_guard = register_job(&state, job_id.clone());
+    let (job_guard, cancel_rx) = register_cancellable_job(&state, job_id.clone());
     append_job_line(
         &state,
         &job_id,
@@ -505,6 +514,10 @@ pub async fn run_fidelity_handler(
     tokio::spawn(async move {
         let _active_guard = active_guard;
         let _job_guard = job_guard;
+        if *cancel_rx.borrow() {
+            append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+            return;
+        }
         let root_prep = state_bg.root.clone();
         let thread_prep = thread_bg.clone();
         let claim_prep = claim_bg.clone();
@@ -552,6 +565,10 @@ pub async fn run_fidelity_handler(
             );
             return;
         };
+        if *cancel_rx.borrow() {
+            append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+            return;
+        }
         let (fid_tx, stream_pump) = spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
         let exec_opts = FidelityExecOptions {
             ws_root: &state_bg.root,
@@ -562,7 +579,7 @@ pub async fn run_fidelity_handler(
             effort: eff_level,
             step_timeout: Some(std::time::Duration::from_secs(300)),
             log_tx: Some(&fid_tx),
-            cancel_rx: None,
+            cancel_rx: Some(cancel_rx),
             evidence_lock: Some(&state_bg.evidence_lock),
             persist_evidence: true,
         };

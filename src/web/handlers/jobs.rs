@@ -1,7 +1,9 @@
-use crate::web::state::{AppState, lock_jobs};
+use crate::web::http::{json_error, verify_mutation_json};
+use crate::web::state::{AppState, JobCancelOutcome, cancel_job, lock_jobs};
 use axum::{
+    Json,
     extract::{Path as AxPath, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -78,4 +80,42 @@ pub async fn stream_job_handler(
     };
     let is_done = rx_opt.is_none();
     stream_broadcast_logs(history, rx_opt, is_done)
+}
+
+pub async fn cancel_job_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(job_id): AxPath<String>,
+) -> Response {
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
+    }
+    match cancel_job(&state, &job_id) {
+        JobCancelOutcome::Signalled => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "job_id": job_id,
+                "cancelled": true,
+            })),
+        )
+            .into_response(),
+        JobCancelOutcome::AlreadyCancelled => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "job_id": job_id,
+                "cancelled": true,
+                "already_cancelled": true,
+            })),
+        )
+            .into_response(),
+        JobCancelOutcome::NotRunning => {
+            json_error(StatusCode::CONFLICT, "Job has already finished")
+        }
+        JobCancelOutcome::NotCancellable => {
+            json_error(StatusCode::BAD_REQUEST, "This job cannot be cancelled")
+        }
+        JobCancelOutcome::NotFound => json_error(StatusCode::NOT_FOUND, "Job not found"),
+    }
 }

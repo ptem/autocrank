@@ -1,4 +1,5 @@
 mod graph;
+mod job_stream;
 mod ledger;
 mod ledger_sym;
 mod library;
@@ -19,6 +20,7 @@ pub use graph::{
     render_excerpt_preview_drawer, render_graph_page, render_graph_page_with_opts,
     render_signoff_modal_fragment, render_source_preview_drawer,
 };
+pub use job_stream::ActiveJobView;
 pub use ledger::render_ledger_page;
 pub use library::{render_library_page, render_library_partial};
 pub use manuscript::{ManuscriptViewOpts, render_manuscript_page};

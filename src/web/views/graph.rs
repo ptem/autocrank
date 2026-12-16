@@ -1848,6 +1848,7 @@ fn render_board_footer_and_modals(
         <span id="cb-ref-log-status" class="small muted"></span>
       </div>
       <div class="cb-ref-log-head-actions">
+        <button type="button" id="cb-ref-log-cancel" class="btn-danger ctrl-sm" hidden>Cancel</button>
         <a id="cb-ref-log-open" class="btn ctrl-sm" href="#">Open card &rarr;</a>
         <button type="button" id="cb-ref-log-close" class="cb-modal-close" aria-label="Close">&times;</button>
       </div>

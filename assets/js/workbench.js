@@ -161,9 +161,40 @@ function initJobLiveStream() {
   var isNote = pre.id === "note-job-log";
   var st = document.getElementById(isNote ? "note-job-status" : "job-live-status");
   var refBtn = document.getElementById(isNote ? "note-job-refresh" : "job-live-refresh");
+  var cancelBtn = isNote ? null : document.getElementById("job-live-cancel");
   var autoRefresh = pre.getAttribute("data-job-auto-refresh") === "1";
   var redirectUrl = pre.getAttribute("data-job-redirect-url") || "";
   var clearPlaceholder = pre.getAttribute("data-job-clear-placeholder") === "1";
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", function () {
+      var cancelUrl = cancelBtn.getAttribute("data-job-cancel-url");
+      if (!cancelUrl || cancelBtn.disabled) return;
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "Cancelling...";
+      if (st) st.textContent = "Cancelling...";
+      fetch(cancelUrl, {
+        method: "POST",
+        headers: { "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }
+      })
+        .then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (body) {
+            return { ok: r.ok, status: r.status, body: body };
+          });
+        })
+        .then(function (res) {
+          if (!res.ok) {
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "Cancel";
+            if (st) st.textContent = (res.body && res.body.error) || ("Cancel failed (HTTP " + res.status + ")");
+          }
+        })
+        .catch(function () {
+          cancelBtn.disabled = false;
+          cancelBtn.textContent = "Cancel";
+          if (st) st.textContent = "Cancel request failed";
+        });
+    });
+  }
   var firstMsg = true;
   var es = new EventSource(streamUrl);
   window.__autocrankJobES = es;
@@ -174,25 +205,29 @@ function initJobLiveStream() {
     pre.scrollTop = pre.scrollHeight;
     if (e.data.indexOf("[done]") === 0) {
       es.close();
+      if (cancelBtn) cancelBtn.hidden = true;
       if (refBtn) refBtn.hidden = false;
+      var wasCancelled = e.data.indexOf("[done] cancelled") === 0;
+      var doneLabel = wasCancelled ? "Cancelled" : "Finished";
       if (autoRefresh && redirectUrl) {
         if (window.AUTOCRANK_DIRTY) {
-          if (st) st.textContent = "Finished (unsaved edits \u2014 refresh when ready)";
+          if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
         } else {
-          if (st) st.textContent = "Finished \u2014 refreshing...";
+          if (st) st.textContent = doneLabel + " \u2014 refreshing...";
           window.__autocrankJobRedirectTimer = setTimeout(function () {
             window.__autocrankJobRedirectTimer = null;
             if (window.AUTOCRANK_DIRTY) {
-              if (st) st.textContent = "Finished (unsaved edits \u2014 refresh when ready)";
+              if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
               return;
             }
             window.location = redirectUrl;
           }, 800);
         }
       } else {
-        if (st) st.textContent = "Finished";
+        if (st) st.textContent = doneLabel;
       }
     } else if (e.data.indexOf("[error]") === 0) {
+      if (cancelBtn) cancelBtn.hidden = true;
       if (st) st.textContent = "Failed";
       if (refBtn) refBtn.hidden = false;
       es.close();
@@ -200,6 +235,7 @@ function initJobLiveStream() {
   };
   es.onerror = function () {
     es.close();
+    if (cancelBtn) cancelBtn.hidden = true;
     if (firstMsg && clearPlaceholder) pre.textContent = "Stream unavailable or expired.\n";
     if (st && (st.textContent === "Running..." || st.textContent === "Running\u2026")) {
       st.textContent = "Stream closed";

@@ -882,7 +882,7 @@ fn render_center_pane(
     ctx: &ClaimPaneCtx<'_>,
     flash: Option<&str>,
     err_flash: Option<&str>,
-    active_job: Option<(&str, bool)>,
+    active_job: Option<super::ActiveJobView<'_>>,
     lean: &LeanPaneRender,
 ) -> String {
     let slug = &ctx.slug;
@@ -913,33 +913,12 @@ fn render_center_pane(
         ));
     }
 
-    let job_stream_html = if let Some((jid, auto_refresh)) = active_job {
-        let jid_esc = escape_html(&jid.replace(['\r', '\n'], " "));
-        let stream_url = escape_html(&format!(
-            "/api/jobs/{}/stream",
-            crate::web::state::percent_encode_query(jid)
-        ));
-        let card_url = escape_html(&format!(
-            "/t/{}/c/{}",
-            crate::web::state::percent_encode_query(&ctx.td.slug),
-            crate::web::state::percent_encode_query(ctx.cid_raw)
-        ));
-        let auto_refresh_attr = if auto_refresh { "1" } else { "0" };
-        format!(
-            r#"<div style="flex:0 0 auto;border-bottom:1px solid var(--border);background:var(--surface)">
-  <div class="col-bar">
-    <span>Live job stream (<code>{jid_esc}</code>)</span>
-    <span style="display:inline-flex;align-items:center;gap:10px">
-      <span id="job-live-status">Running...</span>
-      <a id="job-live-refresh" class="btn ctrl-sm" href="/t/{slug}/c/{cid}" hidden>Refresh card</a>
-    </span>
-  </div>
-  <pre id="job-live-log" class="log-out" style="min-height:80px;max-height:220px" data-job-stream-url="{stream_url}" data-job-auto-refresh="{auto_refresh_attr}" data-job-redirect-url="{card_url}"></pre>
-</div>"#
-        )
-    } else {
-        String::new()
-    };
+    let job_stream_html = super::job_stream::render_workbench_job_stream(
+        active_job,
+        &ctx.td.slug,
+        ctx.cid_raw,
+        ctx.mode,
+    );
 
     let pdf_drawer = render_pdf_drawer(ctx);
     let glyph = crate::graph::card_status_glyph(ctx.st);
@@ -3105,7 +3084,7 @@ pub fn render_claim_panes(
     cid_raw: &str,
     flash: Option<&str>,
     err_flash: Option<&str>,
-    active_job: Option<(&str, bool)>,
+    active_job: Option<super::ActiveJobView<'_>>,
     mode: AccessMode,
     csrf_token: &str,
 ) -> ClaimPanes {
@@ -3291,7 +3270,7 @@ pub fn render_claim_workbench(
     show_inactive: bool,
     flash: Option<&str>,
     err_flash: Option<&str>,
-    active_job: Option<(&str, bool)>,
+    active_job: Option<super::ActiveJobView<'_>>,
     chrome: PageChrome<'_>,
 ) -> String {
     let mode = chrome.mode;

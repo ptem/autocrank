@@ -3364,3 +3364,104 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
     assert!(ledger_js.contains("confirmDiscardConvEdits"));
     assert!(ledger_js.contains("dbtn.textContent = \"Confirm delete\""));
 }
+
+#[tokio::test]
+async fn job_cancel_endpoint_cancels_running_referee_and_enforces_states() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Slow Claim", CardKind::Claim).unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Slow Claim\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying by $n$ gives $n^2 \\ge n$.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("drivers.toml"),
+        "[drivers.slow]\nkind = \"cli\"\ncmd = [\"sh\", \"-c\", \"sleep 30\"]\nstdin_prompt = true\n",
+    )
+    .unwrap();
+    let app = TestApp::local_edit(root);
+
+    // Unknown job -> 404
+    let r_404 = app.post_json("/api/jobs/missing-job/cancel", "{}").await;
+    assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+    // Non-cancellable running job -> 400
+    let non_cancel_guard = register_job(&app.state, "check-nc-1".to_string());
+    let wb_nc = app.get_ok("/t/t1/c/c1?job=check-nc-1").await;
+    assert!(!wb_nc.contains("id=\"job-live-cancel\""));
+    let r_400 = app.post_json("/api/jobs/check-nc-1/cancel", "{}").await;
+    assert_eq!(r_400.status(), StatusCode::BAD_REQUEST);
+    drop(non_cancel_guard);
+    let r_409 = app.post_json("/api/jobs/check-nc-1/cancel", "{}").await;
+    assert_eq!(r_409.status(), StatusCode::CONFLICT);
+
+    // Launch live slow referee pass via async endpoint
+    let start_resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/run-referee")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-autocrank-async", "1")
+                .body(Body::from("csrf=test-csrf&driver=slow"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let started: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(start_resp).await).unwrap();
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+
+    // Workbench page for this card must expose the Cancel button bound to this job
+    let wb_live = app.get_ok("/t/t1/c/c1").await;
+    assert!(
+        wb_live.contains(&format!(
+            r#"id="job-live-cancel" class="btn-danger ctrl-sm" data-job-cancel-url="/api/jobs/{job_id}/cancel""#
+        )),
+        "live referee workbench view must render #job-live-cancel"
+    );
+
+    // Cancel the running referee pass
+    let cancel_resp = app
+        .post_json(&format!("/api/jobs/{job_id}/cancel"), "{}")
+        .await;
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    let cancel_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(cancel_resp).await).unwrap();
+    assert_eq!(cancel_json["ok"], true);
+    assert_eq!(cancel_json["cancelled"], true);
+
+    // Wait briefly for the background task to observe cancellation and exit cleanly
+    let mut finished = false;
+    for _ in 0..80 {
+        if !is_job_running(&app.state, &job_id) {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(finished, "cancelled referee job should terminate promptly");
+    assert!(
+        snapshot_active_referees(&app.state).is_empty(),
+        "active_referees should clear after cancellation"
+    );
+    let lines = {
+        let guard = lock_jobs(&app.state);
+        guard.1.get(&job_id).unwrap().lines.clone()
+    };
+    assert!(
+        lines.iter().any(|l| l.contains("cancellation requested")),
+        "job log should record cancellation request: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l == "[done] cancelled"),
+        "job log should conclude with [done] cancelled: {lines:?}"
+    );
+}

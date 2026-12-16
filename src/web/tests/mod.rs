@@ -212,7 +212,8 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
             json,
             r#"{"targets":[],"dev_driver":"claude","referee_driver":"claude"}"#.into(),
         ),
-        "/api/swarm/cooldowns/clear"
+        "/api/jobs/{job_id}/cancel"
+        | "/api/swarm/cooldowns/clear"
         | "/api/swarm/commit-workspace"
         | "/api/swarm/dismiss"
         | "/api/swarm/{id}/cancel"
