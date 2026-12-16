@@ -380,8 +380,9 @@ fn render_library_tree(
             )
         };
 
+        let cites = src_use_counts.get(sid).copied().unwrap_or(0);
         let (src_tone, src_code) = super::source_flags::library_source_tree_status(
-            src, susp_ct, todo_ct, ver_ct, ex_total,
+            src, susp_ct, todo_ct, ver_ct, ex_total, cites,
         );
         let src_chip = render_status_chip(src_tone, &src_code, false);
         let blob_lbl = if src.tex_dir.is_some() {
@@ -400,7 +401,6 @@ fn render_library_tree(
             selected_source == Some(sid.as_str()) || susp_ct > 0 || lib.index.sources.len() <= 3;
         let open_cls = if start_open { "" } else { " is-closed" };
         let chev_cls = if start_open { " is-open" } else { "" };
-        let cites = src_use_counts.get(sid).copied().unwrap_or(0);
         let foot_left = if cites > 0 {
             format!(
                 "{ex_total} ex · {cites} {}",
@@ -955,11 +955,20 @@ fn render_library_source_partial(
     let lib = &ws.library;
     let src = &lib.index.sources[sid];
     let sid_esc = escape_html(sid);
-    let bcls = if src.provenance.is_tainted() {
-        "warning"
-    } else {
-        "muted"
-    };
+    let ex_total = lib.excerpts.get(sid).map_or(0, |m| m.len());
+    let unverified_count = lib.excerpts.get(sid).map_or(0, |m| {
+        m.keys()
+            .filter(|slug| !lib.is_excerpt_verified(sid, slug))
+            .count()
+    });
+    let (active_cites, bare_cites) = super::source_flags::source_active_citation_counts(ws, sid);
+    let bcls = super::source_flags::library_source_prov_badge_class(
+        src,
+        ex_total,
+        unverified_count,
+        active_cites,
+        bare_cites,
+    );
     let has_pdf_on_disk = resolve_source_pdf_on_disk(ws, sid, src).is_some();
     let show_pdf_iframe = has_pdf_on_disk && !mode.static_omits_library_pdfs();
     let (pdf_source, pdf_iframe_url, pdf_tab_url, pdf_empty_html) = if show_pdf_iframe {
@@ -987,12 +996,6 @@ fn render_library_source_partial(
             )
         })
         .unwrap_or_default();
-    let ex_total = lib.excerpts.get(sid).map_or(0, |m| m.len());
-    let unverified_count = lib.excerpts.get(sid).map_or(0, |m| {
-        m.keys()
-            .filter(|slug| !lib.is_excerpt_verified(sid, slug))
-            .count()
-    });
     let head_actions = if !mode.is_read_only() {
         let edit_btn = render_edit_source_btn(ws, sid, src, None);
         let verify_form = if unverified_count > 0 {
@@ -1025,6 +1028,8 @@ fn render_library_source_partial(
         src_has_suspect,
         unverified_count,
         ex_total,
+        active_cites,
+        bare_cites,
     );
     let flag_note = super::source_flags::render_source_scan_flags_inline(&src.scan_flags);
     let head_html = format!(

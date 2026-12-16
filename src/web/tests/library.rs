@@ -2245,3 +2245,68 @@ async fn source_scan_flags_render_and_escape_across_workbench_library_and_notes(
     assert!(notes_html.contains("flagged"));
     assert!(notes_html.contains("missing99"));
 }
+
+#[tokio::test]
+async fn uncited_zero_excerpt_external_ref_renders_muted_until_cited() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Main Claim", CardKind::Claim).unwrap();
+    let (sid, _) = crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("bg-book"),
+            kind: crate::model::SourceKind::Book,
+            citation: "Background Book, 2020",
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    let app = TestApp::local_edit(root);
+
+    let html_uncited = app.get_ok(&format!("/library/{sid}?t=t1")).await;
+    assert!(
+        html_uncited.contains(&format!(
+            r#"class="lib-src-card st-mute active" data-lib-source="{sid}""#
+        )),
+        "uncited 0-excerpt external_ref should render muted in tree"
+    );
+    assert!(
+        html_uncited.contains("lib-head-rule st-mute"),
+        "uncited 0-excerpt external_ref should render muted header rule"
+    );
+    assert!(
+        html_uncited.contains(r#"<span class="badge muted">external_ref</span>"#),
+        "uncited 0-excerpt external_ref should render muted provenance badge"
+    );
+
+    // Once an active card cites the source bare, the 0-excerpt external_ref must warn.
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        format!(
+            "+++\ntitle = \"Main Claim\"\nsources = [\"{sid}\"]\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nP.\n"
+        ),
+    )
+    .unwrap();
+    let html_cited = app.get_ok(&format!("/library/{sid}?t=t1")).await;
+    assert!(
+        html_cited.contains(&format!(
+            r#"class="lib-src-card st-warn active" data-lib-source="{sid}""#
+        )),
+        "cited 0-excerpt external_ref must warn in tree"
+    );
+    assert!(
+        html_cited.contains("lib-head-rule st-warn"),
+        "cited 0-excerpt external_ref must warn in header rule"
+    );
+    assert!(
+        html_cited.contains(r#"<span class="badge warning">external_ref</span>"#),
+        "cited 0-excerpt external_ref must show warning provenance badge"
+    );
+}
