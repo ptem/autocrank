@@ -169,6 +169,33 @@
   var curFilter = "all";
   var OPEN_KEY = "autocrank_lib_open";
   var FILTER_KEY = "autocrank_lib_filter";
+  var SCROLL_KEY = "autocrank_lib_scroll";
+  function saveTreeScroll() {
+    if (!tree) return;
+    try { sessionStorage.setItem(SCROLL_KEY, String(Math.round(tree.scrollTop))); } catch (_) {}
+  }
+  function restoreTreeScroll() {
+    if (!tree) return;
+    var raw = null;
+    try { raw = sessionStorage.getItem(SCROLL_KEY); } catch (_) {}
+    var saved = raw !== null ? parseInt(raw, 10) : NaN;
+    if (!isNaN(saved) && saved >= 0) {
+      tree.scrollTop = saved;
+    }
+    var act = tree.querySelector(".lib-ex-card.active, .lib-src-card.active");
+    if (act) {
+      var grp = act.closest("[data-lib-group]");
+      var hidden = act.hidden || (grp && grp.hidden);
+      if (!hidden) {
+        var tRect = tree.getBoundingClientRect();
+        var aRect = act.getBoundingClientRect();
+        if (tRect.height > 0 && (aRect.top < tRect.top || aRect.bottom > tRect.bottom)) {
+          try { act.scrollIntoView({ block: "nearest" }); } catch (_) {}
+        }
+      }
+    }
+    saveTreeScroll();
+  }
   function readOpenMap() {
     try { return JSON.parse(sessionStorage.getItem(OPEN_KEY) || "{}") || {}; } catch (_) { return {}; }
   }
@@ -283,6 +310,21 @@
   } catch (_) {}
   document.documentElement.removeAttribute("data-boot-lib-filter");
   document.documentElement.removeAttribute("data-boot-lib-msg");
+  restoreTreeScroll();
+  if (tree) {
+    var scrollSaveRaf = 0;
+    tree.addEventListener("scroll", function () {
+      if (scrollSaveRaf) return;
+      scrollSaveRaf = requestAnimationFrame(function () {
+        scrollSaveRaf = 0;
+        saveTreeScroll();
+      });
+    }, { passive: true });
+    document.addEventListener("submit", function () {
+      saveTreeScroll();
+    });
+    window.addEventListener("pagehide", saveTreeScroll);
+  }
   window.autocrankSetLibActive = function (sid, ex, opts) {
     if (!tree) return;
     var preserve = !!(opts && opts.preserveScroll);
@@ -336,6 +378,7 @@
     }
     window.autocrankSetLibActive(activeSrc, activeEx, opts);
     tree.scrollTop = prevScroll;
+    saveTreeScroll();
   };
 })();
 

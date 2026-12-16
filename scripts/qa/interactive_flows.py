@@ -208,24 +208,38 @@ def _suite_c_library_verify_and_audit(
     failures: list[str],
 ) -> None:
     """Suite C: Library `Verify & next` advance and `Audit as claim` toolbar action."""
-    # Seed a 2nd non-suspect unverified excerpt strictly inside this isolated copy so `Verify & next` renders
+    # Seed enough unverified excerpts in this isolated copy so `#lib-tree` scrolls naturally across Verify & next.
     ik_ex_dir = mut_ws / "library" / "excerpts" / "iwaniec-kowalski-2004"
     ik_ex_dir.mkdir(parents=True, exist_ok=True)
-    (ik_ex_dir / "thm-11-11.md").write_text(
-        textwrap.dedent("""\
-            +++
-            title = "Theorem 11.11 (Weil Kloosterman bound)"
-            locator = "Ch. 11, Thm 11.11"
-            status = "draft"
-            +++
+    for idx in range(1, 17):
+        (ik_ex_dir / f"thm-11-{idx:02d}.md").write_text(
+            textwrap.dedent(f"""\
+                +++
+                title = "Theorem 11.{idx} (Weil Kloosterman bound)"
+                locator = "Ch. 11, Thm 11.{idx}"
+                status = "draft"
+                +++
 
-            For every prime $p$ and all $a, b \\in \\mathbb{F}_p^\\times$, $|K(a, b; p)| \\le 2 \\sqrt{p}$.
-        """),
-        encoding="utf-8",
-    )
+                For every prime $p$ and all $a, b \\in \\mathbb{{F}}_p^\\times$, $|K(a, b; p)| \\le 2 \\sqrt{{p}}$.
+            """),
+            encoding="utf-8",
+        )
 
-    navigate_and_wait(cdp, f"{mut_url}/library/bourgain-gamburd-2008/e/prop-4-1-trace?t=spectral-gap")
+    navigate_and_wait(cdp, f"{mut_url}/library/iwaniec-kowalski-2004/e/thm-11-10?t=spectral-gap")
     has_advance = bool(eval_js(cdp, "document.querySelector('button[name=\"advance\"][value=\"1\"]') !== null"))
+    # Select the `todo` filter and scroll `#lib-tree` down before clicking Verify & next.
+    pre_adv = eval_js(
+        cdp,
+        """(() => {
+              document.querySelector('[data-lib-filter="todo"]')?.click();
+              const tree = document.getElementById('lib-tree');
+              if (tree) tree.scrollTop = 220;
+              return {
+                scrollBefore: tree ? Math.round(tree.scrollTop) : 0,
+                maxScroll: tree ? Math.round(tree.scrollHeight - tree.clientHeight) : 0,
+              };
+            })()""",
+    ) or {}
     cdp.events.clear()
     if has_advance:
         eval_js(
@@ -238,6 +252,17 @@ def _suite_c_library_verify_and_audit(
     else:
         adv_loaded = False
     after_adv = eval_js(cdp, "location.pathname") or ""
+    post_adv_state = eval_js(
+        cdp,
+        """(() => {
+              const tree = document.getElementById('lib-tree');
+              return {
+                todoActive: !!document.querySelector('[data-lib-filter="todo"].active'),
+                savedFilter: sessionStorage.getItem('autocrank_lib_filter') || '',
+                scrollAfter: tree ? Math.round(tree.scrollTop) : 0,
+              };
+            })()""",
+    ) or {}
 
     has_audit = bool(eval_js(cdp, "document.querySelector('button[form=\"ex-audit-form\"]') !== null"))
     cdp.events.clear()
@@ -257,17 +282,24 @@ def _suite_c_library_verify_and_audit(
         not has_advance
         or not adv_loaded
         or after_adv != "/library/iwaniec-kowalski-2004/e/thm-11-11"
+        or pre_adv.get("scrollBefore", 0) < 100
+        or not post_adv_state.get("todoActive")
+        or post_adv_state.get("savedFilter") != "todo"
+        or post_adv_state.get("scrollAfter", 0) < 100
         or not has_audit
         or not aud_loaded
         or not after_aud.startswith("/t/spectral-gap/c/")
     ):
         failures.append(
             f"flow-c-library-verify-audit: adv=({has_advance},{adv_loaded},{after_adv!r}) "
-            f"aud=({has_audit},{aud_loaded},{after_aud!r})"
+            f"pre={pre_adv!r} state={post_adv_state!r} aud=({has_audit},{aud_loaded},{after_aud!r})"
         )
-        print(f"[FAIL] flow-c-library-verify-audit        -> adv={after_adv!r} aud={after_aud!r}")
+        print(f"[FAIL] flow-c-library-verify-audit        -> adv={after_adv!r} pre={pre_adv!r} state={post_adv_state!r} aud={after_aud!r}")
     elif not errs:
-        print(f"[PASS] flow-c-library-verify-audit        -> Verify & next -> {after_adv}, Audit as claim -> {after_aud}")
+        print(
+            f"[PASS] flow-c-library-verify-audit        -> Verify & next -> {after_adv} "
+            f"(kept todo filter, scroll {pre_adv['scrollBefore']}->{post_adv_state['scrollAfter']}), Audit -> {after_aud}"
+        )
 
 
 def _suite_d_settings_wcag_warning(cdp: SimpleCDPClient, mut_url: str, failures: list[str]) -> None:
