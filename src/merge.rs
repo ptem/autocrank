@@ -2528,6 +2528,7 @@ mod tests {
         let mut rng = XorShift64::new(0xA070_C8A4_0201_2026);
         let base_ts = Utc::now();
         let kinds = [None, Some(CardKind::Claim), Some(CardKind::DeadEnd)];
+        let leg_opts: [&[&str]; 4] = [&[], &["H2"], &["H3"], &["H2", "H3"]];
 
         for iter in 0..400 {
             let b = if rng.usize(4) == 0 {
@@ -2546,7 +2547,7 @@ mod tests {
                 Some(gen_evidence(&mut rng, base_ts, false))
             };
             let cur_h = *rng.pick(&[None, Some("H1"), Some("H2")]);
-            let leg_h: &[&str] = rng.pick(&[&[][..], &["H2"][..], &["H3"][..], &["H2", "H3"][..]]);
+            let leg_h = *rng.pick(&leg_opts);
             let mut cur_checks = BTreeMap::new();
             cur_checks.insert("c1".into(), (*rng.pick(&["F1", "F2"])).into());
             let kind = *rng.pick(&kinds);
