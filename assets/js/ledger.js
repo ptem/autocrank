@@ -19,14 +19,7 @@
     formula: ""
   };
 
-  function esc(s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
+  var esc = window.autocrankDom.esc;
 
   function totalUses(it) { return (it.cards ? it.cards.length : 0) + (it.excerpts ? it.excerpts.length : 0); }
   function hasFlagged(it) {

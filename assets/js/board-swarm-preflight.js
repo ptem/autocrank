@@ -1,84 +1,79 @@
 window.__autocrankSwarmPreflight = function (ctx) {
+  var D = window.autocrankDom;
+  var $id = D.byId;
   var B = ctx.B;
   var DATA = ctx.DATA;
   var swarmBtn = ctx.swarmBtn;
   var inspCookBtn = ctx.inspCookBtn;
 
-  var swarmModal = document.getElementById("cb-swarm-modal");
-  var swarmModalTitle = document.getElementById("cb-swarm-modal-title");
-  var swarmModalClose = document.getElementById("cb-swarm-modal-close");
-  var swarmCancelModal = document.getElementById("cb-swarm-cancel-modal");
-  var swarmForm = document.getElementById("cb-swarm-form");
-  var swarmLaunchBtn = document.getElementById("cb-swarm-launch-btn");
-  var swarmNfWrap = document.getElementById("cb-swarm-nonfrontier-wrap");
-  var swarmNfWarn = document.getElementById("cb-swarm-nf-warn");
-  var swarmNfLeanNote = document.getElementById("cb-swarm-nf-lean-note");
-  var swarmDepErr = document.getElementById("cb-swarm-dep-err");
-  var swarmTimeoutInput = document.getElementById("cb-swarm-timeout");
-  var swarmErr = document.getElementById("cb-swarm-err");
-  var swarmPreflightBox = document.getElementById("cb-swarm-preflight");
-  var swarmPreflightStatus = document.getElementById("cb-swarm-preflight-status");
-  var swarmPreflightList = document.getElementById("cb-swarm-preflight-list");
-  var swarmRecheckBtn = document.getElementById("cb-swarm-recheck");
-  var swarmClearCdBtn = document.getElementById("cb-swarm-clear-cd");
-  var swarmCommitWsBtn = document.getElementById("cb-swarm-commit-ws");
-  var swarmAutoLandCb = document.getElementById("cb-swarm-autoland");
-  var swarmConsentBox = document.getElementById("cb-swarm-consent");
-  var swarmConsentChk = document.getElementById("cb-swarm-consent-chk");
-  var swarmConsentDetail = document.getElementById("cb-swarm-consent-detail");
-  var swarmDevSel = document.getElementById("cb-swarm-dev");
-  var swarmRefSel = document.getElementById("cb-swarm-ref");
-  var swarmDevModelSel = document.getElementById("cb-swarm-dev-model");
-  var swarmRefModelSel = document.getElementById("cb-swarm-ref-model");
-  var swarmDevModelCustom = document.getElementById("cb-swarm-dev-model-custom");
-  var swarmRefModelCustom = document.getElementById("cb-swarm-ref-model-custom");
-  var swarmDevMeta = document.getElementById("cb-swarm-dev-meta");
-  var swarmRefMeta = document.getElementById("cb-swarm-ref-meta");
-  var swarmDevEffSel = document.getElementById("cb-swarm-dev-eff");
-  var swarmRefEffSel = document.getElementById("cb-swarm-ref-eff");
-  var swarmSoSel = document.getElementById("cb-swarm-so");
-  var swarmSoExtra = document.getElementById("cb-swarm-so-extra");
-  var swarmSoModelSel = document.getElementById("cb-swarm-so-model");
-  var swarmSoModelCustom = document.getElementById("cb-swarm-so-model-custom");
-  var swarmSoMeta = document.getElementById("cb-swarm-so-meta");
-  var swarmSoEffSel = document.getElementById("cb-swarm-so-eff");
+  var swarmModal = $id("cb-swarm-modal");
+  var swarmModalTitle = $id("cb-swarm-modal-title");
+  var swarmModalClose = $id("cb-swarm-modal-close");
+  var swarmCancelModal = $id("cb-swarm-cancel-modal");
+  var swarmForm = $id("cb-swarm-form");
+  var swarmLaunchBtn = $id("cb-swarm-launch-btn");
+  var swarmNfWrap = $id("cb-swarm-nonfrontier-wrap");
+  var swarmNfWarn = $id("cb-swarm-nf-warn");
+  var swarmNfLeanNote = $id("cb-swarm-nf-lean-note");
+  var swarmDepErr = $id("cb-swarm-dep-err");
+  var swarmTimeoutInput = $id("cb-swarm-timeout");
+  var swarmErr = $id("cb-swarm-err");
+  var swarmPreflightBox = $id("cb-swarm-preflight");
+  var swarmPreflightStatus = $id("cb-swarm-preflight-status");
+  var swarmPreflightList = $id("cb-swarm-preflight-list");
+  var swarmRecheckBtn = $id("cb-swarm-recheck");
+  var swarmClearCdBtn = $id("cb-swarm-clear-cd");
+  var swarmCommitWsBtn = $id("cb-swarm-commit-ws");
+  var swarmAutoLandCb = $id("cb-swarm-autoland");
+  var swarmConsentBox = $id("cb-swarm-consent");
+  var swarmConsentChk = $id("cb-swarm-consent-chk");
+  var swarmConsentDetail = $id("cb-swarm-consent-detail");
+  var ROLE_LABELS = { dev: "Dev", so: "Second opinion", ref: "Referee" };
+  var ROLE_ELS = {};
+  ["dev", "so", "ref"].forEach(function (r) {
+    var p = "cb-swarm-" + r;
+    ROLE_ELS[r] = {
+      label: ROLE_LABELS[r],
+      drvSel: $id(p),
+      modSel: $id(p + "-model"),
+      customEl: $id(p + "-model-custom"),
+      metaEl: $id(p + "-meta"),
+      effSel: $id(p + "-eff")
+    };
+  });
+  var swarmDevSel = ROLE_ELS.dev.drvSel;
+  var swarmRefSel = ROLE_ELS.ref.drvSel;
+  var swarmDevModelSel = ROLE_ELS.dev.modSel;
+  var swarmRefModelSel = ROLE_ELS.ref.modSel;
+  var swarmDevModelCustom = ROLE_ELS.dev.customEl;
+  var swarmRefModelCustom = ROLE_ELS.ref.customEl;
+  var swarmDevEffSel = ROLE_ELS.dev.effSel;
+  var swarmRefEffSel = ROLE_ELS.ref.effSel;
+  var swarmSoSel = ROLE_ELS.so.drvSel;
+  var swarmSoExtra = $id("cb-swarm-so-extra");
+  var swarmSoModelSel = ROLE_ELS.so.modSel;
+  var swarmSoModelCustom = ROLE_ELS.so.customEl;
+  var swarmSoEffSel = ROLE_ELS.so.effSel;
   var swarmPreflightData = null;
   var swarmPreflightLoading = false;
   var preflightSeq = 0;
 
   function findSwarmDriver(name) {
-    if (!swarmPreflightData || !swarmPreflightData.drivers) return null;
-    for (var i = 0; i < swarmPreflightData.drivers.length; i++) {
-      if (swarmPreflightData.drivers[i].name === name) return swarmPreflightData.drivers[i];
-    }
-    return null;
+    return (swarmPreflightData && swarmPreflightData.drivers || []).find(function (d) { return d.name === name; }) || null;
   }
 
   function getSelectedModelValue(selEl, customEl) {
     if (!selEl) return null;
-    if (selEl.value === "__custom__") {
-      var v = customEl ? customEl.value.trim() : "";
-      return v || null;
-    }
-    return selEl.value ? selEl.value : null;
+    if (selEl.value === "__custom__") return (customEl && customEl.value.trim()) || null;
+    return selEl.value || null;
   }
 
   function findDriverModel(drv, modelId) {
-    if (!drv || !drv.models || !modelId) return null;
-    for (var i = 0; i < drv.models.length; i++) {
-      if (drv.models[i].id === modelId) return drv.models[i];
-    }
-    return null;
+    return (drv && drv.models && modelId && drv.models.find(function (m) { return m.id === modelId; })) || null;
   }
 
   function getSwarmRoleEls(role) {
-    if (role === "dev") {
-      return { label: "Dev", drvSel: swarmDevSel, modSel: swarmDevModelSel, customEl: swarmDevModelCustom, metaEl: swarmDevMeta, effSel: swarmDevEffSel };
-    }
-    if (role === "so") {
-      return { label: "Second opinion", drvSel: swarmSoSel, modSel: swarmSoModelSel, customEl: swarmSoModelCustom, metaEl: swarmSoMeta, effSel: swarmSoEffSel };
-    }
-    return { label: "Referee", drvSel: swarmRefSel, modSel: swarmRefModelSel, customEl: swarmRefModelCustom, metaEl: swarmRefMeta, effSel: swarmRefEffSel };
+    return ROLE_ELS[role] || ROLE_ELS.ref;
   }
 
   function resolveSelectedModelFamily(role) {
@@ -111,31 +106,22 @@ window.__autocrankSwarmPreflight = function (ctx) {
       savedVal = localStorage.getItem("autocrank_swarm_model:" + role + ":" + drvName) || "";
     } catch (e) {}
     modSel.innerHTML = "";
-    var defOpt = document.createElement("option");
-    defOpt.value = "";
     var defLbl = drv && drv.default_model ? ("Driver default (" + drv.default_model + ")") : "(driver default)";
     if (drv && drv.default_cooldown) defLbl += " [COOLDOWN]";
-    defOpt.textContent = defLbl;
-    modSel.appendChild(defOpt);
+    modSel.appendChild(D.el("option", { value: "", text: defLbl }));
 
     if (drv && drv.models && drv.models.length) {
       drv.models.forEach(function (m) {
-        var opt = document.createElement("option");
-        opt.value = m.id;
         var pieces = [m.label || m.id];
         if (m.label && m.label !== m.id) pieces.push(m.id);
         if (m.ledger_runs > 0 && m.ledger_ok_rate) {
           pieces.push(m.ledger_ok_rate + (m.ledger_avg_wall_s ? ", ~" + m.ledger_avg_wall_s + "s" : ""));
         }
         if (m.cooldown) pieces.push("[" + m.cooldown + "]");
-        opt.textContent = pieces.join(" \u00b7 ");
-        modSel.appendChild(opt);
+        modSel.appendChild(D.el("option", { value: m.id, text: pieces.join(" \u00b7 ") }));
       });
     }
-    var custOpt = document.createElement("option");
-    custOpt.value = "__custom__";
-    custOpt.textContent = "Custom model slug\u2026";
-    modSel.appendChild(custOpt);
+    modSel.appendChild(D.el("option", { value: "__custom__", text: "Custom model slug\u2026" }));
 
     var target = prevVal || savedVal;
     if (target && Array.from(modSel.options).some(function (o) { return o.value === target; })) {
@@ -208,10 +194,7 @@ window.__autocrankSwarmPreflight = function (ctx) {
     }
 
     lines.forEach(function (item) {
-      var row = document.createElement("div");
-      row.className = "cb-swarm-meta-line tone-" + item.tone;
-      row.textContent = item.text;
-      metaEl.appendChild(row);
+      metaEl.appendChild(D.el("div", { className: "cb-swarm-meta-line tone-" + item.tone, text: item.text }));
     });
     return blockers;
   }
@@ -414,34 +397,16 @@ window.__autocrankSwarmPreflight = function (ctx) {
       swarmPreflightStatus.textContent = "Environment & providers ready" + (uniqueRunners.length ? (" \u00b7 runners: " + uniqueRunners.join(", ")) : "");
     }
 
-    blockers.forEach(function (b) {
-      var el = document.createElement("div");
-      el.className = "cb-swarm-pf-item is-blocker";
-      var msg = document.createElement("div");
-      msg.textContent = b.message;
-      el.appendChild(msg);
-      if (b.fix_hint) {
-        var hint = document.createElement("div");
-        hint.className = "cb-swarm-pf-hint";
-        hint.textContent = b.fix_hint;
-        el.appendChild(hint);
-      }
-      swarmPreflightList.appendChild(el);
-    });
-    warnings.forEach(function (w) {
-      var el = document.createElement("div");
-      el.className = "cb-swarm-pf-item is-warning";
-      var msg = document.createElement("div");
-      msg.textContent = w.message;
-      el.appendChild(msg);
-      if (w.fix_hint) {
-        var hint = document.createElement("div");
-        hint.className = "cb-swarm-pf-hint";
-        hint.textContent = w.fix_hint;
-        el.appendChild(hint);
-      }
-      swarmPreflightList.appendChild(el);
-    });
+    function appendPreflightItems(items, cls) {
+      items.forEach(function (item) {
+        swarmPreflightList.appendChild(D.el("div", { className: "cb-swarm-pf-item " + cls }, [
+          D.el("div", { text: item.message }),
+          item.fix_hint ? D.el("div", { className: "cb-swarm-pf-hint", text: item.fix_hint }) : null
+        ]));
+      });
+    }
+    appendPreflightItems(blockers, "is-blocker");
+    appendPreflightItems(warnings, "is-warning");
 
     var devEntry = swarmDevSel ? findSwarmDriver(swarmDevSel.value) : null;
     var unattendedFlag = (devEntry && devEntry.unattended_flag) ? devEntry.unattended_flag : "";
@@ -561,11 +526,7 @@ window.__autocrankSwarmPreflight = function (ctx) {
     if (swarmClearCdBtn) {
       swarmClearCdBtn.addEventListener("click", function () {
         if (swarmErr) swarmErr.hidden = true;
-        fetch("/api/swarm/cooldowns/clear", {
-          method: "POST",
-          headers: { "X-Autocrank-Csrf": DATA.csrf }
-        })
-          .then(window.autocrankParseJsonResponse)
+        D.postJson("/api/swarm/cooldowns/clear", undefined, { csrf: DATA.csrf })
           .then(function (res) {
             if (!res.ok && swarmErr) {
               swarmErr.textContent = (res.body && res.body.error) || ("Failed to clear cooldowns (HTTP " + res.status + ").");
@@ -587,11 +548,7 @@ window.__autocrankSwarmPreflight = function (ctx) {
         if (swarmErr) swarmErr.hidden = true;
         swarmCommitWsBtn.disabled = true;
         swarmCommitWsBtn.textContent = "Committing\u2026";
-        fetch("/api/swarm/commit-workspace", {
-          method: "POST",
-          headers: { "X-Autocrank-Csrf": DATA.csrf }
-        })
-          .then(window.autocrankParseJsonResponse)
+        D.postJson("/api/swarm/commit-workspace", undefined, { csrf: DATA.csrf })
           .then(function (res) {
             swarmCommitWsBtn.disabled = false;
             if (!res.ok) {
@@ -686,15 +643,7 @@ window.__autocrankSwarmPreflight = function (ctx) {
         auto_land: !!document.getElementById("cb-swarm-autoland").checked,
         allow_unattended: !!(swarmConsentChk && swarmConsentBox && !swarmConsentBox.hidden && swarmConsentChk.checked)
       };
-      fetch("/api/swarm/start", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Autocrank-Csrf": DATA.csrf
-        },
-        body: JSON.stringify(payload)
-      })
-        .then(window.autocrankParseJsonResponse)
+      D.postJson("/api/swarm/start", payload, { csrf: DATA.csrf })
         .then(function (res) {
           if (swarmLaunchBtn) { swarmLaunchBtn.disabled = false; swarmLaunchBtn.textContent = idleSubmitLabel; }
           if (!res.ok) {

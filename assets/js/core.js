@@ -302,17 +302,7 @@ document.addEventListener("click", function (ev) {
 });
 
 window.autocrankParseJsonResponse = function (r) {
-  return r.text().then(function (txt) {
-    try {
-      return { ok: r.ok, status: r.status, body: txt ? JSON.parse(txt) : null };
-    } catch (_) {
-      var msg = (txt || "").trim();
-      if (r.status === 403 && /csrf/i.test(msg)) {
-        msg = "Session expired after server restart. Reload the page and try again.";
-      }
-      return { ok: r.ok, status: r.status, body: { error: msg || ("HTTP " + r.status) } };
-    }
-  });
+  return window.autocrankDom.parseJsonResponse(r);
 };
 
 window.autocrankFmtElapsed = function (ms) {

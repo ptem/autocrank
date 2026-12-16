@@ -123,38 +123,35 @@
       swarmDrawerErr.hidden = false;
       swarmDrawerErr.textContent = text;
       if (opts && opts.offerCommitMain) {
-        var wrap = document.createElement("span");
-        wrap.className = "cb-swarm-err-inline";
-        var btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn ctrl-sm primary";
-        btn.textContent = "Commit main & retry";
-        btn.addEventListener("click", function () {
-          btn.disabled = true;
-          btn.textContent = "Committing\u2026";
-          fetch("/api/swarm/commit-workspace", {
-            method: "POST",
-            headers: { "X-Autocrank-Csrf": DATA.csrf }
-          })
-            .then(window.autocrankParseJsonResponse)
-            .then(function (r) {
-              if (!r.ok) {
-                reportSwarmDrawerError((r.body && r.body.error) || ("Commit failed (HTTP " + r.status + ")."));
-                return;
-              }
-              runSwarmLand();
-            })
-            .catch(function (err) {
-              reportSwarmDrawerError("Commit failed: " + err);
-            });
+        var D = window.autocrankDom;
+        var btn = D.el("button", {
+          type: "button",
+          className: "btn ctrl-sm primary",
+          text: "Commit main & retry",
+          on: {
+            click: function () {
+              btn.disabled = true;
+              btn.textContent = "Committing\u2026";
+              D.postJson("/api/swarm/commit-workspace", undefined, { csrf: DATA.csrf })
+                .then(function (r) {
+                  if (!r.ok) {
+                    reportSwarmDrawerError((r.body && r.body.error) || ("Commit failed (HTTP " + r.status + ")."));
+                    return;
+                  }
+                  runSwarmLand();
+                })
+                .catch(function (err) {
+                  reportSwarmDrawerError("Commit failed: " + err);
+                });
+            }
+          }
         });
-        var syncLink = document.createElement("a");
-        syncLink.className = "btn ctrl-sm";
-        syncLink.href = "/sync" + (DATA.activeThread ? ("?t=" + encodeURIComponent(DATA.activeThread)) : "");
-        syncLink.textContent = "Open Sync";
-        wrap.appendChild(btn);
-        wrap.appendChild(syncLink);
-        swarmDrawerErr.appendChild(wrap);
+        var syncLink = D.el("a", {
+          className: "btn ctrl-sm",
+          href: "/sync" + (DATA.activeThread ? ("?t=" + encodeURIComponent(DATA.activeThread)) : ""),
+          text: "Open Sync"
+        });
+        swarmDrawerErr.appendChild(D.el("span", { className: "cb-swarm-err-inline" }, [btn, syncLink]));
       }
       return;
     }
@@ -277,29 +274,24 @@
         el.classList.toggle("is-swarm-active", active);
       }
       if (swarmChips) {
-        var btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "cb-swarm-worker" + (c.key === swarmSelectedKey ? " active" : "");
-        btn.setAttribute("title", c.title + (c.summary ? " \u2014 " + c.summary : ""));
-        var left = document.createElement("span");
-        left.className = "cb-swarm-worker-left";
-        var dot = document.createElement("span");
-        dot.className = "cb-swarm-worker-dot tone-" + tone;
-        var slug = document.createElement("span");
-        slug.className = "cb-swarm-worker-slug";
-        slug.textContent = c.card;
-        left.appendChild(dot);
-        left.appendChild(slug);
-        var code = document.createElement("span");
-        code.className = "cb-swarm-worker-code tone-" + tone;
-        code.textContent = swarmPhaseCode(c);
-        btn.appendChild(left);
-        btn.appendChild(code);
-        btn.addEventListener("click", function () {
-          openSwarmLog(c);
-          renderSwarmState(swarmRun);
-        });
-        swarmChips.appendChild(btn);
+        var D = window.autocrankDom;
+        swarmChips.appendChild(D.el("button", {
+          type: "button",
+          className: "cb-swarm-worker" + (c.key === swarmSelectedKey ? " active" : ""),
+          title: c.title + (c.summary ? " \u2014 " + c.summary : ""),
+          on: {
+            click: function () {
+              openSwarmLog(c);
+              renderSwarmState(swarmRun);
+            }
+          }
+        }, [
+          D.el("span", { className: "cb-swarm-worker-left" }, [
+            D.el("span", { className: "cb-swarm-worker-dot tone-" + tone }),
+            D.el("span", { className: "cb-swarm-worker-slug", text: c.card })
+          ]),
+          D.el("span", { className: "cb-swarm-worker-code tone-" + tone, text: swarmPhaseCode(c) })
+        ]));
       }
     });
 
@@ -383,8 +375,7 @@
     clearSwarmDrawerError();
     setSwarmLandBusy(true);
     var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/land/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
-    fetch(url, { method: "POST", headers: { "X-Autocrank-Csrf": DATA.csrf } })
-      .then(window.autocrankParseJsonResponse)
+    window.autocrankDom.postJson(url, undefined, { csrf: DATA.csrf })
       .then(function (res) {
         setSwarmLandBusy(false);
         if (res.ok) {
@@ -427,15 +418,7 @@
         }, 120);
       }
       var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/fidelity/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
-      fetch(url, {
-        method: "POST",
-        headers: {
-          "X-Autocrank-Csrf": DATA.csrf,
-          "Content-Type": "application/json"
-        },
-        body: "{}"
-      })
-        .then(window.autocrankParseJsonResponse)
+      window.autocrankDom.postJson(url, {}, { csrf: DATA.csrf })
         .then(function (res) {
           if (fidStreamTimer) { clearTimeout(fidStreamTimer); fidStreamTimer = null; }
           if (res.ok && res.body) {
@@ -478,8 +461,7 @@
     clearSwarmDrawerError();
     setSwarmDiscardBusy(true);
     var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/discard/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
-    fetch(url, { method: "POST", headers: { "X-Autocrank-Csrf": DATA.csrf } })
-      .then(window.autocrankParseJsonResponse)
+    window.autocrankDom.postJson(url, undefined, { csrf: DATA.csrf })
       .then(function (res) {
         setSwarmDiscardBusy(false);
         if (res.ok && res.body) {

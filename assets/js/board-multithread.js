@@ -27,30 +27,7 @@
     }, 2600);
   }
 
-  function postForm(url, params) {
-    var body = new URLSearchParams();
-    Object.keys(params).forEach(function (k) {
-      if (params[k] !== undefined && params[k] !== null) {
-        body.set(k, String(params[k]));
-      }
-    });
-    return fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Autocrank-Csrf": params.csrf || "",
-      },
-      body: body.toString(),
-    }).then(function (resp) {
-      return resp.text().then(function (txt) {
-        var data = null;
-        try {
-          data = JSON.parse(txt);
-        } catch (_) {}
-        return { ok: resp.ok, status: resp.status, data: data, text: txt };
-      });
-    });
-  }
+  var postForm = window.autocrankDom.postForm;
 
   function hydrateThreadInspectorHeader(bodyEl, headerRoot) {
     var payload = qs(".pm-drawer-payload", bodyEl);
@@ -75,13 +52,7 @@
     wireInspectorMutations(root);
   }
 
-  function escHtml(s) {
-    return String(s || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
+  var escHtml = window.autocrankDom.esc;
 
   function ensureLifecycleDialog() {
     var dlg = qs("#pm-lifecycle-dialog");

@@ -1,10 +1,5 @@
 (function () {
-  function escHtml(s) {
-    return String(s || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-  }
+  var escHtml = window.autocrankDom.esc;
 
   function renderSubchecksHtml(subs) {
     if (!subs || !subs.length) return "";

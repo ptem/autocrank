@@ -30,9 +30,8 @@ window.__autocrankBoardLayers = function (ctx) {
   var openUnattachedDead = false;
 
   // ---- Layer -1 Collapsible Paper Stacks ----
-  function escHtml(s) {
-    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
+  var D = window.autocrankDom;
+  var escHtml = D.esc;
   function chevSvg() {
     return '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>';
   }
@@ -543,6 +542,26 @@ window.__autocrankBoardLayers = function (ctx) {
     });
 
     var pinnedId = ctx.getPinnedId();
+    function makeDeadRow(d, glyph, titleAttr, withHover) {
+      var onMap = {
+        click: function (ev) { ev.stopPropagation(); selectDeadEnd(d.id); }
+      };
+      if (withHover) {
+        onMap.mouseenter = function () { highlightDeadPeers(d); };
+        onMap.mouseleave = clearDeadPeerHighlights;
+      }
+      return D.el("button", {
+        type: "button",
+        className: "cb-dead-row" + (ctx.getPinnedId() === d.id ? " is-selected" : ""),
+        title: titleAttr,
+        on: onMap
+      }, [
+        D.el("span", { className: "mono t-mute cb-dead-row-glyph", text: glyph }),
+        D.el("span", { className: "cb-dead-row-title", text: d.title }),
+        d.hasCx ? D.el("span", { className: "mono t-mute dead-cx-tag", text: "cx" }) : null
+      ]);
+    }
+
     deadLayerEl.innerHTML = "";
     Object.keys(byCard).forEach(function (cid) {
       var host = DATA.nodes[cid];
@@ -552,81 +571,36 @@ window.__autocrankBoardLayers = function (ctx) {
       var anyCx = entries.some(function (e) { return !!e.dead.hasCx; });
       var hasActiveDead = entries.some(function (e) { return e.dead.id === pinnedId; });
 
-      var skirt = document.createElement("div");
-      skirt.className = "cb-dead-skirt" + (isOpen ? " is-open" : "") + (hasActiveDead ? " is-active" : "");
-      skirt.setAttribute("data-host-id", cid);
-      skirt.style.left = host.x.toFixed(1) + "px";
-      skirt.style.top = (host.y + host.h - 1).toFixed(1) + "px";
-      skirt.style.width = host.w.toFixed(1) + "px";
-
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "cb-dead-skirt-btn";
-      btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-
-      var leftSpan = document.createElement("span");
-      leftSpan.className = "cb-dead-skirt-left";
-      var tag = document.createElement("span");
-      tag.className = "c-kind is-dead";
-      tag.textContent = "DEAD";
-      var cnt = document.createElement("span");
-      cnt.className = "mono t-sub";
-      cnt.textContent = "\u00b7 " + entries.length + " pruned";
-      leftSpan.appendChild(tag);
-      leftSpan.appendChild(cnt);
-      if (anyCx) {
-        var cx = document.createElement("span");
-        cx.className = "mono t-mute dead-cx-tag";
-        cx.textContent = "cx";
-        leftSpan.appendChild(cx);
-      }
-      var chev = document.createElement("span");
-      chev.className = "cb-dead-skirt-chev";
-      chev.textContent = isOpen ? "\u25be" : "\u25b8";
-      btn.appendChild(leftSpan);
-      btn.appendChild(chev);
-
-      btn.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        openUnattachedDead = false;
-        openDeadSkirtCardId = isOpen ? null : cid;
-        clearDeadPeerHighlights();
-        renderDeadEnds();
-      });
-      skirt.appendChild(btn);
-
-      if (isOpen) {
-        var pop = document.createElement("div");
-        pop.className = "cb-dead-pop";
-        entries.forEach(function (item) {
-          var row = document.createElement("button");
-          row.type = "button";
-          row.className = "cb-dead-row" + (ctx.getPinnedId() === item.dead.id ? " is-selected" : "");
-          row.title = item.dead.title + " \u2014 " + item.roleLabel;
-          var rGlyph = document.createElement("span");
-          rGlyph.className = "mono t-mute cb-dead-row-glyph";
-          rGlyph.textContent = item.role;
-          var rTitle = document.createElement("span");
-          rTitle.className = "cb-dead-row-title";
-          rTitle.textContent = item.dead.title;
-          row.appendChild(rGlyph);
-          row.appendChild(rTitle);
-          if (item.dead.hasCx) {
-            var rCx = document.createElement("span");
-            rCx.className = "mono t-mute dead-cx-tag";
-            rCx.textContent = "cx";
-            row.appendChild(rCx);
+      var skirt = D.el("div", {
+        className: "cb-dead-skirt" + (isOpen ? " is-open" : "") + (hasActiveDead ? " is-active" : ""),
+        "data-host-id": cid,
+        style: { left: host.x.toFixed(1) + "px", top: (host.y + host.h - 1).toFixed(1) + "px", width: host.w.toFixed(1) + "px" }
+      }, [
+        D.el("button", {
+          type: "button",
+          className: "cb-dead-skirt-btn",
+          "aria-expanded": isOpen ? "true" : "false",
+          on: {
+            click: function (ev) {
+              ev.stopPropagation();
+              openUnattachedDead = false;
+              openDeadSkirtCardId = isOpen ? null : cid;
+              clearDeadPeerHighlights();
+              renderDeadEnds();
+            }
           }
-          row.addEventListener("mouseenter", function () { highlightDeadPeers(item.dead); });
-          row.addEventListener("mouseleave", function () { clearDeadPeerHighlights(); });
-          row.addEventListener("click", function (ev) {
-            ev.stopPropagation();
-            selectDeadEnd(item.dead.id);
-          });
-          pop.appendChild(row);
-        });
-        skirt.appendChild(pop);
-      }
+        }, [
+          D.el("span", { className: "cb-dead-skirt-left" }, [
+            D.el("span", { className: "c-kind is-dead", text: "DEAD" }),
+            D.el("span", { className: "mono t-sub", text: "\u00b7 " + entries.length + " pruned" }),
+            anyCx ? D.el("span", { className: "mono t-mute dead-cx-tag", text: "cx" }) : null
+          ]),
+          D.el("span", { className: "cb-dead-skirt-chev", text: isOpen ? "\u25be" : "\u25b8" })
+        ]),
+        isOpen ? D.el("div", { className: "cb-dead-pop" }, entries.map(function (item) {
+          return makeDeadRow(item.dead, item.role, item.dead.title + " \u2014 " + item.roleLabel, true);
+        })) : null
+      ]);
 
       deadLayerEl.appendChild(skirt);
     });
@@ -639,47 +613,24 @@ window.__autocrankBoardLayers = function (ctx) {
         deadUnattachedEl.hidden = false;
         deadUnattachedEl.innerHTML = "";
         if (openUnattachedDead) {
-          var uPop = document.createElement("div");
-          uPop.className = "cb-dead-unattached-pop";
-          unattached.forEach(function (d) {
-            var row = document.createElement("button");
-            row.type = "button";
-            row.className = "cb-dead-row" + (ctx.getPinnedId() === d.id ? " is-selected" : "");
-            row.title = d.title;
-            var rGlyph = document.createElement("span");
-            rGlyph.className = "mono t-mute cb-dead-row-glyph";
-            rGlyph.textContent = "\u00d7";
-            var rTitle = document.createElement("span");
-            rTitle.className = "cb-dead-row-title";
-            rTitle.textContent = d.title;
-            row.appendChild(rGlyph);
-            row.appendChild(rTitle);
-            if (d.hasCx) {
-              var rCx = document.createElement("span");
-              rCx.className = "mono t-mute dead-cx-tag";
-              rCx.textContent = "cx";
-              row.appendChild(rCx);
-            }
-            row.addEventListener("click", function (ev) {
-              ev.stopPropagation();
-              selectDeadEnd(d.id);
-            });
-            uPop.appendChild(row);
-          });
-          deadUnattachedEl.appendChild(uPop);
+          deadUnattachedEl.appendChild(D.el("div", { className: "cb-dead-unattached-pop" }, unattached.map(function (d) {
+            return makeDeadRow(d, "\u00d7", d.title, false);
+          })));
         }
-        var uBtn = document.createElement("button");
-        uBtn.type = "button";
-        uBtn.className = "cb-hud-btn cb-dead-unattached-btn" + (openUnattachedDead ? " is-on" : "");
-        uBtn.setAttribute("aria-expanded", openUnattachedDead ? "true" : "false");
-        uBtn.innerHTML = '<span class="c-kind is-dead">DEAD</span><span>Thread dead ends (' + unattached.length + ')</span><span class="cb-dead-skirt-chev">' + (openUnattachedDead ? '\u25be' : '\u25b8') + '</span>';
-        uBtn.addEventListener("click", function (ev) {
-          ev.stopPropagation();
-          openDeadSkirtCardId = null;
-          openUnattachedDead = !openUnattachedDead;
-          renderDeadEnds();
-        });
-        deadUnattachedEl.appendChild(uBtn);
+        deadUnattachedEl.appendChild(D.el("button", {
+          type: "button",
+          className: "cb-hud-btn cb-dead-unattached-btn" + (openUnattachedDead ? " is-on" : ""),
+          "aria-expanded": openUnattachedDead ? "true" : "false",
+          html: '<span class="c-kind is-dead">DEAD</span><span>Thread dead ends (' + unattached.length + ')</span><span class="cb-dead-skirt-chev">' + (openUnattachedDead ? '\u25be' : '\u25b8') + '</span>',
+          on: {
+            click: function (ev) {
+              ev.stopPropagation();
+              openDeadSkirtCardId = null;
+              openUnattachedDead = !openUnattachedDead;
+              renderDeadEnds();
+            }
+          }
+        }));
       }
     }
     syncDeadSkirtDimming();

@@ -338,17 +338,8 @@ window.__autocrankBoardOverlays = function (ctx) {
           var targetStatus = wasVerified ? origStatus : "verified";
           vBtn.disabled = true;
           vBtn.textContent = wasVerified ? "Reverting\u2026" : "Verifying\u2026";
-          var body = new URLSearchParams({ csrf: DATA.csrf, status: targetStatus }).toString();
-          fetch(vUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/x-www-form-urlencoded",
-              "X-Autocrank-Csrf": DATA.csrf,
-              "Accept": "application/json"
-            },
-            body: body
-          })
-            .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+          window.autocrankDom.postForm(vUrl, { csrf: DATA.csrf, status: targetStatus }, { headers: { "Accept": "application/json" } })
+            .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.data; })
             .then(function () {
               ctx.markBoardReloadPending();
               vBtn.disabled = false;
@@ -387,17 +378,8 @@ window.__autocrankBoardOverlays = function (ctx) {
           var cUrl = cBtn.getAttribute("data-cb-clear-suspect-url");
           cBtn.disabled = true;
           cBtn.textContent = "Clearing\u2026";
-          var cBody = new URLSearchParams({ csrf: DATA.csrf, suspect: "0" }).toString();
-          fetch(cUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/x-www-form-urlencoded",
-              "X-Autocrank-Csrf": DATA.csrf,
-              "Accept": "application/json"
-            },
-            body: cBody
-          })
-            .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+          window.autocrankDom.postForm(cUrl, { csrf: DATA.csrf, suspect: "0" }, { headers: { "Accept": "application/json" } })
+            .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.data; })
             .then(function () {
               ctx.markBoardReloadPending();
               cBtn.textContent = "Cleared \u2713";
@@ -427,19 +409,10 @@ window.__autocrankBoardOverlays = function (ctx) {
       ctx.setStartingKey(info.cardKey);
       ctx.syncInspActions(info);
       var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/run-referee";
-      var body = new URLSearchParams({ csrf: DATA.csrf, driver: inspDriver.value }).toString();
-      fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "X-Autocrank-Csrf": DATA.csrf,
-          "X-Autocrank-Async": "1"
-        },
-        body: body
-      })
+      window.autocrankDom.postForm(url, { csrf: DATA.csrf, driver: inspDriver.value }, { headers: { "X-Autocrank-Async": "1" } })
         .then(function (r) {
           if (!r.ok) throw new Error("HTTP " + r.status);
-          return r.json();
+          return r.data;
         })
         .then(function (res) {
           ctx.setStartingKey(null);
@@ -525,15 +498,7 @@ window.__autocrankBoardOverlays = function (ctx) {
       refLogCancel.disabled = true;
       refLogCancel.textContent = "Cancelling\u2026";
       if (refLogStatus) refLogStatus.textContent = "Cancelling\u2026";
-      fetch("/api/jobs/" + encodeURIComponent(jid) + "/cancel", {
-        method: "POST",
-        headers: { "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }
-      })
-        .then(function (r) {
-          return r.json().catch(function () { return {}; }).then(function (body) {
-            return { ok: r.ok, status: r.status, body: body };
-          });
-        })
+      window.autocrankDom.postJson("/api/jobs/" + encodeURIComponent(jid) + "/cancel")
         .then(function (res) {
           if (!res.ok) {
             refLogCancel.disabled = false;
