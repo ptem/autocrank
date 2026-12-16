@@ -310,6 +310,14 @@ pub struct ExcerptFrontmatter {
     /// Excluded from `merkle_hash`; pauses downstream Frontier/Swarm until cleared by a human.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub suspect: bool,
+    /// Confirmed erratum on the published source statement (orthogonal to verbatim PDF
+    /// transcription `status`). Excluded from `merkle_hash`; blocks any active card that
+    /// directly cites this excerpt while resolved (0 active citers) errata stay calm in triage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erratum: Option<String>,
+    /// Optional `"thread/card"` reference to an audited project card superseding this erratum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     /// Excerpt-to-excerpt context links inside `library/` (`"other-slug"` in the same source
     /// or `"other-source#slug"`). Hashed transitively into citing cards and inlined into blind referees.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -321,6 +329,24 @@ pub struct ExcerptFrontmatter {
 }
 
 impl ExcerptFrontmatter {
+    pub fn erratum_note(&self) -> Option<&str> {
+        self.erratum
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_erratum(&self) -> bool {
+        self.erratum_note().is_some()
+    }
+
+    pub fn superseded_by_card(&self) -> Option<&str> {
+        self.superseded_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     /// Effective starting PDF page: explicit `page_start` if set (> 0), otherwise the first
     /// positive integer parsed from `pages` (e.g. `"49-50"` -> `Some(49)`, `"13,69"` -> `Some(13)`,
     /// `"p. 17"` -> `Some(17)`). Never extracts arbitrary digits from `locator`.

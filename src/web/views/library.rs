@@ -1,5 +1,4 @@
 use super::shell::{AccessMode, PageChrome, page_shell, render_status_chip};
-use crate::frontier::source_citation_blast_radius;
 use crate::graph::excerpt_status_glyph;
 use crate::library::{MAX_TRANSCRIPT_BYTES, SearchReport, excerpt_canonical_url, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_in_workspace};
@@ -224,26 +223,6 @@ pub struct LibraryPartial {
     pub pdf_empty_html: String,
 }
 
-fn render_edit_source_btn(
-    ws: &Workspace,
-    sid: &str,
-    src: &LibrarySource,
-    active_excerpt: Option<&str>,
-) -> String {
-    let sid_esc = escape_html(sid);
-    let (direct_cites, total_blast, _) = source_citation_blast_radius(ws, sid);
-    let ex_attr = active_excerpt.map(escape_html).unwrap_or_default();
-    format!(
-        r#"<button type="button" data-lib-edit-open="1" data-src-id="{sid_esc}" data-src-excerpt="{ex_attr}" data-src-citation="{cit_attr}" data-src-kind="{kind_attr}" data-src-doi="{doi_attr}" data-src-url="{url_attr}" data-src-identifier="{ident_attr}" data-src-note="{note_attr}" data-src-direct="{direct_cites}" data-src-total="{total_blast}">Edit metadata</button>"#,
-        cit_attr = escape_html(&src.citation),
-        kind_attr = escape_html(src.effective_kind().label()),
-        doi_attr = escape_html(src.doi.as_deref().unwrap_or("")),
-        url_attr = escape_html(src.safe_web_url().unwrap_or("")),
-        ident_attr = escape_html(src.identifier.as_deref().unwrap_or("")),
-        note_attr = escape_html(&src.ref_note),
-    )
-}
-
 fn render_library_tree(
     ws: &Workspace,
     active_thread: &ThreadData,
@@ -290,11 +269,19 @@ fn render_library_tree(
 
         if let Some(map) = ex_map {
             for (ex_slug, doc) in map {
-                let glyph = excerpt_status_glyph(lib, sid, ex_slug, doc);
-                let bucket = if doc.frontmatter.suspect {
+                let uses = ex_use_counts
+                    .get(&(sid.clone(), ex_slug.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let mut glyph = excerpt_status_glyph(lib, sid, ex_slug, doc);
+                let has_erratum = doc.frontmatter.has_erratum();
+                if has_erratum && uses > 0 {
+                    glyph.tone = "err";
+                }
+                let bucket = if doc.frontmatter.suspect || (has_erratum && uses > 0) {
                     susp_ct += 1;
                     "suspect"
-                } else if lib.is_excerpt_verified(sid, ex_slug) {
+                } else if has_erratum || lib.is_excerpt_verified(sid, ex_slug) {
                     ver_ct += 1;
                     "clean"
                 } else {
@@ -304,10 +291,6 @@ fn render_library_tree(
                 let is_act = selected_source == Some(sid.as_str())
                     && selected_excerpt == Some(ex_slug.as_str());
                 let act_cls = if is_act { " active" } else { "" };
-                let uses = ex_use_counts
-                    .get(&(sid.clone(), ex_slug.clone()))
-                    .copied()
-                    .unwrap_or(0);
                 let uses_lbl = if uses == 1 {
                     "1 use".to_string()
                 } else {
@@ -507,9 +490,10 @@ fn render_library_excerpt_meta_strip(
     sid: &str,
     ex_slug: &str,
     ex_doc: &crate::model::ExcerptDoc,
-) -> (String, bool, usize) {
+) -> (String, Option<String>, usize) {
     let mut used_by_links: Vec<String> = Vec::new();
     let mut audited_by_links: Vec<String> = Vec::new();
+    let mut first_auditor: Option<String> = None;
     let mut direct_active_citers: usize = 0;
     for (t_slug, td) in &ws.threads {
         for (c_id, cdoc) in &td.claims {
@@ -543,6 +527,9 @@ fn render_library_excerpt_meta_strip(
                     used_by_links.push(chip.clone());
                 }
                 if audits_direct {
+                    if first_auditor.is_none() {
+                        first_auditor = Some(format!("{t_slug}/{c_id}"));
+                    }
                     audited_by_links.push(chip);
                 }
             }
@@ -618,11 +605,7 @@ fn render_library_excerpt_meta_strip(
     } else {
         format!(r#"<div class="ex-meta-strip">{meta_rows}</div>"#)
     };
-    (
-        meta_strip,
-        audited_by_links.is_empty(),
-        direct_active_citers,
-    )
+    (meta_strip, first_auditor, direct_active_citers)
 }
 
 #[expect(
@@ -726,53 +709,41 @@ fn render_library_excerpt_partial(
         "Verify excerpt"
     };
     let has_next_todo = !is_verified && lib.next_unverified_excerpt(sid, ex_slug).is_some();
-    let verify_btn = if mode.is_read_only() || is_verified {
-        String::new()
-    } else if has_next_todo {
-        format!(
-            r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline-flex;gap:8px;align-items:center" data-lib-dirty-guard="1">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
-  <button type="submit">{verify_label}</button>
-  <button type="submit" name="advance" value="1" class="primary">Verify &amp; next</button>
-</form>"#
-        )
+    let (verify_btn, suspect_btn) = if mode.is_read_only() {
+        (String::new(), String::new())
     } else {
-        format!(
-            r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline" data-lib-dirty-guard="1">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
-  <button type="submit" class="primary">{verify_label}</button>
-</form>"#
-        )
-    };
-    let suspect_btn = if mode.is_read_only() {
-        String::new()
-    } else if is_suspect {
-        format!(
-            r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/suspect" style="display:inline" data-lib-dirty-guard="1">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
-  <input type="hidden" name="suspect" value="0" />
-  <button type="submit" class="btn-danger is-on">Clear suspect</button>
-</form>"#
-        )
-    } else {
-        format!(
-            r#"<button type="button" class="btn-danger" data-lib-suspect-open="1" data-src-id="{sid_esc}" data-ex-slug="{ex_esc}" data-ex-title="{title_esc}">Flag as suspect</button>"#,
-            title_esc = escape_html(&ex_doc.frontmatter.title),
+        let title_esc = escape_html(&ex_doc.frontmatter.title);
+        super::source_flags::render_excerpt_verify_and_suspect_btns(
+            &sid_esc,
+            &ex_esc,
+            &title_esc,
+            csrf_esc,
+            &hidden_t_val,
+            verify_label,
+            (is_verified, has_next_todo, is_suspect),
         )
     };
     let edit_meta_btn = if mode.is_read_only() {
         String::new()
     } else if let Some(s) = src {
-        render_edit_source_btn(ws, sid, s, Some(ex_slug))
+        super::source_flags::render_edit_source_btn(ws, sid, s, Some(ex_slug))
     } else {
         String::new()
     };
 
-    let (meta_strip, no_auditors, direct_active_citers) =
+    let (meta_strip, first_auditor, direct_active_citers) =
         render_library_excerpt_meta_strip(ws, sid, ex_slug, ex_doc);
+    let no_auditors = first_auditor.is_none();
+    let erratum_btn = if mode.is_read_only() {
+        String::new()
+    } else {
+        super::source_flags::render_excerpt_erratum_btn(
+            &sid_esc,
+            &ex_esc,
+            &ex_doc.frontmatter,
+            first_auditor.as_deref(),
+        )
+    };
 
     let rendered = render_markdown_in_workspace(&ex_doc.body, ws, &active_thread.slug);
     let is_stub = ex_doc.verbatim_body.trim().is_empty()
@@ -841,7 +812,11 @@ fn render_library_excerpt_partial(
         )
     };
 
-    let ex_glyph = excerpt_status_glyph(lib, sid, ex_slug, ex_doc);
+    let mut ex_glyph = excerpt_status_glyph(lib, sid, ex_slug, ex_doc);
+    let has_erratum = ex_doc.frontmatter.has_erratum();
+    if has_erratum && direct_active_citers > 0 {
+        ex_glyph.tone = "err";
+    }
     let ex_chip = render_status_chip(ex_glyph.tone, ex_glyph.header_code, false);
     let ex_receipt = lib.excerpt_receipts.get(sid).and_then(|m| m.get(ex_slug));
     let method_title = ex_receipt
@@ -873,7 +848,8 @@ fn render_library_excerpt_partial(
     } else {
         String::new()
     };
-    let suspect_note = super::source_flags::excerpt_header_status_note(is_suspect, eff_status);
+    let suspect_note =
+        super::source_flags::excerpt_header_status_note(is_suspect, has_erratum, eff_status);
     let pg_meta = ex_doc
         .frontmatter
         .display_locator()
@@ -898,6 +874,11 @@ fn render_library_excerpt_partial(
     let flag_note = src.map_or_else(String::new, |s| {
         super::source_flags::render_source_scan_flags_inline(&s.scan_flags)
     });
+    let erratum_banner = super::source_flags::render_excerpt_erratum_banner(
+        ws,
+        &ex_doc.frontmatter,
+        direct_active_citers,
+    );
     let head_html = format!(
         r#"<div class="center-head lib-head lib-head-rule st-{tone}">
   <img class="lib-babel-head-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
@@ -910,9 +891,9 @@ fn render_library_excerpt_partial(
       <span{method_title}>{ex_chip}</span>
       {pg_meta}{signed_by_meta}{suspect_note}
     </div>
-    {flag_note}
+    {erratum_banner}{flag_note}
   </div>
-  <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0">{copy_btn}{edit_meta_btn}{suspect_btn}{verify_btn}</div>
+  <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0">{copy_btn}{edit_meta_btn}{erratum_btn}{suspect_btn}{verify_btn}</div>
 </div>
 {flash_html}"#,
         tone = ex_glyph.tone,
@@ -997,7 +978,7 @@ fn render_library_source_partial(
         })
         .unwrap_or_default();
     let head_actions = if !mode.is_read_only() {
-        let edit_btn = render_edit_source_btn(ws, sid, src, None);
+        let edit_btn = super::source_flags::render_edit_source_btn(ws, sid, src, None);
         let verify_form = if unverified_count > 0 {
             let src_t_val = escape_html(&active_thread.slug);
             let confirm_msg = escape_html(&format!(
@@ -1438,7 +1419,9 @@ pub fn render_library_page(
       </div>
     </form>
   </div>
-</dialog>"#
+</dialog>{erratum_dialog}"#,
+            erratum_dialog =
+                super::source_flags::render_library_erratum_dialog(&csrf_esc, &t_slug_esc),
         )
     };
 

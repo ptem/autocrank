@@ -276,6 +276,14 @@ pub fn excerpt_status_glyph(
             human_verified: false,
         };
     }
+    if ex_doc.frontmatter.has_erratum() {
+        return CardStatusGlyph {
+            tone: "mute",
+            quiet_code: "ERRATUM",
+            header_code: "ERRATUM",
+            human_verified: false,
+        };
+    }
     match lib.effective_excerpt_status(sid, ex) {
         EffectiveExcerptStatus::UnreadableReceipt => CardStatusGlyph {
             tone: "err",
@@ -1177,7 +1185,8 @@ fn classify_source_node(
     if let Some(ex) = ex_opt {
         if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
             let eff_status = ws.library.effective_excerpt_status(sid, ex);
-            let suspect = ex_doc.frontmatter.suspect;
+            let has_erratum = ex_doc.frontmatter.has_erratum();
+            let suspect = ex_doc.frontmatter.suspect || has_erratum;
             let src_caveat = ws
                 .library
                 .index
@@ -1192,8 +1201,14 @@ fn classify_source_node(
                 .is_some_and(|s| s.expects_pdf_blob());
             let target_lbl = if has_pdf { "PDF" } else { "source" };
             let mut blockers = Vec::new();
-            if suspect {
+            if ex_doc.frontmatter.suspect {
                 blockers.push("Flagged as suspect — pauses downstream Frontier/Cook".into());
+            } else if let Some(note) = ex_doc.frontmatter.erratum_note() {
+                let mut msg = format!("Confirmed erratum: {note}");
+                if let Some(rep) = ex_doc.frontmatter.superseded_by_card() {
+                    msg.push_str(&format!(" (rewire to {rep})"));
+                }
+                blockers.push(msg);
             }
             match eff_status {
                 EffectiveExcerptStatus::UnreadableReceipt => {

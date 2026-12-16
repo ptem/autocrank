@@ -2346,14 +2346,20 @@ fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
         if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ctx.ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
                 let glyph = crate::graph::excerpt_status_glyph(&ctx.ws.library, sid, ex, ex_doc);
-                let bcls = match glyph.tone {
-                    "ok" => "success",
-                    "warn" => "warning",
-                    "err" => "error",
-                    _ => "muted",
+                let bcls = if ex_doc.frontmatter.has_erratum() {
+                    "error"
+                } else {
+                    match glyph.tone {
+                        "ok" => "success",
+                        "warn" => "warning",
+                        "err" => "error",
+                        _ => "muted",
+                    }
                 };
                 let status_label = if ex_doc.frontmatter.suspect {
                     "suspect"
+                } else if ex_doc.frontmatter.has_erratum() {
+                    "erratum"
                 } else {
                     ctx.ws
                         .library

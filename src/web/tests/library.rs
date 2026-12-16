@@ -2310,3 +2310,133 @@ async fn uncited_zero_excerpt_external_ref_renders_muted_until_cited() {
         "cited 0-excerpt external_ref must show warning provenance badge"
     );
 }
+
+#[tokio::test]
+async fn excerpt_erratum_blocks_direct_citers_stays_calm_when_rewired_and_clears() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Dependent Claim", CardKind::Claim).unwrap();
+    create_card(
+        root,
+        "t1",
+        "fixed-thm",
+        "Audited Replacement",
+        CardKind::Claim,
+    )
+    .unwrap();
+    let (sid, _) = crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("anible-2018"),
+            kind: crate::model::SourceKind::Paper,
+            citation: "Anible & Keith (2018)",
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    let (ex_slug, _) = crate::library::create_excerpt_with_body(
+        root,
+        &sid,
+        "Theorem 2 (Coefficient extraction)",
+        Some("p. 5"),
+        Some(5),
+        crate::model::ExcerptStatus::Draft,
+        Some("Published coefficient formula without $(-1)^c$ factor."),
+    )
+    .unwrap();
+    // Verify verbatim transcription against PDF and flag suspect initially.
+    crate::library::set_excerpt_status(root, &sid, &ex_slug, crate::model::ExcerptStatus::Verified)
+        .unwrap();
+    crate::library::set_excerpt_suspect_with_reason(root, &sid, &ex_slug, true, Some("sign?"))
+        .unwrap();
+
+    // Wire c1 to cite the excerpt directly and fixed-thm as the audited replacement.
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        format!(
+            "+++\ntitle = \"Dependent Claim\"\nsources = [\"{sid}#{ex_slug}\"]\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nP.\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/fixed-thm.md"),
+        format!(
+            "+++\ntitle = \"Audited Replacement\"\naudited_excerpt = \"{sid}#{ex_slug}\"\n+++\n\n## Statement\n\nCorrected formula.\n\n## Proof\n\nProof.\n"
+        ),
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    // Record erratum via web POST; auto-clears suspect while keeping PDF verification intact.
+    let rec_resp = app
+        .post_form(
+            &format!("/library/{sid}/e/{ex_slug}/erratum"),
+            "csrf=test-csrf&t=t1&action=set&note=Missing+%28-1%29%5Ec+sign+factor&superseded_by=t1%2Ffixed-thm",
+        )
+        .await;
+    assert_eq!(rec_resp.status(), StatusCode::SEE_OTHER);
+
+    let ws_after = Workspace::load(root).unwrap();
+    let ex_after = &ws_after.library.excerpts[&sid][&ex_slug];
+    assert!(!ex_after.frontmatter.suspect);
+    assert_eq!(
+        ex_after.frontmatter.erratum_note(),
+        Some("Missing (-1)^c sign factor")
+    );
+    assert_eq!(
+        ex_after.frontmatter.superseded_by_card(),
+        Some("t1/fixed-thm")
+    );
+    assert!(
+        ws_after.library.is_excerpt_verified(&sid, &ex_slug),
+        "recording erratum must preserve verbatim PDF verification receipt"
+    );
+
+    // While c1 still cites the erratum directly, c1 is tainted and Library marks it red (`st-err`).
+    let eval_cited = crate::merkle::evaluate_workspace(&ws_after);
+    let c1_st = eval_cited.card("t1", "c1").unwrap();
+    assert!(c1_st.has_suspect_taint());
+    let ex_html_cited = app
+        .get_ok(&format!("/library/{sid}/e/{ex_slug}?t=t1"))
+        .await;
+    assert!(ex_html_cited.contains("ERRATUM"));
+    assert!(ex_html_cited.contains("active citer(s) blocked"));
+    assert!(ex_html_cited.contains("t1/fixed-thm"));
+
+    // Rewire c1 to depend on fixed-thm instead of citing the erratum excerpt directly.
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Dependent Claim\"\ndeps = [\"fixed-thm\"]\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nP.\n",
+    )
+    .unwrap();
+    let ws_rewired = Workspace::load(root).unwrap();
+    let eval_rewired = crate::merkle::evaluate_workspace(&ws_rewired);
+    assert!(!eval_rewired.card("t1", "c1").unwrap().has_suspect_taint());
+    let ex_html_resolved = app
+        .get_ok(&format!("/library/{sid}/e/{ex_slug}?t=t1"))
+        .await;
+    assert!(ex_html_resolved.contains("lib-head-rule st-mute"));
+    assert!(ex_html_resolved.contains("Confirmed erratum"));
+    assert!(!ex_html_resolved.contains("active citer(s) blocked"));
+
+    // Clearing erratum removes both erratum and superseded_by while preserving verification.
+    let clr_resp = app
+        .post_form(
+            &format!("/library/{sid}/e/{ex_slug}/erratum"),
+            "csrf=test-csrf&t=t1&action=clear",
+        )
+        .await;
+    assert_eq!(clr_resp.status(), StatusCode::SEE_OTHER);
+    let ws_cleared = Workspace::load(root).unwrap();
+    let ex_cleared = &ws_cleared.library.excerpts[&sid][&ex_slug];
+    assert!(!ex_cleared.frontmatter.has_erratum());
+    assert!(ex_cleared.frontmatter.superseded_by_card().is_none());
+    assert!(ws_cleared.library.is_excerpt_verified(&sid, &ex_slug));
+}

@@ -43,7 +43,7 @@ fn resolve_library_thread<'a>(
     require_default_thread(ws)
 }
 
-fn append_thread_param(url: &str, t: Option<&str>, root: &std::path::Path) -> String {
+pub(super) fn append_thread_param(url: &str, t: Option<&str>, root: &std::path::Path) -> String {
     let Some(slug) = t
         .map(str::trim)
         .filter(|s| !s.is_empty() && is_valid_slug(s))

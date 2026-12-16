@@ -1,8 +1,11 @@
+mod erratum;
 mod ingest;
 mod pdf_scan;
 mod scan;
 mod search;
 
+pub use erratum::set_excerpt_erratum;
+pub(crate) use erratum::{excerpt_prompt_flag_suffix, format_erratum_taint_message};
 pub use ingest::*;
 pub use scan::*;
 pub use search::*;
@@ -215,6 +218,7 @@ impl LibraryData {
                 let key = (sid.as_str(), ex_slug.as_str());
                 if key == cur_key
                     || doc.frontmatter.suspect
+                    || doc.frontmatter.has_erratum()
                     || self.is_excerpt_verified(sid, ex_slug)
                 {
                     continue;
@@ -1732,6 +1736,8 @@ pub fn create_excerpt_with_meta(
             .map(str::to_string),
         status: final_status,
         suspect: false,
+        erratum: None,
+        superseded_by: None,
         context: context
             .iter()
             .map(|s| s.trim().to_string())
@@ -2808,6 +2814,8 @@ mod tests {
             context: vec![],
             conventions: vec![],
             suspect: false,
+            erratum: None,
+            superseded_by: None,
         };
         assert_eq!(
             excerpt_canonical_url(&stacks_src, &mk_ex("Tag 004Z")).as_deref(),
@@ -3331,6 +3339,8 @@ mod tests {
             locator: Some("004Z".into()),
             status: ExcerptStatus::Draft,
             suspect: false,
+            erratum: None,
+            superseded_by: None,
             context: Vec::new(),
             conventions: Vec::new(),
         };

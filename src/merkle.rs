@@ -741,13 +741,18 @@ fn collect_excerpt_taints(
     taint_entries: &mut Vec<TaintEntry>,
     diagnostics: &mut Vec<String>,
 ) {
-    if d.frontmatter.suspect {
+    if d.frontmatter.suspect || d.frontmatter.has_erratum() {
+        let message = if d.frontmatter.suspect {
+            format!("suspect source: {sid}#{ex_slug}")
+        } else {
+            crate::library::format_erratum_taint_message(sid, ex_slug, &d.frontmatter)
+        };
         push_taint_entry(
             taint_entries,
             TaintEntry {
                 category: TaintCategory::SuspectSource,
                 kind: TaintKind::SuspectSource,
-                message: format!("suspect source: {sid}#{ex_slug}"),
+                message,
                 direct: true,
                 origin: None,
                 excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),

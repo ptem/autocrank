@@ -1939,6 +1939,8 @@ pub fn add_grouped_reference_excerpt(
         locator: Some(locator),
         status: ExcerptStatus::Draft,
         suspect: false,
+        erratum: None,
+        superseded_by: None,
         context: Vec::new(),
         conventions: Vec::new(),
     };

@@ -7,7 +7,8 @@ use crate::library::{
     check_human_excerpt_verify_gate, check_human_only_gate, clear_source_scan_flags,
     create_excerpt_with_meta, edit_library_source, hydrate_local_pdfs_from_paths,
     hydrate_remote_sources, load_library, render_pdf_pages, search_library_detailed,
-    set_excerpt_status, set_excerpt_suspect_with_reason, verify_all_source_excerpts,
+    set_excerpt_erratum, set_excerpt_status, set_excerpt_suspect_with_reason,
+    verify_all_source_excerpts,
 };
 use crate::model::{ExcerptDoc, ExcerptStatus, LibrarySource, SourceKind};
 use crate::workspace::Workspace;
@@ -117,6 +118,20 @@ pub(crate) enum SourceAction {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Record (or --clear) a confirmed erratum on a library `SRC` excerpt
+    Erratum {
+        source: String,
+        excerpt: String,
+        /// Short summary of the confirmed published error
+        #[arg(long, conflicts_with = "clear", required_unless_present = "clear")]
+        note: Option<String>,
+        /// Optional audited replacement card (`<thread>/<card>`) superseding this excerpt
+        #[arg(long, conflicts_with = "clear")]
+        superseded_by: Option<String>,
+        /// Clear the erratum and superseded_by metadata from this excerpt
+        #[arg(long)]
+        clear: bool,
+    },
     /// Fast deterministic search across excerpts, arXiv .tex sources, and PDF page caches
     Search {
         query: String,
@@ -213,6 +228,59 @@ pub(super) fn apply_source_metadata_overrides(
         },
     )?;
     Ok(Some(updated))
+}
+
+fn run_source_suspect(
+    root: &Path,
+    source: &str,
+    excerpt: &str,
+    clear: bool,
+    reason: Option<&str>,
+) -> Result<()> {
+    if clear {
+        check_human_only_gate(
+            "source suspect --clear",
+            std::io::stdin().is_terminal(),
+            |k| std::env::var(k).ok(),
+        )?;
+    }
+    set_excerpt_suspect_with_reason(root, source, excerpt, !clear, reason)?;
+    let note_suffix = if reason.is_some_and(|r| !r.trim().is_empty()) {
+        " (reason appended to ## Notes)"
+    } else {
+        ""
+    };
+    if clear {
+        println!("Cleared suspect flag on excerpt `{source}#{excerpt}`{note_suffix}");
+    } else {
+        println!(
+            "Flagged excerpt `{source}#{excerpt}` as suspect (downstream Frontier/Swarm paused){note_suffix}"
+        );
+    }
+    Ok(())
+}
+
+fn run_source_erratum(
+    root: &Path,
+    source: &str,
+    excerpt: &str,
+    note: Option<&str>,
+    superseded_by: Option<&str>,
+    clear: bool,
+) -> Result<()> {
+    if clear {
+        set_excerpt_erratum(root, source, excerpt, None, None)?;
+        println!("Cleared erratum on excerpt `{source}#{excerpt}`");
+        return Ok(());
+    }
+    set_excerpt_erratum(root, source, excerpt, note, superseded_by)?;
+    let sup_suffix = superseded_by
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" (superseded by `{s}`)"))
+        .unwrap_or_default();
+    println!("Recorded erratum on excerpt `{source}#{excerpt}`{sup_suffix}");
+    Ok(())
 }
 
 fn run_source_verify_excerpt(
@@ -522,27 +590,25 @@ pub(crate) async fn run_source_command(
             clear,
             reason,
         } => {
-            if clear {
-                check_human_only_gate(
-                    "source suspect --clear",
-                    std::io::stdin().is_terminal(),
-                    |k| std::env::var(k).ok(),
-                )?;
-            }
             let root = resolve_root(cli_root)?;
-            set_excerpt_suspect_with_reason(&root, &source, &excerpt, !clear, reason.as_deref())?;
-            let note_suffix = if reason.as_deref().is_some_and(|r| !r.trim().is_empty()) {
-                " (reason appended to ## Notes)"
-            } else {
-                ""
-            };
-            if clear {
-                println!("Cleared suspect flag on excerpt `{source}#{excerpt}`{note_suffix}");
-            } else {
-                println!(
-                    "Flagged excerpt `{source}#{excerpt}` as suspect (downstream Frontier/Swarm paused){note_suffix}"
-                );
-            }
+            run_source_suspect(&root, &source, &excerpt, clear, reason.as_deref())?;
+        }
+        SourceAction::Erratum {
+            source,
+            excerpt,
+            note,
+            superseded_by,
+            clear,
+        } => {
+            let root = resolve_root(cli_root)?;
+            run_source_erratum(
+                &root,
+                &source,
+                &excerpt,
+                note.as_deref(),
+                superseded_by.as_deref(),
+                clear,
+            )?;
         }
         SourceAction::Search {
             query,

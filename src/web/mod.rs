@@ -128,6 +128,11 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(library::library_suspect_excerpt_handler),
         ),
         (
+            "/library/{source}/e/{excerpt}/erratum",
+            Method::POST,
+            post(library_erratum::library_erratum_excerpt_handler),
+        ),
+        (
             "/library/{source}/e/{excerpt}/audit",
             Method::POST,
             post(library::library_audit_excerpt_handler),

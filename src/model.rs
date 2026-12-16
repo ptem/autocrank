@@ -2599,6 +2599,8 @@ mod tests {
             locator: None,
             status: ExcerptStatus::Draft,
             suspect: false,
+            erratum: None,
+            superseded_by: None,
             context: vec![],
             conventions: vec![],
         };

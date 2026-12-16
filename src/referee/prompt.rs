@@ -773,11 +773,7 @@ fn render_target_deps_and_sources(
                 .sources
                 .get(ae_sid)
                 .map_or(ae_sid, |s| s.citation.as_str());
-            let susp = if ex_doc.frontmatter.suspect {
-                ", SUSPECT"
-            } else {
-                ""
-            };
+            let susp = crate::library::excerpt_prompt_flag_suffix(&ex_doc.frontmatter);
             out.push_str(&format!(
                 "### Audited excerpt provenance\n- `{ae}` ({}, {}{susp}): {cit}\n",
                 ex_doc.frontmatter.title,
@@ -873,6 +869,8 @@ fn render_target_deps_and_sources(
                         .prompt_tag();
                     let suspect_tag = if cur_ex.frontmatter.suspect {
                         " [SUSPECT — DO NOT TRUST]"
+                    } else if cur_ex.frontmatter.has_erratum() {
+                        " [CONFIRMED ERRATUM — DO NOT RELY ON PUBLISHED STATEMENT]"
                     } else {
                         ""
                     };

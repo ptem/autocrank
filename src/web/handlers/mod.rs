@@ -1,6 +1,7 @@
 pub(super) mod jobs;
 pub(super) mod ledger;
 pub(super) mod library;
+pub(super) mod library_erratum;
 pub(super) mod manuscript;
 pub(super) mod notes;
 pub(super) mod routes;

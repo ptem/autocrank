@@ -14,6 +14,16 @@
   var suspForm = document.getElementById("lib-suspect-form");
   var suspRef = document.getElementById("lib-suspect-ex-ref");
   var suspReason = document.getElementById("lib-suspect-reason");
+  var errDlg = document.getElementById("lib-erratum-dialog");
+  var errTitle = document.getElementById("lib-erratum-dialog-title");
+  var errClose = document.getElementById("lib-erratum-close");
+  var errCancel = document.getElementById("lib-erratum-cancel");
+  var errForm = document.getElementById("lib-erratum-form");
+  var errRef = document.getElementById("lib-erratum-ex-ref");
+  var errAction = document.getElementById("lib-erratum-action");
+  var errNote = document.getElementById("lib-erratum-note");
+  var errSup = document.getElementById("lib-erratum-sup");
+  var errClear = document.getElementById("lib-erratum-clear");
   var editOrigCit = "";
   var editDirect = 0;
   var editTotal = 0;
@@ -95,6 +105,19 @@
     suspDlg.addEventListener("click", function (ev) { if (ev.target === suspDlg) suspDlg.close(); });
   }
 
+  if (errDlg) {
+    if (errClose) errClose.addEventListener("click", function () { errDlg.close(); });
+    if (errCancel) errCancel.addEventListener("click", function () { errDlg.close(); });
+    errDlg.addEventListener("click", function (ev) { if (ev.target === errDlg) errDlg.close(); });
+    if (errClear && errForm && errAction) {
+      errClear.addEventListener("click", function () {
+        errAction.value = "clear";
+        if (errNote) errNote.required = false;
+        errForm.submit();
+      });
+    }
+  }
+
   document.addEventListener("click", function (ev) {
     var addBtn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-add-open]") : null;
     if (addBtn && addDlg) {
@@ -116,6 +139,28 @@
       }
       if (typeof suspDlg.showModal === "function") suspDlg.showModal();
       if (suspReason) setTimeout(function () { try { suspReason.focus(); } catch (_) {} }, 0);
+      return;
+    }
+    var errBtn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-erratum-open]") : null;
+    if (errBtn && errDlg && errForm) {
+      var esid = errBtn.getAttribute("data-src-id") || "";
+      var eex = errBtn.getAttribute("data-ex-slug") || "";
+      var hasErr = errBtn.getAttribute("data-erratum-has") === "1";
+      errForm.action = "/library/" + encodeURIComponent(esid) + "/e/" + encodeURIComponent(eex) + "/erratum";
+      if (errTitle) errTitle.textContent = hasErr ? "Edit confirmed erratum" : "Record confirmed erratum";
+      if (errRef) errRef.textContent = esid + "#" + eex;
+      if (errAction) errAction.value = "set";
+      if (errNote) {
+        errNote.required = true;
+        errNote.value = errBtn.getAttribute("data-erratum-note") || "";
+      }
+      if (errSup) errSup.value = errBtn.getAttribute("data-erratum-sup") || "";
+      if (errClear) errClear.hidden = !hasErr;
+      if (typeof window.autocrankSyncLibraryThread === "function") {
+        window.autocrankSyncLibraryThread();
+      }
+      if (typeof errDlg.showModal === "function") errDlg.showModal();
+      if (errNote) setTimeout(function () { try { errNote.focus(); } catch (_) {} }, 0);
       return;
     }
     var editBtn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-edit-open]") : null;

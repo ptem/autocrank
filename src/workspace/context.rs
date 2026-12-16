@@ -244,13 +244,9 @@ fn render_card_links_and_doubts_context(
             if let Some(ex) = ex_opt {
                 if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
                     let status_tag = ws.library.effective_excerpt_status(sid, ex).prompt_tag();
-                    let suspect_tag = if ed.frontmatter.suspect {
-                        " | SUSPECT"
-                    } else {
-                        ""
-                    };
+                    let flag_tag = crate::library::excerpt_prompt_flag_suffix(&ed.frontmatter);
                     out.push_str(&format!(
-                        "- `{raw_ref}` [{status_tag}{suspect_tag}] — {}:\n  {}\n",
+                        "- `{raw_ref}` [{status_tag}{flag_tag}] — {}:\n  {}\n",
                         ed.frontmatter.title,
                         ed.verbatim_body.trim().replace('\n', "\n  ")
                     ));
@@ -875,12 +871,8 @@ pub fn build_excerpt_context_prompt(
         crate::library::EffectiveExcerptStatus::Draft => "draft",
         crate::library::EffectiveExcerptStatus::Missing => "missing",
     };
-    let susp = if ex_doc.frontmatter.suspect {
-        " · SUSPECT"
-    } else {
-        ""
-    };
-    out.push_str(&format!("Status: {ver_lbl}{susp}\n"));
+    let flag_tag = crate::library::excerpt_prompt_flag_suffix(&ex_doc.frontmatter);
+    out.push_str(&format!("Status: {ver_lbl}{flag_tag}\n"));
 
     out.push_str("\n## Statement\n\n");
     out.push_str(ex_doc.verbatim_body.trim());

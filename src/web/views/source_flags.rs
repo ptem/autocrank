@@ -78,13 +78,16 @@ pub(super) fn library_source_tree_status(
     }
 }
 
-/// Render the inline status note beside an excerpt title (suspect or receipt integrity failure).
+/// Render the inline status note beside an excerpt title (suspect, erratum, or receipt integrity failure).
 pub(super) fn excerpt_header_status_note(
     is_suspect: bool,
+    has_erratum: bool,
     eff_status: crate::library::EffectiveExcerptStatus,
 ) -> &'static str {
     if is_suspect {
         r#"<span class="meta-sep">|</span><span class="mono t-err">pauses frontier</span>"#
+    } else if has_erratum {
+        ""
     } else {
         match eff_status {
             crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
@@ -99,6 +102,180 @@ pub(super) fn excerpt_header_status_note(
             _ => "",
         }
     }
+}
+
+/// Render a flat hairline erratum banner for an excerpt with a confirmed published error.
+pub(super) fn render_excerpt_erratum_banner(
+    ws: &Workspace,
+    fm: &crate::model::ExcerptFrontmatter,
+    direct_active_citers: usize,
+) -> String {
+    let Some(note) = fm.erratum_note() else {
+        return String::new();
+    };
+    let sup_html = fm
+        .superseded_by_card()
+        .map(|raw| {
+            if let Some((t, c)) = raw.split_once('/')
+                && ws.card(t, c).is_some()
+            {
+                let href = escape_html(&crate::web::urls::card_url(t, c));
+                format!(
+                    r#" &middot; Superseded by <a class="chip-hairline" href="{href}">{}</a>"#,
+                    escape_html(raw)
+                )
+            } else {
+                format!(
+                    r#" &middot; Superseded by <code>{}</code>"#,
+                    escape_html(raw)
+                )
+            }
+        })
+        .unwrap_or_default();
+    let tone = if direct_active_citers > 0 {
+        "error"
+    } else {
+        "muted"
+    };
+    let label = if direct_active_citers > 0 {
+        format!("Erratum ({direct_active_citers} active citer(s) blocked)")
+    } else {
+        "Confirmed erratum".to_string()
+    };
+    format!(
+        r#"<div class="ex-erratum-note tone-{tone} small" role="note"><span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>{label}</span> {}{sup_html}</div>"#,
+        escape_html(note),
+    )
+}
+
+/// Render the verify/advance and suspect toolbar forms for an excerpt header.
+pub(super) fn render_excerpt_verify_and_suspect_btns(
+    sid_esc: &str,
+    ex_esc: &str,
+    title_esc: &str,
+    csrf_esc: &str,
+    hidden_t_val: &str,
+    verify_label: &str,
+    flags: (bool, bool, bool),
+) -> (String, String) {
+    let (is_verified, has_next_todo, is_suspect) = flags;
+    let verify_btn = if is_verified {
+        String::new()
+    } else if has_next_todo {
+        format!(
+            r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline-flex;gap:8px;align-items:center" data-lib-dirty-guard="1">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
+  <button type="submit">{verify_label}</button>
+  <button type="submit" name="advance" value="1" class="primary">Verify &amp; next</button>
+</form>"#
+        )
+    } else {
+        format!(
+            r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline" data-lib-dirty-guard="1">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
+  <button type="submit" class="primary">{verify_label}</button>
+</form>"#
+        )
+    };
+    let suspect_btn = if is_suspect {
+        format!(
+            r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/suspect" style="display:inline" data-lib-dirty-guard="1">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
+  <input type="hidden" name="suspect" value="0" />
+  <button type="submit" class="btn-danger is-on">Clear suspect</button>
+</form>"#
+        )
+    } else {
+        format!(
+            r#"<button type="button" class="btn-danger" data-lib-suspect-open="1" data-src-id="{sid_esc}" data-ex-slug="{ex_esc}" data-ex-title="{title_esc}">Flag as suspect</button>"#
+        )
+    };
+    (verify_btn, suspect_btn)
+}
+
+/// Render the Record/Edit erratum toolbar button for an excerpt header.
+pub(super) fn render_excerpt_erratum_btn(
+    sid_esc: &str,
+    ex_esc: &str,
+    fm: &crate::model::ExcerptFrontmatter,
+    default_superseded_by: Option<&str>,
+) -> String {
+    let has_err = fm.has_erratum();
+    let lbl = if has_err {
+        "Edit erratum"
+    } else {
+        "Record erratum"
+    };
+    let note_attr = escape_html(fm.erratum_note().unwrap_or(""));
+    let sup_attr = escape_html(
+        fm.superseded_by_card()
+            .or(default_superseded_by)
+            .unwrap_or(""),
+    );
+    let has_attr = if has_err { "1" } else { "0" };
+    format!(
+        r#"<button type="button" data-lib-erratum-open="1" data-src-id="{sid_esc}" data-ex-slug="{ex_esc}" data-erratum-has="{has_attr}" data-erratum-note="{note_attr}" data-erratum-sup="{sup_attr}">{lbl}</button>"#
+    )
+}
+
+/// Render the "Edit metadata" trigger button carrying blast-radius data attributes.
+pub(super) fn render_edit_source_btn(
+    ws: &Workspace,
+    sid: &str,
+    src: &LibrarySource,
+    active_excerpt: Option<&str>,
+) -> String {
+    let sid_esc = escape_html(sid);
+    let (direct_cites, total_blast, _) = crate::frontier::source_citation_blast_radius(ws, sid);
+    let ex_attr = active_excerpt.map(escape_html).unwrap_or_default();
+    format!(
+        r#"<button type="button" data-lib-edit-open="1" data-src-id="{sid_esc}" data-src-excerpt="{ex_attr}" data-src-citation="{cit_attr}" data-src-kind="{kind_attr}" data-src-doi="{doi_attr}" data-src-url="{url_attr}" data-src-identifier="{ident_attr}" data-src-note="{note_attr}" data-src-direct="{direct_cites}" data-src-total="{total_blast}">Edit metadata</button>"#,
+        cit_attr = escape_html(&src.citation),
+        kind_attr = escape_html(src.effective_kind().label()),
+        doi_attr = escape_html(src.doi.as_deref().unwrap_or("")),
+        url_attr = escape_html(src.safe_web_url().unwrap_or("")),
+        ident_attr = escape_html(src.identifier.as_deref().unwrap_or("")),
+        note_attr = escape_html(&src.ref_note),
+    )
+}
+
+/// Render the Library erratum modal dialog (LocalEdit only).
+pub(super) fn render_library_erratum_dialog(csrf_esc: &str, t_slug_esc: &str) -> String {
+    format!(
+        r#"<dialog id="lib-erratum-dialog" class="confirm-dialog lib-add-dialog" aria-labelledby="lib-erratum-dialog-title">
+  <div class="lib-add-dialog-head">
+    <div style="display:flex;align-items:baseline;gap:8px;min-width:0">
+      <h2 id="lib-erratum-dialog-title">Record confirmed erratum</h2>
+      <code id="lib-erratum-ex-ref" class="mono small muted truncate"></code>
+    </div>
+    <button type="button" id="lib-erratum-close" class="ctrl-sm">Close</button>
+  </div>
+  <div class="lib-add-dialog-body">
+    <form id="lib-erratum-form" method="post" action="" class="form-stack" data-no-dirty="1" data-lib-dirty-guard="1">
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
+      <input type="hidden" name="action" id="lib-erratum-action" value="set" />
+      <div class="small muted">Marks a confirmed error in the published statement while keeping PDF verification intact. Blocks active cards that still cite this excerpt directly; stays calm in triage once citers rewire.</div>
+      <label>Erratum summary
+        <input type="text" name="note" id="lib-erratum-note" placeholder="e.g. Missing (-1)^c sign factor in published Theorem 2" required />
+      </label>
+      <label>Superseded by card (optional, <code>&lt;thread&gt;/&lt;card&gt;</code>)
+        <input type="text" name="superseded_by" id="lib-erratum-sup" placeholder="e.g. anible-keith-2018/bc-coefficient-extraction" />
+      </label>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px">
+        <button type="button" id="lib-erratum-clear" class="btn-danger" hidden>Clear erratum</button>
+        <div style="display:flex;gap:8px;margin-left:auto">
+          <button type="button" id="lib-erratum-cancel">Cancel</button>
+          <button type="submit" class="primary">Save erratum</button>
+        </div>
+      </div>
+    </form>
+  </div>
+</dialog>"#
+    )
 }
 
 /// Count active card citations to `sid` as `(total_cites, bare_cites)` where `bare_cites`

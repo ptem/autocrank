@@ -1168,6 +1168,20 @@ button.copy-slug:hover {
 .lib-head-rule.st-ok   { border-left-color: var(--success); }
 .lib-head-rule.st-warn { border-left-color: var(--warning); }
 .lib-head-rule.st-err  { border-left-color: var(--error); }
+.ex-erratum-note {
+  margin-top: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--muted);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+  line-height: 1.45;
+}
+.ex-erratum-note.tone-error {
+  border-left-color: var(--error);
+  background: var(--error-bg);
+}
 .lib-breadcrumb {
   display: flex;
   align-items: center;

@@ -182,6 +182,9 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
             (form, format!("csrf={csrf}&expected_sha256=x&raw_text=x"))
         }
         "/library/{source}/e/{excerpt}/suspect" => (form, format!("csrf={csrf}&suspect=1")),
+        "/library/{source}/e/{excerpt}/erratum" => {
+            (form, format!("csrf={csrf}&action=set&note=Sign+error"))
+        }
         "/t/{thread}/notes/new" => (form, format!("csrf={csrf}&name=x.md")),
         "/t/{thread}/conventions/save" => {
             (form, format!("csrf={csrf}&key=k&symbol=s&definition=d"))

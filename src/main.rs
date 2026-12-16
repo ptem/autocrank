@@ -630,6 +630,7 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             SourceAction::RenderPage { .. }
             | SourceAction::AddExcerpt { .. }
             | SourceAction::Suspect { clear: false, .. }
+            | SourceAction::Erratum { .. }
             | SourceAction::Search { .. }
             | SourceAction::Fetch { .. }
             | SourceAction::Attach { .. }
