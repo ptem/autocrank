@@ -60,7 +60,8 @@ pub async fn save_convention_handler(
     }
     let ledger_url = format!("/t/{thread}/ledger");
     let key = form.key.trim();
-    let sym = form.symbol.trim();
+    let sym_owned = form.symbol.replace("\r\n", "\n");
+    let sym = sym_owned.trim();
     let def = form.definition.trim();
     if key.is_empty() || sym.is_empty() || def.is_empty() {
         return form_error_response(

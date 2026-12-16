@@ -1,6 +1,6 @@
 use super::shell::{PageChrome, card_kind_code, page_shell};
 use crate::graph::excerpt_status_glyph;
-use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
+use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::model::Convention;
 use crate::workspace::{ThreadData, Workspace};
 use serde::Serialize;
@@ -73,6 +73,8 @@ struct LedgerPayload {
     items: Vec<ConvItemPayload>,
 }
 
+use super::ledger_sym::render_convention_symbol_html;
+
 fn short_source_title(citation: &str, id: &str) -> String {
     let trimmed = citation.trim();
     if trimmed.is_empty() {
@@ -111,7 +113,7 @@ fn build_shadowed(
     };
     ConvShadowedShared {
         symbol_tex: cv.symbol.clone(),
-        symbol_html: render_markdown_with_math(&cv.symbol),
+        symbol_html: render_convention_symbol_html(&cv.symbol),
         definition_tex: cv.definition.clone(),
         definition_html: maybe_rewrite(render_markdown_in_workspace(
             &cv.definition,
@@ -374,7 +376,7 @@ fn build_ledger_items_and_sources(
             scope,
             anchor,
             symbol_tex: cv.symbol.clone(),
-            symbol_html: render_markdown_with_math(&cv.symbol),
+            symbol_html: render_convention_symbol_html(&cv.symbol),
             definition_tex: cv.definition.clone(),
             definition_html: maybe_rewrite(render_markdown_in_workspace(
                 &cv.definition,
@@ -540,7 +542,7 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
       <span class="small muted" id="conv-edit-file-label"></span>
     </div>
     <label>Symbol (TeX)
-      <input type="text" name="symbol" id="conv-edit-symbol" placeholder="$G$" required />
+      <textarea name="symbol" id="conv-edit-symbol" rows="2" placeholder="$G$" required></textarea>
     </label>
     <label>Definition (KaTeX supported)
       <textarea name="definition" id="conv-edit-def" rows="3" required></textarea>
@@ -580,7 +582,7 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
       </label>
     </div>
     <label>Symbol (TeX)
-      <input type="text" name="symbol" id="conv-new-symbol" placeholder="$g(G_p)$" required />
+      <textarea name="symbol" id="conv-new-symbol" rows="2" placeholder="$g(G_p)$" required></textarea>
     </label>
     <label>Definition (KaTeX supported)
       <textarea name="definition" id="conv-new-def" rows="3" placeholder="Self-contained mathematical definition" required></textarea>

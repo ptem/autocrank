@@ -371,6 +371,7 @@
 
     root.innerHTML = html;
     renderMath(root);
+    syncGutterWidth(root);
     root.querySelectorAll(".conv-entry[data-conv-key]").forEach(function (el) {
       el.addEventListener("click", function () {
         selectConv(el.getAttribute("data-conv-key"), true);
@@ -538,7 +539,7 @@
       outEl.innerHTML = '<span class="muted">Type symbol and definition...</span>';
       return;
     }
-    outEl.innerHTML = '<span class="conv-live-sym">' + esc(sym) + '</span> ' + esc(def);
+    outEl.innerHTML = '<span class="conv-live-sym">' + esc(sym).replace(/\r?\n/g, "<br>") + '</span> ' + esc(def);
     renderMath(outEl, parseMacroInput(macEl && macEl.value));
   }
 
@@ -939,6 +940,32 @@
       if (el) el.scrollIntoView({ block: "center" });
     }
   });
+
+  function syncGutterWidth(root) {
+    if (!root) return;
+    var syms = root.querySelectorAll(".conv-entry-sym");
+    if (!syms.length) return;
+    var minW = 216, maxW = Math.max(minW, Math.min(420, Math.floor((root.clientWidth || 960) * 0.36))), needed = 224;
+    syms.forEach(function (sym) {
+      var lines = sym.querySelectorAll(".conv-sym-line");
+      (lines.length ? Array.from(lines) : [sym]).forEach(function (blk) {
+        var toks = blk.querySelectorAll(".katex"), sum = 0;
+        toks.forEach(function (k, idx) {
+          var w = Math.ceil(k.getBoundingClientRect().width);
+          if (w + 16 > needed) needed = w + 16;
+          sum += w + (idx > 0 ? 6 : 0);
+        });
+        if (toks.length > 0 && sum + 14 <= maxW && sum + 14 > needed) needed = sum + 14;
+      });
+    });
+    root.style.setProperty("--conv-gutter-w", Math.min(maxW, Math.max(minW, needed)) + "px");
+  }
+  var gutterTimer = null;
+  function resyncGutter() { syncGutterWidth(document.getElementById("conv-index-root")); }
+  window.addEventListener("resize", function () { clearTimeout(gutterTimer); gutterTimer = setTimeout(resyncGutter, 100); });
+  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+    document.fonts.ready.then(resyncGutter);
+  }
 
   function boot() {
     initSelection();

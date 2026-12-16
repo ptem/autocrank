@@ -6830,8 +6830,9 @@ button:disabled,
 }
 
 .conv-index-inner {
-  max-width: 960px;
+  max-width: 1120px;
   margin: 0 auto;
+  --conv-gutter-w: 224px;
 }
 
 .conv-index-head {
@@ -6896,8 +6897,8 @@ button:disabled,
 /* Tightened 2-layer monograph row */
 .conv-entry {
   display: grid;
-  grid-template-columns: minmax(196px, 208px) minmax(0, 1fr);
-  gap: 6px 20px;
+  grid-template-columns: minmax(216px, var(--conv-gutter-w, 224px)) minmax(0, 1fr);
+  gap: 6px 24px;
   align-items: baseline;
   padding: 11px 12px;
   margin: 0 -12px;
@@ -6924,12 +6925,24 @@ button:disabled,
 }
 .conv-entry-sym {
   font-size: 16.5px;
-  line-height: 1.35;
+  line-height: 1.4;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  padding: 3px 0;
+  margin: -3px 0;
   overflow-wrap: anywhere;
 }
 .conv-entry-sym p {
   margin: 0;
   display: inline;
+}
+.conv-sym-line {
+  display: block;
+}
+.conv-sym-line + .conv-sym-line {
+  margin-top: 2px;
 }
 .conv-entry-meta {
   margin-top: 4px;
@@ -6937,6 +6950,7 @@ button:disabled,
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  overflow-wrap: anywhere;
   font-family: var(--mono);
   font-size: 11px;
   color: var(--muted);
