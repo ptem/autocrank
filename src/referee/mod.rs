@@ -3067,7 +3067,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
             },
-            None,
+            &[],
             Some(st0.statement_hash.clone()),
             head_sha,
         );

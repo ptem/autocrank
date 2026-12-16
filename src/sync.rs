@@ -3,10 +3,11 @@ use crate::manuscript::ManuscriptVerifyReceipt;
 use crate::merge::{
     MergeOutcome, StructuredFileKind, classify_structured_path, classify_structured_path_in_repo,
     has_conflict_markers, merge_evidence_3way, merge_excerpt_receipt_3way, merge_manuscript_3way,
-    merge_toml_table_3way, scan_workspace_conflict_markers,
+    merge_structured_toml_3way, scan_workspace_conflict_markers,
 };
 use crate::merkle::{
-    WorkspaceEvaluation, current_check_file_hashes, evaluate_workspace, sha256_file,
+    WorkspaceEvaluation, current_check_file_hashes, evaluate_workspace,
+    evaluate_workspace_with_all_legacy, sha256_file,
 };
 use crate::model::{EpistemicState, EvidenceFile, ExcerptVerifyReceipt};
 use crate::workspace::{Workspace, atomic_write_bytes, safe_join};
@@ -1955,7 +1956,8 @@ async fn merge_target_ref(
         match kind {
             StructuredFileKind::ConventionsToml
             | StructuredFileKind::SourcesToml
-            | StructuredFileKind::RoutesToml => {
+            | StructuredFileKind::RoutesToml
+            | StructuredFileKind::ThreadToml => {
                 resolve_structured_toml_path(
                     root,
                     &merge_base,
@@ -2028,17 +2030,17 @@ pub(crate) async fn resolve_structured_toml_path(
     auto_resolved: &mut Vec<String>,
     remaining_conflicts: &mut Vec<SyncConflict>,
 ) -> Result<()> {
-    let Some(table_key) = kind.toml_table_key() else {
+    if !kind.is_toml() {
         return Ok(());
-    };
+    }
     let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
     let ours_txt = git_show_opt(root, &format!("HEAD:{path}")).await;
     let theirs_txt = git_show_opt(root, &format!("{target_ref}:{path}")).await;
-    let outcome = match merge_toml_table_3way(
+    let outcome = match merge_structured_toml_3way(
+        kind,
         base_txt.as_deref(),
         ours_txt.as_deref(),
         theirs_txt.as_deref(),
-        table_key,
     ) {
         Ok(o) => o,
         Err(e) => MergeOutcome::Conflict {
@@ -2083,7 +2085,7 @@ pub(crate) async fn resolve_deferred_evidence(
         return Ok(());
     }
     let ws_post = Workspace::load(root).ok();
-    let eval_post = ws_post.as_ref().map(evaluate_workspace);
+    let eval_post = ws_post.as_ref().map(evaluate_workspace_with_all_legacy);
 
     for (path, kind) in deferred_evidence {
         let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
@@ -2127,14 +2129,15 @@ pub(crate) async fn resolve_deferred_evidence(
                     }
                 };
 
-                let (cur_merkle, cur_legacy, cur_checks, cur_kind) =
+                let (cur_merkle, cur_legacies, cur_checks, cur_kind) =
                     extract_card_hashes_for_evidence(path, ws_post.as_ref(), eval_post.as_ref());
+                let leg_refs: Vec<&str> = cur_legacies.iter().map(String::as_str).collect();
                 match merge_evidence_3way(
                     b.as_ref(),
                     o.as_ref(),
                     t.as_ref(),
                     cur_merkle.as_deref(),
-                    cur_legacy.as_deref(),
+                    &leg_refs,
                     &cur_checks,
                     cur_kind,
                 ) {
@@ -2281,7 +2284,8 @@ pub(crate) async fn resolve_deferred_evidence(
             }
             StructuredFileKind::ConventionsToml
             | StructuredFileKind::SourcesToml
-            | StructuredFileKind::RoutesToml => {}
+            | StructuredFileKind::RoutesToml
+            | StructuredFileKind::ThreadToml => {}
         }
     }
     Ok(())
@@ -2293,37 +2297,35 @@ fn extract_card_hashes_for_evidence(
     eval: Option<&WorkspaceEvaluation>,
 ) -> (
     Option<String>,
-    Option<String>,
+    Vec<String>,
     BTreeMap<String, String>,
     Option<crate::model::CardKind>,
 ) {
-    let Some(rest) = ev_path.strip_prefix(".evidence/") else {
-        return (None, None, BTreeMap::new(), None);
+    let Some((thread, file)) = ev_path
+        .strip_prefix(".evidence/")
+        .and_then(|r| r.split_once('/'))
+        .filter(|(_, f)| !f.contains('/') && f.to_ascii_lowercase().ends_with(".json"))
+    else {
+        return (None, Vec::new(), BTreeMap::new(), None);
     };
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() != 2
-        || !Path::new(parts[1])
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    {
-        return (None, None, BTreeMap::new(), None);
-    }
-    let thread = parts[0];
-    let card = parts[1].trim_end_matches(".json");
-    let st_opt = eval.and_then(|e| e.card(thread, card));
-    let merkle = st_opt.map(|st| st.merkle_hash.clone());
-    let legacy = st_opt.and_then(|st| st.legacy_merkle_hash.clone());
-    let (checks, card_kind) = ws
-        .and_then(|w| {
-            let td = w.threads.get(thread)?;
-            let doc = td.claims.get(card)?;
-            Some((
-                current_check_file_hashes(td, doc),
-                Some(doc.frontmatter.kind),
-            ))
+    let card = file.trim_end_matches(".json");
+    let st = eval.and_then(|e| e.card(thread, card));
+    let merkle = st.map(|s| s.merkle_hash.clone());
+    let legacies = st.map_or_else(Vec::new, |s| {
+        s.all_legacy_hashes()
+            .into_iter()
+            .map(String::from)
+            .collect()
+    });
+    let (checks, kind) = ws
+        .and_then(|w| w.threads.get(thread))
+        .and_then(|td| {
+            td.claims
+                .get(card)
+                .map(|d| (current_check_file_hashes(td, d), Some(d.frontmatter.kind)))
         })
-        .unwrap_or_else(|| (BTreeMap::new(), None));
-    (merkle, legacy, checks, card_kind)
+        .unwrap_or_default();
+    (merkle, legacies, checks, kind)
 }
 
 async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog) {

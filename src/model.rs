@@ -137,18 +137,67 @@ impl std::fmt::Display for VerificationMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Lifecycle status of a research thread in `threads/<slug>/thread.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadStatus {
+    #[default]
+    Active,
+    Settled,
+    Parked,
+}
+
+impl ThreadStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThreadStatus::Active => "active",
+            ThreadStatus::Settled => "settled",
+            ThreadStatus::Parked => "parked",
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        *self == Self::Active
+    }
+
+    pub fn tag_suffix(self) -> &'static str {
+        match self {
+            Self::Active => "",
+            Self::Settled => " [SETTLED]",
+            Self::Parked => " [PARKED]",
+        }
+    }
+}
+
+impl std::fmt::Display for ThreadStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadConfig {
     pub title: String,
     pub question: String,
     #[serde(default)]
     pub mode: VerificationMode,
+    #[serde(default, skip_serializing_if = "ThreadStatus::is_active")]
+    pub status: ThreadStatus,
+    /// Optional explicit public interface card slugs for downstream threads & context summaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<String>,
+    /// Optional declared upstream foundation threads (unhashed; guides orientation before card deps exist).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
     pub runners: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub pdf_compiler: Option<Vec<String>>,
+    /// Preserve unknown keys across round-trips and 3-way TOML merges.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
 }
 
 /// Thread-scoped notation/symbol entry in `conventions.toml`.
@@ -1460,7 +1509,7 @@ impl EvidenceFile {
     /// missed defects and never erases an unresolved `GAP`/`FAIL` on an unchanged proof revision.
     #[cfg(test)]
     pub fn record_referee_pass(&mut self, rec: RefereeRecord) {
-        self.record_referee_pass_with_context(rec, None, None, None);
+        self.record_referee_pass_with_context(rec, &[], None, None);
     }
 
     #[cfg(test)]
@@ -1469,13 +1518,14 @@ impl EvidenceFile {
         rec: RefereeRecord,
         legacy_hash: Option<&str>,
     ) {
-        self.record_referee_pass_with_context(rec, legacy_hash, None, None);
+        let legacies: Vec<&str> = legacy_hash.into_iter().collect();
+        self.record_referee_pass_with_context(rec, &legacies, None, None);
     }
 
     pub fn record_referee_pass_with_context(
         &mut self,
         rec: RefereeRecord,
-        legacy_hash: Option<&str>,
+        legacy_hashes: &[&str],
         statement_hash: Option<String>,
         git_sha: Option<String>,
     ) {
@@ -1496,7 +1546,7 @@ impl EvidenceFile {
             .into_iter()
             .filter(|p| {
                 let same_claim = p.claim_hash == rec.claim_hash
-                    || legacy_hash.is_some_and(|lh| p.claim_hash == lh);
+                    || legacy_hashes.contains(&p.claim_hash.as_str());
                 if !same_claim {
                     return false;
                 }
@@ -1636,6 +1686,18 @@ impl TaintEntry {
                     | TaintKind::DuplicateCheckId
             )
     }
+
+    /// True when this taint is solely an inherited notice that an upstream claim has not yet
+    /// passed refereeing (`Untested`, `Needs referee`, or `Stale (edited)`) rather than a hard
+    /// defect (`Falsified`, `Referee gap`, `Referee abstained`, `Cycle`, failed check, or inactive dep).
+    pub fn is_upstream_pending_only(&self) -> bool {
+        !self.direct
+            && self.category == TaintCategory::Structural
+            && self.kind == TaintKind::UpstreamStatus
+            && (self.message.ends_with(" (untested)")
+                || self.message.ends_with(" (needs referee)")
+                || self.message.ends_with(" (stale (edited))"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1651,10 +1713,15 @@ pub enum BadgeTone {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DerivedClaimState {
     pub merkle_hash: String,
-    /// Backward-compatible legacy Merkle hash computed with the old `|EX:<status>:<body>` format,
-    /// populated only when it differs from `merkle_hash` (i.e. an unverified excerpt is in scope).
+    /// Backward-compatible legacy Merkle hash (old excerpt status or thread-qualified `DEP:` format),
+    /// populated only when it differs from `merkle_hash`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_merkle_hash: Option<String>,
+    /// Additional backward-compatible legacy Merkle hashes when multiple legacy formats differ from
+    /// both `merkle_hash` and `legacy_merkle_hash` (e.g. a card with both unverified excerpts and
+    /// cross-thread dependencies).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_legacy_hashes: Vec<String>,
     pub short_hash: String,
     pub statement_hash: String,
     pub kind: CardKind,
@@ -1685,13 +1752,90 @@ pub struct DerivedClaimState {
 
 impl DerivedClaimState {
     pub fn matches_receipt_hash(&self, rec_hash: &str) -> bool {
-        rec_hash == self.merkle_hash || self.legacy_merkle_hash.as_deref() == Some(rec_hash)
+        rec_hash == self.merkle_hash
+            || self.legacy_merkle_hash.as_deref() == Some(rec_hash)
+            || self.extra_legacy_hashes.iter().any(|h| h == rec_hash)
+    }
+
+    pub fn all_legacy_hashes(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(ref lh) = self.legacy_merkle_hash {
+            out.push(lh.as_str());
+        }
+        for h in &self.extra_legacy_hashes {
+            if !out.contains(&h.as_str()) {
+                out.push(h.as_str());
+            }
+        }
+        out
+    }
+
+    /// True when this active card is mathematically ready to be depended on (matching
+    /// `frontier::is_upstream_tree_ready`'s self predicate): passed/verified claim or healthy DEF/EX
+    /// with zero broken locks, failed checks, or blocking taints.
+    pub fn is_ready(&self) -> bool {
+        matches!(
+            self.state,
+            EpistemicState::RefereedPass
+                | EpistemicState::FormalProved
+                | EpistemicState::HumanVerified
+                | EpistemicState::Definition
+                | EpistemicState::Example
+        ) && !self.statement_lock_broken
+            && !self.has_failed_check
+            && !self.has_blocking_taint()
+    }
+
+    /// Canonical single-source-of-truth blocker reason for settling, thread summaries, and context.
+    /// Catches broken locks, cycles, falsified/failed checks, structural taints, open unwaived
+    /// referee GAPs/ABSTAINs, suspect sources, and modified bound checks since referee.
+    pub fn blocker_reason(&self) -> Option<String> {
+        if self.statement_lock_broken {
+            Some("statement lock broken".into())
+        } else if self.state == EpistemicState::Cycle {
+            Some("dependency cycle".into())
+        } else if self.state == EpistemicState::Falsified || self.has_failed_check {
+            Some("failed check or falsified verdict".into())
+        } else if self.has_hard_structural_blocker() {
+            Some(format!("structural error ({})", self.label))
+        } else if self.state == EpistemicState::RefereeGap || self.has_direct_unwaived_gap() {
+            Some("open referee GAP".into())
+        } else if self.state == EpistemicState::RefereeAbstain {
+            Some("referee abstained".into())
+        } else if self.has_suspect_taint() {
+            Some("suspect source taint".into())
+        } else if self.check_modified_since_referee {
+            Some("bound check modified since referee".into())
+        } else {
+            None
+        }
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.blocker_reason().is_some()
+    }
+
+    pub fn is_refereed_or_verified(&self) -> bool {
+        matches!(
+            self.state,
+            EpistemicState::RefereedPass
+                | EpistemicState::FormalProved
+                | EpistemicState::HumanVerified
+        )
     }
 
     pub fn has_structural_taint(&self) -> bool {
         self.taint_entries
             .iter()
             .any(|t| t.category == TaintCategory::Structural)
+    }
+
+    /// True when this card carries a hard structural defect (excluding inherited notices that an
+    /// upstream claim is merely still pending refereeing).
+    pub fn has_hard_structural_blocker(&self) -> bool {
+        self.taint_entries
+            .iter()
+            .any(|t| t.category == TaintCategory::Structural && !t.is_upstream_pending_only())
     }
 
     pub fn has_direct_corrupt_evidence(&self) -> bool {
@@ -2058,7 +2202,7 @@ mod tests {
         pre.claim_hash = "H2".into();
         pre.recorded_at = t0 + chrono::Duration::seconds(10);
         pre.check_file_hashes.insert("c1".into(), "F2".into());
-        legacy_ev.record_referee_pass_with_context(pre, None, Some("S2".into()), None);
+        legacy_ev.record_referee_pass_with_context(pre, &[], Some("S2".into()), None);
         assert_eq!(legacy_ev.referee_history.len(), 1);
         assert_eq!(legacy_ev.referee_history[0].claim_hash, "H1");
         assert_eq!(
@@ -2076,7 +2220,7 @@ mod tests {
         h3_pass.check_file_hashes.insert("c1".into(), "F2".into());
         legacy_ev.record_referee_pass_with_context(
             h3_pass,
-            None,
+            &[],
             Some("S2".into()),
             Some("deadbeef".into()),
         );

@@ -14,9 +14,9 @@ Stay read-only during orientation unless the user asks for an edit.
 1. **Shell check:** If `autocrank` is not on `PATH` and both `flake.nix` and `nix` are present, prefix
    `autocrank` commands with `direnv exec .` (when `.direnv/` exists and `direnv` is installed) or
    `nix develop --command` (e.g. `nix develop --command autocrank check`). On non-Nix machines, run `autocrank` directly.
-2. Run `autocrank check`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus on one target theorem's upstream cone), and `autocrank status` from the repository root.
+2. Run `autocrank check`, `autocrank context` (workspace-wide multi-thread map) or `autocrank thread list`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus on one target theorem's upstream cone), and `autocrank status` from the repository root.
    `autocrank next` surfaces unblocked frontier cards ordered by urgency and effective priority (`autocrank card set-priority <thread> <card> high|normal|low`) as well as broken links to `dead_end`, `parked`, or `abandoned` cards.
-3. For the active thread (or a specific card), run `autocrank context <thread> [card]`
+3. For the active thread (or a specific card), run `autocrank context <thread> [card]` (or `autocrank context <thread>/<card>`)
    instead of reading every card file by hand. When looking up prior literature notes or theorems,
    use `autocrank source search "<query>"` (searches excerpts, unpacked `.tex`, tracked transcripts, and PDF text caches).
 4. Check logged `dead_end` cards, `threads/<thread>/notes/charter.md` (if present), and any open `?` questions or exploration/triage notes under `threads/<thread>/notes/`.

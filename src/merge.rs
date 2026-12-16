@@ -1,3 +1,6 @@
+mod thread_toml;
+pub use thread_toml::merge_structured_toml_3way;
+
 use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
 use crate::model::{
     CardKind, CheckFailureEntry, CheckReceipt, EvidenceFile, ExcerptVerifyMethod,
@@ -123,6 +126,8 @@ pub enum StructuredFileKind {
     SourcesToml,
     /// `[routes]` table (`threads/<t>/routes.toml`)
     RoutesToml,
+    /// `threads/<t>/thread.toml` (`ThreadConfig`)
+    ThreadToml,
     /// `.evidence/<t>/<card>.json` (`EvidenceFile`)
     CardEvidenceJson,
     /// `.evidence/_manuscripts/<t>/<slug>-<hash8>.json` (and legacy `.evidence/<t>/manuscript-<slug>.json`)
@@ -133,22 +138,22 @@ pub enum StructuredFileKind {
 
 pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
     let p = rel_path.trim_start_matches("./");
-    if p == "conventions.toml" {
-        return Some(StructuredFileKind::ConventionsToml);
+    match p {
+        "conventions.toml" => return Some(StructuredFileKind::ConventionsToml),
+        "library/index.toml" => return Some(StructuredFileKind::SourcesToml),
+        _ => {}
     }
-    if p == "library/index.toml" {
-        return Some(StructuredFileKind::SourcesToml);
-    }
-    if let Some(rest) = p.strip_prefix("threads/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() == 2 {
-            match parts[1] {
-                "conventions.toml" => return Some(StructuredFileKind::ConventionsToml),
-                "sources.toml" => return Some(StructuredFileKind::SourcesToml),
-                "routes.toml" => return Some(StructuredFileKind::RoutesToml),
-                _ => {}
-            }
-        }
+    if let Some(rest) = p.strip_prefix("threads/")
+        && let Some((_, file)) = rest.split_once('/')
+        && !file.contains('/')
+    {
+        return match file {
+            "conventions.toml" => Some(StructuredFileKind::ConventionsToml),
+            "sources.toml" => Some(StructuredFileKind::SourcesToml),
+            "routes.toml" => Some(StructuredFileKind::RoutesToml),
+            "thread.toml" => Some(StructuredFileKind::ThreadToml),
+            _ => None,
+        };
     }
     if let Some(rest) = p.strip_prefix(".evidence/") {
         let parts: Vec<&str> = rest.split('/').collect();
@@ -187,26 +192,16 @@ pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
 /// rather than a legacy `.evidence/<thread>/manuscript-*.json` manuscript receipt.
 pub fn classify_structured_path_in_repo(root: &Path, rel_path: &str) -> Option<StructuredFileKind> {
     let kind = classify_structured_path(rel_path)?;
-    if kind == StructuredFileKind::ManuscriptReceiptJson {
-        let p = rel_path.trim_start_matches("./");
-        if let Some(rest) = p.strip_prefix(".evidence/") {
-            let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() == 2 {
-                let stem = Path::new(parts[1])
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
-                if root
-                    .join("threads")
-                    .join(parts[0])
-                    .join("cards")
-                    .join(format!("{stem}.md"))
-                    .is_file()
-                {
-                    return Some(StructuredFileKind::CardEvidenceJson);
-                }
-            }
-        }
+    if kind == StructuredFileKind::ManuscriptReceiptJson
+        && let Some(rest) = rel_path.trim_start_matches("./").strip_prefix(".evidence/")
+        && let Some((thread, file)) = rest.split_once('/')
+        && !file.contains('/')
+        && let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str())
+        && root
+            .join(format!("threads/{thread}/cards/{stem}.md"))
+            .is_file()
+    {
+        return Some(StructuredFileKind::CardEvidenceJson);
     }
     Some(kind)
 }
@@ -217,8 +212,12 @@ impl StructuredFileKind {
             Self::ConventionsToml => Some("symbols"),
             Self::SourcesToml => Some("sources"),
             Self::RoutesToml => Some("routes"),
-            Self::CardEvidenceJson | Self::ManuscriptReceiptJson | Self::ExcerptReceiptJson => None,
+            _ => None,
         }
+    }
+
+    pub fn is_toml(self) -> bool {
+        self.toml_table_key().is_some() || self == Self::ThreadToml
     }
 }
 
@@ -421,20 +420,20 @@ fn manuscript_severity(v: ManuscriptVerdict) -> u8 {
 fn hash_matches_current(
     hash: &str,
     current_merkle_hash: Option<&str>,
-    legacy_merkle_hash: Option<&str>,
+    legacy_merkle_hashes: &[&str],
 ) -> bool {
-    current_merkle_hash == Some(hash) || legacy_merkle_hash == Some(hash)
+    current_merkle_hash == Some(hash) || legacy_merkle_hashes.contains(&hash)
 }
 
 fn pick_check_receipt(
     o: &CheckReceipt,
     t: &CheckReceipt,
     current_merkle_hash: Option<&str>,
-    legacy_merkle_hash: Option<&str>,
+    legacy_merkle_hashes: &[&str],
     current_file_hash: Option<&str>,
 ) -> CheckReceipt {
     let is_current = |r: &CheckReceipt| -> bool {
-        hash_matches_current(&r.claim_hash, current_merkle_hash, legacy_merkle_hash)
+        hash_matches_current(&r.claim_hash, current_merkle_hash, legacy_merkle_hashes)
             && current_file_hash.is_some_and(|fh| r.file_hash == fh)
     };
     let oc = is_current(o);
@@ -462,7 +461,7 @@ fn merge_referee_passes(
     o: &EvidenceFile,
     t: &EvidenceFile,
     current_merkle_hash: Option<&str>,
-    legacy_merkle_hash: Option<&str>,
+    legacy_merkle_hashes: &[&str],
 ) -> (Option<RefereeRecord>, Vec<RefereeRecord>) {
     let mut all: Vec<RefereeRecord> = o
         .all_referee_passes()
@@ -476,10 +475,10 @@ fn merge_referee_passes(
 
     let any_current = all
         .iter()
-        .any(|p| hash_matches_current(&p.claim_hash, current_merkle_hash, legacy_merkle_hash));
+        .any(|p| hash_matches_current(&p.claim_hash, current_merkle_hash, legacy_merkle_hashes));
     if any_current {
         all.retain(|p| {
-            hash_matches_current(&p.claim_hash, current_merkle_hash, legacy_merkle_hash)
+            hash_matches_current(&p.claim_hash, current_merkle_hash, legacy_merkle_hashes)
         });
     } else {
         let target_hash = all
@@ -545,10 +544,10 @@ fn pick_human_signoff(
     o: &HumanSignoff,
     t: &HumanSignoff,
     current_merkle_hash: Option<&str>,
-    legacy_merkle_hash: Option<&str>,
+    legacy_merkle_hashes: &[&str],
 ) -> HumanSignoff {
-    let oc = hash_matches_current(&o.claim_hash, current_merkle_hash, legacy_merkle_hash);
-    let tc = hash_matches_current(&t.claim_hash, current_merkle_hash, legacy_merkle_hash);
+    let oc = hash_matches_current(&o.claim_hash, current_merkle_hash, legacy_merkle_hashes);
+    let tc = hash_matches_current(&t.claim_hash, current_merkle_hash, legacy_merkle_hashes);
     if oc && !tc {
         return o.clone();
     }
@@ -617,7 +616,7 @@ pub fn merge_evidence_3way(
     ours: Option<&EvidenceFile>,
     theirs: Option<&EvidenceFile>,
     current_merkle_hash: Option<&str>,
-    legacy_merkle_hash: Option<&str>,
+    legacy_merkle_hashes: &[&str],
     current_check_hashes: &BTreeMap<String, String>,
     card_kind: Option<CardKind>,
 ) -> MergeOutcome<EvidenceFile> {
@@ -695,7 +694,7 @@ pub fn merge_evidence_3way(
             let cur_fh = current_check_hashes.get(*cid).map(String::as_str);
             merged_checks.insert(
                 (*cid).clone(),
-                pick_check_receipt(or, tr, current_merkle_hash, legacy_merkle_hash, cur_fh),
+                pick_check_receipt(or, tr, current_merkle_hash, legacy_merkle_hashes, cur_fh),
             );
         } else if let Some(r) = ov.or(tv) {
             merged_checks.insert((*cid).clone(), r.clone());
@@ -711,7 +710,7 @@ pub fn merge_evidence_3way(
         } else if t.referee == b.referee && referee_passes_eq(t, b) {
             canonical_referee_slot(o)
         } else {
-            merge_referee_passes(o, t, current_merkle_hash, legacy_merkle_hash)
+            merge_referee_passes(o, t, current_merkle_hash, legacy_merkle_hashes)
         };
 
     // 3. Merge `human_signoff`.
@@ -726,7 +725,7 @@ pub fn merge_evidence_3way(
             oh,
             th,
             current_merkle_hash,
-            legacy_merkle_hash,
+            legacy_merkle_hashes,
         ))
     } else {
         o.human_signoff.clone().or_else(|| t.human_signoff.clone())
@@ -1120,7 +1119,7 @@ mod tests {
             Some(&ours),
             Some(&theirs),
             Some("H1"),
-            None,
+            &[],
             &cur_files,
             None,
         ) else {
@@ -1162,7 +1161,7 @@ mod tests {
             Some(&ours),
             Some(&legacy_fail),
             Some("H1"),
-            Some("H1_LEGACY"),
+            &["H1_LEGACY"],
             &cur_files,
             None,
         ) else {
@@ -1189,7 +1188,7 @@ mod tests {
                 Some(&lock_a),
                 Some(&lock_b),
                 Some("H1"),
-                None,
+                &[],
                 &cur_files,
                 None,
             ),
@@ -1202,7 +1201,7 @@ mod tests {
             Some(&lock_a),
             Some(&EvidenceFile::default()),
             Some("H1"),
-            None,
+            &[],
             &cur_files,
             None,
         ) else {
@@ -1374,7 +1373,7 @@ mod tests {
             Some(&ours),
             Some(&theirs),
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             None,
         ) else {
@@ -1385,7 +1384,7 @@ mod tests {
             Some(&theirs),
             Some(&ours),
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             None,
         ) else {
@@ -1403,7 +1402,7 @@ mod tests {
             Some(&ours),
             None,
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             None,
         ) else {
@@ -1431,7 +1430,7 @@ mod tests {
             Some(&legacy_fail_side),
             Some(&fixed_pass_side),
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             Some(CardKind::Claim),
         ) else {
@@ -1442,7 +1441,7 @@ mod tests {
             Some(&fixed_pass_side),
             Some(&legacy_fail_side),
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             Some(CardKind::Claim),
         ) else {
@@ -1459,7 +1458,7 @@ mod tests {
             Some(&legacy_fail_side),
             Some(&fixed_pass_side),
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             Some(CardKind::DeadEnd),
         ) else {
@@ -1482,7 +1481,7 @@ mod tests {
             Some(&restamp_side),
             Some(&fixed_pass_side),
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             Some(CardKind::Claim),
         ) else {
@@ -1502,7 +1501,7 @@ mod tests {
             Some(&legacy_fail_side),
             Some(&EvidenceFile::default()),
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             Some(CardKind::Claim),
         ) else {
@@ -1517,7 +1516,7 @@ mod tests {
             Some(&restamp_side),
             None,
             Some("H2"),
-            None,
+            &[],
             &cur_files,
             Some(CardKind::Claim),
         ) else {
@@ -1552,7 +1551,7 @@ mod tests {
             Some(&hs_a),
             Some(&hs_b),
             Some("H1"),
-            None,
+            &[],
             &cur_files,
             Some(CardKind::Claim),
         ) else {
@@ -1563,7 +1562,7 @@ mod tests {
             Some(&hs_b),
             Some(&hs_a),
             Some("H1"),
-            None,
+            &[],
             &cur_files,
             Some(CardKind::Claim),
         ) else {
@@ -1681,7 +1680,7 @@ mod tests {
             Some(&ours),
             Some(&theirs),
             Some("H1"),
-            None,
+            &[],
             &empty_chks,
             None,
         ) else {
@@ -1692,7 +1691,7 @@ mod tests {
             Some(&theirs),
             Some(&ours),
             Some("H1"),
-            None,
+            &[],
             &empty_chks,
             None,
         ) else {
@@ -1717,7 +1716,7 @@ mod tests {
             Some(&ours_math),
             Some(&theirs),
             Some("H1"),
-            None,
+            &[],
             &empty_chks,
             None,
         ) else {
@@ -1728,7 +1727,7 @@ mod tests {
             Some(&theirs),
             Some(&ours_math),
             Some("H1"),
-            None,
+            &[],
             &empty_chks,
             None,
         ) else {
@@ -1756,7 +1755,7 @@ mod tests {
             Some(&ours_abst),
             Some(&theirs),
             Some("H1"),
-            None,
+            &[],
             &empty_chks,
             None,
         ) else {
@@ -1954,7 +1953,7 @@ mod tests {
             Some(&ev_o),
             Some(&ev_t),
             Some("H1"),
-            None,
+            &[],
             &check_hashes,
             Some(CardKind::Claim),
         );
@@ -1963,7 +1962,7 @@ mod tests {
             Some(&ev_t),
             Some(&ev_o),
             Some("H1"),
-            None,
+            &[],
             &check_hashes,
             Some(CardKind::Claim),
         );
@@ -2002,7 +2001,7 @@ mod tests {
             Some(&pre_ev),
             Some(&real_ev),
             Some("H1"),
-            None,
+            &[],
             &BTreeMap::new(),
             Some(CardKind::Claim),
         ) else {
@@ -2024,7 +2023,7 @@ mod tests {
                 Some(&cx_o),
                 Some(&cx_t),
                 None,
-                None,
+                &[],
                 &BTreeMap::new(),
                 None
             ),
@@ -2539,7 +2538,7 @@ mod tests {
                 Some(gen_evidence(&mut rng, base_ts, false))
             };
             let cur_h = *rng.pick(&[None, Some("H1"), Some("H2")]);
-            let leg_h = *rng.pick(&[None, Some("H2"), Some("H3")]);
+            let leg_h: &[&str] = rng.pick(&[&[][..], &["H2"][..], &["H3"][..], &["H2", "H3"][..]]);
             let mut cur_checks = BTreeMap::new();
             cur_checks.insert("c1".into(), (*rng.pick(&["F1", "F2"])).into());
             let kind = *rng.pick(&kinds);
@@ -2823,8 +2822,8 @@ mod tests {
         {
             c_other.ran_at = c_base.ran_at;
             assert_eq!(
-                pick_check_receipt(&c_base, &c_other, None, None, None),
-                pick_check_receipt(&c_other, &c_base, None, None, None),
+                pick_check_receipt(&c_base, &c_other, None, &[], None),
+                pick_check_receipt(&c_other, &c_base, None, &[], None),
                 "pick_check_receipt must be commutative on all CheckReceipt fields"
             );
         }
@@ -2879,8 +2878,8 @@ mod tests {
         let mut h_b = h_a.clone();
         h_b.had_override_warnings = vec!["w2".into()];
         assert_eq!(
-            pick_human_signoff(&h_a, &h_b, Some("H1"), None),
-            pick_human_signoff(&h_b, &h_a, Some("H1"), None)
+            pick_human_signoff(&h_a, &h_b, Some("H1"), &[]),
+            pick_human_signoff(&h_b, &h_a, Some("H1"), &[])
         );
 
         // 4. Canonical single-pass referee_passes ([] vs [r]) merges commutatively.
@@ -2899,7 +2898,7 @@ mod tests {
             Some(&ev_empty_passes),
             Some(&ev_singleton_passes),
             Some("H1"),
-            None,
+            &[],
             &BTreeMap::new(),
             Some(CardKind::Claim),
         ) else {
@@ -2910,7 +2909,7 @@ mod tests {
             Some(&ev_singleton_passes),
             Some(&ev_empty_passes),
             Some("H1"),
-            None,
+            &[],
             &BTreeMap::new(),
             Some(CardKind::Claim),
         ) else {
@@ -2937,7 +2936,7 @@ mod tests {
             Some(&ev_fa),
             Some(&ev_fb),
             None,
-            None,
+            &[],
             &BTreeMap::new(),
             Some(CardKind::Claim),
         ) else {
@@ -2948,7 +2947,7 @@ mod tests {
             Some(&ev_fb),
             Some(&ev_fa),
             None,
-            None,
+            &[],
             &BTreeMap::new(),
             Some(CardKind::Claim),
         ) else {
@@ -2994,5 +2993,163 @@ mod tests {
             assert!(serde_json::from_str::<ManuscriptVerifyReceipt>(bad).is_err());
             assert!(serde_json::from_str::<ExcerptVerifyReceipt>(bad).is_err());
         }
+    }
+
+    #[test]
+    fn thread_toml_3way_merge_algebra() {
+        // ThreadToml 3-way merger is commutative, idempotent, merges exports/imports sets,
+        // preserves unknown extra keys, merges [runners], and conflicts on diverging edits.
+        assert_eq!(
+            classify_structured_path("threads/t1/thread.toml"),
+            Some(StructuredFileKind::ThreadToml)
+        );
+        let base_t = "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nexports = [\"a\"]\nimports = [\"base\"]\n";
+        let ours_t = "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nexports = [\"a\", \"b\"]\nimports = [\"base\"]\n";
+        let theirs_t = "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nexports = [\"a\", \"c\"]\nimports = [\"base\", \"aux\"]\n";
+        let MergeOutcome::Clean(m_ot) = merge_structured_toml_3way(
+            StructuredFileKind::ThreadToml,
+            Some(base_t),
+            Some(ours_t),
+            Some(theirs_t),
+        )
+        .unwrap() else {
+            panic!("expected clean thread.toml merge");
+        };
+        let MergeOutcome::Clean(m_to) = merge_structured_toml_3way(
+            StructuredFileKind::ThreadToml,
+            Some(base_t),
+            Some(theirs_t),
+            Some(ours_t),
+        )
+        .unwrap() else {
+            panic!("expected commutative clean thread.toml merge");
+        };
+        assert_eq!(m_ot, m_to, "thread.toml merge must be commutative");
+        let parsed_t: crate::model::ThreadConfig = toml::from_str(&m_ot).unwrap();
+        assert_eq!(parsed_t.exports, vec!["a", "b", "c"]);
+        assert_eq!(parsed_t.imports, vec!["aux", "base"]);
+
+        let ours_status =
+            "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nstatus = \"settled\"\n";
+        let theirs_status =
+            "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nstatus = \"parked\"\n";
+        assert!(matches!(
+            merge_structured_toml_3way(
+                StructuredFileKind::ThreadToml,
+                Some(base_t),
+                Some(ours_status),
+                Some(theirs_status)
+            )
+            .unwrap(),
+            MergeOutcome::Conflict { .. }
+        ));
+
+        // 9. Extended thread.toml algebra: empty fail-closed, idempotency, unknown `extra` keys,
+        //    `[runners]` map merge/conflict, one-sided set removals, delete/modify, and semantic
+        //    `settled` + `mode` conflict guard.
+        assert!(
+            merge_structured_toml_3way(
+                StructuredFileKind::ThreadToml,
+                Some(base_t),
+                Some(""),
+                Some(theirs_t)
+            )
+            .is_err(),
+            "empty/truncated thread.toml must fail closed"
+        );
+        let MergeOutcome::Clean(idem) = merge_structured_toml_3way(
+            StructuredFileKind::ThreadToml,
+            Some(base_t),
+            Some(ours_t),
+            Some(ours_t),
+        )
+        .unwrap() else {
+            panic!("idempotent merge must be clean");
+        };
+        let parsed_idem: crate::model::ThreadConfig = toml::from_str(&idem).unwrap();
+        let parsed_ours: crate::model::ThreadConfig = toml::from_str(ours_t).unwrap();
+        assert_eq!(parsed_idem, parsed_ours);
+
+        // One-sided removal from exports/imports + unknown extra keys + [runners] merge
+        let base_ext = "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nexports = [\"a\", \"b\"]\nimports = [\"base\", \"old\"]\ncustom_flag = \"v1\"\n[runners]\npython = [\"python3\"]\n";
+        let ours_ext = "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nexports = [\"a\"]\nimports = [\"base\", \"old\"]\ncustom_flag = \"v1\"\nours_extra = 7\n[runners]\npython = [\"python3\"]\nsage = [\"sage\"]\n";
+        let theirs_ext = "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nexports = [\"a\", \"b\", \"c\"]\nimports = [\"base\"]\ncustom_flag = \"v2\"\n[runners]\npython = [\"python3\"]\ngp = [\"gp\"]\n";
+        let MergeOutcome::Clean(m_ext) = merge_structured_toml_3way(
+            StructuredFileKind::ThreadToml,
+            Some(base_ext),
+            Some(ours_ext),
+            Some(theirs_ext),
+        )
+        .unwrap() else {
+            panic!("expected clean extended thread.toml merge");
+        };
+        let parsed_ext: crate::model::ThreadConfig = toml::from_str(&m_ext).unwrap();
+        assert_eq!(parsed_ext.exports, vec!["a", "c"]);
+        assert_eq!(parsed_ext.imports, vec!["base"]);
+        assert_eq!(
+            parsed_ext.extra.get("custom_flag").and_then(|v| v.as_str()),
+            Some("v2")
+        );
+        assert_eq!(
+            parsed_ext
+                .extra
+                .get("ours_extra")
+                .and_then(|v| v.as_integer()),
+            Some(7)
+        );
+        assert!(parsed_ext.runners.contains_key("sage") && parsed_ext.runners.contains_key("gp"));
+
+        // Diverging [runners] entry conflicts
+        let ours_r =
+            "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\n[runners]\npython = [\"py1\"]\n";
+        let theirs_r =
+            "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\n[runners]\npython = [\"py2\"]\n";
+        assert!(matches!(
+            merge_structured_toml_3way(
+                StructuredFileKind::ThreadToml,
+                Some(base_ext),
+                Some(ours_r),
+                Some(theirs_r)
+            )
+            .unwrap(),
+            MergeOutcome::Conflict { .. }
+        ));
+
+        // Clean delete vs modify/delete conflict
+        assert!(matches!(
+            merge_structured_toml_3way(
+                StructuredFileKind::ThreadToml,
+                Some(base_t),
+                Some(base_t),
+                None
+            )
+            .unwrap(),
+            MergeOutcome::Deleted
+        ));
+        assert!(matches!(
+            merge_structured_toml_3way(
+                StructuredFileKind::ThreadToml,
+                Some(base_t),
+                Some(ours_t),
+                None
+            )
+            .unwrap(),
+            MergeOutcome::Conflict { .. }
+        ));
+
+        // Concurrent status=settled + mode change conflicts semantically
+        let ours_settle =
+            "title = \"T\"\nquestion = \"Q\"\nmode = \"hybrid\"\nstatus = \"settled\"\n";
+        let theirs_mode = "title = \"T\"\nquestion = \"Q\"\nmode = \"formal\"\n";
+        assert!(matches!(
+            merge_structured_toml_3way(
+                StructuredFileKind::ThreadToml,
+                Some(base_t),
+                Some(ours_settle),
+                Some(theirs_mode)
+            )
+            .unwrap(),
+            MergeOutcome::Conflict { .. }
+        ));
     }
 }

@@ -42,6 +42,7 @@ use crate::cli::ops::HookEventArg;
 use crate::cli::referee::RefereeAction;
 use crate::cli::serve::{ServeAction, ServeCliArgs};
 use crate::cli::source::SourceAction;
+use crate::cli::threads::ThreadAction;
 use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env};
 
 #[derive(Parser)]
@@ -100,6 +101,14 @@ enum Commands {
         question: String,
         #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
         mode: ModeArg,
+        /// Optional declared upstream foundation thread(s) to import into context (repeatable)
+        #[arg(long = "import", alias = "uses")]
+        imports: Vec<String>,
+    },
+    /// Inspect, configure, settle, park, or reorganize workspace threads
+    Thread {
+        #[command(subcommand)]
+        action: ThreadAction,
     },
     /// Create a new card (claim, definition, example, or dead_end) inside a thread
     #[command(alias = "new-claim")]
@@ -214,10 +223,11 @@ enum Commands {
         #[arg(long, conflicts_with = "against")]
         against_excerpt: bool,
     },
-    /// Compact, token-lean orientation dump for a thread or single card (exact slug or title match)
+    /// Compact, token-lean orientation dump for the whole workspace, a thread, or a single card
     Context {
-        thread: String,
-        /// Optional card slug or unique title substring
+        /// Optional thread slug (omit for a workspace-wide multi-thread map)
+        thread: Option<String>,
+        /// Optional card slug or unique title substring (requires `<thread>`)
         claim: Option<String>,
     },
     /// Link or unlink upstream cards, dead-end targets, sources/excerpts, or conventions on a card
@@ -561,10 +571,28 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
                 refuse("referee fidelity", "workers must not write `.evidence/`")
             }
         },
+        Commands::Thread { action } => match action {
+            ThreadAction::List { .. } | ThreadAction::Show { .. } | ThreadAction::Deps { .. } => {
+                Ok(())
+            }
+            ThreadAction::Edit { .. } => refuse("thread edit", ""),
+            ThreadAction::Export { .. } => refuse("thread export", ""),
+            ThreadAction::Settle { .. } => {
+                refuse("thread settle", "workers must not write `.evidence/`")
+            }
+            ThreadAction::Reopen { .. } => {
+                refuse("thread reopen", "reopening a settled thread is human-only")
+            }
+            ThreadAction::Park { .. } => refuse("thread park", ""),
+            ThreadAction::Unpark { .. } => refuse("thread unpark", ""),
+            ThreadAction::Extract { .. } => refuse("thread extract", ""),
+            ThreadAction::Merge { .. } => refuse("thread merge", ""),
+        },
         Commands::Card { action } => match action {
             ClaimAction::SetLifecycle { .. } => refuse("card set-lifecycle", ""),
             ClaimAction::SetPriority { .. } => refuse("card set-priority", ""),
             ClaimAction::SetKind { .. } => refuse("card set-kind", ""),
+            ClaimAction::Move { .. } => refuse("card move", ""),
             ClaimAction::FromExcerpt { lock, rewire, .. } => {
                 if *lock {
                     refuse(
@@ -607,6 +635,17 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             | SourceAction::Attach { .. }
             | SourceAction::List => Ok(()),
         },
+        Commands::Convention { action } => match action {
+            ConventionAction::Promote { .. } => refuse(
+                "convention promote",
+                "workers must not mutate workspace-root `conventions.toml`",
+            ),
+            ConventionAction::Add { shared: true, .. } => refuse(
+                "convention add --shared",
+                "workers must not mutate workspace-root `conventions.toml`",
+            ),
+            ConventionAction::List { .. } | ConventionAction::Add { shared: false, .. } => Ok(()),
+        },
         // Allowed read-only inspection, worktree-local authoring, hook execution, and dry-run
         // check execution (`RunCheck` executes dry-run without writing `.evidence/`).
         Commands::Init { .. }
@@ -621,7 +660,6 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
         | Commands::Prompt { .. }
         | Commands::Context { .. }
         | Commands::Link { .. }
-        | Commands::Convention { .. }
         | Commands::Doctor { .. }
         | Commands::Stats { .. }
         | Commands::Digest { .. }
@@ -668,9 +706,11 @@ async fn main() -> Result<()> {
             slug,
             question,
             mode,
+            imports,
         } => {
-            cli::cards::run_new_thread_command(cli.root, title, slug, question, mode)?;
+            cli::cards::run_new_thread_command(cli.root, title, slug, question, mode, imports)?;
         }
+        Commands::Thread { action } => cli::threads::run_thread_command(cli.root, action)?,
         Commands::NewCard {
             thread,
             title,
@@ -1240,6 +1280,35 @@ mod doctor_tests {
             &["autocrank", "source", "suspect", "src", "thm", "--clear"],
             &["autocrank", "source", "attach-transcript", "src", "t.md"],
             &["autocrank", "source", "edit", "src", "--note", "updated"],
+            &["autocrank", "thread", "edit", "main", "--title", "New"],
+            &["autocrank", "thread", "export", "main", "c1"],
+            &["autocrank", "thread", "settle", "main"],
+            &["autocrank", "thread", "reopen", "main"],
+            &["autocrank", "thread", "park", "main"],
+            &["autocrank", "thread", "unpark", "main"],
+            &[
+                "autocrank",
+                "thread",
+                "extract",
+                "main",
+                "c1",
+                "--into",
+                "f",
+            ],
+            &["autocrank", "thread", "merge", "a", "b"],
+            &["autocrank", "card", "move", "main", "c1", "--to", "other"],
+            &["autocrank", "convention", "promote", "main", "k"],
+            &[
+                "autocrank",
+                "convention",
+                "add",
+                "--shared",
+                "k",
+                "--symbol",
+                "$X$",
+                "--def",
+                "desc",
+            ],
         ];
         for argv in blocked_cases {
             let cli = Cli::try_parse_from(*argv)
@@ -1297,6 +1366,10 @@ mod doctor_tests {
             &["autocrank", "check"],
             &["autocrank", "status"],
             &["autocrank", "context", "main"],
+            &["autocrank", "context"],
+            &["autocrank", "thread", "list"],
+            &["autocrank", "thread", "show", "main"],
+            &["autocrank", "thread", "deps"],
             &["autocrank", "hook", "claude-pre-edit"],
         ];
         for argv in allowed_cases {

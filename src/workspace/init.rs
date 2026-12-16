@@ -401,12 +401,36 @@ pub fn create_thread(
     question: &str,
     mode: VerificationMode,
 ) -> Result<()> {
+    create_thread_with_imports(root, slug, title, question, mode, Vec::new())
+}
+
+pub fn create_thread_with_imports(
+    root: &Path,
+    slug: &str,
+    title: &str,
+    question: &str,
+    mode: VerificationMode,
+    mut imports: Vec<String>,
+) -> Result<()> {
     if !is_valid_slug(slug) || is_reserved_thread_slug(slug) {
         bail!("invalid thread slug `{slug}`");
     }
     let tdir = root.join("threads").join(slug);
     if tdir.exists() {
         bail!("thread `{slug}` already exists");
+    }
+    imports.sort();
+    imports.dedup();
+    for imp in &imports {
+        if !is_valid_slug(imp) || is_reserved_thread_slug(imp) {
+            bail!("invalid imported thread slug `{imp}`");
+        }
+        if imp == slug {
+            bail!("thread `{slug}` cannot import itself");
+        }
+        if !root.join("threads").join(imp).join("thread.toml").is_file() {
+            bail!("unknown imported thread `{imp}`");
+        }
     }
     fs::create_dir_all(tdir.join("cards"))?;
     fs::create_dir_all(tdir.join("checks"))?;
@@ -424,9 +448,13 @@ pub fn create_thread(
         title: title.to_string(),
         question: question.to_string(),
         mode,
+        status: ThreadStatus::Active,
+        exports: Vec::new(),
+        imports,
         tools,
         runners: BTreeMap::new(),
         pdf_compiler: None,
+        extra: BTreeMap::new(),
     };
     fs::write(tdir.join("thread.toml"), toml::to_string_pretty(&tc)?)?;
 

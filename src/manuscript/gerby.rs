@@ -558,28 +558,16 @@ pub fn export_workspace_to_gerby(
     let mut used_in_run: BTreeSet<String> = BTreeSet::new();
     let mut source_ids: BTreeSet<String> = BTreeSet::new();
 
-    let thread_keys: Vec<String> = ws.threads.keys().cloned().collect();
-    let mut thread_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (th, td) in &ws.threads {
-        for card in td.claims.values() {
-            if card.frontmatter.kind == CardKind::DeadEnd
-                || card.frontmatter.lifecycle != Lifecycle::Active
-            {
-                continue;
-            }
-            for dep in &card.frontmatter.deps {
-                if let Some((other_th, _)) = dep.split_once('/')
-                    && other_th != th
-                {
-                    thread_deps
-                        .entry(th.clone())
-                        .or_default()
-                        .insert(other_th.to_string());
-                }
-            }
-        }
-    }
-    let ordered_threads = topo_sort_keys(&thread_keys, &thread_deps);
+    let tg = crate::workspace::compute_thread_graph(ws);
+    let ordered_threads: Vec<String> = tg
+        .topo_order
+        .into_iter()
+        .filter(|th| {
+            ws.threads
+                .get(th)
+                .is_some_and(|td| td.config.status != crate::model::ThreadStatus::Parked)
+        })
+        .collect();
 
     let mut chapters: Vec<(String, String)> = Vec::new();
     let mut cards_exported = 0usize;

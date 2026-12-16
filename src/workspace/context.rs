@@ -570,6 +570,7 @@ fn render_thread_overview_context(
     out: &mut String,
 ) {
     let thread_slug = td.slug.as_str();
+    super::workspace_context::append_thread_interface_context(ws, ws_eval, thread_slug, out);
     let frontier = crate::frontier::compute_next_frontier(ws, ws_eval, Some(thread_slug));
     if !frontier.is_empty() {
         out.push_str("\n## Next Unblocked Frontier\n");
@@ -678,8 +679,8 @@ fn render_thread_overview_context(
         out.push_str("\n## Routes & Dead Ends\n");
         for (id, doc) in &dead_end_cards {
             let (approach, obstruction, _) = split_body_sections(&doc.body);
-            let summary = first_nonempty_compact_line(&obstruction, 160)
-                .or_else(|| first_nonempty_compact_line(&approach, 160));
+            let summary = super::workspace_context::first_nonempty_compact_line(&obstruction, 160)
+                .or_else(|| super::workspace_context::first_nonempty_compact_line(&approach, 160));
             out.push_str(&format!("- [DEAD] `{id}` {}", doc.frontmatter.title));
             if !doc.frontmatter.targets.is_empty() {
                 out.push_str(&format!(
@@ -780,8 +781,9 @@ pub fn render_thread_context(
     let eval = &ws_eval.threads[thread_slug];
 
     let mut out = String::new();
+    let status_tag = td.config.status.tag_suffix();
     out.push_str(&format!(
-        "# Context: `{}` ({}) — {}\nQuestion: {}\n",
+        "# Context: `{}` ({}){status_tag} — {}\nQuestion: {}\n",
         td.slug, td.config.mode, td.config.title, td.config.question
     ));
 
@@ -793,19 +795,6 @@ pub fn render_thread_context(
 
     render_thread_overview_context(ws, &ws_eval, td, eval, &mut out);
     Ok(out)
-}
-
-fn first_nonempty_compact_line(text: &str, max_chars: usize) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let mut out = String::new();
-    for (idx, ch) in line.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    Some(out)
 }
 
 /// Safely read a tracked Markdown transcript under `library/transcripts/` (symlink-contained, <= 5 MB)

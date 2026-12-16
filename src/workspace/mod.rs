@@ -2,11 +2,20 @@ mod card_doc;
 mod cone;
 mod context;
 mod init;
+mod refactor;
+mod refactor_rewrite;
+mod thread_ops;
+mod threads;
+mod workspace_context;
 
 pub use card_doc::*;
 pub use cone::*;
 pub use context::*;
 pub use init::*;
+pub use refactor::*;
+pub use thread_ops::*;
+pub use threads::*;
+pub use workspace_context::*;
 
 use crate::library::{LibraryData, load_library};
 use crate::model::*;
@@ -1369,7 +1378,7 @@ pub fn update_route(
     Ok(())
 }
 
-fn upsert_convention_file(
+pub(super) fn upsert_convention_file(
     cpath: &Path,
     key: &str,
     symbol: &str,
@@ -1552,32 +1561,6 @@ pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventi
     Ok(RemoveConventionOutcome { reverted_override })
 }
 
-/// Promote a thread-local convention into `<root>/conventions.toml` and remove the thread copy.
-pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
-    if !is_valid_slug(thread) || !is_valid_slug(key) {
-        bail!("invalid thread slug `{thread}` or convention key `{key}`");
-    }
-    let tpath = root.join("threads").join(thread).join("conventions.toml");
-    if !tpath.is_file() {
-        bail!("thread convention `{key}` not found in `{thread}`");
-    }
-    let mut tcf: ConventionsFile = toml::from_str(&fs::read_to_string(&tpath)?)
-        .with_context(|| format!("parse {}", tpath.display()))?;
-    let cv = tcf
-        .symbols
-        .remove(key)
-        .ok_or_else(|| anyhow!("thread convention `{key}` not found in `{thread}`"))?;
-    upsert_convention_file(
-        &root.join("conventions.toml"),
-        key,
-        &cv.symbol,
-        &cv.definition,
-        cv.katex_macro,
-        cv.source_notation,
-    )?;
-    atomic_write_bytes(&tpath, toml::to_string_pretty(&tcf)?.as_bytes())?;
-    Ok(())
-}
 /// Outcome returned by `record_human_signoff`.
 #[derive(Debug, Clone)]
 pub struct HumanSignoffOutcome {

@@ -131,6 +131,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 - **Directory map:**
   - `project.toml`: project config, runners, optional `theme = "balmer"`
   - `conventions.toml`: optional workspace-wide shared notation inherited by all threads
+  - `threads/<thread>/thread.toml`: thread metadata (`title`, `question`, `mode`, `status = "active" | "settled" | "parked"`, `exports`, `imports`)
   - `threads/<thread>/cards/*.md`: atomic cards (`kind = "claim" | "definition" | "example" | "dead_end"`; `## Statement`/`## Definition`/`## Example`/`## Approach` + `## Proof`/`## Obstruction` hashed; `## Notes` unhashed)
   - `threads/<thread>/conventions.toml`: thread-local notation additions or overrides, KaTeX macros, and `source_notation` mappings
   - `threads/<thread>/checks/` & `formal/`: Python/Sage/PARI/Lean 4 checks bound in card frontmatter
@@ -145,11 +146,12 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 
 1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee run/record`,
    `autocrank lock-statement`, `autocrank manuscript verify`, and `autocrank verify` write receipts.
-2. **Orient cheaply and steer the critical path:** run `autocrank next` (or `autocrank next --for <thread>/<card>`
-   to focus strictly on the upstream cone of a target theorem; set unhashed priority via
-   `autocrank card set-priority <thread> <card> high|normal|low`) plus `autocrank context <thread> [card]`
-   and `autocrank check` instead of reading every file manually. Search library excerpts, `.tex`,
-   tracked transcripts, and PDF caches with `autocrank source search "<query>"`.
+2. **Orient cheaply and steer the critical path:** run `autocrank context` (workspace-wide multi-thread map),
+   `autocrank thread list|show|deps`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus
+   strictly on the upstream cone of a target theorem; set unhashed priority via
+   `autocrank card set-priority <thread> <card> high|normal|low`), `autocrank context <thread> [card]`
+   (or `autocrank context <thread>/<card>`), and `autocrank check` instead of reading every file manually.
+   Search library excerpts, `.tex`, tracked transcripts, and PDF caches with `autocrank source search "<query>"`.
 3. **Never self-referee in the same chat session:** if you drafted or edited a card in the current
    conversation, do NOT grade your own proof with `autocrank referee record --verdict PASS`. Always
    run `autocrank referee run <thread> <card> --driver <driver>` (fresh process, zero chat history)
@@ -159,7 +161,8 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 4. **Respect statement locks and human-only lifecycle gates:** if a card is statement-locked (`LOCKED`),
    do NOT alter `## Statement` (or `## Definition`) without explicit user approval and
    `autocrank lock-statement --unlock`. Never alter a card's `lifecycle` (`parked`/`superseded`/`abandoned`),
-   downgrade a `claim` via `kind`, or edit source `provenance` in `library/index.toml` or `sources.toml`.
+   downgrade a `claim` via `kind`, edit `status` or `mode` on a `settled` thread's `thread.toml`
+   (reopening via `autocrank thread reopen` is human-only), or edit source `provenance` in `library/index.toml` or `sources.toml`.
 5. **Two-stage funnel, four card kinds, and unified `SRC` excerpts:** keep rough brainstorming in
    `threads/<thread>/notes/scratch.md` or unhashed `## Notes`. Promote to `cards/` via
    `autocrank new-card <thread> "<title>" [--kind claim|definition|example|dead_end]` once concrete:
@@ -174,14 +177,15 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 6. **Preserve working intuition before ending a chat:** `## Statement`/`## Definition`/`## Example`,
    `## Proof`, and `proof_file` are Merkle-hashed; `## Notes` is excluded. Before closing a long chat,
    distill key heuristics, source errata, or open `?` questions into `## Notes` or `notes/scratch.md`.
-7. **Use CLI helpers for metadata, shared conventions, and cross-thread links:** put shared workspace
-   notation in root `conventions.toml` (`autocrank convention add --shared ...`), thread-specific
-   overrides in `threads/<thread>/conventions.toml`, and wire local or cross-thread dependencies,
+7. **Use CLI helpers for metadata, shared conventions, threads, and cross-thread links:** put shared workspace
+   notation in root `conventions.toml` (`autocrank convention add --shared ...` or `autocrank convention promote <thread> <key>`),
+   thread-specific overrides in `threads/<thread>/conventions.toml`, relocate or extract cards without staling unchanged proofs via
+   `autocrank card move` / `autocrank thread extract|merge|settle|export|park`, and wire local or cross-thread dependencies,
    excerpts, conventions, or Lean declarations via
    `autocrank link <thread> <card> --dep <card-or-other-thread/card> --source ... --conv ... [--lean-file ...] [--lean-decl ...]`.
 8. **Honest source provenance, non-arXiv ingestion, transcripts & visual reading:** register any source via
    `autocrank source add`: arXiv IDs, DOIs (`10.xxxx/...`), `.bib` files, manual references (`--kind book|paper|notes|formal --citation "..."`), grouped references (`stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`), direct PDF URLs, or local PDFs/folders (`--scanned` for scans or handwriting). Update bibliographic metadata on an existing source safely via `autocrank source edit <id> [--citation ... --force] [--kind ...] [--doi ...] [--url ...] [--identifier ...] [--note ...]` rather than hand-editing `library/index.toml` or re-adding with the same ID. Non-PDF files (slides, `.docx`, images, talks) are rejected with guidance: register the citation first, then convert to PDF (`autocrank source attach <id> <file.pdf> [--scanned]`) or attach a git-tracked Markdown transcript (`autocrank source attach-transcript <id> <transcript.md>`). Never hand-copy into `library/blobs/`. To hydrate missing PDFs after `git clone`, run `autocrank source fetch` (or `autocrank source fetch --from <dir>`). For dense or scanned PDFs without `.tex`, render pages with `autocrank source render-page <source> <pages> --dpi 180` (use `--dpi 250` to `300` for cramped formulas or handwriting) and read the PNGs visually rather than trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --locator "..." --stdin <<'EOF'` (add `--ocr` for scanned PDFs).
-   **Human-only gates:** `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank source edit --clear-flags`, `autocrank verify`, `autocrank lock-statement --unlock`, and downgrading a `claim` via `autocrank card set-kind` are human-only (interactive TTY or `autocrank serve`). Leave newly transcribed excerpts in `draft`/`ocr_unverified` status (unless an exact `OpenedTex` theorem environment match auto-verifies them) and never flip `status = "verified"`, clear `suspect` or `scan_flags`, or alter `provenance` yourself.
+   **Human-only gates:** `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank source edit --clear-flags`, `autocrank verify`, `autocrank lock-statement --unlock`, `autocrank thread reopen`, and downgrading a `claim` via `autocrank card set-kind` are human-only (interactive TTY or `autocrank serve`). Leave newly transcribed excerpts in `draft`/`ocr_unverified` status (unless an exact `OpenedTex` theorem environment match auto-verifies them) and never flip `status = "verified"`, clear `suspect` or `scan_flags`, or alter `provenance` yourself.
 9. **Separate check scopes & Lean axiom hygiene:** tag scripts in card frontmatter as `falsification`
    (actively tries to break the claim on small/boundary/non-abelian cases with non-trivial actions),
    `sanity` (auxiliary check or example computation), or `formal_proof` (Lean 4 target; forbid
@@ -653,6 +657,37 @@ fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -
     check_pre_sources_provenance_violation(&old_map, &new_map, "sources.toml", "")
 }
 
+fn is_thread_toml_path(rel: &Path) -> bool {
+    let comps: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    comps.len() == 3 && comps[0] == "threads" && comps[2] == "thread.toml"
+}
+
+fn check_pre_thread_toml_violation(v: &Value, abs_target: &Path) -> Option<String> {
+    let existing = fs::read_to_string(abs_target).ok()?;
+    let old_cfg: crate::model::ThreadConfig = toml::from_str(&existing).ok()?;
+    if old_cfg.status != crate::model::ThreadStatus::Settled {
+        return None;
+    }
+    let simulated = simulate_claude_edit(v, Some(&existing))?;
+    let new_cfg: crate::model::ThreadConfig = toml::from_str(&simulated).ok()?;
+    if new_cfg.status != old_cfg.status {
+        return Some(format!(
+            "Blocked by autocrank hook: do not change `status` on settled thread `{}` by editing `thread.toml`. Reopening a settled thread (`autocrank thread reopen`) is human-only.\n",
+            old_cfg.title
+        ));
+    }
+    if new_cfg.mode != old_cfg.mode {
+        return Some(format!(
+            "Blocked by autocrank hook: do not change `mode` on settled thread `{}` by editing `thread.toml`. Ask the user to reopen the thread first.\n",
+            old_cfg.title
+        ));
+    }
+    None
+}
+
 fn check_pre_card_kind_violation(v: &Value, abs_target: &Path) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok()?;
     let (old_fm, _) = crate::workspace::split_frontmatter(&existing).ok()?;
@@ -1006,6 +1041,13 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
                     "Blocked by autocrank hook: `autocrank migrate-hashes` can backfill human-only excerpt verification receipts. Run it in an interactive terminal as the repository owner.\n",
                 );
             }
+            if seg_tokens.get(j).copied() == Some("thread")
+                && seg_tokens.get(j + 1).copied() == Some("reopen")
+            {
+                return Some(
+                    "Blocked by autocrank hook: `autocrank thread reopen` is human-only. Ask the repository owner to reopen a settled thread in an interactive terminal.\n",
+                );
+            }
         }
     }
     let non_exempt_low = non_exempt.join("\n").to_ascii_lowercase();
@@ -1041,6 +1083,14 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
     {
         return Some(
             "Blocked by autocrank hook: do not rewrite card `kind` via shell commands. Use `autocrank card set-kind` (downgrading a `claim` is human-only).\n",
+        );
+    }
+    if non_exempt_low.contains("thread.toml")
+        && has_shell_file_mutator(&non_exempt_low)
+        && (non_exempt_low.contains("status") || non_exempt_low.contains("mode"))
+    {
+        return Some(
+            "Blocked by autocrank hook: do not rewrite `thread.toml` status or mode via shell commands. Use `autocrank thread edit`, `settle`, `park`, or ask the repository owner to run `autocrank thread reopen`.\n",
         );
     }
     None
@@ -1286,6 +1336,11 @@ fn collect_post_edit_feedback(ws_root: &Path, edited_rel: &Path) -> (Vec<String>
 
     let ws_eval = evaluate_workspace(&ws);
     errs.extend(ws_eval.diagnostics.clone());
+    let (tc_errs, tc_warns) = crate::workspace::validate_thread_configs(&ws, None);
+    errs.extend(tc_errs);
+    if is_thread_toml_path(edited_rel) {
+        warnings.extend(tc_warns);
+    }
     for (slug, te) in &ws_eval.threads {
         for (cid, st) in &te.states {
             if st.state == EpistemicState::Cycle {
@@ -1414,6 +1469,14 @@ pub fn evaluate_hook(
             } else if is_thread_sources_path(&rel)
                 && let Some(err) =
                     check_pre_thread_sources_provenance_violation(&parsed, &abs_target)
+            {
+                HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: err,
+                }
+            } else if is_thread_toml_path(&rel)
+                && let Some(err) = check_pre_thread_toml_violation(&parsed, &abs_target)
             {
                 HookOutcome {
                     exit_code: 2,
@@ -2446,5 +2509,76 @@ mod tests {
         assert!(!is_in_git_merge(wt_fake.path()));
         fs::write(git_meta.path().join("MERGE_HEAD"), "0123456789abcdef\n").unwrap();
         assert!(is_in_git_merge(wt_fake.path()));
+
+        // 7. `autocrank thread reopen` and settled `thread.toml` status/mode edits are blocked,
+        //    while updating `exports` on a settled thread's `thread.toml` is allowed.
+        let reopen_bash = evaluate_hook(
+            EditHookEvent::ClaudePreBash,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": { "command": "autocrank thread reopen main --unlock-statements" }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(reopen_bash.exit_code, 2);
+        assert!(reopen_bash.stderr.contains("human-only"));
+
+        let ttoml = root.join("threads/main/thread.toml");
+        fs::write(
+            &ttoml,
+            "title = \"Main\"\nquestion = \"Q\"\nmode = \"hybrid\"\nstatus = \"settled\"\nexports = []\n",
+        )
+        .unwrap();
+        let edit_status = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": ttoml,
+                    "old_string": "status = \"settled\"",
+                    "new_string": "status = \"active\""
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(edit_status.exit_code, 2);
+        assert!(edit_status.stderr.contains("thread reopen"));
+
+        let edit_mode = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": ttoml,
+                    "old_string": "mode = \"hybrid\"",
+                    "new_string": "mode = \"informal\""
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(edit_mode.exit_code, 2);
+        assert!(edit_mode.stderr.contains("mode"));
+
+        let edit_exports = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": ttoml,
+                    "old_string": "exports = []",
+                    "new_string": "exports = [\"c1\"]"
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(
+            edit_exports.exit_code, 0,
+            "editing exports on a settled thread must stay allowed, stderr: {}",
+            edit_exports.stderr
+        );
     }
 }

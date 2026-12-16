@@ -84,6 +84,66 @@ pub fn git_head_if_file_clean(root: &Path, rel_path: &str) -> Option<String> {
     }
 }
 
+/// Batched equivalent of `git_head_if_file_clean` for all cards in one thread (`3` git calls
+/// total instead of `3 * K`). Returns `Some((HEAD_sha, clean_card_slugs))` when `HEAD` exists.
+pub fn git_clean_thread_cards_at_head(
+    root: &Path,
+    thread: &str,
+) -> Option<(String, BTreeSet<String>)> {
+    let head = git_rev_parse_head(root)?;
+    let cards_prefix = format!("threads/{thread}/cards/");
+    let tree_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-tree", "--name-only", "HEAD", "--", &cards_prefix])
+        .output()
+        .ok()?;
+    if !tree_out.status.success() {
+        return Some((head, BTreeSet::new()));
+    }
+    let mut tracked: BTreeSet<String> = String::from_utf8_lossy(&tree_out.stdout)
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix(&cards_prefix)
+                .and_then(|f| f.strip_suffix(".md"))
+                .filter(|s| !s.contains('/'))
+                .map(str::to_string)
+        })
+        .collect();
+    if tracked.is_empty() {
+        return Some((head, tracked));
+    }
+    let st_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            &cards_prefix,
+        ])
+        .output()
+        .ok()?;
+    if !st_out.status.success() {
+        return None;
+    }
+    for entry in st_out.stdout.split(|&b| b == 0) {
+        if entry.len() < 4 {
+            continue;
+        }
+        let path_str = String::from_utf8_lossy(&entry[3..]);
+        if let Some(slug) = path_str
+            .strip_prefix(&cards_prefix)
+            .and_then(|f| f.strip_suffix(".md"))
+        {
+            tracked.remove(slug);
+        }
+    }
+    Some((head, tracked))
+}
+
 /// Resolve the local or global Git `user.name` for optional contributor attribution on human
 /// sign-offs and excerpt verification receipts. Returns `None` cleanly if Git is unavailable or
 /// `user.name` is unset/empty (never blocks sign-off).

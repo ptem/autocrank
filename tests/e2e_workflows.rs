@@ -3466,3 +3466,280 @@ fn e2e_serve_lifecycle_background_replace_restart_stop_upgrade_and_init_hints() 
     assert!(!upg_worker.status.success());
     assert!(String::from_utf8_lossy(&upg_worker.stderr).contains("workers must not self-update"));
 }
+
+#[test]
+fn e2e_multi_thread_lifecycle_and_refactor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Init workspace + create second thread with `--import` + cards + thread-local convention.
+    let init = ac_raw_cmd(root)
+        .args([
+            "init", "--name", "mt-e2e", "--thread", "main", "--mode", "informal", "--no-nix",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    assert!(
+        run_ac(
+            root,
+            &[
+                "new-thread",
+                "Scratch inquiry",
+                "--slug",
+                "scratch",
+                "--mode",
+                "informal",
+                "--import",
+                "main",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "new-card",
+                "main",
+                "Core setup",
+                "--kind",
+                "definition",
+                "--slug",
+                "setup",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "new-card",
+                "main",
+                "Foundation lemma",
+                "--slug",
+                "lem1",
+                "--dep",
+                "setup",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "new-card",
+                "main",
+                "Main application",
+                "--slug",
+                "thm1",
+                "--dep",
+                "lem1",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "convention",
+                "add",
+                "main",
+                "ring_r",
+                "--symbol",
+                "$R$",
+                "--def",
+                "Commutative unital ring",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(root, &["convention", "promote", "main", "ring_r"])
+            .status
+            .success()
+    );
+
+    // 2. Dry-run and real `card move --json` into `scratch`, then back to `main`.
+    assert!(
+        run_ac(
+            root,
+            &[
+                "card",
+                "move",
+                "main",
+                "thm1",
+                "--to",
+                "scratch",
+                "--dry-run",
+                "--json"
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(root.join("threads/main/cards/thm1.md").is_file());
+    let mv_out = run_ac(
+        root,
+        &["card", "move", "main", "thm1", "--to", "scratch", "--json"],
+    );
+    assert!(
+        mv_out.status.success(),
+        "card move failed: {}",
+        String::from_utf8_lossy(&mv_out.stderr)
+    );
+    let mv_json: serde_json::Value = serde_json::from_slice(&mv_out.stdout).unwrap();
+    assert_eq!(mv_json["plan"]["cards"], serde_json::json!(["thm1"]));
+    assert!(root.join("threads/scratch/cards/thm1.md").is_file());
+
+    // 3. Extract `lem1` + upstream `setup` into settled `foundation` thread (`--json`).
+    let ext_out = run_ac(
+        root,
+        &[
+            "thread",
+            "extract",
+            "main",
+            "lem1",
+            "--into",
+            "foundation",
+            "--title",
+            "Foundation",
+            "--with-upstream",
+            "--settle",
+            "--allow-unrefereed",
+            "--json",
+        ],
+    );
+    assert!(
+        ext_out.status.success(),
+        "thread extract failed: {}",
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+    let ext_json: serde_json::Value = serde_json::from_slice(&ext_out.stdout).unwrap();
+    assert_eq!(
+        ext_json["plan"]["dst_thread"],
+        serde_json::json!("foundation")
+    );
+    let mut extracted_cards: Vec<String> = ext_json["plan"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    extracted_cards.sort();
+    assert_eq!(extracted_cards, vec!["lem1", "setup"]);
+    assert!(
+        fs::read_to_string(root.join("threads/foundation/thread.toml"))
+            .unwrap()
+            .contains("status = \"settled\"")
+    );
+
+    // 4. Settled thread allows `thread export` but refuses `thread edit --mode` and non-TTY `thread reopen`.
+    assert!(
+        run_ac(root, &["thread", "export", "foundation", "setup"])
+            .status
+            .success(),
+        "thread export must remain allowed on settled threads"
+    );
+    let bad_mode = run_ac(root, &["thread", "edit", "foundation", "--mode", "formal"]);
+    assert!(
+        !bad_mode.status.success(),
+        "thread edit --mode must fail on settled thread"
+    );
+    let bad_reopen = run_ac(root, &["thread", "reopen", "foundation"]);
+    assert!(
+        !bad_reopen.status.success(),
+        "non-TTY thread reopen must fail human-only gate"
+    );
+
+    // 5. Park and unpark `main`, then merge empty `main` into `scratch` with `--delete-src --json`.
+    assert!(run_ac(root, &["thread", "park", "main"]).status.success());
+    assert!(run_ac(root, &["thread", "unpark", "main"]).status.success());
+    let merge_out = run_ac(
+        root,
+        &[
+            "thread",
+            "merge",
+            "main",
+            "scratch",
+            "--delete-src",
+            "--json",
+        ],
+    );
+    assert!(
+        merge_out.status.success(),
+        "thread merge failed: {}",
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    let merge_json: serde_json::Value = serde_json::from_slice(&merge_out.stdout).unwrap();
+    assert_eq!(merge_json["deleted_src"], serde_json::json!(true));
+    assert!(!root.join("threads/main").exists());
+
+    // 6. Inspect `thread list`, `thread deps --json`, zero-arg `context`, slash `context`, and `check`.
+    let list_out = run_ac(root, &["thread", "list"]);
+    assert!(list_out.status.success());
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        list_txt
+            .lines()
+            .any(|l| l.contains("foundation") && l.contains("[SETTLED]") && l.contains("1 def")),
+        "expected foundation [SETTLED] with separated def count, got:\n{list_txt}"
+    );
+    assert!(
+        list_txt
+            .lines()
+            .any(|l| l.contains("scratch") && !l.contains("blocked")),
+        "scratch waiting on unrefereed upstream should not be flagged as hard-blocked:\n{list_txt}"
+    );
+
+    let deps_out = run_ac(root, &["thread", "deps", "--json"]);
+    assert!(deps_out.status.success());
+    let deps_json: serde_json::Value = serde_json::from_slice(&deps_out.stdout).unwrap();
+    assert_eq!(deps_json["layers"]["foundation"], serde_json::json!(0));
+    assert_eq!(deps_json["layers"]["scratch"], serde_json::json!(1));
+
+    let ctx_ws = run_ac(root, &["context"]);
+    assert!(ctx_ws.status.success());
+    let ctx_ws_txt = String::from_utf8_lossy(&ctx_ws.stdout);
+    assert!(ctx_ws_txt.contains("foundation"));
+    assert!(ctx_ws_txt.contains("scratch"));
+
+    let ctx_slash = run_ac(root, &["context", "scratch/thm1"]);
+    assert!(ctx_slash.status.success());
+    assert!(String::from_utf8_lossy(&ctx_slash.stdout).contains("Main application"));
+
+    let chk = run_ac(root, &["check"]);
+    assert!(
+        chk.status.success(),
+        "autocrank check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let aud = run_ac(root, &["audit", "--json"]);
+    assert!(
+        aud.status.success(),
+        "autocrank audit --json failed: {}",
+        String::from_utf8_lossy(&aud.stderr)
+    );
+    let aud_json: serde_json::Value = serde_json::from_slice(&aud.stdout).unwrap();
+    assert!(
+        aud_json["integrity_errors"].as_array().unwrap().is_empty(),
+        "expected zero audit integrity errors, got: {}",
+        aud_json["integrity_errors"]
+    );
+}

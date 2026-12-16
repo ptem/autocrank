@@ -289,16 +289,7 @@ fn is_upstream_tree_ready(
         return false;
     };
 
-    let self_ok = matches!(
-        st.state,
-        EpistemicState::RefereedPass
-            | EpistemicState::FormalProved
-            | EpistemicState::HumanVerified
-            | EpistemicState::Definition
-            | EpistemicState::Example
-    ) && !st.statement_lock_broken
-        && !st.has_failed_check
-        && !st.has_blocking_taint();
+    let self_ok = st.is_ready();
 
     let deps_ok = self_ok
         && doc.frontmatter.deps.iter().all(|raw| {
@@ -323,28 +314,23 @@ pub fn compute_next_frontier_for(
     // 1. Build reverse adjacency across the whole workspace for downstream counts and High inheritance.
     let rev_adj = build_reverse_adjacency(ws);
     let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
-    let count_downstream = |start: &CardKey| -> usize {
-        let ds = collect_downstream_cards(&rev_adj, [start.clone()]);
-        match cone {
-            Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
-            None => ds.len(),
-        }
-    };
-    let effective_priority =
-        |key: &CardKey, own: crate::model::CardPriority| -> crate::model::CardPriority {
-            effective_priority_with_rev(ws, &rev_adj, cone.as_ref(), key, own)
-        };
 
     let mut ready_memo = BTreeMap::new();
     let mut items = Vec::new();
 
     for (t_slug, td) in &ws.threads {
-        if cone.is_none()
-            && let Some(tf) = thread_filter
-            && t_slug != tf
-        {
-            continue;
+        if cone.is_none() {
+            if let Some(tf) = thread_filter {
+                if t_slug != tf {
+                    continue;
+                }
+            } else if td.config.status == ThreadStatus::Parked {
+                // Default workspace-wide frontier skips parked threads unless explicitly queried.
+                continue;
+            }
         }
+        let settled_default_skip =
+            cone.is_none() && thread_filter.is_none() && td.config.status == ThreadStatus::Settled;
         for (c_id, doc) in &td.claims {
             if doc.frontmatter.lifecycle != Lifecycle::Active
                 || doc.frontmatter.kind == CardKind::DeadEnd
@@ -360,22 +346,42 @@ pub fn compute_next_frontier_for(
             let Some(st) = eval.card(t_slug, c_id) else {
                 continue;
             };
-            let eff_prio = effective_priority(&key, doc.frontmatter.priority);
-            let make_item =
-                |reason: FrontierReason, detail: String, suggested_action: String| FrontierItem {
+            // Compute downstream cone lazily ONLY when an item is actually emitted (avoiding
+            // wasted full-DAG BFS traversals on definitions and skipped settled foundation cards).
+            let make_item = |reason: FrontierReason, detail: String, suggested_action: String| {
+                let ds = collect_downstream_cards(&rev_adj, [key.clone()]);
+                let unblocks_count = match cone {
+                    Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
+                    None => ds.len(),
+                };
+                let priority = if doc.frontmatter.priority == crate::model::CardPriority::High
+                    || ds.iter().any(|dk| {
+                        cone.as_ref().is_none_or(|c| c.contains(dk))
+                            && ws.card(&dk.thread, &dk.card).is_some_and(|d| {
+                                d.frontmatter.lifecycle == Lifecycle::Active
+                                    && d.frontmatter.kind == CardKind::Claim
+                                    && d.frontmatter.priority == crate::model::CardPriority::High
+                            })
+                    }) {
+                    crate::model::CardPriority::High
+                } else {
+                    doc.frontmatter.priority
+                };
+                FrontierItem {
                     thread: t_slug.clone(),
                     card: c_id.clone(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind,
-                    priority: eff_prio,
+                    priority,
                     reason,
                     state: st.state,
                     label: st.label.clone(),
                     short_hash: st.short_hash.clone(),
-                    unblocks_count: count_downstream(&key),
+                    unblocks_count,
                     detail,
                     suggested_action,
-                };
+                }
+            };
 
             // Check broken conditions first (apply to ALL CardKinds including Definition & Example)
             let missing_dep = doc.frontmatter.deps.iter().find_map(|raw| {
@@ -485,6 +491,12 @@ pub fn compute_next_frontier_for(
 
             // Definitions and Examples do not require proof or referee work once structurally healthy.
             if doc.frontmatter.kind != CardKind::Claim {
+                continue;
+            }
+
+            // Default workspace-wide frontier skips non-broken claims in settled threads unless
+            // explicitly targeted with `--thread` or `--for`.
+            if settled_default_skip {
                 continue;
             }
 
@@ -615,8 +627,26 @@ pub fn check_card_cookable(
     thread: &str,
     card: &str,
 ) -> Result<(), String> {
-    let doc = ws
-        .card(thread, card)
+    let td = ws
+        .threads
+        .get(thread)
+        .ok_or_else(|| format!("Thread `{thread}` not found"))?;
+    match td.config.status {
+        ThreadStatus::Settled => {
+            return Err(format!(
+                "Thread `{thread}` is settled; reopen it (`autocrank thread reopen {thread}`) before cooking"
+            ));
+        }
+        ThreadStatus::Parked => {
+            return Err(format!(
+                "Thread `{thread}` is parked; unpark it (`autocrank thread unpark {thread}`) before cooking"
+            ));
+        }
+        ThreadStatus::Active => {}
+    }
+    let doc = td
+        .claims
+        .get(card)
         .ok_or_else(|| format!("Card `{thread}/{card}` not found"))?;
     let st = eval
         .card(thread, card)
@@ -852,11 +882,14 @@ pub fn compute_signoff_queue_for(
 
     let mut items = Vec::new();
     for (t_slug, td) in &ws.threads {
-        if cone.is_none()
-            && let Some(tf) = thread_filter
-            && t_slug != tf
-        {
-            continue;
+        if cone.is_none() {
+            if let Some(tf) = thread_filter {
+                if t_slug != tf {
+                    continue;
+                }
+            } else if td.config.status == ThreadStatus::Parked {
+                continue;
+            }
         }
         for (c_id, doc) in &td.claims {
             if !doc.is_active_work_card() {

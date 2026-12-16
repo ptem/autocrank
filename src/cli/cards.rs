@@ -3,12 +3,13 @@ use crate::library::{backfill_excerpt_receipts, check_human_only_gate};
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace, restamp_legacy_receipts};
 use crate::model::{CardKind, CardPriority, Lifecycle, RouteEntry, RouteStatus, VerificationMode};
 use crate::workspace::{
-    CardLinkField, DeadEndCardSpec, FromExcerptOptions, InitOptions, Workspace, add_convention,
-    add_route, add_shared_convention, create_card_from_excerpt, create_card_from_title,
-    create_dead_end_card, create_thread, find_executable, init_workspace_with_options,
-    is_valid_slug, lock_card_statement, migrate_routes, parse_claim_file, set_card_kind,
-    set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in, update_claim_link,
-    update_route,
+    CardLinkField, DeadEndCardSpec, FromExcerptOptions, InitOptions, MoveCardsOutcome,
+    MoveCardsPlan, Workspace, add_convention, add_route, add_shared_convention,
+    create_card_from_excerpt, create_card_from_title, create_dead_end_card,
+    create_thread_with_imports, execute_move_cards, find_executable, init_workspace_with_options,
+    is_valid_slug, lock_card_statement, migrate_routes, parse_claim_file, plan_move_cards,
+    promote_convention, set_card_kind, set_claim_lifecycle, set_claim_priority, slugify,
+    unique_slug_in, update_claim_link, update_route,
 };
 use anyhow::{Result, anyhow, bail};
 use clap::Subcommand;
@@ -85,6 +86,13 @@ pub(crate) enum ConventionAction {
         #[arg(long = "source-notation")]
         source_notation: Option<String>,
     },
+    /// Promote a thread-local convention into workspace-root `conventions.toml`
+    Promote {
+        /// Thread slug owning the thread-local convention
+        thread: String,
+        /// Convention key to promote
+        key: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -134,6 +142,26 @@ pub(crate) enum ClaimAction {
         /// Rewire direct active citers from `sources = ["<source>#<excerpt>"]` to `deps = ["<card>"]`
         #[arg(long)]
         rewire: bool,
+    },
+    /// Safely relocate card(s) to another thread (rewiring deps, notes, manuscripts, conventions, and `.evidence/`)
+    Move {
+        /// Source thread slug
+        thread: String,
+        /// Card slug(s) in `<thread>` to move (repeatable)
+        #[arg(required = true)]
+        cards: Vec<String>,
+        /// Destination thread slug
+        #[arg(long = "to")]
+        to_thread: String,
+        /// Also include transitive in-thread upstream dependencies of the selected card(s)
+        #[arg(long)]
+        with_upstream: bool,
+        /// Preview the relocation plan without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -231,6 +259,7 @@ pub(crate) fn run_new_thread_command(
     slug: Option<String>,
     question: String,
     mode: ModeArg,
+    imports: Vec<String>,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
     let threads_dir = root.join("threads");
@@ -239,7 +268,14 @@ pub(crate) fn run_new_thread_command(
         Some(s) => s,
         None => unique_slug_in(&threads_dir, &slugify(&title), ""),
     };
-    create_thread(&root, &resolved_slug, &title, &question, mode.into())?;
+    create_thread_with_imports(
+        &root,
+        &resolved_slug,
+        &title,
+        &question,
+        mode.into(),
+        imports,
+    )?;
     println!("Created thread `threads/{resolved_slug}`");
     Ok(())
 }
@@ -563,6 +599,13 @@ pub(crate) fn run_convention_command(
                 println!("Saved convention `{key}` in `threads/{first}/conventions.toml`");
             }
         }
+        ConventionAction::Promote { thread, key } => {
+            let root = resolve_root(cli_root)?;
+            promote_convention(&root, &thread, &key)?;
+            println!(
+                "Promoted convention `{key}` from `threads/{thread}/conventions.toml` to `conventions.toml`"
+            );
+        }
     }
     Ok(())
 }
@@ -737,8 +780,96 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
                 );
             }
         }
+        ClaimAction::Move {
+            thread,
+            cards,
+            to_thread,
+            with_upstream,
+            dry_run,
+            json,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let plan = plan_move_cards(&ws, &thread, &cards, &to_thread, with_upstream, false)?;
+            if dry_run {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else {
+                    print_move_plan_summary(&plan, true);
+                }
+                return Ok(());
+            }
+            let out = execute_move_cards(&root, plan)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print_move_outcome_summary(&out, false);
+            }
+        }
     }
     Ok(())
+}
+
+pub(crate) fn print_move_outcome_summary(out: &MoveCardsOutcome, dry_run: bool) {
+    print_move_plan_summary(&out.plan, dry_run);
+    if !dry_run && out.restamped_legacy_cards > 0 {
+        println!(
+            "  restamped {} legacy-hashed card receipt(s) onto canonical relocation-invariant hashes",
+            out.restamped_legacy_cards
+        );
+    }
+    if !dry_run && !out.newly_stale_cards.is_empty() {
+        eprintln!(
+            "[warn] {} card(s) changed canonical Merkle hash after move: {}",
+            out.newly_stale_cards.len(),
+            out.newly_stale_cards.join(", ")
+        );
+    }
+}
+
+pub(crate) fn print_move_plan_summary(plan: &MoveCardsPlan, dry_run: bool) {
+    let verb = if dry_run {
+        "[dry-run] Would move"
+    } else {
+        "Moved"
+    };
+    println!(
+        "{verb} {} card(s) from `{}` -> `{}`: {}",
+        plan.cards.len(),
+        plan.src_thread,
+        plan.dst_thread,
+        plan.cards.join(", ")
+    );
+    if !plan.promoted_conventions.is_empty() {
+        println!(
+            "  conventions promoted to root: {}",
+            plan.promoted_conventions.join(", ")
+        );
+    }
+    if !plan.moved_files.is_empty() {
+        println!("  moved files: {}", plan.moved_files.join(", "));
+    }
+    if !plan.moved_evidence.is_empty() {
+        println!(
+            "  moved .evidence/ receipts: {}",
+            plan.moved_evidence.join(", ")
+        );
+    }
+    if !plan.rewired_cards.is_empty() {
+        println!("  rewired cards: {}", plan.rewired_cards.join(", "));
+    }
+    if !plan.updated_notes.is_empty() {
+        println!("  updated notes: {}", plan.updated_notes.join(", "));
+    }
+    if !plan.updated_manuscripts.is_empty() {
+        println!(
+            "  updated manuscripts: {}",
+            plan.updated_manuscripts.join(", ")
+        );
+    }
+    for w in &plan.warnings {
+        eprintln!("[warn] {w}");
+    }
 }
 
 pub(crate) fn run_route_command(cli_root: Option<PathBuf>, action: RouteAction) -> Result<()> {

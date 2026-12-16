@@ -168,6 +168,12 @@ pub(crate) fn run_check_command(
         eprintln!("[ERROR] {d}");
         total_errors += 1;
     }
+    let (thread_cfg_errors, thread_cfg_warnings) =
+        crate::workspace::validate_thread_configs(&ws, thread.as_deref());
+    for err in &thread_cfg_errors {
+        eprintln!("[ERROR] {err}");
+        total_errors += 1;
+    }
     let mut katex_warnings: Vec<String> = Vec::new();
     let mut stale_warnings: Vec<String> = Vec::new();
     let mut heading_warnings: Vec<String> = Vec::new();
@@ -287,6 +293,9 @@ pub(crate) fn run_check_command(
     for w in &source_flag_warnings {
         eprintln!("[WARN] {w}");
     }
+    for w in &thread_cfg_warnings {
+        eprintln!("[WARN] {w}");
+    }
 
     if total_errors > 0 {
         bail!("check failed with {total_errors} structural error(s)");
@@ -301,7 +310,8 @@ pub(crate) fn run_check_command(
         + heading_warnings.len()
         + stale_warnings.len()
         + lean_advisories.len()
-        + source_flag_warnings.len();
+        + source_flag_warnings.len()
+        + thread_cfg_warnings.len();
     if total_warnings > 0 {
         println!(
             "OK: all threads, schemas, references, and DAG checks passed ({total_warnings} warning(s))."
@@ -342,7 +352,8 @@ pub(crate) fn run_status_command(
             continue;
         }
         let eval = &ws_eval.threads[slug];
-        println!("== Thread: {slug} ({}) ==", td.config.mode);
+        let status_tag = td.config.status.tag_suffix();
+        println!("== Thread: {slug} ({}){status_tag} ==", td.config.mode);
         for (cid, doc) in &td.claims {
             let st = &eval.states[cid];
             let kind_tag = doc
@@ -561,12 +572,24 @@ pub(crate) fn run_prompt_command(
 
 pub(crate) fn run_context_command(
     cli_root: Option<PathBuf>,
-    thread: String,
+    thread: Option<String>,
     claim: Option<String>,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
-    print!("{}", render_thread_context(&ws, &thread, claim.as_deref())?);
+    match thread {
+        None => print!("{}", crate::workspace::render_workspace_context(&ws)),
+        Some(t) => {
+            if claim.is_none()
+                && !ws.threads.contains_key(&t)
+                && let Some((t_part, c_part)) = t.split_once('/')
+            {
+                print!("{}", render_thread_context(&ws, t_part, Some(c_part))?);
+            } else {
+                print!("{}", render_thread_context(&ws, &t, claim.as_deref())?);
+            }
+        }
+    }
     Ok(())
 }
 

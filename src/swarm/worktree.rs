@@ -497,7 +497,8 @@ pub async fn land_branch_into_workspace_with_options(
             match kind {
                 StructuredFileKind::ConventionsToml
                 | StructuredFileKind::SourcesToml
-                | StructuredFileKind::RoutesToml => toml_paths.push((rel.clone(), kind)),
+                | StructuredFileKind::RoutesToml
+                | StructuredFileKind::ThreadToml => toml_paths.push((rel.clone(), kind)),
                 StructuredFileKind::CardEvidenceJson
                 | StructuredFileKind::ManuscriptReceiptJson
                 | StructuredFileKind::ExcerptReceiptJson => {

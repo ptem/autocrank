@@ -392,7 +392,7 @@ pub struct RefereeTargetSnapshot {
     pub claim_hash: String,
     pub short_hash: String,
     pub statement_hash: String,
-    pub legacy_merkle_hash: Option<String>,
+    pub legacy_merkle_hashes: Vec<String>,
     pub check_file_hashes: BTreeMap<String, String>,
     /// `HEAD` SHA when the card and its math-relevant cone had zero uncommitted changes at snapshot time.
     pub git_sha: Option<String>,
@@ -499,7 +499,11 @@ pub(super) fn snapshot_target(
         claim_hash: st.merkle_hash.clone(),
         short_hash: st.short_hash.clone(),
         statement_hash,
-        legacy_merkle_hash: st.legacy_merkle_hash.clone(),
+        legacy_merkle_hashes: st
+            .all_legacy_hashes()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
         check_file_hashes: current_check_file_hashes(td, doc),
         git_sha,
     };
@@ -573,9 +577,14 @@ pub(super) async fn persist_referee_record(
                 let pass_count = ev.all_referee_passes().len();
                 return Ok((changed, (governing_verdict, pass_count, true)));
             }
+            let legacy_refs: Vec<&str> = snapshot
+                .legacy_merkle_hashes
+                .iter()
+                .map(String::as_str)
+                .collect();
             ev.record_referee_pass_with_context(
                 record,
-                snapshot.legacy_merkle_hash.as_deref(),
+                &legacy_refs,
                 Some(snapshot.statement_hash.clone()),
                 snapshot.git_sha.clone(),
             );
@@ -639,6 +648,11 @@ pub fn record_manual_referee_pass_with_subchecks(
     } = subchecks;
     let (snapshot, _) = snapshot_target(ws, thread, claim)?;
     let (governing_verdict, pass_count) = ws.update_evidence_strict(thread, claim, |ev| {
+        let legacy_refs: Vec<&str> = snapshot
+            .legacy_merkle_hashes
+            .iter()
+            .map(String::as_str)
+            .collect();
         ev.record_referee_pass_with_context(
             RefereeRecord {
                 verdict,
@@ -656,7 +670,7 @@ pub fn record_manual_referee_pass_with_subchecks(
                 check_audit,
                 excerpt_coverage,
             },
-            snapshot.legacy_merkle_hash.as_deref(),
+            &legacy_refs,
             Some(snapshot.statement_hash),
             snapshot.git_sha,
         );

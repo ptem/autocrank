@@ -12,14 +12,24 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
     }
 
     let ws_eval = evaluate_workspace(ws);
-    for (slug, td) in &ws.threads {
-        if let Some(tf) = thread_filter
-            && tf != slug
-        {
+    let tg = crate::workspace::compute_thread_graph(ws);
+    for slug in &tg.topo_order {
+        let Some(td) = ws.threads.get(slug) else {
+            continue;
+        };
+        if let Some(tf) = thread_filter {
+            if tf != slug {
+                continue;
+            }
+        } else if td.config.status == ThreadStatus::Parked {
             continue;
         }
         let eval = &ws_eval.threads[slug];
-        out.push_str(&format!("## Thread `{}` — {}\n\n", slug, td.config.title));
+        let status_tag = td.config.status.tag_suffix();
+        out.push_str(&format!(
+            "## Thread `{}`{status_tag} — {}\n\n",
+            slug, td.config.title
+        ));
         out.push_str(&format!(
             "- **Question:** {}\n- **Verification mode:** `{}`\n- **Tools:** {}\n\n",
             td.config.question,

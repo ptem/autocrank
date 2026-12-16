@@ -1,3 +1,6 @@
+mod restamp;
+pub use restamp::restamp_legacy_receipts;
+
 use crate::library::{EffectiveExcerptStatus, parse_source_ref, resolve_excerpt_context_ref};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace, safe_join};
@@ -254,38 +257,74 @@ fn resolve_proof_file_cached<'a>(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HashOptions {
+    include_excerpt_status: bool,
+    thread_qualified_deps: bool,
+}
+
 pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
+    evaluate_workspace_inner(ws, false)
+}
+
+/// Evaluate workspace while unconditionally computing legacy hash variants for every card
+/// (used by 3-way `.evidence/` merges where remote branches may hold legacy-hashed receipts).
+pub fn evaluate_workspace_with_all_legacy(ws: &Workspace) -> WorkspaceEvaluation {
+    evaluate_workspace_inner(ws, true)
+}
+
+fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> WorkspaceEvaluation {
     let mut hashes: BTreeMap<CardKey, String> = BTreeMap::new();
-    let mut legacy_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
+    let mut legacy_dep_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
+    let mut legacy_excerpt_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut proof_cache: BTreeMap<(String, String), CachedProofResolution> = BTreeMap::new();
     let cycles = find_cycle_nodes(ws);
 
-    // Legacy hashes can only differ from canonical hashes when the library contains an
-    // `ExternalRef` source or an excerpt whose frontmatter status is not `verified`.
-    let needs_legacy = ws
-        .library
-        .index
-        .sources
-        .values()
-        .any(|s| s.provenance == SourceProvenance::ExternalRef)
-        || ws
-            .library
-            .excerpts
-            .values()
-            .flat_map(|m| m.values())
-            .any(|ex| ex.frontmatter.status != ExcerptStatus::Verified);
-
-    // 1. Compute canonical (status-free excerpt) and optional legacy (status-included excerpt) Merkle hashes.
+    let canon_opts = HashOptions {
+        include_excerpt_status: false,
+        thread_qualified_deps: false,
+    };
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
-            let key = CardKey::new(t_slug, c_id);
-            compute_hash(ws, &key, false, &mut hashes, &cycles, &mut proof_cache);
-            if needs_legacy {
+            compute_hash(
+                ws,
+                &CardKey::new(t_slug, c_id),
+                canon_opts,
+                &mut hashes,
+                &cycles,
+                &mut proof_cache,
+            );
+        }
+    }
+
+    let (legacy_targets, needs_legacy_dep, needs_legacy_excerpt) =
+        restamp::collect_legacy_hash_plan(ws, &hashes, force_all_legacy);
+    if !legacy_targets.is_empty() {
+        let legacy_dep_opts = HashOptions {
+            include_excerpt_status: false,
+            thread_qualified_deps: true,
+        };
+        let legacy_excerpt_opts = HashOptions {
+            include_excerpt_status: true,
+            thread_qualified_deps: true,
+        };
+        for key in &legacy_targets {
+            if needs_legacy_dep {
                 compute_hash(
                     ws,
-                    &key,
-                    true,
-                    &mut legacy_hashes,
+                    key,
+                    legacy_dep_opts,
+                    &mut legacy_dep_hashes,
+                    &cycles,
+                    &mut proof_cache,
+                );
+            }
+            if needs_legacy_excerpt {
+                compute_hash(
+                    ws,
+                    key,
+                    legacy_excerpt_opts,
+                    &mut legacy_excerpt_hashes,
                     &cycles,
                     &mut proof_cache,
                 );
@@ -297,7 +336,8 @@ pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
     let derive_ctx = DeriveContext {
         ws,
         hashes: &hashes,
-        legacy_hashes: &legacy_hashes,
+        legacy_dep_hashes: &legacy_dep_hashes,
+        legacy_excerpt_hashes: &legacy_excerpt_hashes,
         cycles: &cycles,
         proof_cache: &proof_cache,
     };
@@ -352,7 +392,7 @@ pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
 fn compute_hash(
     ws: &Workspace,
     key: &CardKey,
-    include_excerpt_status: bool,
+    opts: HashOptions,
     hashes: &mut BTreeMap<CardKey, String>,
     cycles: &BTreeSet<CardKey>,
     proof_cache: &mut BTreeMap<(String, String), CachedProofResolution>,
@@ -395,31 +435,59 @@ fn compute_hash(
         hasher.update(cached.merkle_token.as_bytes());
     }
 
-    // Sorted, normalized upstream dependency Merkle hashes (local or cross-thread)
-    let mut dep_keys: Vec<(String, CardKey)> = claim
+    // Sorted, normalized upstream dependency Merkle hashes (local or cross-thread).
+    // Canonical mode hashes card slugs without thread prefixes so relocating a card between threads
+    // without changing any math preserves downstream Merkle hashes; legacy mode keeps `display_for`
+    // for backward-compatible receipt matching.
+    let mut dep_keys: Vec<CardKey> = claim
         .frontmatter
         .deps
         .iter()
         .map(|raw| {
             let (dt, dc) = parse_card_ref(&key.thread, raw);
-            let dk = CardKey::new(dt, dc);
-            let label = dk.display_for(&key.thread);
-            (label, dk)
+            CardKey::new(dt, dc)
         })
         .collect();
-    dep_keys.sort_by(|a, b| a.0.cmp(&b.0));
-    dep_keys.dedup_by(|a, b| a.1 == b.1);
+    dep_keys.sort();
+    dep_keys.dedup();
 
-    for (dep_label, dk) in &dep_keys {
-        if claim.frontmatter.kind == CardKind::DeadEnd {
-            // DEAD cards record which premises they branched from, without pulling live
-            // upstream proof edits into their own check-witness Merkle hash.
+    if opts.thread_qualified_deps {
+        let mut labeled: Vec<(String, CardKey)> = dep_keys
+            .into_iter()
+            .map(|dk| (dk.display_for(&key.thread), dk))
+            .collect();
+        labeled.sort_by(|a, b| a.0.cmp(&b.0));
+        for (dep_label, dk) in &labeled {
+            if claim.frontmatter.kind == CardKind::DeadEnd {
+                hasher.update(b"\nDEAD_DEP:");
+                hasher.update(dep_label.as_bytes());
+            } else {
+                let dh = compute_hash(ws, dk, opts, hashes, cycles, proof_cache);
+                hasher.update(b"\nDEP:");
+                hasher.update(dep_label.as_bytes());
+                hasher.update(b"=");
+                hasher.update(dh.as_bytes());
+            }
+        }
+    } else if claim.frontmatter.kind == CardKind::DeadEnd {
+        let mut slugs: Vec<&str> = dep_keys.iter().map(|dk| dk.card.as_str()).collect();
+        slugs.sort();
+        for slug in slugs {
             hasher.update(b"\nDEAD_DEP:");
-            hasher.update(dep_label.as_bytes());
-        } else {
-            let dh = compute_hash(ws, dk, include_excerpt_status, hashes, cycles, proof_cache);
+            hasher.update(slug.as_bytes());
+        }
+    } else {
+        let mut dep_entries: Vec<(String, String)> = dep_keys
+            .iter()
+            .map(|dk| {
+                let dh = compute_hash(ws, dk, opts, hashes, cycles, proof_cache);
+                (dk.card.clone(), dh)
+            })
+            .collect();
+        dep_entries.sort();
+        for (slug, dh) in &dep_entries {
             hasher.update(b"\nDEP:");
-            hasher.update(dep_label.as_bytes());
+            hasher.update(slug.as_bytes());
             hasher.update(b"=");
             hasher.update(dh.as_bytes());
         }
@@ -466,7 +534,7 @@ fn compute_hash(
             Some(crate::workspace::ResolvedSource::Library(lsrc)) => {
                 // Normalize ExternalRef to local_pdf on canonical excerpt-pinned citations so
                 // later attaching a local PDF copy never stales existing passing checks or referee PASSes.
-                let prov_lbl = if !include_excerpt_status
+                let prov_lbl = if !opts.include_excerpt_status
                     && ex_opt.is_some()
                     && lsrc.provenance == SourceProvenance::ExternalRef
                 {
@@ -489,7 +557,7 @@ fn compute_hash(
                 // on unchanged text never invalidates downstream Merkle hashes (while already-verified
                 // repos keep byte-for-byte identical SHA-256 hashes). Legacy mode preserves the
                 // old status-dependent hash for read-time backward compatibility.
-                let status_lbl = if include_excerpt_status {
+                let status_lbl = if opts.include_excerpt_status {
                     ex_doc.frontmatter.status.label()
                 } else {
                     "verified"
@@ -509,7 +577,7 @@ fn compute_hash(
                     ws,
                     sid,
                     ex_doc,
-                    include_excerpt_status,
+                    opts.include_excerpt_status,
                     &mut seen_ctx,
                     &mut hasher,
                 );
@@ -645,88 +713,6 @@ pub fn is_check_receipt_current_for_state(
     }
     let cur_file = crate::lean::compute_check_file_hash(&thread.ws_root, &thread.dir, spec);
     cur_file.as_deref() == Some(rec.file_hash.as_str())
-}
-
-/// Re-stamp `.evidence/` receipts whose `claim_hash` cryptographically matched a card's
-/// pre-flip `legacy_merkle_hash` onto its unchanged canonical `merkle_hash` after an excerpt
-/// status flip (or via `autocrank migrate-hashes`). Never re-stamps if `merkle_hash` changed.
-pub fn restamp_legacy_receipts(
-    ws: &Workspace,
-    pre_eval: &WorkspaceEvaluation,
-    post_eval: &WorkspaceEvaluation,
-) -> anyhow::Result<usize> {
-    let mut updated_cards = 0usize;
-    for (t_slug, td) in &ws.threads {
-        let Some(pre_te) = pre_eval.threads.get(t_slug) else {
-            continue;
-        };
-        let Some(post_te) = post_eval.threads.get(t_slug) else {
-            continue;
-        };
-        for c_id in td.claims.keys() {
-            let (Some(pre_st), Some(post_st)) = (pre_te.states.get(c_id), post_te.states.get(c_id))
-            else {
-                continue;
-            };
-            // Only re-stamp when the mathematical content (canonical hash) is strictly identical.
-            if pre_st.merkle_hash != post_st.merkle_hash {
-                continue;
-            }
-            let Some(ref old_legacy) = pre_st.legacy_merkle_hash else {
-                continue;
-            };
-            let Some(_ev) = td.evidence.get(c_id) else {
-                continue;
-            };
-            let canon = &post_st.merkle_hash;
-            let did_update = ws.update_evidence_strict_if_changed(t_slug, c_id, |next_ev| {
-                let mut changed = false;
-
-                for rec in next_ev.checks.values_mut() {
-                    if &rec.claim_hash == old_legacy {
-                        rec.claim_hash = canon.clone();
-                        changed = true;
-                    }
-                }
-                let old_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
-                if let Some(ref mut r) = next_ev.referee
-                    && &r.claim_hash == old_legacy
-                {
-                    r.claim_hash = canon.clone();
-                    changed = true;
-                }
-                for p in &mut next_ev.referee_passes {
-                    if &p.claim_hash == old_legacy {
-                        p.claim_hash = canon.clone();
-                        changed = true;
-                    }
-                }
-                let new_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
-                if let Some(ref mut h) = next_ev.human_signoff {
-                    if &h.claim_hash == old_legacy {
-                        h.claim_hash = canon.clone();
-                        changed = true;
-                    }
-                    if &h.claim_hash == canon
-                        && let (Some(old_fh), Some(new_fh)) =
-                            (&old_ref_finding_hash, &new_ref_finding_hash)
-                        && old_fh != new_fh
-                        && h.waived_referee_gap_hash.as_deref() == Some(old_fh.as_str())
-                    {
-                        h.waived_referee_gap_hash = Some(new_fh.clone());
-                        changed = true;
-                    }
-                }
-
-                Ok((changed, changed))
-            })?;
-
-            if did_update {
-                updated_cards += 1;
-            }
-        }
-    }
-    Ok(updated_cards)
 }
 
 fn push_taint_entry(entries: &mut Vec<TaintEntry>, entry: TaintEntry) {
@@ -964,7 +950,8 @@ fn flagged_reason_and_tone(
 struct DeriveContext<'a> {
     ws: &'a Workspace,
     hashes: &'a BTreeMap<CardKey, String>,
-    legacy_hashes: &'a BTreeMap<CardKey, String>,
+    legacy_dep_hashes: &'a BTreeMap<CardKey, String>,
+    legacy_excerpt_hashes: &'a BTreeMap<CardKey, String>,
     cycles: &'a BTreeSet<CardKey>,
     proof_cache: &'a BTreeMap<(String, String), CachedProofResolution>,
 }
@@ -1401,12 +1388,12 @@ fn evaluate_card_evidence(
     claim: &ClaimDoc,
     ev: Option<&EvidenceFile>,
     merkle_hash: &str,
-    legacy_merkle_hash: Option<&str>,
+    legacy_merkle_hashes: &[&str],
     acc: &mut CardTaintAcc,
 ) -> CardEvidenceSummary {
     let kind = claim.frontmatter.kind;
     let matches_receipt = |rec_hash: &str| -> bool {
-        rec_hash == merkle_hash || legacy_merkle_hash == Some(rec_hash)
+        rec_hash == merkle_hash || legacy_merkle_hashes.contains(&rec_hash)
     };
 
     let mut has_failed_falsify = false;
@@ -1771,11 +1758,15 @@ fn derive_card(
         .get(key)
         .cloned()
         .unwrap_or_else(|| "0000000".into());
-    let legacy_merkle_hash = ctx
-        .legacy_hashes
-        .get(key)
+    let mut legacy_candidates: Vec<String> = [ctx.legacy_excerpt_hashes, ctx.legacy_dep_hashes]
+        .into_iter()
+        .filter_map(|m| m.get(key))
         .filter(|lh| *lh != &merkle_hash)
-        .cloned();
+        .cloned()
+        .collect();
+    legacy_candidates.dedup();
+    let legacy_merkle_hash = (!legacy_candidates.is_empty()).then(|| legacy_candidates.remove(0));
+    let extra_legacy_hashes = legacy_candidates;
     let short_hash = merkle_hash.chars().take(7).collect::<String>();
 
     let ev = thread.evidence.get(&key.card);
@@ -1798,6 +1789,7 @@ fn derive_card(
         let st = DerivedClaimState {
             merkle_hash,
             legacy_merkle_hash,
+            extra_legacy_hashes,
             short_hash,
             statement_hash,
             kind,
@@ -1829,14 +1821,13 @@ fn derive_card(
     let mut acc = CardTaintAcc::default();
     validate_card_references(ctx, key, thread, claim, statement_lock_broken, &mut acc);
     propagate_upstream_taints(ctx, key, claim, visiting, states, &mut acc);
-    let ev_summary = evaluate_card_evidence(
-        thread,
-        claim,
-        ev,
-        &merkle_hash,
-        legacy_merkle_hash.as_deref(),
-        &mut acc,
-    );
+    let legacy_refs: Vec<&str> = legacy_merkle_hash
+        .as_deref()
+        .into_iter()
+        .chain(extra_legacy_hashes.iter().map(String::as_str))
+        .collect();
+    let ev_summary =
+        evaluate_card_evidence(thread, claim, ev, &merkle_hash, &legacy_refs, &mut acc);
     let (state, label, tone, is_clean_green) = classify_epistemic_state(
         kind,
         &ev_summary,
@@ -1850,6 +1841,7 @@ fn derive_card(
     let st = DerivedClaimState {
         merkle_hash,
         legacy_merkle_hash,
+        extra_legacy_hashes,
         short_hash,
         statement_hash,
         kind,
@@ -2150,7 +2142,7 @@ mod tests {
 
         // Unverified OCR excerpt + ScannedPdf -> tainted!
         let ws1 = Workspace::load(dir.path()).unwrap();
-        let ev1 = evaluate_workspace(&ws1);
+        let ev1 = evaluate_workspace_with_all_legacy(&ws1);
         let st1 = ev1.card("t1", "c1").unwrap();
         assert!(!st1.taints.is_empty());
         assert!(st1.has_human_signoff_taint());
@@ -2346,7 +2338,7 @@ mod tests {
 
         // Shared convention resolves with no undefined taint
         let ws1 = Workspace::load(dir.path()).unwrap();
-        let ev1 = evaluate_workspace(&ws1);
+        let ev1 = evaluate_workspace_with_all_legacy(&ws1);
         let st1 = ev1.card("t1", "c1").unwrap();
         assert!(st1.taints.is_empty());
         assert!(ws1.resolve_convention("t1", "g_grp").unwrap().1);
@@ -4057,7 +4049,7 @@ Formal.
         )
         .unwrap();
         let ws_w0 = Workspace::load(root).unwrap();
-        let eval_w0 = evaluate_workspace(&ws_w0);
+        let eval_w0 = evaluate_workspace_with_all_legacy(&ws_w0);
         let st_w0 = eval_w0.card("inf_t", "waived").unwrap();
         let legacy_h = st_w0
             .legacy_merkle_hash
@@ -4546,6 +4538,169 @@ Formal.
         assert!(
             fr2.iter()
                 .any(|f| f.card == "main-thm" && f.reason == FrontierReason::Broken)
+        );
+    }
+
+    #[test]
+    fn extra_legacy_hashes_lazy_eval_fail_preservation_merge_and_restamp() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "legacy-demo", "base", VerificationMode::Informal).unwrap();
+        crate::workspace::create_thread(root, "app", "App", "Q", VerificationMode::Informal)
+            .unwrap();
+
+        // Register a source with a draft excerpt so `app/thm` has BOTH an unverified excerpt AND
+        // a cross-thread dependency `base/lem`, exercising `legacy_merkle_hash` + `extra_legacy_hashes`.
+        let pdf = root.join("paper.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::library::add_local_pdf(
+            root,
+            &pdf,
+            Some("Paper 2026"),
+            Some("p26"),
+            false,
+        ))
+        .unwrap();
+        let (ex_slug, _) = crate::library::create_excerpt_with_meta(
+            root,
+            "p26",
+            "Lemma A",
+            crate::library::CreateExcerptOpts {
+                pages: Some("1"),
+                page_start: Some(1),
+                body: Some("External fact."),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        create_card(root, "base", "lem", "Base lemma", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("threads/base/cards/lem.md"),
+            "+++\ntitle = \"Base lemma\"\n+++\n\n## Statement\n\n$1 = 1$.\n\n## Proof\n\nReflexivity.\n",
+        )
+        .unwrap();
+        create_card(root, "app", "thm", "App theorem", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("threads/app/cards/thm.md"),
+            format!(
+                "+++\ntitle = \"App theorem\"\ndeps = [\"base/lem\"]\nsources = [\"p26#{ex_slug}\"]\n+++\n\n## Statement\n\n$2 = 2$.\n\n## Proof\n\nBy base/lem and p26.\n"
+            ),
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        // Steady state with no mismatching receipts: lazy eval skips computing legacy hashes.
+        let ev_lazy = evaluate_workspace(&ws0);
+        let st_lazy = ev_lazy.card("app", "thm").unwrap();
+        assert!(
+            st_lazy.legacy_merkle_hash.is_none() && st_lazy.extra_legacy_hashes.is_empty(),
+            "lazy evaluation should skip legacy hashes when no on-disk receipt mismatches"
+        );
+
+        // Full legacy evaluation populates both primary and extra legacy variants.
+        let ev_full = evaluate_workspace_with_all_legacy(&ws0);
+        let st_full = ev_full.card("app", "thm").unwrap();
+        let all_legacy = st_full.all_legacy_hashes();
+        assert!(
+            st_full.legacy_merkle_hash.is_some() && !st_full.extra_legacy_hashes.is_empty(),
+            "expected both legacy_merkle_hash and extra_legacy_hashes for cross-thread + excerpt card"
+        );
+        let extra_h = st_full.extra_legacy_hashes[0].clone();
+        let canonical_h = st_full.merkle_hash.clone();
+        assert_ne!(extra_h, canonical_h);
+
+        let mk_ref =
+            |verdict: RefereeVerdict, hash: &str, reviewer: &str, notes: &str| RefereeRecord {
+                verdict,
+                claim_hash: hash.to_string(),
+                reviewer: reviewer.to_string(),
+                driver: None,
+                model: None,
+                model_family: None,
+                effort: None,
+                notes: notes.to_string(),
+                recorded_at: chrono::Utc::now(),
+                check_file_hashes: BTreeMap::new(),
+                unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
+            };
+
+        // Stamp a FAIL verdict under `extra_legacy_hashes[0]`.
+        let mut ev_fail = EvidenceFile::default();
+        ev_fail.record_referee_pass_with_context(
+            mk_ref(RefereeVerdict::Fail, &extra_h, "ref-old", "found bug"),
+            &all_legacy,
+            None,
+            None,
+        );
+        ws0.save_evidence("app", "thm", &ev_fail).unwrap();
+
+        // Reload: lazy evaluation detects mismatching receipt and recognizes FAIL (Falsified)!
+        let ws1 = Workspace::load(root).unwrap();
+        let ev1 = evaluate_workspace(&ws1);
+        let st1 = ev1.card("app", "thm").unwrap();
+        assert_eq!(st1.state, EpistemicState::Falsified);
+
+        // Recording a subsequent PASS under canonical hash MUST preserve the FAIL on the same logical hash.
+        let mut ev_with_pass = ev_fail.clone();
+        ev_with_pass.record_referee_pass_with_context(
+            mk_ref(RefereeVerdict::Pass, &canonical_h, "ref-new", "looks ok"),
+            &all_legacy,
+            None,
+            None,
+        );
+        assert_eq!(
+            ev_with_pass.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Fail,
+            "PASS on canonical hash must not overwrite pre-existing FAIL stamped on extra legacy hash"
+        );
+        assert_eq!(ev_with_pass.referee_history.len(), 2);
+
+        // 3-way merge of FAIL (on extra_h) vs PASS (on canonical_h) MUST stay conservative (FAIL).
+        let mut ev_only_pass = EvidenceFile::default();
+        ev_only_pass.record_referee_pass_with_context(
+            mk_ref(RefereeVerdict::Pass, &canonical_h, "ref-other", "looks ok"),
+            &all_legacy,
+            None,
+            None,
+        );
+        let crate::merge::MergeOutcome::Clean(merged) = crate::merge::merge_evidence_3way(
+            None,
+            Some(&ev_fail),
+            Some(&ev_only_pass),
+            Some(&canonical_h),
+            &all_legacy,
+            &BTreeMap::new(),
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean evidence merge");
+        };
+        assert_eq!(
+            merged.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Fail,
+            "3-way merge must not drop FAIL under extra_legacy_hashes"
+        );
+
+        // Re-stamping upgrades the legacy receipt on disk to canonical_h while preserving FAIL.
+        let restamped = restamp_legacy_receipts(&ws1, &ev1, &ev1).unwrap();
+        assert_eq!(restamped, 1);
+        let ws2 = Workspace::load(root).unwrap();
+        let disk_ev = &ws2.threads["app"].evidence["thm"];
+        assert_eq!(disk_ev.referee.as_ref().unwrap().claim_hash, canonical_h);
+        assert_eq!(
+            disk_ev.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Fail
+        );
+        let ev2 = evaluate_workspace(&ws2);
+        let st2 = ev2.card("app", "thm").unwrap();
+        assert_eq!(st2.state, EpistemicState::Falsified);
+        assert!(
+            st2.legacy_merkle_hash.is_none(),
+            "after restamping, steady-state lazy evaluation should compute zero legacy hashes"
         );
     }
 }

@@ -7,6 +7,7 @@ pub(crate) mod referee;
 pub(crate) mod serve;
 pub(crate) mod source;
 pub(crate) mod sync;
+pub(crate) mod threads;
 pub(crate) mod upgrade;
 
 use crate::merkle::CardKey;

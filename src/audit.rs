@@ -1046,6 +1046,9 @@ fn collect_integrity_and_parse_errors(
             }
         }
     }
+    for err in crate::workspace::validate_thread_configs(ws, thread_filter).0 {
+        integrity_set.insert(sanitize_audit_text(ws, &err));
+    }
 
     // Active cards depending on Parked/Superseded/Abandoned cards, plus broken Definitions/Examples.
     for key in in_scope_active {
@@ -1630,10 +1633,10 @@ pub fn build_audit_report(
         bail!("unknown thread `{tf}`");
     }
 
-    let in_scope_threads: BTreeSet<String> = match thread_filter {
-        Some(tf) => [tf.to_string()].into_iter().collect(),
-        None => ws.threads.keys().cloned().collect(),
-    };
+    let in_scope_threads = thread_filter.map_or_else(
+        || crate::workspace::non_parked_thread_slugs(ws),
+        |tf| [tf.to_string()].into_iter().collect(),
+    );
 
     // 1. Collect all active in-scope cards + transitive upstream cone (including cross-thread deps).
     let mut in_scope_active: BTreeSet<CardKey> = BTreeSet::new();
@@ -1660,10 +1663,9 @@ pub fn build_audit_report(
             ..crate::workspace::ConePathOptions::default()
         },
     );
-    let cone_cards = cone.cards;
+    let (cone_cards, cone_paths) = (cone.cards, cone.paths);
     let mut cone_threads = in_scope_threads.clone();
     cone_threads.extend(cone.threads);
-    let cone_paths = cone.paths;
 
     // 2. Structural & workspace integrity errors (top of Section 0).
     let (sanitized_parse_errors, integrity_errors) = collect_integrity_and_parse_errors(
@@ -1702,10 +1704,7 @@ pub fn build_audit_report(
 
     let strict_failed = !integrity_errors.is_empty() || !open_blockers.is_empty();
 
-    let scope = match thread_filter {
-        Some(t) => format!("thread:{t}"),
-        None => "all".to_string(),
-    };
+    let scope = thread_filter.map_or_else(|| "all".to_string(), |t| format!("thread:{t}"));
 
     let signed_extra = if counts.human_signed_with_flags > 0 {
         format!(
@@ -2162,7 +2161,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
             },
-            None,
+            &[],
             Some("oldstmt0000".into()),
             None,
         );
@@ -2183,7 +2182,7 @@ mod tests {
                 check_audit: None,
                 excerpt_coverage: None,
             },
-            st1.legacy_merkle_hash.as_deref(),
+            &st1.all_legacy_hashes(),
             Some(st1.statement_hash.clone()),
             None,
         );
@@ -2817,6 +2816,7 @@ mod tests {
         let mk_st = |sh: &str| DerivedClaimState {
             merkle_hash: "h".into(),
             legacy_merkle_hash: None,
+            extra_legacy_hashes: Vec::new(),
             short_hash: "h".into(),
             statement_hash: sh.into(),
             kind: CardKind::Claim,
