@@ -45,7 +45,8 @@
       var hist = Array.isArray(data.history) ? data.history : [];
       return hist.map(function (h) {
         var rev = h.is_current_hash ? "current hash " + h.short_hash : "prior hash " + h.short_hash;
-        var head = "## Audit #" + h.index + ": " + h.verdict + " (" + rev + (h.meta ? " · " + h.meta : "") + ")";
+        var baseHead = h.heading || ("Audit #" + h.index + ": " + h.verdict);
+        var head = "## " + baseHead + " (" + rev + (h.meta ? " · " + h.meta : "") + ")";
         var subs = (h.subchecks || []).map(function (s) { return s.label + "=" + s.status; }).join(", ");
         var body = h.notes_md || "(no notes recorded)";
         return head + (h.recorded_at ? "\nRecorded: " + h.recorded_at : "")
@@ -55,7 +56,8 @@
     var passes = Array.isArray(data.passes) ? data.passes : [];
     var list = target === "all" ? passes : [passes[parseInt(target, 10) || 0]].filter(Boolean);
     return list.map(function (p) {
-      var head = "## Pass #" + p.index + ": " + p.verdict + (p.meta ? " (" + p.meta + ")" : "");
+      var baseHead = p.heading || ("Pass #" + p.index + ": " + p.verdict);
+      var head = "## " + baseHead + (p.meta ? " (" + p.meta + ")" : "");
       var subs = (p.subchecks || []).map(function (s) { return s.label + "=" + s.status; }).join(", ");
       return head + (subs ? "\nSub-checks: " + subs : "") + "\n\n" + (p.notes_md || "");
     }).join("\n\n---\n\n");
@@ -63,9 +65,10 @@
 
   function renderPassBlock(p) {
     var unanch = p.unanchored_quote ? ' &middot; <span class="rr-status-inline warning">unanchored quote</span>' : "";
+    var heading = p.heading ? escHtml(p.heading) : ("Pass #" + p.index + ": " + escHtml(p.verdict));
     return '<section class="wb-ref-pass-block">'
       + '<div class="wb-ref-pass-head">'
-      + '<span class="rr-status-inline ' + escHtml(p.tone) + '"><span class="rr-dot ' + escHtml(p.tone) + '"></span>Pass #' + p.index + ": " + escHtml(p.verdict) + "</span>"
+      + '<span class="rr-status-inline ' + escHtml(p.tone) + '"><span class="rr-dot ' + escHtml(p.tone) + '"></span>' + heading + "</span>"
       + '<span class="small muted">' + escHtml(p.meta) + (p.recorded_at ? " &middot; " + escHtml(p.recorded_at) : "") + unanch + "</span>"
       + "</div>"
       + renderSubchecksHtml(p.subchecks)
@@ -80,10 +83,11 @@
     var sumHint = h.summary_only
       ? '<div class="small muted wb-ref-summary-hint">Summary only (recorded before full-text audit history retention).</div>'
       : "";
+    var heading = h.heading ? escHtml(h.heading) : ("Audit #" + h.index + ": " + escHtml(h.verdict));
     return '<section class="wb-ref-pass-block">'
       + '<div class="wb-ref-pass-head">'
       + '<span class="wb-ref-pass-left">'
-      + '<span class="rr-status-inline ' + escHtml(h.tone) + '"><span class="rr-dot ' + escHtml(h.tone) + '"></span>Audit #' + h.index + ": " + escHtml(h.verdict) + "</span>"
+      + '<span class="rr-status-inline ' + escHtml(h.tone) + '"><span class="rr-dot ' + escHtml(h.tone) + '"></span>' + heading + "</span>"
       + '<code class="' + revCls + '">' + revLbl + "</code>"
       + "</span>"
       + '<span class="small muted">' + escHtml(h.meta) + (h.recorded_at ? " &middot; " + escHtml(h.recorded_at) : "") + unanch + "</span>"
@@ -105,7 +109,9 @@
     var passes = Array.isArray(data.passes) ? data.passes : [];
     var history = Array.isArray(data.history) ? data.history : [];
 
-    if (titleEl) titleEl.textContent = "Referee report \u00b7 " + (data.card_title || data.card_ref || "");
+    if (titleEl) {
+      titleEl.textContent = data.modal_title || ("Referee report \u00b7 " + (data.card_title || data.card_ref || ""));
+    }
     if (subEl) subEl.textContent = (data.governing_heading || "") + (data.outdated_note ? " \u00b7 " + data.outdated_note : "");
 
     var defaultTab = passes.length > 1 ? "all" : (passes.length === 1 ? "0" : "history");
@@ -129,7 +135,7 @@
         var list = sel === "all" ? passes : [passes[parseInt(sel, 10) || 0]].filter(Boolean);
         html = list.length
           ? list.map(renderPassBlock).join("")
-          : '<div class="small muted">No current referee pass recorded.</div>';
+          : '<div class="small muted">' + escHtml(data.empty_message || "No current referee pass recorded.") + "</div>";
       }
       if (bodyEl) {
         bodyEl.innerHTML = html;

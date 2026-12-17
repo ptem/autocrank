@@ -1,5 +1,5 @@
 use crate::drivers::load_drivers;
-use crate::manuscript::verify_manuscript_with_lock;
+use crate::manuscript::{VerifyManuscriptOptions, verify_manuscript_with_options};
 use crate::markdown::escape_html;
 use crate::merkle::evaluate_workspace;
 use crate::runners::compile_pdf;
@@ -326,15 +326,19 @@ pub async fn verify_manuscript_handler(
                 } else {
                     driver_bg.trim().to_string()
                 };
-                match verify_manuscript_with_lock(
+                match verify_manuscript_with_options(
                     &ws,
                     &thread_bg,
                     &rel_bg,
-                    &resolved_driver,
-                    None,
-                    eff.default_referee_effort,
-                    false,
-                    Some(&state_bg.evidence_lock),
+                    VerifyManuscriptOptions {
+                        driver_name: &resolved_driver,
+                        model_override: None,
+                        effort: eff.default_referee_effort,
+                        skip_prechecks: false,
+                        evidence_lock: Some(&state_bg.evidence_lock),
+                        log_tx: None,
+                        cancel_rx: None,
+                    },
                 )
                 .await
                 {

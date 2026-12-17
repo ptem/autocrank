@@ -92,8 +92,14 @@ pub fn export_manuscript_bib(
     let dir = manuscript_dir(&ws.root, slug)?;
     let mut source_ids: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Collect sources linked by placed cards.
-    for (card_ref, _, _, _) in manifest.placed_cards() {
+    // 1. Collect sources linked by placed cards and any attached `backing` helper cards.
+    let mut card_refs: Vec<String> = manifest
+        .placed_cards()
+        .into_iter()
+        .map(|(c, _, _, _)| c)
+        .collect();
+    card_refs.extend(manifest.backing_cards());
+    for card_ref in card_refs {
         if let Some((th, cid)) = card_ref.split_once('/')
             && let Some(td) = ws.threads.get(th)
             && let Some(card) = td.claims.get(cid)

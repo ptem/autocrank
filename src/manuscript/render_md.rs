@@ -1,0 +1,812 @@
+use super::model::{CardRenderMode, ManuscriptEngine, PaperManifest};
+use super::render::{
+    consume_key_bearing_tex_cmd, consume_math_span, consume_raw_tex_env, escape_tex_plain_chunk,
+};
+use crate::bibtex::extract_bibtex_cite_keys;
+use crate::library::parse_source_ref;
+use crate::merkle::parse_card_ref;
+use crate::workspace::Workspace;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MASK_OPEN: char = '\u{E000}';
+const MASK_CLOSE: char = '\u{E001}';
+
+/// Resolution context built once per manuscript for clean cross-references, wikilink rendering,
+/// collision-free TeX/Typst labels, and unplaced-wikilink diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct RenderLinkContext {
+    /// Canonical `thread/card` -> `(env_label, label_key)` for statement-bearing placed cards.
+    pub placed_labels: BTreeMap<String, (String, String)>,
+    /// Canonical `thread/card` -> resolved `label_key` (including colliding-slug disambiguation).
+    pub card_label_keys: BTreeMap<String, String>,
+    /// Canonical `thread/card` refs attached as `backing` anywhere in the manifest.
+    pub backing_cards: BTreeSet<String>,
+    /// Canonical `thread/card` -> human title across workspace.
+    pub card_titles: BTreeMap<String, String>,
+    /// Library source id -> preferred BibTeX cite key (or source id).
+    pub source_cite_keys: BTreeMap<String, String>,
+}
+
+impl RenderLinkContext {
+    pub fn build(ws: &Workspace, manifest: &PaperManifest) -> Self {
+        let mut ctx = Self::default();
+        for (th, td) in &ws.threads {
+            for (cid, doc) in &td.claims {
+                ctx.card_titles
+                    .insert(format!("{th}/{cid}"), doc.frontmatter.title.clone());
+            }
+        }
+        for (sid, src) in &ws.library.index.sources {
+            let key = src
+                .bibtex
+                .as_deref()
+                .and_then(|b| extract_bibtex_cite_keys(b).into_iter().next())
+                .unwrap_or_else(|| sid.clone());
+            ctx.source_cite_keys.insert(sid.clone(), key);
+        }
+        for b in manifest.backing_cards() {
+            ctx.backing_cards.insert(b);
+        }
+
+        // Detect bare-slug collisions across distinct threads in placed cards so labels stay unique.
+        let mut threads_per_slug: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (card_ref, _, _, _) in manifest.placed_cards() {
+            if let Some((th, cid)) = card_ref.split_once('/') {
+                threads_per_slug
+                    .entry(cid.to_string())
+                    .or_default()
+                    .insert(th.to_string());
+            }
+        }
+
+        for (card_ref, _, mode, env) in manifest.placed_cards() {
+            let Some((th, cid)) = card_ref.split_once('/') else {
+                continue;
+            };
+            let Some(card) = ws.card(th, cid) else {
+                continue;
+            };
+            let (env_name, env_label, _) =
+                env.resolve(card.frontmatter.kind, &card.frontmatter.title);
+            let collides = threads_per_slug.get(cid).is_some_and(|set| set.len() > 1);
+            let label_key = if collides {
+                format!("{env_name}:{th}-{cid}")
+            } else {
+                format!("{env_name}:{cid}")
+            };
+            ctx.card_label_keys
+                .entry(card_ref.clone())
+                .or_insert_with(|| label_key.clone());
+            if mode != CardRenderMode::Proof {
+                ctx.placed_labels
+                    .entry(card_ref)
+                    .or_insert_with(|| (env_label.to_string(), label_key));
+            }
+        }
+
+        ctx
+    }
+
+    pub fn label_key_for(&self, card_ref: &str, env_name: &str, card_slug: &str) -> String {
+        self.card_label_keys
+            .get(card_ref)
+            .cloned()
+            .unwrap_or_else(|| format!("{env_name}:{card_slug}"))
+    }
+}
+
+/// Optional per-card metadata for resolving relative `[[slug]]` wikilinks cleanly.
+pub struct WikilinkResolveScope<'a> {
+    pub ctx: &'a RenderLinkContext,
+    pub owner_thread: &'a str,
+    pub owner_deps: &'a [String],
+    pub slot_backing: &'a [String],
+    pub engine: ManuscriptEngine,
+    pub unplaced_out: &'a mut Vec<String>,
+}
+
+enum MaskItem {
+    Raw(String),
+    FencedCode(String),
+}
+
+fn consume_fenced_code_block(input: &str, i: usize) -> Option<(usize, String)> {
+    // Only recognize fenced code blocks at line start (up to 3 spaces).
+    let at_line_start = i == 0 || input.as_bytes()[i - 1] == b'\n';
+    if !at_line_start {
+        return None;
+    }
+    let rest = &input[i..];
+    let trimmed = rest.trim_start_matches(' ');
+    let indent = rest.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let fence_char = trimmed.as_bytes().first().copied()?;
+    if fence_char != b'`' && fence_char != b'~' {
+        return None;
+    }
+    let fence_len = trimmed.bytes().take_while(|&b| b == fence_char).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let first_nl = rest.find('\n')?;
+    let mut pos = i + first_nl + 1;
+    let body_start = pos;
+    while pos < input.len() {
+        let line_end = input[pos..]
+            .find('\n')
+            .map(|r| pos + r)
+            .unwrap_or(input.len());
+        let line = &input[pos..line_end];
+        let ltrim = line.trim_start_matches(' ');
+        if ltrim.bytes().take_while(|&b| b == fence_char).count() >= fence_len
+            && ltrim
+                .trim_start_matches(fence_char as char)
+                .trim()
+                .is_empty()
+        {
+            let body = input[body_start..pos].trim_end_matches('\n').to_string();
+            let next_pos = if line_end < input.len() {
+                line_end + 1
+            } else {
+                line_end
+            };
+            return Some((next_pos, body));
+        }
+        pos = if line_end < input.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+    }
+    let body = input[body_start..].trim_end_matches('\n').to_string();
+    Some((input.len(), body))
+}
+
+fn mask_protected_spans(input: &str) -> (String, Vec<MaskItem>) {
+    let bytes = input.as_bytes();
+    let mut masked = String::with_capacity(input.len() + 32);
+    let mut items: Vec<MaskItem> = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some((next_i, code_body)) = consume_fenced_code_block(input, i) {
+            let idx = items.len();
+            items.push(MaskItem::FencedCode(code_body));
+            masked.push_str(&format!("{MASK_OPEN}AC{idx}{MASK_CLOSE}\n"));
+            i = next_i;
+            continue;
+        }
+        if let Some(next_i) = consume_math_span(input, i)
+            .or_else(|| consume_raw_tex_env(input, i))
+            .or_else(|| consume_key_bearing_tex_cmd(input, i))
+        {
+            let idx = items.len();
+            items.push(MaskItem::Raw(input[i..next_i].to_string()));
+            masked.push_str(&format!("{MASK_OPEN}AC{idx}{MASK_CLOSE}"));
+            i = next_i;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        masked.push(ch);
+        i += ch.len_utf8();
+    }
+    (masked, items)
+}
+
+fn unmask_protected_spans(text: &str, items: &[MaskItem], engine: ManuscriptEngine) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut rest = text;
+    while let Some(start) = rest.find(MASK_OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + MASK_OPEN.len_utf8()..];
+        if let Some(end) = after.find(MASK_CLOSE)
+            && let Some(num_str) = after[..end].strip_prefix("AC")
+            && let Ok(idx) = num_str.parse::<usize>()
+            && let Some(item) = items.get(idx)
+        {
+            match item {
+                MaskItem::Raw(raw) => out.push_str(raw),
+                MaskItem::FencedCode(code) => match engine {
+                    ManuscriptEngine::Tex => {
+                        out.push_str("\\begin{verbatim}\n");
+                        out.push_str(code);
+                        out.push_str("\n\\end{verbatim}");
+                    }
+                    ManuscriptEngine::Typst => {
+                        out.push_str("```\n");
+                        out.push_str(code);
+                        out.push_str("\n```");
+                    }
+                },
+            }
+            rest = &after[end + MASK_CLOSE.len_utf8()..];
+            continue;
+        }
+        out.push(MASK_OPEN);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn resolve_wikilink_token(raw_inner: &str, scope: &mut WikilinkResolveScope<'_>) -> String {
+    let trimmed = raw_inner.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (target_raw, custom_lbl) = match trimmed.split_once('|') {
+        Some((t, l)) => (t.trim(), Some(l.trim()).filter(|s| !s.is_empty())),
+        None => (trimmed, None),
+    };
+
+    // 1. Source or excerpt wikilink (`source#excerpt` or registered library source id).
+    let (sid, ex_opt) = parse_source_ref(target_raw);
+    if ex_opt.is_some() || scope.ctx.source_cite_keys.contains_key(sid) {
+        let cite_key = scope
+            .ctx
+            .source_cite_keys
+            .get(sid)
+            .map(String::as_str)
+            .unwrap_or(sid);
+        return match scope.engine {
+            ManuscriptEngine::Tex => {
+                if let Some(lbl) = custom_lbl {
+                    let mut esc = String::new();
+                    escape_tex_plain_chunk(lbl, &mut esc, false, false);
+                    format!("{esc}~\\cite{{{cite_key}}}")
+                } else {
+                    format!("\\cite{{{cite_key}}}")
+                }
+            }
+            ManuscriptEngine::Typst => {
+                if let Some(lbl) = custom_lbl {
+                    format!("{lbl} (@{cite_key})")
+                } else {
+                    format!("@{cite_key}")
+                }
+            }
+        };
+    }
+
+    // 2. Resolve card reference: explicit `thread/card`, else same thread, else owning card's deps,
+    // else unique placed card matching bare slug.
+    let canonical = if target_raw.contains('/') {
+        let (dt, dc) = parse_card_ref(scope.owner_thread, target_raw);
+        format!("{dt}/{dc}")
+    } else {
+        let same_thread = format!("{}/{}", scope.owner_thread, target_raw);
+        if scope.ctx.placed_labels.contains_key(&same_thread)
+            || scope.ctx.backing_cards.contains(&same_thread)
+            || scope.ctx.card_titles.contains_key(&same_thread)
+        {
+            same_thread
+        } else if let Some(dep_hit) = scope.owner_deps.iter().find_map(|d| {
+            let (dt, dc) = parse_card_ref(scope.owner_thread, d);
+            (dc == target_raw).then(|| format!("{dt}/{dc}"))
+        }) {
+            dep_hit
+        } else {
+            let suffix = format!("/{target_raw}");
+            let placed_hits: Vec<&String> = scope
+                .ctx
+                .placed_labels
+                .keys()
+                .filter(|k| k.ends_with(&suffix))
+                .collect();
+            if placed_hits.len() == 1 {
+                placed_hits[0].clone()
+            } else {
+                same_thread
+            }
+        }
+    };
+
+    if let Some((env_label, label_key)) = scope.ctx.placed_labels.get(&canonical) {
+        return match scope.engine {
+            ManuscriptEngine::Tex => {
+                let prefix = custom_lbl.unwrap_or(env_label.as_str());
+                let mut esc = String::new();
+                escape_tex_plain_chunk(prefix, &mut esc, false, false);
+                format!("{esc}~\\ref{{{label_key}}}")
+            }
+            ManuscriptEngine::Typst => {
+                if let Some(lbl) = custom_lbl {
+                    format!("{lbl} (@{label_key})")
+                } else {
+                    format!("@{label_key}")
+                }
+            }
+        };
+    }
+
+    let is_backing = scope.ctx.backing_cards.contains(&canonical)
+        || scope.slot_backing.iter().any(|b| b == &canonical);
+    let prose_label = custom_lbl
+        .or_else(|| scope.ctx.card_titles.get(&canonical).map(String::as_str))
+        .unwrap_or(target_raw);
+    if !is_backing && !scope.unplaced_out.iter().any(|u| u == &canonical) {
+        scope.unplaced_out.push(canonical);
+    }
+    match scope.engine {
+        ManuscriptEngine::Tex => {
+            let mut esc = String::new();
+            escape_tex_plain_chunk(prose_label, &mut esc, false, false);
+            esc
+        }
+        ManuscriptEngine::Typst => prose_label.to_string(),
+    }
+}
+
+fn find_closing_double_bracket(chars: &[char], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j + 1 < chars.len() {
+        if chars[j] == ']' && chars[j + 1] == ']' {
+            return Some(j);
+        }
+        if chars[j] == '\n' {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_char_pair(slice: &[char], a: char, b: char) -> Option<usize> {
+    (0..slice.len().saturating_sub(1)).find(|&idx| slice[idx] == a && slice[idx + 1] == b)
+}
+
+fn find_single_emphasis_end(chars: &[char], start: usize) -> Option<usize> {
+    // Require opening `*` not followed by space or `*`.
+    if start >= chars.len() || chars[start].is_whitespace() || chars[start] == '*' {
+        return None;
+    }
+    let mut j = start;
+    while j < chars.len() {
+        if chars[j] == '\n' {
+            return None;
+        }
+        if chars[j] == '*'
+            && (j + 1 >= chars.len() || chars[j + 1] != '*')
+            && j > start
+            && !chars[j - 1].is_whitespace()
+        {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn push_plain_preserving_sentinels(text: &str, dst: &mut String, engine: ManuscriptEngine) {
+    if engine == ManuscriptEngine::Typst {
+        dst.push_str(text);
+        return;
+    }
+    let mut rest = text;
+    while let Some(pos) = rest.find(MASK_OPEN) {
+        if pos > 0 {
+            escape_tex_plain_chunk(&rest[..pos], dst, false, false);
+        }
+        let after = &rest[pos + MASK_OPEN.len_utf8()..];
+        if let Some(end) = after.find(MASK_CLOSE) {
+            dst.push(MASK_OPEN);
+            dst.push_str(&after[..end]);
+            dst.push(MASK_CLOSE);
+            rest = &after[end + MASK_CLOSE.len_utf8()..];
+        } else {
+            dst.push(MASK_OPEN);
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        escape_tex_plain_chunk(rest, dst, false, false);
+    }
+}
+
+fn convert_inline_md(
+    text: &str,
+    mut scope: Option<&mut WikilinkResolveScope<'_>>,
+    engine: ManuscriptEngine,
+) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut plain = String::new();
+    let mut i = 0usize;
+
+    let flush_plain = |buf: &mut String, dst: &mut String| {
+        if !buf.is_empty() {
+            push_plain_preserving_sentinels(buf, dst, engine);
+            buf.clear();
+        }
+    };
+
+    while i < chars.len() {
+        // 1. Backtick-wrapped wikilink `` `[[...]]` `` -> resolve as wikilink instead of `\texttt`.
+        if chars[i] == '`'
+            && i + 2 < chars.len()
+            && chars[i + 1] == '['
+            && chars[i + 2] == '['
+            && let Some(end_br) = find_closing_double_bracket(&chars, i + 3)
+            && end_br + 2 < chars.len()
+            && chars[end_br + 2] == '`'
+        {
+            flush_plain(&mut plain, &mut out);
+            let inner: String = chars[i + 3..end_br].iter().collect();
+            if let Some(ref mut sc) = scope {
+                out.push_str(&resolve_wikilink_token(&inner, sc));
+            } else {
+                push_plain_preserving_sentinels(&inner, &mut out, engine);
+            }
+            i = end_br + 3;
+            continue;
+        }
+
+        // 2. Bare wikilink `[[...]]`
+        if i + 1 < chars.len()
+            && chars[i] == '['
+            && chars[i + 1] == '['
+            && let Some(end_br) = find_closing_double_bracket(&chars, i + 2)
+        {
+            flush_plain(&mut plain, &mut out);
+            let inner: String = chars[i + 2..end_br].iter().collect();
+            if let Some(ref mut sc) = scope {
+                out.push_str(&resolve_wikilink_token(&inner, sc));
+            } else {
+                push_plain_preserving_sentinels(&inner, &mut out, engine);
+            }
+            i = end_br + 2;
+            continue;
+        }
+
+        // 3. Bold `**...**`
+        if i + 1 < chars.len()
+            && chars[i] == '*'
+            && chars[i + 1] == '*'
+            && let Some(rel) = find_char_pair(&chars[i + 2..], '*', '*')
+        {
+            flush_plain(&mut plain, &mut out);
+            let inner: String = chars[i + 2..i + 2 + rel].iter().collect();
+            let rendered_inner = convert_inline_md(&inner, scope.as_deref_mut(), engine);
+            match engine {
+                ManuscriptEngine::Tex => out.push_str(&format!("\\textbf{{{rendered_inner}}}")),
+                ManuscriptEngine::Typst => out.push_str(&format!("*{rendered_inner}*")),
+            }
+            i = i + 2 + rel + 2;
+            continue;
+        }
+
+        // 4. Inline code `` `...` ``
+        if chars[i] == '`'
+            && let Some(rel) = chars[i + 1..].iter().position(|&c| c == '`')
+        {
+            flush_plain(&mut plain, &mut out);
+            match engine {
+                ManuscriptEngine::Tex => {
+                    out.push_str("\\texttt{");
+                    for &c in &chars[i + 1..i + 1 + rel] {
+                        match c {
+                            '_' => out.push_str("\\_"),
+                            '%' => out.push_str("\\%"),
+                            '#' => out.push_str("\\#"),
+                            '&' => out.push_str("\\&"),
+                            '^' => out.push_str("\\textasciicircum{}"),
+                            other => out.push(other),
+                        }
+                    }
+                    out.push('}');
+                }
+                ManuscriptEngine::Typst => {
+                    out.push('`');
+                    for &c in &chars[i + 1..i + 1 + rel] {
+                        out.push(c);
+                    }
+                    out.push('`');
+                }
+            }
+            i = i + 1 + rel + 1;
+            continue;
+        }
+
+        // 5. Italics `*...*`
+        if chars[i] == '*'
+            && (i == 0 || !chars[i - 1].is_alphanumeric())
+            && let Some(end_em) = find_single_emphasis_end(&chars, i + 1)
+        {
+            flush_plain(&mut plain, &mut out);
+            let inner: String = chars[i + 1..end_em].iter().collect();
+            let rendered_inner = convert_inline_md(&inner, scope.as_deref_mut(), engine);
+            match engine {
+                ManuscriptEngine::Tex => out.push_str(&format!("\\emph{{{rendered_inner}}}")),
+                ManuscriptEngine::Typst => out.push_str(&format!("_{rendered_inner}_")),
+            }
+            i = end_em + 1;
+            continue;
+        }
+
+        plain.push(chars[i]);
+        i += 1;
+    }
+
+    flush_plain(&mut plain, &mut out);
+    out
+}
+
+fn parse_bullet_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+}
+
+fn parse_numbered_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 4 {
+        return None;
+    }
+    let after = &trimmed[digits..];
+    after
+        .strip_prefix(". ")
+        .or_else(|| after.strip_prefix(") "))
+}
+
+fn parse_subheading_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    for pfx in ["#### ", "### "] {
+        if let Some(rest) = trimmed.strip_prefix(pfx) {
+            let title = rest.trim();
+            if !title.is_empty() {
+                return Some(title);
+            }
+        }
+    }
+    None
+}
+
+/// Convert Markdown structure (subheadings, bullet/numbered lists, emphasis, code, and wikilinks)
+/// into clean LaTeX or Typst while keeping math spans, raw TeX environments, key-bearing TeX
+/// commands, and fenced code blocks completely intact.
+pub fn convert_card_markdown(
+    input: &str,
+    engine: ManuscriptEngine,
+    mut scope: Option<&mut WikilinkResolveScope<'_>>,
+) -> String {
+    let normalized = input.replace("\r\n", "\n");
+    let (masked, items) = mask_protected_spans(&normalized);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ListKind {
+        None,
+        Bullet,
+        Numbered,
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut list_kind = ListKind::None;
+    let close_list = |kind: &mut ListKind, dst: &mut Vec<String>| {
+        if engine == ManuscriptEngine::Tex {
+            match *kind {
+                ListKind::Bullet => dst.push("\\end{itemize}".to_string()),
+                ListKind::Numbered => dst.push("\\end{enumerate}".to_string()),
+                ListKind::None => {}
+            }
+        }
+        *kind = ListKind::None;
+    };
+
+    for line in masked.lines() {
+        if let Some(item_txt) = parse_bullet_line(line) {
+            if list_kind != ListKind::Bullet {
+                close_list(&mut list_kind, &mut out_lines);
+                if engine == ManuscriptEngine::Tex {
+                    out_lines.push("\\begin{itemize}".to_string());
+                }
+                list_kind = ListKind::Bullet;
+            }
+            let conv = convert_inline_md(item_txt, scope.as_deref_mut(), engine);
+            match engine {
+                ManuscriptEngine::Tex => out_lines.push(format!("  \\item {conv}")),
+                ManuscriptEngine::Typst => out_lines.push(format!("- {conv}")),
+            }
+            continue;
+        }
+        if let Some(item_txt) = parse_numbered_line(line) {
+            if list_kind != ListKind::Numbered {
+                close_list(&mut list_kind, &mut out_lines);
+                if engine == ManuscriptEngine::Tex {
+                    out_lines.push("\\begin{enumerate}".to_string());
+                }
+                list_kind = ListKind::Numbered;
+            }
+            let conv = convert_inline_md(item_txt, scope.as_deref_mut(), engine);
+            match engine {
+                ManuscriptEngine::Tex => out_lines.push(format!("  \\item {conv}")),
+                ManuscriptEngine::Typst => out_lines.push(format!("+ {conv}")),
+            }
+            continue;
+        }
+
+        close_list(&mut list_kind, &mut out_lines);
+
+        if let Some(heading) = parse_subheading_line(line) {
+            let conv = convert_inline_md(heading, scope.as_deref_mut(), engine);
+            match engine {
+                ManuscriptEngine::Tex => out_lines.push(format!("\\paragraph{{{conv}}}")),
+                ManuscriptEngine::Typst => out_lines.push(format!("*{conv}.*")),
+            }
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            out_lines.push(String::new());
+        } else {
+            out_lines.push(convert_inline_md(line, scope.as_deref_mut(), engine));
+        }
+    }
+    close_list(&mut list_kind, &mut out_lines);
+
+    unmask_protected_spans(&out_lines.join("\n"), &items, engine)
+}
+
+/// Math-safe proof sketch extractor: takes the first paragraph and cuts only at sentence or word
+/// boundaries outside math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`), raw TeX environments,
+/// and `{...}` brace groups so delimiters are never bisected.
+pub fn make_proof_sketch(proof: &str) -> String {
+    let first_para = proof.split("\n\n").next().unwrap_or(proof).trim();
+    if first_para.chars().count() <= 240 {
+        return first_para.to_string();
+    }
+
+    let bytes = first_para.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut best_sentence: Option<usize> = None;
+    let mut best_space: Option<usize> = None;
+    let mut first_block_end: Option<usize> = None;
+
+    while i < bytes.len() {
+        if let Some(next_i) = consume_math_span(first_para, i)
+            .or_else(|| consume_raw_tex_env(first_para, i))
+            .or_else(|| consume_key_bearing_tex_cmd(first_para, i))
+        {
+            if first_block_end.is_none() {
+                first_block_end = Some(next_i);
+            }
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        let ch = first_para[i..].chars().next().unwrap_or(' ');
+        let next_i = i + ch.len_utf8();
+        if brace_depth == 0 {
+            let char_pos = first_para[..next_i].chars().count();
+            if char_pos <= 260 && matches!(ch, '.' | '!' | '?') {
+                let followed_by_space =
+                    next_i == bytes.len() || first_para[next_i..].starts_with(char::is_whitespace);
+                if followed_by_space && char_pos >= 40 {
+                    best_sentence = Some(next_i);
+                }
+            }
+            if char_pos <= 240 && ch.is_whitespace() {
+                best_space = Some(i);
+            }
+            if char_pos > 280 && (best_sentence.is_some() || best_space.is_some()) {
+                break;
+            }
+        }
+        i = next_i;
+    }
+
+    if let Some(cut) = best_sentence {
+        return first_para[..cut].trim_end().to_string();
+    }
+    if let Some(cut) = best_space {
+        let mut s = first_para[..cut].trim_end().to_string();
+        s.push_str("...");
+        return s;
+    }
+    if let Some(end) = first_block_end {
+        let mut s = first_para[..end].trim_end().to_string();
+        if end < first_para.len() {
+            s.push_str("...");
+        }
+        return s;
+    }
+    first_para.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_lists_italics_headings_with_inline_math_intact() {
+        let md = "### Bound for $L^2$ norms\n\nAssume *finite group $G$* with:\n- First $x_1 > 0$ and **strong $a_b$**.\n- Second item.\n\n1. Step $n = 1$.\n2. Step $n \\ge 2$.";
+        let tex = convert_card_markdown(md, ManuscriptEngine::Tex, None);
+        assert!(tex.contains("\\paragraph{Bound for $L^2$ norms}"));
+        assert!(tex.contains("\\emph{finite group $G$}"));
+        assert!(tex.contains("\\begin{itemize}"));
+        assert!(tex.contains("\\item First $x_1 > 0$ and \\textbf{strong $a_b$}."));
+        assert!(tex.contains("\\end{itemize}"));
+        assert!(tex.contains("\\begin{enumerate}"));
+        assert!(tex.contains("\\item Step $n \\ge 2$."));
+        assert!(tex.contains("\\end{enumerate}"));
+    }
+
+    #[test]
+    fn wikilinks_resolve_placed_backing_and_unplaced_across_tex_and_typst() {
+        let mut ctx = RenderLinkContext::default();
+        ctx.placed_labels
+            .insert("t1/lem-a".into(), ("Lemma".into(), "lemma:lem-a".into()));
+        ctx.backing_cards.insert("t1/lem-helper".into());
+        ctx.card_titles
+            .insert("t1/lem-helper".into(), "Helper Bound".into());
+        ctx.card_titles
+            .insert("t1/lem-missing".into(), "Unplaced Fact".into());
+
+        let md = "By `[[lem-a]]`, [[lem-helper]], and [[lem-missing]].";
+        let mut unplaced = Vec::new();
+        let mut scope = WikilinkResolveScope {
+            ctx: &ctx,
+            owner_thread: "t1",
+            owner_deps: &[],
+            slot_backing: &[],
+            engine: ManuscriptEngine::Tex,
+            unplaced_out: &mut unplaced,
+        };
+        let tex = convert_card_markdown(md, ManuscriptEngine::Tex, Some(&mut scope));
+        assert!(tex.contains("Lemma~\\ref{lemma:lem-a}"));
+        assert!(tex.contains("Helper Bound"));
+        assert!(tex.contains("Unplaced Fact"));
+        assert!(!tex.contains("[["));
+        assert_eq!(unplaced, vec!["t1/lem-missing"]);
+
+        let mut unplaced_typ = Vec::new();
+        let mut scope_typ = WikilinkResolveScope {
+            ctx: &ctx,
+            owner_thread: "t1",
+            owner_deps: &[],
+            slot_backing: &[],
+            engine: ManuscriptEngine::Typst,
+            unplaced_out: &mut unplaced_typ,
+        };
+        let typ = convert_card_markdown(md, ManuscriptEngine::Typst, Some(&mut scope_typ));
+        assert!(typ.contains("@lemma:lem-a"));
+        assert!(typ.contains("Helper Bound"));
+        assert!(!typ.contains("[["));
+    }
+
+    #[test]
+    fn proof_sketch_never_bisects_math_spans() {
+        let long_pf = format!(
+            "First sentence establishes the setup cleanly. Then we expand ${}$ for all $k \\ge 1$.",
+            "a_i + b_i + ".repeat(30)
+        );
+        let sk = make_proof_sketch(&long_pf);
+        assert_eq!(sk.matches('$').count() % 2, 0);
+        assert!(sk.starts_with("First sentence establishes the setup cleanly."));
+    }
+}

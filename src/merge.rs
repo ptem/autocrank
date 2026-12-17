@@ -1,11 +1,12 @@
+mod manuscript_slots;
 mod thread_toml;
+pub use manuscript_slots::{merge_excerpt_receipt_3way, merge_manuscript_slot_receipts_3way};
 pub use thread_toml::merge_structured_toml_3way;
 
 use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
 use crate::model::{
-    CardKind, CheckFailureEntry, CheckReceipt, EvidenceFile, ExcerptVerifyMethod,
-    ExcerptVerifyReceipt, HumanSignoff, RefereeRecord, is_dead_end_cx_witness,
-    sort_and_dedup_check_failure_history, sort_and_dedup_referee_history,
+    CardKind, CheckFailureEntry, CheckReceipt, EvidenceFile, HumanSignoff, RefereeRecord,
+    is_dead_end_cx_witness, sort_and_dedup_check_failure_history, sort_and_dedup_referee_history,
     sort_and_dedup_statement_history,
 };
 use anyhow::{Context, Result};
@@ -130,6 +131,8 @@ pub enum StructuredFileKind {
     ThreadToml,
     /// `.evidence/<t>/<card>.json` (`EvidenceFile`)
     CardEvidenceJson,
+    /// `.evidence/_manuscripts/_slots/<slug>.json` (`ManuscriptSlotReceiptsFile`)
+    ManuscriptSlotReceiptJson,
     /// `.evidence/_manuscripts/<t>/<slug>-<hash8>.json` (and legacy `.evidence/<t>/manuscript-<slug>.json`)
     ManuscriptReceiptJson,
     /// `.evidence/_excerpts/<source>/<slug>.json` (`ExcerptVerifyReceipt`)
@@ -164,6 +167,15 @@ pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
             return Some(StructuredFileKind::ExcerptReceiptJson);
+        }
+        if parts.len() == 3
+            && parts[0] == "_manuscripts"
+            && parts[1] == "_slots"
+            && Path::new(parts[2])
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            return Some(StructuredFileKind::ManuscriptSlotReceiptJson);
         }
         if parts.len() == 3
             && parts[0] == "_manuscripts"
@@ -571,7 +583,7 @@ fn pick_human_signoff(
 /// Hash-aware, epistemically conservative 3-way merger for `.evidence/<thread>/<card>.json`.
 /// Must run AFTER card and check-script merges so `current_merkle_hash`, `legacy_merkle_hash`,
 /// and `current_check_hashes` reflect the post-merge workspace state.
-fn merge_extra_json_maps(
+pub(super) fn merge_extra_json_maps(
     base: &BTreeMap<String, serde_json::Value>,
     ours: &BTreeMap<String, serde_json::Value>,
     theirs: &BTreeMap<String, serde_json::Value>,
@@ -925,90 +937,12 @@ pub fn merge_manuscript_3way(
     MergeOutcome::Clean(winner)
 }
 
-/// Hash-aware 3-way merger for `.evidence/_excerpts/<source>/<slug>.json`.
-pub fn merge_excerpt_receipt_3way(
-    base: Option<&ExcerptVerifyReceipt>,
-    ours: Option<&ExcerptVerifyReceipt>,
-    theirs: Option<&ExcerptVerifyReceipt>,
-    current_body_hash: Option<&str>,
-) -> MergeOutcome<ExcerptVerifyReceipt> {
-    if ours == theirs {
-        return match ours {
-            Some(v) => MergeOutcome::Clean(v.clone()),
-            None => MergeOutcome::Deleted,
-        };
-    }
-    if ours == base {
-        return match theirs {
-            Some(v) => MergeOutcome::Clean(v.clone()),
-            None => MergeOutcome::Deleted,
-        };
-    }
-    if theirs == base {
-        return match ours {
-            Some(v) => MergeOutcome::Clean(v.clone()),
-            None => MergeOutcome::Deleted,
-        };
-    }
-    let (Some(o), Some(t)) = (ours, theirs) else {
-        return match ours.or(theirs) {
-            Some(v) => MergeOutcome::Clean(v.clone()),
-            None => MergeOutcome::Deleted,
-        };
-    };
-    let empty_extra = BTreeMap::new();
-    let b_extra = base.map(|x| &x.extra).unwrap_or(&empty_extra);
-    let merged_extra = match merge_extra_json_maps(b_extra, &o.extra, &t.extra) {
-        Ok(m) => m,
-        Err(reasons) => return MergeOutcome::Conflict { reasons },
-    };
-    let oc = current_body_hash.is_some_and(|h| o.body_hash == h);
-    let tc = current_body_hash.is_some_and(|h| t.body_hash == h);
-    let method_rank = |m: ExcerptVerifyMethod| -> u8 {
-        match m {
-            ExcerptVerifyMethod::HumanVerified => 2,
-            ExcerptVerifyMethod::OpenedTexExact => 1,
-        }
-    };
-    let mut winner = if oc && !tc {
-        o.clone()
-    } else if tc && !oc {
-        t.clone()
-    } else if oc && tc && o.method != t.method {
-        if o.method == ExcerptVerifyMethod::HumanVerified {
-            o.clone()
-        } else {
-            t.clone()
-        }
-    } else if (
-        t.verified_at,
-        method_rank(t.method),
-        &t.body_hash,
-        &t.signed_by,
-        &t.source_id,
-        &t.excerpt_slug,
-    ) > (
-        o.verified_at,
-        method_rank(o.method),
-        &o.body_hash,
-        &o.signed_by,
-        &o.source_id,
-        &o.excerpt_slug,
-    ) {
-        t.clone()
-    } else {
-        o.clone()
-    };
-    winner.extra = merged_extra;
-    MergeOutcome::Clean(winner)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::CheckKind;
     use crate::model::{
-        RefereeHistoryEntry, RefereeVerdict, StatementAction, StatementHistoryEntry,
+        CheckKind, ExcerptVerifyMethod, ExcerptVerifyReceipt, RefereeHistoryEntry, RefereeVerdict,
+        StatementAction, StatementHistoryEntry,
     };
     use chrono::{Duration, Utc};
 

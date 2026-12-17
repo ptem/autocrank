@@ -318,7 +318,10 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
                     }
                 }
             }
-            Some(StructuredFileKind::ManuscriptReceiptJson) => {
+            Some(
+                StructuredFileKind::ManuscriptReceiptJson
+                | StructuredFileKind::ManuscriptSlotReceiptJson,
+            ) => {
                 findings.push(format!(
                     "Unauthorized change to manuscript verification receipt `{rel}` on branch"
                 ));

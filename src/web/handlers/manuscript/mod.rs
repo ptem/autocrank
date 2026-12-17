@@ -1,24 +1,30 @@
+mod audit;
+mod slots;
 mod structure;
 
+pub use audit::{
+    manuscript_audit_report_handler, slot_audit_proof_handler, slot_fidelity_handler,
+    verify_workspace_manuscript_handler,
+};
+pub use slots::{
+    edit_slot_handler, seed_manuscript_handler, splice_backing_handler, update_meta_handler,
+};
 pub use structure::structure_manuscript_handler;
 
 use crate::drivers::load_drivers;
 use crate::manuscript::{
-    CardSyncAction, FormatFormFields, ManuscriptEngine, WORKSPACE_MANUSCRIPT_NAMESPACE,
-    compile_manuscript_pdf, create_manuscript, export_manuscript_to_gerby, inspect_manuscript,
-    list_manuscripts, load_paper_manifest, manuscript_dir, parse_compile_error_summary,
-    parse_fenced_manuscript, parse_format_config_fields, save_global_manuscript_format,
-    save_paper_manifest, sync_manuscript_files, update_prose_block_in_file,
-    validate_manuscript_slug, verify_manuscript_with_lock,
+    CardSyncAction, CreateManuscriptOptions, FormatFormFields, ManuscriptEngine,
+    ManuscriptStartPreset, SeedTarget, compile_manuscript_pdf, create_manuscript_with_options,
+    export_manuscript_to_gerby_with_backing, inspect_manuscript, list_manuscripts,
+    load_paper_manifest, manuscript_dir, parse_compile_error_summary, parse_fenced_manuscript,
+    parse_format_config_fields, save_global_manuscript_format, save_paper_manifest,
+    sync_manuscript_files, update_prose_block_in_file, validate_manuscript_slug,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
     form_error_response, load_ws, load_ws_api, serve_pdf_file, verify_mutation, wants_json,
 };
-use crate::web::state::{
-    AppState, append_job_line, next_job_id, percent_encode_query, register_job,
-    try_claim_active_job,
-};
+use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views::manuscript::{
     ManuscriptViewOpts, build_manuscript_partial, render_manuscript_diff_fragment,
     render_manuscript_page,
@@ -238,6 +244,12 @@ pub struct NewManuscriptForm {
     authors: String,
     #[serde(default)]
     engine: String,
+    #[serde(default)]
+    preset: String,
+    #[serde(default)]
+    seed_thread: String,
+    #[serde(default)]
+    seed_for: String,
 }
 
 pub async fn new_manuscript_handler(
@@ -259,13 +271,39 @@ pub async fn new_manuscript_handler(
         form.slug.trim().to_ascii_lowercase()
     };
     let eng = ManuscriptEngine::parse(&form.engine).unwrap_or(ManuscriptEngine::Tex);
+    let preset = ManuscriptStartPreset::parse(&form.preset).unwrap_or(ManuscriptStartPreset::Paper);
     let authors: Vec<String> = form
         .authors
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    match create_manuscript(&ws, &ws_eval, &raw_slug, form.title.trim(), authors, eng) {
+    let seed = if !form.seed_for.trim().is_empty() {
+        form.seed_for
+            .trim()
+            .split_once('/')
+            .map(|(t, c)| SeedTarget::Cone {
+                thread: t.trim().to_string(),
+                card: c.trim().to_string(),
+            })
+    } else if !form.seed_thread.trim().is_empty() {
+        Some(SeedTarget::Thread(form.seed_thread.trim().to_string()))
+    } else {
+        None
+    };
+    match create_manuscript_with_options(
+        &ws,
+        &ws_eval,
+        CreateManuscriptOptions {
+            slug: raw_slug.clone(),
+            title: form.title.trim().to_string(),
+            authors,
+            engine: eng,
+            preset,
+            abstract_text: None,
+            seed,
+        },
+    ) {
         Ok(_) => {
             let dest = format!("/manuscript/{}", percent_encode_query(&raw_slug));
             if wants_json(&headers) {
@@ -681,6 +719,8 @@ pub async fn save_source_handler(
 pub struct ExportGerbyRequest {
     #[serde(default)]
     verified_only: bool,
+    #[serde(default)]
+    include_backing: bool,
 }
 
 pub async fn export_gerby_handler(
@@ -705,7 +745,14 @@ pub async fn export_gerby_handler(
     };
     let out_dir = dir.join("gerby");
     let ws_eval = evaluate_workspace(&ws);
-    match export_manuscript_to_gerby(&ws, &ws_eval, &slug, &out_dir, req.verified_only) {
+    match export_manuscript_to_gerby_with_backing(
+        &ws,
+        &ws_eval,
+        &slug,
+        &out_dir,
+        req.verified_only,
+        req.include_backing,
+    ) {
         Ok(stats) => {
             let rel_out = format!("manuscripts/{slug}/gerby/");
             let skip_note = if stats.cards_skipped_unverified > 0 {
@@ -769,129 +816,4 @@ pub async fn compile_manuscript_handler(
                 .into_response()
         }
     }
-}
-
-#[derive(Deserialize)]
-pub struct VerifyWorkspaceManuscriptForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    driver: String,
-}
-
-pub async fn verify_workspace_manuscript_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxPath(slug): AxPath<String>,
-    Form(form): Form<VerifyWorkspaceManuscriptForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
-    }
-    if validate_manuscript_slug(&slug).is_err() {
-        return (StatusCode::BAD_REQUEST, "Invalid manuscript slug").into_response();
-    }
-    let manifest = match load_paper_manifest(&state.root, &slug) {
-        Ok(m) => m,
-        Err(e) => {
-            return form_error_response(
-                &headers,
-                &format!("/manuscript/{slug}"),
-                StatusCode::NOT_FOUND,
-                e.to_string(),
-            );
-        }
-    };
-    let rel_path = manifest.rel_source_path(&slug);
-    let job_id = next_job_id("manuscript");
-    let active_key = format!("manuscript:{WORKSPACE_MANUSCRIPT_NAMESPACE}/{rel_path}");
-    let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
-        Ok(g) => g,
-        Err(existing_job_id) => {
-            return Redirect::to(&format!(
-                "/manuscript/{}?job={existing_job_id}",
-                percent_encode_query(&slug)
-            ))
-            .into_response();
-        }
-    };
-    let job_guard = register_job(&state, job_id.clone());
-    let state_bg = state;
-    let rel_bg = rel_path;
-    let driver_bg = form.driver;
-    let jid_bg = job_id.clone();
-
-    tokio::spawn(async move {
-        let _active_guard = active_guard;
-        let _job_guard = job_guard;
-        append_job_line(
-            &state_bg,
-            &jid_bg,
-            format!("Starting blind standalone seam audit on `{rel_bg}`..."),
-        );
-        match Workspace::load(&state_bg.root) {
-            Ok(ws) => {
-                let eff = crate::settings::load_effective_settings(&ws);
-                let resolved_driver = if driver_bg.trim().is_empty() {
-                    eff.default_referee_driver
-                        .clone()
-                        .unwrap_or_else(|| "claude-code".into())
-                } else {
-                    driver_bg.trim().to_string()
-                };
-                match verify_manuscript_with_lock(
-                    &ws,
-                    WORKSPACE_MANUSCRIPT_NAMESPACE,
-                    &rel_bg,
-                    &resolved_driver,
-                    None,
-                    eff.default_referee_effort,
-                    false,
-                    Some(&state_bg.evidence_lock),
-                )
-                .await
-                {
-                    Ok((pre, rec, inv)) => {
-                        if let Some(ref inv) = inv {
-                            for w in &inv.warnings {
-                                append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
-                            }
-                        }
-                        for w in &pre.warnings {
-                            append_job_line(
-                                &state_bg,
-                                &jid_bg,
-                                format!("[precheck:warn:{}] {}", w.code, w.message),
-                            );
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
-                        );
-                        for m in &rec.must_fix {
-                            append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
-                        }
-                        for ig in &rec.ignorable {
-                            append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            "[done] Reload or click Checks/Seam audit to see updated receipt."
-                                .into(),
-                        );
-                    }
-                    Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
-                }
-            }
-            Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
-        }
-    });
-
-    Redirect::to(&format!(
-        "/manuscript/{}?job={job_id}",
-        percent_encode_query(&slug)
-    ))
-    .into_response()
 }

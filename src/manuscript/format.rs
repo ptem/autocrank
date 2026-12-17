@@ -157,14 +157,31 @@ pub fn detect_tex_macro_arity(expansion: &str) -> u8 {
 }
 
 /// Collect `katex_macro` definitions referenced by cards placed in `manifest` (plus workspace-root
-/// shared conventions). Detects cross-thread collisions where two threads map the same control
-/// sequence to different expansions.
+/// shared conventions, and optionally `backing` cards). Detects cross-thread collisions where two
+/// threads map the same control sequence to different expansions.
 pub fn collect_manuscript_macros(ws: &Workspace, manifest: &PaperManifest) -> CollectedMacros {
+    collect_manuscript_macros_with_backing(ws, manifest, true)
+}
+
+pub fn collect_manuscript_macros_with_backing(
+    ws: &Workspace,
+    manifest: &PaperManifest,
+    include_backing: bool,
+) -> CollectedMacros {
     let mut by_cmd: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut threads_touched: BTreeSet<String> = BTreeSet::new();
     let mut conv_keys_by_thread: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    for (card_ref, _, _, _) in manifest.placed_cards() {
+    let mut card_refs: Vec<String> = manifest
+        .placed_cards()
+        .into_iter()
+        .map(|(c, _, _, _)| c)
+        .collect();
+    if include_backing {
+        card_refs.extend(manifest.backing_cards());
+    }
+
+    for card_ref in card_refs {
         if let Some((th, slug)) = card_ref.split_once('/') {
             threads_touched.insert(th.to_string());
             if let Some(td) = ws.threads.get(th)
@@ -407,6 +424,22 @@ fn render_tex_preamble(
         }
     }
     lines.join("\n")
+}
+
+/// Return `true` when the resolved LaTeX preamble uses an AMS document class (`amsart`, `amsproc`,
+/// `amsbook`), where `\begin{abstract}...\end{abstract}` must precede `\maketitle`.
+pub fn uses_ams_document_class(fmt: &ResolvedManuscriptFormat) -> bool {
+    match fmt.preset {
+        PaperPreset::Amsart | PaperPreset::AmsJournal => true,
+        PaperPreset::Article => false,
+        PaperPreset::Custom => {
+            let extra = fmt.extra_preamble.trim();
+            extra.is_empty()
+                || extra.contains("{amsart}")
+                || extra.contains("{amsproc}")
+                || extra.contains("{amsbook}")
+        }
+    }
 }
 
 fn render_typst_preamble(manifest: &PaperManifest, fmt: &ResolvedManuscriptFormat) -> String {

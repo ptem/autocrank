@@ -7,6 +7,11 @@ pub mod headings;
 pub mod model;
 mod precheck;
 pub mod render;
+pub mod render_md;
+pub mod seed;
+pub mod slot_audit;
+pub mod slot_audit_run;
+pub mod slots;
 pub mod sync;
 
 pub use bib::export_manuscript_bib;
@@ -20,27 +25,54 @@ pub use format::{
 };
 #[cfg(test)]
 pub use format::{load_global_manuscript_format_from_path, save_global_manuscript_format_to_path};
-pub use gerby::{export_manuscript_to_gerby, export_workspace_to_gerby};
+pub use gerby::{
+    export_manuscript_to_gerby, export_manuscript_to_gerby_with_backing, export_workspace_to_gerby,
+};
 pub use headings::heading_kind_label;
 pub use model::{
     BibStyle, CardEnvKind, CardRenderMode, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig,
-    ManuscriptSummary, PaperFontSize, PaperItem, PaperManifest, PaperMargins, PaperPreset,
-    PaperSection, ProseStashFile, ResolvedManuscriptFormat, StashedProseEntry, ThmNumbering,
-    WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest, load_prose_stash,
-    manuscript_dir, save_paper_manifest, save_prose_stash, validate_manuscript_slug,
+    ManuscriptStartPreset, ManuscriptSummary, PaperFontSize, PaperItem, PaperManifest,
+    PaperMargins, PaperPreset, PaperSection, ProseStashFile, ResolvedManuscriptFormat,
+    StashedProseEntry, ThmNumbering, WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts,
+    load_paper_manifest, load_prose_stash, manuscript_dir, save_paper_manifest, save_prose_stash,
+    validate_manuscript_slug,
 };
 #[cfg(test)]
 pub use precheck::run_manuscript_prechecks;
-pub use precheck::{extract_document_body, run_manuscript_prechecks_for_path};
+pub use precheck::{
+    extract_document_body, run_manuscript_prechecks_for_path,
+    run_manuscript_prechecks_with_inspection,
+};
 pub use render::{DiffLineKind, strip_autocrank_fence_comments};
+pub use render_md::make_proof_sketch;
+pub use seed::{
+    CreateManuscriptOptions, SeedTarget, create_manuscript_with_options, seed_manuscript,
+};
+pub use slot_audit::{
+    ManuscriptSlotReceiptsFile, SlotAuditEval, SlotAuditEvidence, SlotAuditFingerprints,
+    SlotFidelityRecord, SlotFidelityState, SlotFidelityVerdict, SlotProofAuditRecord,
+    SlotProofState, SlotProofVerdict, compute_all_slot_fingerprints, evaluate_all_slot_audits,
+    load_manuscript_slot_receipts, manuscript_slug_from_slot_receipt_path,
+    rekey_slot_receipts_file, resolve_slot_id,
+};
+pub use slot_audit_run::{
+    ManualSlotRecordInput, SlotAuditExecOptions, SlotFidelityRunResult, SlotProofRunResult,
+    compose_slot_fidelity_prompt, compose_slot_proof_prompt, record_slot_fidelity,
+    record_slot_proof_audit, run_slot_fidelity_with_driver, run_slot_proof_audit_with_driver,
+};
+pub use slots::{
+    SlotEditRequest, rewrite_slot_outer_wrapper_in_file, splice_backing_proofs_into_slot,
+    update_prose_block_in_file, update_slot_block_in_file,
+};
+#[cfg(test)]
+pub use sync::create_manuscript;
 pub use sync::{
     CardSlotInspection, CardSyncAction, CardSyncState, ManuscriptInspection,
-    ParsedManuscriptSource, create_manuscript, inspect_manuscript, parse_fenced_manuscript,
-    sync_manuscript_files, update_prose_block_in_file,
+    ParsedManuscriptSource, inspect_manuscript, parse_fenced_manuscript, sync_manuscript_files,
 };
 
 use crate::drivers::{
-    DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options, load_drivers,
+    DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options_streaming, load_drivers,
 };
 use crate::merkle::sha256_bytes;
 use crate::model::EffortLevel;
@@ -364,6 +396,16 @@ pub fn save_manuscript_receipt(
     Ok(p)
 }
 
+pub struct VerifyManuscriptOptions<'a> {
+    pub driver_name: &'a str,
+    pub model_override: Option<&'a str>,
+    pub effort: EffortLevel,
+    pub skip_prechecks: bool,
+    pub evidence_lock: Option<&'a tokio::sync::Mutex<()>>,
+    pub log_tx: Option<&'a tokio::sync::broadcast::Sender<String>>,
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
 /// Run deterministic pre-checks and (if clear or skipped) the standalone whole-manuscript seam referee,
 /// saving a content-hashed receipt under `.evidence/_manuscripts/<thread>/<slug>-<hash8>.json`.
 pub async fn verify_manuscript(
@@ -379,44 +421,52 @@ pub async fn verify_manuscript(
     ManuscriptVerifyReceipt,
     Option<DriverInvocation>,
 )> {
-    verify_manuscript_with_lock(
+    verify_manuscript_with_options(
         ws,
         thread_slug,
         rel_path,
-        driver_name,
-        model_override,
-        effort,
-        skip_prechecks,
-        None,
+        VerifyManuscriptOptions {
+            driver_name,
+            model_override,
+            effort,
+            skip_prechecks,
+            evidence_lock: None,
+            log_tx: None,
+            cancel_rx: None,
+        },
     )
     .await
 }
 
-/// Like `verify_manuscript`, acquiring `evidence_lock` ONLY around `save_manuscript_receipt`
-/// so long LLM manuscript audits never block concurrent `.evidence/` writers.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal lock-aware wrapper around verify_manuscript"
-)]
-pub async fn verify_manuscript_with_lock(
+/// Like `verify_manuscript`, acquiring `evidence_lock` ONLY around `save_manuscript_receipt`,
+/// streaming live driver lines into `log_tx`, and honoring `cancel_rx` immediately.
+pub async fn verify_manuscript_with_options(
     ws: &Workspace,
     thread_slug: &str,
     rel_path: &str,
-    driver_name: &str,
-    model_override: Option<&str>,
-    effort: EffortLevel,
-    skip_prechecks: bool,
-    evidence_lock: Option<&tokio::sync::Mutex<()>>,
+    opts: VerifyManuscriptOptions<'_>,
 ) -> Result<(
     ManuscriptPrecheckReport,
     ManuscriptVerifyReceipt,
     Option<DriverInvocation>,
 )> {
+    let VerifyManuscriptOptions {
+        driver_name,
+        model_override,
+        effort,
+        skip_prechecks,
+        evidence_lock,
+        log_tx,
+        cancel_rx,
+    } = opts;
     if crate::drivers::is_cook_worker_env() {
         bail!(
             "refusing to run `autocrank manuscript verify` inside an automated cook/swarm worker (`{}=1`): workers must not invoke nested manuscript referees or write `.evidence/`",
             crate::drivers::COOK_WORKER_ENV
         );
+    }
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        bail!("manuscript seam audit cancelled");
     }
     let (td_opt, abs) = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE {
         (None, safe_join(&ws.root, rel_path)?)
@@ -433,7 +483,24 @@ pub async fn verify_manuscript_with_lock(
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("failed reading manuscript {}", abs.display()))?;
     let file_hash = sha256_bytes(raw.as_bytes());
-    let pre = run_manuscript_prechecks_for_path(&raw, rel_path, Some(ws), td_opt);
+    let ms_insp = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE {
+        rel_path
+            .strip_prefix("manuscripts/")
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|slug| {
+                let ws_eval = crate::merkle::evaluate_workspace(ws);
+                inspect_manuscript(ws, &ws_eval, slug).ok()
+            })
+    } else {
+        None
+    };
+    let pre = run_manuscript_prechecks_with_inspection(
+        &raw,
+        rel_path,
+        Some(ws),
+        td_opt,
+        ms_insp.as_ref(),
+    );
 
     if !skip_prechecks && pre.has_blockers() {
         let must_fix: Vec<String> = pre
@@ -487,7 +554,14 @@ pub async fn verify_manuscript_with_lock(
     };
     let inv = tokio::time::timeout(
         std::time::Duration::from_secs(900),
-        invoke_driver_with_options(cfg, &prompt, &ws.root, &invoke_opts),
+        invoke_driver_with_options_streaming(
+            cfg,
+            &prompt,
+            &ws.root,
+            &invoke_opts,
+            log_tx,
+            cancel_rx,
+        ),
     )
     .await
     .map_err(|_| anyhow!("manuscript referee `{driver_name}` timed out after 900s"))??;
@@ -1261,12 +1335,16 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
             mode: CardRenderMode::Full,
             env: CardEnvKind::Auto,
             slot: None,
+            display_title: None,
+            backing: Vec::new(),
         });
         manifest.sections[0].items.push(PaperItem::Card {
             card: "t1/main-thm".into(),
             mode: CardRenderMode::Statement,
             env: CardEnvKind::Theorem,
             slot: None,
+            display_title: None,
+            backing: Vec::new(),
         });
         manifest.sections.push(PaperSection {
             id: "sec-app".into(),
@@ -1277,6 +1355,8 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
                 mode: CardRenderMode::Proof,
                 env: CardEnvKind::Theorem,
                 slot: None,
+                display_title: None,
+                backing: Vec::new(),
             }],
             subsections: Vec::new(),
         });

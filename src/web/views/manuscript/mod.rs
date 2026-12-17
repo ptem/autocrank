@@ -1,18 +1,20 @@
 mod dialogs;
 mod editor;
 mod rails;
+mod slab_editor;
 mod tex;
 
 use crate::drivers::DriversFile;
 use crate::manuscript::{
     CardSlotInspection, ManuscriptPrecheckReport, ManuscriptVerifyReceipt, ProseStashFile,
-    WORKSPACE_MANUSCRIPT_NAMESPACE, inspect_manuscript, list_manuscripts,
-    load_global_manuscript_format, load_manuscript_receipt, load_prose_stash,
-    resolve_manuscript_format, run_manuscript_prechecks_for_path,
+    WORKSPACE_MANUSCRIPT_NAMESPACE, evaluate_all_slot_audits, inspect_manuscript, list_manuscripts,
+    load_global_manuscript_format, load_manuscript_receipt, load_manuscript_slot_receipts,
+    load_prose_stash, resolve_manuscript_format, run_manuscript_prechecks_with_inspection,
 };
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
 use crate::web::state::{PageChrome, json_for_script};
+use crate::web::views::referee_report::render_referee_report_modal_shell;
 use crate::web::views::shell::page_shell;
 use crate::workspace::{ThreadData, Workspace};
 use serde::Serialize;
@@ -57,8 +59,16 @@ pub fn build_manuscript_partial(
     let insp = inspect_manuscript(ws, ws_eval, slug)?;
     let stash = load_prose_stash(&ws.root, slug)?;
     let rel_path = insp.manifest.rel_source_path(slug);
-    let pre = run_manuscript_prechecks_for_path(&insp.source_raw, &rel_path, Some(ws), None);
+    let pre = run_manuscript_prechecks_with_inspection(
+        &insp.source_raw,
+        &rel_path,
+        Some(ws),
+        None,
+        Some(&insp),
+    );
     let receipt = load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
+    let slot_receipts = load_manuscript_slot_receipts(&ws.root, slug);
+    let slot_evals = evaluate_all_slot_audits(ws, ws_eval, &insp, &slot_receipts);
     let eff = crate::settings::load_effective_settings(ws);
     let default_ref = eff
         .default_referee_driver
@@ -69,12 +79,16 @@ pub fn build_manuscript_partial(
     let left_html = rails::render_left_rail_inner(ws, ws_eval, &insp, &stash, mode);
     let center_html = editor::render_center_inner(
         &insp,
-        &summaries,
-        &pre,
-        issue_count,
-        mode,
-        opts.msg,
-        opts.err,
+        editor::CenterRenderCtx {
+            summaries: &summaries,
+            pre: &pre,
+            slot_evals: &slot_evals,
+            has_drivers: !drivers.drivers.is_empty(),
+            issue_count,
+            mode,
+            msg: opts.msg,
+            err: opts.err,
+        },
     );
     let right_html = rails::render_right_rail_inner(
         &insp,
@@ -83,6 +97,7 @@ pub fn build_manuscript_partial(
             receipt: receipt.as_ref(),
             drivers,
             default_referee: default_ref,
+            default_effort: eff.default_referee_effort,
             active_job: opts.active_job,
             mode,
             csrf_token,
@@ -131,10 +146,17 @@ pub fn render_manuscript_page(
     };
     let stash: ProseStashFile = load_prose_stash(&ws.root, slug).unwrap_or_default();
     let rel_path = insp.manifest.rel_source_path(slug);
-    let pre: ManuscriptPrecheckReport =
-        run_manuscript_prechecks_for_path(&insp.source_raw, &rel_path, Some(ws), None);
+    let pre: ManuscriptPrecheckReport = run_manuscript_prechecks_with_inspection(
+        &insp.source_raw,
+        &rel_path,
+        Some(ws),
+        None,
+        Some(&insp),
+    );
     let receipt: Option<ManuscriptVerifyReceipt> =
         load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
+    let slot_receipts = load_manuscript_slot_receipts(&ws.root, slug);
+    let slot_evals = evaluate_all_slot_audits(ws, ws_eval, &insp, &slot_receipts);
     let eff = crate::settings::load_effective_settings(ws);
     let default_ref = eff
         .default_referee_driver
@@ -145,12 +167,16 @@ pub fn render_manuscript_page(
     let left_html = rails::render_left_rail_inner(ws, ws_eval, &insp, &stash, mode);
     let center_html = editor::render_center_inner(
         &insp,
-        &summaries,
-        &pre,
-        issue_count,
-        mode,
-        opts.msg,
-        opts.err,
+        editor::CenterRenderCtx {
+            summaries: &summaries,
+            pre: &pre,
+            slot_evals: &slot_evals,
+            has_drivers: !drivers.drivers.is_empty(),
+            issue_count,
+            mode,
+            msg: opts.msg,
+            err: opts.err,
+        },
     );
     let right_html = rails::render_right_rail_inner(
         &insp,
@@ -159,6 +185,7 @@ pub fn render_manuscript_page(
             receipt: receipt.as_ref(),
             drivers,
             default_referee: default_ref,
+            default_effort: eff.default_referee_effort,
             active_job: opts.active_job,
             mode,
             csrf_token,
@@ -169,12 +196,18 @@ pub fn render_manuscript_page(
     let inherited_fmt =
         resolve_manuscript_format(&global_fmt, ws.config.manuscript_format.as_ref(), None);
     let dialogs_html = dialogs::render_manuscript_dialogs(
+        ws,
         mode,
         csrf_token,
         Some(slug),
         insp.manifest.format.as_ref(),
         Some(&inherited_fmt),
     );
+    let report_modal_html = if mode.is_static_export() {
+        String::new()
+    } else {
+        render_referee_report_modal_shell("ms-ref-report")
+    };
 
     let boot_cfg = json_for_script(&serde_json::json!({
         "slug": insp.slug,
@@ -194,10 +227,14 @@ pub fn render_manuscript_page(
   <aside class="right-rail ms-right-rail" id="ms-right" aria-label="Publication gates">{right_html}</aside>
 </div>
 {dialogs_html}
+{report_modal_html}
 <script type="application/json" id="autocrank-manuscript-config">{boot_cfg}</script>
+<script src="/assets/js/referee-modal.js" defer></script>
 <script src="/assets/js/manuscript-dnd.js" defer></script>
 <script src="/assets/js/manuscript-tex.js" defer></script>
-<script src="/assets/js/manuscript.js" defer></script>"##,
+<script src="/assets/js/manuscript.js" defer></script>
+<script src="/assets/js/manuscript-slots.js" defer></script>
+<script src="/assets/js/manuscript-audit.js" defer></script>"##,
         slug_esc = escape_html(slug),
     );
 
@@ -229,6 +266,14 @@ fn render_empty_manuscript_page(
         r#"<p class="muted">No manuscripts have been created in this workspace yet.</p>"#
             .to_string()
     } else {
+        let mut thread_opts = String::from(r#"<option value="">None (empty draft)</option>"#);
+        for (ts, td) in &ws.threads {
+            thread_opts.push_str(&format!(
+                r#"<option value="{ts_esc}">{ts_esc} &mdash; {title_esc}</option>"#,
+                ts_esc = escape_html(ts),
+                title_esc = escape_html(&td.config.title),
+            ));
+        }
         format!(
             r##"<form method="post" action="/manuscript/new" class="form-stack ms-empty-form" data-no-dirty="1">
   <input type="hidden" name="csrf" value="{csrf}" />
@@ -241,12 +286,28 @@ fn render_empty_manuscript_page(
   <label>Authors (comma-separated, optional)
     <input type="text" name="authors" placeholder="A. Author, B. Collaborator" />
   </label>
-  <label>Engine
-    <select name="engine">
-      <option value="tex" selected>LaTeX (paper.tex)</option>
-      <option value="typst">Typst (paper.typ)</option>
-    </select>
-  </label>
+  <div class="ms-fmt-grid">
+    <label>Starting preset
+      <select name="preset">
+        <option value="paper" selected>Paper (amsart &middot; abstract)</option>
+        <option value="notes">Notes (article &middot; no abstract)</option>
+      </select>
+    </label>
+    <label>Engine
+      <select name="engine">
+        <option value="tex" selected>LaTeX (paper.tex)</option>
+        <option value="typst">Typst (paper.typ)</option>
+      </select>
+    </label>
+  </div>
+  <div class="ms-fmt-grid">
+    <label>Seed from thread (optional)
+      <select name="seed_thread">{thread_opts}</select>
+    </label>
+    <label>Or seed cone of card (optional)
+      <input type="text" name="seed_for" class="mono" placeholder="thread/card-slug" />
+    </label>
+  </div>
   <div><button type="submit" class="btn primary">Create first manuscript</button></div>
 </form>"##
         )

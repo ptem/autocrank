@@ -847,6 +847,7 @@ async fn invoke_anthropic_endpoint(
 
 /// Invoke a configured driver with role-aware options (effort, model override, locked-down referee flags,
 /// usage capture, and subscription billing warnings).
+#[cfg(test)]
 pub async fn invoke_driver_with_options(
     driver: &DriverConfig,
     prompt: &str,

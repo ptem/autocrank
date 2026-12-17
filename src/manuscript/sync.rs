@@ -1,22 +1,24 @@
 use super::bib::export_manuscript_bib;
 use super::format::{
     CollectedMacros, MacroConflict, collect_manuscript_macros, render_preamble_block,
-    resolve_effective_manuscript_format,
+    resolve_effective_manuscript_format, uses_ams_document_class,
 };
 use super::model::{
-    CardRenderMode, ManuscriptEngine, PaperItem, PaperManifest, PaperSection,
+    CardEnvKind, CardRenderMode, ManuscriptEngine, PaperItem, PaperManifest,
     ResolvedManuscriptFormat, ThmNumbering, load_paper_manifest, manuscript_dir,
-    save_paper_manifest, validate_manuscript_slug,
+    save_paper_manifest,
 };
 use super::render::{
-    DiffHunk, build_structured_hunks, escape_tex_title_preserving_math, render_card_block,
-    sanitize_fence_lines, short_sha12,
+    CardRenderOpts, DiffHunk, build_structured_hunks, escape_tex_title_preserving_math,
+    render_card_block_with_opts, sanitize_fence_lines, short_sha12,
 };
+use super::render_md::RenderLinkContext;
+use super::slots::extract_slot_inner_parts;
 use crate::library::parse_source_ref;
 use crate::merkle::{WorkspaceEvaluation, sha256_bytes};
 use crate::model::CardKind;
 use crate::workspace::{Workspace, atomic_write_bytes};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -57,16 +59,25 @@ pub struct CardSlotInspection {
     pub slot: String,
     pub card_ref: String,
     pub mode: CardRenderMode,
+    pub env: CardEnvKind,
     pub env_label: String,
     pub kind_code: String,
     pub display_number: String,
     pub title: String,
+    pub display_title: Option<String>,
+    pub effective_title: String,
+    pub backing: Vec<String>,
     pub state: CardSyncState,
     pub diff_scope: String,
     pub paper_hash: String,
     pub upstream_hash: String,
+    pub current_statement_tex: String,
+    pub current_proof_tex: String,
     pub fresh_statement_tex: String,
     pub fresh_proof_tex: String,
+    pub current_body_raw: String,
+    pub raw_wrapper_fallback: bool,
+    pub unplaced_wikilinks: Vec<String>,
     pub hunks: Vec<DiffHunk>,
 }
 
@@ -85,7 +96,9 @@ pub struct ManuscriptInspection {
     pub out_of_order_deps: BTreeMap<String, Vec<String>>,
     pub missing_dep_pool: BTreeSet<String>,
     pub unverified_placed: Vec<String>,
+    pub unverified_backing: Vec<(String, String)>,
     pub flagged_source_placed: Vec<(String, String)>,
+    pub unplaced_wikilinks: Vec<(String, String)>,
     pub has_pdf: bool,
     pub pdf_is_stale: bool,
 }
@@ -120,7 +133,7 @@ pub enum CardSyncAction {
     KeepLocalOverride(String),
 }
 
-fn parse_kv_tokens(rest: &str) -> (String, BTreeMap<String, String>) {
+pub(super) fn parse_kv_tokens(rest: &str) -> (String, BTreeMap<String, String>) {
     let mut parts = rest.split_whitespace();
     let first = parts.next().unwrap_or("").to_string();
     let mut map = BTreeMap::new();
@@ -155,6 +168,7 @@ pub fn parse_fenced_manuscript(raw: &str, engine: ManuscriptEngine) -> ParsedMan
 
     let mut active: Option<ActiveFence> = None;
     let mut in_body = engine == ManuscriptEngine::Typst;
+    let mut in_abstract_container = false;
 
     for (idx, line) in raw.replace("\r\n", "\n").lines().enumerate() {
         let lno = idx + 1;
@@ -169,6 +183,14 @@ pub fn parse_fenced_manuscript(raw: &str, engine: ManuscriptEngine) -> ParsedMan
                 if let Some(ActiveFence::Preamble(lines)) = active.take() {
                     out.preamble = Some(lines.join("\n"));
                 }
+                continue;
+            }
+            if rest == "abstract-begin" {
+                in_abstract_container = true;
+                continue;
+            }
+            if rest == "abstract-end" {
+                in_abstract_container = false;
                 continue;
             }
             if let Some(prose_rest) = rest.strip_prefix("prose ") {
@@ -262,7 +284,10 @@ pub fn parse_fenced_manuscript(raw: &str, engine: ManuscriptEngine) -> ParsedMan
                         continue;
                     }
                 }
-                if in_body && !trimmed.is_empty() && !is_generated_structural_line(trimmed, engine)
+                if in_body
+                    && !in_abstract_container
+                    && !trimmed.is_empty()
+                    && !is_generated_structural_line(trimmed, engine)
                 {
                     out.unmanaged_extra.push(line.to_string());
                 }
@@ -316,9 +341,12 @@ pub fn inspect_manuscript(
     let source_sha256 = sha256_bytes(source_raw.as_bytes());
     let parsed = parse_fenced_manuscript(&source_raw, manifest.engine);
 
+    let link_ctx = RenderLinkContext::build(ws, &manifest);
     let mut slots: BTreeMap<String, CardSlotInspection> = BTreeMap::new();
     let mut placed_order: Vec<String> = Vec::new();
     let mut placed_pos: BTreeMap<String, usize> = BTreeMap::new();
+    let mut proof_pos: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_unplaced_wikilinks: Vec<(String, String)> = Vec::new();
 
     let metas = manifest.heading_metas();
     let mut global_seq = 0usize;
@@ -345,6 +373,8 @@ pub fn inspect_manuscript(
                 mode,
                 env,
                 slot,
+                display_title,
+                backing,
             } = item
             else {
                 continue;
@@ -364,6 +394,15 @@ pub fn inspect_manuscript(
             let pos = placed_order.len();
             placed_order.push(card.clone());
             placed_pos.entry(card.clone()).or_insert(pos);
+            if matches!(
+                mode,
+                CardRenderMode::Full
+                    | CardRenderMode::Proof
+                    | CardRenderMode::Sketch
+                    | CardRenderMode::Appendix
+            ) {
+                proof_pos.insert(card.clone(), pos);
+            }
 
             let resolved_card = card.split_once('/').and_then(|(th, cid)| {
                 ws.threads
@@ -378,16 +417,25 @@ pub fn inspect_manuscript(
                         slot: slot_id,
                         card_ref: card.clone(),
                         mode: *mode,
+                        env: *env,
                         env_label: "Missing".to_string(),
                         kind_code: "MISS".to_string(),
                         display_number: disp_num,
                         title: format!("Missing card `{card}`"),
+                        display_title: display_title.clone(),
+                        effective_title: format!("Missing card `{card}`"),
+                        backing: backing.clone(),
                         state: CardSyncState::MissingCard,
                         diff_scope: String::new(),
                         paper_hash: String::new(),
                         upstream_hash: String::new(),
+                        current_statement_tex: String::new(),
+                        current_proof_tex: String::new(),
                         fresh_statement_tex: String::new(),
                         fresh_proof_tex: String::new(),
+                        current_body_raw: String::new(),
+                        raw_wrapper_fallback: false,
+                        unplaced_wikilinks: Vec::new(),
                         hunks: Vec::new(),
                     },
                 );
@@ -396,7 +444,22 @@ pub fn inspect_manuscript(
 
             let (_, env_label, kind_code) =
                 env.resolve(claim.frontmatter.kind, &claim.frontmatter.title);
-            let rendered = render_card_block(td, card_slug, claim, *mode, *env, manifest.engine);
+            let rendered = render_card_block_with_opts(
+                td,
+                card_slug,
+                claim,
+                CardRenderOpts {
+                    mode: *mode,
+                    env: *env,
+                    display_title: display_title.as_deref(),
+                    backing,
+                    engine: manifest.engine,
+                    link_ctx: Some(&link_ctx),
+                },
+            );
+            for uw in &rendered.unplaced_wikilinks {
+                all_unplaced_wikilinks.push((slot_id.clone(), uw.clone()));
+            }
             let fresh_sha12 = short_sha12(&rendered.body);
             let merkle12 = ws_eval
                 .card(&td.slug, card_slug)
@@ -431,6 +494,18 @@ pub fn inspect_manuscript(
                     }
                 };
 
+            let (current_statement_tex, current_proof_tex, raw_wrapper_fallback) =
+                if current_body.trim().is_empty() {
+                    (
+                        rendered.statement_tex.clone(),
+                        rendered.proof_tex.clone(),
+                        false,
+                    )
+                } else {
+                    let ext = extract_slot_inner_parts(&current_body, *mode, manifest.engine);
+                    (ext.statement, ext.proof, ext.raw_wrapper_fallback)
+                };
+
             let (diff_scope, hunks) = if matches!(
                 state,
                 CardSyncState::CleanUpdate
@@ -442,90 +517,50 @@ pub fn inspect_manuscript(
                 (String::new(), Vec::new())
             };
 
+            let effective_title = match display_title.as_deref() {
+                Some(t) => t.trim().to_string(),
+                None => claim.frontmatter.title.clone(),
+            };
+
             slots.insert(
                 slot_id.clone(),
                 CardSlotInspection {
                     slot: slot_id,
                     card_ref: card.clone(),
                     mode: *mode,
+                    env: *env,
                     env_label: env_label.to_string(),
                     kind_code: kind_code.to_string(),
                     display_number: disp_num,
                     title: claim.frontmatter.title.clone(),
+                    display_title: display_title.clone(),
+                    effective_title,
+                    backing: backing.clone(),
                     state,
                     diff_scope,
                     paper_hash,
                     upstream_hash,
+                    current_statement_tex,
+                    current_proof_tex,
                     fresh_statement_tex: rendered.statement_tex,
                     fresh_proof_tex: rendered.proof_tex,
+                    current_body_raw: current_body,
+                    raw_wrapper_fallback,
+                    unplaced_wikilinks: rendered.unplaced_wikilinks,
                     hunks,
                 },
             );
         }
     }
 
-    // Dependency, unverified-card, and flagged-source diagnostics across placed cards.
-    let mut missing_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut out_of_order_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut missing_dep_pool: BTreeSet<String> = BTreeSet::new();
-    let mut unverified_placed: Vec<String> = Vec::new();
-    let mut flagged_source_placed: Vec<(String, String)> = Vec::new();
-    let mut seen_checked: BTreeSet<String> = BTreeSet::new();
-
-    for (pos, card_ref) in placed_order.iter().enumerate() {
-        if !seen_checked.insert(card_ref.clone()) {
-            continue;
-        }
-        let Some((th, cid)) = card_ref.split_once('/') else {
-            continue;
-        };
-        let Some(td) = ws.threads.get(th) else {
-            continue;
-        };
-        let Some(claim) = td.claims.get(cid) else {
-            continue;
-        };
-
-        if claim.frontmatter.kind == CardKind::Claim
-            && let Some(ev) = ws_eval.card(th, cid)
-            && !ev.is_clean_green
-        {
-            unverified_placed.push(card_ref.clone());
-        }
-
-        for raw_src in &claim.frontmatter.sources {
-            let (sid, _) = parse_source_ref(raw_src);
-            if let Some(lib_src) = ws.library.index.sources.get(sid)
-                && !lib_src.scan_flags.is_empty()
-            {
-                flagged_source_placed.push((card_ref.clone(), sid.to_string()));
-            }
-        }
-
-        for dep in &claim.frontmatter.deps {
-            let dep_ref = if dep.contains('/') {
-                dep.clone()
-            } else {
-                format!("{th}/{dep}")
-            };
-            match placed_pos.get(&dep_ref) {
-                None => {
-                    missing_deps
-                        .entry(card_ref.clone())
-                        .or_default()
-                        .push(dep_ref.clone());
-                    missing_dep_pool.insert(dep_ref);
-                }
-                Some(&dep_pos) if dep_pos > pos => {
-                    out_of_order_deps
-                        .entry(card_ref.clone())
-                        .or_default()
-                        .push(dep_ref);
-                }
-                _ => {}
-            }
-        }
-    }
+    let diag = analyze_manuscript_dependencies(
+        ws,
+        ws_eval,
+        &manifest,
+        &placed_order,
+        &placed_pos,
+        &proof_pos,
+    );
 
     let pdf_path = dir.join("paper.pdf");
     let has_pdf = pdf_path.is_file();
@@ -546,14 +581,132 @@ pub fn inspect_manuscript(
         manifest_sha256,
         parsed,
         slots,
-        missing_deps,
-        out_of_order_deps,
-        missing_dep_pool,
-        unverified_placed,
-        flagged_source_placed,
+        missing_deps: diag.missing_deps,
+        out_of_order_deps: diag.out_of_order_deps,
+        missing_dep_pool: diag.missing_dep_pool,
+        unverified_placed: diag.unverified_placed,
+        unverified_backing: diag.unverified_backing,
+        flagged_source_placed: diag.flagged_source_placed,
+        unplaced_wikilinks: all_unplaced_wikilinks,
         has_pdf,
         pdf_is_stale,
     })
+}
+
+#[derive(Default)]
+struct ManuscriptDepDiagnostics {
+    missing_deps: BTreeMap<String, Vec<String>>,
+    out_of_order_deps: BTreeMap<String, Vec<String>>,
+    missing_dep_pool: BTreeSet<String>,
+    unverified_placed: Vec<String>,
+    unverified_backing: Vec<(String, String)>,
+    flagged_source_placed: Vec<(String, String)>,
+}
+
+fn analyze_manuscript_dependencies(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    manifest: &PaperManifest,
+    placed_order: &[String],
+    placed_pos: &BTreeMap<String, usize>,
+    proof_pos: &BTreeMap<String, usize>,
+) -> ManuscriptDepDiagnostics {
+    let card_backing = manifest.card_backing_map();
+    let mut diag = ManuscriptDepDiagnostics::default();
+    let mut seen_checked: BTreeSet<String> = BTreeSet::new();
+
+    for (pos, card_ref) in placed_order.iter().enumerate() {
+        if !seen_checked.insert(card_ref.clone()) {
+            continue;
+        }
+        let Some((th, cid)) = card_ref.split_once('/') else {
+            continue;
+        };
+        let Some(td) = ws.threads.get(th) else {
+            continue;
+        };
+        let Some(claim) = td.claims.get(cid) else {
+            continue;
+        };
+
+        if claim.frontmatter.kind == CardKind::Claim
+            && let Some(ev) = ws_eval.card(th, cid)
+            && !ev.is_clean_green
+        {
+            diag.unverified_placed.push(card_ref.clone());
+        }
+
+        for raw_src in &claim.frontmatter.sources {
+            let (sid, _) = parse_source_ref(raw_src);
+            if let Some(lib_src) = ws.library.index.sources.get(sid)
+                && !lib_src.scan_flags.is_empty()
+            {
+                diag.flagged_source_placed
+                    .push((card_ref.clone(), sid.to_string()));
+            }
+        }
+
+        let backing_for_card: BTreeSet<&str> = card_backing
+            .get(card_ref)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        for bref in &backing_for_card {
+            if let Some((bt, bc)) = bref.split_once('/')
+                && let Some(bcard) = ws.card(bt, bc)
+            {
+                if bcard.frontmatter.kind == CardKind::Claim
+                    && let Some(bev) = ws_eval.card(bt, bc)
+                    && !bev.is_clean_green
+                {
+                    diag.unverified_backing
+                        .push((card_ref.clone(), (*bref).to_string()));
+                }
+                for raw_src in &bcard.frontmatter.sources {
+                    let (sid, _) = parse_source_ref(raw_src);
+                    if let Some(lib_src) = ws.library.index.sources.get(sid)
+                        && !lib_src.scan_flags.is_empty()
+                    {
+                        diag.flagged_source_placed
+                            .push(((*bref).to_string(), sid.to_string()));
+                    }
+                }
+            }
+        }
+
+        let effective_proof_pos = proof_pos.get(card_ref).copied().unwrap_or(pos);
+        for dep in &claim.frontmatter.deps {
+            let dep_ref = if dep.contains('/') {
+                dep.clone()
+            } else {
+                format!("{th}/{dep}")
+            };
+            if backing_for_card.contains(dep_ref.as_str()) {
+                continue;
+            }
+            let dep_is_def = dep_ref
+                .split_once('/')
+                .and_then(|(dt, dc)| ws.card(dt, dc))
+                .is_some_and(|d| d.frontmatter.kind == CardKind::Definition);
+            let check_pos = if dep_is_def { pos } else { effective_proof_pos };
+            match placed_pos.get(&dep_ref) {
+                None => {
+                    diag.missing_deps
+                        .entry(card_ref.clone())
+                        .or_default()
+                        .push(dep_ref.clone());
+                    diag.missing_dep_pool.insert(dep_ref);
+                }
+                Some(&dep_pos) if dep_pos > check_pos => {
+                    diag.out_of_order_deps
+                        .entry(card_ref.clone())
+                        .or_default()
+                        .push(dep_ref);
+                }
+                _ => {}
+            }
+        }
+    }
+    diag
 }
 
 /// Rewrite `paper.tex` (or `paper.typ`) deterministically from `manifest`, preserving prose blocks,
@@ -571,6 +724,7 @@ pub fn render_manuscript_source(
     let parsed = parse_fenced_manuscript(existing_raw, engine);
     let fmt = resolve_effective_manuscript_format(&ws.config, manifest.format.as_ref());
     let macros = collect_manuscript_macros(ws, manifest);
+    let link_ctx = RenderLinkContext::build(ws, manifest);
     let preamble = render_preamble_block(manifest, &fmt, &macros);
 
     let mut out = String::new();
@@ -578,8 +732,54 @@ pub fn render_manuscript_source(
     out.push_str(&preamble);
     out.push_str(&format!("\n{pfx} autocrank:preamble-end\n\n"));
 
+    let emit_abstract = |dst: &mut String, abs_id: &str| {
+        let text = prose_overrides
+            .get(abs_id)
+            .map(String::as_str)
+            .or_else(|| parsed.prose_blocks.get(abs_id).map(|b| b.text.as_str()))
+            .unwrap_or("");
+        let clean = sanitize_fence_lines(text, engine);
+        dst.push_str(&format!("{pfx} autocrank:abstract-begin\n"));
+        match engine {
+            ManuscriptEngine::Tex => {
+                dst.push_str("\\begin{abstract}\n");
+                dst.push_str(&format!("{pfx} autocrank:prose {abs_id}\n"));
+                if !clean.is_empty() {
+                    dst.push_str(&clean);
+                    dst.push('\n');
+                }
+                dst.push_str(&format!("{pfx} autocrank:end-prose {abs_id}\n"));
+                dst.push_str("\\end{abstract}\n");
+            }
+            ManuscriptEngine::Typst => {
+                dst.push_str("#block(inset: 10pt)[\n*Abstract.*\n");
+                dst.push_str(&format!("{pfx} autocrank:prose {abs_id}\n"));
+                if !clean.is_empty() {
+                    dst.push_str(&clean);
+                    dst.push('\n');
+                }
+                dst.push_str(&format!("{pfx} autocrank:end-prose {abs_id}\n"));
+                dst.push_str("]\n");
+            }
+        }
+        dst.push_str(&format!("{pfx} autocrank:abstract-end\n\n"));
+    };
+
     if engine == ManuscriptEngine::Tex {
-        out.push_str("\\begin{document}\n\\maketitle\n\n");
+        out.push_str("\\begin{document}\n");
+        if let Some(ref abs_id) = manifest.abstract_prose
+            && uses_ams_document_class(&fmt)
+        {
+            emit_abstract(&mut out, abs_id);
+        }
+        out.push_str("\\maketitle\n\n");
+        if let Some(ref abs_id) = manifest.abstract_prose
+            && !uses_ams_document_class(&fmt)
+        {
+            emit_abstract(&mut out, abs_id);
+        }
+    } else if let Some(ref abs_id) = manifest.abstract_prose {
+        emit_abstract(&mut out, abs_id);
     }
 
     let emit_item = |item: &PaperItem, dst: &mut String| match item {
@@ -602,6 +802,8 @@ pub fn render_manuscript_source(
             mode,
             env,
             slot,
+            display_title,
+            backing,
         } => {
             let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
             let resolved = card.split_once('/').and_then(|(th, cid)| {
@@ -611,7 +813,19 @@ pub fn render_manuscript_source(
             });
             let (fresh_body, fresh_sha12, merkle12) = match resolved {
                 Some((td, card_slug, claim)) => {
-                    let r = render_card_block(td, card_slug, claim, *mode, *env, engine);
+                    let r = render_card_block_with_opts(
+                        td,
+                        card_slug,
+                        claim,
+                        CardRenderOpts {
+                            mode: *mode,
+                            env: *env,
+                            display_title: display_title.as_deref(),
+                            backing,
+                            engine,
+                            link_ctx: Some(&link_ctx),
+                        },
+                    );
                     let fsha = short_sha12(&r.body);
                     let m12 = ws_eval
                         .card(&td.slug, card_slug)
@@ -740,81 +954,9 @@ pub fn sync_manuscript_files(
     Ok(src_path)
 }
 
-/// Update a single prose block inside `paper.tex` (or `.typ`) surgically without altering any
-/// surrounding prose, unmanaged TeX, or card blocks.
-pub fn update_prose_block_in_file(
-    ws: &Workspace,
-    ws_eval: &WorkspaceEvaluation,
-    slug: &str,
-    prose_id: &str,
-    new_text: &str,
-    expected_source_sha256: Option<&str>,
-) -> Result<String> {
-    let manifest = load_paper_manifest(&ws.root, slug)?;
-    let dir = manuscript_dir(&ws.root, slug)?;
-    let src_path = dir.join(manifest.engine.source_filename());
-    let raw = if src_path.is_file() {
-        fs::read_to_string(&src_path)?
-    } else {
-        String::new()
-    };
-    if let Some(exp) = expected_source_sha256
-        && !exp.is_empty()
-        && sha256_bytes(raw.as_bytes()) != exp
-    {
-        bail!("CONFLICT: manuscript changed on disk since you opened it; reload before saving");
-    }
-    let pfx = manifest.engine.comment_prefix();
-    let start_tag = format!("{pfx} autocrank:prose {prose_id}");
-    let end_tag = format!("{pfx} autocrank:end-prose {prose_id}");
-    let clean_text = sanitize_fence_lines(new_text, manifest.engine);
-
-    let normalized = raw.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.lines().collect();
-    let start_idx = lines.iter().position(|l| l.trim() == start_tag);
-    let end_idx = start_idx.and_then(|s| {
-        lines[s + 1..]
-            .iter()
-            .position(|l| l.trim() == end_tag)
-            .map(|rel| s + 1 + rel)
-    });
-
-    let updated = if let (Some(si), Some(ei)) = (start_idx, end_idx) {
-        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 8);
-        for l in &lines[..=si] {
-            out_lines.push((*l).to_string());
-        }
-        if !clean_text.is_empty() {
-            for l in clean_text.lines() {
-                out_lines.push(l.to_string());
-            }
-        }
-        for l in &lines[ei..] {
-            out_lines.push((*l).to_string());
-        }
-        let mut joined = out_lines.join("\n");
-        if !joined.ends_with('\n') {
-            joined.push('\n');
-        }
-        joined
-    } else {
-        let mut overrides = BTreeMap::new();
-        overrides.insert(prose_id.to_string(), clean_text);
-        render_manuscript_source(
-            ws,
-            ws_eval,
-            &manifest,
-            &raw,
-            &overrides,
-            &CardSyncAction::PreserveExisting,
-        )
-    };
-    atomic_write_bytes(&src_path, updated.as_bytes())?;
-    Ok(sha256_bytes(updated.as_bytes()))
-}
-
-/// Create a new workspace-level manuscript under `manuscripts/<slug>/` with an initial
-/// `Introduction` section, opening prose block, `paper.toml`, `paper.tex` (or `paper.typ`), and `references.bib`.
+/// Create a new workspace-level manuscript under `manuscripts/<slug>/` using the default Paper
+/// starting preset (`amsart` + abstract + Introduction section).
+#[cfg(test)]
 pub fn create_manuscript(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
@@ -823,44 +965,17 @@ pub fn create_manuscript(
     authors: Vec<String>,
     engine: ManuscriptEngine,
 ) -> Result<PathBuf> {
-    validate_manuscript_slug(slug)?;
-    let dir = manuscript_dir(&ws.root, slug)?;
-    if dir.join("paper.toml").exists() {
-        bail!("manuscript `{slug}` already exists");
-    }
-    let clean_title = title.trim();
-    if clean_title.is_empty() {
-        bail!("manuscript title cannot be empty");
-    }
-    fs::create_dir_all(&dir)?;
-    let manifest = PaperManifest {
-        title: clean_title.to_string(),
-        authors,
-        engine,
-        format: None,
-        sections: vec![PaperSection {
-            id: "sec-1".to_string(),
-            title: "Introduction".to_string(),
-            level: 1,
-            items: vec![PaperItem::Prose {
-                prose: "prose-intro".to_string(),
-                label: Some("Introduction".to_string()),
-            }],
-            subsections: Vec::new(),
-        }],
-    };
-    save_paper_manifest(&ws.root, slug, &manifest)?;
-    let mut prose_init = BTreeMap::new();
-    prose_init.insert(
-        "prose-intro".to_string(),
-        "State the main result and outline the structure of the paper here.".to_string(),
-    );
-    sync_manuscript_files(
+    super::seed::create_manuscript_with_options(
         ws,
         ws_eval,
-        slug,
-        &CardSyncAction::PreserveExisting,
-        &prose_init,
+        super::seed::CreateManuscriptOptions {
+            slug: slug.to_string(),
+            title: title.to_string(),
+            authors,
+            engine,
+            preset: super::model::ManuscriptStartPreset::Paper,
+            abstract_text: None,
+            seed: None,
+        },
     )
-    .map_err(|e| anyhow!("failed initializing manuscript `{slug}`: {e}"))
 }

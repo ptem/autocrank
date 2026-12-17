@@ -591,27 +591,6 @@
         sendStructure: sendStructure
       });
     }
-
-    // Stream live seam audit job if #job-live-log is present
-    var jobLog = document.getElementById("job-live-log");
-    if (jobLog && !jobLog._msStreamed && typeof EventSource === "function") {
-      jobLog._msStreamed = true;
-      ui.rightTab = "seam";
-      applyUiState();
-      var jid = jobLog.getAttribute("data-job-id");
-      if (jid) {
-        var es = new EventSource("/api/jobs/" + encodeURIComponent(jid) + "/stream");
-        window.__autocrankJobES = es;
-        es.onmessage = function (ev) {
-          jobLog.textContent += ev.data + "\n";
-          jobLog.scrollTop = jobLog.scrollHeight;
-        };
-        es.onerror = function () {
-          es.close();
-          if (window.__autocrankJobES === es) window.__autocrankJobES = null;
-        };
-      }
-    }
   }
 
   // Click delegation on shell
@@ -962,10 +941,23 @@
     }
   });
 
+  // Shared bridge for sibling manuscript modules (slots & audits).
+  window.autocrankManuscript = {
+    cfg: msCfg,
+    applyPartial: applyPartial,
+    sendStructure: sendStructure,
+    setRightTab: function (tab) { ui.rightTab = tab; applyUiState(); },
+    refreshPartial: function () {
+      if (typeof window.autocrankSoftRefreshManuscript === "function") {
+        window.autocrankSoftRefreshManuscript();
+      }
+    }
+  };
+
   // Soft-refresh hook invoked by nav.js when paper.tex / paper.toml / cards change externally on disk.
   window.autocrankSoftRefreshManuscript = function () {
     if (!document.getElementById("ms-shell") || !msCfg.slug || msCfg.staticExport) return false;
-    if (window.AUTOCRANK_DIRTY || ui.rawEditing || document.querySelector("#ms-shell .ms-prose-block.is-editing")) {
+    if (window.AUTOCRANK_DIRTY || ui.rawEditing || document.querySelector("#ms-shell .is-editing")) {
       return false;
     }
     fetch("/manuscript/" + encodeURIComponent(msCfg.slug) + "/partial", {

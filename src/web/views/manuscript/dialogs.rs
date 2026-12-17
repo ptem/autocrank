@@ -5,7 +5,10 @@ use crate::manuscript::{
 use crate::markdown::escape_html;
 use crate::web::state::AccessMode;
 
+use crate::workspace::Workspace;
+
 pub(super) fn render_manuscript_dialogs(
+    ws: &Workspace,
     mode: AccessMode,
     csrf_token: &str,
     slug: Option<&str>,
@@ -46,6 +49,14 @@ pub(super) fn render_manuscript_dialogs(
     );
 
     // 2. Create new manuscript modal (data-no-dirty="1" so cancelling never marks page dirty).
+    let mut thread_opts = String::from(r#"<option value="">None (empty draft)</option>"#);
+    for (ts, td) in &ws.threads {
+        thread_opts.push_str(&format!(
+            r#"<option value="{ts_esc}">{ts_esc} &mdash; {title_esc}</option>"#,
+            ts_esc = escape_html(ts),
+            title_esc = escape_html(&td.config.title),
+        ));
+    }
     out.push_str(&format!(
         r##"<dialog id="ms-new-dialog" class="confirm-dialog ms-modal-wide" aria-labelledby="ms-new-title">
   <h2 id="ms-new-title">New manuscript</h2>
@@ -60,12 +71,28 @@ pub(super) fn render_manuscript_dialogs(
     <label>Authors (comma-separated, optional)
       <input type="text" name="authors" placeholder="A. Author, B. Collaborator" />
     </label>
-    <label>Engine
-      <select name="engine">
-        <option value="tex" selected>LaTeX (paper.tex)</option>
-        <option value="typst">Typst (paper.typ)</option>
-      </select>
-    </label>
+    <div class="ms-fmt-grid">
+      <label>Starting preset
+        <select name="preset">
+          <option value="paper" selected>Paper (amsart &middot; abstract)</option>
+          <option value="notes">Notes (article &middot; no abstract)</option>
+        </select>
+      </label>
+      <label>Engine
+        <select name="engine">
+          <option value="tex" selected>LaTeX (paper.tex)</option>
+          <option value="typst">Typst (paper.typ)</option>
+        </select>
+      </label>
+    </div>
+    <div class="ms-fmt-grid">
+      <label>Seed from thread (optional)
+        <select name="seed_thread">{thread_opts}</select>
+      </label>
+      <label>Or seed cone of card (optional)
+        <input type="text" name="seed_for" class="mono" placeholder="thread/card-slug" />
+      </label>
+    </div>
     <div class="confirm-dialog-actions">
       <button type="button" class="btn" data-ms-close-dialog="ms-new-dialog">Cancel</button>
       <button type="submit" class="btn primary">Create manuscript</button>

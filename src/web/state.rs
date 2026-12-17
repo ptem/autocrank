@@ -559,6 +559,23 @@ pub(crate) fn append_job_line(state: &AppState, job_id: &str, line: String) {
     }
 }
 
+pub(crate) fn spawn_job_stream_pump(
+    state: Arc<AppState>,
+    job_id: String,
+) -> (broadcast::Sender<String>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = broadcast::channel::<String>(256);
+    let handle = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(line) => append_job_line(&state, &job_id, line),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    (tx, handle)
+}
+
 pub(crate) fn percent_encode_query(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

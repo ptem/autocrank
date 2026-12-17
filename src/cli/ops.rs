@@ -547,6 +547,27 @@ pub(crate) fn run_prompt_command(
     let (role, thread, claim) = resolve_prompt_args(role_flag, args)?;
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
+    let role_lower = role.trim().to_ascii_lowercase();
+    if matches!(
+        role_lower.as_str(),
+        "manuscript-fidelity" | "manuscript-proof"
+    ) {
+        if against.is_some() || against_excerpt {
+            bail!("`--against` and `--against-excerpt` are only supported with role `fidelity`");
+        }
+        let slot = claim.as_deref().ok_or_else(|| {
+            anyhow!("role `{role_lower}` requires both `<manuscript-slug>` and `<slot-id>`")
+        })?;
+        let ws_eval = evaluate_workspace(&ws);
+        let insp = crate::manuscript::inspect_manuscript(&ws, &ws_eval, &thread)?;
+        let (_, prompt, _) = if role_lower == "manuscript-fidelity" {
+            crate::manuscript::compose_slot_fidelity_prompt(&ws, &ws_eval, &insp, slot)?
+        } else {
+            crate::manuscript::compose_slot_proof_prompt(&ws, &ws_eval, &insp, slot)?
+        };
+        print!("{prompt}");
+        return Ok(());
+    }
     let r = PromptRole::from_str(&role)?;
     if r != PromptRole::Fidelity && (against.is_some() || against_excerpt) {
         bail!("`--against` and `--against-excerpt` are only supported with role `fidelity`");

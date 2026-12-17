@@ -1,7 +1,5 @@
 use super::bib::render_bib_for_source_ids;
-use super::format::{
-    collect_manuscript_macros, detect_tex_macro_arity, workspace_katex_macros_map,
-};
+use super::format::{detect_tex_macro_arity, workspace_katex_macros_map};
 use super::model::{CardEnvKind, CardRenderMode, ManuscriptEngine, PaperItem};
 use super::render::{
     escape_tex_title_preserving_math, render_card_block, strip_autocrank_fence_comments,
@@ -360,9 +358,21 @@ pub fn export_manuscript_to_gerby(
     out_dir: &Path,
     verified_only: bool,
 ) -> Result<GerbyExportStats> {
+    export_manuscript_to_gerby_with_backing(ws, ws_eval, slug, out_dir, verified_only, false)
+}
+
+pub fn export_manuscript_to_gerby_with_backing(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    slug: &str,
+    out_dir: &Path,
+    verified_only: bool,
+    include_backing: bool,
+) -> Result<GerbyExportStats> {
     let insp = inspect_manuscript(ws, ws_eval, slug)?;
     let mut ledger = GerbyTagLedger::load(&out_dir.join("tags").join("tags"))?;
     let mut used_in_run: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_backing: BTreeSet<String> = BTreeSet::new();
     let mut source_ids: BTreeSet<String> = BTreeSet::new();
     let mut chapters: Vec<(String, String)> = Vec::new();
     let mut cards_exported = 0usize;
@@ -420,7 +430,53 @@ pub fn export_manuscript_to_gerby(
                     mode,
                     env,
                     slot,
+                    backing,
+                    ..
                 } => {
+                    if include_backing {
+                        for bref in backing {
+                            if !emitted_backing.insert(bref.clone()) {
+                                continue;
+                            }
+                            let Some((bth, bcid)) = bref.split_once('/') else {
+                                continue;
+                            };
+                            let Some(btd) = ws.threads.get(bth) else {
+                                continue;
+                            };
+                            let Some(bclaim) = btd.claims.get(bcid) else {
+                                continue;
+                            };
+                            if verified_only
+                                && bclaim.frontmatter.kind == CardKind::Claim
+                                && !ws_eval.card(bth, bcid).is_some_and(|e| e.is_clean_green)
+                            {
+                                cards_skipped_unverified += 1;
+                                continue;
+                            }
+                            collect_card_sources(ws, btd, bcid, &mut source_ids);
+                            let (b_env_name, _, _) = crate::manuscript::CardEnvKind::Auto
+                                .resolve(bclaim.frontmatter.kind, &bclaim.frontmatter.title);
+                            let b_lbl = unique_label(
+                                b_env_name,
+                                &format!("{bth}-{bcid}"),
+                                &mut used_in_run,
+                            );
+                            ledger.mint_or_get(&b_lbl)?;
+                            if let Some(rendered) = render_card_for_gerby(
+                                btd,
+                                bcid,
+                                CardRenderMode::Full,
+                                crate::manuscript::CardEnvKind::Auto,
+                                None,
+                                &b_lbl,
+                            ) {
+                                cur_body.push_str(&rendered);
+                                cur_body.push_str("\n\n");
+                                cards_exported += 1;
+                            }
+                        }
+                    }
                     let Some((th, cid)) = card.split_once('/') else {
                         continue;
                     };
@@ -486,7 +542,9 @@ pub fn export_manuscript_to_gerby(
         }
     }
 
-    let macros = collect_manuscript_macros(ws, &insp.manifest).macros;
+    let macros =
+        super::format::collect_manuscript_macros_with_backing(ws, &insp.manifest, include_backing)
+            .macros;
     write_gerby_bundle(
         ws,
         out_dir,

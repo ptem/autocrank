@@ -13,7 +13,7 @@ use crate::web::http::{form_error_response, load_ws, require_thread, verify_muta
 use crate::web::state::{
     ActiveJobInfo, AppState, append_job_line, next_job_id, percent_encode_query,
     register_cancellable_job, register_job, snapshot_active_referee_details,
-    snapshot_active_referees, try_claim_active_job,
+    snapshot_active_referees, spawn_job_stream_pump, try_claim_active_job,
 };
 use crate::workspace::{Workspace, is_valid_slug};
 use axum::{
@@ -42,26 +42,6 @@ impl Drop for ActiveRefGuard {
             guard.remove(&self.key);
         }
     }
-}
-
-fn spawn_job_stream_pump(
-    state: Arc<AppState>,
-    job_id: String,
-) -> (
-    tokio::sync::broadcast::Sender<String>,
-    tokio::task::JoinHandle<()>,
-) {
-    let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(256);
-    let handle = tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(line) => append_job_line(&state, &job_id, line),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-    (tx, handle)
 }
 
 pub async fn referee_status_handler(State(state): State<Arc<AppState>>) -> Response {

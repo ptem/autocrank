@@ -233,7 +233,11 @@ pub(super) fn rewrite_manuscript_card_refs(
 
     let mut rewrite_item = |item: &mut PaperItem| {
         if let PaperItem::Card {
-            card, mode, slot, ..
+            card,
+            mode,
+            slot,
+            backing,
+            ..
         } = item
         {
             let (ct, cc) = parse_card_ref("", card);
@@ -260,6 +264,15 @@ pub(super) fn rewrite_manuscript_card_refs(
                 *card = new_card.clone();
                 card_renames.insert(old_card, new_card);
                 slot_renames.insert(old_eff_slot, new_eff_slot);
+            }
+            for b in backing.iter_mut() {
+                let (bt, bc) = parse_card_ref("", b);
+                if bt == src_thread && moved_set.contains(bc) {
+                    let old_b = b.clone();
+                    let new_b = format!("{dst_thread}/{bc}");
+                    *b = new_b.clone();
+                    card_renames.insert(old_b, new_b);
+                }
             }
         }
     };
@@ -336,5 +349,6 @@ pub(super) fn rewrite_manuscript_card_refs(
             atomic_write_bytes(&src_file, out.as_bytes())?;
         }
     }
+    let _ = crate::manuscript::rekey_slot_receipts_file(root, slug, &card_renames, &slot_renames)?;
     Ok(())
 }

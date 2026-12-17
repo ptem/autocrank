@@ -1,9 +1,20 @@
+use crate::cli::manuscript_audit::{
+    ManuscriptSlotAuditRecordArgs, ManuscriptSlotAuditRunArgs, run_manuscript_audit_proof_command,
+    run_manuscript_fidelity_command, run_manuscript_record_fidelity_command,
+    run_manuscript_record_proof_command,
+};
+use crate::cli::manuscript_ops::{
+    ManuscriptInspectArgs, ManuscriptMetaArgs, ManuscriptSeedArgs, ManuscriptSetProseArgs,
+    ManuscriptSetSlotArgs, run_manuscript_inspect, run_manuscript_meta, run_manuscript_seed,
+    run_manuscript_set_prose, run_manuscript_set_slot,
+};
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
-    CardSyncAction, ManuscriptEngine, ManuscriptVerdict, WORKSPACE_MANUSCRIPT_NAMESPACE,
-    compile_manuscript_pdf, create_manuscript, export_manuscript_bib, export_manuscript_to_gerby,
+    CardSyncAction, CreateManuscriptOptions, ManuscriptEngine, ManuscriptStartPreset,
+    ManuscriptVerdict, SeedTarget, WORKSPACE_MANUSCRIPT_NAMESPACE, compile_manuscript_pdf,
+    create_manuscript_with_options, export_manuscript_bib, export_manuscript_to_gerby_with_backing,
     inspect_manuscript, list_manuscripts, load_manuscript_receipt, load_paper_manifest,
-    run_manuscript_prechecks_for_path, sync_manuscript_files, verify_manuscript,
+    run_manuscript_prechecks_with_inspection, sync_manuscript_files, verify_manuscript,
 };
 use crate::merkle::{evaluate_workspace, sha256_file};
 use crate::workspace::{ThreadData, Workspace, safe_join};
@@ -27,7 +38,29 @@ pub(crate) enum ManuscriptAction {
         /// Document engine: tex (default) or typst
         #[arg(long, default_value = "tex")]
         engine: String,
+        /// Creation-time starting preset: paper (default: amsart + abstract) or notes (article, no abstract)
+        #[arg(long, default_value = "paper")]
+        preset: String,
+        /// Optional initial thread to seed topologically into the new manuscript
+        #[arg(long, conflicts_with = "for_card")]
+        thread: Option<String>,
+        /// Optional target `<thread>/<card>` whose upstream cone to seed into the new manuscript
+        #[arg(long = "for", conflicts_with = "thread")]
+        for_card: Option<String>,
+        /// Optional initial abstract prose
+        #[arg(long = "abstract")]
+        abstract_text: Option<String>,
     },
+    /// Seed active cards from a thread or upstream card cone into an existing manuscript
+    Seed(ManuscriptSeedArgs),
+    /// Inspect sections, slots, sync states, backing helpers, and precheck status
+    Inspect(ManuscriptInspectArgs),
+    /// Update manuscript title, authors, or abstract block
+    Meta(ManuscriptMetaArgs),
+    /// Create or update a fenced prose block and/or its `setup` flag
+    SetProse(ManuscriptSetProseArgs),
+    /// Update a card slot's mode, env, display title, backing helpers, or inner wording
+    SetSlot(ManuscriptSetSlotArgs),
     /// List all workspace-level manuscripts under manuscripts/
     List,
     /// Synchronize fenced card regions, macros, and references.bib for a manuscript
@@ -35,8 +68,14 @@ pub(crate) enum ManuscriptAction {
         /// Manuscript slug under manuscripts/
         slug: String,
         /// Accept clean upstream card updates (never overwrites local conflicts or prose)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["accept", "keep_local"])]
         accept_clean: bool,
+        /// Accept upstream card wording for one specific slot id
+        #[arg(long, conflicts_with_all = ["accept_clean", "keep_local"])]
+        accept: Option<String>,
+        /// Keep local paper wording and acknowledge upstream change for one specific slot id
+        #[arg(long, conflicts_with_all = ["accept_clean", "accept"])]
+        keep_local: Option<String>,
         /// Check sync status and exit non-zero if any cards are stale or conflicting
         #[arg(long)]
         check: bool,
@@ -56,6 +95,9 @@ pub(crate) enum ManuscriptAction {
         /// Skip unverified claim cards (definitions and examples are still included)
         #[arg(long)]
         verified_only: bool,
+        /// Also export attached `backing` helper cards as tagged subsections before their parent cards
+        #[arg(long)]
+        include_backing: bool,
     },
     /// Compile manuscripts/<slug>/paper.tex (or paper.typ) to PDF
     Compile {
@@ -88,6 +130,14 @@ pub(crate) enum ManuscriptAction {
         #[arg(long)]
         skip_prechecks: bool,
     },
+    /// Run blind per-slot Statement Fidelity audit on a locally modified slot (or `--all-modified`)
+    Fidelity(ManuscriptSlotAuditRunArgs),
+    /// Run blind per-slot Proof Audit on a locally modified slot (or `--all-modified`)
+    AuditProof(ManuscriptSlotAuditRunArgs),
+    /// Record a Statement Fidelity verdict produced by a blind subagent (`prompt manuscript-fidelity`)
+    RecordFidelity(ManuscriptSlotAuditRecordArgs),
+    /// Record a Proof Audit verdict produced by a blind subagent (`prompt manuscript-proof`)
+    RecordProof(ManuscriptSlotAuditRecordArgs),
     /// Show the latest content-hashed verification status for a manuscript
     Status {
         /// Workspace manuscript slug, or thread slug when `<path>` is also supplied
@@ -157,18 +207,66 @@ pub(crate) async fn run_manuscript_command(
             title,
             authors,
             engine,
+            preset,
+            thread,
+            for_card,
+            abstract_text,
         } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
             let ws_eval = evaluate_workspace(&ws);
             let eng = ManuscriptEngine::parse(&engine)
                 .ok_or_else(|| anyhow!("unknown engine `{engine}` (expected `tex` or `typst`)"))?;
+            let start_preset = ManuscriptStartPreset::parse(&preset).ok_or_else(|| {
+                anyhow!("unknown preset `{preset}` (expected `paper` or `notes`)")
+            })?;
+            let seed = if let Some(ref fc) = for_card {
+                let Some((th, card)) = fc.trim().split_once('/') else {
+                    bail!("invalid `--for {fc}` (expected `<thread>/<card>`)");
+                };
+                Some(SeedTarget::Cone {
+                    thread: th.trim().to_string(),
+                    card: card.trim().to_string(),
+                })
+            } else {
+                thread.map(|t| SeedTarget::Thread(t.trim().to_string()))
+            };
             let title_str = title.unwrap_or_else(|| slug.replace('-', " "));
-            let src = create_manuscript(&ws, &ws_eval, &slug, &title_str, authors, eng)?;
+            let src = create_manuscript_with_options(
+                &ws,
+                &ws_eval,
+                CreateManuscriptOptions {
+                    slug: slug.clone(),
+                    title: title_str,
+                    authors,
+                    engine: eng,
+                    preset: start_preset,
+                    abstract_text,
+                    seed,
+                },
+            )?;
             println!(
-                "Created manuscript `{slug}` ({})",
-                src.strip_prefix(&ws.root).unwrap_or(&src).display()
+                "Created manuscript `{slug}` ({}, preset {})",
+                src.strip_prefix(&ws.root).unwrap_or(&src).display(),
+                start_preset.as_str()
             );
+        }
+        ManuscriptAction::Seed(args) => run_manuscript_seed(cli_root, args)?,
+        ManuscriptAction::Inspect(args) => run_manuscript_inspect(cli_root, args)?,
+        ManuscriptAction::Meta(args) => run_manuscript_meta(cli_root, args)?,
+        ManuscriptAction::SetProse(args) => run_manuscript_set_prose(cli_root, args)?,
+        ManuscriptAction::SetSlot(args) => run_manuscript_set_slot(cli_root, args)?,
+        ManuscriptAction::Fidelity(args) => {
+            run_manuscript_fidelity_command(cli_root, args).await?;
+        }
+        ManuscriptAction::AuditProof(args) => {
+            run_manuscript_audit_proof_command(cli_root, args).await?;
+        }
+        ManuscriptAction::RecordFidelity(args) => {
+            run_manuscript_record_fidelity_command(cli_root, args)?;
+        }
+        ManuscriptAction::RecordProof(args) => {
+            run_manuscript_record_proof_command(cli_root, args)?;
         }
         ManuscriptAction::List => {
             let root = resolve_root(cli_root)?;
@@ -194,45 +292,10 @@ pub(crate) async fn run_manuscript_command(
         ManuscriptAction::Sync {
             slug,
             accept_clean,
+            accept,
+            keep_local,
             check,
-        } => {
-            let root = resolve_root(cli_root)?;
-            let ws = Workspace::load(&root)?;
-            let ws_eval = evaluate_workspace(&ws);
-            if check {
-                let insp = inspect_manuscript(&ws, &ws_eval, &slug)?;
-                let clean = insp.clean_update_slots();
-                let conflicts = insp.conflict_slots();
-                for s in &clean {
-                    println!("[UPDATE] {s}");
-                }
-                for s in &conflicts {
-                    println!("[CONFLICT] {s}");
-                }
-                if !clean.is_empty() || !conflicts.is_empty() {
-                    bail!(
-                        "manuscript `{slug}` has {} clean update(s) and {} local conflict(s)",
-                        clean.len(),
-                        conflicts.len()
-                    );
-                }
-                println!("OK: manuscript `{slug}` is in sync.");
-            } else {
-                let act = if accept_clean {
-                    CardSyncAction::AcceptAllClean
-                } else {
-                    CardSyncAction::PreserveExisting
-                };
-                let path = sync_manuscript_files(&ws, &ws_eval, &slug, &act, &BTreeMap::new())?;
-                let insp = inspect_manuscript(&ws, &ws_eval, &slug)?;
-                println!(
-                    "Synced {} ({} clean update(s) remaining, {} conflict(s)).",
-                    path.strip_prefix(&ws.root).unwrap_or(&path).display(),
-                    insp.clean_update_slots().len(),
-                    insp.conflict_slots().len()
-                );
-            }
-        }
+        } => run_manuscript_sync(cli_root, slug, accept_clean, accept, keep_local, check)?,
         ManuscriptAction::ExportBib { slug } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
@@ -250,11 +313,19 @@ pub(crate) async fn run_manuscript_command(
             slug,
             out,
             verified_only,
+            include_backing,
         } => {
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
             let ws_eval = evaluate_workspace(&ws);
-            let stats = export_manuscript_to_gerby(&ws, &ws_eval, &slug, &out, verified_only)?;
+            let stats = export_manuscript_to_gerby_with_backing(
+                &ws,
+                &ws_eval,
+                &slug,
+                &out,
+                verified_only,
+                include_backing,
+            )?;
             println!(
                 "Exported Gerby fileset to {} ({} chapter(s), {} card(s), {} tag(s) total / {} newly minted, {} BibTeX entry(ies){}).",
                 stats.out_dir.display(),
@@ -287,7 +358,19 @@ pub(crate) async fn run_manuscript_command(
             let ws = Workspace::load(&root)?;
             let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
             let raw = std::fs::read_to_string(&res.abs_path)?;
-            let pre = run_manuscript_prechecks_for_path(&raw, &res.rel_path, Some(&ws), res.thread);
+            let ms_insp = if res.thread.is_none() {
+                let ws_eval = evaluate_workspace(&ws);
+                inspect_manuscript(&ws, &ws_eval, &target).ok()
+            } else {
+                None
+            };
+            let pre = run_manuscript_prechecks_with_inspection(
+                &raw,
+                &res.rel_path,
+                Some(&ws),
+                res.thread,
+                ms_insp.as_ref(),
+            );
             for b in &pre.blockers {
                 println!("[BLOCKER:{}] {}", b.code, b.message);
             }
@@ -409,6 +492,57 @@ pub(crate) async fn run_manuscript_command(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn run_manuscript_sync(
+    cli_root: Option<PathBuf>,
+    slug: String,
+    accept_clean: bool,
+    accept: Option<String>,
+    keep_local: Option<String>,
+    check: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let ws_eval = evaluate_workspace(&ws);
+    if check {
+        let insp = inspect_manuscript(&ws, &ws_eval, &slug)?;
+        let clean = insp.clean_update_slots();
+        let conflicts = insp.conflict_slots();
+        for s in &clean {
+            println!("[UPDATE] {s}");
+        }
+        for s in &conflicts {
+            println!("[CONFLICT] {s}");
+        }
+        if !clean.is_empty() || !conflicts.is_empty() {
+            bail!(
+                "manuscript `{slug}` has {} clean update(s) and {} local conflict(s)",
+                clean.len(),
+                conflicts.len()
+            );
+        }
+        println!("OK: manuscript `{slug}` is in sync.");
+    } else {
+        let act = if let Some(slot_id) = accept {
+            CardSyncAction::AcceptSlot(slot_id)
+        } else if let Some(slot_id) = keep_local {
+            CardSyncAction::KeepLocalOverride(slot_id)
+        } else if accept_clean {
+            CardSyncAction::AcceptAllClean
+        } else {
+            CardSyncAction::PreserveExisting
+        };
+        let path = sync_manuscript_files(&ws, &ws_eval, &slug, &act, &BTreeMap::new())?;
+        let insp = inspect_manuscript(&ws, &ws_eval, &slug)?;
+        println!(
+            "Synced {} ({} clean update(s) remaining, {} conflict(s)).",
+            path.strip_prefix(&ws.root).unwrap_or(&path).display(),
+            insp.clean_update_slots().len(),
+            insp.conflict_slots().len()
+        );
     }
     Ok(())
 }

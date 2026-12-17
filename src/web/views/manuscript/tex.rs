@@ -248,7 +248,7 @@ pub(super) fn render_tex_view(
             .text_width_px,
         bfs = crate::manuscript::compute_page_geometry(insp.manifest.engine, &insp.format)
             .body_font_px,
-        mirror = render_paper_document(insp, AccessMode::ReadOnly),
+        mirror = render_paper_document(insp, AccessMode::ReadOnly, None, false),
     )
 }
 

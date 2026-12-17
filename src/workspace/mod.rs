@@ -2536,11 +2536,21 @@ mod tests {
             "card slugged `manuscript-intro` must keep its loaded evidence and statement lock"
         );
 
-        // `_manuscripts` is reserved alongside `_excerpts` for thread creation.
+        // `_manuscripts` and `_slots` are reserved alongside `_excerpts` for thread creation.
         assert!(
             create_thread(
                 dir.path(),
                 "_manuscripts",
+                "Reserved",
+                "",
+                VerificationMode::Informal
+            )
+            .is_err()
+        );
+        assert!(
+            create_thread(
+                dir.path(),
+                "_slots",
                 "Reserved",
                 "",
                 VerificationMode::Informal

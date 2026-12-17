@@ -48,6 +48,31 @@ impl ManuscriptEngine {
     }
 }
 
+/// Creation-time starting preset for new manuscripts (never persisted in `paper.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ManuscriptStartPreset {
+    Notes,
+    #[default]
+    Paper,
+}
+
+impl ManuscriptStartPreset {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "notes" | "note" | "working" => Some(Self::Notes),
+            "paper" | "preprint" | "full" | "amsart" => Some(Self::Paper),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Notes => "notes",
+            Self::Paper => "paper",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PaperPreset {
@@ -383,6 +408,35 @@ pub enum CardEnvKind {
 }
 
 impl CardEnvKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "theorem" | "thm" => Some(Self::Theorem),
+            "lemma" | "lem" => Some(Self::Lemma),
+            "proposition" | "prop" => Some(Self::Proposition),
+            "corollary" | "cor" => Some(Self::Corollary),
+            "definition" | "def" => Some(Self::Definition),
+            "example" | "ex" => Some(Self::Example),
+            "remark" | "rem" => Some(Self::Remark),
+            "conjecture" | "conj" => Some(Self::Conjecture),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Theorem => "theorem",
+            Self::Lemma => "lemma",
+            Self::Proposition => "proposition",
+            Self::Corollary => "corollary",
+            Self::Definition => "definition",
+            Self::Example => "example",
+            Self::Remark => "remark",
+            Self::Conjecture => "conjecture",
+        }
+    }
+
     pub fn resolve(
         self,
         card_kind: CardKind,
@@ -423,6 +477,10 @@ impl CardEnvKind {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PaperItem {
@@ -434,11 +492,21 @@ pub enum PaperItem {
         env: CardEnvKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slot: Option<String>,
+        /// Optional display title override (`None` = canonical card title, `Some("")` = omit title).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_title: Option<String>,
+        /// Unplaced helper cards folded into this theorem's argument (reference-only by default).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        backing: Vec<String>,
     },
     Prose {
         prose: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// When `true`, marks this prose block as standing notation/setup included in downstream
+        /// Statement Fidelity and Proof Audit context hashes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        setup: bool,
     },
 }
 
@@ -501,6 +569,9 @@ pub struct PaperManifest {
     pub engine: ManuscriptEngine,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<ManuscriptFormatConfig>,
+    /// Optional fenced prose block ID (conventionally `"abstract"`) rendered as the paper abstract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstract_prose: Option<String>,
     #[serde(default)]
     pub sections: Vec<PaperSection>,
 }
@@ -518,6 +589,7 @@ impl PaperManifest {
                 mode,
                 env,
                 slot,
+                ..
             } = item
             {
                 let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
@@ -535,6 +607,59 @@ impl PaperManifest {
             }
         }
         out
+    }
+
+    /// Union of all `backing` card references across every placed slot in document order.
+    pub fn backing_cards(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut collect = |item: &PaperItem| {
+            if let PaperItem::Card { backing, .. } = item {
+                for b in backing {
+                    if seen.insert(b.clone()) {
+                        out.push(b.clone());
+                    }
+                }
+            }
+        };
+        for sec in &self.sections {
+            for it in &sec.items {
+                collect(it);
+            }
+            for sub in &sec.subsections {
+                for it in &sub.items {
+                    collect(it);
+                }
+            }
+        }
+        out
+    }
+
+    /// Map each placed `card_ref` to the deduplicated union of `backing` refs across its slots.
+    pub fn card_backing_map(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut map: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut collect = |item: &PaperItem| {
+            if let PaperItem::Card { card, backing, .. } = item {
+                let entry = map.entry(card.clone()).or_default();
+                for b in backing {
+                    if !entry.contains(b) {
+                        entry.push(b.clone());
+                    }
+                }
+            }
+        };
+        for sec in &self.sections {
+            for it in &sec.items {
+                collect(it);
+            }
+            for sub in &sec.subsections {
+                for it in &sub.items {
+                    collect(it);
+                }
+            }
+        }
+        map
     }
 
     pub fn count_blocks(&self) -> (usize, usize, usize) {

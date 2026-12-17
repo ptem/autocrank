@@ -404,6 +404,36 @@ fn manuscript_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc
             post(manuscript::structure_manuscript_handler),
         ),
         (
+            "/manuscript/{slug}/meta",
+            Method::POST,
+            post(manuscript::update_meta_handler),
+        ),
+        (
+            "/manuscript/{slug}/slot/edit",
+            Method::POST,
+            post(manuscript::edit_slot_handler),
+        ),
+        (
+            "/manuscript/{slug}/slot/fidelity",
+            Method::POST,
+            post(manuscript::slot_fidelity_handler),
+        ),
+        (
+            "/manuscript/{slug}/slot/audit-proof",
+            Method::POST,
+            post(manuscript::slot_audit_proof_handler),
+        ),
+        (
+            "/manuscript/{slug}/slot/splice-backing",
+            Method::POST,
+            post(manuscript::splice_backing_handler),
+        ),
+        (
+            "/manuscript/{slug}/seed",
+            Method::POST,
+            post(manuscript::seed_manuscript_handler),
+        ),
+        (
             "/manuscript/{slug}/prose/save",
             Method::POST,
             post(manuscript::save_prose_handler),
@@ -543,6 +573,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/manuscript/{slug}/diff/{thread}/{card}",
             get(manuscript::manuscript_diff_handler),
+        )
+        .route(
+            "/manuscript/{slug}/audit-report",
+            get(manuscript::manuscript_audit_report_handler),
         )
         .route("/favicon.svg", get(assets::serve_favicon_svg))
         .route("/apple-touch-icon.png", get(assets::serve_apple_touch_icon))

@@ -1,0 +1,858 @@
+use super::model::{CardRenderMode, ManuscriptEngine, PaperItem, validate_manuscript_slug};
+use super::sync::{CardSyncState, ManuscriptInspection};
+use crate::merkle::{WorkspaceEvaluation, parse_card_ref, sha256_bytes};
+use crate::model::CardKind;
+use crate::referee::FidelityVerdict;
+use crate::workspace::Workspace;
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const SLOT_RECEIPTS_SCHEMA_VERSION: u32 = 1;
+pub const MAX_SLOT_AUDIT_HISTORY: usize = 20;
+
+fn default_slot_receipts_schema() -> u32 {
+    SLOT_RECEIPTS_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SlotFidelityVerdict {
+    Equivalent,
+    Stronger,
+    Weakened,
+    Different,
+    Abstain,
+}
+
+impl SlotFidelityVerdict {
+    pub fn parse(raw: &str) -> Option<Self> {
+        FidelityVerdict::parse(raw).map(Self::from)
+    }
+
+    pub fn as_upper(self) -> &'static str {
+        match self {
+            Self::Equivalent => "EQUIVALENT",
+            Self::Stronger => "STRONGER",
+            Self::Weakened => "WEAKENED",
+            Self::Different => "DIFFERENT",
+            Self::Abstain => "ABSTAIN",
+        }
+    }
+
+    pub fn is_blocking(self) -> bool {
+        matches!(self, Self::Stronger | Self::Weakened | Self::Different)
+    }
+
+    /// Epistemically conservative severity ordering for 3-way merge tie-breaking.
+    pub fn severity(self) -> u8 {
+        match self {
+            Self::Different => 5,
+            Self::Weakened => 4,
+            Self::Stronger => 3,
+            Self::Abstain => 2,
+            Self::Equivalent => 1,
+        }
+    }
+
+    pub fn ui_tone(self) -> &'static str {
+        match self {
+            Self::Equivalent => "ok",
+            Self::Abstain => "warn",
+            Self::Stronger | Self::Weakened | Self::Different => "err",
+        }
+    }
+
+    pub fn modal_tone(self) -> &'static str {
+        match self {
+            Self::Equivalent => "success",
+            Self::Abstain => "warning",
+            Self::Stronger | Self::Weakened | Self::Different => "error",
+        }
+    }
+}
+
+impl From<FidelityVerdict> for SlotFidelityVerdict {
+    fn from(v: FidelityVerdict) -> Self {
+        match v {
+            FidelityVerdict::Equivalent => Self::Equivalent,
+            FidelityVerdict::Stronger => Self::Stronger,
+            FidelityVerdict::Weakened => Self::Weakened,
+            FidelityVerdict::Different => Self::Different,
+            FidelityVerdict::Abstain => Self::Abstain,
+        }
+    }
+}
+
+impl fmt::Display for SlotFidelityVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_upper())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SlotProofVerdict {
+    Pass,
+    Gap,
+    Fail,
+    Abstain,
+}
+
+impl SlotProofVerdict {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let tok = crate::referee::parse_single_verdict_token(raw)?;
+        match tok.as_str() {
+            "PASS" => Some(Self::Pass),
+            "GAP" | "NEEDS_REVISION" | "NEEDS-REVISION" => Some(Self::Gap),
+            "FAIL" | "WRONG" => Some(Self::Fail),
+            "ABSTAIN" | "UNVERIFIABLE" | "ABSTAINED" => Some(Self::Abstain),
+            _ => None,
+        }
+    }
+
+    pub fn as_upper(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Gap => "GAP",
+            Self::Fail => "FAIL",
+            Self::Abstain => "ABSTAIN",
+        }
+    }
+
+    pub fn is_blocking(self) -> bool {
+        matches!(self, Self::Gap | Self::Fail)
+    }
+
+    /// Epistemically conservative severity ordering for 3-way merge tie-breaking.
+    pub fn severity(self) -> u8 {
+        match self {
+            Self::Fail => 4,
+            Self::Gap => 3,
+            Self::Abstain => 2,
+            Self::Pass => 1,
+        }
+    }
+
+    pub fn ui_tone(self) -> &'static str {
+        match self {
+            Self::Pass => "ok",
+            Self::Abstain => "warn",
+            Self::Gap | Self::Fail => "err",
+        }
+    }
+
+    pub fn modal_tone(self) -> &'static str {
+        match self {
+            Self::Pass => "success",
+            Self::Gap | Self::Abstain => "warning",
+            Self::Fail => "error",
+        }
+    }
+}
+
+impl fmt::Display for SlotProofVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_upper())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotFidelityRecord {
+    pub card_merkle_hash: String,
+    pub slot_stmt_sha12: String,
+    pub preceding_defs_sha12: String,
+    pub verdict: SlotFidelityVerdict,
+    pub summary: String,
+    #[serde(default)]
+    pub notes: String,
+    pub driver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub recorded_at: DateTime<Utc>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl SlotFidelityRecord {
+    pub fn matches_fingerprints(&self, fp: &SlotAuditFingerprints) -> bool {
+        !fp.card_merkle_hash.is_empty()
+            && self.card_merkle_hash == fp.card_merkle_hash
+            && self.slot_stmt_sha12 == fp.slot_stmt_sha12
+            && self.preceding_defs_sha12 == fp.preceding_defs_sha12
+    }
+
+    pub fn meta_summary(&self) -> String {
+        format_record_meta(&self.driver, self.model.as_deref(), self.effort.as_deref())
+    }
+
+    pub fn short_hash_tag(&self) -> String {
+        format!(
+            "stmt:{}",
+            &self.slot_stmt_sha12[..8.min(self.slot_stmt_sha12.len())]
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotProofAuditRecord {
+    pub card_merkle_hash: String,
+    #[serde(default)]
+    pub backing_merkle_hashes: BTreeMap<String, String>,
+    pub slot_stmt_sha12: String,
+    pub slot_proof_sha12: String,
+    pub preceding_defs_sha12: String,
+    pub verdict: SlotProofVerdict,
+    pub summary: String,
+    #[serde(default)]
+    pub notes: String,
+    pub driver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub recorded_at: DateTime<Utc>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl SlotProofAuditRecord {
+    pub fn matches_fingerprints(&self, fp: &SlotAuditFingerprints) -> bool {
+        !fp.card_merkle_hash.is_empty()
+            && self.card_merkle_hash == fp.card_merkle_hash
+            && self.backing_merkle_hashes == fp.backing_merkle_hashes
+            && self.slot_stmt_sha12 == fp.slot_stmt_sha12
+            && self.slot_proof_sha12 == fp.slot_proof_sha12
+            && self.preceding_defs_sha12 == fp.preceding_defs_sha12
+    }
+
+    pub fn meta_summary(&self) -> String {
+        format_record_meta(&self.driver, self.model.as_deref(), self.effort.as_deref())
+    }
+
+    pub fn short_hash_tag(&self) -> String {
+        format!(
+            "proof:{}",
+            &self.slot_proof_sha12[..8.min(self.slot_proof_sha12.len())]
+        )
+    }
+}
+
+fn format_record_meta(driver: &str, model: Option<&str>, effort: Option<&str>) -> String {
+    let mut parts = vec![driver.to_string()];
+    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+        parts.push(m.trim().to_string());
+    }
+    if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("effort={}", e.trim()));
+    }
+    parts.join(" · ")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotAuditEvidence {
+    pub card_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_fidelity: Option<SlotFidelityRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statement_history: Vec<SlotFidelityRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_audit: Option<SlotProofAuditRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proof_history: Vec<SlotProofAuditRecord>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl SlotAuditEvidence {
+    pub fn record_fidelity(&mut self, rec: SlotFidelityRecord) {
+        if let Some(prev) = self.statement_fidelity.replace(rec)
+            && !self.statement_history.iter().any(|h| h == &prev)
+        {
+            self.statement_history.push(prev);
+        }
+        if self.statement_history.len() > MAX_SLOT_AUDIT_HISTORY {
+            let drain_n = self.statement_history.len() - MAX_SLOT_AUDIT_HISTORY;
+            self.statement_history.drain(..drain_n);
+        }
+    }
+
+    pub fn record_proof(&mut self, rec: SlotProofAuditRecord) {
+        if let Some(prev) = self.proof_audit.replace(rec)
+            && !self.proof_history.iter().any(|h| h == &prev)
+        {
+            self.proof_history.push(prev);
+        }
+        if self.proof_history.len() > MAX_SLOT_AUDIT_HISTORY {
+            let drain_n = self.proof_history.len() - MAX_SLOT_AUDIT_HISTORY;
+            self.proof_history.drain(..drain_n);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManuscriptSlotReceiptsFile {
+    #[serde(default = "default_slot_receipts_schema")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub manuscript_slug: String,
+    #[serde(default)]
+    pub slots: BTreeMap<String, SlotAuditEvidence>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl ManuscriptSlotReceiptsFile {
+    pub fn new(slug: &str) -> Self {
+        Self {
+            schema_version: SLOT_RECEIPTS_SCHEMA_VERSION,
+            manuscript_slug: slug.to_string(),
+            slots: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn slot_receipts_path(root: &Path, slug: &str) -> Result<PathBuf> {
+    validate_manuscript_slug(slug)?;
+    Ok(root
+        .join(".evidence")
+        .join("_manuscripts")
+        .join("_slots")
+        .join(format!("{slug}.json")))
+}
+
+pub fn load_manuscript_slot_receipts(root: &Path, slug: &str) -> ManuscriptSlotReceiptsFile {
+    let Ok(path) = slot_receipts_path(root, slug) else {
+        return ManuscriptSlotReceiptsFile::new(slug);
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return ManuscriptSlotReceiptsFile::new(slug);
+    };
+    serde_json::from_str::<ManuscriptSlotReceiptsFile>(&raw)
+        .unwrap_or_else(|_| ManuscriptSlotReceiptsFile::new(slug))
+}
+
+pub fn load_manuscript_slot_receipts_strict(
+    root: &Path,
+    slug: &str,
+) -> Result<ManuscriptSlotReceiptsFile> {
+    let path = slot_receipts_path(root, slug)?;
+    if !path.is_file() {
+        return Ok(ManuscriptSlotReceiptsFile::new(slug));
+    }
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("failed reading slot audit receipts {}", path.display()))?;
+    serde_json::from_str::<ManuscriptSlotReceiptsFile>(&raw)
+        .with_context(|| format!("failed parsing slot audit receipts {}", path.display()))
+}
+
+pub fn save_manuscript_slot_receipts(
+    root: &Path,
+    slug: &str,
+    file: &ManuscriptSlotReceiptsFile,
+) -> Result<PathBuf> {
+    let path = slot_receipts_path(root, slug)?;
+    let data = serde_json::to_string_pretty(file)? + "\n";
+    crate::workspace::atomic_write_bytes(&path, data.as_bytes())?;
+    Ok(path)
+}
+
+#[derive(Debug, Clone)]
+pub struct SlotAuditFingerprints {
+    pub card_ref: String,
+    pub card_merkle_hash: String,
+    pub backing_merkle_hashes: BTreeMap<String, String>,
+    pub slot_stmt_sha12: String,
+    pub slot_proof_sha12: String,
+    pub preceding_defs_sha12: String,
+    /// Statement text corresponding to `slot_stmt_sha12` (uses paired statement slot for `Proof` mode).
+    pub paired_statement_text: String,
+    /// Preamble macro definitions included in `preceding_defs_sha12`.
+    pub preamble_macros: Vec<String>,
+    /// Preceding `setup = true` prose blocks and placed `DEF` slots hashed into `preceding_defs_sha12`.
+    pub preceding_setup_blocks: Vec<(String, String)>,
+    /// All preceding placed statement-bearing slots (`(slot_id, heading_label, statement_tex)`).
+    pub preceding_placed_statements: Vec<(String, String, String)>,
+    /// Whether the paired statement slot for a `Proof`-only slot is locally modified.
+    pub paired_statement_modified: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotFidelityState {
+    NotNeeded,
+    Unchecked,
+    Stale(SlotFidelityVerdict),
+    Current(SlotFidelityVerdict),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotProofState {
+    NotNeeded,
+    Unchecked,
+    Stale(SlotProofVerdict),
+    Current(SlotProofVerdict),
+}
+
+#[derive(Debug, Clone)]
+pub struct SlotAuditEval {
+    pub statement_needs_audit: bool,
+    pub proof_needs_audit: bool,
+    pub statement_state: SlotFidelityState,
+    pub proof_state: SlotProofState,
+    pub statement_record: Option<SlotFidelityRecord>,
+    pub proof_record: Option<SlotProofAuditRecord>,
+}
+
+fn normalize_text(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_string()
+}
+
+fn sha12_str(s: &str) -> String {
+    sha256_bytes(s.as_bytes())[..12].to_string()
+}
+
+/// Extract mathematical macro declarations from the manuscript preamble so changes to notation
+/// definitions invalidate `preceding_defs_sha12` while cosmetic layout/title/author edits do not.
+pub fn extract_preamble_macro_lines(
+    preamble: Option<&str>,
+    engine: ManuscriptEngine,
+    insp: &ManuscriptInspection,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(pre) = preamble {
+        for raw in pre.replace("\r\n", "\n").lines() {
+            let t = raw.trim();
+            let is_macro = match engine {
+                ManuscriptEngine::Tex => {
+                    t.starts_with("\\newcommand")
+                        || t.starts_with("\\renewcommand")
+                        || t.starts_with("\\providecommand")
+                        || t.starts_with("\\DeclareMathOperator")
+                        || t.starts_with("\\def\\")
+                }
+                ManuscriptEngine::Typst => t.starts_with("#let "),
+            };
+            if is_macro && seen.insert(t.to_string()) {
+                lines.push(t.to_string());
+            }
+        }
+    }
+
+    for (cmd, expansion) in &insp.macros.macros {
+        let canonical = format!("{cmd} := {}", expansion.trim());
+        if seen.insert(canonical.clone()) {
+            lines.push(canonical);
+        }
+    }
+    lines
+}
+
+fn hash_preceding_defs(preamble_macros: &[String], setup_blocks: &[(String, String)]) -> String {
+    let mut buf = String::from("preceding-defs-v1\n");
+    for m in preamble_macros {
+        buf.push_str("M:");
+        buf.push_str(m);
+        buf.push('\n');
+    }
+    for (label, text) in setup_blocks {
+        buf.push_str("S:");
+        buf.push_str(label);
+        buf.push('\n');
+        buf.push_str(text);
+        buf.push_str("\n---\n");
+    }
+    sha12_str(&buf)
+}
+
+/// Compute live content fingerprints and preceding mathematical context for every placed card slot.
+pub fn compute_all_slot_fingerprints(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    insp: &ManuscriptInspection,
+) -> BTreeMap<String, SlotAuditFingerprints> {
+    let engine = insp.manifest.engine;
+    let preamble_macros =
+        extract_preamble_macro_lines(insp.parsed.preamble.as_deref(), engine, insp);
+    let backing_map = insp.manifest.card_backing_map();
+
+    // First pass: find the canonical paired statement slot for each placed `card_ref` (preferring
+    // Statement/Full over StatementSketch/Summary in document order) so `Proof`-only slots hash the
+    // exact statement proved in the manuscript.
+    let mut paired_stmt_by_card: BTreeMap<String, (u8, String, bool)> = BTreeMap::new();
+    let mut record_paired = |card: &str, mode: CardRenderMode, slot_id: &str| {
+        let rank = match mode {
+            CardRenderMode::Statement | CardRenderMode::Full => 2,
+            CardRenderMode::Sketch | CardRenderMode::Appendix => 1,
+            CardRenderMode::Proof => return,
+        };
+        if let Some(si) = insp.slots.get(slot_id) {
+            let norm_cur = normalize_text(&si.current_statement_tex);
+            let norm_fresh = normalize_text(&si.fresh_statement_tex);
+            let modified = matches!(
+                si.state,
+                CardSyncState::LocalOverride | CardSyncState::LocalConflict
+            ) && (si.raw_wrapper_fallback || norm_cur != norm_fresh);
+            let replace = match paired_stmt_by_card.get(card) {
+                None => true,
+                Some((prev_rank, _, _)) => rank > *prev_rank,
+            };
+            if replace {
+                paired_stmt_by_card.insert(card.to_string(), (rank, norm_cur, modified));
+            }
+        }
+    };
+    for sec in &insp.manifest.sections {
+        for it in &sec.items {
+            if let PaperItem::Card {
+                card, mode, slot, ..
+            } = it
+            {
+                let sid = PaperItem::card_slot_id(card, *mode, slot.as_deref());
+                record_paired(card, *mode, &sid);
+            }
+        }
+        for sub in &sec.subsections {
+            for it in &sub.items {
+                if let PaperItem::Card {
+                    card, mode, slot, ..
+                } = it
+                {
+                    let sid = PaperItem::card_slot_id(card, *mode, slot.as_deref());
+                    record_paired(card, *mode, &sid);
+                }
+            }
+        }
+    }
+
+    // Second pass: walk document order accumulating `setup = true` prose blocks, preceding `DEF`
+    // slots, and preceding placed statement-bearing slots.
+    let mut out = BTreeMap::new();
+    let mut setup_blocks: Vec<(String, String)> = Vec::new();
+    let mut placed_statements: Vec<(String, String, String)> = Vec::new();
+
+    let mut visit_item = |item: &PaperItem| match item {
+        PaperItem::Prose { prose, setup, .. } => {
+            if *setup {
+                let text = insp
+                    .parsed
+                    .prose_blocks
+                    .get(prose)
+                    .map(|b| normalize_text(&b.text))
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    setup_blocks.push((format!("prose:{prose}"), text));
+                }
+            }
+        }
+        PaperItem::Card {
+            card, mode, slot, ..
+        } => {
+            let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
+            let preceding_defs_sha12 = hash_preceding_defs(&preamble_macros, &setup_blocks);
+
+            let (th, cid) = parse_card_ref("", card);
+            let card_doc = ws.card(th, cid);
+            let card_merkle_hash = ws_eval
+                .card(th, cid)
+                .map(|s| s.merkle_hash.clone())
+                .unwrap_or_default();
+
+            let mut backing_merkle_hashes = BTreeMap::new();
+            if let Some(backings) = backing_map.get(card) {
+                for b in backings {
+                    let (bt, bc) = parse_card_ref("", b);
+                    let bh = ws_eval
+                        .card(bt, bc)
+                        .map(|s| s.merkle_hash.clone())
+                        .unwrap_or_default();
+                    backing_merkle_hashes.insert(b.clone(), bh);
+                }
+            }
+
+            let slot_insp = insp.slots.get(&slot_id);
+            let (paired_statement_text, paired_statement_modified) = match mode {
+                CardRenderMode::Proof => {
+                    if let Some((_, txt, modified)) = paired_stmt_by_card.get(card) {
+                        (txt.clone(), *modified)
+                    } else {
+                        let fallback = card_doc
+                            .map(|d| normalize_text(&d.statement_section))
+                            .unwrap_or_default();
+                        (fallback, false)
+                    }
+                }
+                _ => {
+                    let cur = slot_insp
+                        .map(|s| normalize_text(&s.current_statement_tex))
+                        .unwrap_or_default();
+                    (cur, false)
+                }
+            };
+            let current_proof_norm = slot_insp
+                .map(|s| normalize_text(&s.current_proof_tex))
+                .unwrap_or_default();
+
+            let fp = SlotAuditFingerprints {
+                card_ref: card.clone(),
+                card_merkle_hash,
+                backing_merkle_hashes,
+                slot_stmt_sha12: sha12_str(&paired_statement_text),
+                slot_proof_sha12: sha12_str(&current_proof_norm),
+                preceding_defs_sha12,
+                paired_statement_text: paired_statement_text.clone(),
+                preamble_macros: preamble_macros.clone(),
+                preceding_setup_blocks: setup_blocks.clone(),
+                preceding_placed_statements: placed_statements.clone(),
+                paired_statement_modified,
+            };
+            out.insert(slot_id.clone(), fp);
+
+            // Contribute this slot to subsequent slots' context when it renders a statement.
+            if !matches!(mode, CardRenderMode::Proof) && !paired_statement_text.is_empty() {
+                if card_doc.is_some_and(|d| d.frontmatter.kind == CardKind::Definition) {
+                    setup_blocks.push((format!("def:{slot_id}"), paired_statement_text.clone()));
+                }
+                let heading = slot_insp
+                    .map(|s| {
+                        let num = if s.display_number.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", s.display_number)
+                        };
+                        if s.effective_title.is_empty() {
+                            format!("{}{num}", s.env_label)
+                        } else {
+                            format!("{}{num} ({})", s.env_label, s.effective_title)
+                        }
+                    })
+                    .unwrap_or_else(|| slot_id.clone());
+                placed_statements.push((slot_id, heading, paired_statement_text));
+            }
+        }
+    };
+
+    for sec in &insp.manifest.sections {
+        for it in &sec.items {
+            visit_item(it);
+        }
+        for sub in &sec.subsections {
+            for it in &sub.items {
+                visit_item(it);
+            }
+        }
+    }
+
+    out
+}
+
+pub fn slot_mode_has_statement(mode: CardRenderMode) -> bool {
+    !matches!(mode, CardRenderMode::Proof)
+}
+
+pub fn slot_mode_has_proof(ws: &Workspace, slot_insp: &super::sync::CardSlotInspection) -> bool {
+    match slot_insp.mode {
+        CardRenderMode::Statement => false,
+        CardRenderMode::Proof | CardRenderMode::Sketch => true,
+        CardRenderMode::Full | CardRenderMode::Appendix => {
+            let (th, cid) = parse_card_ref("", &slot_insp.card_ref);
+            let card_has_proof = ws.card(th, cid).is_some_and(|d| {
+                d.frontmatter.kind == CardKind::Claim
+                    || !d.proof_section.trim().is_empty()
+                    || d.frontmatter.proof_file.is_some()
+            });
+            card_has_proof || !slot_insp.current_proof_tex.trim().is_empty()
+        }
+    }
+}
+
+/// Evaluate current/stale/unchecked Statement Fidelity and Proof Audit state for every placed slot.
+pub fn evaluate_all_slot_audits(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    insp: &ManuscriptInspection,
+    receipts: &ManuscriptSlotReceiptsFile,
+) -> BTreeMap<String, SlotAuditEval> {
+    let fps = compute_all_slot_fingerprints(ws, ws_eval, insp);
+    let mut out = BTreeMap::new();
+
+    for (slot_id, fp) in fps {
+        let Some(si) = insp.slots.get(&slot_id) else {
+            continue;
+        };
+        let is_local_modified = matches!(
+            si.state,
+            CardSyncState::LocalOverride | CardSyncState::LocalConflict
+        );
+        let stmt_differs = si.raw_wrapper_fallback
+            || normalize_text(&si.current_statement_tex) != normalize_text(&si.fresh_statement_tex);
+        let proof_differs = si.raw_wrapper_fallback
+            || normalize_text(&si.current_proof_tex) != normalize_text(&si.fresh_proof_tex);
+
+        let has_stmt = slot_mode_has_statement(si.mode);
+        let has_proof = slot_mode_has_proof(ws, si);
+
+        let statement_needs_audit = is_local_modified && has_stmt && stmt_differs;
+        let proof_needs_audit = has_proof
+            && ((is_local_modified && (proof_differs || stmt_differs))
+                || (si.mode == CardRenderMode::Proof && fp.paired_statement_modified));
+
+        let ev = receipts.slots.get(&slot_id);
+        let stmt_rec = ev.and_then(|e| e.statement_fidelity.clone());
+        let proof_rec = ev.and_then(|e| e.proof_audit.clone());
+
+        let statement_state = match &stmt_rec {
+            Some(r) if r.matches_fingerprints(&fp) => SlotFidelityState::Current(r.verdict),
+            Some(r) if statement_needs_audit => SlotFidelityState::Stale(r.verdict),
+            None if statement_needs_audit => SlotFidelityState::Unchecked,
+            _ => SlotFidelityState::NotNeeded,
+        };
+        let proof_state = match &proof_rec {
+            Some(r) if r.matches_fingerprints(&fp) => SlotProofState::Current(r.verdict),
+            Some(r) if proof_needs_audit => SlotProofState::Stale(r.verdict),
+            None if proof_needs_audit => SlotProofState::Unchecked,
+            _ => SlotProofState::NotNeeded,
+        };
+
+        out.insert(
+            slot_id,
+            SlotAuditEval {
+                statement_needs_audit,
+                proof_needs_audit,
+                statement_state,
+                proof_state,
+                statement_record: stmt_rec,
+                proof_record: proof_rec,
+            },
+        );
+    }
+
+    out
+}
+
+/// Resolve a user-supplied slot identifier (exact slot ID or unambiguous `thread/card` ref).
+pub fn resolve_slot_id(insp: &ManuscriptInspection, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if insp.slots.contains_key(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    let matches: Vec<&String> = insp
+        .slots
+        .iter()
+        .filter(|(_, s)| s.card_ref == trimmed)
+        .map(|(k, _)| k)
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => bail!(
+            "unknown slot `{trimmed}` in manuscript `{}` (run `autocrank manuscript inspect {}` to list slot IDs)",
+            insp.slug,
+            insp.slug
+        ),
+        _ => bail!(
+            "ambiguous card reference `{trimmed}` matches multiple slots ({}); pass an explicit slot ID",
+            matches
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Re-key `.evidence/_manuscripts/_slots/<slug>.json` after `card move` / `thread extract` / `thread merge`.
+pub fn rekey_slot_receipts_file(
+    root: &Path,
+    slug: &str,
+    card_renames: &BTreeMap<String, String>,
+    slot_renames: &BTreeMap<String, String>,
+) -> Result<bool> {
+    if card_renames.is_empty() && slot_renames.is_empty() {
+        return Ok(false);
+    }
+    let path = slot_receipts_path(root, slug)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut file = load_manuscript_slot_receipts_strict(root, slug)?;
+    let mut changed = false;
+    let mut new_slots = BTreeMap::new();
+
+    let rekey_proof_rec = |rec: &mut SlotProofAuditRecord, changed_flag: &mut bool| {
+        if rec
+            .backing_merkle_hashes
+            .keys()
+            .any(|k| card_renames.contains_key(k))
+        {
+            let mut next = BTreeMap::new();
+            for (k, v) in std::mem::take(&mut rec.backing_merkle_hashes) {
+                let nk = card_renames.get(&k).cloned().unwrap_or(k);
+                next.insert(nk, v);
+            }
+            rec.backing_merkle_hashes = next;
+            *changed_flag = true;
+        }
+    };
+
+    for (old_slot, mut ev) in std::mem::take(&mut file.slots) {
+        let new_slot = match slot_renames.get(&old_slot) {
+            Some(ns) if ns != &old_slot => {
+                changed = true;
+                ns.clone()
+            }
+            _ => old_slot,
+        };
+        if let Some(nc) = card_renames.get(&ev.card_ref)
+            && nc != &ev.card_ref
+        {
+            ev.card_ref = nc.clone();
+            changed = true;
+        }
+        if let Some(ref mut pr) = ev.proof_audit {
+            rekey_proof_rec(pr, &mut changed);
+        }
+        for pr in &mut ev.proof_history {
+            rekey_proof_rec(pr, &mut changed);
+        }
+        new_slots.insert(new_slot, ev);
+    }
+    file.slots = new_slots;
+
+    if changed {
+        save_manuscript_slot_receipts(root, slug, &file)?;
+    }
+    Ok(changed)
+}
+
+/// Extract the manuscript slug from `.evidence/_manuscripts/_slots/<slug>.json`.
+pub fn manuscript_slug_from_slot_receipt_path(rel_path: &str) -> Option<&str> {
+    let norm = rel_path.trim_start_matches("./");
+    let fname = norm.strip_prefix(".evidence/_manuscripts/_slots/")?;
+    if fname.contains('/') {
+        return None;
+    }
+    fname
+        .strip_suffix(".json")
+        .or_else(|| fname.strip_suffix(".JSON"))
+        .filter(|s| !s.is_empty())
+}
+
+/// Helper used by CLI/UI when resolving a single slot's fingerprints on demand.
+pub fn compute_slot_audit_fingerprints(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    insp: &ManuscriptInspection,
+    slot_id: &str,
+) -> Result<SlotAuditFingerprints> {
+    let mut all = compute_all_slot_fingerprints(ws, ws_eval, insp);
+    all.remove(slot_id)
+        .ok_or_else(|| anyhow!("slot `{slot_id}` not found in manuscript `{}`", insp.slug))
+}

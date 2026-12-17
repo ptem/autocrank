@@ -2,10 +2,11 @@ use super::json_err;
 use crate::drivers::load_drivers;
 use crate::library::detect_llm_chat_artifact_line;
 use crate::manuscript::{
-    CardEnvKind, CardRenderMode, CardSyncAction, PaperItem, PaperManifest, PaperSection,
-    ParsedManuscriptSource, ProseStashFile, StashedProseEntry, heading_kind_label,
-    load_prose_stash, manuscript_dir, parse_fenced_manuscript, save_paper_manifest,
-    save_prose_stash, sync_manuscript_files, validate_manuscript_slug,
+    CardEnvKind, CardRenderMode, CardSyncAction, CardSyncState, PaperItem, PaperManifest,
+    PaperSection, ParsedManuscriptSource, ProseStashFile, StashedProseEntry, heading_kind_label,
+    inspect_manuscript, load_prose_stash, manuscript_dir, parse_fenced_manuscript,
+    rewrite_slot_outer_wrapper_in_file, save_paper_manifest, save_prose_stash,
+    sync_manuscript_files, validate_manuscript_slug,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{load_ws_api, verify_mutation};
@@ -51,6 +52,20 @@ pub struct StructureRequest {
     card_ref: String,
     #[serde(default)]
     mode: String,
+    #[serde(default)]
+    env: String,
+    #[serde(default)]
+    slot: String,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    clear_display_title: bool,
+    #[serde(default)]
+    backing: Option<Vec<String>>,
+    #[serde(default)]
+    prose_id: String,
+    #[serde(default)]
+    setup: Option<bool>,
     #[serde(default)]
     stash_prose: bool,
     #[serde(default)]
@@ -138,15 +153,62 @@ fn resolve_target_heading_id(req: &StructureRequest) -> &str {
     }
 }
 
-fn remove_card_everywhere(manifest: &mut PaperManifest, card_ref: &str) {
+fn take_first_card_item(manifest: &mut PaperManifest, card_ref: &str) -> Option<PaperItem> {
+    let mut extracted: Option<PaperItem> = None;
     for s in &mut manifest.sections {
+        if let Some(pos) = s
+            .items
+            .iter()
+            .position(|it| matches!(it, PaperItem::Card { card, .. } if card == card_ref))
+        {
+            let it = s.items.remove(pos);
+            if extracted.is_none() {
+                extracted = Some(it);
+            }
+        }
         s.items
             .retain(|it| !matches!(it, PaperItem::Card { card, .. } if card == card_ref));
         for sb in &mut s.subsections {
+            if extracted.is_none()
+                && let Some(pos) = sb
+                    .items
+                    .iter()
+                    .position(|it| matches!(it, PaperItem::Card { card, .. } if card == card_ref))
+            {
+                extracted = Some(sb.items.remove(pos));
+            }
             sb.items
                 .retain(|it| !matches!(it, PaperItem::Card { card, .. } if card == card_ref));
         }
     }
+    extracted
+}
+
+fn find_card_item_by_slot_mut<'a>(
+    manifest: &'a mut PaperManifest,
+    slot_id: &str,
+) -> Option<&'a mut PaperItem> {
+    for s in &mut manifest.sections {
+        for it in &mut s.items {
+            if it.effective_slot_id().as_deref() == Some(slot_id) {
+                return Some(it);
+            }
+        }
+        for sb in &mut s.subsections {
+            for it in &mut sb.items {
+                if it.effective_slot_id().as_deref() == Some(slot_id) {
+                    return Some(it);
+                }
+            }
+        }
+    }
+    None
+}
+
+enum PostSyncSlotFollowup {
+    None,
+    AcceptSlot(String),
+    RewriteWrapper(String),
 }
 
 fn stash_prose_items(
@@ -156,7 +218,7 @@ fn stash_prose_items(
     stash: &mut ProseStashFile,
 ) {
     for it in items {
-        if let PaperItem::Prose { prose, label } = it {
+        if let PaperItem::Prose { prose, label, .. } = it {
             let text = parsed
                 .prose_blocks
                 .get(prose)
@@ -384,6 +446,7 @@ fn apply_item_op(
                     PaperItem::Prose {
                         prose: pid.clone(),
                         label: None,
+                        setup: false,
                     },
                 );
                 prose_overrides.insert(pid.clone(), String::new());
@@ -420,6 +483,7 @@ fn apply_item_op(
                 manifest.sections[0].items.push(PaperItem::Prose {
                     prose: pid.clone(),
                     label: (!entry.label.is_empty()).then_some(entry.label),
+                    setup: false,
                 });
                 prose_overrides.insert(pid.clone(), entry.text);
                 *new_prose_id = Some(pid);
@@ -456,6 +520,8 @@ fn apply_item_op(
                         mode: CardRenderMode::parse(&req.mode).unwrap_or(CardRenderMode::Full),
                         env: CardEnvKind::Auto,
                         slot: None,
+                        display_title: None,
+                        backing: Vec::new(),
                     },
                 );
             }
@@ -463,18 +529,17 @@ fn apply_item_op(
         }
         "move_dep_before" => {
             let dep = req.card_ref.trim().to_string();
-            remove_card_everywhere(manifest, &dep);
+            let existing_item = take_first_card_item(manifest, &dep).unwrap_or(PaperItem::Card {
+                card: dep,
+                mode: CardRenderMode::Full,
+                env: CardEnvKind::Auto,
+                slot: None,
+                display_title: None,
+                backing: Vec::new(),
+            });
             if let Some(items) = container_items_mut(manifest, &req.container) {
                 let idx = req.index.unwrap_or(0).min(items.len());
-                items.insert(
-                    idx,
-                    PaperItem::Card {
-                        card: dep,
-                        mode: CardRenderMode::Full,
-                        env: CardEnvKind::Auto,
-                        slot: None,
-                    },
-                );
+                items.insert(idx, existing_item);
             }
             true
         }
@@ -491,9 +556,70 @@ fn apply_item_op(
             if let Some(cmode) = CardRenderMode::parse(&req.mode)
                 && let Some(items) = container_items_mut(manifest, &req.container)
                 && let Some(idx) = req.index
-                && let Some(PaperItem::Card { mode, .. }) = items.get_mut(idx)
+                && let Some(PaperItem::Card {
+                    card, mode, slot, ..
+                }) = items.get_mut(idx)
             {
+                let old_base = format!("{card}:{}", mode.as_str());
+                if let Some(existing_slot) = slot.as_deref()
+                    && (existing_slot == old_base
+                        || existing_slot.starts_with(&format!("{old_base}#")))
+                {
+                    *slot = None;
+                }
                 *mode = cmode;
+            }
+            true
+        }
+        "set_prose_setup" => {
+            let flag = req.setup.unwrap_or(false);
+            if !req.prose_id.trim().is_empty() {
+                let target_pid = req.prose_id.trim();
+                for s in &mut manifest.sections {
+                    for it in &mut s.items {
+                        if let PaperItem::Prose { prose, setup, .. } = it
+                            && prose == target_pid
+                        {
+                            *setup = flag;
+                        }
+                    }
+                    for sb in &mut s.subsections {
+                        for it in &mut sb.items {
+                            if let PaperItem::Prose { prose, setup, .. } = it
+                                && prose == target_pid
+                            {
+                                *setup = flag;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(items) = container_items_mut(manifest, &req.container)
+                && let Some(idx) = req.index
+                && let Some(PaperItem::Prose { setup, .. }) = items.get_mut(idx)
+            {
+                *setup = flag;
+            }
+            true
+        }
+        "set_card_backing" => {
+            let slot_key = req.slot.trim();
+            let target_item = if !slot_key.is_empty() {
+                find_card_item_by_slot_mut(manifest, slot_key)
+            } else {
+                container_items_mut(manifest, &req.container)
+                    .and_then(|items| req.index.and_then(|idx| items.get_mut(idx)))
+            };
+            if let Some(PaperItem::Card { backing, .. }) = target_item
+                && let Some(ref raw_list) = req.backing
+            {
+                let mut clean = Vec::new();
+                for b in raw_list {
+                    let t = b.trim();
+                    if !t.is_empty() && t.contains('/') && !clean.iter().any(|x| x == t) {
+                        clean.push(t.to_string());
+                    }
+                }
+                *backing = clean;
             }
             true
         }
@@ -605,21 +731,70 @@ pub async fn structure_manuscript_handler(
         };
     }
 
+    let ws_eval = evaluate_workspace(&ws);
+    let pre_insp = inspect_manuscript(&ws, &ws_eval, &slug).ok();
     let parsed = parse_fenced_manuscript(&existing_src, manifest.engine);
     let mut stash = load_prose_stash(&ws.root, &slug).unwrap_or_default();
     let mut prose_overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut new_prose_id: Option<String> = None;
     let mut focus_sec_id: Option<String> = None;
+    let mut slot_followup = PostSyncSlotFollowup::None;
 
-    let handled = apply_section_op(&req, &mut manifest, &parsed, &mut stash, &mut focus_sec_id)
-        || apply_item_op(
-            &req,
-            &mut manifest,
-            &parsed,
-            &mut stash,
-            &mut prose_overrides,
-            &mut new_prose_id,
-        );
+    let handled = if req.op == "set_card_env" || req.op == "set_card_display_title" {
+        let slot_key = req.slot.trim();
+        let target_item = if !slot_key.is_empty() {
+            find_card_item_by_slot_mut(&mut manifest, slot_key)
+        } else {
+            container_items_mut(&mut manifest, &req.container)
+                .and_then(|items| req.index.and_then(|idx| items.get_mut(idx)))
+        };
+        if let Some(PaperItem::Card {
+            card,
+            mode,
+            env,
+            slot,
+            display_title,
+            ..
+        }) = target_item
+        {
+            let eff_slot = PaperItem::card_slot_id(card, *mode, slot.as_deref());
+            if req.op == "set_card_env" {
+                let Some(next_env) = CardEnvKind::parse(&req.env) else {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid env `{}`", req.env),
+                    );
+                };
+                *env = next_env;
+            } else if req.clear_display_title {
+                *display_title = None;
+            } else if let Some(ref dt) = req.display_title {
+                *display_title = Some(dt.trim().to_string());
+            }
+            let prev_state = pre_insp
+                .as_ref()
+                .and_then(|pi| pi.slots.get(&eff_slot))
+                .map(|s| s.state);
+            slot_followup = match prev_state {
+                Some(CardSyncState::Synced) => PostSyncSlotFollowup::AcceptSlot(eff_slot),
+                Some(CardSyncState::LocalOverride) => {
+                    PostSyncSlotFollowup::RewriteWrapper(eff_slot)
+                }
+                _ => PostSyncSlotFollowup::None,
+            };
+        }
+        true
+    } else {
+        apply_section_op(&req, &mut manifest, &parsed, &mut stash, &mut focus_sec_id)
+            || apply_item_op(
+                &req,
+                &mut manifest,
+                &parsed,
+                &mut stash,
+                &mut prose_overrides,
+                &mut new_prose_id,
+            )
+    };
     if !handled {
         return json_err(StatusCode::BAD_REQUEST, format!("Unknown op `{}`", req.op));
     }
@@ -631,15 +806,15 @@ pub async fn structure_manuscript_handler(
     if let Err(e) = save_prose_stash(&ws.root, &slug, &stash) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    let ws_eval = evaluate_workspace(&ws);
-    if let Err(e) = sync_manuscript_files(
-        &ws,
-        &ws_eval,
-        &slug,
-        &CardSyncAction::PreserveExisting,
-        &prose_overrides,
-    ) {
+    let sync_action = match &slot_followup {
+        PostSyncSlotFollowup::AcceptSlot(s) => CardSyncAction::AcceptSlot(s.clone()),
+        _ => CardSyncAction::PreserveExisting,
+    };
+    if let Err(e) = sync_manuscript_files(&ws, &ws_eval, &slug, &sync_action, &prose_overrides) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let PostSyncSlotFollowup::RewriteWrapper(ref slot_id) = slot_followup {
+        let _ = rewrite_slot_outer_wrapper_in_file(&ws, &ws_eval, &slug, slot_id);
     }
 
     let drivers = load_drivers(&state.root).unwrap_or_default();

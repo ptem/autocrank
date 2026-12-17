@@ -264,6 +264,17 @@ pub fn run_manuscript_prechecks_for_path(
     ws: Option<&Workspace>,
     td: Option<&ThreadData>,
 ) -> ManuscriptPrecheckReport {
+    run_manuscript_prechecks_with_inspection(raw, rel_path, ws, td, None)
+}
+
+/// Path-, workspace-, and managed-manuscript-inspection-aware prechecks.
+pub fn run_manuscript_prechecks_with_inspection(
+    raw: &str,
+    rel_path: &str,
+    ws: Option<&Workspace>,
+    td: Option<&ThreadData>,
+    insp: Option<&super::sync::ManuscriptInspection>,
+) -> ManuscriptPrecheckReport {
     let is_typst = rel_path.to_ascii_lowercase().ends_with(".typ");
     let budget = manuscript_char_budget();
     let (body, body_start_line) = if is_typst {
@@ -447,5 +458,127 @@ pub fn run_manuscript_prechecks_for_path(
 
     check_citations_and_sources(raw, body, body_start_line, rel_path, ws, td, &mut report);
 
+    if let Some(ms_insp) = insp {
+        for (slot_id, target) in &ms_insp.unplaced_wikilinks {
+            report.warnings.push(ManuscriptPrecheckFinding {
+                code: "unplaced_wikilink".into(),
+                message: format!(
+                    "Slot `{slot_id}` references unplaced non-backing card `{target}` via wikilink; place it, attach it as `backing`, or rewrite the link."
+                ),
+            });
+        }
+        if let Some(w) = ws {
+            append_slot_audit_precheck_findings(w, ms_insp, &mut report);
+        }
+    }
+
     report
+}
+
+fn append_slot_audit_precheck_findings(
+    ws: &Workspace,
+    ms_insp: &super::sync::ManuscriptInspection,
+    report: &mut ManuscriptPrecheckReport,
+) {
+    use super::slot_audit::{
+        SlotFidelityState, SlotProofState, evaluate_all_slot_audits, load_manuscript_slot_receipts,
+    };
+
+    let ws_eval = crate::merkle::evaluate_workspace(ws);
+    let receipts = load_manuscript_slot_receipts(&ws.root, &ms_insp.slug);
+    let evals = evaluate_all_slot_audits(ws, &ws_eval, ms_insp, &receipts);
+
+    for (slot_id, ev) in evals {
+        match ev.statement_state {
+            SlotFidelityState::Current(v) if v.is_blocking() => {
+                let sum = ev
+                    .statement_record
+                    .as_ref()
+                    .map(|r| r.summary.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("semantic statement drift detected");
+                report.blockers.push(ManuscriptPrecheckFinding {
+                    code: "slot_statement_drift".into(),
+                    message: format!("Slot `{slot_id}` statement fidelity is `{v}`: {sum}"),
+                });
+            }
+            SlotFidelityState::Current(super::slot_audit::SlotFidelityVerdict::Abstain)
+                if ev.statement_needs_audit =>
+            {
+                let sum = ev
+                    .statement_record
+                    .as_ref()
+                    .map(|r| r.summary.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("referee abstained");
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "slot_statement_abstained".into(),
+                    message: format!("Slot `{slot_id}` statement fidelity abstained: {sum}"),
+                });
+            }
+            SlotFidelityState::Stale(prev) => {
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "slot_statement_unchecked".into(),
+                    message: format!(
+                        "Slot `{slot_id}` statement fidelity receipt is stale (prior verdict: `{prev}`); re-run statement fidelity."
+                    ),
+                });
+            }
+            SlotFidelityState::Unchecked => {
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "slot_statement_unchecked".into(),
+                    message: format!(
+                        "Slot `{slot_id}` has locally edited statement wording without a current Statement Fidelity check."
+                    ),
+                });
+            }
+            SlotFidelityState::NotNeeded | SlotFidelityState::Current(_) => {}
+        }
+
+        match ev.proof_state {
+            SlotProofState::Current(v) if v.is_blocking() => {
+                let sum = ev
+                    .proof_record
+                    .as_ref()
+                    .map(|r| r.summary.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("proof audit reported a gap or error");
+                report.blockers.push(ManuscriptPrecheckFinding {
+                    code: "slot_proof_failed".into(),
+                    message: format!("Slot `{slot_id}` proof audit is `{v}`: {sum}"),
+                });
+            }
+            SlotProofState::Current(super::slot_audit::SlotProofVerdict::Abstain)
+                if ev.proof_needs_audit =>
+            {
+                let sum = ev
+                    .proof_record
+                    .as_ref()
+                    .map(|r| r.summary.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("referee abstained");
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "slot_proof_abstained".into(),
+                    message: format!("Slot `{slot_id}` proof audit abstained: {sum}"),
+                });
+            }
+            SlotProofState::Stale(prev) => {
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "slot_proof_unchecked".into(),
+                    message: format!(
+                        "Slot `{slot_id}` proof audit receipt is stale (prior verdict: `{prev}`); re-run proof audit."
+                    ),
+                });
+            }
+            SlotProofState::Unchecked => {
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "slot_proof_unchecked".into(),
+                    message: format!(
+                        "Slot `{slot_id}` has locally edited proof/statement wording without a current Proof Audit."
+                    ),
+                });
+            }
+            SlotProofState::NotNeeded | SlotProofState::Current(_) => {}
+        }
+    }
 }

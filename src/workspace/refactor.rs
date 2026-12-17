@@ -475,9 +475,13 @@ pub fn plan_move_cards(
                 .iter()
                 .chain(sec.subsections.iter().flat_map(|sub| sub.items.iter()))
                 .any(|it| match it {
-                    PaperItem::Card { card, .. } => {
+                    PaperItem::Card { card, backing, .. } => {
                         let (ct, cc) = parse_card_ref("", card);
-                        ct == src_thread && moved_set.contains(cc)
+                        (ct == src_thread && moved_set.contains(cc))
+                            || backing.iter().any(|b| {
+                                let (bt, bc) = parse_card_ref("", b);
+                                bt == src_thread && moved_set.contains(bc)
+                            })
                     }
                     PaperItem::Prose { .. } => false,
                 })
@@ -867,12 +871,16 @@ mod tests {
             mode: CardRenderMode::Full,
             env: CardEnvKind::Auto,
             slot: None,
+            display_title: None,
+            backing: Vec::new(),
         });
         manifest.sections[0].items.push(PaperItem::Card {
             card: "main/lem1".into(),
             mode: CardRenderMode::Full,
             env: CardEnvKind::Auto,
             slot: None,
+            display_title: None,
+            backing: Vec::new(),
         });
         manifest.ensure_unique_slots();
         save_paper_manifest(root, "paper", &manifest).unwrap();
@@ -1102,12 +1110,16 @@ mod tests {
             mode: CardRenderMode::Statement,
             env: CardEnvKind::Theorem,
             slot: None,
+            display_title: None,
+            backing: Vec::new(),
         });
         manifest.sections[0].items.push(PaperItem::Card {
             card: "main/mov".into(),
             mode: CardRenderMode::Statement,
             env: CardEnvKind::Theorem,
             slot: Some("main/mov:statement#2".into()),
+            display_title: None,
+            backing: Vec::new(),
         });
         save_paper_manifest(root, "paper", &manifest).unwrap();
         sync_manuscript_files(

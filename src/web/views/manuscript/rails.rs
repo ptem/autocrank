@@ -5,7 +5,7 @@ use crate::manuscript::{
 };
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
-use crate::model::{CardKind, Lifecycle};
+use crate::model::{CardKind, EffortLevel, Lifecycle};
 use crate::web::state::AccessMode;
 use crate::web::views::ui::{card_kind_code, render_driver_options};
 use crate::workspace::Workspace;
@@ -301,6 +301,7 @@ pub(super) fn count_right_rail_issues(
         + insp.missing_deps.values().map(Vec::len).sum::<usize>()
         + insp.out_of_order_deps.values().map(Vec::len).sum::<usize>()
         + insp.flagged_source_placed.len()
+        + insp.unverified_backing.len()
         + insp.macro_conflicts().len()
 }
 
@@ -308,6 +309,7 @@ pub(super) struct RightRailCtx<'a> {
     pub receipt: Option<&'a ManuscriptVerifyReceipt>,
     pub drivers: &'a DriversFile,
     pub default_referee: &'a str,
+    pub default_effort: EffortLevel,
     pub active_job: Option<&'a str>,
     pub mode: AccessMode,
     pub csrf_token: &'a str,
@@ -322,6 +324,7 @@ pub(super) fn render_right_rail_inner(
         receipt,
         drivers,
         default_referee,
+        default_effort,
         active_job,
         mode,
         csrf_token,
@@ -453,6 +456,7 @@ pub(super) fn render_right_rail_inner(
         && pre.warnings.is_empty()
         && insp.flagged_source_placed.is_empty()
         && insp.unverified_placed.is_empty()
+        && insp.unverified_backing.is_empty()
     {
         checks_html.push_str(
             r#"<div class="ms-gate-row is-ok"><span class="ms-st ok"><span class="ms-dot ok"></span>0 blockers &middot; citations &amp; refs clean.</span></div>"#,
@@ -490,79 +494,31 @@ pub(super) fn render_right_rail_inner(
                 escape_html(unv)
             ));
         }
+        for (owner, backing) in &insp.unverified_backing {
+            checks_html.push_str(&format!(
+                r#"<div class="ms-gate-row is-warn"><span class="muted">Unverified backing helper:</span> <span class="mono">{}</span> <span class="subtle">for {}</span></div>"#,
+                escape_html(backing),
+                escape_html(owner.split('/').next_back().unwrap_or(owner))
+            ));
+        }
     }
     checks_html.push_str("</div>");
 
     // 2. Seam audit tab body.
-    let (seam_tone, seam_label) = match receipt {
-        None => ("mute", "NOT RUN"),
-        Some(r) if r.file_hash != insp.source_sha256 => ("warn", "STALE"),
-        Some(r) => match r.verdict {
-            ManuscriptVerdict::Pass => ("ok", "PASS"),
-            ManuscriptVerdict::NeedsRevision => ("warn", "NEEDS_REVISION"),
-            ManuscriptVerdict::Fail => ("err", "FAIL"),
+    let (seam_tone, seam_html) = render_right_rail_seam_pane(
+        insp,
+        &slug_esc,
+        &csrf_esc,
+        &RightRailCtx {
+            receipt,
+            drivers,
+            default_referee,
+            default_effort,
+            active_job,
+            mode,
+            csrf_token,
         },
-    };
-    let mut seam_html = format!(
-        r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Blind standalone referee</span><span class="ms-st {seam_tone}">{seam_label}</span></div><p class="small muted">Reads compiled source with zero card-side context and stripped marker comments to catch dropped hypotheses and notation drift.</p>"#
     );
-    if !ro {
-        let mut drv_list: Vec<(&str, &crate::drivers::DriverConfig)> = drivers
-            .drivers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
-        drv_list.sort_by_key(|(k, _)| *k);
-        let opts = render_driver_options(&drv_list, default_referee);
-        if !drv_list.is_empty() {
-            seam_html.push_str(&format!(
-                r##"<form method="post" action="/manuscript/{slug_esc}/verify" class="form-stack" data-no-dirty="1">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <label class="small">Referee driver
-    <select name="driver">{opts}</select>
-  </label>
-  <button type="submit" class="btn">Run seam audit</button>
-</form>"##
-            ));
-        } else {
-            seam_html.push_str(
-                r#"<div class="small subtle">Configure a driver in Settings to run blind seam audits.</div>"#,
-            );
-        }
-    }
-    if let Some(jid) = active_job {
-        seam_html.push_str(&format!(
-            r#"<div class="ms-job-box"><div class="small muted">Live seam audit output</div><pre id="job-live-log" data-job-id="{}" class="mono small"></pre></div>"#,
-            escape_html(jid)
-        ));
-    }
-    seam_html.push_str("</div>");
-
-    if let Some(rec) = receipt {
-        seam_html.push_str(
-            r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Findings</span></div>"#,
-        );
-        if rec.must_fix.is_empty() && rec.ignorable.is_empty() {
-            seam_html.push_str(&format!(
-                r#"<div class="ms-gate-row is-ok">{}</div>"#,
-                escape_html(rec.summary.trim())
-            ));
-        } else {
-            for m in &rec.must_fix {
-                seam_html.push_str(&format!(
-                    r#"<div class="ms-gate-row is-err"><div class="t-err fw-500">MUST_FIX</div><div class="muted ms-gate-sub">{}</div></div>"#,
-                    escape_html(m)
-                ));
-            }
-            for ig in &rec.ignorable {
-                seam_html.push_str(&format!(
-                    r#"<div class="ms-gate-row is-warn"><div class="fw-500">NOTE</div><div class="muted ms-gate-sub">{}</div></div>"#,
-                    escape_html(ig)
-                ));
-            }
-        }
-        seam_html.push_str("</div>");
-    }
 
     // 3. Export tab body.
     let src_name = insp.manifest.engine.source_filename();
@@ -601,6 +557,124 @@ pub(super) fn render_right_rail_inner(
         c_hid = if active_seam { " hidden" } else { "" },
         s_hid = if active_seam { "" } else { " hidden" },
     )
+}
+
+fn render_right_rail_seam_pane(
+    insp: &ManuscriptInspection,
+    slug_esc: &str,
+    csrf_esc: &str,
+    ctx: &RightRailCtx<'_>,
+) -> (&'static str, String) {
+    let ro = ctx.mode.is_read_only();
+    let (seam_tone, seam_label) = match ctx.receipt {
+        None => ("mute", "NOT RUN"),
+        Some(r) if r.file_hash != insp.source_sha256 => ("warn", "STALE"),
+        Some(r) => match r.verdict {
+            ManuscriptVerdict::Pass => ("ok", "PASS"),
+            ManuscriptVerdict::NeedsRevision => ("warn", "NEEDS_REVISION"),
+            ManuscriptVerdict::Fail => ("err", "FAIL"),
+        },
+    };
+    let mut seam_html = format!(
+        r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Blind standalone referee</span><span class="ms-st {seam_tone}">{seam_label}</span></div><p class="small muted">Reads compiled source with zero card-side context and stripped marker comments to catch dropped hypotheses and notation drift.</p>"#
+    );
+    if !ro {
+        let mut drv_list: Vec<(&str, &crate::drivers::DriverConfig)> = ctx
+            .drivers
+            .drivers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        drv_list.sort_by_key(|(k, _)| *k);
+        let opts = render_driver_options(&drv_list, ctx.default_referee);
+        if !drv_list.is_empty() {
+            let mut effort_opts = String::new();
+            for lvl in [
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::Max,
+            ] {
+                let sel = if lvl == ctx.default_effort {
+                    " selected"
+                } else {
+                    ""
+                };
+                effort_opts.push_str(&format!(
+                    r#"<option value="{v}"{sel}>{v}</option>"#,
+                    v = lvl.as_str()
+                ));
+            }
+            seam_html.push_str(&format!(
+                r##"<form method="post" action="/manuscript/{slug_esc}/verify" class="form-stack" data-ms-seam-form="1" data-no-dirty="1">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <label class="small">Referee driver
+    <select name="driver">{opts}</select>
+  </label>
+  <div class="ms-seam-opts">
+    <label class="small">Model (optional)
+      <input type="text" name="model" placeholder="default" />
+    </label>
+    <label class="small">Effort
+      <select name="effort">{effort_opts}</select>
+    </label>
+  </div>
+  <button type="submit" class="btn">Run seam audit</button>
+</form>"##
+            ));
+        } else {
+            seam_html.push_str(
+                r#"<div class="small subtle">Configure a driver in Settings to run blind seam audits.</div>"#,
+            );
+        }
+    }
+    if let Some(jid) = ctx.active_job {
+        let jid_esc = escape_html(jid);
+        let cancel_btn = if ro {
+            String::new()
+        } else {
+            format!(
+                r#"<button type="button" class="btn ms-xs err-quiet" id="ms-job-cancel-btn" data-ms-cancel-job="{jid_esc}">Cancel</button>"#
+            )
+        };
+        seam_html.push_str(&format!(
+            r#"<div class="ms-job-box" id="ms-live-job-box"><div class="ms-job-head"><span class="small muted" id="ms-job-label">Live seam audit output</span>{cancel_btn}</div><pre id="job-live-log" data-job-id="{jid_esc}" class="mono small"></pre></div>"#
+        ));
+    }
+    seam_html.push_str("</div>");
+
+    if let Some(rec) = ctx.receipt {
+        let report_btn = if ctx.mode.is_static_export() {
+            String::new()
+        } else {
+            r#"<button type="button" class="btn ms-xs ghost" data-ms-open-report="seam">Full report</button>"#
+                .to_string()
+        };
+        seam_html.push_str(&format!(
+            r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Findings</span>{report_btn}</div>"#
+        ));
+        if rec.must_fix.is_empty() && rec.ignorable.is_empty() {
+            seam_html.push_str(&format!(
+                r#"<div class="ms-gate-row is-ok">{}</div>"#,
+                escape_html(rec.summary.trim())
+            ));
+        } else {
+            for m in &rec.must_fix {
+                seam_html.push_str(&format!(
+                    r#"<div class="ms-gate-row is-err"><div class="t-err fw-500">MUST_FIX</div><div class="muted ms-gate-sub">{}</div></div>"#,
+                    escape_html(m)
+                ));
+            }
+            for ig in &rec.ignorable {
+                seam_html.push_str(&format!(
+                    r#"<div class="ms-gate-row is-warn"><div class="fw-500">NOTE</div><div class="muted ms-gate-sub">{}</div></div>"#,
+                    escape_html(ig)
+                ));
+            }
+        }
+        seam_html.push_str("</div>");
+    }
+    (seam_tone, seam_html)
 }
 
 fn render_right_rail_export_pane(
@@ -642,6 +716,7 @@ fn render_right_rail_export_pane(
             r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Gerby / Stacks export</span><span class="mono subtle">tags/tags</span></div>
   <div class="subtle small ms-gerby-desc">One-way chapter <code>.tex</code> tree + append-only 4-char tags under <span class="mono">manuscripts/{slug_esc}/gerby/</span>.</div>
   <label class="ms-gerby-opt small"><input type="checkbox" id="ms-gerby-verified" /> Verified claims only</label>
+  <label class="ms-gerby-opt small"><input type="checkbox" id="ms-gerby-backing" /> Include backing helper cards</label>
   <div class="ms-btn-stack ms-gerby-actions"><button type="button" class="btn" id="ms-gerby-btn" data-ms-export-gerby="1">Export Gerby fileset</button></div>
   <div id="ms-gerby-status" class="small muted ms-compile-status" role="status" aria-live="polite"></div>
 </div>"#

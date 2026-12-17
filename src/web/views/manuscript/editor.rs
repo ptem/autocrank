@@ -1,11 +1,15 @@
+use super::slab_editor::{
+    render_card_slab_editor, render_paper_header_block, render_slot_audit_bar,
+};
 use super::tex::{render_pdf_view, render_tex_view};
 use crate::manuscript::{
     CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptInspection,
-    ManuscriptPrecheckReport, ManuscriptSummary, PaperItem, compute_page_geometry,
-    heading_kind_label,
+    ManuscriptPrecheckReport, ManuscriptSummary, PaperItem, SlotAuditEval, compute_page_geometry,
+    heading_kind_label, make_proof_sketch,
 };
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::web::state::AccessMode;
+use std::collections::BTreeMap;
 
 const DRAG_GRIP_SVG: &str = r#"<svg class="ms-grip-svg" width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1.15"/><circle cx="7" cy="3" r="1.15"/><circle cx="3" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="3" cy="11" r="1.15"/><circle cx="7" cy="11" r="1.15"/></svg>"#;
 
@@ -157,15 +161,28 @@ fn convert_tex_prose_chunk(chunk: &str) -> String {
     out
 }
 
-pub(super) fn render_center_inner(
-    insp: &ManuscriptInspection,
-    summaries: &[ManuscriptSummary],
-    pre: &ManuscriptPrecheckReport,
-    issue_count: usize,
-    mode: AccessMode,
-    msg: Option<&str>,
-    err: Option<&str>,
-) -> String {
+pub(super) struct CenterRenderCtx<'a> {
+    pub summaries: &'a [ManuscriptSummary],
+    pub pre: &'a ManuscriptPrecheckReport,
+    pub slot_evals: &'a BTreeMap<String, SlotAuditEval>,
+    pub has_drivers: bool,
+    pub issue_count: usize,
+    pub mode: AccessMode,
+    pub msg: Option<&'a str>,
+    pub err: Option<&'a str>,
+}
+
+pub(super) fn render_center_inner(insp: &ManuscriptInspection, ctx: CenterRenderCtx<'_>) -> String {
+    let CenterRenderCtx {
+        summaries,
+        pre,
+        slot_evals,
+        has_drivers,
+        issue_count,
+        mode,
+        msg,
+        err,
+    } = ctx;
     let ro = mode.is_read_only();
     let slug_esc = escape_html(&insp.slug);
     let (sub_ct, card_ct, prose_ct) = insp.manifest.count_blocks();
@@ -241,7 +258,7 @@ pub(super) fn render_center_inner(
         page_geom.text_width_px, page_geom.body_font_px
     );
 
-    let paper_doc_html = render_paper_document(insp, mode);
+    let paper_doc_html = render_paper_document(insp, mode, Some(slot_evals), has_drivers);
     let tex_pane_html = render_tex_view(insp, pre, mode);
     let pdf_pane_html = render_pdf_view(insp, mode);
 
@@ -329,11 +346,16 @@ fn render_sec_seam(ro: bool, sec_idx: usize) -> String {
     )
 }
 
-pub(super) fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMode) -> String {
+pub(super) fn render_paper_document(
+    insp: &ManuscriptInspection,
+    mode: AccessMode,
+    slot_evals: Option<&BTreeMap<String, SlotAuditEval>>,
+    has_drivers: bool,
+) -> String {
     let ro = mode.is_read_only();
     let metas = insp.manifest.heading_metas();
     let total = insp.manifest.sections.len();
-    let mut out = String::new();
+    let mut out = render_paper_header_block(insp, mode);
     out.push_str(&render_sec_seam(ro, 0));
 
     for (si, sec) in insp.manifest.sections.iter().enumerate() {
@@ -412,7 +434,18 @@ pub(super) fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMod
 
         let ckey = format!("sec:{}", sec.id);
         let has_children = meta.child_count > 0;
-        let items_html = render_item_list(&sec.items, &ckey, lvl, !has_children, insp, mode);
+        let items_html = render_item_list(
+            &sec.items,
+            &ItemListCtx {
+                ckey: &ckey,
+                level: lvl,
+                show_empty_hint: !has_children,
+                insp,
+                slot_evals,
+                has_drivers,
+                mode,
+            },
+        );
 
         out.push_str(&format!(
             r##"<section class="ms-doc-group ms-sec-block is-l{lvl}" id="ms-sec-{sec_id_esc}" data-ms-sec-idx="{si}" data-ms-sec-id="{sec_id_esc}" data-ms-sec-level="{lvl}" data-ms-drop="sec:{sec_id_esc}">
@@ -437,14 +470,26 @@ pub(super) fn render_paper_document(insp: &ManuscriptInspection, mode: AccessMod
     out
 }
 
-fn render_item_list(
-    items: &[PaperItem],
-    ckey: &str,
+struct ItemListCtx<'a> {
+    ckey: &'a str,
     level: u8,
     show_empty_hint: bool,
-    insp: &ManuscriptInspection,
+    insp: &'a ManuscriptInspection,
+    slot_evals: Option<&'a BTreeMap<String, SlotAuditEval>>,
+    has_drivers: bool,
     mode: AccessMode,
-) -> String {
+}
+
+fn render_item_list(items: &[PaperItem], ctx: &ItemListCtx<'_>) -> String {
+    let ItemListCtx {
+        ckey,
+        level,
+        show_empty_hint,
+        insp,
+        slot_evals,
+        has_drivers,
+        mode,
+    } = *ctx;
     let ro = mode.is_read_only();
     if items.is_empty() {
         return render_item_seam(ro, ckey, 0, level, show_empty_hint);
@@ -452,16 +497,21 @@ fn render_item_list(
     let mut out = render_item_seam(ro, ckey, 0, level, false);
     for (ii, item) in items.iter().enumerate() {
         match item {
-            PaperItem::Prose { prose, label } => {
-                out.push_str(&render_prose_block(
-                    prose,
-                    label.as_deref(),
+            PaperItem::Prose {
+                prose,
+                label,
+                setup,
+            } => {
+                out.push_str(&render_prose_block(&ProseBlockSpec {
+                    prose_id: prose,
+                    label: label.as_deref(),
+                    setup: *setup,
                     ckey,
-                    ii,
-                    items.len(),
+                    idx: ii,
+                    total: items.len(),
                     insp,
                     ro,
-                ));
+                }));
             }
             PaperItem::Card {
                 card,
@@ -471,14 +521,16 @@ fn render_item_list(
             } => {
                 let slot_id = PaperItem::card_slot_id(card, *cmode, slot.as_deref());
                 if let Some(slot_insp) = insp.slots.get(&slot_id) {
-                    out.push_str(&render_card_slab(
-                        slot_insp,
+                    out.push_str(&render_card_slab(&CardSlabSpec {
+                        slot: slot_insp,
+                        eval: slot_evals.and_then(|m| m.get(&slot_id)),
+                        has_drivers,
                         ckey,
-                        ii,
-                        items.len(),
+                        idx: ii,
+                        total: items.len(),
                         insp,
                         mode,
-                    ));
+                    }));
                 }
             }
         }
@@ -487,15 +539,28 @@ fn render_item_list(
     out
 }
 
-fn render_prose_block(
-    prose_id: &str,
-    label: Option<&str>,
-    ckey: &str,
+struct ProseBlockSpec<'a> {
+    prose_id: &'a str,
+    label: Option<&'a str>,
+    setup: bool,
+    ckey: &'a str,
     idx: usize,
     total: usize,
-    insp: &ManuscriptInspection,
+    insp: &'a ManuscriptInspection,
     ro: bool,
-) -> String {
+}
+
+fn render_prose_block(spec: &ProseBlockSpec<'_>) -> String {
+    let ProseBlockSpec {
+        prose_id,
+        label,
+        setup,
+        ckey,
+        idx,
+        total,
+        insp,
+        ro,
+    } = *spec;
     let pid_esc = escape_html(prose_id);
     let ckey_esc = escape_html(ckey);
     let parsed = insp.parsed.prose_blocks.get(prose_id);
@@ -536,6 +601,19 @@ fn render_prose_block(
     } else {
         format!(r#"<span class="ms-drag-grip" title="Drag to reorder">{DRAG_GRIP_SVG}</span>"#)
     };
+    let setup_tag = if setup {
+        r#"<span class="ms-setup-tag mono" title="Standing setup prose hashed into downstream statement fidelity and proof audits">SETUP</span>"#
+    } else {
+        ""
+    };
+    let setup_chk = if ro {
+        String::new()
+    } else {
+        let checked = if setup { " checked" } else { "" };
+        format!(
+            r#"<label class="ms-setup-chk small" title="Include this prose block in downstream Statement Fidelity and Proof Audit context"><input type="checkbox" data-ms-prose-setup="{pid_esc}"{checked} /> Setup</label>"#
+        )
+    };
     let tools = if ro {
         String::new()
     } else {
@@ -543,6 +621,7 @@ fn render_prose_block(
         let dn_dis = if idx + 1 >= total { " disabled" } else { "" };
         format!(
             r#"<div class="ms-hover-tools ms-prose-tools">
+  {setup_chk}
   <button type="button" class="btn ms-xs ghost" data-ms-jump-prose="{pid_esc}" data-ms-jump-label="{jump_label_esc}" title="Show in paper.tex">.tex</button>
   <button type="button" class="btn ms-icon-xs" data-ms-move-item="{ckey_esc}|{idx}|-1"{up_dis} title="Move up">&uarr;</button>
   <button type="button" class="btn ms-icon-xs" data-ms-move-item="{ckey_esc}|{idx}|1"{dn_dis} title="Move down">&darr;</button>
@@ -584,21 +663,35 @@ fn render_prose_block(
     <span class="ms-out-kind">&para;</span>
     <span class="ms-prose-snippet">{snip_esc}</span>
   </div>
-  <div class="ms-prose-rendered"{open_attr}>{rendered}</div>
+  <div class="ms-prose-rendered"{open_attr}>{setup_tag}{rendered}</div>
   {edit_wrap}
 </div>"##,
         snip_esc = escape_html(snippet)
     )
 }
 
-fn render_card_slab(
-    slot: &CardSlotInspection,
-    ckey: &str,
+struct CardSlabSpec<'a> {
+    slot: &'a CardSlotInspection,
+    eval: Option<&'a SlotAuditEval>,
+    has_drivers: bool,
+    ckey: &'a str,
     idx: usize,
     total: usize,
-    insp: &ManuscriptInspection,
+    insp: &'a ManuscriptInspection,
     mode: AccessMode,
-) -> String {
+}
+
+fn render_card_slab(spec: &CardSlabSpec<'_>) -> String {
+    let CardSlabSpec {
+        slot,
+        eval,
+        has_drivers,
+        ckey,
+        idx,
+        total,
+        insp,
+        mode,
+    } = *spec;
     let ro = mode.is_read_only();
     let is_static = mode.is_static_export();
     let slot_esc = escape_html(&slot.slot);
@@ -657,8 +750,19 @@ fn render_card_slab(
             slot.state,
             CardSyncState::LocalConflict | CardSyncState::LocalOverride
         );
+        let has_proof =
+            slot.mode != CardRenderMode::Statement && !slot.current_proof_tex.trim().is_empty();
+        let fold_proof_btn = if has_proof {
+            format!(
+                r#"<button type="button" class="btn ms-xs ghost" data-ms-fold-proof="{slot_esc}" aria-expanded="true">Hide proof</button>"#
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"<div class="ms-hover-tools">
+  <button type="button" class="btn ms-xs ghost" data-ms-edit-slot="{slot_esc}" title="Edit local statement/proof wording, environment, title, or backing helpers">Edit</button>
+  {fold_proof_btn}
   <select class="ms-sel-xs" data-ms-card-mode="{ckey_esc}|{idx}" aria-label="Presentation detail">{mode_opts}</select>
   <button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}" data-ms-jump-label="{jump_label_esc}">.tex</button>
   <button type="button" class="btn ms-icon-xs" data-ms-move-item="{ckey_esc}|{idx}|-1"{up_dis} title="Move up">&uarr;</button>
@@ -679,28 +783,44 @@ fn render_card_slab(
     };
 
     let mut body_html = String::new();
-    if slot.mode != CardRenderMode::Proof && !slot.fresh_statement_tex.trim().is_empty() {
+    if slot.mode != CardRenderMode::Proof && !slot.current_statement_tex.trim().is_empty() {
         body_html.push_str(&format!(
             r#"<div class="ms-slab-stmt">{}</div>"#,
-            render_tex_prose_preview(&slot.fresh_statement_tex)
+            render_tex_prose_preview(&slot.current_statement_tex)
         ));
     }
     if matches!(
         slot.mode,
         CardRenderMode::Full | CardRenderMode::Proof | CardRenderMode::Appendix
-    ) && !slot.fresh_proof_tex.trim().is_empty()
+    ) && !slot.current_proof_tex.trim().is_empty()
     {
         body_html.push_str(&format!(
             r#"<div class="ms-slab-proof"><em>Proof.</em> {}</div>"#,
-            render_tex_prose_preview(&slot.fresh_proof_tex)
+            render_tex_prose_preview(&slot.current_proof_tex)
         ));
-    } else if slot.mode == CardRenderMode::Sketch && !slot.fresh_proof_tex.trim().is_empty() {
-        let sk: String = slot.fresh_proof_tex.chars().take(180).collect();
+    } else if slot.mode == CardRenderMode::Sketch && !slot.current_proof_tex.trim().is_empty() {
+        let sk = make_proof_sketch(&slot.current_proof_tex);
         body_html.push_str(&format!(
             r#"<div class="ms-slab-proof"><em>Proof sketch.</em> {}</div>"#,
             render_tex_prose_preview(&sk)
         ));
     }
+
+    let backing_note = if slot.backing.is_empty() {
+        String::new()
+    } else {
+        let refs: Vec<String> = slot
+            .backing
+            .iter()
+            .map(|b| escape_html(b.split('/').next_back().unwrap_or(b)))
+            .collect();
+        format!(
+            r#"<div class="ms-slab-backing small subtle">Backed by <span class="mono">{}</span></div>"#,
+            refs.join(", ")
+        )
+    };
+    let editor_drawer = render_card_slab_editor(slot, ckey, idx, insp, ro);
+    let audit_bar = render_slot_audit_bar(slot, eval, mode, has_drivers);
 
     let mut dep_notes = String::new();
     if let Some(mdeps) = insp.missing_deps.get(&slot.card_ref) {
@@ -750,6 +870,13 @@ fn render_card_slab(
     };
     let thread_tag = slot.card_ref.split('/').next().unwrap_or("");
 
+    let eff_title_esc = escape_html(&slot.effective_title);
+    let title_span = if slot.effective_title.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<span class="ms-slab-title" title="{eff_title_esc}">{eff_title_esc}</span>"#)
+    };
+
     format!(
         r##"<div class="ms-card-slab ms-reorder-item{state_cls}" data-ms-slot="{slot_esc}"{drag_attr}>
   <div class="ms-card-slab-head">
@@ -757,7 +884,7 @@ fn render_card_slab(
       {grip}
       <span class="ms-out-kind">{kind} {num}</span>
       <span class="ms-slab-env">{env} {num}</span>
-      <span class="ms-slab-title" title="{title_esc}">{title_esc}</span>
+      {title_span}
       <span class="ms-slab-thread mono subtle">{thread_esc}</span>
       {mode_tag}
     </div>
@@ -767,6 +894,9 @@ fn render_card_slab(
     </div>
   </div>
   <div class="ms-card-slab-body">{body_html}</div>
+  {audit_bar}
+  {editor_drawer}
+  {backing_note}
   {dep_notes}
   <div class="ms-diff-slot diff-view" data-ms-diff-slot="{slot_esc}" hidden></div>
 </div>"##,

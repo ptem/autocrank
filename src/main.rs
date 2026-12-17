@@ -546,9 +546,14 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
         }
         Commands::Manuscript { action } => match action {
             ManuscriptAction::List
+            | ManuscriptAction::Inspect(_)
             | ManuscriptAction::Precheck { .. }
             | ManuscriptAction::Status { .. } => Ok(()),
             ManuscriptAction::New { .. }
+            | ManuscriptAction::Seed(_)
+            | ManuscriptAction::Meta(_)
+            | ManuscriptAction::SetProse(_)
+            | ManuscriptAction::SetSlot(_)
             | ManuscriptAction::Sync { .. }
             | ManuscriptAction::ExportBib { .. }
             | ManuscriptAction::ExportGerby { .. }
@@ -597,6 +602,10 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             ClaimAction::SetPriority { .. } => refuse("card set-priority", ""),
             ClaimAction::SetKind { .. } => refuse("card set-kind", ""),
             ClaimAction::Move { .. } => refuse("card move", ""),
+            ClaimAction::Extract(_) => refuse(
+                "card extract",
+                "workers must not create or rewire cards outside single-card isolation",
+            ),
             ClaimAction::FromExcerpt { lock, rewire, .. } => {
                 if *lock {
                     refuse(

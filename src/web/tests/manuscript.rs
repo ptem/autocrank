@@ -585,3 +585,160 @@ async fn manuscript_and_workspace_gerby_export_preserves_append_only_tags_and_ve
     let pos_t2 = ws_doc.find(r"\input{chapters/02-t2}").unwrap();
     assert!(pos_t1 < pos_t2);
 }
+
+#[tokio::test]
+async fn manuscript_slot_audits_modal_and_async_streaming() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_two_thread_ws(root);
+
+    // Register POSIX stub drivers in local drivers.toml so tests run cleanly in pure Nix sandboxes.
+    std::fs::write(
+        root.join("drivers.toml"),
+        r#"[drivers.stub-fid]
+kind = "cli"
+cmd = ["sh", "-c", "cat >/dev/null; printf '```autocrank-fidelity\nVERDICT: EQUIVALENT\nCHANGES: none\nABSTAIN_REASON: none\nSUMMARY: Equivalent statement.\n```\n'"]
+stdin_prompt = true
+
+[drivers.stub-proof]
+kind = "cli"
+cmd = ["sh", "-c", "cat >/dev/null; printf '```autocrank-slot-proof\nVERDICT: PASS\nFINDINGS: none\nABSTAIN_REASON: none\nSUMMARY: Sound proof.\n```\n'"]
+stdin_prompt = true
+"#,
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let ro_app = TestApp::read_only(root);
+
+    // 1. Create manuscript via Notes preset seeded with thread `t1`.
+    let r_new = app
+        .post_form(
+            "/manuscript/new",
+            "csrf=test-csrf&title=Audit+Paper&slug=audit-paper&engine=tex&preset=notes&seed_thread=t1",
+        )
+        .await;
+    assert_eq!(r_new.status(), StatusCode::SEE_OTHER);
+
+    // Quiet-when-clean: verbatim Synced slabs must NOT render `.ms-slot-audit-bar`.
+    let clean_html = app.get_ok("/manuscript/audit-paper").await;
+    assert!(!clean_html.contains("ms-slot-audit-bar"));
+    assert!(clean_html.contains("ms-ref-report-modal"));
+    assert!(clean_html.contains(r#"name="model""#));
+    assert!(clean_html.contains(r#"name="effort""#));
+
+    // ReadOnly keeps #ms-ref-report-modal; StaticExport omits it cleanly.
+    let ro_html = ro_app.get_ok("/manuscript/audit-paper").await;
+    assert!(ro_html.contains("ms-ref-report-modal"));
+    let static_dir = dir.path().join("static-audit-export");
+    export_static_site(root, &static_dir, false).unwrap();
+    let static_html =
+        std::fs::read_to_string(static_dir.join("manuscript/audit-paper/index.html")).unwrap();
+    assert!(!static_html.contains("ms-ref-report-modal"));
+
+    // 2. Edit a slot's local wording -> `.ms-slot-audit-bar` appears with Check statement + Audit proof!
+    let r_edit = app
+        .post_json(
+            "/manuscript/audit-paper/slot/edit",
+            r#"{"slot":"t1/base-lemma:full","statement":"Adapted base lemma statement.","proof":"Adapted base lemma proof."}"#,
+        )
+        .await;
+    assert_eq!(r_edit.status(), StatusCode::OK);
+
+    let mod_html = app.get_ok("/manuscript/audit-paper").await;
+    assert!(mod_html.contains("ms-slot-audit-bar"));
+    assert!(mod_html.contains(r#"data-ms-slot-fidelity="t1/base-lemma:full""#));
+    assert!(mod_html.contains(r#"data-ms-slot-proof="t1/base-lemma:full""#));
+
+    // 3. Launch async Statement Fidelity & Proof Audit via stub drivers and verify persisted receipts + modal API!
+    let req_fid = axum::http::Request::builder()
+        .method("POST")
+        .uri("/manuscript/audit-paper/slot/fidelity")
+        .header(axum::http::header::HOST, &app.host)
+        .header(axum::http::header::ORIGIN, format!("http://{}", app.host))
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .header("x-autocrank-csrf", "test-csrf")
+        .header("x-autocrank-async", "1")
+        .body(axum::body::Body::from(
+            "csrf=test-csrf&slot=t1/base-lemma:full&driver=stub-fid&effort=low",
+        ))
+        .unwrap();
+    let resp_fid = app.router.clone().oneshot(req_fid).await.unwrap();
+    assert_eq!(resp_fid.status(), StatusCode::OK);
+    let fid_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(resp_fid).await).unwrap();
+    assert_eq!(fid_json["ok"], true);
+    assert!(
+        fid_json["job_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("ms-fidelity-")
+    );
+
+    let req_prf = axum::http::Request::builder()
+        .method("POST")
+        .uri("/manuscript/audit-paper/slot/audit-proof")
+        .header(axum::http::header::HOST, &app.host)
+        .header(axum::http::header::ORIGIN, format!("http://{}", app.host))
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .header("x-autocrank-csrf", "test-csrf")
+        .header("x-autocrank-async", "1")
+        .body(axum::body::Body::from(
+            "csrf=test-csrf&slot=t1/base-lemma:full&driver=stub-proof&effort=low",
+        ))
+        .unwrap();
+    let resp_prf = app.router.clone().oneshot(req_prf).await.unwrap();
+    assert_eq!(resp_prf.status(), StatusCode::OK);
+
+    // Wait briefly for both background POSIX stub jobs to write `.evidence/_manuscripts/_slots/audit-paper.json`.
+    let mut both_done = false;
+    for _ in 0..40 {
+        let recs = crate::manuscript::load_manuscript_slot_receipts(root, "audit-paper");
+        if let Some(ev) = recs.slots.get("t1/base-lemma:full")
+            && ev.statement_fidelity.is_some()
+            && ev.proof_audit.is_some()
+        {
+            both_done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        both_done,
+        "slot fidelity and proof audit jobs should finish and write receipts"
+    );
+
+    // 4. ReadOnly audit-report endpoint serves modal-ready JSON for fidelity, proof, and seam!
+    let rep_fid = ro_app
+        .get_json("/manuscript/audit-paper/audit-report?kind=fidelity&slot=t1/base-lemma:full")
+        .await;
+    assert_eq!(rep_fid["passes"][0]["verdict"], "EQUIVALENT");
+    assert!(
+        rep_fid["modal_title"]
+            .as_str()
+            .unwrap()
+            .contains("Statement fidelity")
+    );
+
+    let rep_prf = ro_app
+        .get_json("/manuscript/audit-paper/audit-report?kind=proof&slot=t1/base-lemma:full")
+        .await;
+    assert_eq!(rep_prf["passes"][0]["verdict"], "PASS");
+    assert!(
+        rep_prf["modal_title"]
+            .as_str()
+            .unwrap()
+            .contains("Proof audit")
+    );
+
+    let rep_seam = ro_app
+        .get_json("/manuscript/audit-paper/audit-report?kind=seam")
+        .await;
+    assert_eq!(rep_seam["governing_heading"], "NOT RUN");
+}

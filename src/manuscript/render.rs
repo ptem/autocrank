@@ -1,4 +1,7 @@
 use super::model::{CardEnvKind, CardRenderMode, ManuscriptEngine};
+use super::render_md::{
+    RenderLinkContext, WikilinkResolveScope, convert_card_markdown, make_proof_sketch,
+};
 use crate::merkle::sha256_bytes;
 use crate::model::ClaimDoc;
 use crate::proof_file::resolve_proof_file;
@@ -29,6 +32,7 @@ pub struct RenderedCardParts {
     pub body: String,
     pub statement_tex: String,
     pub proof_tex: String,
+    pub unplaced_wikilinks: Vec<String>,
 }
 
 pub(super) fn short_sha12(text: &str) -> String {
@@ -99,7 +103,7 @@ pub fn escape_tex_title_preserving_math(input: &str, inside_brackets: bool) -> S
     out
 }
 
-fn consume_math_span(input: &str, i: usize) -> Option<usize> {
+pub(super) fn consume_math_span(input: &str, i: usize) -> Option<usize> {
     let bytes = input.as_bytes();
     if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
         let mut j = i + 2;
@@ -138,7 +142,7 @@ fn consume_math_span(input: &str, i: usize) -> Option<usize> {
     None
 }
 
-fn consume_raw_tex_env(input: &str, i: usize) -> Option<usize> {
+pub(super) fn consume_raw_tex_env(input: &str, i: usize) -> Option<usize> {
     const RAW_ENVS: &[&str] = &[
         "equation",
         "equation*",
@@ -170,7 +174,7 @@ fn consume_raw_tex_env(input: &str, i: usize) -> Option<usize> {
     }
 }
 
-fn consume_key_bearing_tex_cmd(input: &str, i: usize) -> Option<usize> {
+pub(super) fn consume_key_bearing_tex_cmd(input: &str, i: usize) -> Option<usize> {
     const KEY_CMDS: &[&str] = &[
         "\\cite",
         "\\ref",
@@ -228,7 +232,7 @@ fn consume_key_bearing_tex_cmd(input: &str, i: usize) -> Option<usize> {
     Some(j)
 }
 
-fn escape_tex_plain_chunk(
+pub(super) fn escape_tex_plain_chunk(
     text: &str,
     dst: &mut String,
     inside_brackets: bool,
@@ -272,93 +276,45 @@ fn escape_tex_plain_chunk(
     }
 }
 
-/// Convert simple Markdown emphasis/code outside math spans (`$...$`, `$$...$$`, `\(...\)`,
-/// `\[...\]`), raw math/tabular environments, and key-bearing TeX commands into valid LaTeX while
-/// escaping bare text-mode specials (`_`, `&`, `#`, `^`, inline `%`).
+#[cfg(test)]
 pub fn markdown_to_tex_preserving_math(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len() + 32);
-    let mut i = 0usize;
-    let mut text_buf = String::new();
+    convert_card_markdown(input, ManuscriptEngine::Tex, None)
+}
 
-    let flush_text = |buf: &mut String, dst: &mut String| {
-        if !buf.is_empty() {
-            dst.push_str(&convert_prose_md_to_tex(buf));
-            buf.clear();
-        }
-    };
-
+/// Find the matching `]` of an optional TeX `[...]` argument starting at `s[0] == '['`, skipping
+/// nested `[...]` inside math spans (`$...$`, `\(...\)`) and `{...}` brace groups.
+pub(super) fn find_matching_tex_bracket(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 1usize;
     while i < bytes.len() {
-        if let Some(next_i) = consume_math_span(input, i)
-            .or_else(|| consume_raw_tex_env(input, i))
-            .or_else(|| consume_key_bearing_tex_cmd(input, i))
-        {
-            flush_text(&mut text_buf, &mut out);
-            out.push_str(&input[i..next_i]);
+        if let Some(next_i) = consume_math_span(s, i) {
             i = next_i;
             continue;
         }
-        let ch = input[i..].chars().next().unwrap_or(' ');
-        text_buf.push(ch);
-        i += ch.len_utf8();
-    }
-    flush_text(&mut text_buf, &mut out);
-    out
-}
-
-fn convert_prose_md_to_tex(text: &str) -> String {
-    let mut s = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut plain = String::new();
-    let mut i = 0usize;
-    let flush_plain = |buf: &mut String, dst: &mut String| {
-        if !buf.is_empty() {
-            escape_tex_plain_chunk(buf, dst, false, false);
-            buf.clear();
-        }
-    };
-    while i < chars.len() {
-        if i + 1 < chars.len()
-            && chars[i] == '*'
-            && chars[i + 1] == '*'
-            && let Some(rel) = find_char_pair(&chars[i + 2..], '*', '*')
-        {
-            flush_plain(&mut plain, &mut s);
-            let inner: String = chars[i + 2..i + 2 + rel].iter().collect();
-            s.push_str("\\textbf{");
-            escape_tex_plain_chunk(&inner, &mut s, false, false);
-            s.push('}');
-            i = i + 2 + rel + 2;
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
             continue;
         }
-        if chars[i] == '`'
-            && let Some(rel) = chars[i + 1..].iter().position(|&c| c == '`')
-        {
-            flush_plain(&mut plain, &mut s);
-            s.push_str("\\texttt{");
-            for &c in &chars[i + 1..i + 1 + rel] {
-                match c {
-                    '_' => s.push_str("\\_"),
-                    '%' => s.push_str("\\%"),
-                    '#' => s.push_str("\\#"),
-                    '&' => s.push_str("\\&"),
-                    '^' => s.push_str("\\textasciicircum{}"),
-                    other => s.push(other),
+        match bytes[i] {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' if brace_depth == 0 => bracket_depth += 1,
+            b']' if brace_depth == 0 => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    return Some(i);
                 }
             }
-            s.push('}');
-            i = i + 1 + rel + 1;
-            continue;
+            _ => {}
         }
-        plain.push(chars[i]);
         i += 1;
     }
-    flush_plain(&mut plain, &mut s);
-    s
-}
-
-fn find_char_pair(slice: &[char], a: char, b: char) -> Option<usize> {
-    (0..slice.len().saturating_sub(1)).find(|&idx| slice[idx] == a && slice[idx + 1] == b)
+    None
 }
 
 fn strip_outer_tex_proof_env(raw: &str) -> String {
@@ -366,7 +322,7 @@ fn strip_outer_tex_proof_env(raw: &str) -> String {
     let after_begin = if let Some(rest) = trimmed.strip_prefix("\\begin{proof}") {
         let r = rest.trim_start();
         if r.starts_with('[')
-            && let Some(end_b) = r.find(']')
+            && let Some(end_b) = find_matching_tex_bracket(r)
         {
             &r[end_b + 1..]
         } else {
@@ -382,7 +338,12 @@ fn strip_outer_tex_proof_env(raw: &str) -> String {
     stripped.trim().to_string()
 }
 
-fn extract_card_proof_source(td: &ThreadData, card: &ClaimDoc, engine: ManuscriptEngine) -> String {
+fn extract_card_proof_source(
+    td: &ThreadData,
+    card: &ClaimDoc,
+    engine: ManuscriptEngine,
+    scope: Option<&mut WikilinkResolveScope<'_>>,
+) -> String {
     if let Some(ref pf) = card.frontmatter.proof_file
         && !pf.trim().is_empty()
         && let Ok(res) = resolve_proof_file(&td.dir, pf)
@@ -395,26 +356,16 @@ fn extract_card_proof_source(td: &ThreadData, card: &ClaimDoc, engine: Manuscrip
         };
     }
     let raw = card.proof_section.trim();
-    if engine == ManuscriptEngine::Tex {
-        markdown_to_tex_preserving_math(raw)
-    } else {
-        raw.to_string()
-    }
+    convert_card_markdown(raw, engine, scope)
 }
 
-fn make_proof_sketch(proof: &str) -> String {
-    let first_para = proof.split("\n\n").next().unwrap_or(proof).trim();
-    let chars: Vec<char> = first_para.chars().collect();
-    if chars.len() <= 240 {
-        first_para.to_string()
-    } else {
-        let mut s: String = chars[..240].iter().collect();
-        if let Some(sp) = s.rfind(' ') {
-            s.truncate(sp);
-        }
-        s.push_str("...");
-        s
-    }
+pub struct CardRenderOpts<'a> {
+    pub mode: CardRenderMode,
+    pub env: CardEnvKind,
+    pub display_title: Option<&'a str>,
+    pub backing: &'a [String],
+    pub engine: ManuscriptEngine,
+    pub link_ctx: Option<&'a RenderLinkContext>,
 }
 
 pub fn render_card_block(
@@ -425,70 +376,168 @@ pub fn render_card_block(
     env: CardEnvKind,
     engine: ManuscriptEngine,
 ) -> RenderedCardParts {
-    let (env_name, env_label, _) = env.resolve(card.frontmatter.kind, &card.frontmatter.title);
+    render_card_block_with_opts(
+        td,
+        card_slug,
+        card,
+        CardRenderOpts {
+            mode,
+            env,
+            display_title: None,
+            backing: &[],
+            engine,
+            link_ctx: None,
+        },
+    )
+}
+
+pub fn render_card_block_with_opts(
+    td: &ThreadData,
+    card_slug: &str,
+    card: &ClaimDoc,
+    opts: CardRenderOpts<'_>,
+) -> RenderedCardParts {
+    let (env_name, env_label, _) = opts
+        .env
+        .resolve(card.frontmatter.kind, &card.frontmatter.title);
+    let card_ref = format!("{}/{card_slug}", td.slug);
+    let label_key = opts
+        .link_ctx
+        .map(|ctx| ctx.label_key_for(&card_ref, env_name, card_slug))
+        .unwrap_or_else(|| format!("{env_name}:{card_slug}"));
+    let (ref_env_label, ref_label_key) = opts
+        .link_ctx
+        .and_then(|ctx| ctx.placed_labels.get(&card_ref))
+        .map(|(el, lk)| (el.as_str(), lk.as_str()))
+        .unwrap_or((env_label, label_key.as_str()));
+
+    let mut unplaced_wikilinks = Vec::new();
     let raw_stmt = card.statement_section.trim();
-    let stmt_tex = if engine == ManuscriptEngine::Tex {
-        sanitize_fence_lines(&markdown_to_tex_preserving_math(raw_stmt), engine)
+    let stmt_conv = if let Some(ctx) = opts.link_ctx {
+        let mut sc = WikilinkResolveScope {
+            ctx,
+            owner_thread: &td.slug,
+            owner_deps: &card.frontmatter.deps,
+            slot_backing: opts.backing,
+            engine: opts.engine,
+            unplaced_out: &mut unplaced_wikilinks,
+        };
+        convert_card_markdown(raw_stmt, opts.engine, Some(&mut sc))
     } else {
-        sanitize_fence_lines(raw_stmt, engine)
+        convert_card_markdown(raw_stmt, opts.engine, None)
     };
-    let raw_pf = extract_card_proof_source(td, card, engine);
-    let pf_tex = sanitize_fence_lines(&raw_pf, engine);
+    let stmt_tex = sanitize_fence_lines(&stmt_conv, opts.engine);
 
-    let title_tex = escape_tex_title_preserving_math(&card.frontmatter.title, true);
-    let title_typ = card.frontmatter.title.replace(['[', ']', '\n'], " ");
-    let label_key = format!("{env_name}:{card_slug}");
+    let raw_pf = if let Some(ctx) = opts.link_ctx {
+        let mut sc = WikilinkResolveScope {
+            ctx,
+            owner_thread: &td.slug,
+            owner_deps: &card.frontmatter.deps,
+            slot_backing: opts.backing,
+            engine: opts.engine,
+            unplaced_out: &mut unplaced_wikilinks,
+        };
+        extract_card_proof_source(td, card, opts.engine, Some(&mut sc))
+    } else {
+        extract_card_proof_source(td, card, opts.engine, None)
+    };
+    let pf_tex = sanitize_fence_lines(&raw_pf, opts.engine);
+
+    let eff_title = match opts.display_title {
+        Some(t) => t.trim(),
+        None => card.frontmatter.title.trim(),
+    };
+    let body = assemble_card_block_body(&CardBlockAssembly {
+        mode: opts.mode,
+        env_name,
+        env_label,
+        ref_env_label,
+        label_key: &label_key,
+        ref_label_key,
+        eff_title,
+        stmt_tex: &stmt_tex,
+        pf_tex: &pf_tex,
+        engine: opts.engine,
+    });
+
+    RenderedCardParts {
+        body,
+        statement_tex: stmt_tex,
+        proof_tex: pf_tex,
+        unplaced_wikilinks,
+    }
+}
+
+pub(super) struct CardBlockAssembly<'a> {
+    pub mode: CardRenderMode,
+    pub env_name: &'a str,
+    pub env_label: &'a str,
+    pub ref_env_label: &'a str,
+    pub label_key: &'a str,
+    pub ref_label_key: &'a str,
+    pub eff_title: &'a str,
+    pub stmt_tex: &'a str,
+    pub pf_tex: &'a str,
+    pub engine: ManuscriptEngine,
+}
+
+pub(super) fn assemble_card_block_body(a: &CardBlockAssembly<'_>) -> String {
     let mut parts: Vec<String> = Vec::new();
-
-    match engine {
+    match a.engine {
         ManuscriptEngine::Tex => {
-            if mode != CardRenderMode::Proof {
+            if a.mode != CardRenderMode::Proof {
+                let title_opt = if a.eff_title.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}]", escape_tex_title_preserving_math(a.eff_title, true))
+                };
                 parts.push(format!(
-                    "\\begin{{{env_name}}}[{title_tex}]\\label{{{label_key}}}\n{stmt_tex}\n\\end{{{env_name}}}"
+                    "\\begin{{{}}}{title_opt}\\label{{{}}}\n{}\n\\end{{{}}}",
+                    a.env_name, a.label_key, a.stmt_tex, a.env_name
                 ));
             }
             let include_full_proof = matches!(
-                mode,
+                a.mode,
                 CardRenderMode::Full | CardRenderMode::Proof | CardRenderMode::Appendix
             );
-            if include_full_proof && !pf_tex.is_empty() {
-                if mode == CardRenderMode::Proof {
+            if include_full_proof && !a.pf_tex.is_empty() {
+                if a.mode == CardRenderMode::Proof {
                     parts.push(format!(
-                        "\\begin{{proof}}[Proof of {env_label}~\\ref{{{label_key}}}]\n{pf_tex}\n\\end{{proof}}"
+                        "\\begin{{proof}}[Proof of {}~\\ref{{{}}}]\n{}\n\\end{{proof}}",
+                        a.ref_env_label, a.ref_label_key, a.pf_tex
                     ));
                 } else {
-                    parts.push(format!("\\begin{{proof}}\n{pf_tex}\n\\end{{proof}}"));
+                    parts.push(format!("\\begin{{proof}}\n{}\n\\end{{proof}}", a.pf_tex));
                 }
-            } else if mode == CardRenderMode::Sketch && !pf_tex.is_empty() {
-                let sk = make_proof_sketch(&pf_tex);
+            } else if a.mode == CardRenderMode::Sketch && !a.pf_tex.is_empty() {
+                let sk = make_proof_sketch(a.pf_tex);
                 parts.push(format!(
                     "\\begin{{proof}}[Proof sketch]\n{sk}\n\\end{{proof}}"
                 ));
             }
         }
         ManuscriptEngine::Typst => {
-            if mode != CardRenderMode::Proof {
-                parts.push(format!(
-                    "*{env_label} ({title_typ}).* <{label_key}>\n_{stmt_tex}_"
-                ));
+            if a.mode != CardRenderMode::Proof {
+                let title_typ = a.eff_title.replace(['[', ']', '\n'], " ");
+                let head = if title_typ.is_empty() {
+                    format!("*{}.* <{}>", a.env_label, a.label_key)
+                } else {
+                    format!("*{} ({title_typ}).* <{}>", a.env_label, a.label_key)
+                };
+                parts.push(format!("{head}\n_{}_", a.stmt_tex));
             }
             if matches!(
-                mode,
+                a.mode,
                 CardRenderMode::Full | CardRenderMode::Proof | CardRenderMode::Appendix
-            ) && !pf_tex.is_empty()
+            ) && !a.pf_tex.is_empty()
             {
-                parts.push(format!("_Proof._ {pf_tex}"));
-            } else if mode == CardRenderMode::Sketch && !pf_tex.is_empty() {
-                parts.push(format!("_Proof sketch._ {}", make_proof_sketch(&pf_tex)));
+                parts.push(format!("_Proof._ {}", a.pf_tex));
+            } else if a.mode == CardRenderMode::Sketch && !a.pf_tex.is_empty() {
+                parts.push(format!("_Proof sketch._ {}", make_proof_sketch(a.pf_tex)));
             }
         }
     }
-
-    RenderedCardParts {
-        body: parts.join("\n"),
-        statement_tex: stmt_tex,
-        proof_tex: pf_tex,
-    }
+    parts.join("\n")
 }
 
 /// Compute simple line-level diff hunks between `old_text` and `new_text` using LCS.

@@ -248,10 +248,12 @@
       var btn0 = document.getElementById("ms-gerby-btn");
       var st0 = document.getElementById("ms-gerby-status");
       var chk = document.getElementById("ms-gerby-verified");
+      var bchk = document.getElementById("ms-gerby-backing");
       if (btn0) { btn0.disabled = true; btn0.textContent = "Exporting..."; }
       if (st0) st0.textContent = "Generating Gerby fileset...";
       ctx.postJson("/manuscript/" + encodeURIComponent(ctx.getSlug()) + "/export-gerby", {
-        verified_only: !!(chk && chk.checked)
+        verified_only: !!(chk && chk.checked),
+        include_backing: !!(bchk && bchk.checked)
       }).then(function (res) {
         var btn = document.getElementById("ms-gerby-btn");
         var st = document.getElementById("ms-gerby-status");
