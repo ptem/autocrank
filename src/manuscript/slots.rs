@@ -518,6 +518,58 @@ pub fn update_slot_block_in_file(
     })
 }
 
+/// Return `true` when `slot_id`'s current fence `local=` hash in `existing_raw` matches the
+/// freshly rendered upstream card under `manifest` (i.e. the slot is not upstream-stale).
+pub fn slot_local_matches_upstream_fresh(
+    ws: &Workspace,
+    manifest: &super::model::PaperManifest,
+    slot_id: &str,
+    existing_raw: &str,
+) -> bool {
+    let Some(ManifestCardSlot {
+        card_ref,
+        mode,
+        env,
+        display_title,
+        backing,
+    }) = find_manifest_card_slot(manifest, slot_id)
+    else {
+        return false;
+    };
+    let normalized = existing_raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let Some((_, _, _, kv)) = find_slot_fence_span(&lines, manifest.engine, slot_id) else {
+        return false;
+    };
+    let Some(local_hash) = kv.get("local") else {
+        return false;
+    };
+    let Some((th, cid)) = card_ref.split_once('/') else {
+        return false;
+    };
+    let Some(td) = ws.threads.get(th) else {
+        return false;
+    };
+    let Some(claim) = td.claims.get(cid) else {
+        return false;
+    };
+    let link_ctx = RenderLinkContext::build(ws, manifest);
+    let fresh = render_card_block_with_opts(
+        td,
+        cid,
+        claim,
+        CardRenderOpts {
+            mode,
+            env,
+            display_title,
+            backing,
+            engine: manifest.engine,
+            link_ctx: Some(&link_ctx),
+        },
+    );
+    short_sha12(&fresh.body) == *local_hash
+}
+
 /// Rewrite only the outer wrapper (`env`, `display_title`, `\label`) of a locally overridden slot
 /// after manifest metadata changes, preserving the user's inner statement and proof text and
 /// advancing `local=` so wrapper edits do not falsely flip the slot into `LocalConflict`.

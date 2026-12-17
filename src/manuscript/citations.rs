@@ -15,13 +15,24 @@ use std::path::{Component, Path, PathBuf};
 const MAX_LOCAL_BIB_FILES: usize = 16;
 const MAX_LOCAL_BIB_BYTES: usize = 4 * 1024 * 1024;
 
-fn line_number_at_byte(src: &str, byte_offset: usize, base_line: usize) -> usize {
-    let clamped = byte_offset.min(src.len());
-    base_line
-        + src.as_bytes()[..clamped]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
+struct LineIndex {
+    newline_offsets: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(src: &str) -> Self {
+        let mut newline_offsets = Vec::new();
+        for (idx, &b) in src.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                newline_offsets.push(idx);
+            }
+        }
+        Self { newline_offsets }
+    }
+
+    fn line_at(&self, byte_offset: usize, base_line: usize) -> usize {
+        base_line + self.newline_offsets.partition_point(|&nl| nl < byte_offset)
+    }
 }
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
@@ -106,33 +117,38 @@ fn parse_tex_brace_arg(src: &str, start: usize) -> Option<(usize, usize)> {
 }
 
 fn is_single_tex_cite_cs(cs: &str) -> bool {
-    matches!(
-        cs.to_ascii_lowercase().as_str(),
-        "cite"
-            | "citep"
-            | "citet"
-            | "citealt"
-            | "citealp"
-            | "citeauthor"
-            | "citeyear"
-            | "citeyearpar"
-            | "citenum"
-            | "autocite"
-            | "textcite"
-            | "parencite"
-            | "footcite"
-            | "fullcite"
-            | "smartcite"
-            | "supercite"
-            | "nocite"
-    )
+    const NAMES: &[&str] = &[
+        "cite",
+        "citep",
+        "citet",
+        "citealt",
+        "citealp",
+        "citeauthor",
+        "citeyear",
+        "citeyearpar",
+        "citenum",
+        "autocite",
+        "textcite",
+        "parencite",
+        "footcite",
+        "fullcite",
+        "smartcite",
+        "supercite",
+        "nocite",
+    ];
+    NAMES.iter().any(|n| cs.eq_ignore_ascii_case(n))
 }
 
 fn is_multi_tex_cite_cs(cs: &str) -> bool {
-    matches!(
-        cs.to_ascii_lowercase().as_str(),
-        "cites" | "parencites" | "textcites" | "autocites" | "footcites" | "smartcites"
-    )
+    const NAMES: &[&str] = &[
+        "cites",
+        "parencites",
+        "textcites",
+        "autocites",
+        "footcites",
+        "smartcites",
+    ];
+    NAMES.iter().any(|n| cs.eq_ignore_ascii_case(n))
 }
 
 fn push_comma_cite_keys(raw_list: &str, line_no: usize, out: &mut Vec<(usize, String)>) {
@@ -158,6 +174,8 @@ struct TexCitationExtract {
 
 fn extract_tex_citations_in_slice(
     masked: &str,
+    line_idx: &LineIndex,
+    slice_offset: usize,
     base_line: usize,
     out_cites: &mut Vec<(usize, String)>,
     out_bibitems: &mut BTreeSet<String>,
@@ -174,7 +192,6 @@ fn extract_tex_citations_in_slice(
             continue;
         };
         let cs = raw_cs.strip_prefix('\\').unwrap_or(raw_cs);
-        let cmd_line = line_number_at_byte(masked, i, base_line);
         if cs == "bibitem" {
             pos = skip_ws(bytes, pos);
             if let Some((_, br_end)) = parse_tex_bracket_arg(masked, pos) {
@@ -192,16 +209,18 @@ fn extract_tex_citations_in_slice(
             continue;
         }
         if is_single_tex_cite_cs(cs) {
+            let cmd_line = line_idx.line_at(slice_offset + i, base_line);
             if bytes.get(pos) == Some(&b'*') {
                 pos += 1;
             }
             for _ in 0..2 {
                 pos = skip_ws(bytes, pos);
                 if let Some((br_start, br_end)) = parse_tex_bracket_arg(masked, pos) {
-                    let opt_base = line_number_at_byte(masked, br_start, base_line);
                     extract_tex_citations_in_slice(
                         &masked[br_start..br_end],
-                        opt_base,
+                        line_idx,
+                        slice_offset + br_start,
+                        base_line,
                         out_cites,
                         out_bibitems,
                     );
@@ -220,6 +239,7 @@ fn extract_tex_citations_in_slice(
             continue;
         }
         if is_multi_tex_cite_cs(cs) {
+            let cmd_line = line_idx.line_at(slice_offset + i, base_line);
             if bytes.get(pos) == Some(&b'*') {
                 pos += 1;
             }
@@ -236,10 +256,11 @@ fn extract_tex_citations_in_slice(
                 for _ in 0..2 {
                     cur = skip_ws(bytes, cur);
                     if let Some((br_start, br_end)) = parse_tex_bracket_arg(masked, cur) {
-                        let opt_base = line_number_at_byte(masked, br_start, base_line);
                         extract_tex_citations_in_slice(
                             &masked[br_start..br_end],
-                            opt_base,
+                            line_idx,
+                            slice_offset + br_start,
+                            base_line,
                             out_cites,
                             out_bibitems,
                         );
@@ -308,15 +329,45 @@ fn extract_tex_bib_paths(masked_full: &str) -> Vec<String> {
     paths
 }
 
+fn subslice_range(outer: &str, inner: &str) -> Option<(usize, usize)> {
+    let outer_start = outer.as_ptr() as usize;
+    let outer_end = outer_start + outer.len();
+    let inner_start = inner.as_ptr() as usize;
+    let inner_end = inner_start + inner.len();
+    if inner_start >= outer_start && inner_end <= outer_end {
+        Some((inner_start - outer_start, inner_end - outer_start))
+    } else {
+        None
+    }
+}
+
 fn extract_tex_citation_data(raw: &str, body: &str, body_start_line: usize) -> TexCitationExtract {
     let before_end = slice_before_end_document(raw);
     let masked_full = mask_tex_comments(before_end);
     let bib_paths = extract_tex_bib_paths(&masked_full);
 
-    let masked_body = mask_tex_comments(body);
+    let owned_body;
+    let masked_body: &str = if let Some((s, e)) = subslice_range(before_end, body)
+        && masked_full.len() == before_end.len()
+        && masked_full.is_char_boundary(s)
+        && masked_full.is_char_boundary(e)
+    {
+        &masked_full[s..e]
+    } else {
+        owned_body = mask_tex_comments(body);
+        &owned_body
+    };
+    let line_idx = LineIndex::new(masked_body);
     let mut cites = Vec::new();
     let mut bibitems = BTreeSet::new();
-    extract_tex_citations_in_slice(&masked_body, body_start_line, &mut cites, &mut bibitems);
+    extract_tex_citations_in_slice(
+        masked_body,
+        &line_idx,
+        0,
+        body_start_line,
+        &mut cites,
+        &mut bibitems,
+    );
     TexCitationExtract {
         cites,
         bibitems,
@@ -401,6 +452,7 @@ fn extract_typst_bib_paths(raw: &str) -> Vec<String> {
 fn extract_typst_citation_data(raw: &str) -> (Vec<(usize, String)>, Vec<String>) {
     let bib_paths = extract_typst_bib_paths(raw);
     let masked = mask_typst_comments(raw);
+    let line_idx = LineIndex::new(&masked);
     let math_masked_bytes = mask_typst_math_and_escapes(masked.as_bytes());
     let len = math_masked_bytes.len();
 
@@ -448,7 +500,7 @@ fn extract_typst_citation_data(raw: &str) -> (Vec<(usize, String)>, Vec<String>)
             {
                 let key = after_lt[..gt].trim();
                 if !key.is_empty() && key != "?" {
-                    let lno = line_number_at_byte(&masked, start, 1);
+                    let lno = line_idx.line_at(start, 1);
                     cites.push((lno, key.to_string()));
                 }
             }
@@ -482,7 +534,7 @@ fn extract_typst_citation_data(raw: &str) -> (Vec<(usize, String)>, Vec<String>)
                         .is_some_and(u8::is_ascii_alphabetic)
                     && !defined_labels.contains(&clean_tok.to_ascii_lowercase())
                 {
-                    let lno = line_number_at_byte(&masked, idx, 1);
+                    let lno = line_idx.line_at(idx, 1);
                     cites.push((lno, clean_tok.to_string()));
                 }
                 idx = end;

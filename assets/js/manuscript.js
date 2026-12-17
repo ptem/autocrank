@@ -141,6 +141,8 @@
     // Pool filter
     applyPoolFilter();
 
+    if (texCtl) texCtl.syncTexViewState(ui.view === "tex", ui.texSplit, false);
+
     // Re-check overfull display math whenever Paper or Split-TeX preview becomes visible.
     if (texCtl && (ui.view === "paper" || (ui.view === "tex" && ui.texSplit))) {
       requestAnimationFrame(function () { texCtl.markOverfullDisplayMath(shell); });
@@ -203,9 +205,17 @@
     var prevScroll = centerEl && centerEl.querySelector(".ms-pane-scroll")
       ? centerEl.querySelector(".ms-pane-scroll").scrollTop
       : 0;
+    var patchedInPlace = false;
 
     if (leftEl && typeof partial.left_html === "string") leftEl.innerHTML = partial.left_html;
-    if (centerEl && typeof partial.center_html === "string") centerEl.innerHTML = partial.center_html;
+    if (centerEl && typeof partial.center_html === "string") {
+      if (texCtl) {
+        patchedInPlace = texCtl.applyCenterPartial(centerEl, partial.center_html);
+      } else {
+        centerEl.innerHTML = partial.center_html;
+        if (typeof renderAutocrankMath === "function") renderAutocrankMath(centerEl);
+      }
+    }
     if (rightEl && typeof partial.right_html === "string") rightEl.innerHTML = partial.right_html;
 
     if (partial.source_sha256) msCfg.sourceSha = partial.source_sha256;
@@ -219,14 +229,14 @@
     applyUiState();
     bindManuscriptEvents();
 
-    if (typeof renderAutocrankMath === "function") {
-      if (centerEl) renderAutocrankMath(centerEl);
-      if (rightEl) renderAutocrankMath(rightEl);
-    }
+    if (typeof renderAutocrankMath === "function" && rightEl) renderAutocrankMath(rightEl);
+    if (texCtl) texCtl.syncTexViewState(ui.view === "tex", ui.texSplit, true);
     if (texCtl) requestAnimationFrame(function () { texCtl.markOverfullDisplayMath(centerEl); });
 
-    var newScroller = centerEl && centerEl.querySelector('[data-ms-panel="paper"] .ms-pane-scroll');
-    if (newScroller && !focusProseId && !focusSecId) newScroller.scrollTop = prevScroll;
+    if (!patchedInPlace) {
+      var newScroller = centerEl && centerEl.querySelector('[data-ms-panel="paper"] .ms-pane-scroll');
+      if (newScroller && !focusProseId && !focusSecId) newScroller.scrollTop = prevScroll;
+    }
 
     if (focusProseId) {
       ui.view = "paper";
@@ -339,6 +349,8 @@
         if (ren && typeof res.body.rendered_html === "string") {
           ren.innerHTML = res.body.rendered_html;
           if (typeof renderAutocrankMath === "function") renderAutocrankMath(ren);
+          var mirrorEl = document.getElementById("ms-split-mirror");
+          if (mirrorEl) mirrorEl.dataset.msMirrorSynced = "";
         }
         var snip = blk.querySelector(".ms-prose-snippet");
         if (snip) {
@@ -946,6 +958,7 @@
     cfg: msCfg,
     applyPartial: applyPartial,
     sendStructure: sendStructure,
+    ackVersion: ackVersion,
     setRightTab: function (tab) { ui.rightTab = tab; applyUiState(); },
     refreshPartial: function () {
       if (typeof window.autocrankSoftRefreshManuscript === "function") {

@@ -121,21 +121,28 @@ pub(super) fn render_paper_header_block(insp: &ManuscriptInspection, mode: Acces
     )
 }
 
-/// Render the inline inner-LaTeX/Typst editor drawer for a card slab (statement, proof,
-/// environment, display title, backing helpers, and explicit splice-backing action).
-pub(super) fn render_card_slab_editor(
-    slot: &CardSlotInspection,
-    ckey: &str,
-    idx: usize,
-    insp: &ManuscriptInspection,
-    ro: bool,
-) -> String {
-    if ro {
-        return String::new();
-    }
-    let slot_esc = escape_html(&slot.slot);
-    let ckey_esc = escape_html(ckey);
-    let src_name = escape_html(insp.manifest.engine.source_filename());
+pub struct SlotEditorFragmentSpec<'a> {
+    pub slot_id: &'a str,
+    pub mode: CardRenderMode,
+    pub env: CardEnvKind,
+    pub title: &'a str,
+    pub display_title: Option<&'a str>,
+    pub backing: &'a [String],
+    pub raw_wrapper_fallback: bool,
+    pub current_body_raw: &'a str,
+    pub current_statement_tex: &'a str,
+    pub current_proof_tex: &'a str,
+    pub source_filename: &'a str,
+    pub ckey: &'a str,
+    pub idx: usize,
+}
+
+/// Render the inline inner-LaTeX/Typst editor drawer for a single card slab on demand.
+pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> String {
+    let slot_esc = escape_html(spec.slot_id);
+    let ckey_esc = escape_html(spec.ckey);
+    let src_name = escape_html(spec.source_filename);
+    let idx = spec.idx;
 
     let mut env_opts = String::new();
     for e in [
@@ -149,7 +156,7 @@ pub(super) fn render_card_slab_editor(
         CardEnvKind::Remark,
         CardEnvKind::Conjecture,
     ] {
-        let sel = if e == slot.env { " selected" } else { "" };
+        let sel = if e == spec.env { " selected" } else { "" };
         env_opts.push_str(&format!(
             r#"<option value="{}"{sel}>{}</option>"#,
             e.as_str(),
@@ -157,49 +164,49 @@ pub(super) fn render_card_slab_editor(
         ));
     }
 
-    let hide_title_chk = if slot.display_title.as_deref() == Some("") {
+    let hide_title_chk = if spec.display_title == Some("") {
         " checked"
     } else {
         ""
     };
-    let disp_title_val = match slot.display_title.as_deref() {
+    let disp_title_val = match spec.display_title {
         Some("") => String::new(),
         Some(t) => escape_html(t),
         None => String::new(),
     };
-    let disp_title_ph = escape_html(&slot.title);
-    let backing_val = escape_html(&slot.backing.join(", "));
+    let disp_title_ph = escape_html(spec.title);
+    let backing_val = escape_html(&spec.backing.join(", "));
 
-    let body_inputs = if slot.raw_wrapper_fallback {
+    let body_inputs = if spec.raw_wrapper_fallback {
         format!(
             r#"<div class="small muted">This slot uses a custom outer wrapper in <span class="mono">{src_name}</span>. Edit the raw fenced block below or switch to the TeX tab.</div>
 <label class="small">Raw block body
   <textarea class="ms-prose-editor mono" data-ms-slot-raw="{slot_esc}" rows="6">{}</textarea>
 </label>"#,
-            escape_html(&slot.current_body_raw)
+            escape_html(spec.current_body_raw)
         )
     } else {
         let mut fields = String::new();
-        if slot.mode != CardRenderMode::Proof {
+        if spec.mode != CardRenderMode::Proof {
             fields.push_str(&format!(
                 r#"<label class="small">Statement ({src_name} inner wording)
   <textarea class="ms-prose-editor mono" data-ms-slot-stmt="{slot_esc}" rows="4">{}</textarea>
 </label>"#,
-                escape_html(&slot.current_statement_tex)
+                escape_html(spec.current_statement_tex)
             ));
         }
-        if slot.mode != CardRenderMode::Statement {
+        if spec.mode != CardRenderMode::Statement {
             fields.push_str(&format!(
                 r#"<label class="small">Proof ({src_name} inner wording)
   <textarea class="ms-prose-editor mono" data-ms-slot-proof="{slot_esc}" rows="6">{}</textarea>
 </label>"#,
-                escape_html(&slot.current_proof_tex)
+                escape_html(spec.current_proof_tex)
             ));
         }
         fields
     };
 
-    let splice_btn = if !slot.backing.is_empty() && slot.mode != CardRenderMode::Statement {
+    let splice_btn = if !spec.backing.is_empty() && spec.mode != CardRenderMode::Statement {
         format!(
             r#"<button type="button" class="btn ms-xs ghost" data-ms-splice-backing="{slot_esc}" title="Append formatted helper proofs from backing cards into this slot's local proof">Splice backing proofs</button>"#
         )
@@ -208,7 +215,7 @@ pub(super) fn render_card_slab_editor(
     };
 
     format!(
-        r##"<div class="ms-slab-editor" data-ms-slab-editor="{slot_esc}" data-ms-container="{ckey_esc}" data-ms-idx="{idx}" hidden>
+        r##"<div class="ms-slab-editor" data-ms-slab-editor="{slot_esc}" data-ms-container="{ckey_esc}" data-ms-idx="{idx}">
   {body_inputs}
   <div class="ms-slab-meta-grid">
     <label class="small">Environment

@@ -9,7 +9,7 @@ use super::model::{
     save_paper_manifest,
 };
 use super::render::{
-    CardRenderOpts, DiffHunk, build_structured_hunks, escape_tex_title_preserving_math,
+    CardRenderOpts, classify_diff_scope, escape_tex_title_preserving_math,
     render_card_block_with_opts, sanitize_fence_lines, short_sha12,
 };
 use super::render_md::RenderLinkContext;
@@ -78,7 +78,6 @@ pub struct CardSlotInspection {
     pub current_body_raw: String,
     pub raw_wrapper_fallback: bool,
     pub unplaced_wikilinks: Vec<String>,
-    pub hunks: Vec<DiffHunk>,
 }
 
 #[derive(Debug, Clone)]
@@ -436,7 +435,6 @@ pub fn inspect_manuscript(
                         current_body_raw: String::new(),
                         raw_wrapper_fallback: false,
                         unplaced_wikilinks: Vec::new(),
-                        hunks: Vec::new(),
                     },
                 );
                 continue;
@@ -494,27 +492,45 @@ pub fn inspect_manuscript(
                     }
                 };
 
-            let (current_statement_tex, current_proof_tex, raw_wrapper_fallback) =
-                if current_body.trim().is_empty() {
-                    (
-                        rendered.statement_tex.clone(),
-                        rendered.proof_tex.clone(),
+            let (current_statement_tex, current_proof_tex, raw_wrapper_fallback) = if current_body
+                .trim()
+                .is_empty()
+            {
+                (
+                    rendered.statement_tex.clone(),
+                    rendered.proof_tex.clone(),
+                    false,
+                )
+            } else if state == CardSyncState::Synced && *mode != CardRenderMode::Sketch {
+                match mode {
+                    CardRenderMode::Statement => (
+                        rendered.statement_tex.trim().to_string(),
+                        String::new(),
                         false,
-                    )
-                } else {
-                    let ext = extract_slot_inner_parts(&current_body, *mode, manifest.engine);
-                    (ext.statement, ext.proof, ext.raw_wrapper_fallback)
-                };
+                    ),
+                    CardRenderMode::Proof => {
+                        (String::new(), rendered.proof_tex.trim().to_string(), false)
+                    }
+                    CardRenderMode::Full | CardRenderMode::Appendix | CardRenderMode::Sketch => (
+                        rendered.statement_tex.trim().to_string(),
+                        rendered.proof_tex.trim().to_string(),
+                        false,
+                    ),
+                }
+            } else {
+                let ext = extract_slot_inner_parts(&current_body, *mode, manifest.engine);
+                (ext.statement, ext.proof, ext.raw_wrapper_fallback)
+            };
 
-            let (diff_scope, hunks) = if matches!(
+            let diff_scope = if matches!(
                 state,
                 CardSyncState::CleanUpdate
                     | CardSyncState::LocalConflict
                     | CardSyncState::LocalOverride
             ) {
-                build_structured_hunks(&current_body, &rendered.body)
+                classify_diff_scope(&current_body, &rendered.body)
             } else {
-                (String::new(), Vec::new())
+                String::new()
             };
 
             let effective_title = match display_title.as_deref() {
@@ -547,7 +563,6 @@ pub fn inspect_manuscript(
                     current_body_raw: current_body,
                     raw_wrapper_fallback,
                     unplaced_wikilinks: rendered.unplaced_wikilinks,
-                    hunks,
                 },
             );
         }

@@ -3,7 +3,7 @@ use crate::manuscript::{
     CardEnvKind, CardRenderMode, CardSyncAction, CardSyncState, PaperItem, SeedTarget,
     SlotEditRequest, SlotFidelityState, SlotProofState, evaluate_all_slot_audits,
     inspect_manuscript, load_manuscript_slot_receipts, load_paper_manifest,
-    rewrite_slot_outer_wrapper_in_file, run_manuscript_prechecks_with_inspection,
+    rewrite_slot_outer_wrapper_in_file, run_manuscript_prechecks_with_slot_evals,
     save_paper_manifest, seed_manuscript, splice_backing_proofs_into_slot, sync_manuscript_files,
     update_prose_block_in_file, update_slot_block_in_file,
 };
@@ -183,15 +183,16 @@ pub(crate) fn run_manuscript_inspect(
     let ws_eval = evaluate_workspace(&ws);
     let insp = inspect_manuscript(&ws, &ws_eval, &args.slug)?;
     let rel_path = insp.manifest.rel_source_path(&args.slug);
-    let pre = run_manuscript_prechecks_with_inspection(
+    let slot_receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
+    let slot_evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &slot_receipts);
+    let pre = run_manuscript_prechecks_with_slot_evals(
         &insp.source_raw,
         &rel_path,
         Some(&ws),
         None,
         Some(&insp),
+        Some(&slot_evals),
     );
-    let slot_receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
-    let slot_evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &slot_receipts);
 
     let fidelity_label = |st: SlotFidelityState| -> String {
         match st {

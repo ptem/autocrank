@@ -12,9 +12,10 @@ use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, ManuscriptEngine, ManuscriptStartPreset,
     ManuscriptVerdict, SeedTarget, WORKSPACE_MANUSCRIPT_NAMESPACE, compile_manuscript_pdf,
-    create_manuscript_with_options, export_manuscript_bib, export_manuscript_to_gerby_with_backing,
-    inspect_manuscript, list_manuscripts, load_manuscript_receipt, load_paper_manifest,
-    run_manuscript_prechecks_with_inspection, sync_manuscript_files, verify_manuscript,
+    create_manuscript_with_options, evaluate_all_slot_audits, export_manuscript_bib,
+    export_manuscript_to_gerby_with_backing, inspect_manuscript, list_manuscripts,
+    load_manuscript_receipt, load_manuscript_slot_receipts, load_paper_manifest,
+    run_manuscript_prechecks_with_slot_evals, sync_manuscript_files, verify_manuscript,
 };
 use crate::merkle::{evaluate_workspace, sha256_file};
 use crate::workspace::{ThreadData, Workspace, safe_join};
@@ -153,6 +154,57 @@ struct ResolvedTarget<'a> {
     abs_path: PathBuf,
     display: String,
     thread: Option<&'a ThreadData>,
+}
+
+fn run_manuscript_precheck_action(
+    cli_root: Option<PathBuf>,
+    target: &str,
+    path: Option<&str>,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let res = resolve_manuscript_target(&ws, target, path)?;
+    let raw = std::fs::read_to_string(&res.abs_path)?;
+    let (ms_insp, ms_slot_evals) = if res.thread.is_none() {
+        let ws_eval = evaluate_workspace(&ws);
+        inspect_manuscript(&ws, &ws_eval, target)
+            .ok()
+            .map(|insp| {
+                let receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
+                let evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &receipts);
+                (insp, evals)
+            })
+            .map_or((None, None), |(i, e)| (Some(i), Some(e)))
+    } else {
+        (None, None)
+    };
+    let pre = run_manuscript_prechecks_with_slot_evals(
+        &raw,
+        &res.rel_path,
+        Some(&ws),
+        res.thread,
+        ms_insp.as_ref(),
+        ms_slot_evals.as_ref(),
+    );
+    for b in &pre.blockers {
+        println!("[BLOCKER:{}] {}", b.code, b.message);
+    }
+    for w in &pre.warnings {
+        println!("[WARN:{}] {}", w.code, w.message);
+    }
+    if pre.has_blockers() {
+        bail!(
+            "manuscript pre-check failed with {} blocker(s)",
+            pre.blockers.len()
+        );
+    }
+    println!(
+        "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
+        pre.body_chars,
+        pre.char_budget,
+        pre.warnings.len()
+    );
+    Ok(())
 }
 
 fn resolve_manuscript_target<'a>(
@@ -354,41 +406,7 @@ pub(crate) async fn run_manuscript_command(
             );
         }
         ManuscriptAction::Precheck { target, path } => {
-            let root = resolve_root(cli_root)?;
-            let ws = Workspace::load(&root)?;
-            let res = resolve_manuscript_target(&ws, &target, path.as_deref())?;
-            let raw = std::fs::read_to_string(&res.abs_path)?;
-            let ms_insp = if res.thread.is_none() {
-                let ws_eval = evaluate_workspace(&ws);
-                inspect_manuscript(&ws, &ws_eval, &target).ok()
-            } else {
-                None
-            };
-            let pre = run_manuscript_prechecks_with_inspection(
-                &raw,
-                &res.rel_path,
-                Some(&ws),
-                res.thread,
-                ms_insp.as_ref(),
-            );
-            for b in &pre.blockers {
-                println!("[BLOCKER:{}] {}", b.code, b.message);
-            }
-            for w in &pre.warnings {
-                println!("[WARN:{}] {}", w.code, w.message);
-            }
-            if pre.has_blockers() {
-                bail!(
-                    "manuscript pre-check failed with {} blocker(s)",
-                    pre.blockers.len()
-                );
-            }
-            println!(
-                "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
-                pre.body_chars,
-                pre.char_budget,
-                pre.warnings.len()
-            );
+            run_manuscript_precheck_action(cli_root, &target, path.as_deref())?;
         }
         ManuscriptAction::Verify {
             target,

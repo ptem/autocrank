@@ -409,6 +409,11 @@ fn manuscript_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc
             post(manuscript::update_meta_handler),
         ),
         (
+            "/manuscript/{slug}/slot/editor",
+            Method::GET,
+            get(manuscript::slot_editor_handler),
+        ),
+        (
             "/manuscript/{slug}/slot/edit",
             Method::POST,
             post(manuscript::edit_slot_handler),

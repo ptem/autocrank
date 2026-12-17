@@ -7,8 +7,10 @@
   }
 
   function csrfToken() {
-    var m = document.querySelector('meta[name="csrf-token"]');
-    return m ? m.getAttribute("content") : "";
+    if (window.autocrankDom && typeof window.autocrankDom.csrf === "function") {
+      return window.autocrankDom.csrf();
+    }
+    return window.AUTOCRANK_CSRF || "";
   }
 
   function postJson(url, payload) {
@@ -16,7 +18,7 @@
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-CSRF-Token": csrfToken(),
+        "X-Autocrank-Csrf": csrfToken(),
         "Accept": "application/json"
       },
       body: JSON.stringify(payload || {})
@@ -24,6 +26,19 @@
       return r.json().catch(function () { return { ok: false, error: "HTTP " + r.status }; })
         .then(function (body) { return { ok: r.ok, status: r.status, body: body }; });
     });
+  }
+
+  function getManifestSha() {
+    var b = bridge();
+    return (b && b.cfg && b.cfg.manifestSha) || "";
+  }
+
+  function ackVersion() {
+    var b = bridge();
+    if (b && typeof b.ackVersion === "function") b.ackVersion();
+    else if (typeof window.autocrankAckWorkspaceVersion === "function") {
+      window.autocrankAckWorkspaceVersion();
+    }
   }
 
   function getSlug() {
@@ -73,16 +88,57 @@
 
   function setSlotEditing(slab, editing) {
     if (!slab) return;
-    slab.classList.toggle("is-editing", editing);
-    var drawer = slab.querySelector(".ms-slab-editor");
+    var host = slab.querySelector(".ms-slab-editor-host");
     var body = slab.querySelector(".ms-card-slab-body");
-    if (drawer) drawer.hidden = !editing;
-    if (body) body.hidden = editing;
-    window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
-    if (editing && drawer) {
-      var firstTa = drawer.querySelector("textarea");
-      if (firstTa) firstTa.focus();
+    if (!editing) {
+      slab.classList.remove("is-editing");
+      if (host) host.hidden = true;
+      var oldDrawer = slab.querySelector(".ms-slab-editor");
+      if (oldDrawer) oldDrawer.hidden = true;
+      if (body) body.hidden = false;
+      window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
+      return;
     }
+
+    var openLoadedDrawer = function (drawer) {
+      slab.classList.add("is-editing");
+      if (host) host.hidden = false;
+      if (drawer) drawer.hidden = false;
+      if (body) body.hidden = true;
+      window.AUTOCRANK_DIRTY = true;
+      var firstTa = drawer && drawer.querySelector("textarea");
+      if (firstTa) firstTa.focus();
+    };
+
+    var existingDrawer = slab.querySelector(".ms-slab-editor");
+    if (existingDrawer) {
+      openLoadedDrawer(existingDrawer);
+      return;
+    }
+    if (!host) return;
+    if (host.dataset.msLoading === "1") return;
+    host.dataset.msLoading = "1";
+    var slotId = host.getAttribute("data-ms-slab-editor-host") || slab.getAttribute("data-ms-slot") || "";
+    var ckey = host.getAttribute("data-ms-container") || "";
+    var idx = host.getAttribute("data-ms-idx") || "0";
+    var url = "/manuscript/" + encodeURIComponent(getSlug())
+      + "/slot/editor?slot=" + encodeURIComponent(slotId)
+      + "&container=" + encodeURIComponent(ckey)
+      + "&index=" + encodeURIComponent(idx);
+    fetch(url, { headers: { "Accept": "text/html" }, cache: "no-store" })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.text();
+      })
+      .then(function (html) {
+        host.dataset.msLoading = "";
+        host.innerHTML = html;
+        openLoadedDrawer(host.querySelector(".ms-slab-editor"));
+      })
+      .catch(function (err) {
+        host.dataset.msLoading = "";
+        window.alert("Failed to load slot editor: " + ((err && err.message) || "error"));
+      });
   }
 
   function saveSlotEditor(slotId) {
@@ -90,8 +146,6 @@
     var drawer = shell.querySelector('.ms-slab-editor[data-ms-slab-editor="' + CSS.escape(slotId) + '"]');
     if (!drawer) return;
     var slab = drawer.closest(".ms-card-slab");
-    var ckey = drawer.getAttribute("data-ms-container") || "";
-    var idx = parseInt(drawer.getAttribute("data-ms-idx") || "0", 10);
 
     var rawTa = drawer.querySelector("[data-ms-slot-raw]");
     var stmtTa = drawer.querySelector("[data-ms-slot-stmt]");
@@ -106,13 +160,31 @@
     var slugEnc = encodeURIComponent(getSlug());
     var editPayload = {
       slot: slotId,
-      expected_source_sha256: getSourceSha()
+      expected_source_sha256: getSourceSha(),
+      expected_manifest_sha256: getManifestSha()
     };
     if (rawTa) {
       editPayload.raw_body = rawTa.value;
     } else {
       if (stmtTa) editPayload.statement = stmtTa.value;
       if (proofTa) editPayload.proof = proofTa.value;
+    }
+    if (envSel) {
+      editPayload.env = envSel.value;
+    }
+    if (titleInp || hideTitleChk) {
+      var hide = !!(hideTitleChk && hideTitleChk.checked);
+      var val = titleInp ? titleInp.value.trim() : "";
+      if (hide) {
+        editPayload.display_title = "";
+      } else if (val) {
+        editPayload.display_title = val;
+      } else {
+        editPayload.clear_display_title = true;
+      }
+    }
+    if (backingInp) {
+      editPayload.backing = backingInp.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
     }
 
     postJson("/manuscript/" + slugEnc + "/slot/edit", editPayload).then(function (res) {
@@ -122,49 +194,15 @@
         return;
       }
       if (b && b.cfg && res.body.source_sha256) b.cfg.sourceSha = res.body.source_sha256;
-      var latestPartial = res.body.partial;
-
-      // Apply optional metadata updates (env, display_title, backing) sequentially via structure endpoint.
-      var ops = [];
-      if (envSel) {
-        ops.push({ op: "set_card_env", slot: slotId, container: ckey, index: idx, env: envSel.value });
+      if (slab) setSlotEditing(slab, false);
+      if (b && typeof b.applyPartial === "function" && res.body.partial) {
+        b.applyPartial(res.body.partial, null, null);
       }
-      if (titleInp || hideTitleChk) {
-        var hide = !!(hideTitleChk && hideTitleChk.checked);
-        var val = titleInp ? titleInp.value.trim() : "";
-        if (hide) {
-          ops.push({ op: "set_card_display_title", slot: slotId, container: ckey, index: idx, display_title: "" });
-        } else if (val) {
-          ops.push({ op: "set_card_display_title", slot: slotId, container: ckey, index: idx, display_title: val });
-        } else {
-          ops.push({ op: "set_card_display_title", slot: slotId, container: ckey, index: idx, clear_display_title: true });
-        }
-      }
-      if (backingInp) {
-        var list = backingInp.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
-        ops.push({ op: "set_card_backing", slot: slotId, container: ckey, index: idx, backing: list });
-      }
-
-      var chain = Promise.resolve(latestPartial);
-      ops.forEach(function (opPayload) {
-        chain = chain.then(function (prevPartial) {
-          var manifestSha = (b && b.cfg && b.cfg.manifestSha) || "";
-          if (prevPartial && prevPartial.manifest_sha256) manifestSha = prevPartial.manifest_sha256;
-          opPayload.expected_manifest_sha256 = manifestSha;
-          return postJson("/manuscript/" + slugEnc + "/structure", opPayload).then(function (sr) {
-            if (sr.ok && sr.body && sr.body.partial) return sr.body.partial;
-            return prevPartial;
-          });
-        });
-      });
-
-      return chain.then(function (finalPartial) {
-        if (slab) setSlotEditing(slab, false);
-        if (b && typeof b.applyPartial === "function" && finalPartial) {
-          b.applyPartial(finalPartial, null, null);
-        }
-        applyFoldedProofs();
-      });
+      ackVersion();
+      applyFoldedProofs();
+    }).catch(function (err) {
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save wording"; }
+      window.alert("Failed to save slot wording: " + ((err && err.message) || "error"));
     });
   }
 
@@ -214,6 +252,7 @@
         if (b && typeof b.applyPartial === "function" && res.body.partial) {
           b.applyPartial(res.body.partial, null, null);
         }
+        ackVersion();
         applyFoldedProofs();
       });
       return;
@@ -271,6 +310,7 @@
         if (b && typeof b.applyPartial === "function" && res.body.partial) {
           b.applyPartial(res.body.partial, null, null);
         }
+        ackVersion();
         applyFoldedProofs();
       });
     }

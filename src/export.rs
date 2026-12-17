@@ -207,22 +207,10 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     }
 
     // 3b. Render workspace-wide Manuscripts index + individual manuscript pages and compiled PDFs
-    let ms_index_html = render_manuscript_page(
-        &ws,
-        active_thread,
-        &ws_eval,
-        &drivers,
-        ManuscriptViewOpts {
-            active_slug: None,
-            active_job: None,
-            msg: None,
-            err: None,
-        },
-        chrome.clone(),
-    );
-    write_page(out_dir, "manuscript", &ms_index_html, &mut stats)?;
+    let ms_summaries = crate::manuscript::list_manuscripts(&ws.root)?;
+    let mut first_ms_html: Option<String> = None;
 
-    for summary in crate::manuscript::list_manuscripts(&ws.root)? {
+    for summary in &ms_summaries {
         if !crate::workspace::is_valid_slug(&summary.slug) {
             bail!(
                 "refusing to export invalid manuscript slug `{}`",
@@ -248,6 +236,9 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             &ms_html,
             &mut stats,
         )?;
+        if first_ms_html.is_none() {
+            first_ms_html = Some(ms_html);
+        }
         let pdf_src = crate::manuscript::manuscript_dir(&ws.root, &summary.slug)?.join("paper.pdf");
         if pdf_src.is_file() {
             let pdf_out_dir = safe_join(out_dir, &format!("manuscript/{}", summary.slug))?;
@@ -256,6 +247,23 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             stats.pdfs += 1;
         }
     }
+
+    let ms_index_html = first_ms_html.unwrap_or_else(|| {
+        render_manuscript_page(
+            &ws,
+            active_thread,
+            &ws_eval,
+            &drivers,
+            ManuscriptViewOpts {
+                active_slug: None,
+                active_job: None,
+                msg: None,
+                err: None,
+            },
+            chrome.clone(),
+        )
+    });
+    write_page(out_dir, "manuscript", &ms_index_html, &mut stats)?;
 
     // 4. Write root index.html redirecting to the first thread
     let target_raw = format!("t/{first_slug}/index.html");

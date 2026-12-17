@@ -7,6 +7,7 @@ use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -456,29 +457,51 @@ pub fn extract_preamble_macro_lines(
     lines
 }
 
-fn hash_preceding_defs(preamble_macros: &[String], setup_blocks: &[(String, String)]) -> String {
-    let mut buf = String::from("preceding-defs-v1\n");
+fn init_preceding_defs_hasher(preamble_macros: &[String]) -> Sha256 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"preceding-defs-v1\n");
     for m in preamble_macros {
-        buf.push_str("M:");
-        buf.push_str(m);
-        buf.push('\n');
+        hasher.update(b"M:");
+        hasher.update(m.as_bytes());
+        hasher.update(b"\n");
     }
-    for (label, text) in setup_blocks {
-        buf.push_str("S:");
-        buf.push_str(label);
-        buf.push('\n');
-        buf.push_str(text);
-        buf.push_str("\n---\n");
-    }
-    sha12_str(&buf)
+    hasher
 }
 
-/// Compute live content fingerprints and preceding mathematical context for every placed card slot.
+fn update_preceding_defs_hasher(hasher: &mut Sha256, label: &str, text: &str) {
+    hasher.update(b"S:");
+    hasher.update(label.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(text.as_bytes());
+    hasher.update(b"\n---\n");
+}
+
+fn finalize_sha12(hasher: &Sha256) -> String {
+    let digest = hasher.clone().finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    )
+}
+
+/// Compute live content fingerprints for every placed card slot in $O(N)$ time (prompt-context
+/// vectors are omitted for bulk evaluation; use `compute_slot_audit_fingerprints` for a single
+/// slot's full prompt context).
 pub fn compute_all_slot_fingerprints(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
     insp: &ManuscriptInspection,
 ) -> BTreeMap<String, SlotAuditFingerprints> {
+    compute_slot_fingerprints_inner(ws, ws_eval, insp, None)
+}
+
+fn compute_slot_fingerprints_inner(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    insp: &ManuscriptInspection,
+    target_slot: Option<&str>,
+) -> BTreeMap<String, SlotAuditFingerprints> {
+    let collect_context = target_slot.is_some();
     let engine = insp.manifest.engine;
     let preamble_macros =
         extract_preamble_macro_lines(insp.parsed.preamble.as_deref(), engine, insp);
@@ -496,11 +519,11 @@ pub fn compute_all_slot_fingerprints(
         };
         if let Some(si) = insp.slots.get(slot_id) {
             let norm_cur = normalize_text(&si.current_statement_tex);
-            let norm_fresh = normalize_text(&si.fresh_statement_tex);
             let modified = matches!(
                 si.state,
                 CardSyncState::LocalOverride | CardSyncState::LocalConflict
-            ) && (si.raw_wrapper_fallback || norm_cur != norm_fresh);
+            ) && (si.raw_wrapper_fallback
+                || norm_cur != normalize_text(&si.fresh_statement_tex));
             let replace = match paired_stmt_by_card.get(card) {
                 None => true,
                 Some((prev_rank, _, _)) => rank > *prev_rank,
@@ -533,121 +556,181 @@ pub fn compute_all_slot_fingerprints(
         }
     }
 
-    // Second pass: walk document order accumulating `setup = true` prose blocks, preceding `DEF`
-    // slots, and preceding placed statement-bearing slots.
+    // Second pass: walk document order accumulating incremental SHA-256 over `setup = true` prose
+    // blocks and preceding `DEF` slots (plus prompt context vectors when targeting a single slot).
     let mut out = BTreeMap::new();
+    let mut defs_hasher = init_preceding_defs_hasher(&preamble_macros);
     let mut setup_blocks: Vec<(String, String)> = Vec::new();
     let mut placed_statements: Vec<(String, String, String)> = Vec::new();
+    let mut found_target = false;
 
-    let mut visit_item = |item: &PaperItem| match item {
-        PaperItem::Prose { prose, setup, .. } => {
-            if *setup {
-                let text = insp
-                    .parsed
-                    .prose_blocks
-                    .get(prose)
-                    .map(|b| normalize_text(&b.text))
-                    .unwrap_or_default();
-                if !text.is_empty() {
-                    setup_blocks.push((format!("prose:{prose}"), text));
-                }
-            }
-        }
-        PaperItem::Card {
-            card, mode, slot, ..
-        } => {
-            let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
-            let preceding_defs_sha12 = hash_preceding_defs(&preamble_macros, &setup_blocks);
-
-            let (th, cid) = parse_card_ref("", card);
-            let card_doc = ws.card(th, cid);
-            let card_merkle_hash = ws_eval
-                .card(th, cid)
-                .map(|s| s.merkle_hash.clone())
-                .unwrap_or_default();
-
-            let mut backing_merkle_hashes = BTreeMap::new();
-            if let Some(backings) = backing_map.get(card) {
-                for b in backings {
-                    let (bt, bc) = parse_card_ref("", b);
-                    let bh = ws_eval
-                        .card(bt, bc)
-                        .map(|s| s.merkle_hash.clone())
+    let mut visit_item = |item: &PaperItem| -> bool {
+        match item {
+            PaperItem::Prose { prose, setup, .. } => {
+                if *setup {
+                    let text = insp
+                        .parsed
+                        .prose_blocks
+                        .get(prose)
+                        .map(|b| normalize_text(&b.text))
                         .unwrap_or_default();
-                    backing_merkle_hashes.insert(b.clone(), bh);
-                }
-            }
-
-            let slot_insp = insp.slots.get(&slot_id);
-            let (paired_statement_text, paired_statement_modified) = match mode {
-                CardRenderMode::Proof => {
-                    if let Some((_, txt, modified)) = paired_stmt_by_card.get(card) {
-                        (txt.clone(), *modified)
-                    } else {
-                        let fallback = card_doc
-                            .map(|d| normalize_text(&d.statement_section))
-                            .unwrap_or_default();
-                        (fallback, false)
+                    if !text.is_empty() {
+                        let label = format!("prose:{prose}");
+                        update_preceding_defs_hasher(&mut defs_hasher, &label, &text);
+                        if collect_context {
+                            setup_blocks.push((label, text));
+                        }
                     }
                 }
-                _ => {
-                    let cur = slot_insp
-                        .map(|s| normalize_text(&s.current_statement_tex))
-                        .unwrap_or_default();
-                    (cur, false)
-                }
-            };
-            let current_proof_norm = slot_insp
-                .map(|s| normalize_text(&s.current_proof_tex))
-                .unwrap_or_default();
+                false
+            }
+            PaperItem::Card {
+                card, mode, slot, ..
+            } => {
+                let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
+                let (th, cid) = parse_card_ref("", card);
+                let card_doc = ws.card(th, cid);
+                let slot_insp = insp.slots.get(&slot_id);
+                let want_emit = target_slot.is_none_or(|t| t == slot_id);
 
-            let fp = SlotAuditFingerprints {
-                card_ref: card.clone(),
-                card_merkle_hash,
-                backing_merkle_hashes,
-                slot_stmt_sha12: sha12_str(&paired_statement_text),
-                slot_proof_sha12: sha12_str(&current_proof_norm),
-                preceding_defs_sha12,
-                paired_statement_text: paired_statement_text.clone(),
-                preamble_macros: preamble_macros.clone(),
-                preceding_setup_blocks: setup_blocks.clone(),
-                preceding_placed_statements: placed_statements.clone(),
-                paired_statement_modified,
-            };
-            out.insert(slot_id.clone(), fp);
-
-            // Contribute this slot to subsequent slots' context when it renders a statement.
-            if !matches!(mode, CardRenderMode::Proof) && !paired_statement_text.is_empty() {
-                if card_doc.is_some_and(|d| d.frontmatter.kind == CardKind::Definition) {
-                    setup_blocks.push((format!("def:{slot_id}"), paired_statement_text.clone()));
-                }
-                let heading = slot_insp
-                    .map(|s| {
-                        let num = if s.display_number.is_empty() {
-                            String::new()
+                let (paired_statement_text, paired_statement_modified) = match mode {
+                    CardRenderMode::Proof => {
+                        if want_emit {
+                            if let Some((_, txt, modified)) = paired_stmt_by_card.get(card) {
+                                (txt.clone(), *modified)
+                            } else {
+                                let fallback = card_doc
+                                    .map(|d| normalize_text(&d.statement_section))
+                                    .unwrap_or_default();
+                                (fallback, false)
+                            }
                         } else {
-                            format!(" {}", s.display_number)
-                        };
-                        if s.effective_title.is_empty() {
-                            format!("{}{num}", s.env_label)
-                        } else {
-                            format!("{}{num} ({})", s.env_label, s.effective_title)
+                            (String::new(), false)
                         }
-                    })
-                    .unwrap_or_else(|| slot_id.clone());
-                placed_statements.push((slot_id, heading, paired_statement_text));
+                    }
+                    _ => {
+                        let cur = slot_insp
+                            .map(|s| normalize_text(&s.current_statement_tex))
+                            .unwrap_or_default();
+                        (cur, false)
+                    }
+                };
+
+                if want_emit {
+                    let preceding_defs_sha12 = finalize_sha12(&defs_hasher);
+                    let card_merkle_hash = ws_eval
+                        .card(th, cid)
+                        .map(|s| s.merkle_hash.clone())
+                        .unwrap_or_default();
+
+                    let mut backing_merkle_hashes = BTreeMap::new();
+                    if let Some(backings) = backing_map.get(card) {
+                        for b in backings {
+                            let (bt, bc) = parse_card_ref("", b);
+                            let bh = ws_eval
+                                .card(bt, bc)
+                                .map(|s| s.merkle_hash.clone())
+                                .unwrap_or_default();
+                            backing_merkle_hashes.insert(b.clone(), bh);
+                        }
+                    }
+
+                    let current_proof_norm = slot_insp
+                        .map(|s| normalize_text(&s.current_proof_tex))
+                        .unwrap_or_default();
+
+                    let (fp_macros, fp_setup, fp_placed) = if target_slot.is_some() {
+                        (
+                            preamble_macros.clone(),
+                            std::mem::take(&mut setup_blocks),
+                            std::mem::take(&mut placed_statements),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new())
+                    };
+
+                    let fp = SlotAuditFingerprints {
+                        card_ref: card.clone(),
+                        card_merkle_hash,
+                        backing_merkle_hashes,
+                        slot_stmt_sha12: sha12_str(&paired_statement_text),
+                        slot_proof_sha12: sha12_str(&current_proof_norm),
+                        preceding_defs_sha12,
+                        paired_statement_text: if target_slot.is_some() {
+                            paired_statement_text.clone()
+                        } else {
+                            String::new()
+                        },
+                        preamble_macros: fp_macros,
+                        preceding_setup_blocks: fp_setup,
+                        preceding_placed_statements: fp_placed,
+                        paired_statement_modified,
+                    };
+                    out.insert(slot_id.clone(), fp);
+                    if target_slot.is_some() {
+                        return true;
+                    }
+                }
+
+                // Contribute this slot to subsequent slots' context when it renders a statement.
+                if !matches!(mode, CardRenderMode::Proof) && !paired_statement_text.is_empty() {
+                    if card_doc.is_some_and(|d| d.frontmatter.kind == CardKind::Definition) {
+                        let label = format!("def:{slot_id}");
+                        update_preceding_defs_hasher(
+                            &mut defs_hasher,
+                            &label,
+                            &paired_statement_text,
+                        );
+                        if collect_context {
+                            setup_blocks.push((label, paired_statement_text.clone()));
+                        }
+                    }
+                    if collect_context {
+                        let heading = slot_insp
+                            .map(|s| {
+                                let num = if s.display_number.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" {}", s.display_number)
+                                };
+                                if s.effective_title.is_empty() {
+                                    format!("{}{num}", s.env_label)
+                                } else {
+                                    format!("{}{num} ({})", s.env_label, s.effective_title)
+                                }
+                            })
+                            .unwrap_or_else(|| slot_id.clone());
+                        placed_statements.push((slot_id, heading, paired_statement_text));
+                    }
+                }
+                false
             }
         }
     };
 
     for sec in &insp.manifest.sections {
         for it in &sec.items {
-            visit_item(it);
+            if visit_item(it) {
+                found_target = true;
+                break;
+            }
+        }
+        if found_target {
+            break;
         }
         for sub in &sec.subsections {
             for it in &sub.items {
-                visit_item(it);
+                if visit_item(it) {
+                    found_target = true;
+                    break;
+                }
             }
+            if found_target {
+                break;
+            }
+        }
+        if found_target {
+            break;
         }
     }
 
@@ -692,10 +775,13 @@ pub fn evaluate_all_slot_audits(
             si.state,
             CardSyncState::LocalOverride | CardSyncState::LocalConflict
         );
-        let stmt_differs = si.raw_wrapper_fallback
-            || normalize_text(&si.current_statement_tex) != normalize_text(&si.fresh_statement_tex);
-        let proof_differs = si.raw_wrapper_fallback
-            || normalize_text(&si.current_proof_tex) != normalize_text(&si.fresh_proof_tex);
+        let stmt_differs = is_local_modified
+            && (si.raw_wrapper_fallback
+                || normalize_text(&si.current_statement_tex)
+                    != normalize_text(&si.fresh_statement_tex));
+        let proof_differs = is_local_modified
+            && (si.raw_wrapper_fallback
+                || normalize_text(&si.current_proof_tex) != normalize_text(&si.fresh_proof_tex));
 
         let has_stmt = slot_mode_has_statement(si.mode);
         let has_proof = slot_mode_has_proof(ws, si);
@@ -852,7 +938,44 @@ pub fn compute_slot_audit_fingerprints(
     insp: &ManuscriptInspection,
     slot_id: &str,
 ) -> Result<SlotAuditFingerprints> {
-    let mut all = compute_all_slot_fingerprints(ws, ws_eval, insp);
-    all.remove(slot_id)
+    let mut one = compute_slot_fingerprints_inner(ws, ws_eval, insp, Some(slot_id));
+    one.remove(slot_id)
         .ok_or_else(|| anyhow!("slot `{slot_id}` not found in manuscript `{}`", insp.slug))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_preceding_defs_hash_matches_buffered_format() {
+        let macros = vec!["\\newcommand{\\R}{\\mathbb{R}}".to_string()];
+        let blocks = vec![
+            ("prose:setup-1".to_string(), "Fix $p$ prime.".to_string()),
+            (
+                "def:t1/d1:full".to_string(),
+                "Let $G = \\mathrm{SL}_2(\\mathbb{F}_p)$.".to_string(),
+            ),
+        ];
+        let mut h = init_preceding_defs_hasher(&macros);
+        for (lbl, txt) in &blocks {
+            update_preceding_defs_hasher(&mut h, lbl, txt);
+        }
+        let inc = finalize_sha12(&h);
+
+        let mut buf = String::from("preceding-defs-v1\n");
+        for m in &macros {
+            buf.push_str("M:");
+            buf.push_str(m);
+            buf.push('\n');
+        }
+        for (lbl, txt) in &blocks {
+            buf.push_str("S:");
+            buf.push_str(lbl);
+            buf.push('\n');
+            buf.push_str(txt);
+            buf.push_str("\n---\n");
+        }
+        assert_eq!(inc, sha12_str(&buf));
+    }
 }

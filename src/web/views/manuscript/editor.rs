@@ -1,6 +1,4 @@
-use super::slab_editor::{
-    render_card_slab_editor, render_paper_header_block, render_slot_audit_bar,
-};
+use super::slab_editor::{render_paper_header_block, render_slot_audit_bar};
 use super::tex::{render_pdf_view, render_tex_view};
 use crate::manuscript::{
     CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptInspection,
@@ -259,7 +257,7 @@ pub(super) fn render_center_inner(insp: &ManuscriptInspection, ctx: CenterRender
     );
 
     let paper_doc_html = render_paper_document(insp, mode, Some(slot_evals), has_drivers);
-    let tex_pane_html = render_tex_view(insp, pre, mode);
+    let tex_pane_html = render_tex_view(insp, pre, &page_geom, mode);
     let pdf_pane_html = render_pdf_view(insp, mode);
 
     format!(
@@ -583,6 +581,8 @@ fn render_prose_block(spec: &ProseBlockSpec<'_>) -> String {
     } else {
         render_tex_prose_preview(raw_text)
     };
+    let prose_sig_input = format!("{setup}:{rendered}");
+    let prose_sig = &crate::merkle::sha256_bytes(prose_sig_input.as_bytes())[..12];
 
     let drag_attr = if ro {
         String::new()
@@ -654,19 +654,24 @@ fn render_prose_block(spec: &ProseBlockSpec<'_>) -> String {
         format!(r#" data-ms-open-prose="{pid_esc}" title="Click to write inline""#)
     };
 
-    format!(
-        r##"<div class="ms-prose-block ms-reorder-item" data-ms-prose-id="{pid_esc}"{drag_attr}>
-  {grip}
+    let prose_inner = format!(
+        r##"  {grip}
   {tools}
   <div class="ms-prose-compact-row"{open_attr}>
     {compact_grip}
     <span class="ms-out-kind">&para;</span>
     <span class="ms-prose-snippet">{snip_esc}</span>
   </div>
-  <div class="ms-prose-rendered"{open_attr}>{setup_tag}{rendered}</div>
-  {edit_wrap}
-</div>"##,
+  <div class="ms-prose-rendered" data-ms-body-sig="{prose_sig}"{open_attr}>{setup_tag}{rendered}</div>
+  {edit_wrap}"##,
         snip_esc = escape_html(snippet)
+    );
+    let prose_block_sig = &crate::merkle::sha256_bytes(prose_inner.as_bytes())[..12];
+
+    format!(
+        r##"<div class="ms-prose-block ms-reorder-item" data-ms-prose-id="{pid_esc}" data-ms-block-sig="{prose_block_sig}"{drag_attr}>
+{prose_inner}
+</div>"##
     )
 }
 
@@ -819,7 +824,13 @@ fn render_card_slab(spec: &CardSlabSpec<'_>) -> String {
             refs.join(", ")
         )
     };
-    let editor_drawer = render_card_slab_editor(slot, ckey, idx, insp, ro);
+    let editor_drawer = if ro {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="ms-slab-editor-host" data-ms-slab-editor-host="{slot_esc}" data-ms-container="{ckey_esc}" data-ms-idx="{idx}" hidden></div>"#
+        )
+    };
     let audit_bar = render_slot_audit_bar(slot, eval, mode, has_drivers);
 
     let mut dep_notes = String::new();
@@ -877,9 +888,9 @@ fn render_card_slab(spec: &CardSlabSpec<'_>) -> String {
         format!(r#"<span class="ms-slab-title" title="{eff_title_esc}">{eff_title_esc}</span>"#)
     };
 
-    format!(
-        r##"<div class="ms-card-slab ms-reorder-item{state_cls}" data-ms-slot="{slot_esc}"{drag_attr}>
-  <div class="ms-card-slab-head">
+    let body_sig = &crate::merkle::sha256_bytes(body_html.as_bytes())[..12];
+    let slab_inner = format!(
+        r##"  <div class="ms-card-slab-head">
     <div class="ms-card-slab-left">
       {grip}
       <span class="ms-out-kind">{kind} {num}</span>
@@ -893,16 +904,22 @@ fn render_card_slab(spec: &CardSlabSpec<'_>) -> String {
       {status_btn}
     </div>
   </div>
-  <div class="ms-card-slab-body">{body_html}</div>
+  <div class="ms-card-slab-body" data-ms-body-sig="{body_sig}">{body_html}</div>
   {audit_bar}
   {editor_drawer}
   {backing_note}
   {dep_notes}
-  <div class="ms-diff-slot diff-view" data-ms-diff-slot="{slot_esc}" hidden></div>
-</div>"##,
+  <div class="ms-diff-slot diff-view" data-ms-diff-slot="{slot_esc}" hidden></div>"##,
         kind = escape_html(&slot.kind_code),
         num = escape_html(&slot.display_number),
         env = escape_html(&slot.env_label),
         thread_esc = escape_html(thread_tag),
+    );
+    let slab_sig_src = format!("{state_cls}|{drag_attr}|{slab_inner}");
+    let slab_sig = &crate::merkle::sha256_bytes(slab_sig_src.as_bytes())[..12];
+    format!(
+        r##"<div class="ms-card-slab ms-reorder-item{state_cls}" data-ms-slot="{slot_esc}" data-ms-slab-sig="{slab_sig}"{drag_attr}>
+{slab_inner}
+</div>"##
     )
 }

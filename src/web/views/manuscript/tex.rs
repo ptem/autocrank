@@ -1,11 +1,16 @@
-use super::editor::render_paper_document;
 use crate::manuscript::{
-    CardSlotInspection, CardSyncState, DiffLineKind, ManuscriptInspection, ManuscriptPrecheckReport,
+    CardSlotInspection, CardSyncState, DiffHunk, DiffLineKind, ManuscriptInspection,
+    ManuscriptPrecheckReport, PageGeometry,
 };
 use crate::markdown::escape_html;
-use crate::web::state::AccessMode;
+use crate::web::state::{AccessMode, json_for_script};
+use std::collections::BTreeMap;
 
-pub(super) fn render_diff_fragment(slot: &CardSlotInspection, ro: bool) -> String {
+pub(super) fn render_diff_fragment(
+    slot: &CardSlotInspection,
+    hunks: &[DiffHunk],
+    ro: bool,
+) -> String {
     let is_conflict = slot.state == CardSyncState::LocalConflict;
     let is_override = slot.state == CardSyncState::LocalOverride;
     let scope_cls = if is_conflict {
@@ -27,7 +32,7 @@ pub(super) fn render_diff_fragment(slot: &CardSlotInspection, ro: bool) -> Strin
 
     let mut unified_html = String::new();
     let mut split_html = String::new();
-    for h in &slot.hunks {
+    for h in hunks {
         let sec_esc = escape_html(&h.section);
         unified_html.push_str(&format!(
             r#"<div class="ms-diff-hunk-lbl">## {sec_esc}</div><div class="ms-diff-uni">"#
@@ -130,82 +135,35 @@ pub(super) fn render_diff_fragment(slot: &CardSlotInspection, ro: bool) -> Strin
 pub(super) fn render_tex_view(
     insp: &ManuscriptInspection,
     _pre: &ManuscriptPrecheckReport,
+    page_geom: &PageGeometry,
     mode: AccessMode,
 ) -> String {
     let ro = mode.is_read_only();
     let pfx = insp.manifest.engine.comment_prefix();
-    let marker = format!("{pfx} autocrank:");
 
-    let mut lines_html = String::new();
-    let mut in_card: Option<(String, CardSyncState)> = None;
-    let mut in_prose: Option<String> = None;
-
-    for (idx, line) in insp.source_raw.replace("\r\n", "\n").lines().enumerate() {
-        let lno = idx + 1;
-        let trimmed = line.trim();
-        let mut cls = "is-plain-code";
-        let mut block_key: Option<String> = None;
-
-        if let Some(rest) = trimmed.strip_prefix(&marker) {
-            let rest = rest.trim();
-            if let Some(begin_rest) = rest.strip_prefix("begin ") {
-                let slot_key = begin_rest
-                    .split_whitespace()
-                    .find_map(|tok| tok.strip_prefix("slot="))
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        begin_rest
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or("")
-                            .to_string()
-                    });
-                let st = insp
-                    .slots
-                    .get(&slot_key)
-                    .map(|s| s.state)
-                    .unwrap_or(CardSyncState::Synced);
-                let bkey = format!("slot:{slot_key}");
-                block_key = Some(bkey.clone());
-                in_card = Some((bkey, st));
-                cls = "is-fence-card";
-            } else if rest.starts_with("end ") || rest == "end" {
-                block_key = in_card.take().map(|(k, _)| k);
-                cls = "is-fence-card";
-            } else if let Some(prose_rest) = rest.strip_prefix("prose ") {
-                let pid = prose_rest.split_whitespace().next().unwrap_or("");
-                let bkey = format!("prose:{pid}");
-                block_key = Some(bkey.clone());
-                in_prose = Some(bkey);
-                cls = "is-fence-prose";
-            } else if rest.starts_with("end-prose") {
-                block_key = in_prose.take();
-                cls = "is-fence-prose";
-            } else {
-                cls = "is-fence-prose";
-            }
-        } else if let Some((ref bkey, st)) = in_card {
-            block_key = Some(bkey.clone());
-            cls = match st {
-                CardSyncState::LocalConflict => "is-conflict-code",
-                CardSyncState::CleanUpdate => "is-stale-code",
-                CardSyncState::LocalOverride => "is-override-code",
-                _ => "is-synced",
-            };
-        } else if let Some(ref bkey) = in_prose {
-            block_key = Some(bkey.clone());
-            cls = "is-prose-code";
-        }
-
-        let block_attr = match block_key {
-            Some(ref bk) => format!(r#" data-ms-block="{}""#, escape_html(bk)),
-            None => String::new(),
+    let mut slot_states: BTreeMap<&str, &'static str> = BTreeMap::new();
+    for (slot_key, s) in &insp.slots {
+        let code = match s.state {
+            CardSyncState::LocalConflict => "conflict",
+            CardSyncState::CleanUpdate => "stale",
+            CardSyncState::LocalOverride => "override",
+            _ => continue,
         };
-        lines_html.push_str(&format!(
-            r#"<div class="ms-code-line {cls}" data-ms-ln="{lno}"{block_attr}><span class="ms-code-ln tabular">{lno}</span><span class="ms-code-txt">{}</span></div>"#,
-            escape_html(line)
-        ));
+        slot_states.insert(slot_key.as_str(), code);
     }
+
+    let tex_meta_json = if ro {
+        json_for_script(&serde_json::json!({
+            "prefix": pfx,
+            "slotStates": slot_states,
+            "raw": insp.source_raw,
+        }))
+    } else {
+        json_for_script(&serde_json::json!({
+            "prefix": pfx,
+            "slotStates": slot_states,
+        }))
+    };
 
     let edit_ctrl = if ro {
         String::new()
@@ -237,18 +195,16 @@ pub(super) fn render_tex_view(
   </div>
 </div>
 <div class="ms-split-view" id="ms-tex-split-host">
-  <div class="ms-code-pane diff-view" id="ms-code-pane">{lines_html}</div>
+  <div class="ms-code-pane diff-view" id="ms-code-pane"></div>
   {raw_ta}
+  <script type="application/json" id="ms-tex-meta">{tex_meta_json}</script>
   <div class="ms-pane-scroll ms-split-preview-col" id="ms-split-preview-col">
-    <div class="ms-doc-canvas is-split-mirror" style="--ms-text-w:{tw}px;--ms-body-fs:{bfs:.1}px">{mirror}</div>
+    <div class="ms-doc-canvas is-split-mirror" id="ms-split-mirror" style="--ms-text-w:{tw}px;--ms-body-fs:{bfs:.1}px"></div>
   </div>
 </div>"##,
         rel_esc = escape_html(&insp.manifest.rel_source_path(&insp.slug)),
-        tw = crate::manuscript::compute_page_geometry(insp.manifest.engine, &insp.format)
-            .text_width_px,
-        bfs = crate::manuscript::compute_page_geometry(insp.manifest.engine, &insp.format)
-            .body_font_px,
-        mirror = render_paper_document(insp, AccessMode::ReadOnly, None, false),
+        tw = page_geom.text_width_px,
+        bfs = page_geom.body_font_px,
     )
 }
 

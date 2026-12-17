@@ -6,10 +6,11 @@ mod tex;
 
 use crate::drivers::DriversFile;
 use crate::manuscript::{
-    CardSlotInspection, ManuscriptPrecheckReport, ManuscriptVerifyReceipt, ProseStashFile,
-    WORKSPACE_MANUSCRIPT_NAMESPACE, evaluate_all_slot_audits, inspect_manuscript, list_manuscripts,
-    load_global_manuscript_format, load_manuscript_receipt, load_manuscript_slot_receipts,
-    load_prose_stash, resolve_manuscript_format, run_manuscript_prechecks_with_inspection,
+    CardSlotInspection, DiffHunk, ManuscriptPrecheckReport, ManuscriptVerifyReceipt,
+    ProseStashFile, WORKSPACE_MANUSCRIPT_NAMESPACE, evaluate_all_slot_audits, inspect_manuscript,
+    list_manuscripts, load_global_manuscript_format, load_manuscript_receipt,
+    load_manuscript_slot_receipts, load_prose_stash, resolve_manuscript_format,
+    run_manuscript_prechecks_with_slot_evals,
 };
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
@@ -38,8 +39,18 @@ pub struct ManuscriptViewOpts<'a> {
     pub err: Option<&'a str>,
 }
 
-pub fn render_manuscript_diff_fragment(slot: &CardSlotInspection, ro: bool) -> String {
-    tex::render_diff_fragment(slot, ro)
+pub use slab_editor::SlotEditorFragmentSpec;
+
+pub fn render_manuscript_slot_editor_fragment(spec: &SlotEditorFragmentSpec<'_>) -> String {
+    slab_editor::render_card_slab_editor(spec)
+}
+
+pub fn render_manuscript_diff_fragment(
+    slot: &CardSlotInspection,
+    hunks: &[DiffHunk],
+    ro: bool,
+) -> String {
+    tex::render_diff_fragment(slot, hunks, ro)
 }
 
 pub fn render_manuscript_prose_preview(input: &str) -> String {
@@ -59,16 +70,17 @@ pub fn build_manuscript_partial(
     let insp = inspect_manuscript(ws, ws_eval, slug)?;
     let stash = load_prose_stash(&ws.root, slug)?;
     let rel_path = insp.manifest.rel_source_path(slug);
-    let pre = run_manuscript_prechecks_with_inspection(
+    let slot_receipts = load_manuscript_slot_receipts(&ws.root, slug);
+    let slot_evals = evaluate_all_slot_audits(ws, ws_eval, &insp, &slot_receipts);
+    let pre = run_manuscript_prechecks_with_slot_evals(
         &insp.source_raw,
         &rel_path,
         Some(ws),
         None,
         Some(&insp),
+        Some(&slot_evals),
     );
     let receipt = load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
-    let slot_receipts = load_manuscript_slot_receipts(&ws.root, slug);
-    let slot_evals = evaluate_all_slot_audits(ws, ws_eval, &insp, &slot_receipts);
     let eff = crate::settings::load_effective_settings(ws);
     let default_ref = eff
         .default_referee_driver
@@ -146,17 +158,18 @@ pub fn render_manuscript_page(
     };
     let stash: ProseStashFile = load_prose_stash(&ws.root, slug).unwrap_or_default();
     let rel_path = insp.manifest.rel_source_path(slug);
-    let pre: ManuscriptPrecheckReport = run_manuscript_prechecks_with_inspection(
+    let slot_receipts = load_manuscript_slot_receipts(&ws.root, slug);
+    let slot_evals = evaluate_all_slot_audits(ws, ws_eval, &insp, &slot_receipts);
+    let pre: ManuscriptPrecheckReport = run_manuscript_prechecks_with_slot_evals(
         &insp.source_raw,
         &rel_path,
         Some(ws),
         None,
         Some(&insp),
+        Some(&slot_evals),
     );
     let receipt: Option<ManuscriptVerifyReceipt> =
         load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
-    let slot_receipts = load_manuscript_slot_receipts(&ws.root, slug);
-    let slot_evals = evaluate_all_slot_audits(ws, ws_eval, &insp, &slot_receipts);
     let eff = crate::settings::load_effective_settings(ws);
     let default_ref = eff
         .default_referee_driver

@@ -8599,6 +8599,11 @@ button.ms-paper-measure:hover { color: var(--fg); background: var(--accent-bg); 
   border-left: 2px solid var(--border-strong);
   border-radius: var(--radius);
   margin: 4px 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+.ms-doc-canvas.is-compact .ms-card-slab {
+  contain-intrinsic-size: auto 38px;
 }
 .ms-card-slab:hover { border-color: var(--border-strong); }
 .ms-card-slab.is-stale { border-left-color: var(--warning); }

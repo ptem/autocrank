@@ -636,14 +636,57 @@ stdin_prompt = true
         std::fs::read_to_string(static_dir.join("manuscript/audit-paper/index.html")).unwrap();
     assert!(!static_html.contains("ms-ref-report-modal"));
 
-    // 2. Edit a slot's local wording -> `.ms-slot-audit-bar` appears with Check statement + Audit proof!
+    // 2. Lazy slot editor fragment loads on demand in LocalEdit and is unregistered in ReadOnly.
+    let ed_html = app
+        .get_ok("/manuscript/audit-paper/slot/editor?slot=t1%2Fbase-lemma%3Afull")
+        .await;
+    assert!(ed_html.contains("ms-slab-editor"));
+    assert!(ed_html.contains(r#"data-ms-slot-stmt="t1/base-lemma:full""#));
+    assert_eq!(
+        ro_app
+            .get("/manuscript/audit-paper/slot/editor?slot=t1%2Fbase-lemma%3Afull")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 3. Edit a slot's local wording + env + display_title + backing atomically in one POST ->
+    //    `.ms-slot-audit-bar` appears with Check statement + Audit proof and no false LocalConflict!
     let r_edit = app
         .post_json(
             "/manuscript/audit-paper/slot/edit",
-            r#"{"slot":"t1/base-lemma:full","statement":"Adapted base lemma statement.","proof":"Adapted base lemma proof."}"#,
+            r#"{"slot":"t1/base-lemma:full","statement":"Adapted base lemma statement.","proof":"Adapted base lemma proof.","env":"proposition","display_title":"Adapted Base","backing":["t2/main-theorem"]}"#,
         )
         .await;
     assert_eq!(r_edit.status(), StatusCode::OK);
+    let m_after_edit = crate::manuscript::load_paper_manifest(root, "audit-paper").unwrap();
+    let placed_item = m_after_edit
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .find(|it| it.effective_slot_id().as_deref() == Some("t1/base-lemma:full"))
+        .expect("slot present in manifest");
+    match placed_item {
+        crate::manuscript::PaperItem::Card {
+            env,
+            display_title,
+            backing,
+            ..
+        } => {
+            assert_eq!(*env, crate::manuscript::CardEnvKind::Proposition);
+            assert_eq!(display_title.as_deref(), Some("Adapted Base"));
+            assert_eq!(backing, &vec!["t2/main-theorem".to_string()]);
+        }
+        _ => panic!("expected card item"),
+    }
+    let ws_after = crate::workspace::Workspace::load(root).unwrap();
+    let ev_after = crate::merkle::evaluate_workspace(&ws_after);
+    let insp_after = inspect_manuscript(&ws_after, &ev_after, "audit-paper").unwrap();
+    assert_eq!(
+        insp_after.slots["t1/base-lemma:full"].state,
+        CardSyncState::LocalOverride,
+        "combined wording + env/title edit on a synced slot should stay LocalOverride, not LocalConflict"
+    );
 
     let mod_html = app.get_ok("/manuscript/audit-paper").await;
     assert!(mod_html.contains("ms-slot-audit-bar"));

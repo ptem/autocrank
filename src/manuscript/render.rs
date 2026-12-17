@@ -428,20 +428,24 @@ pub fn render_card_block_with_opts(
     };
     let stmt_tex = sanitize_fence_lines(&stmt_conv, opts.engine);
 
-    let raw_pf = if let Some(ctx) = opts.link_ctx {
-        let mut sc = WikilinkResolveScope {
-            ctx,
-            owner_thread: &td.slug,
-            owner_deps: &card.frontmatter.deps,
-            slot_backing: opts.backing,
-            engine: opts.engine,
-            unplaced_out: &mut unplaced_wikilinks,
-        };
-        extract_card_proof_source(td, card, opts.engine, Some(&mut sc))
+    let pf_tex = if opts.mode == CardRenderMode::Statement {
+        String::new()
     } else {
-        extract_card_proof_source(td, card, opts.engine, None)
+        let raw_pf = if let Some(ctx) = opts.link_ctx {
+            let mut sc = WikilinkResolveScope {
+                ctx,
+                owner_thread: &td.slug,
+                owner_deps: &card.frontmatter.deps,
+                slot_backing: opts.backing,
+                engine: opts.engine,
+                unplaced_out: &mut unplaced_wikilinks,
+            };
+            extract_card_proof_source(td, card, opts.engine, Some(&mut sc))
+        } else {
+            extract_card_proof_source(td, card, opts.engine, None)
+        };
+        sanitize_fence_lines(&raw_pf, opts.engine)
     };
-    let pf_tex = sanitize_fence_lines(&raw_pf, opts.engine);
 
     let eff_title = match opts.display_title {
         Some(t) => t.trim(),
@@ -623,20 +627,26 @@ pub fn compute_line_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
     out
 }
 
-fn split_statement_and_proof_from_tex(body: &str) -> (String, String) {
+fn split_statement_and_proof_from_tex(body: &str) -> (&str, &str) {
     if let Some(pos) = body.find("\\begin{proof}") {
-        (
-            body[..pos].trim().to_string(),
-            body[pos..].trim().to_string(),
-        )
+        (body[..pos].trim(), body[pos..].trim())
     } else if let Some(pos) = body.find("_Proof") {
-        (
-            body[..pos].trim().to_string(),
-            body[pos..].trim().to_string(),
-        )
+        (body[..pos].trim(), body[pos..].trim())
     } else {
-        (body.trim().to_string(), String::new())
+        (body.trim(), "")
     }
+}
+
+pub(super) fn classify_diff_scope(old_body: &str, new_body: &str) -> String {
+    let (old_s, old_p) = split_statement_and_proof_from_tex(old_body);
+    let (new_s, new_p) = split_statement_and_proof_from_tex(new_body);
+    match (old_s != new_s, old_p != new_p) {
+        (true, true) => "Statement + Proof",
+        (true, false) => "Statement only",
+        (false, true) => "Proof only",
+        (false, false) => "Formatting",
+    }
+    .to_string()
 }
 
 pub(super) fn build_structured_hunks(old_body: &str, new_body: &str) -> (String, Vec<DiffHunk>) {
@@ -648,13 +658,13 @@ pub(super) fn build_structured_hunks(old_body: &str, new_body: &str) -> (String,
     if stmt_changed {
         hunks.push(DiffHunk {
             section: "Statement".to_string(),
-            lines: compute_line_diff(&old_s, &new_s),
+            lines: compute_line_diff(old_s, new_s),
         });
     }
     if proof_changed {
         hunks.push(DiffHunk {
             section: "Proof".to_string(),
-            lines: compute_line_diff(&old_p, &new_p),
+            lines: compute_line_diff(old_p, new_p),
         });
     }
     let scope = match (stmt_changed, proof_changed) {
@@ -664,4 +674,45 @@ pub(super) fn build_structured_hunks(old_body: &str, new_body: &str) -> (String,
         (false, false) => "Formatting",
     };
     (scope.to_string(), hunks)
+}
+
+/// Compute line-level LCS diff hunks lazily for a single inspected card slot (used on demand by
+/// the inline diff drawer endpoint instead of allocating DP matrices for every slot on page load).
+pub fn compute_slot_diff_hunks(
+    ws: &crate::workspace::Workspace,
+    insp: &super::sync::ManuscriptInspection,
+    slot: &super::sync::CardSlotInspection,
+) -> Vec<DiffHunk> {
+    if !matches!(
+        slot.state,
+        super::sync::CardSyncState::CleanUpdate
+            | super::sync::CardSyncState::LocalConflict
+            | super::sync::CardSyncState::LocalOverride
+    ) {
+        return Vec::new();
+    }
+    let Some((th, cid)) = slot.card_ref.split_once('/') else {
+        return Vec::new();
+    };
+    let Some(td) = ws.threads.get(th) else {
+        return Vec::new();
+    };
+    let Some(claim) = td.claims.get(cid) else {
+        return Vec::new();
+    };
+    let link_ctx = RenderLinkContext::build(ws, &insp.manifest);
+    let rendered = render_card_block_with_opts(
+        td,
+        cid,
+        claim,
+        CardRenderOpts {
+            mode: slot.mode,
+            env: slot.env,
+            display_title: slot.display_title.as_deref(),
+            backing: &slot.backing,
+            engine: insp.manifest.engine,
+            link_ctx: Some(&link_ctx),
+        },
+    );
+    build_structured_hunks(&slot.current_body_raw, &rendered.body).1
 }

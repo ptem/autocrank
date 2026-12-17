@@ -732,15 +732,16 @@ pub async fn structure_manuscript_handler(
     }
 
     let ws_eval = evaluate_workspace(&ws);
-    let pre_insp = inspect_manuscript(&ws, &ws_eval, &slug).ok();
     let parsed = parse_fenced_manuscript(&existing_src, manifest.engine);
     let mut stash = load_prose_stash(&ws.root, &slug).unwrap_or_default();
+    let stash_len_before = stash.entries.len();
     let mut prose_overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut new_prose_id: Option<String> = None;
     let mut focus_sec_id: Option<String> = None;
     let mut slot_followup = PostSyncSlotFollowup::None;
 
     let handled = if req.op == "set_card_env" || req.op == "set_card_display_title" {
+        let pre_insp = inspect_manuscript(&ws, &ws_eval, &slug).ok();
         let slot_key = req.slot.trim();
         let target_item = if !slot_key.is_empty() {
             find_card_item_by_slot_mut(&mut manifest, slot_key)
@@ -803,7 +804,9 @@ pub async fn structure_manuscript_handler(
     if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    if let Err(e) = save_prose_stash(&ws.root, &slug, &stash) {
+    if stash.entries.len() != stash_len_before
+        && let Err(e) = save_prose_stash(&ws.root, &slug, &stash)
+    {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let sync_action = match &slot_followup {

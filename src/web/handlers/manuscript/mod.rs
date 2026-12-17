@@ -7,18 +7,20 @@ pub use audit::{
     verify_workspace_manuscript_handler,
 };
 pub use slots::{
-    edit_slot_handler, seed_manuscript_handler, splice_backing_handler, update_meta_handler,
+    edit_slot_handler, seed_manuscript_handler, slot_editor_handler, splice_backing_handler,
+    update_meta_handler,
 };
 pub use structure::structure_manuscript_handler;
 
 use crate::drivers::load_drivers;
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, FormatFormFields, ManuscriptEngine,
-    ManuscriptStartPreset, SeedTarget, compile_manuscript_pdf, create_manuscript_with_options,
-    export_manuscript_to_gerby_with_backing, inspect_manuscript, list_manuscripts,
-    load_paper_manifest, manuscript_dir, parse_compile_error_summary, parse_fenced_manuscript,
-    parse_format_config_fields, save_global_manuscript_format, save_paper_manifest,
-    sync_manuscript_files, update_prose_block_in_file, validate_manuscript_slug,
+    ManuscriptStartPreset, SeedTarget, compile_manuscript_pdf, compute_slot_diff_hunks,
+    create_manuscript_with_options, export_manuscript_to_gerby_with_backing, inspect_manuscript,
+    list_manuscripts, load_paper_manifest, manuscript_dir, parse_compile_error_summary,
+    parse_fenced_manuscript, parse_format_config_fields, save_global_manuscript_format,
+    save_paper_manifest, sync_manuscript_files, update_prose_block_in_file,
+    validate_manuscript_slug,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
@@ -226,8 +228,10 @@ pub async fn manuscript_diff_handler(
     let Some(slot) = slot else {
         return Err((StatusCode::NOT_FOUND, "Card slot not found in manuscript").into_response());
     };
+    let hunks = compute_slot_diff_hunks(&ws, &insp, slot);
     Ok(Html(render_manuscript_diff_fragment(
         slot,
+        &hunks,
         state.mode.is_read_only(),
     ))
     .into_response())

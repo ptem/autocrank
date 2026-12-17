@@ -2,7 +2,7 @@ use super::citations::check_citations_and_sources;
 use super::{ManuscriptPrecheckFinding, ManuscriptPrecheckReport, manuscript_char_budget};
 use crate::library::detect_llm_chat_artifact_line;
 use crate::workspace::{ThreadData, Workspace};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn strip_tex_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
@@ -275,6 +275,20 @@ pub fn run_manuscript_prechecks_with_inspection(
     td: Option<&ThreadData>,
     insp: Option<&super::sync::ManuscriptInspection>,
 ) -> ManuscriptPrecheckReport {
+    run_manuscript_prechecks_with_slot_evals(raw, rel_path, ws, td, insp, None)
+}
+
+/// Same as `run_manuscript_prechecks_with_inspection`, accepting precomputed per-slot audit
+/// evaluations so callers that already evaluated the workspace and slot audits do not recompute
+/// them a second time.
+pub fn run_manuscript_prechecks_with_slot_evals(
+    raw: &str,
+    rel_path: &str,
+    ws: Option<&Workspace>,
+    td: Option<&ThreadData>,
+    insp: Option<&super::sync::ManuscriptInspection>,
+    slot_evals: Option<&BTreeMap<String, super::slot_audit::SlotAuditEval>>,
+) -> ManuscriptPrecheckReport {
     let is_typst = rel_path.to_ascii_lowercase().ends_with(".typ");
     let budget = manuscript_char_budget();
     let (body, body_start_line) = if is_typst {
@@ -410,13 +424,15 @@ pub fn run_manuscript_prechecks_with_inspection(
                 });
             }
         }
-        let code_lower = code_line.to_ascii_lowercase();
-        for (needle, desc) in &body_placeholder_lower {
-            if code_lower.contains(needle) && seen_blockers.insert(format!("unf:{needle}")) {
-                report.blockers.push(ManuscriptPrecheckFinding {
-                    code: "unfinished_marker".into(),
-                    message: format!("Line {lno}: {desc}."),
-                });
+        if code_line.contains('[') {
+            let code_lower = code_line.to_ascii_lowercase();
+            for (needle, desc) in &body_placeholder_lower {
+                if code_lower.contains(needle) && seen_blockers.insert(format!("unf:{needle}")) {
+                    report.blockers.push(ManuscriptPrecheckFinding {
+                        code: "unfinished_marker".into(),
+                        message: format!("Line {lno}: {desc}."),
+                    });
+                }
             }
         }
 
@@ -467,7 +483,9 @@ pub fn run_manuscript_prechecks_with_inspection(
                 ),
             });
         }
-        if let Some(w) = ws {
+        if let Some(evals) = slot_evals {
+            append_slot_audit_findings_from_evals(evals, &mut report);
+        } else if let Some(w) = ws {
             append_slot_audit_precheck_findings(w, ms_insp, &mut report);
         }
     }
@@ -480,13 +498,19 @@ fn append_slot_audit_precheck_findings(
     ms_insp: &super::sync::ManuscriptInspection,
     report: &mut ManuscriptPrecheckReport,
 ) {
-    use super::slot_audit::{
-        SlotFidelityState, SlotProofState, evaluate_all_slot_audits, load_manuscript_slot_receipts,
-    };
+    use super::slot_audit::{evaluate_all_slot_audits, load_manuscript_slot_receipts};
 
     let ws_eval = crate::merkle::evaluate_workspace(ws);
     let receipts = load_manuscript_slot_receipts(&ws.root, &ms_insp.slug);
     let evals = evaluate_all_slot_audits(ws, &ws_eval, ms_insp, &receipts);
+    append_slot_audit_findings_from_evals(&evals, report);
+}
+
+fn append_slot_audit_findings_from_evals(
+    evals: &BTreeMap<String, super::slot_audit::SlotAuditEval>,
+    report: &mut ManuscriptPrecheckReport,
+) {
+    use super::slot_audit::{SlotFidelityState, SlotProofState};
 
     for (slot_id, ev) in evals {
         match ev.statement_state {

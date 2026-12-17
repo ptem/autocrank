@@ -19,7 +19,7 @@ pub use compile::{compile_manuscript_pdf, parse_compile_error_summary};
 #[cfg(test)]
 pub use compile::{derive_bibtex_command, summarize_compiler_failure};
 pub use format::{
-    FormatFormFields, compute_page_geometry, load_global_manuscript_format,
+    FormatFormFields, PageGeometry, compute_page_geometry, load_global_manuscript_format,
     parse_format_config_fields, resolve_manuscript_format, save_global_manuscript_format,
     workspace_katex_macros_map,
 };
@@ -37,13 +37,13 @@ pub use model::{
     load_paper_manifest, load_prose_stash, manuscript_dir, save_paper_manifest, save_prose_stash,
     validate_manuscript_slug,
 };
-#[cfg(test)]
-pub use precheck::run_manuscript_prechecks;
 pub use precheck::{
     extract_document_body, run_manuscript_prechecks_for_path,
-    run_manuscript_prechecks_with_inspection,
+    run_manuscript_prechecks_with_slot_evals,
 };
-pub use render::{DiffLineKind, strip_autocrank_fence_comments};
+#[cfg(test)]
+pub use precheck::{run_manuscript_prechecks, run_manuscript_prechecks_with_inspection};
+pub use render::{DiffHunk, DiffLineKind, compute_slot_diff_hunks, strip_autocrank_fence_comments};
 pub use render_md::make_proof_sketch;
 pub use seed::{
     CreateManuscriptOptions, SeedTarget, create_manuscript_with_options, seed_manuscript,
@@ -61,8 +61,9 @@ pub use slot_audit_run::{
     record_slot_proof_audit, run_slot_fidelity_with_driver, run_slot_proof_audit_with_driver,
 };
 pub use slots::{
-    SlotEditRequest, rewrite_slot_outer_wrapper_in_file, splice_backing_proofs_into_slot,
-    update_prose_block_in_file, update_slot_block_in_file,
+    SlotEditRequest, extract_slot_inner_parts, rewrite_slot_outer_wrapper_in_file,
+    slot_local_matches_upstream_fresh, splice_backing_proofs_into_slot, update_prose_block_in_file,
+    update_slot_block_in_file,
 };
 #[cfg(test)]
 pub use sync::create_manuscript;
@@ -483,23 +484,28 @@ pub async fn verify_manuscript_with_options(
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("failed reading manuscript {}", abs.display()))?;
     let file_hash = sha256_bytes(raw.as_bytes());
-    let ms_insp = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE {
+    let (ms_insp, ms_slot_evals) = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE {
         rel_path
             .strip_prefix("manuscripts/")
             .and_then(|rest| rest.split('/').next())
             .and_then(|slug| {
                 let ws_eval = crate::merkle::evaluate_workspace(ws);
-                inspect_manuscript(ws, &ws_eval, slug).ok()
+                let insp = inspect_manuscript(ws, &ws_eval, slug).ok()?;
+                let receipts = load_manuscript_slot_receipts(&ws.root, slug);
+                let evals = evaluate_all_slot_audits(ws, &ws_eval, &insp, &receipts);
+                Some((insp, evals))
             })
+            .map_or((None, None), |(i, e)| (Some(i), Some(e)))
     } else {
-        None
+        (None, None)
     };
-    let pre = run_manuscript_prechecks_with_inspection(
+    let pre = run_manuscript_prechecks_with_slot_evals(
         &raw,
         rel_path,
         Some(ws),
         td_opt,
         ms_insp.as_ref(),
+        ms_slot_evals.as_ref(),
     );
 
     if !skip_prechecks && pre.has_blockers() {
