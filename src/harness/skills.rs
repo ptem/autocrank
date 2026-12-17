@@ -210,7 +210,7 @@ To audit an existing dossier, card set, or external preprint/LLM slop dump direc
         3. **`B` Modest observations** (concise list, if worth noting) and **Folklore calibration shortlist** (2 to 3 jargon-free questions ready for MathOverflow or boundary experts).
         4. **Sharpest open frontiers** for a follow-up round.
         5. **Compact graveyard and prior-art appendix (`C` / `D` / `F` / explorer dead ends):** 1 line per item with citation, 5-line derivation, or counterexample so nothing is re-walked.
-     c. Stop and wait for the user to approve which `A [Bridge]`/`C` sources to ingest (`autocrank source add`) and which `S`/`A [New]` candidates to promote (`autocrank new-card`).
+     c. Stop and wait for the user to approve which `A [Bridge]`/`C` sources to ingest (`autocrank source add`) and which `S`/`A [New]` candidates to promote (`autocrank new-card`). When promoting accepted results, keep each card atomic and factor supporting lemmas or definitions cleanly via `autocrank card extract` (internal helper lemmas with active downstream callers are evaluated on epistemic necessity rather than standalone novelty during triage).
 "#
 }
 
@@ -240,6 +240,14 @@ Works standalone on any input: an `autocrank-explore` dossier (`threads/<thread>
 - **`C` (Known in target field):** Classical or published in the target literature; cite as `SRC` only if needed, zero `CLAIM` cards.
 - **`D` (Deflated / low-taste slop):** True, yet dies in 5 lines or fewer from baselines or fails eliminative taste checks; drop or demote to a brief remark.
 - **`F` (False / vacuous / circular / ill-posed):** Concrete counterexample, unsatisfiable hypotheses, circular check/proof, or broken definitions; killed at Stage 1.
+
+## DAG-aware rule for existing workspace cards
+
+When triaging existing `threads/<thread>/cards/` inside an `autocrank` repository, distinguish endpoints from internal helper lemmas before grading:
+- **Endpoints, sinks, `explore` dossiers, and slop dumps** (cards with zero active downstream callers, thread `exports`, or external inputs): apply the full `S / A / B / C / D / F` novelty scale and 5-line kill attempt strictly.
+- **Internal helper `claim` cards** (cards with at least one active downstream caller in the DAG): judge on **epistemic necessity, load-bearing clarity, and statement/proof cleanliness** rather than standalone novelty. Never recommend demoting or killing a necessary helper lemma simply because it is small or routine.
+- **Zero-caller orphan `claim` cards** (no active downstream callers and not a target endpoint or export): flag for parking or pruning unless they stand on their own merits as an endpoint.
+- **Bloated monolithic cards:** recommend factoring supporting steps cleanly via `autocrank card extract <thread> <card> "<title>"` rather than merging helpers into one unreadable statement.
 
 ## Steps
 
@@ -274,7 +282,7 @@ Works standalone on any input: an `autocrank-explore` dossier (`threads/<thread>
      1. **Executive tier scorecard:** counts across `S / A [New] / A [Bridge] / B / C / D / F` and a plain summary of what actually holds up.
      2. **Ranked breakdown (`S` down to `F`):** full evidence for `S` and `A` (mechanisms, fingerprints, databases, dialects searched, remaining blind spots such as pre-1995 monographs or unpublished folklore); concise single-line entries for `C`, `D`, and `F` (exact citation, 5-line derivation/red flag, or counterexample witness).
      3. **Folklore calibration shortlist:** for top `S` / `A [New]` survivors, 2 to 3 completely jargon-free, single-paragraph questions ready for MathOverflow or emailing boundary experts.
-     4. **Proposed workspace actions (wait for approval):** concrete `autocrank source add`, `autocrank new-card`, or `autocrank card set-lifecycle` commands only for items the user decides to act on.
+     4. **Proposed workspace actions (wait for approval):** concrete `autocrank source add`, `autocrank new-card`, `autocrank card extract`, or `autocrank card set-lifecycle` commands only for items the user decides to act on.
 "#
 }
 

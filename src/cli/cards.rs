@@ -163,6 +163,8 @@ pub(crate) enum ClaimAction {
         #[arg(long)]
         json: bool,
     },
+    /// Factor a helper `claim` or `definition` card out of an existing card without rewriting source prose
+    Extract(crate::cli::cards_extract::ExtractCardArgs),
 }
 
 pub(crate) struct InitCliArgs {
@@ -805,6 +807,9 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
             } else {
                 print_move_outcome_summary(&out, false);
             }
+        }
+        ClaimAction::Extract(args) => {
+            crate::cli::cards_extract::run_extract_card_command(cli_root, args)?;
         }
     }
     Ok(())

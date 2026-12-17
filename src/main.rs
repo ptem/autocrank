@@ -556,8 +556,12 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
                 "manuscript mutate/compile",
                 "workers must not mutate manuscripts/ or invoke external PDF compilers",
             ),
-            ManuscriptAction::Verify { .. } => refuse(
-                "manuscript verify",
+            ManuscriptAction::Verify { .. }
+            | ManuscriptAction::Fidelity(_)
+            | ManuscriptAction::AuditProof(_)
+            | ManuscriptAction::RecordFidelity(_)
+            | ManuscriptAction::RecordProof(_) => refuse(
+                "manuscript verify/audit",
                 "workers must not invoke nested manuscript referees or write `.evidence/`",
             ),
         },

@@ -1,6 +1,7 @@
 mod card_doc;
 mod cone;
 mod context;
+mod extract;
 mod init;
 mod refactor;
 mod refactor_rewrite;
@@ -11,6 +12,7 @@ mod workspace_context;
 pub use card_doc::*;
 pub use cone::*;
 pub use context::*;
+pub use extract::*;
 pub use init::*;
 pub use refactor::*;
 pub use thread_ops::*;
@@ -957,23 +959,6 @@ pub fn create_dead_end_card(
     let path = cards_dir.join(format!("{slug}.md"));
     write_new_file_exclusive(&path, content.as_bytes())?;
     Ok((slug, path))
-}
-
-/// Validate a flat single-segment note filename inside `threads/<thread>/notes/` so provenance
-/// references written into `## Notes` cannot inject paths, backticks, or Markdown headings.
-fn sanitize_flat_note_name(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 160
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed.contains('`')
-        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
-    {
-        bail!("invalid source note filename `{trimmed}`");
-    }
-    Ok(trimmed.to_string())
 }
 
 /// Create a card from just a title, auto-deriving a unique slug. Returns `(slug, path)`.

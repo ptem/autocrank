@@ -805,3 +805,20 @@ pub fn resolve_claim_ref<'a>(td: &'a ThreadData, query: &str) -> Result<&'a str>
         }
     }
 }
+
+/// Validate a flat single-segment note filename inside `threads/<thread>/notes/` so provenance
+/// references written into `## Notes` cannot inject paths, backticks, or Markdown headings.
+pub(super) fn sanitize_flat_note_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('`')
+        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
+        bail!("invalid source note filename `{trimmed}`");
+    }
+    Ok(trimmed.to_string())
+}
