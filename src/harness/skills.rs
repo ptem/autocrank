@@ -338,3 +338,49 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
    (or `autocrank prompt fidelity ...` in a fresh zero-history subagent).
 "#
 }
+
+pub fn skill_manuscript_md() -> &'static str {
+    r#"---
+name: autocrank-manuscript
+description: "Assemble, adapt, and audit cross-thread manuscripts (notes or paper drafts) using the deterministic autocrank manuscript CLI without mutating canonical cards or Merkle hashes."
+---
+
+# Manuscript Assembly and Per-Slot Audits (`autocrank`)
+
+Use this skill to structure, draft, refine, and audit a workspace manuscript under `manuscripts/<slug>/` from verified cards across threads while keeping canonical `threads/` cards untouched.
+
+## Hard rules
+
+1. Never run manuscript mutations or audits inside an automated `autocrank cook` worker (`AUTOCRANK_COOK_WORKER=1`).
+2. Keep local wording edits inside `manuscripts/<slug>/paper.tex` (or `paper.typ`) fences via `autocrank manuscript set-prose` and `autocrank manuscript set-slot`. Never edit `.evidence/` directly.
+3. Never grade your own adapted statement or proof in the same chat session. Always run `autocrank manuscript fidelity` / `audit-proof` with an external `--driver` OR pass `autocrank prompt manuscript-fidelity|manuscript-proof` to a fresh, zero-history, read-only subagent and pipe its fenced verdict into `record-fidelity` / `record-proof`.
+
+## Workflow
+
+1. **Create and seed:**
+   - Start personal notes (`article`, no abstract) or a paper draft (`amsart`, fenced abstract):
+     `autocrank manuscript new <slug> --preset notes|paper [--title "..."] [--author "..."] [--thread <t> | --for <t>/<card>]`
+   - Or seed an existing manuscript topologically from a thread or upstream target cone:
+     `autocrank manuscript seed <slug> (--thread <t> | --for <t>/<card>)`
+2. **Inspect state:**
+   - Run `autocrank manuscript inspect <slug> [--json]` to read sections, prose IDs, slot IDs, sync states, `backing` helpers, per-slot fidelity/proof audit states, missing or out-of-order dependencies, and offline precheck findings.
+3. **Adapt prose and card slots surgically:**
+   - Update paper title, authors, or fenced abstract via `autocrank manuscript meta <slug> [--title ...] [--author ...] [--abstract-stdin | --no-abstract]`.
+   - Write narrative or standing-assumption prose via `autocrank manuscript set-prose <slug> <prose-id> --stdin` (pass `--setup true` on standing-assumption blocks so downstream Statement Fidelity hashes include them while normal narrative edits never invalidate receipts).
+   - Adapt a card slot's presentation or local wording via `autocrank manuscript set-slot <slug> <slot> [--env ...] [--display-title ... | --hide-title] [--add-backing <t>/<c>] [--statement-file ...] [--proof-file ...]` (`backing` helpers stay reference-only by default; pass `--splice-backing` only when explicitly folding helper proofs inline).
+   - Reconcile upstream card edits via `autocrank manuscript sync <slug> [--accept-clean | --accept <slot> | --keep-local <slot> | --check]`.
+4. **Audit modified slots independently (blind context only):**
+   - Verbatim `Synced` slots need zero slot audits.
+   - For locally edited slots, run Statement Fidelity and Proof Audit independently:
+     - External driver:
+       `autocrank manuscript fidelity <slug> [<slot> | --all-modified] [--driver <drv>] [--model <m>] [--effort <level>]`
+       `autocrank manuscript audit-proof <slug> [<slot> | --all-modified] [--driver <drv>] [--model <m>] [--effort <level>]`
+     - Harness-native fresh subagent:
+       1. Print the blind packet with `autocrank prompt manuscript-fidelity <slug> <slot>` (or `manuscript-proof`).
+       2. Spawn a fresh, zero-history, read-only subagent with the packet inline and forbid tool calls.
+       3. Pipe the subagent's fenced output into `autocrank manuscript record-fidelity <slug> <slot> --stdin` (or `record-proof`).
+5. **Precheck, compile, and whole-draft seam audit:**
+   - Run `autocrank manuscript precheck <slug>` (catches recorded blocking slot drift/failures, unresolved refs/wikilinks, flagged sources, and LLM artifacts offline; unchecked overrides and `ABSTAIN` emit non-blocking warnings).
+   - Compile via `autocrank manuscript compile <slug>` and run the standalone whole-draft seam check via `autocrank manuscript verify <slug>`.
+"#
+}
