@@ -1,3 +1,7 @@
+use super::defs::{
+    collect_same_thread_linked_conventions, collect_transitive_defs_workspace,
+    collect_upstream_convention_lines, format_inherited_def_lines,
+};
 use super::{
     AuditCorpus, FidelityTarget, MAX_CHECK_DIFF_BYTES, MAX_INLINED_CHECK_BYTES,
     MAX_INLINED_PROOF_FILE_BYTES, PromptRole, compose_fidelity_prompt, fence_lang_for_path,
@@ -295,7 +299,7 @@ fn render_conventions_section(
     claim_id: Option<&str>,
     out: &mut String,
     corpus: &mut AuditCorpus,
-) -> BTreeSet<String> {
+) -> BTreeSet<(Option<String>, String)> {
     let thread_slug = ctx.thread.slug.as_str();
     let eff_convs = ctx.ws.effective_conventions(thread_slug);
     let linked_convs: Option<BTreeSet<String>> = if ctx.role == PromptRole::Referee
@@ -303,42 +307,30 @@ fn render_conventions_section(
         && let Some(cl) = ctx.thread.claims.get(cid)
     {
         // Blind referees see ONLY the conventions hashed into this card's mathematical cone
-        // (its own declared `conventions` plus conventions declared by same-thread direct `deps`),
+        // (its own declared `conventions`, same-thread direct `deps`, and same-thread inherited `DEF`s),
         // even when that set is empty, so unhashed ambient conventions never mask gaps.
-        let mut set: BTreeSet<String> = cl.frontmatter.conventions.iter().cloned().collect();
-        for raw_dep in &cl.frontmatter.deps {
-            let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
-            if dt == thread_slug
-                && let Some(dc) = ctx.ws.card(dt, dc_id)
-            {
-                for ck in &dc.frontmatter.conventions {
-                    set.insert(ck.clone());
-                }
-            }
-        }
-        Some(set)
+        Some(collect_same_thread_linked_conventions(
+            ctx.ws,
+            thread_slug,
+            cid,
+            cl,
+        ))
     } else if matches!(ctx.role, PromptRole::Fix | PromptRole::Context)
         && let Some(cid) = claim_id
         && let Some(cl) = ctx.thread.claims.get(cid)
         && !cl.frontmatter.conventions.is_empty()
     {
-        let mut set: BTreeSet<String> = cl.frontmatter.conventions.iter().cloned().collect();
-        for raw_dep in &cl.frontmatter.deps {
-            let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
-            if dt == thread_slug
-                && let Some(dc) = ctx.ws.card(dt, dc_id)
-            {
-                for ck in &dc.frontmatter.conventions {
-                    set.insert(ck.clone());
-                }
-            }
-        }
-        Some(set)
+        Some(collect_same_thread_linked_conventions(
+            ctx.ws,
+            thread_slug,
+            cid,
+            cl,
+        ))
     } else {
         None
     };
 
-    let mut emitted_shared_convs: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_convs: BTreeSet<(Option<String>, String)> = BTreeSet::new();
     if !eff_convs.is_empty() {
         let filtered: Vec<_> = eff_convs
             .iter()
@@ -352,7 +344,9 @@ fn render_conventions_section(
             out.push_str("## Conventions (do not deviate silently)\n");
             for (k, (cv, is_shared, shadows)) in filtered {
                 if *is_shared {
-                    emitted_shared_convs.insert(k.clone());
+                    emitted_convs.insert((None, k.clone()));
+                } else {
+                    emitted_convs.insert((Some(thread_slug.to_string()), k.clone()));
                 }
                 let scope = if *is_shared {
                     " [shared]"
@@ -380,7 +374,7 @@ fn render_conventions_section(
             out.push('\n');
         }
     }
-    emitted_shared_convs
+    emitted_convs
 }
 
 fn render_frontier_and_dead_ends(ctx: &PromptCtx<'_>, claim_id: Option<&str>, out: &mut String) {
@@ -639,23 +633,17 @@ fn render_target_deps_and_sources(
     ctx: &PromptCtx<'_>,
     cid: &str,
     claim: &ClaimDoc,
-    emitted_shared_convs: &mut BTreeSet<String>,
+    emitted_convs: &mut BTreeSet<(Option<String>, String)>,
     out: &mut String,
     corpus: &mut AuditCorpus,
 ) {
     let thread_slug = ctx.thread.slug.as_str();
     if !claim.frontmatter.deps.is_empty() {
         let mut project_deps = Vec::new();
-        let mut cross_convs: BTreeSet<(String, String)> = BTreeSet::new();
         for raw_dep in &claim.frontmatter.deps {
             let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
             let disp = CardKey::new(dt, dc_id).display_for(thread_slug);
             if let (Some(dc), Some(dst)) = (ctx.ws.card(dt, dc_id), ctx.ws_eval.card(dt, dc_id)) {
-                if dt != thread_slug {
-                    for ck in &dc.frontmatter.conventions {
-                        cross_convs.insert((dt.to_string(), ck.clone()));
-                    }
-                }
                 if ctx.role == PromptRole::Referee {
                     project_deps.push(format!(
                         "`{disp}` ({} | hash `{}`): {}",
@@ -691,42 +679,49 @@ fn render_target_deps_and_sources(
             out.push('\n');
         }
 
-        if !cross_convs.is_empty() {
-            let mut lines = Vec::new();
-            for (other_t, ck) in &cross_convs {
-                if let Some((cv, is_shared)) = ctx.ws.resolve_convention(other_t, ck) {
-                    if is_shared && emitted_shared_convs.contains(ck) {
-                        continue;
-                    }
-                    if is_shared {
-                        emitted_shared_convs.insert(ck.clone());
-                    }
-                    let src = cv
-                        .source_notation
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| format!(" [source notation: {}]", s.trim()))
-                        .unwrap_or_default();
-                    lines.push(format!(
-                        "[from thread `{other_t}`] `{ck}` ({}): {}{src}",
-                        cv.symbol, cv.definition
-                    ));
-                }
+        let def_closure =
+            collect_transitive_defs_workspace(ctx.ws, thread_slug, cid, &claim.frontmatter.deps);
+        let inherited_defs = format_inherited_def_lines(
+            ctx.ws_eval,
+            thread_slug,
+            &def_closure,
+            ctx.role == PromptRole::Referee,
+        );
+        if !inherited_defs.is_empty() {
+            out.push_str("### Inherited upstream definitions (via deps)\n");
+            for l in &inherited_defs {
+                push_anchored_bullet(
+                    out,
+                    ctx.use_anchors.then_some(&mut *corpus),
+                    "DEP",
+                    l,
+                    "- ",
+                    "  ",
+                );
             }
-            if !lines.is_empty() {
-                out.push_str("### Cross-thread upstream conventions\n");
-                for l in &lines {
-                    push_anchored_bullet(
-                        out,
-                        ctx.use_anchors.then_some(&mut *corpus),
-                        "CONV",
-                        l,
-                        "- ",
-                        "  ",
-                    );
-                }
-                out.push('\n');
+            out.push('\n');
+        }
+
+        let conv_lines = collect_upstream_convention_lines(
+            ctx.ws,
+            thread_slug,
+            &claim.frontmatter.deps,
+            &def_closure,
+            emitted_convs,
+        );
+        if !conv_lines.is_empty() {
+            out.push_str("### Cross-thread upstream conventions\n");
+            for l in &conv_lines {
+                push_anchored_bullet(
+                    out,
+                    ctx.use_anchors.then_some(&mut *corpus),
+                    "CONV",
+                    l,
+                    "- ",
+                    "  ",
+                );
             }
+            out.push('\n');
         }
     }
 
@@ -915,7 +910,7 @@ fn render_target_deps_and_sources(
         if !excerpt_shared_convs.is_empty() {
             let mut conv_lines = Vec::new();
             for ck in &excerpt_shared_convs {
-                if emitted_shared_convs.contains(ck) {
+                if emitted_convs.contains(&(None, ck.clone())) {
                     continue;
                 }
                 if let Some(cv) = ctx.ws.conventions.symbols.get(ck) {
@@ -1425,8 +1420,7 @@ fn compose_prompt_with_corpus(
         thread.config.mode
     ));
 
-    let mut emitted_shared_convs =
-        render_conventions_section(&ctx, claim_id, &mut out, &mut corpus);
+    let mut emitted_convs = render_conventions_section(&ctx, claim_id, &mut out, &mut corpus);
     render_frontier_and_dead_ends(&ctx, claim_id, &mut out);
 
     if let Some(cid) = claim_id {
@@ -1444,14 +1438,7 @@ fn compose_prompt_with_corpus(
             &mut out,
             &mut corpus,
         );
-        render_target_deps_and_sources(
-            &ctx,
-            cid,
-            claim,
-            &mut emitted_shared_convs,
-            &mut out,
-            &mut corpus,
-        );
+        render_target_deps_and_sources(&ctx, cid, claim, &mut emitted_convs, &mut out, &mut corpus);
         render_target_checks_and_history(&ctx, cid, claim, st, &mut out, &mut corpus);
     }
 

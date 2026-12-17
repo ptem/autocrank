@@ -1,3 +1,4 @@
+pub(crate) mod defs;
 mod exec;
 mod fidelity;
 mod prompt;
@@ -1117,10 +1118,8 @@ fn section_has_verified_anchor(corpus: &AuditCorpus, lines: &[String]) -> bool {
         for (q_start, q_end, snippet) in &quotes {
             let dist = if *q_start >= a_end {
                 q_start - a_end
-            } else if a_start >= *q_end {
-                a_start - q_end
             } else {
-                0
+                a_start.saturating_sub(*q_end)
             };
             if dist <= 500 && quote_matches_anchor(corpus, tag, start_ln, end_ln, snippet) {
                 return true;

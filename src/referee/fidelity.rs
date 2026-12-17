@@ -1,3 +1,7 @@
+use super::defs::{
+    DefRevisionQuery, collect_fidelity_def_deps, collect_transitive_defs_workspace,
+    compute_transitive_def_diffs_vs_oid, extend_fidelity_conventions_from_defs,
+};
 use super::{
     FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, QUOTE_RETRY_MAX_SECS,
     QUOTE_RETRY_MIN_REMAINING_SECS, extract_last_fenced_verdict_block, git_show_file_bytes,
@@ -9,7 +13,7 @@ use crate::drivers::{
     DriverConfig, DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options_streaming,
 };
 use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
-use crate::merkle::{compute_card_statement_hash, parse_card_ref};
+use crate::merkle::compute_card_statement_hash;
 use crate::model::*;
 use crate::workspace::{Workspace, demote_h2_outside_fences, parse_claim_file};
 use anyhow::{Result, anyhow, bail};
@@ -257,130 +261,10 @@ fn compute_convention_diffs(
 fn collect_linked_def_deps_workspace(
     ws: &Workspace,
     thread: &str,
+    card: &str,
     deps: &[String],
 ) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    for raw_dep in deps {
-        let (dt, dc) = parse_card_ref(thread, raw_dep);
-        if !seen.insert((dt.to_string(), dc.to_string())) {
-            continue;
-        }
-        if let Some(dep_doc) = ws.card(dt, dc)
-            && dep_doc.frontmatter.kind == CardKind::Definition
-        {
-            out.push((
-                format!("{dt}/{dc}"),
-                dep_doc.frontmatter.title.clone(),
-                dep_doc.statement_section.trim().to_string(),
-            ));
-        }
-    }
-    out
-}
-
-fn compute_def_dep_diffs_vs_oid(
-    root: &Path,
-    base_oid: &str,
-    head_oid: Option<&str>,
-    ws: &Workspace,
-    thread: &str,
-    old_deps: &[String],
-    cur_deps: &[String],
-) -> Vec<String> {
-    let old_set: BTreeSet<(String, String)> = old_deps
-        .iter()
-        .map(|d| {
-            let (dt, dc) = parse_card_ref(thread, d);
-            (dt.to_string(), dc.to_string())
-        })
-        .collect();
-    let cur_set: BTreeSet<(String, String)> = cur_deps
-        .iter()
-        .map(|d| {
-            let (dt, dc) = parse_card_ref(thread, d);
-            (dt.to_string(), dc.to_string())
-        })
-        .collect();
-    let all_keys: BTreeSet<(String, String)> = old_set.union(&cur_set).cloned().collect();
-    let mut diffs = Vec::new();
-    for (dt, dc) in all_keys {
-        let key = (dt.clone(), dc.clone());
-        let in_old = old_set.contains(&key);
-        let in_cur = cur_set.contains(&key);
-        let rel = format!("threads/{dt}/cards/{dc}.md");
-        let old_doc = git_show_file_bytes(root, base_oid, &rel)
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| parse_claim_file(&s).ok());
-        let cur_doc = match head_oid {
-            Some(h) => git_show_file_bytes(root, h, &rel)
-                .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|s| parse_claim_file(&s).ok()),
-            None => ws.card(&dt, &dc).cloned(),
-        };
-        let is_def = old_doc
-            .as_ref()
-            .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
-            || cur_doc
-                .as_ref()
-                .is_some_and(|d| d.frontmatter.kind == CardKind::Definition);
-        if !is_def {
-            continue;
-        }
-        match (in_old, in_cur) {
-            (false, true) => {
-                if let Some(b) = cur_doc {
-                    let preview = truncate_finding_text(b.statement_section.trim(), 220);
-                    diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) added to card: {preview}",
-                        b.frontmatter.title
-                    ));
-                }
-            }
-            (true, false) => {
-                if let Some(a) = old_doc {
-                    let preview = truncate_finding_text(a.statement_section.trim(), 220);
-                    diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) removed from card: {preview}",
-                        a.frontmatter.title
-                    ));
-                }
-            }
-            (true, true) => match (old_doc, cur_doc) {
-                (Some(a), Some(b)) => {
-                    let ah = compute_card_statement_hash(a.frontmatter.kind, &a.statement_section);
-                    let bh = compute_card_statement_hash(b.frontmatter.kind, &b.statement_section);
-                    if ah != bh {
-                        let ud = render_unified_diff(
-                            &format!("{dt}/{dc}"),
-                            a.statement_section.trim(),
-                            b.statement_section.trim(),
-                            2_048,
-                        );
-                        diffs.push(format!(
-                            "linked Definition `{dt}/{dc}` ({}) changed:\n{ud}",
-                            b.frontmatter.title
-                        ));
-                    }
-                }
-                (None, Some(b)) => {
-                    diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) added since baseline",
-                        b.frontmatter.title
-                    ));
-                }
-                (Some(a), None) => {
-                    diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) removed since baseline",
-                        a.frontmatter.title
-                    ));
-                }
-                (None, None) => {}
-            },
-            (false, false) => {}
-        }
-    }
-    diffs
+    collect_transitive_defs_workspace(ws, thread, card, deps).as_fidelity_tuples()
 }
 
 fn collect_context_excerpts_from_git_oid(
@@ -538,24 +422,25 @@ fn build_git_ref_baseline(
         &old_convs,
         &cur_convs,
     );
-    let dep_def_diffs = compute_def_dep_diffs_vs_oid(
-        &ws.root,
-        oid,
-        None,
+    let def_query = DefRevisionQuery {
         ws,
+        base_oid: oid,
+        head_oid: None,
         thread,
-        &old_doc.frontmatter.deps,
-        &cur_doc.frontmatter.deps,
-    );
+        card,
+        old_deps: &old_doc.frontmatter.deps,
+        cur_deps: &cur_doc.frontmatter.deps,
+    };
+    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query);
 
     let mut conv_ids: BTreeSet<String> = cur_doc.frontmatter.conventions.iter().cloned().collect();
     conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
-    let linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
-        .into_iter()
+    let mut linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
+        .iter()
         .filter_map(|id| {
-            cur_convs.get(&id).or_else(|| old_convs.get(&id)).map(|c| {
+            cur_convs.get(id).or_else(|| old_convs.get(id)).map(|c| {
                 (
-                    id,
+                    id.clone(),
                     c.symbol.clone(),
                     c.definition.clone(),
                     c.source_notation.clone(),
@@ -563,35 +448,16 @@ fn build_git_ref_baseline(
             })
         })
         .collect();
+    extend_fidelity_conventions_from_defs(
+        ws,
+        thread,
+        card,
+        &cur_doc.frontmatter.deps,
+        &mut conv_ids,
+        &mut linked_conventions,
+    );
 
-    let mut linked_def_deps = Vec::new();
-    let mut seen_def_deps: BTreeSet<(String, String)> = BTreeSet::new();
-    for raw_dep in cur_doc
-        .frontmatter
-        .deps
-        .iter()
-        .chain(old_doc.frontmatter.deps.iter())
-    {
-        let (dt, dc) = parse_card_ref(thread, raw_dep);
-        if !seen_def_deps.insert((dt.to_string(), dc.to_string())) {
-            continue;
-        }
-        let dep_owned = ws.card(dt, dc).cloned().or_else(|| {
-            let rel = format!("threads/{dt}/cards/{dc}.md");
-            git_show_file_bytes(&ws.root, oid, &rel)
-                .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|raw| parse_claim_file(&raw).ok())
-        });
-        if let Some(dep_doc) = dep_owned
-            && dep_doc.frontmatter.kind == CardKind::Definition
-        {
-            linked_def_deps.push((
-                format!("{dt}/{dc}"),
-                dep_doc.frontmatter.title,
-                dep_doc.statement_section.trim().to_string(),
-            ));
-        }
-    }
+    let linked_def_deps = collect_fidelity_def_deps(&def_query);
     let skip_self = cur_doc
         .frontmatter
         .audited_excerpt
@@ -712,7 +578,20 @@ fn build_excerpt_baseline(
             ));
         }
     }
-    let linked_def_deps = collect_linked_def_deps_workspace(ws, thread, &cur_doc.frontmatter.deps);
+    let mut seen_ids: BTreeSet<String> = linked_conventions
+        .iter()
+        .map(|(id, ..)| id.clone())
+        .collect();
+    extend_fidelity_conventions_from_defs(
+        ws,
+        thread,
+        card,
+        &cur_doc.frontmatter.deps,
+        &mut seen_ids,
+        &mut linked_conventions,
+    );
+    let linked_def_deps =
+        collect_linked_def_deps_workspace(ws, thread, card, &cur_doc.frontmatter.deps);
 
     Ok(FidelityBaseline {
         thread: thread.to_string(),
@@ -773,15 +652,16 @@ pub(super) fn build_git_pair_baseline(
         &old_convs,
         &new_convs,
     );
-    let dep_def_diffs = compute_def_dep_diffs_vs_oid(
-        &ws.root,
-        &base_oid,
-        Some(&head_oid),
+    let def_query = DefRevisionQuery {
         ws,
+        base_oid: &base_oid,
+        head_oid: Some(&head_oid),
         thread,
-        &old_doc.frontmatter.deps,
-        &new_doc.frontmatter.deps,
-    );
+        card,
+        old_deps: &old_doc.frontmatter.deps,
+        cur_deps: &new_doc.frontmatter.deps,
+    };
+    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query);
 
     let mut conv_ids: BTreeSet<String> = new_doc.frontmatter.conventions.iter().cloned().collect();
     conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
@@ -799,35 +679,9 @@ pub(super) fn build_git_pair_baseline(
         })
         .collect();
 
-    // Load linked Definition dep statements from committed `head_oid` (falling back to `base_oid`
-    // for unlinked definitions removed from the card)
-    let mut linked_def_deps = Vec::new();
-    let mut seen_deps: BTreeSet<(String, String)> = BTreeSet::new();
-    for raw_dep in new_doc
-        .frontmatter
-        .deps
-        .iter()
-        .chain(old_doc.frontmatter.deps.iter())
-    {
-        let (dt, dc) = parse_card_ref(thread, raw_dep);
-        if !seen_deps.insert((dt.to_string(), dc.to_string())) {
-            continue;
-        }
-        let rel = format!("threads/{dt}/cards/{dc}.md");
-        let dep_bytes = git_show_file_bytes(&ws.root, &head_oid, &rel)
-            .or_else(|| git_show_file_bytes(&ws.root, &base_oid, &rel));
-        if let Some(bytes) = dep_bytes
-            && let Ok(raw) = String::from_utf8(bytes)
-            && let Ok(dep_doc) = parse_claim_file(&raw)
-            && dep_doc.frontmatter.kind == CardKind::Definition
-        {
-            linked_def_deps.push((
-                format!("{dt}/{dc}"),
-                dep_doc.frontmatter.title,
-                dep_doc.statement_section.trim().to_string(),
-            ));
-        }
-    }
+    // Load transitive Definition dep statements from committed `head_oid` (falling back to `base_oid`
+    // for unlinked definitions removed from the card).
+    let linked_def_deps = collect_fidelity_def_deps(&def_query);
 
     let skip_self = new_doc
         .frontmatter
@@ -944,14 +798,10 @@ pub fn resolve_fidelity_baseline(
                     "conventions.toml".to_string(),
                     format!("threads/{thread}/conventions.toml"),
                 ];
-                for raw_dep in &cur_doc.frontmatter.deps {
-                    let (dt, dc) = parse_card_ref(thread, raw_dep);
-                    if ws
-                        .card(dt, dc)
-                        .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
-                    {
-                        aux_paths.push(format!("threads/{dt}/cards/{dc}.md"));
-                    }
+                let closure =
+                    collect_transitive_defs_workspace(ws, thread, card, &cur_doc.frontmatter.deps);
+                for (dt, dc) in closure.all_def_keys() {
+                    aux_paths.push(format!("threads/{dt}/cards/{dc}.md"));
                 }
                 for oid in git_log_oids_for_paths(&ws.root, &aux_paths, max_git_depth.min(20)) {
                     if !seen_oids.insert(oid.clone()) {
