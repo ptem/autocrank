@@ -19,7 +19,7 @@ pub use compile::{compile_manuscript_pdf, parse_compile_error_summary};
 #[cfg(test)]
 pub use compile::{derive_bibtex_command, summarize_compiler_failure};
 pub use format::{
-    FormatFormFields, PageGeometry, compute_page_geometry, load_global_manuscript_format,
+    FormatFormFields, compute_page_geometry, load_global_manuscript_format,
     parse_format_config_fields, resolve_manuscript_format, save_global_manuscript_format,
     workspace_katex_macros_map,
 };

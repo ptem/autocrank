@@ -911,7 +911,14 @@ document.addEventListener("htmx:responseError", function (e) {
 });
 
 document.addEventListener("DOMContentLoaded", function () {
-  renderAutocrankMath(document.body);
+  if (document.getElementById("ms-paper-doc")) {
+    var msHdr = document.getElementById("ms-paper-header");
+    var msRight = document.getElementById("ms-right");
+    if (msHdr) renderAutocrankMath(msHdr);
+    if (msRight) renderAutocrankMath(msRight);
+  } else {
+    renderAutocrankMath(document.body);
+  }
   initDragSashes();
   var isHalfScreen = window.innerWidth <= 1200 && window.innerWidth > 820;
   var shell = document.querySelector(".shell-3col");

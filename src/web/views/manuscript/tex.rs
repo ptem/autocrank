@@ -1,6 +1,6 @@
 use crate::manuscript::{
     CardSlotInspection, CardSyncState, DiffHunk, DiffLineKind, ManuscriptInspection,
-    ManuscriptPrecheckReport, PageGeometry,
+    ManuscriptPrecheckReport,
 };
 use crate::markdown::escape_html;
 use crate::web::state::{AccessMode, json_for_script};
@@ -135,7 +135,6 @@ pub(super) fn render_diff_fragment(
 pub(super) fn render_tex_view(
     insp: &ManuscriptInspection,
     _pre: &ManuscriptPrecheckReport,
-    page_geom: &PageGeometry,
     mode: AccessMode,
 ) -> String {
     let ro = mode.is_read_only();
@@ -198,13 +197,9 @@ pub(super) fn render_tex_view(
   <div class="ms-code-pane diff-view" id="ms-code-pane"></div>
   {raw_ta}
   <script type="application/json" id="ms-tex-meta">{tex_meta_json}</script>
-  <div class="ms-pane-scroll ms-split-preview-col" id="ms-split-preview-col">
-    <div class="ms-doc-canvas is-split-mirror" id="ms-split-mirror" style="--ms-text-w:{tw}px;--ms-body-fs:{bfs:.1}px"></div>
-  </div>
+  <div class="ms-pane-scroll ms-split-preview-col" id="ms-split-preview-col"></div>
 </div>"##,
         rel_esc = escape_html(&insp.manifest.rel_source_path(&insp.slug)),
-        tw = page_geom.text_width_px,
-        bfs = page_geom.body_font_px,
     )
 }
 

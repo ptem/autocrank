@@ -141,7 +141,7 @@
     // Pool filter
     applyPoolFilter();
 
-    if (texCtl) texCtl.syncTexViewState(ui.view === "tex", ui.texSplit, false);
+    if (texCtl) texCtl.syncTexViewState(ui.view === "tex", ui.texSplit, ui.compact);
 
     // Re-check overfull display math whenever Paper or Split-TeX preview becomes visible.
     if (texCtl && (ui.view === "paper" || (ui.view === "tex" && ui.texSplit))) {
@@ -230,7 +230,7 @@
     bindManuscriptEvents();
 
     if (typeof renderAutocrankMath === "function" && rightEl) renderAutocrankMath(rightEl);
-    if (texCtl) texCtl.syncTexViewState(ui.view === "tex", ui.texSplit, true);
+    if (texCtl) texCtl.syncTexViewState(ui.view === "tex", ui.texSplit, ui.compact);
     if (texCtl) requestAnimationFrame(function () { texCtl.markOverfullDisplayMath(centerEl); });
 
     if (!patchedInPlace) {
@@ -349,8 +349,6 @@
         if (ren && typeof res.body.rendered_html === "string") {
           ren.innerHTML = res.body.rendered_html;
           if (typeof renderAutocrankMath === "function") renderAutocrankMath(ren);
-          var mirrorEl = document.getElementById("ms-split-mirror");
-          if (mirrorEl) mirrorEl.dataset.msMirrorSynced = "";
         }
         var snip = blk.querySelector(".ms-prose-snippet");
         if (snip) {
@@ -674,7 +672,10 @@
       ui.foldedSecs[jumpSec] = false;
       applyUiState();
       var secEl = document.getElementById("ms-sec-" + jumpSec);
-      if (secEl) secEl.scrollIntoView({ block: "start" });
+      if (secEl) {
+        if (texCtl) texCtl.ensureMathFor(secEl);
+        secEl.scrollIntoView({ block: "start" });
+      }
       return;
     }
     var jumpSlot = el.getAttribute("data-ms-jump-slot");
@@ -682,7 +683,10 @@
       ui.view = "paper";
       applyUiState();
       var slabEl = shell.querySelector('.ms-card-slab[data-ms-slot="' + jumpSlot + '"]');
-      if (slabEl) slabEl.scrollIntoView({ block: "center" });
+      if (slabEl) {
+        if (texCtl) texCtl.ensureMathFor(slabEl);
+        slabEl.scrollIntoView({ block: "center" });
+      }
       return;
     }
     var jumpProse = el.getAttribute("data-ms-jump-prose");

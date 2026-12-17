@@ -92,62 +92,83 @@ fn convert_tex_prose_chunk(chunk: &str) -> String {
     let mut out = String::with_capacity(chunk.len());
     let mut rest = chunk;
     while !rest.is_empty() {
-        let mut matched = false;
-        for (cmd, open, close) in [
-            ("\\textbf{", "**", "**"),
-            ("\\emph{", "*", "*"),
-            ("\\textit{", "*", "*"),
-            ("\\texttt{", "`", "`"),
-            ("\\cite{", "`[", "]`"),
-            ("\\ref{", "`", "`"),
-            ("\\eqref{", "`(", ")`"),
-        ] {
-            if let Some(after) = rest.strip_prefix(cmd)
-                && let Some(end_brace) = after.find('}')
-            {
-                let inner = &after[..end_brace];
-                out.push_str(open);
-                if cmd == "\\texttt{" {
-                    out.push_str(
-                        &inner
-                            .replace("\\_", "_")
-                            .replace("\\%", "%")
-                            .replace("\\#", "#")
-                            .replace("\\&", "&"),
-                    );
-                } else {
-                    out.push_str(inner);
+        let b = rest.as_bytes()[0];
+        if b != b'\\' && b != b'{' && b != b'~' {
+            let next_special = rest
+                .as_bytes()
+                .iter()
+                .position(|&c| c == b'\\' || c == b'{' || c == b'~')
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..next_special]);
+            rest = &rest[next_special..];
+            continue;
+        }
+        if b == b'\\' {
+            let mut matched = false;
+            for (cmd, open, close) in [
+                ("\\textbf{", "**", "**"),
+                ("\\emph{", "*", "*"),
+                ("\\textit{", "*", "*"),
+                ("\\texttt{", "`", "`"),
+                ("\\cite{", "`[", "]`"),
+                ("\\ref{", "`", "`"),
+                ("\\eqref{", "`(", ")`"),
+            ] {
+                if let Some(after) = rest.strip_prefix(cmd)
+                    && let Some(end_brace) = after.find('}')
+                {
+                    let inner = &after[..end_brace];
+                    out.push_str(open);
+                    if cmd == "\\texttt{" {
+                        out.push_str(
+                            &inner
+                                .replace("\\_", "_")
+                                .replace("\\%", "%")
+                                .replace("\\#", "#")
+                                .replace("\\&", "&"),
+                        );
+                    } else {
+                        out.push_str(inner);
+                    }
+                    out.push_str(close);
+                    rest = &after[end_brace + 1..];
+                    matched = true;
+                    break;
                 }
-                out.push_str(close);
-                rest = &after[end_brace + 1..];
-                matched = true;
-                break;
             }
-        }
-        if matched {
-            continue;
-        }
-        let mut unescaped = false;
-        for (esc, plain) in [
-            ("\\textasciicircum{}", "^"),
-            ("\\_", "_"),
-            ("\\&", "&"),
-            ("\\%", "%"),
-            ("\\#", "#"),
-            ("{[}", "["),
-            ("{]}", "]"),
-        ] {
-            if let Some(after) = rest.strip_prefix(esc) {
-                out.push_str(plain);
+            if matched {
+                continue;
+            }
+            let mut unescaped = false;
+            for (esc, plain) in [
+                ("\\textasciicircum{}", "^"),
+                ("\\_", "_"),
+                ("\\&", "&"),
+                ("\\%", "%"),
+                ("\\#", "#"),
+            ] {
+                if let Some(after) = rest.strip_prefix(esc) {
+                    out.push_str(plain);
+                    rest = after;
+                    unescaped = true;
+                    break;
+                }
+            }
+            if unescaped {
+                continue;
+            }
+        } else if b == b'{' {
+            if let Some(after) = rest.strip_prefix("{[}") {
+                out.push('[');
                 rest = after;
-                unescaped = true;
-                break;
+                continue;
             }
-        }
-        if unescaped {
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix('~') {
+            if let Some(after) = rest.strip_prefix("{]}") {
+                out.push(']');
+                rest = after;
+                continue;
+            }
+        } else if let Some(after) = rest.strip_prefix('~') {
             out.push('\u{00A0}');
             rest = after;
             continue;
@@ -257,7 +278,7 @@ pub(super) fn render_center_inner(insp: &ManuscriptInspection, ctx: CenterRender
     );
 
     let paper_doc_html = render_paper_document(insp, mode, Some(slot_evals), has_drivers);
-    let tex_pane_html = render_tex_view(insp, pre, &page_geom, mode);
+    let tex_pane_html = render_tex_view(insp, pre, mode);
     let pdf_pane_html = render_pdf_view(insp, mode);
 
     format!(
@@ -299,7 +320,7 @@ pub(super) fn render_center_inner(insp: &ManuscriptInspection, ctx: CenterRender
       </div>
     </div>
   </div>
-  <div class="ms-pane-scroll">
+  <div class="ms-pane-scroll" id="ms-paper-scroll">
     <div class="ms-doc-canvas" id="ms-paper-doc" data-slug="{slug_esc}" style="{canvas_style}">{paper_doc_html}</div>
   </div>
 </div>

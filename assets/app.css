@@ -8248,6 +8248,43 @@ button.ms-nav-add-foot:hover {
   max-width: calc(var(--ms-text-w, 504px) + 48px);
   padding: 16px 24px 48px;
 }
+.ms-doc-canvas.is-split-mirror .ms-seam,
+.ms-doc-canvas.is-split-mirror .ms-hover-tools,
+.ms-doc-canvas.is-split-mirror .ms-hdr-edit-btn,
+.ms-doc-canvas.is-split-mirror .ms-meta-editor,
+.ms-doc-canvas.is-split-mirror .ms-prose-edit-wrap,
+.ms-doc-canvas.is-split-mirror .ms-prose-gutter,
+.ms-doc-canvas.is-split-mirror .ms-drag-grip,
+.ms-doc-canvas.is-split-mirror .ms-slab-editor,
+.ms-doc-canvas.is-split-mirror .ms-slab-editor-host,
+.ms-doc-canvas.is-split-mirror .ms-slot-audit-bar,
+.ms-doc-canvas.is-split-mirror .ms-diff-slot,
+.ms-doc-canvas.is-split-mirror .ms-dep-note button,
+.ms-doc-canvas.is-split-mirror [data-ms-toggle-diff],
+.ms-doc-canvas.is-split-mirror .ms-paper-authors.is-empty {
+  display: none !important;
+}
+.ms-doc-canvas.is-split-mirror .ms-sec-title-inp,
+.ms-doc-canvas.is-split-mirror .ms-sec-head,
+.ms-doc-canvas.is-split-mirror [data-ms-open-prose],
+.ms-doc-canvas.is-split-mirror .ms-fold-btn {
+  pointer-events: none;
+  cursor: default;
+}
+.ms-doc-canvas.is-split-mirror .ms-sec-title-inp:hover {
+  border-color: transparent;
+}
+.ms-doc-canvas.is-split-mirror section.ms-sec-block[hidden],
+.ms-doc-canvas.is-split-mirror [data-ms-sec-body][hidden],
+.ms-doc-canvas.is-split-mirror .ms-card-slab-body[hidden],
+.ms-doc-canvas.is-split-mirror .ms-slab-proof[hidden],
+.ms-doc-canvas.is-split-mirror .ms-prose-rendered[hidden] {
+  display: block !important;
+}
+.ms-code-chunk {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 1520px;
+}
 .ms-doc-canvas .katex { font-size: 1.06em; }
 .ms-doc-canvas .katex-display {
   overflow-x: auto;
