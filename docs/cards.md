@@ -104,8 +104,9 @@ Non-active cards hide by default behind **Show archived** in the Workbench left 
 
 ### Board controls for Thread cards
 
-- **Click title:** opens the card directly in the Workbench.
-- **Click card body:** pins the card's upstream premises and downstream blast radius. Direct 1-hop arrows highlight at full weight; transitive cone arrows render at medium weight; unrelated cards dim. Click empty canvas or press `Escape` to unpin.
+- **Click card:** selects the card and pins its upstream premises and downstream blast radius. Direct 1-hop arrows highlight at full weight; transitive cone arrows render at medium weight; unrelated cards dim. Click empty canvas or press `Escape` to unpin.
+- **`Open card →` (or inspector title):** opens the card in the floating read-only **Card Modal** without leaving the Board (`Ctrl`/`Cmd`/middle-click opens the full Workbench).
+- **Corner `↗` icon (or double-click / `Enter`):** opens the card directly in the Workbench.
 - **Preview drawer:** opens by default at the bottom of the Board so clicking any card shows its full-width KaTeX `Statement`/`Proof` beside blockers and links. Press `Space` or click the centered chevron in the footer bar to collapse or reopen it (change the default in **Settings**).
 - **`Frontier (F)`, `Sources (S)`, and `Dead ends (D)`:** toggle Frontier highlights, the left Library source column, or the flush-nested `DEAD` card overlay in place without moving the camera. Press `0` to fit the full Board or `/` to jump to a card.
 
