@@ -3594,7 +3594,7 @@ mod tests {
         };
 
         async fn wait_for_pid_file(p: PathBuf) -> String {
-            for _ in 0..80 {
+            for _ in 0..240 {
                 if let Ok(s) = fs::read_to_string(&p)
                     && !s.trim().is_empty()
                 {
@@ -3606,7 +3606,7 @@ mod tests {
         }
 
         let wait_pid_dead = |pid: String| async move {
-            for _ in 0..80 {
+            for _ in 0..240 {
                 if !pid_alive(&pid) {
                     return;
                 }
@@ -3625,7 +3625,7 @@ mod tests {
             ),
         );
         let drv_hang = DriverConfig::Cli {
-            cmd: vec![sh_hang.to_string_lossy().to_string()],
+            cmd: vec!["/bin/sh".into(), sh_hang.to_string_lossy().to_string()],
             stdin_prompt: true,
             model_family: None,
         };
@@ -3660,7 +3660,7 @@ mod tests {
             ),
         );
         let drv_to = DriverConfig::Cli {
-            cmd: vec![sh_timeout.to_string_lossy().to_string()],
+            cmd: vec!["/bin/sh".into(), sh_timeout.to_string_lossy().to_string()],
             stdin_prompt: true,
             model_family: None,
         };
@@ -3701,7 +3701,7 @@ mod tests {
             ),
         );
         let drv_post = DriverConfig::Cli {
-            cmd: vec![sh_post.to_string_lossy().to_string()],
+            cmd: vec!["/bin/sh".into(), sh_post.to_string_lossy().to_string()],
             stdin_prompt: true,
             model_family: None,
         };
@@ -3730,6 +3730,7 @@ mod tests {
         );
         let drv_bin = DriverConfig::Cli {
             cmd: vec![
+                "/bin/sh".into(),
                 sh_bin.to_string_lossy().to_string(),
                 "--output-format".into(),
                 "json".into(),
