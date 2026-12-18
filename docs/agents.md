@@ -23,7 +23,7 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
    claude
    ```
 2. Run `/autocrank-orient` at the start of a session to get the bottom-up frontier (`autocrank next`), blockers, and logged dead ends without burning tokens reading every file.
-3. Use `/autocrank-ingest` to register background papers as `SRC` excerpts taken as given, `/autocrank-decompile` to unpack and audit a paper's proofs into `CLAIM` cards and checks, `/autocrank-explore` to push past known results in `notes/` without premature cards, `/autocrank-triage` to audit exploration dossiers, cards, or external slop dumps into `S / A / B / C / D / F` tiers, and `/autocrank-referee` to run a fresh-context blind proof audit.
+3. Use `/autocrank-ingest` to register background papers as `SRC` excerpts taken as given, `/autocrank-decompile` to unpack and audit a paper's proofs into `CLAIM` cards and checks, `/autocrank-explore` to push past known results in `notes/` without premature cards, `/autocrank-triage` to audit exploration dossiers, cards, or external slop dumps into `S / A / B / C / D / F` tiers, `/autocrank-referee` to run a fresh-context blind proof audit, and `/autocrank-manuscript` to assemble and audit cross-thread manuscripts.
 4. Direct edits to `.evidence/`, edits flipping `status = "verified"` in `library/excerpts/`, and shell calls to `source verify-excerpt` are blocked automatically by `.claude/settings.json` (`exit 2`), and every card/convention edit automatically triggers `autocrank check`.
 
 ### OpenAI Codex (CLI / desktop app) quickstart
@@ -32,21 +32,22 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
    cd my-math-project
    codex
    ```
-2. Codex automatically reads `AGENTS.md` (directory map, Nix/non-Nix shell rules, hard rules, CLI recipes) and the six skills under `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee}/SKILL.md`.
+2. Codex automatically reads `AGENTS.md` (directory map, Nix/non-Nix shell rules, hard rules, CLI recipes) and the seven skills under `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee,manuscript}/SKILL.md`.
 3. Good opening prompts in Codex:
    - *"Use `autocrank-orient` to inspect this workspace and tell me the highest-leverage unblocked card."*
    - *"Use `autocrank-ingest` on arXiv `2412.04241` to capture the main theorem as an `SRC` excerpt."*
-   - *"Use `autocrank-decompile` on `kott5` pages 76–83 and add checks."*
+   - *"Use `autocrank-decompile` on `kott5` pages 76-83 and add checks."*
    - *"Use `autocrank-explore` in full-cycle sweep mode on open questions from `anible-keith-2018` and bring back a clean tiered report."*
    - *"Use `autocrank-triage` to audit this draft preprint / LLM dump and grade every claim on S/A/B/C/D/F."*
    - *"Use `autocrank-referee` to run a blind audit on `cocycles/transfer-twist-commutation`."*
+   - *"Use `autocrank-manuscript` to seed a cross-thread draft from `main/main-theorem` and run per-slot fidelity checks."*
 4. **Two Codex-specific notes:**
    - **Hooks:** Codex does not execute `.claude/settings.json` or `.agents/hooks.json`. Have Codex run `autocrank check` after edits (instructed in `AGENTS.md`) and enforce `autocrank check` in PR CI (see [Team workflow & sharing](./sharing.md#gate-pull-requests-with-github-actions-ci-and-optional-static-crank-board)).
    - **Zero-history blind refereeing:** Do not grade a proof in the same Codex session that drafted it. Either run `autocrank referee run <thread> <card> --driver codex-cli` (which invokes a fresh zero-history `codex exec -` subprocess with only the stripped blind prompt), run a cross-family referee (`--driver claude-code` or `--driver gemini-cli`), or spawn a fresh zero-history read-only subagent with `autocrank prompt referee <thread> <card>`.
 
 ### Antigravity quickstart
 1. Open the cloned `my-math-project/` folder directly in Antigravity (not `ptem/autocrank`).
-2. Antigravity automatically loads `AGENTS.md`, discovers `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee}/SKILL.md`, and activates `.agents/hooks.json` so file edits automatically run `autocrank hook agy-post-edit`.
+2. Antigravity automatically loads `AGENTS.md`, discovers `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee,manuscript}/SKILL.md`, and activates `.agents/hooks.json` so file edits automatically run `autocrank hook agy-post-edit`.
 
 ---
 
@@ -62,18 +63,18 @@ autocrank setup-harness --force
 
 This writes:
 
-- `AGENTS.md` — environment/shell rules, directory map, hard rules, and CLI recipes read by Claude Code, OpenAI Codex, Antigravity, and any other `AGENTS.md`-aware agent.
-- `CLAUDE.md` — short pointer to `AGENTS.md` plus the Claude Code slash-skill index.
-- `.claude/skills/autocrank-{orient,ingest,decompile,explore,triage,referee}/SKILL.md`: slash skills for **Claude Code**.
-- `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee}/SKILL.md`: identical skills for **OpenAI Codex** and **Antigravity**.
-- `.claude/settings.json` — deterministic `PreToolUse` and `PostToolUse` hooks for Claude Code.
-- `.agents/hooks.json` — deterministic `PostToolUse` hook for Antigravity.
+- `AGENTS.md`: environment/shell rules, directory map, hard rules, and CLI recipes read by Claude Code, OpenAI Codex, Antigravity, and any other `AGENTS.md`-aware agent.
+- `CLAUDE.md`: short pointer to `AGENTS.md` plus the Claude Code slash-skill index.
+- `.claude/skills/autocrank-{orient,ingest,decompile,explore,triage,referee,manuscript}/SKILL.md`: slash skills for **Claude Code**.
+- `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee,manuscript}/SKILL.md`: identical skills for **OpenAI Codex** and **Antigravity**.
+- `.claude/settings.json`: deterministic `PreToolUse` and `PostToolUse` hooks for Claude Code.
+- `.agents/hooks.json`: deterministic `PostToolUse` hook for Antigravity.
 
 ---
 
 ## 3. Per-project Nix shells and non-Nix safety
 
-`AGENTS.md` and all six skills instruct agents to resolve `autocrank` and math tools cleanly without ever installing global packages:
+`AGENTS.md` and all seven skills instruct agents to resolve `autocrank` and math tools cleanly without ever installing global packages:
 
 1. If `autocrank` and the needed runners (`python3`, `lean`, `pdftoppm`, etc.) are already on `PATH`, run `autocrank ...` directly.
 2. Otherwise, if `flake.nix` is present **and `nix` is installed**:
@@ -83,9 +84,9 @@ This writes:
 
 ---
 
-## 4. The six built-in skills
+## 4. The seven built-in skills
 
-In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-explore`, `/autocrank-triage`, `/autocrank-referee`). In OpenAI Codex and Antigravity they load automatically from `.agents/skills/`.
+In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-explore`, `/autocrank-triage`, `/autocrank-referee`, `/autocrank-manuscript`). In OpenAI Codex and Antigravity they load automatically from `.agents/skills/`.
 
 ### `autocrank-orient`
 Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]` (including the transitive upstream cone, bound check failure tails, and linked `DEAD` cards), checks open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
@@ -112,6 +113,9 @@ Runs a strict blind adversarial audit without confirmation bias:
    - `parse_referee_output` enforces structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`), accepts explicit `ABSTAIN` (requiring a concrete `ABSTAIN_REASON:`), checks anchored `[SECTION:LINE]` quotes against the exact packet corpus, and mechanically demotes `VERDICT: PASS` to `GAP` or `ABSTAIN` when any sub-check fails or abstains.
 3. Otherwise (harness-native fallback), it calls `autocrank prompt referee <thread> <card>` (which strips unhashed `## Notes` and route history, inlines anchored bound check script sources plus unified `CHECK_MODIFIED` diffs, and inlines cross-thread upstream conventions), pastes the entire packet inline into a fresh zero-history read-only subagent with tool calls forbidden (completing in 1 turn), and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
 
+### `autocrank-manuscript`
+Handles cross-thread manuscript assembly, local wording adaptation, and blind per-slot verification under `manuscripts/<slug>/`. Creates and seeds drafts (`manuscript new|seed|inspect|meta|set-prose|set-slot|sync`), attaches reference-only `backing` helper cards, runs blind per-slot Statement Fidelity and Proof Audits (`fidelity`, `audit-proof`, or `prompt` + `record-*`), and runs full-manuscript `precheck`, `compile`, and standalone `verify` passes without altering `threads/` Merkle hashes.
+
 ---
 
 ## 5. Fast deterministic hooks
@@ -119,11 +123,11 @@ Runs a strict blind adversarial audit without confirmation bias:
 Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq` or Python required). They check `PATH` first, then fall back to `direnv exec` if `.direnv/` already exists (~50 ms cached; never invokes slow `nix develop` on file edits, and no-ops cleanly otherwise):
 
 - **Claude Code (`PreToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-pre-edit` blocks direct edits under `.evidence/` AND blocks edits setting `status = "verified"` under `library/excerpts/` with exit code `2`.
-- **Claude Code (`PreToolUse` on `Bash`):** `autocrank hook claude-pre-bash` blocks `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank verify`, `autocrank lock-statement --unlock`, `autocrank card set-kind` downgrades off `claim` (fail-closed allowlist permitting only literal promotions to `claim`), and shell mutations targeting `.evidence/` or `library/excerpts/` with exit code `2`.
-- **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `conventions.toml`, or `project.toml`. Structural errors exit `2` on stderr; scoped KaTeX syntax lint issues (on `.md` cards/notes and `conventions.toml`) and newly stale receipts on directly affected cards emit non-blocking `PostToolUse` `additionalContext` JSON with exit `0`.
-- **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` preserves native tool errors untouched (returns `{}` immediately if the incoming payload contains an `"error"`), returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited, `autocrank check` fails, or scoped KaTeX/stale advisory warnings apply.
+- **Claude Code (`PreToolUse` on `Bash`):** `autocrank hook claude-pre-bash` blocks `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank source edit --clear-flags`, `autocrank verify`, `autocrank lock-statement --unlock`, `autocrank thread reopen`, `autocrank card set-kind` downgrades off `claim` (fail-closed allowlist permitting only literal promotions to `claim`), and shell mutations targeting `.evidence/` or `library/excerpts/` with exit code `2`.
+- **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `manuscripts/`, `conventions.toml`, or `project.toml`. Structural errors (including invalid `manuscripts/<slug>/paper.toml` syntax or unbalanced `% autocrank:` / `// autocrank:` fences in `paper.tex`/`paper.typ`) exit `2` on stderr; missing manuscript placed/backing card references, scoped KaTeX syntax lint issues (on `.md` cards/notes and `conventions.toml`), and newly stale receipts on directly affected cards emit non-blocking `PostToolUse` `additionalContext` JSON with exit `0`.
+- **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` preserves native tool errors untouched (returns `{}` immediately if the incoming payload contains an `"error"`), returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited, `autocrank check` or manuscript fence validation fails, or scoped KaTeX/stale advisory warnings apply.
 
-**What hooks and human-only checks do (and don't do):** A coding agent on your machine runs with your account's file permissions. Hooks and human-only CLI checks stop an eager agent from signing off proofs, unlocking statements, or marking excerpts verified by accident — they are guardrails, not a security sandbox. Still glance at `.evidence/` and `library/excerpts/` changes in `git diff` or `autocrank sync` before committing or merging. In unattended `cook` runs, `autocrank` checks the worktree after every worker step and reverts any changes to `.evidence/`, card-kind downgrades, forged `verified` excerpts, or unrelated tracked files automatically.
+**What hooks and human-only checks do (and don't do):** A coding agent on your machine runs with your account's file permissions. Hooks and human-only CLI checks stop an eager agent from signing off proofs, unlocking statements, or marking excerpts verified by accident. They are guardrails, not a security sandbox. Still glance at `.evidence/` and `library/excerpts/` changes in `git diff` or `autocrank sync` before committing or merging. In unattended `cook` runs, `autocrank` checks the worktree after every worker step and reverts any changes to `.evidence/`, card-kind downgrades, forged `verified` excerpts, or unrelated tracked files automatically.
 
 ---
 
@@ -212,11 +216,11 @@ Different `autocrank` operations need very different levels of CLI access:
 
 | Operation | Needs file writes or shell? | Opt-in required? | What `autocrank` passes |
 | --- | --- | --- | --- |
-| **Interactive chat** (`next`, `context`, `run-check`, `link`, etc.) | Handled by your own CLI session | No | Nothing — your normal interactive CLI permissions apply. |
+| **Interactive chat** (`next`, `context`, `run-check`, `link`, etc.) | Handled by your own CLI session | No | Nothing; your normal interactive CLI permissions apply. |
 | **Blind referee** (`referee run`, Board **Run referee**, `cook` referee step) | **No** (read-only audit) | No | `claude`: `-p --tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --output-format json --no-session-persistence` + `DISABLE_PROMPT_CACHING=1`<br>`codex`: `--sandbox read-only`<br>`agy`: `--input-format stream-json --output-format stream-json --disable-slash-commands --sandbox`<br>`gemini`: `--output-format json` |
 | **Unattended Dev worker** (`autocrank cook`, Board **Cook** dev/fix step) | **Yes** (edits cards/checks and runs verification scripts headless) | **Yes** (local opt-in; off by default) | See table below. |
 
-Headless Dev workers have no interactive terminal to answer approval prompts — without an explicit permission flag, non-interactive CLIs either deny `Edit`/`Write`/`Bash` or stay read-only. When you opt in for a workspace, `autocrank` injects the permission flag for the chosen built-in CLI:
+Headless Dev workers have no interactive terminal to answer approval prompts. Without an explicit permission flag, non-interactive CLIs either deny `Edit`/`Write`/`Bash` or stay read-only. When you opt in for a workspace, `autocrank` injects the permission flag for the chosen built-in CLI:
 
 | Driver | Auto-injected Dev flag | What it allows | Isolation boundary |
 | --- | --- | --- | --- |

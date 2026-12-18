@@ -69,11 +69,11 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 
 | Card code | Header code | Tone | Border | Meaning | How it clears |
 | --- | --- | --- | --- | --- | --- |
-| `● ✓` | `VER` | Green | Top rule | Clean human-verified card with no active flags. | — |
-| `●` | `PASS` | Green | Top rule | Clean blind-referee pass on current hash (no active flags). | — |
-| `●` | `FORMAL` | Green | Top rule | Passing `formal_proof` (Lean 4) with clean axioms and no active flags. | — |
-| `●` | `OK` | Green | Top rule | Clean `DEF` card, or clean `EX` card with passing checks. | — |
-| `● SRC?` | `SRC?` | Amber | Top rule | Locally passing `CLAIM`, `DEF`, or `EX` waiting on a cited source — either human excerpt sign-off (`1 sgn` / `1 inh`, **agents stay unblocked**) or weak source provenance (`1 cav`, e.g. `abstract_only` or `unrefereed_preprint`). | Human verifies the cited `SRC` excerpt in Library (no referee re-run needed), or upgrades weak source provenance. |
+| `● ✓` | `VER` | Green | Top rule | Clean human-verified card with no active flags. | None |
+| `●` | `PASS` | Green | Top rule | Clean blind-referee pass on current hash (no active flags). | None |
+| `●` | `FORMAL` | Green | Top rule | Passing `formal_proof` (Lean 4) with clean axioms and no active flags. | None |
+| `●` | `OK` | Green | Top rule | Clean `DEF` card, or clean `EX` card with passing checks. | None |
+| `● SRC?` | `SRC?` | Amber | Top rule | Locally passing `CLAIM`, `DEF`, or `EX` waiting on a cited source: either human excerpt sign-off (`1 sgn` / `1 inh`, **agents stay unblocked**) or weak source provenance (`1 cav`, e.g. `abstract_only` or `unrefereed_preprint`). | Human verifies the cited `SRC` excerpt in Library (no referee re-run needed), or upgrades weak source provenance. |
 | `● DEPS` | `DEPS` | Amber | Top rule | Locally passing card waiting on an upstream `dep` that is not clean yet. | Resolve the cited upstream card. |
 | `● LEAN?` | `LEAN?` | Amber | Top rule | Human-verified or prose-refereed card in a `formal`-mode thread missing a passing Lean `formal_proof` check. | Bind and pass a Lean 4 `formal_proof` check. |
 | `● STALE` | `STALE` | Amber | Top rule | Body, premise, convention, or bound check changed after the last pass. | Re-run checks and blind referee (`referee run`). |
@@ -95,10 +95,10 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 
 Lifecycle is separate from epistemic state. Set `lifecycle` in frontmatter or the Workbench right rail (`Audit` tab):
 
-- `active` (default) — shown on the Board, tracked by `autocrank check`, and eligible for `autocrank next`.
-- `parked` — paused route or lemma kept for later reference.
-- `superseded` — replaced by another card (optionally record `superseded_by = "<slug>"`).
-- `abandoned` — dead end retained for history.
+- `active` (default): shown on the Board, tracked by `autocrank check`, and eligible for `autocrank next`.
+- `parked`: paused route or lemma kept for later reference.
+- `superseded`: replaced by another card (optionally record `superseded_by = "<slug>"`).
+- `abandoned`: dead end retained for history.
 
 Non-active cards hide by default behind **Show archived** in the Workbench left rail and do not enter `autocrank next` or the active Board graph.
 
@@ -113,7 +113,7 @@ Non-active cards hide by default behind **Show archived** in the Workbench left 
 
 ## Library cards (`SRC`)
 
-Library cards store verbatim theorems, lemmas, and standing assumptions under `library/excerpts/<source>/<slug>.md`. Register papers once with `autocrank source add <arxiv-id|url|pdf>` and extract specific statements with `autocrank source add-excerpt`.
+Library cards store verbatim theorems, lemmas, and standing assumptions under `library/excerpts/<source>/<slug>.md`. Register papers, DOIs, `.bib` entries, grouped references (`stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`), books/notes/talks, direct PDF URLs, or local PDFs once with `autocrank source add`, attach optional git-tracked Markdown transcripts under `library/transcripts/<source>.md` with `autocrank source attach-transcript`, and extract specific statements with `autocrank source add-excerpt`.
 
 ### When to use a Library card vs a Thread card
 
@@ -161,6 +161,8 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 | `● MOD` | `MOD` | Amber | Left rule | Marked `verified` earlier, but the verbatim body changed after its `.evidence/_excerpts/` receipt was written. | Treated as unverified (`SRC?` / `sgn`) until re-verified by a human. |
 | `● SUSP` | `SUSP` | Red | **4-sided red** | Flagged suspect (`suspect = true`) because the published result or transcription may contain a mathematical error. | **Hard blocker.** Always shown on the Board (even with `Sources` off) and **pauses downstream Frontier and Cook** until a human clears the flag. |
 
+**Confirmed errata:** Once a published error in an excerpt is confirmed, record it via `autocrank source erratum <source> <slug> --note "..." [--superseded-by <thread>/<card>]` (or the **Erratum** dialog in Library). Recording an erratum preserves the verbatim PDF transcription and its verification receipt while flagging direct active citers until they are rewired to the replacement card (for example with `autocrank card from-excerpt <thread> <source>#<slug> --rewire`).
+
 ---
 
 ## Automation vs manual actions
@@ -184,19 +186,21 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 
 | Action | CLI / UI control | Agents & automation | Humans | Enforcement |
 | --- | --- | --- | --- | --- |
-| Create or edit Thread cards (`CLAIM`, `DEF`, `EX`) | `new-card`, file edit, Workbench | Allowed | Allowed | Statements locked via `lock-statement` fail check (`LOCK!`) if edited. |
+| Create or edit Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`) | `new-card`, `card extract`, `card from-excerpt`, file edit, Workbench | Allowed | Allowed | Statements locked via `lock-statement` fail check (`LOCK!`) if edited. |
 | Run checks (`python`, `sage`, `gp`, `lean`) | `run-check`, Workbench **Run** | Allowed | Allowed | CLI writes `.evidence/` receipt bound to claim hash + script hash. |
 | Run blind referee audit | `referee run`, Board **Run referee**, `cook` | Allowed (must run in fresh zero-history process) | Allowed | Built-in CLI referees run locked down; never self-referee in the authoring chat. |
 | Run opt-in statement fidelity check | `referee fidelity`, Workbench **Statement fidelity check**, Cook **Check statement fidelity** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Runs blind (`DriverRole::Referee`, proofs/notes stripped) and logs `StatementAction::FidelityCheck` without altering `EpistemicState`. |
 | Convert card kind (`definition`/`example` to `claim`) | `card set-kind <t> <c> claim`, Workbench **Kind** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Refuses locked cards; preserves heading suffixes and `## Notes`. |
 | **Convert card kind (`claim` to `definition`/`example`)** | `card set-kind <t> <c> definition\|example [--force]`, Workbench **Kind** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, fail-closed `claude-pre-bash` allowlist, and `--force` proof-preservation guard. |
 | Run automated build loops | `next`, `cook`, Board **Cook** | Allowed | Allowed | Respects structural blockers, `SUSP` pauses, and worktree tamper guards. |
-| Add Library papers and `draft`/`ocr_unverified` `SRC` cards | `source add`, `source add-excerpt` | Allowed | Allowed | Auto-verifies only on exact `OpenedTex` theorem environment match. |
-| Flag a Library `SRC` card as suspect | `source suspect <source> <slug>`, Library **Flag as suspect** | Allowed (recommended when an error is spotted) | Allowed | Sets `suspect = true` and pauses downstream Frontier/Cook. |
+| Add Library sources, transcripts, and `draft`/`ocr_unverified` `SRC` cards | `source add`, `source attach-transcript`, `source add-excerpt` | Allowed | Allowed | Auto-verifies only on exact `OpenedTex` theorem environment match. |
+| Flag a Library `SRC` card as suspect or record confirmed erratum | `source suspect`, `source erratum`, Library **Flag as suspect** / **Erratum** | Allowed (recommended when an error is spotted) | Allowed | `suspect = true` pauses downstream Frontier/Cook; `erratum` flags direct active citers while preserving verbatim verification. |
 | **Verify a Library `SRC` card against PDF** | `source verify-excerpt`, Library **Verify excerpt against PDF**, Sign-off **Mark verified** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, hooks, `cook` guard, and `.evidence/_excerpts/` hash receipt. |
 | **Clear a `SUSP` suspect flag** | `source suspect --clear`, Library / Sign-off **Clear suspect** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, hooks, and `cook` guard. |
+| **Dismiss import scan flags on a source** | `source edit --clear-flags`, Library **Edit metadata** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and `claude-pre-bash` hook. |
 | **Human card sign-off / waive a `GAP`** | `verify [--waive-gap]`, Workbench **Verify (human sign-off)** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. `FAIL` is never waivable. |
 | **Unlock a locked statement** | `lock-statement --unlock`, Workbench **Locked · Unlock** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and `claude-pre-bash` hook. |
+| **Reopen a settled thread** | `thread reopen`, Project Map **Reopen** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. |
 | Direct edits to `.evidence/` | Manual file edit | **Blocked** | **Do not edit** | Hooks and `cook` reject writes; only `autocrank` CLI/web handlers write receipts. |
 
 ### Upgrading older workspaces

@@ -16,7 +16,7 @@ autocrank init my-research --theme balmer
 cd my-research
 ```
 
-Override the install folder with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.2.0`. On Windows, run inside WSL2 (the Linux `musl` binary runs without extra system libraries).
+Override the install folder with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.2.5`. On Windows, run inside WSL2 (the Linux `musl` binary runs without extra system libraries).
 
 When `nix` is not on `PATH` (or you pass `--no-nix`), `init` skips `flake.nix` and `.envrc`. Your workspace uses whatever `python3`, `elan`/`lean`, `sage`, `gp`, or `pdflatex` is already installed on your machine.
 
@@ -73,9 +73,9 @@ You never need to re-run `autocrank init` on an existing workspace after upgradi
 
 Pass `--mode` to `init` or `new-thread` to set what a thread expects before calling a claim clean:
 
-- `informal` — computational checks (`python`, `sage`, `gp`, `sh`) plus blind referee review.
-- `hybrid` (default) — informal proofs plus optional Lean 4 formal checks where they pay off.
-- `formal` — Lean 4 formal proofs required.
+- `informal`: computational checks (`python`, `sage`, `gp`, `sh`) plus blind referee review.
+- `hybrid` (default): informal proofs plus optional Lean 4 formal checks where they pay off.
+- `formal`: Lean 4 formal proofs required.
 
 Workspace layout:
 
@@ -93,12 +93,19 @@ conventions.toml                     # optional workspace-wide shared notation i
 .autocrank/local.toml                # git-ignored per-repo settings overrides (theme, effort, width)
 .ledger/runs/                        # git-ignored local token & run stats (`autocrank stats`)
 library/
-  index.toml                         # papers and books catalog
-  excerpts/                          # curated theorem/lemma excerpts
+  index.toml                         # papers, books, DOIs, and formal references catalog
+  excerpts/                          # curated verbatim theorem/lemma SRC excerpts
+  transcripts/                       # optional git-tracked Markdown/text transcripts
   blobs/                             # git-ignored PDFs and unpacked arXiv .tex
   cache/                             # git-ignored page text caches and rendered PNGs
+manuscripts/<slug>/
+  paper.toml                         # cross-thread manuscript outline, sections, slots, formatting
+  paper.tex | paper.typ              # hash-fenced manuscript source
+  references.bib                     # auto-generated bibliography from cited Library sources
+  stash.toml                         # shelved card placements
+  paper.pdf                          # local compiled PDF output
 threads/<thread>/
-  thread.toml                        # title, research question, mode, tools
+  thread.toml                        # title, research question, mode, status, exports/imports
   conventions.toml                   # thread symbols/overrides, source_notation, KaTeX macros
   sources.toml                       # optional thread-local source overrides
   cards/                             # atomic cards (kind = claim | definition | example | dead_end)
@@ -108,7 +115,7 @@ threads/<thread>/
 .evidence/                           # CLI-owned JSON receipts & statement locks (never edit by hand)
 ```
 
-`.gitignore` ignores `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts — **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`.
+`.gitignore` ignores `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts, **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`.
 
 ## 3. Check your environment and optional math tools
 
