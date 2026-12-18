@@ -97,7 +97,7 @@
     if (existing) existing.remove();
     if (!msg) return;
     var div = document.createElement("div");
-    div.className = "ms-flash " + (isErr ? "is-err" : "is-ok");
+    div.className = "ms-flash " + (isErr ? "is-err" : "is-ok is-toast");
     div.setAttribute("role", isErr ? "alert" : "status");
     div.setAttribute("aria-live", isErr ? "assertive" : "polite");
     div.textContent = msg;

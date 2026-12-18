@@ -41,8 +41,55 @@
 
   function autoGrow(ta) {
     if (!ta) return;
+    var prevFlex = ta.style.flex;
+    ta.style.flex = "0 0 auto";
+    ta.style.minHeight = "0px";
     ta.style.height = "auto";
-    ta.style.height = Math.max(58, ta.scrollHeight + 2) + "px";
+    var h = Math.max(58, ta.scrollHeight + 4);
+    ta.style.minHeight = h + "px";
+    ta.style.height = h + "px";
+    ta.style.flex = prevFlex;
+  }
+
+  function growDrawerTextareas(drawer) {
+    if (!drawer || drawer.hidden) return;
+    drawer.querySelectorAll("textarea.ms-tex-ta").forEach(autoGrow);
+  }
+
+  function markPreviewOverfullMath(pane) {
+    if (!pane || pane.hidden) return;
+    var nodes = pane.querySelectorAll(".katex-display");
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var cw = el.clientWidth;
+      if (!cw) continue;
+      var over = el.scrollWidth > cw + 2;
+      el.classList.toggle("is-overfull", over);
+      if (over) el.setAttribute("title", "Scroll horizontally to view full equation");
+      else el.removeAttribute("title");
+    }
+  }
+
+  function observeEditorWidth(drawer) {
+    if (!drawer || drawer._msWidthObs || typeof ResizeObserver !== "function") return;
+    var edCol = drawer.querySelector(".ms-inbeat-editor");
+    if (!edCol) return;
+    var lastW = Math.round(edCol.clientWidth || 0);
+    var obs = new ResizeObserver(function () {
+      if (drawer.hidden) return;
+      var w = Math.round(edCol.clientWidth || 0);
+      if (w > 0 && Math.abs(w - lastW) > 1) {
+        lastW = w;
+        growDrawerTextareas(drawer);
+        var comp = drawer.querySelector("[data-ms-inbeat-companion]");
+        if (comp && !comp.hidden) {
+          comp.querySelectorAll("[data-ms-split-pane]").forEach(markPreviewOverfullMath);
+        }
+        redrawLoom();
+      }
+    });
+    obs.observe(edCol);
+    drawer._msWidthObs = obs;
   }
 
   function readSlotMeta(drawer) {
@@ -141,9 +188,9 @@
       stEl.title = dropped.length
         ? ("Local wording is missing " + dropped.length + " key symbol(s) from the canonical statement")
         : ("All " + syms.length + " tracked mathematical symbols from the canonical statement appear in your local wording");
-      stEl.innerHTML = dropped.length
+      stEl.textContent = dropped.length
         ? (dropped.length + " symbol" + (dropped.length === 1 ? "" : "s") + " dropped")
-        : ("&#10003; " + syms.length + " sym");
+        : (syms.length + "/" + syms.length + " sym");
       if (dropped.length) {
         drEl.hidden = false;
         drEl.innerHTML = '<span class="mono t-err">Dropped from statement:</span>'
@@ -164,11 +211,15 @@
     if (prevPane && !prevPane.hidden) {
       prevPane.innerHTML = renderSafeLatexPreview(curStmt, curProof, meta.mode);
       if (typeof renderAutocrankMath === "function") renderAutocrankMath(prevPane);
+      markPreviewOverfullMath(prevPane);
     }
     if (canonPane && !canonPane.hidden && canonPane.dataset.msCanonDone !== "1") {
       canonPane.innerHTML = renderSafeLatexPreview(meta.canonicalStmt, meta.canonicalProof, meta.mode);
       if (typeof renderAutocrankMath === "function") renderAutocrankMath(canonPane);
       canonPane.dataset.msCanonDone = "1";
+      markPreviewOverfullMath(canonPane);
+    } else if (canonPane && !canonPane.hidden) {
+      markPreviewOverfullMath(canonPane);
     }
     if (diffPane && !diffPane.hidden) {
       var beforeAll = [meta.canonicalStmt, meta.canonicalProof].filter(Boolean).join("\n\n");
@@ -205,7 +256,8 @@
       if (body) body.hidden = true;
       window.AUTOCRANK_DIRTY = true;
       if (drawer) {
-        drawer.querySelectorAll("textarea.ms-tex-ta").forEach(autoGrow);
+        observeEditorWidth(drawer);
+        growDrawerTextareas(drawer);
         refreshEditorFeedback(drawer);
         var firstTa = drawer.querySelector("textarea");
         if (firstTa) {
@@ -493,6 +545,7 @@
           grid.classList.toggle("is-split", nextOn);
           splitTog.classList.toggle("is-on", nextOn);
           splitTog.setAttribute("aria-pressed", nextOn ? "true" : "false");
+          growDrawerTextareas(drawer);
           if (nextOn) refreshEditorFeedback(drawer);
           redrawLoom();
         }

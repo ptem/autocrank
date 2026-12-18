@@ -355,11 +355,16 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
               const tr = ed.querySelector('[data-ms-slot-title]').getBoundingClientRect();
               const or = ed.querySelector('.ms-slab-meta-grid label.ms-setup-chk').getBoundingClientRect();
               const br = ed.querySelector('.ms-backing-lbl > span').getBoundingClientRect();
+              const topBtns = Array.from(ed.querySelectorAll('.ms-edit-topbar-right > button')).map((b) => Math.round(b.getBoundingClientRect().height));
+              const topbarDrift = topBtns.length ? (Math.max(...topBtns) - Math.min(...topBtns)) : 0;
+              const clippedTas = Array.from(ed.querySelectorAll('textarea.ms-tex-ta')).filter((ta) => ta.scrollHeight > ta.clientHeight + 2).length;
               return {
                 splitVisible: !!(comp && !comp.hidden),
                 missingTips: tips,
                 rowDrift: Math.round(Math.max(Math.abs(er.top - tr.top), Math.abs(er.top - or.top))),
                 backLblH: Math.round(br.height),
+                topbarDrift,
+                clippedTas,
               };
             })()""",
     )
@@ -369,6 +374,10 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
         problems.append(f"missing title tooltips on: {ed_checks['missingTips']}")
     if not ed_checks or ed_checks["rowDrift"] > 2 or ed_checks["backLblH"] > 24:
         problems.append(f"Edit LaTeX metadata row misaligned or wrapped: {ed_checks}")
+    if not ed_checks or ed_checks["topbarDrift"] > 0:
+        problems.append(f"Edit LaTeX topbar buttons have height drift: {ed_checks}")
+    if not ed_checks or ed_checks["clippedTas"] > 0:
+        problems.append(f"Edit LaTeX textareas clipped after Split preview toggle: {ed_checks}")
 
     # Test Split preview renders nested \begin{enumerate} / \begin{itemize} cleanly AND undo-safe ref insert + autocomplete.
     undo_and_preview = eval_js(

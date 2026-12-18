@@ -516,7 +516,7 @@
       if (!msg) return;
       var o = opts || {};
       var div = document.createElement("div");
-      div.className = "ms-flash " + (isErr ? "is-err" : "is-ok");
+      div.className = "ms-flash " + (isErr ? "is-err" : "is-ok is-toast");
       div.setAttribute("role", isErr ? "alert" : "status");
 
       var row = document.createElement("div");

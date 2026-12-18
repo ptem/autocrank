@@ -61,6 +61,17 @@ def run_export_and_a11y_suites(
               return { ok: true, firstSel, secondSel, pathAfter1, pathAfter2 };
             })()""",
     ) or {}
+    # 7b. Clicking "Open card ->" (#cb-insp-open) opens the floating Card Modal in place without navigating.
+    eval_js(cdp, "document.getElementById('cb-insp-open')?.click()", return_by_value=False)
+    board_modal_open = wait_until(
+        cdp,
+        "document.getElementById('card-modal')?.open && !!document.querySelector('#card-modal [data-cm-card]')",
+        timeout=4.0,
+    )
+    board_modal_path = eval_js(cdp, "window.location.pathname") or ""
+    eval_js(cdp, "document.querySelector('#card-modal [data-cm-close]')?.click()", return_by_value=False)
+    wait_until(cdp, "!document.getElementById('card-modal')?.open", timeout=2.0)
+
     cdp.events.clear()
     eval_js(
         cdp,
@@ -73,6 +84,8 @@ def run_export_and_a11y_suites(
     suite7_errs = _check_errors(cdp, base_url, "board-select-and-open", failures)
     if (
         not open_loaded
+        or not board_modal_open
+        or board_modal_path != "/t/spectral-gap/graph"
         or not sel_res.get("ok")
         or not sel_res.get("firstSel")
         or not sel_res.get("secondSel")
@@ -80,10 +93,14 @@ def run_export_and_a11y_suites(
         or sel_res.get("pathAfter2") != "/t/spectral-gap/graph"
         or not re.match(r"^/t/[^/]+/c/[^/]+$", nav_path)
     ):
-        failures.append(f"board-select-and-open: loaded={open_loaded} sel={sel_res!r} nav={nav_path!r}")
-        print(f"[FAIL] board-select-and-open              -> loaded={open_loaded} sel={sel_res!r} nav={nav_path!r}")
+        failures.append(
+            f"board-select-and-open: loaded={open_loaded} modal={board_modal_open} modal_path={board_modal_path!r} sel={sel_res!r} nav={nav_path!r}"
+        )
+        print(
+            f"[FAIL] board-select-and-open              -> loaded={open_loaded} modal={board_modal_open} sel={sel_res!r} nav={nav_path!r}"
+        )
     elif not suite7_errs:
-        print(f"[PASS] board-select-and-open              -> title clicks select cleanly, corner link opens {nav_path}")
+        print(f"[PASS] board-select-and-open              -> title selects, Open card opens modal, corner link opens {nav_path}")
 
     # 8 & 8b. Static export Ledger and Board over file://
     if ws_dir is not None and ac_bin is not None:

@@ -262,8 +262,8 @@ pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> Stri
       <span class="mono ms-sym-status" data-ms-sym-status="{slot_esc}" role="status" aria-live="polite"></span>
     </div>
     <div class="ms-edit-topbar-right">
-      <button type="button" class="ms-txt-act" data-ms-toggle-split-edit="{slot_esc}" aria-pressed="false" title="Show a side-by-side companion pane (Live preview, Canonical card, or Diff)">Split preview</button>
-      <button type="button" class="btn ms-xs ghost" data-ms-slot-cancel="{slot_esc}" title="Discard unsaved local edits for this card">Cancel</button>
+      <button type="button" class="btn ms-xs ms-split-tog" data-ms-toggle-split-edit="{slot_esc}" aria-pressed="false" title="Show a side-by-side companion pane (Live preview, Canonical card, or Diff)">Split preview</button>
+      <button type="button" class="btn ms-xs" data-ms-slot-cancel="{slot_esc}" title="Discard unsaved local edits for this card">Cancel</button>
       <button type="button" class="btn ms-xs primary" data-ms-slot-save="{slot_esc}" title="Save local wording, environment, title, and backing helpers to {src_name} without editing the canonical card">Save wording</button>
     </div>
   </div>

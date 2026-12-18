@@ -8217,6 +8217,18 @@ button:disabled,
   background: var(--surface);
 }
 .ms-flash.is-ok { background: var(--success-bg); color: var(--success); border-bottom-color: color-mix(in srgb, var(--success) 35%, var(--border)); }
+.ms-flash.is-toast {
+  position: fixed;
+  bottom: 18px;
+  right: 20px;
+  z-index: 60;
+  max-width: min(460px, calc(100vw - 40px));
+  padding: 7px 12px;
+  border: 1px solid color-mix(in srgb, var(--success) 45%, var(--border));
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+}
 .ms-flash.is-err { background: var(--error-bg); color: var(--error); border-bottom-color: var(--error-border); }
 .ms-flash-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .ms-flash-acts { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
@@ -8995,10 +9007,29 @@ button:disabled,
   background: var(--surface);
   font-size: 11px;
 }
-.ms-inbeat-grid { display: grid; grid-template-columns: minmax(0, 1fr); }
-.ms-inbeat-grid.is-split { grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); }
-.ms-inbeat-editor { min-width: 0; }
-.ms-edit-field { border-bottom: 1px solid var(--border); }
+.ms-split-tog.is-on {
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+  font-weight: 600;
+}
+.ms-inbeat-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  border-bottom: 1px solid var(--border);
+}
+.ms-inbeat-grid.is-split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.ms-inbeat-editor {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.ms-edit-field + .ms-edit-field { border-top: 1px solid var(--border); }
+.ms-edit-field:last-child {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
 .ms-edit-field-lbl { padding: 5px 12px 0; font-size: 10px; letter-spacing: 0.04em; }
 .ms-tex-ta {
   width: 100%;
@@ -9013,9 +9044,9 @@ button:disabled,
   outline: none;
   display: block;
 }
+.ms-edit-field:last-child .ms-tex-ta { flex: 1 1 auto; }
 .ms-inbeat-companion {
   border-left: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
   background: var(--surface);
   padding: 8px 12px;
   min-width: 0;
@@ -9024,6 +9055,15 @@ button:disabled,
   gap: 8px;
 }
 .ms-inbeat-comp-body { font-family: var(--serif); font-size: 13.5px; line-height: 1.58; overflow-x: auto; }
+.ms-inbeat-comp-body .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding: 4px 0 6px;
+  scrollbar-width: thin;
+}
+.ms-inbeat-comp-body .katex-display.is-overfull { border-left: 0; padding-left: 0; }
+.ms-inbeat-comp-body .katex-display.is-overfull > .katex { text-align: left; }
 .ms-inbeat-comp-body ol,
 .ms-inbeat-comp-body ul,
 .ms-prose-live-preview ol,

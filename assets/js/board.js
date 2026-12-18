@@ -679,6 +679,7 @@
       inspBlockers.setAttribute("title", inspBlockers.textContent);
       var domHref = nodeById[activeId] && nodeById[activeId].querySelector("a.cb-open-link") && nodeById[activeId].querySelector("a.cb-open-link").getAttribute("href");
       var href = domHref || info.href;
+      var modalRef = (!DATA.staticExport && (info.kind === "card" || info.kind === "dead_end") && info.thread && info.slug) ? (info.thread + "/" + info.slug) : "";
       if (href) {
         inspTitle.setAttribute("href", href);
         inspOpen.setAttribute("href", href);
@@ -689,28 +690,24 @@
         inspOpen.removeAttribute("href");
         inspOpen.hidden = true;
       }
+      if (href && modalRef) {
+        inspTitle.setAttribute("data-card-modal", modalRef);
+        inspOpen.setAttribute("data-card-modal", modalRef);
+        inspOpen.setAttribute("title", "Inspect card in modal (Ctrl/Cmd-click to open in Workbench)");
+      } else {
+        inspTitle.removeAttribute("data-card-modal");
+        inspOpen.removeAttribute("data-card-modal");
+        inspOpen.removeAttribute("title");
+      }
       syncInspActions(info);
-    } else if (frontierOnly) {
+    } else {
       nodeEls.forEach(function (el) {
-        var isF = el.classList.contains("is-frontier");
         el.classList.remove("is-selected", "cone-up", "cone-down", "cone-direct", "cone-trans");
-        el.classList.toggle("is-dim", !isF);
+        el.classList.toggle("is-dim", frontierOnly && !el.classList.contains("is-frontier"));
       });
       edgeEls.forEach(function (el) {
         el.classList.remove("is-lit", "is-direct", "is-trans");
-        el.classList.add("is-dim");
-      });
-      if (!isSwarmLogVisible()) {
-        inspLegend.hidden = false;
-        inspDetail.hidden = true;
-      }
-      syncInspActions(null);
-    } else {
-      nodeEls.forEach(function (el) {
-        el.classList.remove("is-selected", "cone-up", "cone-down", "cone-direct", "cone-trans", "is-dim");
-      });
-      edgeEls.forEach(function (el) {
-        el.classList.remove("is-lit", "is-direct", "is-trans", "is-dim");
+        el.classList.toggle("is-dim", frontierOnly);
       });
       if (!isSwarmLogVisible()) {
         inspLegend.hidden = false;
