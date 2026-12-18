@@ -165,6 +165,18 @@ fn render_manuscript_audit_block(
             r#"<div class="alert inline error" style="margin-bottom:8px"><strong>Pre-check blockers:</strong><ul style="margin:4px 0 0 16px;padding:0">{blist}</ul></div>"#
         ));
     }
+    if let Some(sb) = pre.seam_budget_blocker() {
+        let adjust = if !mode.is_read_only() && !mode.is_static_export() {
+            r#" <a href="/settings?section=drivers" data-settings-open="drivers">Adjust cap</a>"#
+        } else {
+            ""
+        };
+        status_html.push_str(&format!(
+            r#"<div class="alert inline error" style="margin-bottom:8px"><strong>Seam audit gate:</strong> <code>{}</code>: {}{adjust}</div>"#,
+            escape_html(&sb.code),
+            escape_html(&sb.message),
+        ));
+    }
     if !pre.warnings.is_empty() {
         let wlist: String = pre
             .warnings

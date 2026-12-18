@@ -1,4 +1,4 @@
-use super::{fmt_effort, radio_opt, render_inline_row};
+use super::{fmt_effort, radio_opt, render_char_cap_ctrl, render_inline_row};
 use crate::manuscript::{
     BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperMargins, PaperPreset,
     ThmNumbering, load_global_manuscript_format, resolve_manuscript_format,
@@ -321,6 +321,23 @@ pub(super) fn render_workspace_panel(
         "workspace fallback referee effort project.toml",
         "",
     );
+    let ws_cap_ctrl = render_char_cap_ctrl(
+        None,
+        ws.config.manuscript_char_cap,
+        "Default (700k)",
+        "700000",
+    );
+    let r_ws_cap = render_inline_row(
+        None,
+        false,
+        "Fallback Seam Audit char cap",
+        Some(
+            "Shared whole-manuscript Seam Audit cap in <code>project.toml</code> (<code>0</code> = unlimited). Local or Global settings override this.",
+        ),
+        &ws_cap_ctrl,
+        "workspace fallback manuscript seam audit char cap limit budget oversized unlimited project.toml",
+        "",
+    );
 
     format!(
         r#"<section class="settings-panel" data-settings-panel="workspace" data-panel-label="Workspace"{hidden}>
@@ -372,6 +389,7 @@ pub(super) fn render_workspace_panel(
       </div>
       {r_ws_dev_eff}
       {r_ws_ref_eff}
+      {r_ws_cap}
     </div>
 
     <div class="settings-shared-footer" data-shared-footer="workspace">

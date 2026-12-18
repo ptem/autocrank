@@ -693,7 +693,7 @@ document.addEventListener("DOMContentLoaded", function () {
     try { url = new URL(a.href, location.href); } catch (_) { return; }
     if (url.origin !== location.origin) return;
 
-    if (a.hasAttribute("data-settings-trigger") && typeof window.autocrankOpenSettingsOverlay === "function") {
+    if ((a.hasAttribute("data-settings-trigger") || a.hasAttribute("data-settings-open")) && typeof window.autocrankOpenSettingsOverlay === "function") {
       ev.preventDefault();
       window.autocrankOpenSettingsOverlay(a);
       return;

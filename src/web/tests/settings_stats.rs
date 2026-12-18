@@ -1375,3 +1375,96 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
     assert!(!ro_wb.contains(r#"id="settings-dialog""#));
     assert!(!ro_wb.contains("settings.js"));
 }
+
+#[tokio::test]
+async fn manuscript_char_cap_persists_in_local_and_workspace_settings_and_validates_input() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "cap-settings", "t1", VerificationMode::Informal).unwrap();
+    let app = TestApp::local_edit(root);
+
+    // 1. Settings UI renders the Seam Audit char cap control in Drivers & Sync and Workspace.
+    let drv_html = app
+        .get_ok("/settings?t=t1&section=drivers&scope=repo")
+        .await;
+    assert!(drv_html.contains(r#"name="manuscript_char_cap""#));
+    assert!(drv_html.contains(r#"data-cap-preset="0""#));
+    let ws_html = app.get_ok("/settings?t=t1&section=workspace").await;
+    assert!(ws_html.contains(r#"name="manuscript_char_cap""#));
+
+    // 2. Save 1.5M in repo-local settings -> stored as 1_500_000 and listed in overridden_keys.
+    let post_local = |body: &'static str| {
+        Request::builder()
+            .method("POST")
+            .uri("/settings/local")
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::ORIGIN, "http://127.0.0.1:8765")
+            .header("x-autocrank-csrf", "test-csrf")
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let r1 = app
+        .router
+        .clone()
+        .oneshot(post_local(
+            "thread=t1&scope=repo&section=drivers&manuscript_char_cap=1.5M",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let j1: serde_json::Value =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j1["ok"], true);
+    assert!(
+        j1["overridden_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "manuscript_char_cap")
+    );
+    assert_eq!(
+        crate::settings::load_repo_settings(root).manuscript_char_cap,
+        Some(1_500_000)
+    );
+
+    // 3. Invalid cap rejects with 400 Bad Request and leaves previous value untouched.
+    let r_bad = app
+        .router
+        .clone()
+        .oneshot(post_local(
+            "thread=t1&scope=repo&section=drivers&manuscript_char_cap=not-a-number",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        crate::settings::load_repo_settings(root).manuscript_char_cap,
+        Some(1_500_000)
+    );
+
+    // 4. Save shared fallback cap to project.toml via /settings/workspace (`0` = unlimited).
+    let r_ws = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/workspace")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", "test-csrf")
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "thread=t1&name=cap-settings&description=&theme=default&default_dev_effort=high&default_referee_effort=high&manuscript_char_cap=0",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ws.status(), StatusCode::OK);
+    let ws = Workspace::load(root).unwrap();
+    assert_eq!(ws.config.manuscript_char_cap, Some(0));
+}

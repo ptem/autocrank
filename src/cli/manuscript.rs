@@ -189,6 +189,9 @@ fn run_manuscript_precheck_action(
     for b in &pre.blockers {
         println!("[BLOCKER:{}] {}", b.code, b.message);
     }
+    if let Some(sb) = pre.seam_budget_blocker() {
+        println!("[SEAM-GATE:{}] {}", sb.code, sb.message);
+    }
     for w in &pre.warnings {
         println!("[WARN:{}] {}", w.code, w.message);
     }
@@ -198,10 +201,13 @@ fn run_manuscript_precheck_action(
             pre.blockers.len()
         );
     }
+    let budget_label = match pre.char_budget {
+        Some(cap) => format!("{} seam-audit cap", crate::settings::format_int_commas(cap)),
+        None => "unlimited seam-audit cap".to_string(),
+    };
     println!(
-        "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
-        pre.body_chars,
-        pre.char_budget,
+        "OK: manuscript pre-checks passed ({} chars / {budget_label}, {} warning(s)).",
+        crate::settings::format_int_commas(pre.body_chars),
         pre.warnings.len()
     );
     Ok(())

@@ -12,8 +12,32 @@
   var NON_CSS_PREFS = {
     show_full_model_slugs: true, board_group_sources: true, board_preview_default_open: true,
     default_dev_driver: true, default_referee_driver: true, default_dev_effort: true,
-    default_referee_effort: true, allow_unattended_workers: true, sync_auto_check_secs: true
+    default_referee_effort: true, allow_unattended_workers: true, sync_auto_check_secs: true,
+    manuscript_char_cap: true
   };
+
+  function normCapPreset(raw) {
+    var s = String(raw || "").trim().toLowerCase();
+    if (!s || s === "inherit") return "";
+    if (s === "0" || s === "unlimited" || s === "none" || s === "off") return "0";
+    var c = s.replace(/[,_\s]/g, "");
+    var m = /^(\d+)(?:\.(\d+))?([km])?$/.exec(c);
+    if (!m) return null;
+    if (!m[3]) return m[2] ? null : String(parseInt(m[1], 10));
+    var exp = m[3] === "m" ? 6 : 3, frac = m[2] || "";
+    if (frac.length > exp) return null;
+    var val = parseInt(m[1], 10) * Math.pow(10, exp) + (frac ? parseInt(frac, 10) * Math.pow(10, exp - frac.length) : 0);
+    return String(val);
+  }
+
+  function syncCapCtrl(ctrl) {
+    if (!ctrl) return;
+    var inp = ctrl.querySelector('[data-cap-input="1"]');
+    var norm = normCapPreset(inp ? inp.value : "");
+    ctrl.querySelectorAll("[data-cap-preset]").forEach(function (b) {
+      b.classList.toggle("active", norm !== null && b.getAttribute("data-cap-preset") === norm);
+    });
+  }
 
   function parseHexNorm(raw) {
     var s = String(raw || "").trim();
@@ -428,10 +452,26 @@
         refreshCustomContrastWarnings(root);
         applyOptimisticAppearance("custom_clear");
         queueLocalSave(0);
+      } else if ((el = closestIn(root, ev.target, "[data-cap-preset]"))) {
+        ev.preventDefault();
+        var capCtrl = closestIn(root, el, '[data-cap-ctrl="1"]');
+        var capInp = capCtrl && capCtrl.querySelector('[data-cap-input="1"]');
+        if (capInp) {
+          capInp.value = el.getAttribute("data-cap-preset") || "";
+          syncCapCtrl(capCtrl);
+          if (capInp.getAttribute("form") === "settings-local-form") {
+            if (overlayCtx) overlayCtx.needsPageRefresh = true;
+            queueLocalSave(0);
+          } else {
+            var capSf = closestIn(root, capInp, "[data-shared-form]");
+            if (capSf) refreshSharedDirtyUi(capSf.getAttribute("data-shared-form"));
+          }
+        }
       } else if ((el = closestIn(root, ev.target, "[data-settings-discard]"))) {
         ev.preventDefault();
         var dk = el.getAttribute("data-settings-discard");
         restoreFormMap(sharedForms[dk], sharedInitial[dk]);
+        if (sharedForms[dk]) sharedForms[dk].querySelectorAll('[data-cap-ctrl="1"]').forEach(syncCapCtrl);
         refreshSharedDirtyUi(dk);
       } else if ((el = closestIn(root, ev.target, '[data-copy-flake="1"]'))) {
         ev.preventDefault();
@@ -461,6 +501,18 @@
         else { clearTimeout(saveTimer); setStatus("Invalid hex (use #rrggbb)", "error", 0); }
         return;
       }
+      if (t.hasAttribute("data-cap-input")) {
+        syncCapCtrl(closestIn(root, t, '[data-cap-ctrl="1"]'));
+        if (t.getAttribute("form") === "settings-local-form") {
+          if (normCapPreset(t.value) !== null) {
+            if (overlayCtx) overlayCtx.needsPageRefresh = true;
+            queueLocalSave(380);
+          } else {
+            clearTimeout(saveTimer);
+          }
+          return;
+        }
+      }
       var sf = closestIn(root, t, "[data-shared-form]");
       if (sf) refreshSharedDirtyUi(sf.getAttribute("data-shared-form"));
     });
@@ -476,6 +528,7 @@
         queueLocalSave(0);
         return;
       }
+      if (t.hasAttribute("data-cap-input")) syncCapCtrl(closestIn(root, t, '[data-cap-ctrl="1"]'));
       var sf = closestIn(root, t, "[data-shared-form]");
       if (sf) refreshSharedDirtyUi(sf.getAttribute("data-shared-form"));
     });
@@ -650,6 +703,11 @@
     }
   });
 
+  function resolveOverlayParam(anchorEl, key) {
+    if (!anchorEl || !anchorEl.getAttribute) return "";
+    try { return new URL(anchorEl.getAttribute("href") || "", location.origin).searchParams.get(key) || ""; } catch (_) { return ""; }
+  }
+
   window.autocrankOpenSettingsOverlay = function (anchorEl, opts) {
     if (document.querySelector('.app-frame [data-settings-root="1"]')) return;
     var dlg = document.getElementById("settings-dialog");
@@ -660,6 +718,8 @@
     bindDialogShellOnce(dlg);
     overlayState.needsPageRefresh = false;
     document.querySelectorAll('[data-settings-trigger="1"]').forEach(function (a) { a.classList.add("active"); });
-    loadOverlayInto(dlg, resolveOverlayThread(anchorEl, opts), (opts && opts.section) || "appearance", (opts && opts.scope) || "global", "");
+    var sec = (opts && opts.section) || (anchorEl && anchorEl.getAttribute("data-settings-open")) || resolveOverlayParam(anchorEl, "section") || "appearance";
+    var sc = (opts && opts.scope) || resolveOverlayParam(anchorEl, "scope") || "global";
+    loadOverlayInto(dlg, resolveOverlayThread(anchorEl, opts), sec, sc, "");
   };
 })();

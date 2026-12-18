@@ -785,3 +785,99 @@ stdin_prompt = true
         .await;
     assert_eq!(rep_seam["governing_heading"], "NOT RUN");
 }
+
+#[tokio::test]
+async fn oversized_manuscript_gates_seam_audit_tab_only_and_clears_via_settings() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "cap-ui", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "base-lemma", "Base lemma", CardKind::Claim).unwrap();
+    let card_path = root.join("threads/t1/cards/base-lemma.md");
+    let raw_card = std::fs::read_to_string(&card_path).unwrap();
+    let expanded_card = raw_card.replace(
+        "## Statement",
+        &format!(
+            "## Statement\n\n{}\n\n## Proof\n\n{}\n\n%% original",
+            "Let $X$ be a compact Hausdorff space with continuous map $f : X \\to X$. ".repeat(4),
+            "By compactness and continuity of $f$, the image $f(X)$ is compact and closed. "
+                .repeat(4),
+        ),
+    );
+    std::fs::write(&card_path, expanded_card).unwrap();
+
+    // Configure a low workspace cap so this manuscript exceeds it.
+    let mut ws = Workspace::load(root).unwrap();
+    ws.config.manuscript_char_cap = Some(120);
+    crate::settings::save_project_config(root, &ws.config).unwrap();
+
+    let app = TestApp::local_edit(root);
+    let create_resp = app
+        .post_form(
+            "/manuscript/new",
+            "csrf=test-csrf&title=Big+Paper&slug=big-paper&authors=Author&engine=tex&seed_thread=t1",
+        )
+        .await;
+    assert_eq!(create_resp.status(), StatusCode::SEE_OTHER);
+
+    let html = app.get_ok("/manuscript/big-paper").await;
+
+    // Extract the Checks panel and Seam Audit panel separately.
+    let checks_start = html.find(r#"data-ms-rpanel="checks""#).unwrap();
+    let seam_start = html.find(r#"data-ms-rpanel="seam""#).unwrap();
+    let export_start = html.find(r#"data-ms-rpanel="export""#).unwrap();
+    let checks_panel = &html[checks_start..seam_start];
+    let seam_panel = &html[seam_start..export_start];
+
+    assert!(
+        !checks_panel.contains("oversized_manuscript"),
+        "Checks tab must not show oversized_manuscript as an offline precheck blocker"
+    );
+    assert!(
+        seam_panel.contains("SEAM GATE") && seam_panel.contains("oversized_manuscript"),
+        "Seam Audit tab must surface oversized_manuscript gate"
+    );
+    assert!(
+        seam_panel.contains(r#"data-settings-open="drivers""#),
+        "Seam Audit gate should offer one-click link to Settings -> Drivers & Sync"
+    );
+    assert!(
+        seam_panel.contains(r#"<button type="submit" class="btn" disabled"#),
+        "Run seam audit button should be disabled while over the configured cap"
+    );
+
+    // Setting repo-local cap to `0` (unlimited) via Settings clears the gate on reload.
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/settings/local")
+        .header(axum::http::header::HOST, &app.host)
+        .header(axum::http::header::ORIGIN, format!("http://{}", app.host))
+        .header("x-autocrank-csrf", "test-csrf")
+        .header(axum::http::header::ACCEPT, "application/json")
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(axum::body::Body::from(
+            "thread=t1&scope=repo&section=drivers&manuscript_char_cap=0",
+        ))
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let html_unlim = app.get_ok("/manuscript/big-paper").await;
+    let seam_start2 = html_unlim.find(r#"data-ms-rpanel="seam""#).unwrap();
+    let export_start2 = html_unlim.find(r#"data-ms-rpanel="export""#).unwrap();
+    let seam_panel2 = &html_unlim[seam_start2..export_start2];
+    assert!(
+        !seam_panel2.contains("oversized_manuscript"),
+        "Unlimited cap should clear the Seam Audit gate"
+    );
+    assert!(
+        seam_panel2.contains("unlimited"),
+        "Seam Audit pane should show unlimited cap state"
+    );
+    assert!(
+        seam_panel2.contains(r#"<button type="submit" class="btn">Run seam audit</button>"#),
+        "Run seam audit button should be enabled when unlimited"
+    );
+}

@@ -1,6 +1,9 @@
+mod env;
+pub use env::*;
+
 use crate::drivers::{DriverConfig, DriversFile, is_driver_runnable, user_drivers_path};
 use crate::model::{EffortLevel, ProjectConfig, ThreadConfig};
-use crate::workspace::{Workspace, find_executable, is_valid_slug};
+use crate::workspace::{Workspace, is_valid_slug};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -392,6 +395,9 @@ pub struct LocalSettingsFile {
     /// Stored strictly in local/global settings (never in committed `project.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_unattended_workers: Option<bool>,
+    /// Whole-manuscript Seam Audit character cap (`0` = unlimited; omitted = inherit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscript_char_cap: Option<usize>,
 }
 
 impl LocalSettingsFile {
@@ -432,6 +438,7 @@ impl LocalSettingsFile {
             && self.board_group_sources.is_none()
             && self.board_preview_default_open.is_none()
             && self.allow_unattended_workers.is_none()
+            && self.manuscript_char_cap.is_none()
     }
 }
 
@@ -452,6 +459,104 @@ pub struct EffectiveSettings {
     pub board_group_sources: bool,
     pub board_preview_default_open: bool,
     pub allow_unattended_workers: bool,
+    /// Resolved whole-manuscript Seam Audit character cap (`None` = unlimited).
+    pub manuscript_char_cap: Option<usize>,
+}
+
+/// Format an integer with comma thousands separators (`886275` -> `"886,275"`).
+pub fn format_int_commas(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && (bytes.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Compact display label for a resolved Seam Audit char cap (`None` -> `"Unlimited"`).
+pub fn format_char_cap_short(cap: Option<usize>) -> String {
+    let Some(n) = cap else {
+        return "Unlimited".to_string();
+    };
+    if n >= 1_000_000 && n.is_multiple_of(1_000_000) {
+        format!("{}M", n / 1_000_000)
+    } else if n >= 1_000_000 && n.is_multiple_of(100_000) {
+        format!("{}.{}M", n / 1_000_000, (n % 1_000_000) / 100_000)
+    } else if n >= 1_000 && n.is_multiple_of(1_000) {
+        format!("{}k", n / 1_000)
+    } else {
+        format_int_commas(n)
+    }
+}
+
+/// Parse a user-entered Seam Audit character cap (`""` / `"inherit"` -> `None`,
+/// `"0"` / `"unlimited"` / `"none"` / `"off"` -> `Some(0)`, or positive integer with optional
+/// commas, underscores, and `k`/`M` suffix such as `700k` or `1.5M`).
+pub fn parse_manuscript_char_cap_input(raw: &str) -> Result<Option<usize>, String> {
+    let err = || {
+        "Invalid Seam Audit char cap (enter a whole number like 1500000 or 1.5M, 0 for unlimited, or leave blank to inherit)."
+            .to_string()
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("unlimited")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return Ok(Some(0));
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|&c| c != ',' && c != '_' && !c.is_whitespace())
+        .collect();
+    if compact.is_empty() {
+        return Err(err());
+    }
+    let (num_str, exp) = match compact.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&compact[..compact.len() - 1], 3u32),
+        Some(b'm' | b'M') => (&compact[..compact.len() - 1], 6u32),
+        _ => (compact.as_str(), 0u32),
+    };
+    if num_str.is_empty() {
+        return Err(err());
+    }
+    if exp == 0 {
+        if !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(err());
+        }
+        return num_str.parse::<usize>().map(Some).map_err(|_| err());
+    }
+    let scale = 10usize.pow(exp);
+    if let Some((whole_s, frac_s)) = num_str.split_once('.') {
+        if whole_s.is_empty()
+            || frac_s.is_empty()
+            || frac_s.len() > exp as usize
+            || !whole_s.bytes().all(|b| b.is_ascii_digit())
+            || !frac_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(err());
+        }
+        let whole = whole_s.parse::<usize>().map_err(|_| err())?;
+        let frac = frac_s.parse::<usize>().map_err(|_| err())?;
+        let frac_scale = 10usize.pow(exp - frac_s.len() as u32);
+        let total = whole
+            .checked_mul(scale)
+            .and_then(|w| frac.checked_mul(frac_scale).and_then(|f| w.checked_add(f)))
+            .ok_or_else(err)?;
+        Ok(Some(total))
+    } else {
+        if !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(err());
+        }
+        let whole = num_str.parse::<usize>().map_err(|_| err())?;
+        whole.checked_mul(scale).map(Some).ok_or_else(err)
+    }
 }
 
 pub fn normalize_theme(raw: Option<&str>) -> Option<String> {
@@ -692,6 +797,13 @@ pub fn resolve_effective_settings(
         .or(global.allow_unattended_workers)
         .unwrap_or(false);
 
+    let raw_cap = repo
+        .manuscript_char_cap
+        .or(global.manuscript_char_cap)
+        .or(project.manuscript_char_cap)
+        .unwrap_or(crate::manuscript::DEFAULT_MANUSCRIPT_CHAR_CAP);
+    let manuscript_char_cap = (raw_cap > 0).then_some(raw_cap);
+
     EffectiveSettings {
         sync_auto_check_secs,
         default_dev_driver,
@@ -707,6 +819,7 @@ pub fn resolve_effective_settings(
         board_group_sources,
         board_preview_default_open,
         allow_unattended_workers,
+        manuscript_char_cap,
     }
 }
 
@@ -943,245 +1056,6 @@ pub fn inspect_drivers(ws_root: &Path) -> Vec<DriverProbe> {
             }
         })
         .collect()
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolProbe {
-    pub name: &'static str,
-    pub installed: bool,
-    pub detail: String,
-}
-
-pub const ENV_TOOL_SPECS: &[(&str, &str)] = &[
-    ("python3", "add \"python\" to flake.nix"),
-    ("lean", "add \"lean4\" to flake.nix"),
-    ("lake", "included with lean4"),
-    ("leanchecker", "included with lean4"),
-    ("sage", "add \"sage\" to flake.nix"),
-    ("gp", "add \"pari\" to flake.nix"),
-    ("pdftotext", "bundled by mkResearchShell (poppler)"),
-    ("pdftoppm", "bundled by mkResearchShell (poppler)"),
-    ("pdflatex", "add \"tex\" to flake.nix"),
-    ("typst", "add \"typst\" to flake.nix"),
-    ("git", "required for Sync & Cook"),
-    ("nix", "optional reproducible research shell"),
-    ("direnv", "optional auto-activating dev shell"),
-];
-
-pub fn inspect_env_tools() -> Vec<ToolProbe> {
-    ENV_TOOL_SPECS
-        .iter()
-        .map(|(bin, hint)| match find_executable(bin) {
-            Some(p) => ToolProbe {
-                name: bin,
-                installed: true,
-                detail: p.display().to_string(),
-            },
-            None => ToolProbe {
-                name: bin,
-                installed: false,
-                detail: (*hint).to_string(),
-            },
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct FlakeInfo {
-    pub present: bool,
-    pub tools: Vec<String>,
-    pub raw_preview: String,
-}
-
-fn is_nix_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'\'')
-}
-
-fn skip_nix_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else if bytes[i] == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-fn parse_nix_quoted_string(raw: &str, start_quote: usize) -> (String, usize) {
-    let bytes = raw.as_bytes();
-    let mut i = start_quote + 1;
-    let mut out = String::new();
-    while i < bytes.len() {
-        let ch = raw[i..].chars().next().unwrap_or('\0');
-        let len = ch.len_utf8();
-        if ch == '\\' && i + len < bytes.len() {
-            i += len;
-            let esc = raw[i..].chars().next().unwrap_or('\0');
-            out.push(esc);
-            i += esc.len_utf8();
-            continue;
-        }
-        if ch == '"' {
-            return (out, i + len);
-        }
-        out.push(ch);
-        i += len;
-    }
-    (out, bytes.len())
-}
-
-fn extract_flake_tools(raw: &str) -> Vec<String> {
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        i = skip_nix_ws_and_comments(bytes, i);
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'"' {
-            let (_, next) = parse_nix_quoted_string(raw, i);
-            i = next;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
-            i += 2;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
-                    // `'''` escapes a literal `''` inside Nix indented strings.
-                    if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
-                        i += 3;
-                        continue;
-                    }
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        let prev_ok = i == 0 || !is_nix_ident_byte(bytes[i - 1]);
-        if prev_ok
-            && bytes[i..].starts_with(b"tools")
-            && bytes.get(i + 5).is_none_or(|b| !is_nix_ident_byte(*b))
-        {
-            let after_ident = skip_nix_ws_and_comments(bytes, i + 5);
-            if bytes.get(after_ident) == Some(&b'=') {
-                let after_eq = skip_nix_ws_and_comments(bytes, after_ident + 1);
-                if bytes.get(after_eq) == Some(&b'[') {
-                    let mut tools = Vec::new();
-                    let mut j = after_eq + 1;
-                    while j < bytes.len() {
-                        j = skip_nix_ws_and_comments(bytes, j);
-                        if j >= bytes.len() || bytes[j] == b']' {
-                            break;
-                        }
-                        if bytes[j] == b'"' {
-                            let (tok, next) = parse_nix_quoted_string(raw, j);
-                            if !tok.trim().is_empty() {
-                                tools.push(tok);
-                            }
-                            j = next;
-                        } else {
-                            j += 1;
-                        }
-                    }
-                    return tools;
-                }
-            }
-        }
-        i += 1;
-    }
-    Vec::new()
-}
-
-/// Read-only inspection of `flake.nix` (extracts `tools = [ ... ];` when present).
-pub fn inspect_flake_nix(ws_root: &Path) -> FlakeInfo {
-    let path = ws_root.join("flake.nix");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return FlakeInfo::default();
-    };
-    let tools = extract_flake_tools(&raw);
-    FlakeInfo {
-        present: true,
-        tools,
-        raw_preview: raw,
-    }
-}
-
-/// Parse a simple whitespace-separated command line with optional single/double quotes.
-pub fn parse_command_vec(raw: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut has_token = false;
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                has_token = true;
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                has_token = true;
-            }
-            '\\' if in_double => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                    has_token = true;
-                }
-            }
-            ch if ch.is_whitespace() && !in_single && !in_double => {
-                if has_token {
-                    out.push(std::mem::take(&mut cur));
-                    has_token = false;
-                }
-            }
-            ch => {
-                cur.push(ch);
-                has_token = true;
-            }
-        }
-    }
-    if in_single || in_double {
-        bail!("unclosed quote in command `{raw}`");
-    }
-    if has_token {
-        out.push(cur);
-    }
-    if out.is_empty() {
-        bail!("command cannot be empty");
-    }
-    Ok(out)
-}
-
-pub fn format_command_vec(cmd: &[String]) -> String {
-    cmd.iter()
-        .map(|arg| {
-            if arg.is_empty()
-                || arg
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
-            {
-                format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[cfg(test)]
@@ -1537,5 +1411,97 @@ mod tests {
                 "round-trip mismatch for {vec:?} via `{formatted}`"
             );
         }
+    }
+
+    #[test]
+    fn manuscript_char_cap_precedence_formatting_and_parser() {
+        assert_eq!(parse_manuscript_char_cap_input("").unwrap(), None);
+        assert_eq!(parse_manuscript_char_cap_input("inherit").unwrap(), None);
+        assert_eq!(parse_manuscript_char_cap_input("0").unwrap(), Some(0));
+        assert_eq!(
+            parse_manuscript_char_cap_input("unlimited").unwrap(),
+            Some(0)
+        );
+        assert_eq!(parse_manuscript_char_cap_input("none").unwrap(), Some(0));
+        assert_eq!(parse_manuscript_char_cap_input("off").unwrap(), Some(0));
+        assert_eq!(
+            parse_manuscript_char_cap_input("700k").unwrap(),
+            Some(700_000)
+        );
+        assert_eq!(
+            parse_manuscript_char_cap_input("1.5M").unwrap(),
+            Some(1_500_000)
+        );
+        assert_eq!(
+            parse_manuscript_char_cap_input("1,250,000").unwrap(),
+            Some(1_250_000)
+        );
+        assert_eq!(
+            parse_manuscript_char_cap_input("4_000_000").unwrap(),
+            Some(4_000_000)
+        );
+        assert!(parse_manuscript_char_cap_input("-1").is_err());
+        assert!(parse_manuscript_char_cap_input("abc").is_err());
+        assert!(parse_manuscript_char_cap_input("1.5").is_err());
+        assert!(parse_manuscript_char_cap_input("1.2345k").is_err());
+
+        assert_eq!(format_int_commas(886_275), "886,275");
+        assert_eq!(format_char_cap_short(None), "Unlimited");
+        assert_eq!(format_char_cap_short(Some(700_000)), "700k");
+        assert_eq!(format_char_cap_short(Some(1_500_000)), "1.5M");
+        assert_eq!(format_char_cap_short(Some(4_000_000)), "4M");
+        assert_eq!(format_char_cap_short(Some(1_234_567)), "1,234,567");
+
+        // Built-in default -> project.toml -> global -> repo-local, including 0 = unlimited.
+        let eff_def = resolve_effective_settings(
+            &ProjectConfig::default(),
+            &LocalSettingsFile::default(),
+            &LocalSettingsFile::default(),
+        );
+        assert_eq!(
+            eff_def.manuscript_char_cap,
+            Some(crate::manuscript::DEFAULT_MANUSCRIPT_CHAR_CAP)
+        );
+
+        let proj = ProjectConfig {
+            manuscript_char_cap: Some(1_200_000),
+            ..ProjectConfig::default()
+        };
+        let eff_proj = resolve_effective_settings(
+            &proj,
+            &LocalSettingsFile::default(),
+            &LocalSettingsFile::default(),
+        );
+        assert_eq!(eff_proj.manuscript_char_cap, Some(1_200_000));
+
+        let global_unlim = LocalSettingsFile {
+            manuscript_char_cap: Some(0),
+            ..LocalSettingsFile::default()
+        };
+        assert_eq!(
+            resolve_effective_settings(&proj, &global_unlim, &LocalSettingsFile::default())
+                .manuscript_char_cap,
+            None
+        );
+
+        let repo_cap = LocalSettingsFile {
+            manuscript_char_cap: Some(2_500_000),
+            ..LocalSettingsFile::default()
+        };
+        assert_eq!(
+            resolve_effective_settings(&proj, &global_unlim, &repo_cap).manuscript_char_cap,
+            Some(2_500_000)
+        );
+
+        let repo_unlim = LocalSettingsFile {
+            manuscript_char_cap: Some(0),
+            ..LocalSettingsFile::default()
+        };
+        assert_eq!(
+            resolve_effective_settings(&proj, &LocalSettingsFile::default(), &repo_unlim)
+                .manuscript_char_cap,
+            None
+        );
+        assert!(!repo_unlim.is_empty());
     }
 }

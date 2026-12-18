@@ -1,7 +1,7 @@
 use super::custom_theme::render_custom_theme_panel;
 use super::{
     fmt_editor, fmt_effort, fmt_interval, fmt_preview_width, fmt_scheme, fmt_theme, radio_opt,
-    render_inline_row,
+    render_char_cap_ctrl, render_inline_row,
 };
 use crate::markdown::escape_html;
 use crate::model::EffortLevel;
@@ -503,6 +503,55 @@ fn render_configured_drivers_block(
     )
 }
 
+fn render_seam_cap_row(
+    ws: &Workspace,
+    active_cfg: &LocalSettingsFile,
+    repo_cfg: &LocalSettingsFile,
+    inherited_for_repo: &EffectiveSettings,
+    is_repo: bool,
+) -> String {
+    let cap_inh = if is_repo {
+        inherited_for_repo.manuscript_char_cap
+    } else {
+        ws.config
+            .manuscript_char_cap
+            .map(|n| (n > 0).then_some(n))
+            .unwrap_or(Some(crate::manuscript::DEFAULT_MANUSCRIPT_CHAR_CAP))
+    };
+    let cap_inh_lbl = if is_repo {
+        format!(
+            "Inherit ({})",
+            crate::settings::format_char_cap_short(cap_inh)
+        )
+    } else {
+        format!(
+            "Workspace ({})",
+            crate::settings::format_char_cap_short(cap_inh)
+        )
+    };
+    let cap_ph = match cap_inh {
+        Some(n) => n.to_string(),
+        None => "0 (unlimited)".to_string(),
+    };
+    let cap_ctrl = render_char_cap_ctrl(
+        LOCAL_FORM_ID,
+        active_cfg.manuscript_char_cap,
+        &cap_inh_lbl,
+        &cap_ph,
+    );
+    render_inline_row(
+        Some("manuscript_char_cap"),
+        is_repo && repo_cfg.manuscript_char_cap.is_some(),
+        "Seam Audit char cap",
+        Some(
+            "Whole-manuscript body char cap for blind Seam Audit runs. Use <code>0</code> for unlimited or enter a custom count (e.g. <code>1.5M</code>). Overridden by <code>AUTOCRANK_MANUSCRIPT_CHAR_CAP</code>.",
+        ),
+        &cap_ctrl,
+        "manuscript seam audit char cap limit budget oversized unlimited context window tokens",
+        "",
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "renders Drivers & Sync defaults, unattended permissions, sync interval, and driver CRUD"
@@ -739,6 +788,7 @@ pub(super) fn render_drivers_sync_panel(
         "default blind referee effort low medium high max reasoning",
         "",
     );
+    let r_cap = render_seam_cap_row(ws, active_cfg, repo_cfg, inherited_for_repo, is_repo);
     let r_unatt = render_inline_row(
         Some("allow_unattended_workers"),
         is_repo && repo_cfg.allow_unattended_workers.is_some(),
@@ -777,6 +827,7 @@ pub(super) fn render_drivers_sync_panel(
     {r_ref}
     {r_dev_eff}
     {r_ref_eff}
+    {r_cap}
     {r_unatt}
     {r_sync}
   </div>

@@ -65,7 +65,46 @@ pub fn repo_override_keys(cfg: &LocalSettingsFile) -> Vec<&'static str> {
     if cfg.allow_unattended_workers.is_some() {
         out.push("allow_unattended_workers");
     }
+    if cfg.manuscript_char_cap.is_some() {
+        out.push("manuscript_char_cap");
+    }
     out
+}
+
+pub(super) fn render_char_cap_ctrl(
+    form_attr: Option<&str>,
+    cur: Option<usize>,
+    inherit_label: &str,
+    placeholder: &str,
+) -> String {
+    let fa = form_attr
+        .map(|id| format!(r#" form="{id}""#))
+        .unwrap_or_default();
+    let cur_str = cur.map(|n| n.to_string()).unwrap_or_default();
+    let btn = |val: &str, lbl: &str, active: bool| -> String {
+        let cls = if active {
+            "settings-seg-btn active"
+        } else {
+            "settings-seg-btn"
+        };
+        format!(
+            r#"<button type="button" class="{cls}" data-cap-preset="{val}">{}</button>"#,
+            escape_html(lbl)
+        )
+    };
+    let btns = format!(
+        "{}{}{}{}{}",
+        btn("", inherit_label, cur.is_none()),
+        btn("700000", "700k", cur == Some(700_000)),
+        btn("1500000", "1.5M", cur == Some(1_500_000)),
+        btn("4000000", "4M", cur == Some(4_000_000)),
+        btn("0", "Unlimited", cur == Some(0)),
+    );
+    format!(
+        r#"<div class="settings-cap-ctrl" data-cap-ctrl="1"><div class="settings-seg-bar" role="group" aria-label="Seam Audit char cap presets">{btns}</div><input type="text" inputmode="numeric" class="settings-cap-input mono" name="manuscript_char_cap"{fa} value="{cur_val}" placeholder="{ph}" aria-label="Seam Audit character cap (0 for unlimited)" data-cap-input="1" /></div>"#,
+        cur_val = escape_html(&cur_str),
+        ph = escape_html(placeholder),
+    )
 }
 
 pub(super) fn fmt_interval(secs: u64) -> String {

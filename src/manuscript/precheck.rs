@@ -1,5 +1,7 @@
 use super::citations::check_citations_and_sources;
-use super::{ManuscriptPrecheckFinding, ManuscriptPrecheckReport, manuscript_char_budget};
+use super::{
+    ManuscriptPrecheckFinding, ManuscriptPrecheckReport, manuscript_char_budget_for_workspace,
+};
 use crate::library::detect_llm_chat_artifact_line;
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
@@ -290,7 +292,7 @@ pub fn run_manuscript_prechecks_with_slot_evals(
     slot_evals: Option<&BTreeMap<String, super::slot_audit::SlotAuditEval>>,
 ) -> ManuscriptPrecheckReport {
     let is_typst = rel_path.to_ascii_lowercase().ends_with(".typ");
-    let budget = manuscript_char_budget();
+    let budget = manuscript_char_budget_for_workspace(ws);
     let (body, body_start_line) = if is_typst {
         (raw, 1)
     } else {
@@ -309,14 +311,6 @@ pub fn run_manuscript_prechecks_with_slot_evals(
         report.blockers.push(ManuscriptPrecheckFinding {
             code: "empty_manuscript".into(),
             message: format!("Manuscript body is too short ({non_ws} non-whitespace chars)."),
-        });
-    }
-    if body_chars > budget {
-        report.blockers.push(ManuscriptPrecheckFinding {
-            code: "oversized_manuscript".into(),
-            message: format!(
-                "Manuscript body is {body_chars} chars, exceeding the {budget}-char whole-doc budget. Split into self-contained parts instead of silently truncating."
-            ),
         });
     }
 

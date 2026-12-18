@@ -281,6 +281,8 @@ pub struct SaveLocalSettingsForm {
     pub board_preview_default_open: String,
     #[serde(default)]
     pub allow_unattended_workers: String,
+    #[serde(default)]
+    pub manuscript_char_cap: String,
 }
 
 fn parse_palette(
@@ -377,6 +379,9 @@ fn parse_local_settings_form(form: &SaveLocalSettingsForm) -> Result<LocalSettin
         board_group_sources: parse_tristate_bool(&form.board_group_sources),
         board_preview_default_open: parse_tristate_bool(&form.board_preview_default_open),
         allow_unattended_workers: parse_tristate_bool(&form.allow_unattended_workers),
+        manuscript_char_cap: crate::settings::parse_manuscript_char_cap_input(
+            &form.manuscript_char_cap,
+        )?,
     })
 }
 
@@ -683,6 +688,8 @@ pub struct SaveWorkspaceSettingsForm {
     pub default_referee_effort: String,
     #[serde(default)]
     pub pdf_compiler: String,
+    #[serde(default)]
+    pub manuscript_char_cap: String,
 }
 
 pub async fn save_workspace_settings_handler(
@@ -716,6 +723,12 @@ pub async fn save_workspace_settings_handler(
         }
     };
 
+    let manuscript_char_cap =
+        match crate::settings::parse_manuscript_char_cap_input(&form.manuscript_char_cap) {
+            Ok(v) => v,
+            Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+        };
+
     let mut cfg = ws.config.clone();
     cfg.name = name.to_string();
     cfg.description = form.description.trim().to_string();
@@ -725,6 +738,7 @@ pub async fn save_workspace_settings_handler(
     cfg.default_dev_effort = EffortLevel::parse(&form.default_dev_effort);
     cfg.default_referee_effort = EffortLevel::parse(&form.default_referee_effort);
     cfg.pdf_compiler = pdf_compiler;
+    cfg.manuscript_char_cap = manuscript_char_cap;
 
     match save_project_config(&state.root, &cfg) {
         Ok(()) => {

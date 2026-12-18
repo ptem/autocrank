@@ -89,7 +89,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_MANUSCRIPT_CHAR_CAP: usize = 700_000;
+pub const DEFAULT_MANUSCRIPT_CHAR_CAP: usize = 700_000;
 
 /// System prompt for standalone blind manuscript audits (replaces `REFEREE_SYSTEM_PROMPT`
 /// so manuscript reviewers emit `autocrank-manuscript-verdict`, never card `autocrank-verdict`).
@@ -124,12 +124,37 @@ pub struct ManuscriptPrecheckReport {
     pub blockers: Vec<ManuscriptPrecheckFinding>,
     pub warnings: Vec<ManuscriptPrecheckFinding>,
     pub body_chars: usize,
-    pub char_budget: usize,
+    /// Configured whole-manuscript Seam Audit character cap (`None` = unlimited).
+    pub char_budget: Option<usize>,
 }
 
 impl ManuscriptPrecheckReport {
     pub fn has_blockers(&self) -> bool {
         !self.blockers.is_empty()
+    }
+
+    pub fn is_over_seam_budget(&self) -> bool {
+        self.char_budget.is_some_and(|cap| self.body_chars > cap)
+    }
+
+    pub fn seam_budget_blocker(&self) -> Option<ManuscriptPrecheckFinding> {
+        let cap = self.char_budget?;
+        (self.body_chars > cap).then(|| ManuscriptPrecheckFinding {
+            code: "oversized_manuscript".into(),
+            message: format!(
+                "Manuscript body is {} chars, exceeding the {}-char whole-manuscript Seam Audit cap. Raise or disable it (0 = unlimited) in Settings -> Drivers & Sync, project.toml, or AUTOCRANK_MANUSCRIPT_CHAR_CAP, or split into smaller parts.",
+                crate::settings::format_int_commas(self.body_chars),
+                crate::settings::format_int_commas(cap),
+            ),
+        })
+    }
+
+    pub fn seam_audit_blockers(&self) -> Vec<ManuscriptPrecheckFinding> {
+        let mut out = self.blockers.clone();
+        if let Some(b) = self.seam_budget_blocker() {
+            out.push(b);
+        }
+        out
     }
 }
 
@@ -158,12 +183,19 @@ pub struct ParsedManuscriptVerdict {
     pub demoted_reason: Option<String>,
 }
 
-pub fn manuscript_char_budget() -> usize {
-    std::env::var("AUTOCRANK_MANUSCRIPT_CHAR_CAP")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_MANUSCRIPT_CHAR_CAP)
+/// Resolve the whole-manuscript Seam Audit character cap (`None` = unlimited).
+/// Precedence: `AUTOCRANK_MANUSCRIPT_CHAR_CAP` env > `.autocrank/local.toml` >
+/// `~/.config/autocrank/settings.toml` > `project.toml` > `DEFAULT_MANUSCRIPT_CHAR_CAP` (700k).
+pub fn manuscript_char_budget_for_workspace(ws: Option<&Workspace>) -> Option<usize> {
+    if let Ok(raw) = std::env::var("AUTOCRANK_MANUSCRIPT_CHAR_CAP")
+        && let Ok(Some(n)) = crate::settings::parse_manuscript_char_cap_input(&raw)
+    {
+        return (n > 0).then_some(n);
+    }
+    if let Some(ws) = ws {
+        return crate::settings::load_effective_settings(ws).manuscript_char_cap;
+    }
+    Some(DEFAULT_MANUSCRIPT_CHAR_CAP)
 }
 
 /// Build the standalone whole-manuscript seam verification prompt.
@@ -508,9 +540,9 @@ pub async fn verify_manuscript_with_options(
         ms_slot_evals.as_ref(),
     );
 
-    if !skip_prechecks && pre.has_blockers() {
-        let must_fix: Vec<String> = pre
-            .blockers
+    let verify_blockers = pre.seam_audit_blockers();
+    if !skip_prechecks && !verify_blockers.is_empty() {
+        let must_fix: Vec<String> = verify_blockers
             .iter()
             .map(|b| format!("[{}] {}", b.code, b.message))
             .collect();
@@ -1580,5 +1612,86 @@ Transcript written on paper.log.\n";
         let tsum = summarize_compiler_failure(typst_err, true, Some(1));
         assert_eq!(tsum.error_line, Some(14));
         assert!(tsum.headline.contains("Typst compile error at line 14"));
+    }
+
+    #[tokio::test]
+    async fn oversized_manuscript_is_seam_audit_gate_and_honors_configured_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "cap-demo",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+
+        // Set a small cap in project.toml so the test manuscript exceeds it cheaply.
+        let mut ws = Workspace::load(root).unwrap();
+        ws.config.manuscript_char_cap = Some(150);
+        crate::settings::save_project_config(root, &ws.config).unwrap();
+
+        let note_rel = "notes/long.tex";
+        let note_tex = format!(
+            "\\documentclass{{article}}\n\\begin{{document}}\n{}\n\\end{{document}}\n",
+            "Let $G$ be a finite group and $H \\le G$ a normal subgroup. ".repeat(6)
+        );
+        fs::write(root.join("threads/t1").join(note_rel), &note_tex).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let td = ws.threads.get("t1").unwrap();
+        let pre = run_manuscript_prechecks_for_path(&note_tex, note_rel, Some(&ws), Some(td));
+        // Offline prechecks stay clean; oversized_manuscript is a Seam Audit gate specifically.
+        assert!(
+            !pre.has_blockers(),
+            "oversized manuscript must not be an offline precheck blocker: {:?}",
+            pre.blockers
+        );
+        assert_eq!(pre.char_budget, Some(150));
+        assert!(pre.is_over_seam_budget());
+        let sb = pre.seam_budget_blocker().expect("seam budget gate active");
+        assert_eq!(sb.code, "oversized_manuscript");
+
+        // Seam Audit verify blocks deterministically before invoking any LLM driver.
+        let (_, rec, inv) = verify_manuscript_with_options(
+            &ws,
+            "t1",
+            note_rel,
+            VerifyManuscriptOptions {
+                driver_name: "nonexistent-driver",
+                model_override: None,
+                effort: EffortLevel::Low,
+                skip_prechecks: false,
+                evidence_lock: None,
+                log_tx: None,
+                cancel_rx: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inv.is_none());
+        assert_eq!(rec.reviewer, "precheck:manuscript");
+        assert!(
+            rec.must_fix
+                .iter()
+                .any(|m| m.contains("[oversized_manuscript]")),
+            "seam audit receipt should record oversized_manuscript: {:?}",
+            rec.must_fix
+        );
+
+        // Repo-local unlimited (`0`) overrides project.toml cap and clears the Seam Audit gate.
+        crate::settings::save_local_settings(
+            root,
+            crate::settings::SettingsScope::Repo,
+            &crate::settings::LocalSettingsFile {
+                manuscript_char_cap: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pre_unlim = run_manuscript_prechecks_for_path(&note_tex, note_rel, Some(&ws), Some(td));
+        assert_eq!(pre_unlim.char_budget, None);
+        assert!(!pre_unlim.is_over_seam_budget());
+        assert!(pre_unlim.seam_budget_blocker().is_none());
     }
 }

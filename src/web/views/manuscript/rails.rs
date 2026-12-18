@@ -507,6 +507,7 @@ pub(super) fn render_right_rail_inner(
     // 2. Seam audit tab body.
     let (seam_tone, seam_html) = render_right_rail_seam_pane(
         insp,
+        pre,
         &slug_esc,
         &csrf_esc,
         &RightRailCtx {
@@ -531,7 +532,7 @@ pub(super) fn render_right_rail_inner(
     } else {
         String::new()
     };
-    let seam_dot = if !pre.blockers.is_empty() || seam_tone == "err" {
+    let seam_dot = if !pre.blockers.is_empty() || pre.is_over_seam_budget() || seam_tone == "err" {
         r#" <span class="ms-dot err"></span>"#
     } else {
         ""
@@ -561,6 +562,7 @@ pub(super) fn render_right_rail_inner(
 
 fn render_right_rail_seam_pane(
     insp: &ManuscriptInspection,
+    pre: &ManuscriptPrecheckReport,
     slug_esc: &str,
     csrf_esc: &str,
     ctx: &RightRailCtx<'_>,
@@ -578,6 +580,35 @@ fn render_right_rail_seam_pane(
     let mut seam_html = format!(
         r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Blind standalone referee</span><span class="ms-st {seam_tone}">{seam_label}</span></div><p class="small muted">Reads compiled source with zero card-side context and stripped marker comments to catch dropped hypotheses and notation drift.</p>"#
     );
+    let adjust_cap_btn = if !ro && !ctx.mode.is_static_export() {
+        r#"<a href="/settings?section=drivers" class="btn ms-xs ghost" data-settings-open="drivers">Adjust cap</a>"#
+    } else {
+        ""
+    };
+    if let Some(sb) = pre.seam_budget_blocker() {
+        seam_html.push_str(&format!(
+            r#"<div class="ms-gate-row is-err"><div class="ms-gate-top"><span class="t-err fw-500">SEAM GATE &middot; {}</span>{adjust_cap_btn}</div><div class="muted ms-gate-sub">{}</div></div>"#,
+            escape_html(&sb.code),
+            escape_html(&sb.message),
+        ));
+    } else {
+        let size_str = crate::settings::format_int_commas(pre.body_chars);
+        let budget_text = match pre.char_budget {
+            Some(cap) => format!(
+                "{size_str} / {} chars",
+                crate::settings::format_int_commas(cap)
+            ),
+            None => format!("{size_str} chars &middot; unlimited"),
+        };
+        let cap_link = if !ro && !ctx.mode.is_static_export() {
+            r#"<a href="/settings?section=drivers" class="small muted" data-settings-open="drivers">Cap settings</a>"#
+        } else {
+            ""
+        };
+        seam_html.push_str(&format!(
+            r#"<div class="ms-gate-top small muted"><span>Size: <span class="mono">{budget_text}</span></span>{cap_link}</div>"#
+        ));
+    }
     if !ro {
         let mut drv_list: Vec<(&str, &crate::drivers::DriverConfig)> = ctx
             .drivers
@@ -605,6 +636,11 @@ fn render_right_rail_seam_pane(
                     v = lvl.as_str()
                 ));
             }
+            let run_disabled = if pre.is_over_seam_budget() {
+                r#" disabled title="Manuscript exceeds configured Seam Audit char cap; adjust cap in Settings -> Drivers & Sync""#
+            } else {
+                ""
+            };
             seam_html.push_str(&format!(
                 r##"<form method="post" action="/manuscript/{slug_esc}/verify" class="form-stack" data-ms-seam-form="1" data-no-dirty="1">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
@@ -619,7 +655,7 @@ fn render_right_rail_seam_pane(
       <select name="effort">{effort_opts}</select>
     </label>
   </div>
-  <button type="submit" class="btn">Run seam audit</button>
+  <button type="submit" class="btn"{run_disabled}>Run seam audit</button>
 </form>"##
             ));
         } else {

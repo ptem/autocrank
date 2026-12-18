@@ -69,6 +69,9 @@ pub struct ProjectConfig {
     /// Optional project-wide paper formatting defaults (overrides user global defaults, overridden by paper.toml).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manuscript_format: Option<crate::manuscript::ManuscriptFormatConfig>,
+    /// Optional whole-manuscript Seam Audit char cap (`0` = unlimited; default 700,000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscript_char_cap: Option<usize>,
 }
 
 impl Default for ProjectConfig {
@@ -89,6 +92,7 @@ impl Default for ProjectConfig {
             default_referee_effort: None,
             theme: None,
             manuscript_format: None,
+            manuscript_char_cap: None,
         }
     }
 }
@@ -1971,32 +1975,27 @@ impl DerivedClaimState {
             .any(|t| t.category == TaintCategory::HumanSignoff)
     }
 
-    pub fn direct_human_signoff_count(&self) -> usize {
+    fn taint_count(&self, category: TaintCategory, direct: bool) -> usize {
         self.taint_entries
             .iter()
-            .filter(|t| t.category == TaintCategory::HumanSignoff && t.direct)
+            .filter(|t| t.category == category && t.direct == direct)
             .count()
+    }
+
+    pub fn direct_human_signoff_count(&self) -> usize {
+        self.taint_count(TaintCategory::HumanSignoff, true)
     }
 
     pub fn inherited_human_signoff_count(&self) -> usize {
-        self.taint_entries
-            .iter()
-            .filter(|t| t.category == TaintCategory::HumanSignoff && !t.direct)
-            .count()
+        self.taint_count(TaintCategory::HumanSignoff, false)
     }
 
     pub fn direct_caveat_count(&self) -> usize {
-        self.taint_entries
-            .iter()
-            .filter(|t| t.category == TaintCategory::Caveat && t.direct)
-            .count()
+        self.taint_count(TaintCategory::Caveat, true)
     }
 
     pub fn inherited_caveat_count(&self) -> usize {
-        self.taint_entries
-            .iter()
-            .filter(|t| t.category == TaintCategory::Caveat && !t.direct)
-            .count()
+        self.taint_count(TaintCategory::Caveat, false)
     }
 }
 
