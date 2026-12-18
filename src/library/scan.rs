@@ -1,7 +1,7 @@
 use super::pdf_scan::{analyze_pdftohtml_xml_into, run_pdftohtml_xml, scan_pdf_raw_bytes};
 use super::{
-    MAX_TRANSCRIPT_BYTES, load_library_index_strict, resolve_local_pdf_blob,
-    safe_join_strict_child, save_library_index, validate_library_subpath, validate_library_tex_dir,
+    MAX_TRANSCRIPT_BYTES, mutate_library_index, resolve_local_pdf_blob, safe_join_strict_child,
+    validate_library_subpath, validate_library_tex_dir,
 };
 use crate::model::LibrarySource;
 use crate::workspace::{is_valid_slug, slugify};
@@ -566,29 +566,30 @@ pub async fn scan_source_artifacts(
         analyze_pdftohtml_xml_into(&vis_xml, hid_xml.as_deref(), &mut out);
     }
 
-    // 2. Unpacked arXiv `.tex` files (lexicographically sorted).
+    // 2. Unpacked arXiv `.tex` files (lexicographically sorted, strictly confined under library).
     if let Some(ref td_rel) = src.tex_dir
-        && validate_library_tex_dir(td_rel).is_ok()
+        && let Ok((tex_root_name, tex_sub)) = validate_library_tex_dir(td_rel)
+        && let Ok(td_abs) = safe_join_strict_child(&lib_dir.join(tex_root_name), &tex_sub)
+        && td_abs.is_dir()
     {
-        let td_abs = lib_dir.join(td_rel);
-        if td_abs.is_dir() {
-            scan_tex_dir_artifacts(&td_abs, &mut out);
-        }
+        scan_tex_dir_artifacts(&td_abs, &mut out);
     }
 
-    // 3. Local page-indexed text cache.
+    // 3. Local page-indexed text cache (strictly confined under library/cache).
     if let Some(ref tc_rel) = src.text_cache
-        && validate_library_subpath(tc_rel, "cache").is_ok()
-        && let Some(raw) = read_bounded_file(&lib_dir.join(tc_rel), MAX_TEXT_CACHE_SCAN_BYTES)
+        && let Ok(tc_sub) = validate_library_subpath(tc_rel, "cache")
+        && let Ok(tc_abs) = safe_join_strict_child(&lib_dir.join("cache"), &tc_sub)
+        && let Some(raw) = read_bounded_file(&tc_abs, MAX_TEXT_CACHE_SCAN_BYTES)
     {
         let text = String::from_utf8_lossy(&raw);
         scan_plain_text(&text, "PDF text cache", &mut out);
     }
 
-    // 4. Tracked Markdown/text transcript.
+    // 4. Tracked Markdown/text transcript (strictly confined under library/transcripts).
     if let Some(ref tr_rel) = src.transcript
-        && validate_library_subpath(tr_rel, "transcripts").is_ok()
-        && let Some(raw) = read_bounded_file(&lib_dir.join(tr_rel), MAX_TRANSCRIPT_BYTES)
+        && let Ok(tr_sub) = validate_library_subpath(tr_rel, "transcripts")
+        && let Ok(tr_abs) = safe_join_strict_child(&lib_dir.join("transcripts"), &tr_sub)
+        && let Some(raw) = read_bounded_file(&tr_abs, MAX_TRANSCRIPT_BYTES)
     {
         let text = String::from_utf8_lossy(&raw);
         scan_plain_text(&text, "transcript", &mut out);
@@ -655,16 +656,16 @@ pub fn clear_source_scan_flags(root: &Path, source_id: &str) -> Result<usize> {
     if !is_valid_slug(source_id) {
         bail!("invalid source id `{source_id}`");
     }
-    let mut index = load_library_index_strict(root)?;
-    let Some(src) = index.sources.get_mut(source_id) else {
-        bail!("unknown library source `{source_id}`");
-    };
-    let cleared = src.scan_flags.len();
-    if cleared > 0 {
-        src.scan_flags.clear();
-        save_library_index(root, &index)?;
-    }
-    Ok(cleared)
+    mutate_library_index(root, |index| {
+        let Some(src) = index.sources.get_mut(source_id) else {
+            bail!("unknown library source `{source_id}`");
+        };
+        let cleared = src.scan_flags.len();
+        if cleared > 0 {
+            src.scan_flags.clear();
+        }
+        Ok(cleared)
+    })
 }
 
 #[cfg(test)]

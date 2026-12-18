@@ -1,14 +1,22 @@
 mod erratum;
+mod hydrate;
 mod ingest;
+mod lock;
+mod ops;
 mod pdf_scan;
 mod scan;
 mod search;
+mod tex;
 
 pub use erratum::set_excerpt_erratum;
 pub(crate) use erratum::{excerpt_prompt_flag_suffix, format_erratum_taint_message};
+pub use hydrate::*;
 pub use ingest::*;
+pub use lock::*;
+pub use ops::*;
 pub use scan::*;
 pub use search::*;
+use tex::*;
 
 use crate::merkle::{canonicalize_text, sha256_bytes};
 use crate::model::*;
@@ -548,19 +556,32 @@ pub fn load_library(root: &Path) -> LibraryData {
     }
 
     let ev_ex_root = root.join(".evidence").join("_excerpts");
-    if ev_ex_root.is_dir()
+    if fs::symlink_metadata(&ev_ex_root).is_ok_and(|m| m.file_type().is_dir())
         && let Ok(src_dirs) = fs::read_dir(&ev_ex_root)
     {
         for sd in src_dirs.filter_map(|e| e.ok()) {
-            if !sd.path().is_dir() {
+            let sd_path = sd.path();
+            let Ok(sd_meta) = fs::symlink_metadata(&sd_path) else {
+                continue;
+            };
+            if sd_meta.file_type().is_symlink() || !sd_meta.file_type().is_dir() {
                 continue;
             }
             let src_id = sd.file_name().to_string_lossy().to_string();
+            if !is_valid_slug(&src_id) {
+                continue;
+            }
             let mut map = BTreeMap::new();
-            if let Ok(files) = fs::read_dir(sd.path()) {
+            if let Ok(files) = fs::read_dir(&sd_path) {
                 for f in files.filter_map(|e| e.ok()) {
                     let p = f.path();
-                    if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    let Ok(f_meta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if f_meta.file_type().is_symlink()
+                        || f_meta.file_type().is_dir()
+                        || p.extension().and_then(|e| e.to_str()) != Some("json")
+                    {
                         continue;
                     }
                     let slug = p
@@ -568,6 +589,9 @@ pub fn load_library(root: &Path) -> LibraryData {
                         .and_then(|s| s.to_str())
                         .unwrap_or_default()
                         .to_string();
+                    if !is_valid_slug(&slug) {
+                        continue;
+                    }
                     match fs::read_to_string(&p)
                         .map_err(anyhow::Error::from)
                         .and_then(|raw| Ok(serde_json::from_str::<ExcerptVerifyReceipt>(&raw)?))
@@ -1096,150 +1120,6 @@ pub fn create_excerpt(
     )
 }
 
-fn canonicalize_whitespace(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Strip TeX `%` comments to end-of-line while preserving escaped `\%` and line-break `\\`.
-fn strip_tex_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for line in s.replace("\r\n", "\n").split_inclusive('\n') {
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                out.push(c);
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            } else if c == '%' {
-                if line.ends_with('\n') {
-                    out.push('\n');
-                }
-                break;
-            } else {
-                out.push(c);
-            }
-        }
-    }
-    out
-}
-
-/// Remove `\label{...}` commands (with balanced braces) so label formatting never blocks exact matching.
-fn strip_tex_labels(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if s[i..].starts_with("\\label") {
-            let after_cmd = i + 6;
-            let next_ok = bytes
-                .get(after_cmd)
-                .is_none_or(|b| !b.is_ascii_alphabetic());
-            if next_ok {
-                let mut j = after_cmd;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b'{') {
-                    let mut depth = 0usize;
-                    let mut k = j;
-                    while k < bytes.len() {
-                        if bytes[k] == b'\\' && k + 1 < bytes.len() {
-                            k += 2;
-                            continue;
-                        }
-                        if bytes[k] == b'{' {
-                            depth += 1;
-                        } else if bytes[k] == b'}' {
-                            depth -= 1;
-                            if depth == 0 {
-                                k += 1;
-                                break;
-                            }
-                        }
-                        k += 1;
-                    }
-                    if depth == 0 {
-                        i = k;
-                        continue;
-                    }
-                }
-            }
-        }
-        let Some(ch) = s[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Strip an optional leading `[title]` argument immediately after `\begin{theorem}` (balanced brackets/braces).
-fn strip_leading_opt_bracket(s: &str) -> &str {
-    let trimmed = s.trim_start();
-    if !trimmed.starts_with('[') {
-        return trimmed;
-    }
-    let bytes = trimmed.as_bytes();
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        match bytes[i] {
-            b'{' => brace_depth += 1,
-            b'}' => brace_depth = brace_depth.saturating_sub(1),
-            b'[' if brace_depth == 0 => bracket_depth += 1,
-            b']' if brace_depth == 0 => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                if bracket_depth == 0 {
-                    return &trimmed[i + 1..];
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    trimmed
-}
-
-fn read_braced_arg(s: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    let mut i = start;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'{') {
-        return None;
-    }
-    let inner_start = i + 1;
-    let mut depth = 0usize;
-    let mut k = i;
-    while k < bytes.len() {
-        if bytes[k] == b'\\' && k + 1 < bytes.len() {
-            k += 2;
-            continue;
-        }
-        if bytes[k] == b'{' {
-            depth += 1;
-        } else if bytes[k] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some((s[inner_start..k].to_string(), k + 1));
-            }
-        }
-        k += 1;
-    }
-    None
-}
-
 /// Strip `\begin{comment}...\end{comment}` and `\iffalse...\fi` blocks (tracking nested TeX
 /// conditionals conservatively) from `%`-stripped TeX source so commented-out theorems never
 /// satisfy `OpenedTexExact`.
@@ -1357,7 +1237,7 @@ fn strip_tex_comment_blocks(s: &str) -> String {
     out
 }
 
-fn collect_tex_files(dir: &Path, depth: usize, out: &mut Vec<String>) {
+pub(super) fn collect_tex_files(dir: &Path, depth: usize, out: &mut Vec<String>) {
     if depth > 6 {
         return;
     }
@@ -1385,7 +1265,9 @@ fn collect_tex_files(dir: &Path, depth: usize, out: &mut Vec<String>) {
     }
 }
 
-fn collect_theorem_env_sets(tex_files: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
+pub(super) fn collect_theorem_env_sets(
+    tex_files: &[String],
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut trusted: BTreeSet<String> = [
         "theorem",
         "theorem*",
@@ -1500,7 +1382,7 @@ fn collect_theorem_env_sets(tex_files: &[String]) -> (BTreeSet<String>, BTreeSet
     (trusted, conjectures)
 }
 
-fn extract_matching_env_blocks(
+pub(super) fn extract_matching_env_blocks(
     tex: &str,
     allowed: &BTreeSet<String>,
 ) -> Vec<(String, String, String)> {
@@ -1630,11 +1512,13 @@ pub fn excerpt_matches_source_tex(root: &Path, source_id: &str, body: &str) -> b
 /// Options for creating a new library excerpt with optional locator, body, and metadata links.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CreateExcerptOpts<'a> {
+    pub slug: Option<&'a str>,
     pub pages: Option<&'a str>,
     pub page_start: Option<u32>,
     pub locator: Option<&'a str>,
     pub initial_status: ExcerptStatus,
     pub body: Option<&'a str>,
+    pub note: Option<&'a str>,
     pub context: &'a [String],
     pub conventions: &'a [String],
 }
@@ -1670,11 +1554,13 @@ pub fn create_excerpt_with_meta(
     opts: CreateExcerptOpts<'_>,
 ) -> Result<(String, PathBuf)> {
     let CreateExcerptOpts {
+        slug: explicit_slug,
         pages,
         page_start,
         locator,
         initial_status,
         body,
+        note,
         context,
         conventions,
     } = opts;
@@ -1687,8 +1573,6 @@ pub fn create_excerpt_with_meta(
     };
     let dir = root.join("library").join("excerpts").join(source_id);
     fs::create_dir_all(&dir)?;
-    let slug = unique_slug_in(&dir, &slugify(title), ".md");
-    let path = dir.join(format!("{slug}.md"));
 
     let (text, auto_verified) = match body.map(str::trim).filter(|s| !s.is_empty()) {
         Some(b) => {
@@ -1749,8 +1633,53 @@ pub fn create_excerpt_with_meta(
             .filter(|s| !s.is_empty())
             .collect(),
     };
-    let content = crate::workspace::serialize_toml_frontmatter(&fm, &format!("\n{text}"))?;
-    crate::workspace::atomic_write_bytes(&path, content.as_bytes())?;
+    let mut rendered_body = format!("\n{text}");
+    if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty()) {
+        let bullet = if n.starts_with("- ") {
+            n.to_string()
+        } else {
+            format!("- {n}")
+        };
+        rendered_body = append_note_to_excerpt_body(&rendered_body, &bullet);
+    }
+    let content = crate::workspace::serialize_toml_frontmatter(&fm, &rendered_body)?;
+    let base_slug = match explicit_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if is_valid_slug(s) => s.to_string(),
+        Some(s) => bail!("invalid --slug `{s}` (expected lowercase letters, digits, hyphens)"),
+        None => slugify(title),
+    };
+    let mut slug = String::new();
+    let mut path = PathBuf::new();
+    for attempt in 0..1000usize {
+        let candidate = if attempt == 0 {
+            if explicit_slug.is_some() {
+                base_slug.clone()
+            } else {
+                unique_slug_in(&dir, &base_slug, ".md")
+            }
+        } else {
+            if explicit_slug.is_some() {
+                bail!("excerpt `{source_id}#{base_slug}` already exists");
+            }
+            format!("{base_slug}-{}", attempt + 1)
+        };
+        let cand_path = dir.join(format!("{candidate}.md"));
+        match crate::workspace::write_new_file_exclusive(&cand_path, content.as_bytes()) {
+            Ok(()) => {
+                slug = candidate;
+                path = cand_path;
+                break;
+            }
+            Err(_) if cand_path.exists() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if slug.is_empty() {
+        bail!(
+            "failed to allocate a unique excerpt slug in {}",
+            dir.display()
+        );
+    }
     if final_status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&text);
         let (method, signed_by) = if auto_verified {
@@ -1783,7 +1712,7 @@ fn collapse_inline_reason(raw: &str) -> String {
     out.trim().to_string()
 }
 
-fn append_note_to_excerpt_body(body: &str, bullet: &str) -> String {
+pub(super) fn append_note_to_excerpt_body(body: &str, bullet: &str) -> String {
     let norm = body.replace("\r\n", "\n");
     let mut lines: Vec<&str> = norm.lines().collect();
     let mut fence = crate::workspace::FenceState::default();
@@ -2137,63 +2066,13 @@ pub fn set_excerpt_status(
 /// Flip every unverified (`draft` / `ocr_unverified` / tampered-receipt) excerpt under `source_id`
 /// to `verified`, write content-bound `.evidence/_excerpts/` receipts, and cryptographically
 /// re-stamp any matching legacy `.evidence/` receipts without staling cones.
-/// Returns `(verified_excerpt_count, restamped_card_count)`.
-pub fn verify_all_source_excerpts(root: &Path, source_id: &str) -> Result<(usize, usize)> {
-    if !is_valid_slug(source_id) {
-        bail!("invalid source id `{source_id}`");
-    }
-    let lib = load_library(root);
-    if !lib.index.sources.contains_key(source_id) {
-        bail!("unknown library source `{source_id}`");
-    }
-    let pre_eval = crate::workspace::Workspace::load(root)
-        .ok()
-        .map(|w| crate::merkle::evaluate_workspace(&w));
-    let signer = crate::workspace::resolve_git_user_name(root);
-    let mut verified_count = 0usize;
-    if let Some(ex_map) = lib.excerpts.get(source_id) {
-        for ex_slug in ex_map.keys() {
-            if lib.is_excerpt_verified(source_id, ex_slug) {
-                continue;
-            }
-            let p = safe_join(
-                &root.join("library").join("excerpts"),
-                &format!("{source_id}/{ex_slug}.md"),
-            )?;
-            let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-            let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
-            fm.status = ExcerptStatus::Verified;
-            let updated = crate::workspace::serialize_toml_frontmatter(&fm, &body)?;
-            crate::workspace::atomic_write_bytes(&p, updated.as_bytes())?;
-            let (verbatim, _) = split_excerpt_body(&body);
-            write_excerpt_verify_receipt(
-                root,
-                source_id,
-                ex_slug,
-                &verbatim,
-                ExcerptVerifyMethod::HumanVerified,
-                signer.clone(),
-            )?;
-            verified_count += 1;
-        }
-    }
-    let mut restamped = 0usize;
-    if verified_count > 0
-        && let Some(pre) = pre_eval
-        && let Ok(ws_after) = crate::workspace::Workspace::load(root)
-    {
-        let post = crate::merkle::evaluate_workspace(&ws_after);
-        restamped = crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post)?;
-    }
-    Ok((verified_count, restamped))
-}
 #[cfg(test)]
 mod tests {
     use super::ingest::{
         extract_arxiv_citation, is_safe_public_https_url, unpack_arxiv_eprint_safe,
     };
     use super::scan::dir_has_tex_files;
-    use super::search::search_tex_dir;
+    use super::search::search_tex_dir_for_test;
     use super::*;
     use crate::identifiers::{normalize_arxiv_id, normalize_doi};
 
@@ -3927,7 +3806,7 @@ mod tests {
             collect_tex_files(&sym_dir, 0, &mut collected);
             assert!(collected.is_empty());
             let mut rep = SearchReport::default();
-            search_tex_dir(&sym_dir, "symwalk", "top_secret_marker", 10, 0, &mut rep);
+            search_tex_dir_for_test(&sym_dir, "symwalk", "top_secret_marker", 10, &mut rep);
             assert!(rep.hits.is_empty());
         }
     }
@@ -4302,5 +4181,127 @@ Trailing note after fence.
         assert_eq!(normalize_doi("10.1000/abc\\def"), None);
         assert_eq!(normalize_doi("10.123/short-prefix"), None);
         assert_eq!(normalize_doi("10.1234567890/too-long-prefix"), None);
+    }
+
+    #[test]
+    fn p0_verify_all_skips_flagged_search_uses_effective_status_and_evidence_skips_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let make_src = |cit: &str| LibrarySource {
+            citation: cit.into(),
+            provenance: SourceProvenance::LocalPdf,
+            kind: None,
+            arxiv_id: None,
+            doi: None,
+            url: None,
+            pdf_url: None,
+            identifier: None,
+            bibtex: None,
+            ref_note: String::new(),
+            pdf_blob: None,
+            tex_dir: None,
+            text_cache: None,
+            transcript: None,
+            sha256: None,
+            scan_flags: Vec::new(),
+        };
+        mutate_library_index(root, |idx| {
+            idx.sources.insert("p1".into(), make_src("Paper 1"));
+            Ok(())
+        })
+        .unwrap();
+        // Concurrent-safe mutation preserves existing entry while adding another.
+        mutate_library_index(root, |idx| {
+            idx.sources.insert("p2".into(), make_src("Paper 2"));
+            Ok(())
+        })
+        .unwrap();
+        let idx = load_library_index_strict(root).unwrap();
+        assert!(idx.sources.contains_key("p1") && idx.sources.contains_key("p2"));
+
+        // 1. Create clean, suspect, and erratum draft excerpts on p1.
+        let (clean_slug, _) = create_excerpt_with_meta(
+            root,
+            "p1",
+            "Clean lemma",
+            CreateExcerptOpts {
+                pages: Some("1"),
+                initial_status: ExcerptStatus::Draft,
+                body: Some("Clean theorem statement."),
+                ..CreateExcerptOpts::default()
+            },
+        )
+        .unwrap();
+        let (susp_slug, _) = create_excerpt_with_meta(
+            root,
+            "p1",
+            "Suspect lemma",
+            CreateExcerptOpts {
+                pages: Some("2"),
+                initial_status: ExcerptStatus::Draft,
+                body: Some("Suspect theorem statement."),
+                ..CreateExcerptOpts::default()
+            },
+        )
+        .unwrap();
+        set_excerpt_suspect_with_reason(root, "p1", &susp_slug, true, Some("bad constant"))
+            .unwrap();
+        let (err_slug, _) = create_excerpt_with_meta(
+            root,
+            "p1",
+            "Erratum lemma",
+            CreateExcerptOpts {
+                pages: Some("3"),
+                initial_status: ExcerptStatus::Draft,
+                body: Some("Erratum theorem statement."),
+                ..CreateExcerptOpts::default()
+            },
+        )
+        .unwrap();
+        set_excerpt_erratum(root, "p1", &err_slug, Some("sign typo"), None).unwrap();
+
+        // `verify_all_source_excerpts` skips suspect & erratum excerpts by default.
+        let (n_verified, _) = verify_all_source_excerpts(root, "p1").unwrap();
+        assert_eq!(n_verified, 1, "only clean draft should be verified");
+        let lib_after = load_library(root);
+        assert!(lib_after.is_excerpt_verified("p1", &clean_slug));
+        assert!(!lib_after.is_excerpt_verified("p1", &susp_slug));
+        assert!(!lib_after.is_excerpt_verified("p1", &err_slug));
+
+        // 2. Tamper with the verified excerpt body without updating its receipt; search must
+        // report `modified_after_verify`, never raw frontmatter `verified`.
+        let clean_path = root.join(format!("library/excerpts/p1/{clean_slug}.md"));
+        let tampered = fs::read_to_string(&clean_path)
+            .unwrap()
+            .replace("Clean theorem statement.", "Tampered theorem statement.");
+        fs::write(&clean_path, tampered).unwrap();
+        let report = search_library_detailed(root, "Tampered theorem", Some("p1"), 10);
+        assert_eq!(report.hits.len(), 1);
+        assert!(
+            report.hits[0].location.contains("modified_after_verify"),
+            "search hit must reflect effective status, got: {}",
+            report.hits[0].location
+        );
+
+        // 3. Symlinked receipt files under `.evidence/_excerpts/` are ignored by `load_library`.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside.json");
+            fs::write(
+                &outside,
+                r#"{"source_id":"p1","excerpt_slug":"sym","body_hash":"abc","method":"human_verified","verified_at":"2026-01-01T00:00:00Z"}"#,
+            )
+            .unwrap();
+            let sym_receipt = root.join(".evidence/_excerpts/p1/sym.json");
+            std::os::unix::fs::symlink(&outside, &sym_receipt).unwrap();
+            let loaded = load_library(root);
+            assert!(
+                !loaded
+                    .excerpt_receipts
+                    .get("p1")
+                    .is_some_and(|m| m.contains_key("sym")),
+                "symlinked receipt must not be loaded"
+            );
+        }
     }
 }

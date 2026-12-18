@@ -1,21 +1,29 @@
+mod actions;
 mod add;
+mod inspect;
 
 use crate::cli::resolve_root;
 use crate::frontier::source_citation_blast_radius;
 use crate::library::{
-    CreateExcerptOpts, EditSourceOpts, attach_local_pdf, attach_transcript,
-    check_human_excerpt_verify_gate, check_human_only_gate, clear_source_scan_flags,
-    create_excerpt_with_meta, edit_library_source, hydrate_local_pdfs_from_paths,
-    hydrate_remote_sources, load_library, render_pdf_pages, search_library_detailed,
-    set_excerpt_erratum, set_excerpt_status, set_excerpt_suspect_with_reason,
-    verify_all_source_excerpts,
+    CreateExcerptOpts, EditSourceOpts, EffectiveExcerptStatus, attach_local_pdf, attach_transcript,
+    attach_transcript_append, check_human_only_gate, clear_source_scan_flags,
+    create_excerpt_with_meta, edit_library_source, extract_tex_env_by_selector, load_library,
+    rename_source, render_pdf_pages, set_excerpt_erratum, set_excerpt_suspect_with_reason,
 };
-use crate::model::{ExcerptDoc, ExcerptStatus, LibrarySource, SourceKind};
+use crate::model::{ExcerptStatus, LibrarySource, SourceKind};
 use crate::workspace::Workspace;
+use actions::{
+    SourceFetchArgs, SourceSearchArgs, SourceVerifyArgs, run_source_fetch, run_source_search,
+    run_source_verify_excerpt,
+};
 use add::{SourceAddArgs, run_source_add};
 use anyhow::{Result, anyhow, bail};
 use clap::Subcommand;
-use std::io::{IsTerminal, Read, Write};
+use inspect::{
+    SourceEditExcerptArgs, SourceListArgs, SourceShowArgs, run_source_edit_excerpt,
+    run_source_list, run_source_merge, run_source_remove, run_source_show,
+};
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
@@ -58,12 +66,18 @@ pub(crate) enum SourceAction {
         /// Mark provenance as `unrefereed_preprint` instead of `external_ref` / `local_pdf`
         #[arg(long)]
         unrefereed: bool,
+        /// Preview target classification and deduplication without modifying library/
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Render PDF page(s) to PNG via `pdftoppm` for visual inspection of dense notation
     RenderPage {
         /// Library source slug
         source: String,
-        /// Page number or range (1-indexed, e.g. `83` or `76-84`)
+        /// Page number, range, or comma-separated list (1-indexed, e.g. `83`, `76-84`, or `1,4,12-16`)
         pages: String,
         /// Output directory (defaults to `library/cache/pages/<source>`)
         #[arg(long)]
@@ -76,6 +90,9 @@ pub(crate) enum SourceAction {
     AddExcerpt {
         source: String,
         title: String,
+        /// Optional explicit excerpt slug (defaults to slugified title)
+        #[arg(long)]
+        slug: Option<String>,
         #[arg(long)]
         pages: Option<String>,
         #[arg(long)]
@@ -85,12 +102,18 @@ pub(crate) enum SourceAction {
         locator: Option<String>,
         #[arg(long)]
         ocr: bool,
-        /// Inline excerpt statement body (mutually exclusive with --stdin)
-        #[arg(long, conflicts_with = "stdin")]
+        /// Inline excerpt statement body (mutually exclusive with --stdin and --from-tex)
+        #[arg(long, conflicts_with_all = ["stdin", "from_tex"])]
         body: Option<String>,
         /// Read excerpt statement body from stdin
-        #[arg(long)]
+        #[arg(long, conflicts_with = "from_tex")]
         stdin: bool,
+        /// Zero-copy extract body directly from an unpacked arXiv `.tex` theorem env by `\label` or 1-based index
+        #[arg(long = "from-tex")]
+        from_tex: Option<String>,
+        /// Optional initial unhashed `## Notes` entry on this excerpt
+        #[arg(long)]
+        note: Option<String>,
         /// Linked context excerpt(s) in `library/` (`<slug>` or `<other-source>#<slug>`, repeatable)
         #[arg(long = "context")]
         context: Vec<String>,
@@ -98,15 +121,36 @@ pub(crate) enum SourceAction {
         #[arg(long = "conv")]
         conventions: Vec<String>,
     },
-    /// Mark one excerpt (or `--all` draft excerpts on a source) as human-verified against the source PDF
-    VerifyExcerpt {
-        source: String,
-        #[arg(conflicts_with = "all")]
-        excerpt: Option<String>,
-        /// Verify every unverified (`draft`/`ocr_unverified`) excerpt under this source after confirmation
+    /// Edit metadata, links, notes, or verbatim statement on an existing excerpt
+    EditExcerpt(SourceEditExcerptArgs),
+    /// Inspect a library source (`<id>`) or excerpt (`<id>#<slug>`) with optional TeX envs, diff, digest, or context
+    Show(SourceShowArgs),
+    /// Remove a source (`<id>`) or single excerpt (`<id>#<slug>`), refusing live citers unless `--force`
+    Remove {
+        /// Source slug (`<id>`) or excerpt reference (`<id>#<slug>`)
+        target: String,
+        /// Preview affected references without deleting files
         #[arg(long)]
-        all: bool,
+        dry_run: bool,
+        /// Delete even when active cards or excerpts still reference this target
+        #[arg(long)]
+        force: bool,
     },
+    /// Merge duplicate source `<src>` into `<dst>`, moving excerpts/receipts and rewiring citations
+    Merge {
+        /// Duplicate source slug to absorb and remove
+        src: String,
+        /// Canonical destination source slug
+        dst: String,
+        /// Preview moved excerpts and rewritten files without mutating disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark one excerpt (or `--all` pending excerpts) as human-verified against the source PDF
+    VerifyExcerpt(SourceVerifyArgs),
     /// Flag (or --clear, human-only) a library `SRC` excerpt as suspect (pauses downstream Frontier/Swarm)
     Suspect {
         source: String,
@@ -132,23 +176,10 @@ pub(crate) enum SourceAction {
         #[arg(long)]
         clear: bool,
     },
-    /// Fast deterministic search across excerpts, arXiv .tex sources, and PDF page caches
-    Search {
-        query: String,
-        #[arg(long)]
-        source: Option<String>,
-        #[arg(long, default_value_t = 25)]
-        limit: usize,
-    },
+    /// Fast deterministic search across metadata, excerpts, arXiv .tex sources, transcripts, and PDF caches
+    Search(SourceSearchArgs),
     /// Re-fetch missing arXiv/URL sources and optionally match local PDFs by SHA-256 from `--from <dir>`
-    Fetch {
-        /// Local directory or PDF file to scan for missing local PDFs (matched by SHA-256, repeatable)
-        #[arg(long = "from")]
-        from: Vec<PathBuf>,
-        /// Symlink matched local PDFs into library/blobs/ instead of copying
-        #[arg(long)]
-        symlink: bool,
-    },
+    Fetch(SourceFetchArgs),
     /// Attach a local PDF file to an existing registered library source ID (verifies SHA-256)
     Attach {
         /// Existing source ID from `library/index.toml`
@@ -165,14 +196,20 @@ pub(crate) enum SourceAction {
         #[arg(long)]
         scanned: bool,
     },
-    /// Attach a UTF-8 Markdown or plain-text transcript (`<= 5 MB`) into tracked `library/transcripts/<id>.md`
+    /// Attach (or `--append`) a UTF-8 Markdown or plain-text transcript (`<= 5 MB`) into tracked `library/transcripts/<id>.md`
     AttachTranscript {
         /// Existing source ID from `library/index.toml`
         id: String,
         /// Path to Markdown or plain-text transcript file
         path: PathBuf,
+        /// Append onto the existing transcript instead of overwriting
+        #[arg(long)]
+        append: bool,
+        /// Optional page label (e.g. `11-15`) injected as `=== PAGE <label> ===` when appending
+        #[arg(long)]
+        pages: Option<String>,
     },
-    /// Edit bibliographic metadata on an existing library source without replacing blobs or provenance
+    /// Edit bibliographic metadata or rename an existing library source without replacing blobs or provenance
     Edit {
         /// Existing source ID from `library/index.toml`
         id: String,
@@ -194,6 +231,12 @@ pub(crate) enum SourceAction {
         /// Unhashed reference note in `library/index.toml` (empty string clears)
         #[arg(long)]
         note: Option<String>,
+        /// Rename this source slug and rewire all cards, excerpts, and receipts
+        #[arg(long)]
+        rename: Option<String>,
+        /// Preview `--rename` impact without modifying files
+        #[arg(long)]
+        dry_run: bool,
         /// Confirm changing `citation` even when citing cards already hold current receipts
         #[arg(long)]
         force: bool,
@@ -201,8 +244,8 @@ pub(crate) enum SourceAction {
         #[arg(long)]
         clear_flags: bool,
     },
-    /// List registered library sources and excerpts
-    List,
+    /// List registered library sources and excerpts (with filtering and `text` / `json` / `bibtex` formats)
+    List(SourceListArgs),
 }
 
 pub(super) fn apply_source_metadata_overrides(
@@ -268,10 +311,22 @@ fn run_source_erratum(
     superseded_by: Option<&str>,
     clear: bool,
 ) -> Result<()> {
+    let is_tty = std::io::stdin().is_terminal();
     if clear {
+        check_human_only_gate("source erratum --clear", is_tty, |k| std::env::var(k).ok())?;
         set_excerpt_erratum(root, source, excerpt, None, None)?;
         println!("Cleared erratum on excerpt `{source}#{excerpt}`");
         return Ok(());
+    }
+    let currently_suspect = load_library(root)
+        .excerpts
+        .get(source)
+        .and_then(|m| m.get(excerpt))
+        .is_some_and(|d| d.frontmatter.suspect);
+    if currently_suspect {
+        check_human_only_gate("source erratum (clears suspect)", is_tty, |k| {
+            std::env::var(k).ok()
+        })?;
     }
     set_excerpt_erratum(root, source, excerpt, note, superseded_by)?;
     let sup_suffix = superseded_by
@@ -280,98 +335,6 @@ fn run_source_erratum(
         .map(|s| format!(" (superseded by `{s}`)"))
         .unwrap_or_default();
     println!("Recorded erratum on excerpt `{source}#{excerpt}`{sup_suffix}");
-    Ok(())
-}
-
-fn run_source_verify_excerpt(
-    root: &Path,
-    source: &str,
-    excerpt: Option<String>,
-    all: bool,
-) -> Result<()> {
-    check_human_excerpt_verify_gate(std::io::stdin().is_terminal(), |k| std::env::var(k).ok())?;
-    let lib = load_library(root);
-    let verify_target = if lib
-        .index
-        .sources
-        .get(source)
-        .is_some_and(|s| s.expects_pdf_blob())
-    {
-        "source PDF"
-    } else {
-        "source"
-    };
-    if all {
-        let ex_map = lib
-            .excerpts
-            .get(source)
-            .ok_or_else(|| anyhow!("no excerpts found for source `{source}`"))?;
-        let pending: Vec<(&String, &ExcerptDoc)> = ex_map
-            .iter()
-            .filter(|(slug, _)| !lib.is_excerpt_verified(source, slug))
-            .collect();
-        if pending.is_empty() {
-            println!("All excerpts on `{source}` are already verified.");
-        } else {
-            println!("Unverified excerpts on `{source}` ({}):", pending.len());
-            for (slug, d) in &pending {
-                println!(
-                    "  - `{source}#{slug}` [{}] — {} ({})",
-                    d.frontmatter.status.label(),
-                    d.frontmatter.title,
-                    d.frontmatter
-                        .display_locator()
-                        .unwrap_or_else(|| "location unspecified".to_string())
-                );
-            }
-            print!(
-                "Confirm you visually checked these {} excerpt(s) against the {verify_target} [y/N]: ",
-                pending.len()
-            );
-            std::io::stdout().flush()?;
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
-            let ans = answer.trim().to_ascii_lowercase();
-            if !matches!(ans.as_str(), "y" | "yes" | "verify") {
-                bail!("Aborted: no excerpts on `{source}` were marked verified.");
-            }
-            let (n_ex, n_restamp) = verify_all_source_excerpts(root, source)?;
-            println!(
-                "Verified {n_ex} excerpt(s) on `{source}` (re-stamped {n_restamp} legacy card receipt(s), zero staling)."
-            );
-        }
-    } else {
-        let excerpt = excerpt.ok_or_else(|| {
-            anyhow!(
-                "provide an `<EXCERPT>` slug or pass `--all` to verify all draft excerpts on `{source}`"
-            )
-        })?;
-        let ex = lib
-            .excerpts
-            .get(source)
-            .and_then(|m| m.get(&excerpt))
-            .ok_or_else(|| anyhow!("unknown excerpt `{source}#{excerpt}`"))?;
-        println!(
-            "Excerpt: `{source}#{excerpt}` — {} (status: {}, {})",
-            ex.frontmatter.title,
-            ex.frontmatter.status.label(),
-            ex.frontmatter
-                .display_locator()
-                .unwrap_or_else(|| "location unspecified".to_string())
-        );
-        let preview: String = ex.body.trim().chars().take(600).collect();
-        println!("---\n{preview}\n---");
-        print!("Confirm you visually checked this excerpt against the {verify_target} [y/N]: ");
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        let ans = answer.trim().to_ascii_lowercase();
-        if !matches!(ans.as_str(), "y" | "yes" | "verify") {
-            bail!("Aborted: excerpt `{source}#{excerpt}` was NOT marked verified.");
-        }
-        set_excerpt_status(root, source, &excerpt, ExcerptStatus::Verified)?;
-        println!("Verified excerpt `{source}#{excerpt}`");
-    }
     Ok(())
 }
 
@@ -389,6 +352,8 @@ struct SourceEditArgs {
     url: Option<String>,
     identifier: Option<String>,
     note: Option<String>,
+    rename: Option<String>,
+    dry_run: bool,
     force: bool,
     clear_flags: bool,
 }
@@ -402,6 +367,8 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
         url,
         identifier,
         note,
+        rename,
+        dry_run,
         force,
         clear_flags,
     } = args;
@@ -411,9 +378,9 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
         || url.is_some()
         || identifier.is_some()
         || note.is_some();
-    if !has_meta_edits && !clear_flags {
+    if !has_meta_edits && !clear_flags && rename.is_none() {
         bail!(
-            "no metadata fields specified; pass at least one of --citation, --kind, --doi, --url, --identifier, --note, --clear-flags"
+            "no metadata fields specified; pass at least one of --citation, --kind, --doi, --url, --identifier, --note, --rename, --clear-flags"
         );
     }
     let parsed_kind = match kind.as_deref() {
@@ -443,10 +410,30 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
             }
         }
     }
+    let mut active_id = id.clone();
+    if let Some(ref new_id) = rename {
+        let summary = rename_source(root, &id, new_id, dry_run)?;
+        if dry_run {
+            println!(
+                "[dry-run] Would rename `{}` -> `{}` ({} excerpt(s), {} file(s) to rewire).",
+                summary.from, summary.to, summary.moved_excerpts, summary.rewritten_files
+            );
+            return Ok(());
+        }
+        println!(
+            "Renamed source `{}` -> `{}` ({} excerpt(s), {} receipt(s) moved, {} file(s) rewired).",
+            summary.from,
+            summary.to,
+            summary.moved_excerpts,
+            summary.moved_receipts,
+            summary.rewritten_files
+        );
+        active_id = new_id.clone();
+    }
     if has_meta_edits {
         let (updated, citation_changed) = edit_library_source(
             root,
-            &id,
+            &active_id,
             &EditSourceOpts {
                 citation: citation.as_deref(),
                 kind: parsed_kind,
@@ -457,24 +444,86 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
             },
         )?;
         println!(
-            "Updated `{id}` [{}] — {}",
+            "Updated `{active_id}` [{}] — {}",
             updated.provenance.label(),
             updated.citation
         );
         if citation_changed && let Some((direct, total)) = blast_note {
             eprintln!(
-                "[note] `citation` changed on `{id}`; {total} citing card(s) ({direct} direct) will recompute Merkle hashes."
+                "[note] `citation` changed on `{active_id}`; {total} citing card(s) ({direct} direct) will recompute Merkle hashes."
             );
         }
     }
     if clear_flags {
-        let cleared = clear_source_scan_flags(root, &id)?;
+        let cleared = clear_source_scan_flags(root, &active_id)?;
         if cleared > 0 {
-            println!("Cleared {cleared} import scan flag(s) on `{id}`.");
+            println!("Cleared {cleared} import scan flag(s) on `{active_id}`.");
         } else {
-            println!("No import scan flags to clear on `{id}`.");
+            println!("No import scan flags to clear on `{active_id}`.");
         }
     }
+    Ok(())
+}
+
+struct SourceAddExcerptArgs {
+    source: String,
+    title: String,
+    slug: Option<String>,
+    pages: Option<String>,
+    page: Option<u32>,
+    locator: Option<String>,
+    ocr: bool,
+    body: Option<String>,
+    stdin: bool,
+    from_tex: Option<String>,
+    note: Option<String>,
+    context: Vec<String>,
+    conventions: Vec<String>,
+}
+
+fn run_source_add_excerpt(root: &Path, args: SourceAddExcerptArgs) -> Result<()> {
+    let st = if args.ocr {
+        ExcerptStatus::OcrUnverified
+    } else {
+        ExcerptStatus::Draft
+    };
+    let content_body = if let Some(ref sel) = args.from_tex {
+        let env = extract_tex_env_by_selector(root, &args.source, sel)?;
+        Some(env.full_block)
+    } else if args.stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        Some(buf)
+    } else {
+        args.body
+    };
+    let (created_slug, path) = create_excerpt_with_meta(
+        root,
+        &args.source,
+        &args.title,
+        CreateExcerptOpts {
+            slug: args.slug.as_deref(),
+            pages: args.pages.as_deref(),
+            page_start: args.page,
+            locator: args.locator.as_deref(),
+            initial_status: st,
+            body: content_body.as_deref(),
+            note: args.note.as_deref(),
+            context: &args.context,
+            conventions: &args.conventions,
+        },
+    )?;
+    let lib = load_library(root);
+    let eff = lib.effective_excerpt_status(&args.source, &created_slug);
+    let tag = match eff {
+        EffectiveExcerptStatus::Verified => "verified: OpenedTexExact",
+        _ => eff.prompt_tag(),
+    };
+    println!(
+        "Created excerpt `{}#{created_slug}` [{tag}] at {}",
+        args.source,
+        path.display()
+    );
     Ok(())
 }
 
@@ -482,6 +531,7 @@ pub(crate) async fn run_source_command(
     cli_root: Option<PathBuf>,
     action: SourceAction,
 ) -> Result<()> {
+    let root = resolve_root(cli_root)?;
     match action {
         SourceAction::Add {
             targets,
@@ -497,8 +547,9 @@ pub(crate) async fn run_source_command(
             symlink,
             scanned,
             unrefereed,
+            dry_run,
+            json,
         } => {
-            let root = resolve_root(cli_root)?;
             run_source_add(
                 &root,
                 SourceAddArgs {
@@ -515,6 +566,8 @@ pub(crate) async fn run_source_command(
                     symlink,
                     scanned,
                     unrefereed,
+                    dry_run,
+                    json,
                 },
             )
             .await?;
@@ -525,7 +578,6 @@ pub(crate) async fn run_source_command(
             out,
             dpi,
         } => {
-            let root = resolve_root(cli_root)?;
             let files = render_pdf_pages(&root, &source, &pages, out.as_deref(), dpi).await?;
             if files.is_empty() {
                 println!("No pages rendered for `{source}` ({pages}).");
@@ -538,147 +590,73 @@ pub(crate) async fn run_source_command(
         SourceAction::AddExcerpt {
             source,
             title,
+            slug,
             pages,
             page,
             locator,
             ocr,
             body,
             stdin,
+            from_tex,
+            note,
             context,
             conventions,
         } => {
-            let root = resolve_root(cli_root)?;
-            let st = if ocr {
-                ExcerptStatus::OcrUnverified
-            } else {
-                ExcerptStatus::Draft
-            };
-            let content_body = if stdin {
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                Some(buf)
-            } else {
-                body
-            };
-            let (slug, path) = create_excerpt_with_meta(
+            run_source_add_excerpt(
                 &root,
-                &source,
-                &title,
-                CreateExcerptOpts {
-                    pages: pages.as_deref(),
-                    page_start: page,
-                    locator: locator.as_deref(),
-                    initial_status: st,
-                    body: content_body.as_deref(),
-                    context: &context,
-                    conventions: &conventions,
+                SourceAddExcerptArgs {
+                    source,
+                    title,
+                    slug,
+                    pages,
+                    page,
+                    locator,
+                    ocr,
+                    body,
+                    stdin,
+                    from_tex,
+                    note,
+                    context,
+                    conventions,
                 },
             )?;
-            println!("Created excerpt `{source}#{slug}` at {}", path.display());
         }
-        SourceAction::VerifyExcerpt {
-            source,
-            excerpt,
-            all,
-        } => {
-            let root = resolve_root(cli_root)?;
-            run_source_verify_excerpt(&root, &source, excerpt, all)?;
-        }
+        SourceAction::EditExcerpt(args) => run_source_edit_excerpt(&root, args)?,
+        SourceAction::Show(args) => run_source_show(&root, args)?,
+        SourceAction::Remove {
+            target,
+            dry_run,
+            force,
+        } => run_source_remove(&root, &target, force, dry_run)?,
+        SourceAction::Merge {
+            src,
+            dst,
+            dry_run,
+            json,
+        } => run_source_merge(&root, &src, &dst, dry_run, json)?,
+        SourceAction::VerifyExcerpt(args) => run_source_verify_excerpt(&root, args)?,
         SourceAction::Suspect {
             source,
             excerpt,
             clear,
             reason,
-        } => {
-            let root = resolve_root(cli_root)?;
-            run_source_suspect(&root, &source, &excerpt, clear, reason.as_deref())?;
-        }
+        } => run_source_suspect(&root, &source, &excerpt, clear, reason.as_deref())?,
         SourceAction::Erratum {
             source,
             excerpt,
             note,
             superseded_by,
             clear,
-        } => {
-            let root = resolve_root(cli_root)?;
-            run_source_erratum(
-                &root,
-                &source,
-                &excerpt,
-                note.as_deref(),
-                superseded_by.as_deref(),
-                clear,
-            )?;
-        }
-        SourceAction::Search {
-            query,
-            source,
-            limit,
-        } => {
-            let root = resolve_root(cli_root)?;
-            if let Some(ref sf) = source {
-                let lib = load_library(&root);
-                if !lib.index.sources.contains_key(sf) {
-                    bail!("unknown source `{sf}`");
-                }
-            }
-            let report = search_library_detailed(&root, &query, source.as_deref(), limit);
-            if report.total_matches == 0 {
-                println!("No matches for `{query}`.");
-            } else {
-                for h in &report.hits {
-                    println!(
-                        "[{}] {} ({})  {}",
-                        h.tier, h.source_id, h.location, h.snippet
-                    );
-                }
-                if let Some(summary) = report.format_summary() {
-                    if report.hits.len() < report.total_matches {
-                        println!("\n{summary}. Pass `--limit <N>` or `--source <id>` to see more.");
-                    } else {
-                        println!("\n{summary}.");
-                    }
-                }
-            }
-        }
-        SourceAction::Fetch { from, symlink } => {
-            let root = resolve_root(cli_root)?;
-            let mut fetched = 0usize;
-            if !from.is_empty() {
-                let matched = hydrate_local_pdfs_from_paths(&root, &from, symlink).await?;
-                for (slug, path) in matched {
-                    println!("Attached `{slug}` (SHA-256 match) <- {}", path.display());
-                    fetched += 1;
-                }
-            }
-            let rep = hydrate_remote_sources(&root).await;
-            for (slug, origin) in &rep.hydrated {
-                println!("Fetched `{slug}` ({origin})");
-                fetched += 1;
-            }
-            for w in &rep.warnings {
-                eprintln!("[warn] {w}");
-            }
-            let failed = rep.failed_count;
-            let still_missing = rep.missing_local_pdfs;
-            if !still_missing.is_empty() {
-                println!("\nMissing local-only PDF(s) (not downloadable automatically):");
-                for (slug, cit, sha) in &still_missing {
-                    let sha_short = sha.as_deref().map_or("unknown", |h| &h[..12.min(h.len())]);
-                    println!("  - `{slug}` (sha256 {sha_short}) — {cit}");
-                }
-                println!(
-                    "Run `autocrank source fetch --from <dir>` (matches by SHA-256 regardless of filename) or `autocrank source attach <id> <file.pdf>`."
-                );
-            }
-            println!(
-                "Done ({fetched} source(s) fetched/attached, {failed} download failure(s), {} local PDF(s) still missing).",
-                still_missing.len()
-            );
-            if failed > 0 {
-                bail!("{failed} source download(s) failed");
-            }
-        }
+        } => run_source_erratum(
+            &root,
+            &source,
+            &excerpt,
+            note.as_deref(),
+            superseded_by.as_deref(),
+            clear,
+        )?,
+        SourceAction::Search(args) => run_source_search(&root, args)?,
+        SourceAction::Fetch(args) => run_source_fetch(&root, args).await?,
         SourceAction::Attach {
             id,
             path,
@@ -686,7 +664,13 @@ pub(crate) async fn run_source_command(
             force,
             scanned,
         } => {
-            let root = resolve_root(cli_root)?;
+            if force {
+                check_human_only_gate(
+                    "source attach --force",
+                    std::io::stdin().is_terminal(),
+                    |k| std::env::var(k).ok(),
+                )?;
+            }
             let (updated, hash_matched) =
                 attach_local_pdf(&root, &id, &path, symlink, force, scanned).await?;
             let note = if hash_matched {
@@ -701,10 +685,19 @@ pub(crate) async fn run_source_command(
             );
             print_source_scan_warnings(&id, &updated.scan_flags);
         }
-        SourceAction::AttachTranscript { id, path } => {
-            let root = resolve_root(cli_root)?;
-            let dest = attach_transcript(&root, &id, &path)?;
-            println!("Attached transcript for `{id}` at {}", dest.display());
+        SourceAction::AttachTranscript {
+            id,
+            path,
+            append,
+            pages,
+        } => {
+            let dest = if append {
+                attach_transcript_append(&root, &id, &path, pages.as_deref())?
+            } else {
+                attach_transcript(&root, &id, &path)?
+            };
+            let verb = if append { "Appended" } else { "Attached" };
+            println!("{verb} transcript for `{id}` at {}", dest.display());
             if let Some(src) = load_library(&root).index.sources.get(&id) {
                 print_source_scan_warnings(&id, &src.scan_flags);
             }
@@ -717,6 +710,8 @@ pub(crate) async fn run_source_command(
             url,
             identifier,
             note,
+            rename,
+            dry_run,
             force,
             clear_flags,
         } => {
@@ -727,7 +722,6 @@ pub(crate) async fn run_source_command(
                     |k| std::env::var(k).ok(),
                 )?;
             }
-            let root = resolve_root(cli_root)?;
             run_source_edit(
                 &root,
                 SourceEditArgs {
@@ -738,35 +732,14 @@ pub(crate) async fn run_source_command(
                     url,
                     identifier,
                     note,
+                    rename,
+                    dry_run,
                     force,
                     clear_flags,
                 },
             )?;
         }
-        SourceAction::List => {
-            let root = resolve_root(cli_root)?;
-            let lib = load_library(&root);
-            if lib.index.sources.is_empty() {
-                println!("Library is empty. Run `autocrank source add <arxiv-id|pdf>`.");
-            } else {
-                for (slug, src) in &lib.index.sources {
-                    let ex_count = lib.excerpts.get(slug).map_or(0, |m| m.len());
-                    let flag_suffix = if src.scan_flags.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  [{} flag(s)]", src.scan_flags.len())
-                    };
-                    println!(
-                        "  {:<26} {:<20} ({} excerpt(s))  {}{}",
-                        slug,
-                        src.provenance.label(),
-                        ex_count,
-                        src.citation,
-                        flag_suffix
-                    );
-                }
-            }
-        }
+        SourceAction::List(args) => run_source_list(&root, args)?,
     }
     Ok(())
 }
@@ -850,6 +823,8 @@ mod tests {
                 url: None,
                 identifier: None,
                 note: None,
+                rename: None,
+                dry_run: false,
                 force: false,
                 clear_flags: false,
             },
@@ -872,6 +847,8 @@ mod tests {
                 url: None,
                 identifier: None,
                 note: None,
+                rename: None,
+                dry_run: false,
                 force: false,
                 clear_flags: false,
             },
@@ -890,6 +867,8 @@ mod tests {
                 url: None,
                 identifier: Some("GTM 52".into()),
                 note: Some("Standard edition".into()),
+                rename: None,
+                dry_run: false,
                 force: false,
                 clear_flags: false,
             },
@@ -958,6 +937,8 @@ mod tests {
                 url: None,
                 identifier: None,
                 note: None,
+                rename: None,
+                dry_run: false,
                 force: false,
                 clear_flags: false,
             },
@@ -976,6 +957,8 @@ mod tests {
                 url: None,
                 identifier: None,
                 note: None,
+                rename: None,
+                dry_run: false,
                 force: true,
                 clear_flags: false,
             },

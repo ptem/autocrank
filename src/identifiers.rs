@@ -122,6 +122,20 @@ pub fn normalize_arxiv_id(input: &str) -> Option<String> {
     None
 }
 
+/// Normalize an arXiv identifier to its lowercase version-stripped base ID (e.g. `2412.04241v2` -> `2412.04241`,
+/// `math/0502183v1` -> `math/0502183`), used for version-agnostic deduplication across v1/v2/DOI forms.
+pub fn normalize_arxiv_base_id(input: &str) -> Option<String> {
+    let norm = normalize_arxiv_id(input)?;
+    let lower = norm.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind('v') {
+        let tail = &lower[pos + 1..];
+        if !tail.is_empty() && tail.len() <= 3 && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(lower[..pos].to_string());
+        }
+    }
+    Some(lower)
+}
+
 /// Normalize a DOI string (`10.xxxx/...`, `doi:...`, `DOI: ...`, `https://doi.org/...`, `http(s)://dx.doi.org/...`).
 /// Rejects whitespace, control chars, `?`, `#`, `\`, and `.` / `..` path segments.
 pub fn normalize_doi(input: &str) -> Option<String> {

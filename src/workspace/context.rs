@@ -444,6 +444,8 @@ fn render_card_context(
     render_card_links_and_doubts_context(ws, ws_eval, td, cid, doc, out);
 }
 
+const MAX_QUESTIONS: usize = 40;
+
 fn append_thread_open_questions(
     ws: &Workspace,
     td: &ThreadData,
@@ -455,46 +457,38 @@ fn append_thread_open_questions(
     for v in ws.library.walk_excerpt_bfs(cited_excerpts.clone(), None) {
         cited_excerpts.insert((v.source_id, v.excerpt_slug));
     }
-
-    for n in &td.notes {
-        if n.is_manuscript() {
-            continue;
+    let mut push_q = |line: String| {
+        if seen_questions.insert(line.clone()) {
+            open_questions.push(line);
         }
+    };
+    for n in td.notes.iter().filter(|n| !n.is_manuscript()) {
         for q in extract_open_questions_from_markdown(&n.raw_text) {
-            let line = format!("- `notes/{}`: {q}", n.slug);
-            if seen_questions.insert(line.clone()) {
-                open_questions.push(line);
-            }
+            push_q(format!("- `notes/{}`: {q}", n.slug));
         }
     }
     // 3. Thread-cited excerpts (+ transitive context)
     for (sid, ex) in cited_excerpts.iter() {
         if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
             for q in extract_open_questions_from_markdown(&ex_doc.notes_section) {
-                let line = format!("- `{sid}#{ex}`: {q}");
-                if seen_questions.insert(line.clone()) {
-                    open_questions.push(line);
-                }
+                push_q(format!("- `{sid}#{ex}`: {q}"));
             }
         }
     }
     // 4. Thread-cited tracked transcripts
     for (sid, src) in &ws.library.index.sources {
-        if !thread_cited_sources.contains(sid) {
-            continue;
-        }
-        if let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src) {
+        if thread_cited_sources.contains(sid)
+            && let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src)
+        {
             for q in extract_open_questions_from_markdown(&tr_txt) {
-                let line = format!("- `transcript:{sid}`: {q}");
-                if seen_questions.insert(line.clone()) {
-                    open_questions.push(line);
-                }
+                push_q(format!("- `transcript:{sid}`: {q}"));
             }
         }
     }
-    // Surface open `[? ...]` doubts from freshly ingested excerpts and transcripts not yet cited
-    // (or audited) by any active non-DeadEnd card anywhere in the workspace (ordered AFTER thread-local
-    // questions so uncited sources cannot starve thread-local doubts past MAX_QUESTIONS).
+    if open_questions.len() >= MAX_QUESTIONS {
+        return;
+    }
+    // Surface open `[? ...]` doubts from uncited excerpts/transcripts after thread-local doubts.
     let mut workspace_cited_sources: BTreeSet<String> = BTreeSet::new();
     let mut workspace_cited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
     for otd in ws.threads.values() {
@@ -504,15 +498,14 @@ fn append_thread_open_questions(
             {
                 continue;
             }
-            for raw_src in &ocdoc.frontmatter.sources {
+            for raw_src in ocdoc
+                .frontmatter
+                .sources
+                .iter()
+                .map(String::as_str)
+                .chain(ocdoc.frontmatter.audited_excerpt.as_deref())
+            {
                 let (sid, ex_opt) = crate::library::parse_source_ref(raw_src);
-                workspace_cited_sources.insert(sid.to_string());
-                if let Some(ex) = ex_opt {
-                    workspace_cited_excerpts.insert((sid.to_string(), ex.to_string()));
-                }
-            }
-            if let Some(ae) = ocdoc.frontmatter.audited_excerpt.as_deref() {
-                let (sid, ex_opt) = crate::library::parse_source_ref(ae);
                 workspace_cited_sources.insert(sid.to_string());
                 if let Some(ex) = ex_opt {
                     workspace_cited_excerpts.insert((sid.to_string(), ex.to_string()));
@@ -526,9 +519,8 @@ fn append_thread_open_questions(
     {
         workspace_cited_excerpts.insert((v.source_id, v.excerpt_slug));
     }
-
-    // 5. Uncited workspace excerpts (Stage 1 / Lane 1 0-CLAIM adopted excerpts)
-    for (sid, ex_map) in &ws.library.excerpts {
+    // 5. Uncited workspace excerpts & 6. Uncited transcripts (short-circuit at MAX_QUESTIONS)
+    'uncited_ex: for (sid, ex_map) in &ws.library.excerpts {
         for (ex, ex_doc) in ex_map {
             let pair = (sid.clone(), ex.clone());
             if cited_excerpts.contains(&pair) || workspace_cited_excerpts.contains(&pair) {
@@ -539,19 +531,27 @@ fn append_thread_open_questions(
                 if seen_questions.insert(line.clone()) {
                     open_questions.push(line);
                 }
+                if open_questions.len() >= MAX_QUESTIONS {
+                    break 'uncited_ex;
+                }
             }
         }
     }
-    // 6. Uncited workspace transcripts
-    for (sid, src) in &ws.library.index.sources {
-        if thread_cited_sources.contains(sid) || workspace_cited_sources.contains(sid) {
-            continue;
+    'uncited_tr: for (sid, src) in &ws.library.index.sources {
+        if open_questions.len() >= MAX_QUESTIONS {
+            break;
         }
-        if let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src) {
+        if !thread_cited_sources.contains(sid)
+            && !workspace_cited_sources.contains(sid)
+            && let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src)
+        {
             for q in extract_open_questions_from_markdown(&tr_txt) {
                 let line = format!("- `transcript:{sid}`: {q}");
                 if seen_questions.insert(line.clone()) {
                     open_questions.push(line);
+                }
+                if open_questions.len() >= MAX_QUESTIONS {
+                    break 'uncited_tr;
                 }
             }
         }
@@ -659,7 +659,6 @@ fn render_thread_overview_context(
 
     if !open_questions.is_empty() {
         out.push_str("\n## Open Questions (from notes & scratch)\n");
-        const MAX_QUESTIONS: usize = 40;
         for q in open_questions.iter().take(MAX_QUESTIONS) {
             out.push_str(&format!("{q}\n"));
         }

@@ -33,10 +33,10 @@ pub fn merge_excerpt_receipt_3way(
         };
     }
     let (Some(o), Some(t)) = (ours, theirs) else {
-        return match ours.or(theirs) {
-            Some(v) => MergeOutcome::Clean(v.clone()),
-            None => MergeOutcome::Deleted,
-        };
+        // Delete vs modify (base was Some, one side deleted, the other modified):
+        // stay epistemically conservative and strictly commutative by never resurrecting
+        // a deleted/revoked verification receipt.
+        return MergeOutcome::Deleted;
     };
     let empty_extra = BTreeMap::new();
     let b_extra = base.map(|x| &x.extra).unwrap_or(&empty_extra);
@@ -116,6 +116,11 @@ fn cmp_fidelity_records(a: &SlotFidelityRecord, b: &SlotFidelityRecord) -> std::
                     b.notes.as_str(),
                 ))
         })
+        .then_with(|| {
+            serde_json::to_string(&a.extra)
+                .unwrap_or_default()
+                .cmp(&serde_json::to_string(&b.extra).unwrap_or_default())
+        })
 }
 
 fn cmp_proof_records(a: &SlotProofAuditRecord, b: &SlotProofAuditRecord) -> std::cmp::Ordering {
@@ -151,6 +156,11 @@ fn cmp_proof_records(a: &SlotProofAuditRecord, b: &SlotProofAuditRecord) -> std:
                     b.summary.as_str(),
                     b.notes.as_str(),
                 ))
+        })
+        .then_with(|| {
+            serde_json::to_string(&a.extra)
+                .unwrap_or_default()
+                .cmp(&serde_json::to_string(&b.extra).unwrap_or_default())
         })
 }
 
@@ -380,10 +390,10 @@ pub fn merge_manuscript_slot_receipts_3way(
         };
     }
     let (Some(o), Some(t)) = (ours, theirs) else {
-        return match ours.or(theirs) {
-            Some(v) => MergeOutcome::Clean(v.clone()),
-            None => MergeOutcome::Deleted,
-        };
+        // Delete vs modify (base was Some, one side deleted, the other modified):
+        // stay epistemically conservative and strictly commutative by never resurrecting
+        // a deleted/revoked verification receipt.
+        return MergeOutcome::Deleted;
     };
 
     let empty_extra = BTreeMap::new();
@@ -642,5 +652,25 @@ mod tests {
             SlotFidelityVerdict::Equivalent,
             "current fingerprint wins over stale fingerprint"
         );
+    }
+
+    #[test]
+    fn excerpt_receipt_delete_vs_modify_is_conservative_and_commutative() {
+        let base = ExcerptVerifyReceipt {
+            source_id: "p1".into(),
+            excerpt_slug: "thm1".into(),
+            body_hash: "H1".into(),
+            method: ExcerptVerifyMethod::HumanVerified,
+            verified_at: chrono::DateTime::from_timestamp(100, 0).unwrap(),
+            signed_by: Some("Alice".into()),
+            extra: BTreeMap::new(),
+        };
+        let mut modified = base.clone();
+        modified.verified_at = chrono::DateTime::from_timestamp(200, 0).unwrap();
+
+        let ab = merge_excerpt_receipt_3way(Some(&base), None, Some(&modified), Some("H1"));
+        let ba = merge_excerpt_receipt_3way(Some(&base), Some(&modified), None, Some("H1"));
+        assert_eq!(ab, MergeOutcome::Deleted);
+        assert_eq!(ab, ba, "delete vs modify must remain strictly commutative");
     }
 }

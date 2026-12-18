@@ -1,0 +1,473 @@
+use super::ingest::{
+    LibraryHttpPolicy, MAX_EPRINT_FETCH_BYTES, MAX_PDF_FETCH_BYTES, attach_local_pdf,
+    build_safe_library_http_client, collect_pdf_files, is_safe_public_https_url,
+    read_bounded_bytes, remove_local_text_cache, unpack_arxiv_eprint_safe,
+};
+use super::scan::{dir_has_tex_files, scan_source_artifacts, try_extract_pdf_pages};
+use super::{
+    has_pdf_magic, load_library, resolve_local_pdf_blob, safe_join_strict_child,
+    validate_library_subpath, validate_library_tex_dir,
+};
+use crate::merkle::sha256_bytes;
+use crate::model::*;
+use crate::workspace::is_valid_slug;
+use anyhow::{Context, Result, anyhow, bail};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+/// Download missing git-ignored arXiv PDF/TeX blobs and local text cache without mutating `library/index.toml`.
+pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) -> Result<()> {
+    if !is_valid_slug(slug) {
+        bail!("invalid source id `{slug}`");
+    }
+    let Some(ref arxiv_id) = src.arxiv_id else {
+        bail!("source `{slug}` has no arxiv_id");
+    };
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let client = build_safe_library_http_client(LibraryHttpPolicy::Arxiv, 60)?;
+
+    let pdf_rel = src
+        .pdf_blob
+        .clone()
+        .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
+    let pdf_sub = validate_library_subpath(&pdf_rel, "blobs")?;
+    let pdf_path = safe_join_strict_child(&blobs_dir, &pdf_sub)?;
+    let mut has_pdf = pdf_path.is_file();
+    if !has_pdf {
+        let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
+        if let Ok(resp) = client.get(&pdf_url).send().await
+            && resp.status().is_success()
+        {
+            let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "arXiv PDF").await?;
+            if bytes.starts_with(b"%PDF") {
+                crate::workspace::atomic_write_bytes(&pdf_path, &bytes)?;
+                has_pdf = true;
+            }
+        }
+    }
+
+    let tex_rel = src
+        .tex_dir
+        .clone()
+        .unwrap_or_else(|| format!("blobs/{slug}-src"));
+    let (tex_root_name, tex_sub) = validate_library_tex_dir(&tex_rel)?;
+    let tex_root_dir = lib_dir.join(tex_root_name);
+    fs::create_dir_all(&tex_root_dir)?;
+    let tex_dir = safe_join_strict_child(&tex_root_dir, &tex_sub)?;
+    let mut has_tex = tex_dir.is_dir() && dir_has_tex_files(&tex_dir);
+    if !has_tex && src.tex_dir.is_some() {
+        let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
+        if let Ok(resp) = client.get(&eprint_url).send().await
+            && resp.status().is_success()
+        {
+            let bytes = read_bounded_bytes(resp, MAX_EPRINT_FETCH_BYTES, "arXiv e-print").await?;
+            has_tex = unpack_arxiv_eprint_safe(&bytes, &tex_dir).await?;
+        }
+    }
+
+    if !has_pdf && !has_tex {
+        bail!("failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable)");
+    }
+    if has_pdf && !has_tex {
+        if src.provenance == SourceProvenance::ScannedPdf {
+            remove_local_text_cache(&lib_dir, slug);
+        } else {
+            let _ = try_extract_pdf_pages(&lib_dir, slug, &pdf_path).await;
+        }
+    }
+    let flags = scan_source_artifacts(root, slug, src, None).await;
+    for f in flags {
+        if !src.scan_flags.contains(&f) {
+            eprintln!("warning: hydrated `{slug}` triggered scan flag: {f}");
+        }
+    }
+    Ok(())
+}
+
+/// Download a missing git-ignored URL PDF blob and build local text cache without mutating `library/index.toml`.
+/// Returns `Ok(Some(warning))` if the downloaded PDF's SHA-256 differs from the recorded hash.
+pub async fn hydrate_url_pdf(
+    root: &Path,
+    slug: &str,
+    src: &LibrarySource,
+) -> Result<Option<String>> {
+    if !is_valid_slug(slug) {
+        bail!("invalid source id `{slug}`");
+    }
+    let Some(url) = src.downloadable_pdf_url() else {
+        bail!("source `{slug}` has no downloadable PDF URL");
+    };
+    let trimmed = url.trim();
+    let parsed_url = url::Url::parse(trimmed).with_context(|| {
+        format!("expected a valid https:// PDF URL for `{slug}`, got `{trimmed}`")
+    })?;
+    if !is_safe_public_https_url(&parsed_url) {
+        bail!(
+            "refusing to hydrate non-HTTPS or private/loopback PDF URL for `{slug}`: `{trimmed}`"
+        );
+    }
+
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let pdf_rel = src
+        .effective_pdf_blob(slug)
+        .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
+    let pdf_sub = validate_library_subpath(&pdf_rel, "blobs")?;
+    let dest = safe_join_strict_child(&blobs_dir, &pdf_sub)?;
+
+    let client = build_safe_library_http_client(LibraryHttpPolicy::PublicHttps, 60)?;
+    let resp = client
+        .get(parsed_url)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch `{trimmed}`"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HTTP {status} fetching `{trimmed}`");
+    }
+    let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "PDF hydration download").await?;
+    if !has_pdf_magic(&bytes) {
+        bail!("URL `{trimmed}` did not return a PDF payload (missing `%PDF-` header)");
+    }
+
+    crate::workspace::atomic_write_bytes(&dest, &bytes)?;
+    if src.provenance == SourceProvenance::ScannedPdf {
+        remove_local_text_cache(&lib_dir, slug);
+    } else {
+        let _ = try_extract_pdf_pages(&lib_dir, slug, &dest).await;
+    }
+
+    let flags = scan_source_artifacts(root, slug, src, Some(&bytes)).await;
+    for f in flags {
+        if !src.scan_flags.contains(&f) {
+            eprintln!("warning: hydrated `{slug}` triggered scan flag: {f}");
+        }
+    }
+
+    let actual_sha = sha256_bytes(&bytes);
+    let warn = match src.sha256.as_deref() {
+        Some(expected) if expected != actual_sha => Some(format!(
+            "downloaded `{slug}` differs from recorded sha256 {} (got {})",
+            &expected[..12.min(expected.len())],
+            &actual_sha[..12.min(actual_sha.len())]
+        )),
+        _ => None,
+    };
+    Ok(warn)
+}
+
+/// Scan local directories/files and attach any missing library PDFs whose SHA-256 matches `library/index.toml`.
+pub async fn hydrate_local_pdfs_from_paths(
+    root: &Path,
+    search_paths: &[PathBuf],
+    use_symlink: bool,
+) -> Result<Vec<(String, PathBuf)>> {
+    let candidates = collect_pdf_files(search_paths);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_sha: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for p in candidates {
+        if let Ok(bytes) = fs::read(&p) {
+            by_sha.entry(sha256_bytes(&bytes)).or_insert(p);
+        }
+    }
+
+    let lib = load_library(root);
+    let mut hydrated = Vec::new();
+    for (slug, src) in &lib.index.sources {
+        let missing = src.expects_pdf_blob() && resolve_local_pdf_blob(root, slug, src).is_err();
+        if !missing {
+            continue;
+        }
+        if let Some(ref want_sha) = src.sha256
+            && let Some(found_path) = by_sha.get(want_sha)
+        {
+            let keep_scanned = src.provenance == SourceProvenance::ScannedPdf;
+            attach_local_pdf(root, slug, found_path, use_symlink, false, keep_scanned).await?;
+            hydrated.push((slug.clone(), found_path.clone()));
+        }
+    }
+    Ok(hydrated)
+}
+
+/// Summary of hydrating missing remote (arXiv / URL PDF) sources and cataloging still-missing
+/// local-only PDFs across `library/index.toml`.
+#[derive(Debug, Default, Clone)]
+pub struct HydrateRemoteReport {
+    /// `(slug, origin_label)` pairs hydrated successfully (e.g. `arXiv:2412.04241` or PDF URL).
+    pub hydrated: Vec<(String, String)>,
+    /// Non-fatal warnings (hash mismatches on URL PDFs and individual remote fetch errors).
+    pub warnings: Vec<String>,
+    /// Number of remote sources whose download/hydration returned an error.
+    pub failed_count: usize,
+    /// `(slug, citation, sha256)` for sources that require a local PDF with no remote origin.
+    pub missing_local_pdfs: Vec<(String, String, Option<String>)>,
+}
+
+/// Fetch any missing remote arXiv / URL PDF blobs (or missing arXiv `tex_dir` caches) across
+/// `library/index.toml` and list remaining local-only PDFs that cannot be downloaded automatically.
+pub async fn hydrate_remote_sources(root: &Path) -> HydrateRemoteReport {
+    let lib = load_library(root);
+    let mut rep = HydrateRemoteReport::default();
+    for (slug, src) in &lib.index.sources {
+        let missing_pdf =
+            src.expects_pdf_blob() && resolve_local_pdf_blob(root, slug, src).is_err();
+        let missing_tex = src
+            .tex_dir
+            .as_ref()
+            .is_some_and(|d| !root.join("library").join(d).is_dir());
+        if !missing_pdf && !missing_tex {
+            continue;
+        }
+        if let Some(ref aid) = src.arxiv_id {
+            match hydrate_arxiv_source(root, slug, src).await {
+                Ok(()) => rep.hydrated.push((slug.clone(), format!("arXiv:{aid}"))),
+                Err(e) => {
+                    rep.warnings
+                        .push(format!("could not fetch `{slug}` (arXiv:{aid}): {e}"));
+                    rep.failed_count += 1;
+                }
+            }
+        } else if let Some(url) = src.downloadable_pdf_url() {
+            match hydrate_url_pdf(root, slug, src).await {
+                Ok(warn) => {
+                    rep.hydrated.push((slug.clone(), url.to_string()));
+                    if let Some(w) = warn {
+                        rep.warnings.push(w);
+                    }
+                }
+                Err(e) => {
+                    rep.warnings
+                        .push(format!("could not fetch `{slug}` ({url}): {e}"));
+                    rep.failed_count += 1;
+                }
+            }
+        } else if missing_pdf {
+            rep.missing_local_pdfs
+                .push((slug.clone(), src.citation.clone(), src.sha256.clone()));
+        }
+    }
+    rep
+}
+
+/// Parse a 1-indexed page selector like `"83"` or `"76-84"` into `(first, last)`.
+pub fn parse_page_range(spec: &str) -> Result<(u32, u32)> {
+    let s = spec.trim();
+    if let Some((a, b)) = s.split_once('-') {
+        let start: u32 = a
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid start page in `{spec}`"))?;
+        let end: u32 = b
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid end page in `{spec}`"))?;
+        if start == 0 || end < start {
+            bail!("invalid page range `{spec}` (pages are 1-indexed and start <= end)");
+        }
+        Ok((start, end))
+    } else {
+        let p: u32 = s
+            .parse()
+            .with_context(|| format!("invalid page number `{spec}`"))?;
+        if p == 0 {
+            bail!("page numbers are 1-indexed (got 0)");
+        }
+        Ok((p, p))
+    }
+}
+
+/// Parse a comma-separated 1-indexed page selector like `"1,4,12-16"` into sorted unique page ranges.
+pub fn parse_page_spec_list(spec: &str) -> Result<Vec<(u32, u32)>> {
+    let mut ranges = Vec::new();
+    let mut total = 0u32;
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (first, last) = parse_page_range(p)?;
+        total = total.saturating_add(last.saturating_sub(first) + 1);
+        if total > 40 {
+            bail!("refusing to render {total} pages at once (max 40 per call); split the range");
+        }
+        ranges.push((first, last));
+    }
+    if ranges.is_empty() {
+        bail!("invalid empty page specification `{spec}`");
+    }
+    Ok(ranges)
+}
+
+/// Render selected PDF page(s) of a library source to PNG images using `pdftoppm`
+/// so dense LaTeX/subscripts can be inspected visually without `pdftotext` corruption.
+/// Supports single pages (`83`), ranges (`76-84`), and comma lists (`1,4,12-16`).
+pub async fn render_pdf_pages(
+    root: &Path,
+    source_id: &str,
+    page_spec: &str,
+    out_dir: Option<&Path>,
+    dpi: u32,
+) -> Result<Vec<PathBuf>> {
+    if !is_valid_slug(source_id) {
+        bail!("invalid source id `{source_id}`");
+    }
+    let ranges = parse_page_spec_list(page_spec)?;
+    let lib = load_library(root);
+    let src = lib
+        .index
+        .sources
+        .get(source_id)
+        .ok_or_else(|| anyhow!("unknown library source `{source_id}`"))?;
+    let pdf_path = resolve_local_pdf_blob(root, source_id, src)?;
+
+    let clamped_dpi = dpi.clamp(72, 400);
+    let target_dir = match out_dir {
+        Some(d) => d.to_path_buf(),
+        None => {
+            let base = root
+                .join("library")
+                .join("cache")
+                .join("pages")
+                .join(source_id);
+            if clamped_dpi == 180 {
+                base
+            } else {
+                base.join(format!("dpi-{clamped_dpi}"))
+            }
+        }
+    };
+    fs::create_dir_all(&target_dir)?;
+
+    let prefix = target_dir.join(format!("{source_id}-p"));
+    let mut wanted_pages = std::collections::BTreeSet::new();
+    for &(first, last) in &ranges {
+        for pg in first..=last {
+            wanted_pages.insert(pg);
+        }
+        let out = Command::new("pdftoppm")
+            .args([
+                "-png",
+                "-r",
+                &clamped_dpi.to_string(),
+                "-f",
+                &first.to_string(),
+                "-l",
+                &last.to_string(),
+            ])
+            .arg(&pdf_path)
+            .arg(&prefix)
+            .output()
+            .await
+            .context("failed to run `pdftoppm` (install `poppler-utils` or enter `nix develop`)")?;
+        if !out.status.success() {
+            bail!(
+                "`pdftoppm` failed (exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let prefix_name = format!("{source_id}-p-");
+    let mut rendered = Vec::new();
+    for entry in fs::read_dir(&target_dir)?.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(rest) = name.strip_prefix(&prefix_name)
+            && let Some(num_str) = rest.strip_suffix(".png")
+            && let Ok(pg) = num_str.parse::<u32>()
+            && wanted_pages.contains(&pg)
+        {
+            rendered.push((pg, p));
+        }
+    }
+    rendered.sort_by_key(|(pg, _)| *pg);
+    Ok(rendered.into_iter().map(|(_, p)| p).collect())
+}
+
+/// Filtered remote hydration (and optional artifact rescanning) for `autocrank source fetch`.
+pub async fn hydrate_remote_sources_filtered(
+    root: &Path,
+    slugs: &[String],
+    only: Option<&str>,
+    rescan: bool,
+) -> HydrateRemoteReport {
+    let lib = load_library(root);
+    let mut rep = HydrateRemoteReport::default();
+    for (slug, src) in &lib.index.sources {
+        if !slugs.is_empty() && !slugs.iter().any(|s| s == slug) {
+            continue;
+        }
+        let is_arxiv = src.arxiv_id.is_some();
+        let is_url = src.downloadable_pdf_url().is_some();
+        if let Some(filter) = only {
+            match filter {
+                "arxiv" if !is_arxiv => continue,
+                "url" if !is_url => continue,
+                _ => {}
+            }
+        }
+        let missing_pdf =
+            src.expects_pdf_blob() && resolve_local_pdf_blob(root, slug, src).is_err();
+        let missing_tex = src
+            .tex_dir
+            .as_ref()
+            .is_some_and(|d| !root.join("library").join(d).is_dir());
+        if missing_pdf || missing_tex {
+            if let Some(ref aid) = src.arxiv_id {
+                match hydrate_arxiv_source(root, slug, src).await {
+                    Ok(()) => rep.hydrated.push((slug.clone(), format!("arXiv:{aid}"))),
+                    Err(e) => {
+                        rep.warnings
+                            .push(format!("could not fetch `{slug}` (arXiv:{aid}): {e}"));
+                        rep.failed_count += 1;
+                    }
+                }
+            } else if let Some(url) = src.downloadable_pdf_url() {
+                match hydrate_url_pdf(root, slug, src).await {
+                    Ok(warn) => {
+                        rep.hydrated.push((slug.clone(), url.to_string()));
+                        if let Some(w) = warn {
+                            rep.warnings.push(w);
+                        }
+                    }
+                    Err(e) => {
+                        rep.warnings
+                            .push(format!("could not fetch `{slug}` ({url}): {e}"));
+                        rep.failed_count += 1;
+                    }
+                }
+            } else if missing_pdf {
+                rep.missing_local_pdfs.push((
+                    slug.clone(),
+                    src.citation.clone(),
+                    src.sha256.clone(),
+                ));
+            }
+        }
+        if rescan {
+            let flags = scan_source_artifacts(root, slug, src, None).await;
+            if flags != src.scan_flags
+                && let Err(e) = super::mutate_library_index(root, |idx| {
+                    if let Some(saved) = idx.sources.get_mut(slug) {
+                        saved.scan_flags = flags.clone();
+                    }
+                    Ok(())
+                })
+            {
+                rep.warnings
+                    .push(format!("could not save scan flags for `{slug}`: {e}"));
+            }
+        }
+    }
+    rep
+}

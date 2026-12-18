@@ -99,6 +99,33 @@ pub fn render_workspace_context(ws: &Workspace) -> String {
     if !ws.config.description.trim().is_empty() {
         out.push_str(&format!("{}\n", ws.config.description.trim()));
     }
+    if !ws.library.index.sources.is_empty() {
+        let n_src = ws.library.index.sources.len();
+        let mut n_ex = 0usize;
+        let mut n_unv = 0usize;
+        let mut n_susp = 0usize;
+        for (sid, ex_map) in &ws.library.excerpts {
+            for (ex_slug, doc) in ex_map {
+                n_ex += 1;
+                if doc.frontmatter.suspect {
+                    n_susp += 1;
+                }
+                if !ws.library.is_excerpt_verified(sid, ex_slug) {
+                    n_unv += 1;
+                }
+            }
+        }
+        let n_flagged = ws
+            .library
+            .index
+            .sources
+            .values()
+            .filter(|s| !s.scan_flags.is_empty())
+            .count();
+        out.push_str(&format!(
+            "Library: {n_src} source(s), {n_ex} excerpt(s) ({n_unv} unverified, {n_susp} suspect, {n_flagged} flagged)\n"
+        ));
+    }
 
     let groups = [
         ("Active Threads", ThreadStatus::Active),

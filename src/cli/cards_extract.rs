@@ -1,7 +1,10 @@
 use crate::cli::resolve_root;
-use crate::model::CardKind;
-use crate::workspace::{ExtractCardOptions, extract_card, format_extract_summary};
-use anyhow::{Context, Result, bail};
+use crate::model::{CardKind, Lifecycle};
+use crate::workspace::{
+    CardLinkField, ExtractCardOptions, Workspace, extract_card, format_extract_summary,
+    update_claim_link,
+};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use std::io::Read;
 use std::path::PathBuf;
@@ -112,5 +115,98 @@ pub(crate) fn run_extract_card_command(
     } else {
         println!("{}", format_extract_summary(&out));
     }
+    Ok(())
+}
+
+#[derive(Args)]
+pub(crate) struct RewireExcerptArgs {
+    /// Audited card reference (`<thread>/<card>`) whose `audited_excerpt` should replace direct citations
+    pub target: String,
+    /// Preview affected active citers without modifying card frontmatter
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+pub(crate) fn run_rewire_excerpt_command(
+    cli_root: Option<PathBuf>,
+    args: RewireExcerptArgs,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let (thread, card_slug) = args
+        .target
+        .split_once('/')
+        .map(|(t, c)| (t.trim(), c.trim()))
+        .ok_or_else(|| anyhow!("expected `<thread>/<card>` target, got `{}`", args.target))?;
+    let ws = Workspace::load(&root)?;
+    let card = ws
+        .threads
+        .get(thread)
+        .and_then(|td| td.claims.get(card_slug))
+        .ok_or_else(|| anyhow!("unknown card `{thread}/{card_slug}`"))?;
+    let audited = card
+        .frontmatter
+        .audited_excerpt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "`{thread}/{card_slug}` does not have `audited_excerpt` set (only cards created via `card from-excerpt` can rewire citers)"
+            )
+        })?
+        .to_string();
+
+    let mut citers: Vec<(String, String)> = Vec::new();
+    for (t_slug, td) in &ws.threads {
+        for (c_slug, c_doc) in &td.claims {
+            if t_slug == thread && c_slug == card_slug {
+                continue;
+            }
+            if c_doc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            if c_doc
+                .frontmatter
+                .sources
+                .iter()
+                .any(|s| s.trim() == audited)
+            {
+                citers.push((t_slug.clone(), c_slug.clone()));
+            }
+        }
+    }
+
+    if citers.is_empty() {
+        println!("No active cards directly cite `{audited}`.");
+        return Ok(());
+    }
+    if args.dry_run {
+        println!(
+            "[dry-run] Would rewire {} active card(s) from `{audited}` -> `{thread}/{card_slug}`:",
+            citers.len()
+        );
+        for (ct, cc) in &citers {
+            println!("  - {ct}/{cc}");
+        }
+        return Ok(());
+    }
+    for (ct, cc) in &citers {
+        let dep_ref = if ct == thread {
+            card_slug.to_string()
+        } else {
+            format!("{thread}/{card_slug}")
+        };
+        update_claim_link(&root, ct, cc, CardLinkField::Deps, &dep_ref, true)?;
+        update_claim_link(&root, ct, cc, CardLinkField::Sources, &audited, false)?;
+    }
+    println!(
+        "Rewired {} active card(s) from `{audited}` -> `{thread}/{card_slug}`: {}",
+        citers.len(),
+        citers
+            .iter()
+            .map(|(t, c)| format!("{t}/{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(())
 }

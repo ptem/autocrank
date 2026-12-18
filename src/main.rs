@@ -112,30 +112,7 @@ enum Commands {
     },
     /// Create a new card (claim, definition, example, or dead_end) inside a thread
     #[command(alias = "new-claim")]
-    NewCard {
-        thread: String,
-        title: String,
-        /// Card role: claim | definition | example | dead_end
-        #[arg(long, default_value = "claim")]
-        kind: String,
-        #[arg(long)]
-        slug: Option<String>,
-        /// Upstream premise card(s) this card depends on / branches from (repeatable)
-        #[arg(long = "dep")]
-        deps: Vec<String>,
-        /// Claim slug(s) attacked by a dead_end card (repeatable; empty = thread-wide)
-        #[arg(long = "target")]
-        targets: Vec<String>,
-        /// Initial `## Approach` text (for `--kind dead_end`)
-        #[arg(long)]
-        approach: Option<String>,
-        /// Initial `## Obstruction` text (for `--kind dead_end`)
-        #[arg(long)]
-        obstruction: Option<String>,
-        /// Optional revisit condition (for `--kind dead_end`)
-        #[arg(long)]
-        revisit_when: Option<String>,
-    },
+    NewCard(crate::cli::cards::NewCardCliArgs),
     /// Migrate legacy `threads/<slug>/routes.toml` files into `DEAD` cards and `notes/scratch.md`
     MigrateRoutes,
     /// Cryptographically re-stamp legacy `.evidence/` receipts and backfill `.evidence/_excerpts/` receipts
@@ -612,6 +589,9 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
                 "card extract",
                 "workers must not create or rewire cards outside single-card isolation",
             ),
+            ClaimAction::RewireExcerpt(_) => {
+                refuse("card rewire-excerpt", "workers must not rewire other cards")
+            }
             ClaimAction::FromExcerpt { lock, rewire, .. } => {
                 if *lock {
                     refuse(
@@ -636,7 +616,7 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
                     Ok(())
                 }
             }
-            SourceAction::VerifyExcerpt { .. } => refuse(
+            SourceAction::VerifyExcerpt(_) => refuse(
                 "source verify-excerpt",
                 "excerpt verification is human-only",
             ),
@@ -644,16 +624,28 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
                 "source suspect --clear",
                 "clearing suspect flags is human-only",
             ),
+            SourceAction::Erratum { clear: true, .. } => refuse(
+                "source erratum --clear",
+                "clearing erratum flags is human-only",
+            ),
+            SourceAction::Attach { force: true, .. } => refuse(
+                "source attach --force",
+                "force-replacing PDF blobs is human-only",
+            ),
             SourceAction::AttachTranscript { .. } => refuse("source attach-transcript", ""),
             SourceAction::Edit { .. } => refuse("source edit", ""),
-            SourceAction::RenderPage { .. }
+            SourceAction::Remove { .. } => refuse("source remove", ""),
+            SourceAction::Merge { .. } => refuse("source merge", ""),
+            SourceAction::Show(_)
+            | SourceAction::RenderPage { .. }
             | SourceAction::AddExcerpt { .. }
+            | SourceAction::EditExcerpt(_)
             | SourceAction::Suspect { clear: false, .. }
-            | SourceAction::Erratum { .. }
-            | SourceAction::Search { .. }
-            | SourceAction::Fetch { .. }
-            | SourceAction::Attach { .. }
-            | SourceAction::List => Ok(()),
+            | SourceAction::Erratum { clear: false, .. }
+            | SourceAction::Search(_)
+            | SourceAction::Fetch(_)
+            | SourceAction::Attach { force: false, .. }
+            | SourceAction::List(_) => Ok(()),
         },
         Commands::Convention { action } => match action {
             ConventionAction::Promote { .. } => refuse(
@@ -670,7 +662,7 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
         // check execution (`RunCheck` executes dry-run without writing `.evidence/`).
         Commands::Init { .. }
         | Commands::NewThread { .. }
-        | Commands::NewCard { .. }
+        | Commands::NewCard(_)
         | Commands::MigrateRoutes
         | Commands::Next { .. }
         | Commands::Check { .. }
@@ -731,32 +723,7 @@ async fn main() -> Result<()> {
             cli::cards::run_new_thread_command(cli.root, title, slug, question, mode, imports)?;
         }
         Commands::Thread { action } => cli::threads::run_thread_command(cli.root, action)?,
-        Commands::NewCard {
-            thread,
-            title,
-            kind,
-            slug,
-            deps,
-            targets,
-            approach,
-            obstruction,
-            revisit_when,
-        } => {
-            cli::cards::run_new_card_command(
-                cli.root,
-                cli::cards::NewCardCliArgs {
-                    thread,
-                    title,
-                    kind,
-                    slug,
-                    deps,
-                    targets,
-                    approach,
-                    obstruction,
-                    revisit_when,
-                },
-            )?;
-        }
+        Commands::NewCard(args) => cli::cards::run_new_card_command(cli.root, args)?,
         Commands::MigrateRoutes => cli::cards::run_migrate_routes_command(cli.root)?,
         Commands::MigrateHashes => cli::cards::run_migrate_hashes_command(cli.root)?,
         Commands::LockStatement {

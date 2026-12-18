@@ -495,11 +495,30 @@ pub(super) async fn run_pdftohtml_xml(pdf_path: &Path, include_hidden: bool) -> 
             .take((MAX_PDFTOHTML_XML_BYTES + 1) as u64)
             .read_to_end(&mut buf)
             .await;
+        let hit_cap = buf.len() > MAX_PDFTOHTML_XML_BYTES;
+        if hit_cap {
+            buf.truncate(MAX_PDFTOHTML_XML_BYTES);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            eprintln!(
+                "warning: pdftohtml XML scan for {} exceeded {} MB cap; scanning truncated prefix",
+                pdf_path.display(),
+                MAX_PDFTOHTML_XML_BYTES / (1024 * 1024)
+            );
+            return (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned());
+        }
         let status = child.wait().await.ok()?;
         (status.success() && !buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned())
     };
-    tokio::time::timeout(PDFTOHTML_TIMEOUT, read_fut)
-        .await
-        .ok()
-        .flatten()
+    match tokio::time::timeout(PDFTOHTML_TIMEOUT, read_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            eprintln!(
+                "warning: pdftohtml XML scan for {} timed out after {}s; falling back to raw PDF byte scan",
+                pdf_path.display(),
+                PDFTOHTML_TIMEOUT.as_secs()
+            );
+            None
+        }
+    }
 }

@@ -12,7 +12,7 @@ use crate::workspace::{
     unique_slug_in, update_claim_link, update_route,
 };
 use anyhow::{Result, anyhow, bail};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
@@ -165,6 +165,8 @@ pub(crate) enum ClaimAction {
     },
     /// Factor a helper `claim` or `definition` card out of an existing card without rewriting source prose
     Extract(crate::cli::cards_extract::ExtractCardArgs),
+    /// Rewire active cards citing an excerpt to depend on the audited claim card (`<thread>/<card>`)
+    RewireExcerpt(crate::cli::cards_extract::RewireExcerptArgs),
 }
 
 pub(crate) struct InitCliArgs {
@@ -282,15 +284,35 @@ pub(crate) fn run_new_thread_command(
     Ok(())
 }
 
+#[derive(Args)]
 pub(crate) struct NewCardCliArgs {
     pub thread: String,
     pub title: String,
+    /// Card role: claim | definition | example | dead_end
+    #[arg(long, default_value = "claim")]
     pub kind: String,
+    #[arg(long)]
     pub slug: Option<String>,
+    /// Upstream premise card(s) this card depends on / branches from (repeatable)
+    #[arg(long = "dep")]
     pub deps: Vec<String>,
+    /// Library source or excerpt reference(s) to link on creation (repeatable)
+    #[arg(long = "source")]
+    pub sources: Vec<String>,
+    /// Convention key(s) to link on creation (repeatable)
+    #[arg(long = "conv")]
+    pub conventions: Vec<String>,
+    /// Claim slug(s) attacked by a dead_end card (repeatable; empty = thread-wide)
+    #[arg(long = "target")]
     pub targets: Vec<String>,
+    /// Initial `## Approach` text (for `--kind dead_end`)
+    #[arg(long)]
     pub approach: Option<String>,
+    /// Initial `## Obstruction` text (for `--kind dead_end`)
+    #[arg(long)]
     pub obstruction: Option<String>,
+    /// Optional revisit condition (for `--kind dead_end`)
+    #[arg(long)]
     pub revisit_when: Option<String>,
 }
 
@@ -301,6 +323,8 @@ pub(crate) fn run_new_card_command(cli_root: Option<PathBuf>, args: NewCardCliAr
         kind,
         slug,
         deps,
+        sources,
+        conventions,
         targets,
         approach,
         obstruction,
@@ -344,6 +368,12 @@ pub(crate) fn run_new_card_command(cli_root: Option<PathBuf>, args: NewCardCliAr
         let res = create_card_from_title(&root, &thread, &title, parsed_kind, slug.as_deref())?;
         for d in deps {
             update_claim_link(&root, &thread, &res.0, CardLinkField::Deps, &d, true)?;
+        }
+        for s in sources {
+            update_claim_link(&root, &thread, &res.0, CardLinkField::Sources, &s, true)?;
+        }
+        for c in conventions {
+            update_claim_link(&root, &thread, &res.0, CardLinkField::Conventions, &c, true)?;
         }
         res
     };
@@ -810,6 +840,9 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
         }
         ClaimAction::Extract(args) => {
             crate::cli::cards_extract::run_extract_card_command(cli_root, args)?;
+        }
+        ClaimAction::RewireExcerpt(args) => {
+            crate::cli::cards_extract::run_rewire_excerpt_command(cli_root, args)?;
         }
     }
     Ok(())

@@ -3743,3 +3743,279 @@ fn e2e_multi_thread_lifecycle_and_refactor() {
         aud_json["integrity_errors"]
     );
 }
+
+#[test]
+fn e2e_source_cli_v2_show_edit_merge_remove_from_tex_and_rewire() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let init = ac_raw_cmd(root)
+        .args([
+            "init", "--name", "cli-v2", "--thread", "main", "--mode", "informal", "--no-nix",
+            "--no-git",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // 1. `source add --dry-run --json` does not write library/index.toml.
+    let dry = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            "--citation",
+            "Serre, Local Fields (1979)",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(dry.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json[0]["action"], "add");
+    assert!(!root.join("library/index.toml").exists());
+
+    // 2. Seed an OpenedTex arXiv source locally + a duplicate stub source to test `--from-tex`, `show`, `edit-excerpt`, `merge`, `rename`, `remove`.
+    fs::create_dir_all(root.join("library/blobs/ax1-src")).unwrap();
+    fs::write(
+        root.join("library/blobs/ax1-src/main.tex"),
+        r"\newtheorem{theorem}{Theorem}
+\begin{theorem}\label{thm:gap}
+Every Ramanujan $k$-regular graph satisfies $\lambda_2 \le 2\sqrt{k-1}$.
+\end{theorem}
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("library/index.toml"),
+        r#"[sources.ax1]
+citation = "Lubotzky et al., Ramanujan Graphs (1988)"
+provenance = "opened_tex"
+kind = "arxiv"
+arxiv_id = "2412.04241v1"
+tex_dir = "blobs/ax1-src"
+
+[sources.dup-src]
+citation = "Duplicate entry"
+provenance = "external_ref"
+kind = "paper"
+doi = "10.1234/dup"
+"#,
+    )
+    .unwrap();
+
+    // 3. `source show ax1 --tex-envs --json` lists the discovered theorem environment.
+    let show_envs = run_ac(root, &["source", "show", "ax1", "--tex-envs", "--json"]);
+    assert!(
+        show_envs.status.success(),
+        "source show --tex-envs failed: {}",
+        String::from_utf8_lossy(&show_envs.stderr)
+    );
+    let show_json: serde_json::Value = serde_json::from_slice(&show_envs.stdout).unwrap();
+    assert_eq!(show_json["tex_envs"][0]["label"], "thm:gap");
+
+    // 4. Zero-copy `source add-excerpt --from-tex thm:gap --slug ramanujan-gap --note "..."` auto-verifies via OpenedTexExact.
+    let add_ex = run_ac(
+        root,
+        &[
+            "source",
+            "add-excerpt",
+            "ax1",
+            "Ramanujan spectral bound",
+            "--slug",
+            "ramanujan-gap",
+            "--from-tex",
+            "thm:gap",
+            "--note",
+            "Check normalization of adjacency matrix.",
+        ],
+    );
+    assert!(
+        add_ex.status.success(),
+        "add-excerpt --from-tex failed:\n{}",
+        String::from_utf8_lossy(&add_ex.stderr)
+    );
+    let add_ex_out = String::from_utf8_lossy(&add_ex.stdout);
+    assert!(
+        add_ex_out.contains("[verified: OpenedTexExact]"),
+        "expected OpenedTexExact auto-verify tag:\n{add_ex_out}"
+    );
+
+    // 5. `source edit-excerpt --append-note` preserves verification receipt; `--diff` confirms exact match.
+    let ed_note = run_ac(
+        root,
+        &[
+            "source",
+            "edit-excerpt",
+            "ax1",
+            "ramanujan-gap",
+            "--locator",
+            "Theorem 1.1",
+            "--append-note",
+            "Uses unnormalized adjacency.",
+        ],
+    );
+    assert!(
+        ed_note.status.success(),
+        "edit-excerpt failed:\n{}",
+        String::from_utf8_lossy(&ed_note.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ed_note.stdout).contains("receipt preserved"));
+
+    let show_ex = run_ac(root, &["source", "show", "ax1#ramanujan-gap", "--diff"]);
+    assert!(show_ex.status.success());
+    assert!(String::from_utf8_lossy(&show_ex.stdout).contains("EXACT match"));
+
+    // 6. `new-card --source` + `source list --format json|bibtex --thread main` + `source search --tier meta --json`.
+    let nc = run_ac(
+        root,
+        &[
+            "new-card",
+            "main",
+            "Spectral application",
+            "--slug",
+            "app1",
+            "--source",
+            "ax1#ramanujan-gap",
+        ],
+    );
+    assert!(
+        nc.status.success(),
+        "new-card --source failed:\n{}",
+        String::from_utf8_lossy(&nc.stderr)
+    );
+    let list_json = run_ac(
+        root,
+        &["source", "list", "--format", "json", "--thread", "main"],
+    );
+    assert!(list_json.status.success());
+    let list_val: serde_json::Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    assert_eq!(list_val.as_array().unwrap().len(), 1);
+    assert_eq!(list_val[0]["id"], "ax1");
+
+    let list_bib = run_ac(root, &["source", "list", "--format", "bibtex"]);
+    assert!(list_bib.status.success());
+    assert!(String::from_utf8_lossy(&list_bib.stdout).contains("@misc{ax1,"));
+
+    let srch_meta = run_ac(
+        root,
+        &["source", "search", "Lubotzky", "--tier", "meta", "--json"],
+    );
+    assert!(srch_meta.status.success());
+    let srch_val: serde_json::Value = serde_json::from_slice(&srch_meta.stdout).unwrap();
+    assert_eq!(srch_val["hits"][0]["tier"], "meta");
+    assert_eq!(srch_val["hits"][0]["source_id"], "ax1");
+
+    // 7. `attach-transcript --append --pages` appends multiple slices cleanly.
+    let s1 = root.join("slice1.md");
+    let s2 = root.join("slice2.md");
+    fs::write(&s1, "First slice content.\n").unwrap();
+    fs::write(&s2, "Second slice content.\n").unwrap();
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "attach-transcript",
+                "ax1",
+                s1.to_str().unwrap(),
+                "--append",
+                "--pages",
+                "1-5",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "attach-transcript",
+                "ax1",
+                s2.to_str().unwrap(),
+                "--append",
+                "--pages",
+                "6-10",
+            ],
+        )
+        .status
+        .success()
+    );
+    let tr_body = fs::read_to_string(root.join("library/transcripts/ax1.md")).unwrap();
+    assert!(tr_body.contains("=== PAGE 1-5 ===") && tr_body.contains("=== PAGE 6-10 ==="));
+
+    // 8. `source merge dup-src ax1` absorbs dup-src metadata (DOI) and removes dup-src.
+    let mrg = run_ac(root, &["source", "merge", "dup-src", "ax1", "--json"]);
+    assert!(
+        mrg.status.success(),
+        "source merge failed:\n{}",
+        String::from_utf8_lossy(&mrg.stderr)
+    );
+    let idx_after_merge = fs::read_to_string(root.join("library/index.toml")).unwrap();
+    assert!(!idx_after_merge.contains("[sources.dup-src]"));
+    assert!(idx_after_merge.contains("10.1234/dup"));
+
+    // 9. `source edit ax1 --rename lps88` rewires cards, excerpts, and receipts cleanly.
+    let ren = run_ac(root, &["source", "edit", "ax1", "--rename", "lps88"]);
+    assert!(
+        ren.status.success(),
+        "source edit --rename failed:\n{}",
+        String::from_utf8_lossy(&ren.stderr)
+    );
+    assert!(
+        root.join("library/excerpts/lps88/ramanujan-gap.md")
+            .is_file()
+    );
+    assert!(
+        root.join(".evidence/_excerpts/lps88/ramanujan-gap.json")
+            .is_file()
+    );
+    let app1_raw = fs::read_to_string(root.join("threads/main/cards/app1.md")).unwrap();
+    assert!(app1_raw.contains("lps88#ramanujan-gap"));
+
+    // 10. `source remove lps88#ramanujan-gap` refuses live citer without `--force`.
+    let rm_refused = run_ac(root, &["source", "remove", "lps88#ramanujan-gap"]);
+    assert!(!rm_refused.status.success());
+    assert!(String::from_utf8_lossy(&rm_refused.stderr).contains("refusing to remove"));
+
+    // 11. `card from-excerpt` + `card rewire-excerpt --dry-run` + live rewire switches `main/app1` to depend on audit card.
+    assert!(
+        run_ac(
+            root,
+            &[
+                "card",
+                "from-excerpt",
+                "main",
+                "lps88#ramanujan-gap",
+                "--slug",
+                "audit-gap",
+            ],
+        )
+        .status
+        .success()
+    );
+    let rew_dry = run_ac(
+        root,
+        &["card", "rewire-excerpt", "main/audit-gap", "--dry-run"],
+    );
+    assert!(rew_dry.status.success());
+    assert!(String::from_utf8_lossy(&rew_dry.stdout).contains("main/app1"));
+
+    let rew = run_ac(root, &["card", "rewire-excerpt", "main/audit-gap"]);
+    assert!(
+        rew.status.success(),
+        "card rewire-excerpt failed:\n{}",
+        String::from_utf8_lossy(&rew.stderr)
+    );
+    let app1_rewired = fs::read_to_string(root.join("threads/main/cards/app1.md")).unwrap();
+    assert!(app1_rewired.contains("audit-gap") && !app1_rewired.contains("lps88#ramanujan-gap"));
+
+    // 12. `source verify-excerpt --print-urls` and `autocrank context` Library summary work cleanly.
+    let urls = run_ac(root, &["source", "verify-excerpt", "--print-urls"]);
+    assert!(urls.status.success());
+    let ctx = run_ac(root, &["context"]);
+    assert!(ctx.status.success());
+    assert!(String::from_utf8_lossy(&ctx.stdout).contains("Library: 1 source(s), 1 excerpt(s)"));
+}
