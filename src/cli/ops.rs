@@ -537,6 +537,45 @@ pub(crate) fn run_verify_command(
     Ok(())
 }
 
+enum CliPromptRole {
+    Card(PromptRole),
+    ManuscriptFidelity,
+    ManuscriptProof,
+}
+
+impl CliPromptRole {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "context" => Ok(Self::Card(PromptRole::Context)),
+            "scout" => Ok(Self::Card(PromptRole::Scout)),
+            "falsify" => Ok(Self::Card(PromptRole::Falsify)),
+            "develop" => Ok(Self::Card(PromptRole::Develop)),
+            "fix" | "fixer" => Ok(Self::Card(PromptRole::Fix)),
+            "referee" => Ok(Self::Card(PromptRole::Referee)),
+            "fidelity" => Ok(Self::Card(PromptRole::Fidelity)),
+            "manuscript-fidelity" => Ok(Self::ManuscriptFidelity),
+            "manuscript-proof" => Ok(Self::ManuscriptProof),
+            _ => bail!(
+                "unknown role `{raw}` (expected context | scout | falsify | develop | fix | referee | fidelity | manuscript-fidelity | manuscript-proof)"
+            ),
+        }
+    }
+}
+
+fn split_thread_card_shorthand<'a>(
+    ws: &Workspace,
+    thread: &'a str,
+    claim: Option<&'a str>,
+) -> (&'a str, Option<&'a str>) {
+    if claim.is_none()
+        && !ws.threads.contains_key(thread)
+        && let Some((t_part, c_part)) = thread.split_once('/')
+    {
+        return (t_part, Some(c_part));
+    }
+    (thread, claim)
+}
+
 pub(crate) fn run_prompt_command(
     cli_root: Option<PathBuf>,
     role_flag: Option<String>,
@@ -547,46 +586,53 @@ pub(crate) fn run_prompt_command(
     let (role, thread, claim) = resolve_prompt_args(role_flag, args)?;
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
-    let role_lower = role.trim().to_ascii_lowercase();
-    if matches!(
-        role_lower.as_str(),
-        "manuscript-fidelity" | "manuscript-proof"
-    ) {
-        if against.is_some() || against_excerpt {
-            bail!("`--against` and `--against-excerpt` are only supported with role `fidelity`");
+    match CliPromptRole::parse(&role)? {
+        CliPromptRole::ManuscriptFidelity | CliPromptRole::ManuscriptProof => {
+            if against.is_some() || against_excerpt {
+                bail!(
+                    "`--against` and `--against-excerpt` are only supported with role `fidelity`"
+                );
+            }
+            let role_lbl = role.trim().to_ascii_lowercase();
+            let slot = claim.as_deref().ok_or_else(|| {
+                anyhow!("role `{role_lbl}` requires both `<manuscript-slug>` and `<slot-id>`")
+            })?;
+            let ws_eval = evaluate_workspace(&ws);
+            let insp = crate::manuscript::inspect_manuscript(&ws, &ws_eval, &thread)?;
+            let (_, prompt, _) = if role_lbl == "manuscript-fidelity" {
+                crate::manuscript::compose_slot_fidelity_prompt(&ws, &ws_eval, &insp, slot)?
+            } else {
+                crate::manuscript::compose_slot_proof_prompt(&ws, &ws_eval, &insp, slot)?
+            };
+            print!("{prompt}");
         }
-        let slot = claim.as_deref().ok_or_else(|| {
-            anyhow!("role `{role_lower}` requires both `<manuscript-slug>` and `<slot-id>`")
-        })?;
-        let ws_eval = evaluate_workspace(&ws);
-        let insp = crate::manuscript::inspect_manuscript(&ws, &ws_eval, &thread)?;
-        let (_, prompt, _) = if role_lower == "manuscript-fidelity" {
-            crate::manuscript::compose_slot_fidelity_prompt(&ws, &ws_eval, &insp, slot)?
-        } else {
-            crate::manuscript::compose_slot_proof_prompt(&ws, &ws_eval, &insp, slot)?
-        };
-        print!("{prompt}");
-        return Ok(());
-    }
-    let r = PromptRole::from_str(&role)?;
-    if r != PromptRole::Fidelity && (against.is_some() || against_excerpt) {
-        bail!("`--against` and `--against-excerpt` are only supported with role `fidelity`");
-    }
-    if r == PromptRole::Fidelity {
-        let cid = claim
-            .as_deref()
-            .ok_or_else(|| anyhow!("role `fidelity` requires a `<claim>` card slug"))?;
-        let target = if against_excerpt {
-            FidelityTarget::Excerpt
-        } else if let Some(ref_str) = against {
-            FidelityTarget::GitRef(ref_str)
-        } else {
-            FidelityTarget::Auto
-        };
-        let (prompt, _) = compose_fidelity_prompt(&ws, &thread, cid, &target, 50)?;
-        print!("{prompt}");
-    } else {
-        print!("{}", compose_prompt(&ws, &thread, claim.as_deref(), r)?);
+        CliPromptRole::Card(r) => {
+            let (resolved_thread, resolved_claim) =
+                split_thread_card_shorthand(&ws, &thread, claim.as_deref());
+            if r != PromptRole::Fidelity && (against.is_some() || against_excerpt) {
+                bail!(
+                    "`--against` and `--against-excerpt` are only supported with role `fidelity`"
+                );
+            }
+            if r == PromptRole::Fidelity {
+                let cid = resolved_claim
+                    .ok_or_else(|| anyhow!("role `fidelity` requires a `<claim>` card slug"))?;
+                let target = if against_excerpt {
+                    FidelityTarget::Excerpt
+                } else if let Some(ref_str) = against {
+                    FidelityTarget::GitRef(ref_str)
+                } else {
+                    FidelityTarget::Auto
+                };
+                let (prompt, _) = compose_fidelity_prompt(&ws, resolved_thread, cid, &target, 50)?;
+                print!("{prompt}");
+            } else {
+                print!(
+                    "{}",
+                    compose_prompt(&ws, resolved_thread, resolved_claim, r)?
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -601,14 +647,8 @@ pub(crate) fn run_context_command(
     match thread {
         None => print!("{}", crate::workspace::render_workspace_context(&ws)),
         Some(t) => {
-            if claim.is_none()
-                && !ws.threads.contains_key(&t)
-                && let Some((t_part, c_part)) = t.split_once('/')
-            {
-                print!("{}", render_thread_context(&ws, t_part, Some(c_part))?);
-            } else {
-                print!("{}", render_thread_context(&ws, &t, claim.as_deref())?);
-            }
+            let (resolved_t, resolved_c) = split_thread_card_shorthand(&ws, &t, claim.as_deref());
+            print!("{}", render_thread_context(&ws, resolved_t, resolved_c)?);
         }
     }
     Ok(())

@@ -1,13 +1,14 @@
-use super::library::append_thread_param;
+use super::library::{LibraryQuery, append_thread_param, resolve_library_thread};
 use crate::library::set_excerpt_erratum;
-use crate::web::http::{form_error_response, json_error, verify_mutation, wants_json};
+use crate::web::http::{form_error_response, json_error, load_ws_api, verify_mutation, wants_json};
 use crate::web::state::AppState;
+use crate::web::views;
 use crate::workspace::is_valid_slug;
 use axum::{
     Form,
-    extract::{Path as AxPath, State},
+    extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -103,4 +104,51 @@ pub async fn library_erratum_excerpt_handler(
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
+}
+
+pub async fn excerpt_preview_drawer_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+    Query(q): Query<LibraryQuery>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
+    }
+    let ws = load_ws_api(&state)?;
+    if !ws
+        .library
+        .excerpts
+        .get(&source)
+        .is_some_and(|m| m.contains_key(&excerpt))
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Library excerpt `{source}#{excerpt}` not found"),
+        )
+            .into_response());
+    }
+    let td = resolve_library_thread(&ws, q.t.as_deref(), false)?;
+    let html = views::render_excerpt_preview_drawer(&ws, &td.slug, &source, &excerpt);
+    Ok(Html(html).into_response())
+}
+
+pub async fn source_preview_drawer_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(source): AxPath<String>,
+    Query(q): Query<LibraryQuery>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&source) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid source slug").into_response());
+    }
+    let ws = load_ws_api(&state)?;
+    if !ws.library.index.sources.contains_key(&source) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Library source `{source}` not found"),
+        )
+            .into_response());
+    }
+    let td = resolve_library_thread(&ws, q.t.as_deref(), false)?;
+    let html = views::render_source_preview_drawer(&ws, &td.slug, &source);
+    Ok(Html(html).into_response())
 }

@@ -65,6 +65,9 @@ pub(crate) fn run_extract_card_command(
         "definition" | "def" => CardKind::Definition,
         other => bail!("invalid `--kind {other}` (expected `claim` or `definition`)"),
     };
+    if kind == CardKind::Definition && (args.proof.is_some() || args.proof_file.is_some()) {
+        bail!("`--proof` and `--proof-file` cannot be used with `--kind definition`");
+    }
     let statement = if args.stdin {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;

@@ -50,22 +50,42 @@
     return node;
   }
 
-  function csrfHeaders(csrf, extra) {
+  function csrf() {
+    return window.AUTOCRANK_CSRF || "";
+  }
+
+  function csrfHeaders(token, extra) {
     var hdrs = Object.assign({}, extra || {});
-    hdrs["X-Autocrank-Csrf"] = csrf != null ? csrf : (window.AUTOCRANK_CSRF || "");
+    hdrs["X-Autocrank-Csrf"] = token != null ? token : csrf();
     return hdrs;
+  }
+
+  function extractHttpError(status, parsed, rawText) {
+    var msg = "";
+    if (parsed && typeof parsed === "object" && typeof parsed.error === "string" && parsed.error.trim()) {
+      msg = parsed.error.trim();
+    } else if (typeof rawText === "string" && rawText.trim()) {
+      msg = rawText.trim();
+    }
+    if (status === 403 && /csrf/i.test(msg)) {
+      return "Session expired after server restart. Reload the page and try again.";
+    }
+    return msg || ("HTTP " + status);
   }
 
   function parseJsonResponse(r) {
     return r.text().then(function (txt) {
       try {
-        return { ok: r.ok, status: r.status, body: txt ? JSON.parse(txt) : null };
-      } catch (_) {
-        var msg = (txt || "").trim();
-        if (r.status === 403 && /csrf/i.test(msg)) {
-          msg = "Session expired after server restart. Reload the page and try again.";
+        var parsed = txt ? JSON.parse(txt) : null;
+        if (!r.ok) {
+          var errMsg = extractHttpError(r.status, parsed, txt);
+          if (parsed && typeof parsed === "object") parsed.error = errMsg;
+          else parsed = { error: errMsg };
         }
-        return { ok: r.ok, status: r.status, body: { error: msg || ("HTTP " + r.status) } };
+        return { ok: r.ok, status: r.status, body: parsed };
+      } catch (_) {
+        var msg = extractHttpError(r.status, null, txt);
+        return { ok: r.ok, status: r.status, body: { error: msg } };
       }
     });
   }
@@ -98,7 +118,8 @@
       return resp.text().then(function (txt) {
         var data = null;
         try { data = JSON.parse(txt); } catch (_) {}
-        return { ok: resp.ok, status: resp.status, data: data, text: txt };
+        var error = resp.ok ? null : extractHttpError(resp.status, data, txt);
+        return { ok: resp.ok, status: resp.status, data: data, text: txt, error: error };
       });
     });
   }
@@ -107,7 +128,9 @@
     esc: esc,
     byId: byId,
     el: el,
+    csrf: csrf,
     csrfHeaders: csrfHeaders,
+    extractHttpError: extractHttpError,
     parseJsonResponse: parseJsonResponse,
     getJson: getJson,
     postJson: postJson,

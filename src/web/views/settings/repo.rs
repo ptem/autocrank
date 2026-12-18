@@ -1,4 +1,7 @@
-use super::{fmt_effort, radio_opt, render_char_cap_ctrl, render_inline_row};
+use super::{
+    RowOverrideState, fmt_effort, radio_opt, render_char_cap_ctrl, render_env_char_cap_notice,
+    render_inline_row,
+};
 use crate::manuscript::{
     BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperMargins, PaperPreset,
     ThmNumbering, load_global_manuscript_format, resolve_manuscript_format,
@@ -10,7 +13,7 @@ use crate::settings::{
 };
 use crate::workspace::{ThreadData, Workspace};
 
-fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String {
+fn render_manuscript_format_settings_block(ws: &Workspace, slug: &str, csrf: &str) -> String {
     let global_cfg = load_global_manuscript_format();
     let proj_cfg = ws.config.manuscript_format.clone().unwrap_or_default();
     let eff_global = resolve_manuscript_format(&global_cfg, None, None);
@@ -153,8 +156,9 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
         );
         let extra = escape_html(cfg.extra_preamble.as_deref().unwrap_or(""));
         format!(
-            r#"<form method="post" action="/settings/manuscript-format" class="settings-stack-row" data-settings-ajax-form="manuscript-{scope}" data-no-dirty="1" data-search-item="1" data-search-terms="manuscript paper formatting latex tex header preamble amsart article margins page width font size bibliography equation theorem numbering {scope} project.toml global">
+            r#"<form method="post" action="/settings/manuscript-format" class="settings-stack-row" data-shared-form="manuscript-{scope}" data-no-dirty="1" data-search-item="1" data-search-terms="manuscript paper formatting latex tex header preamble amsart article margins page width font size bibliography equation theorem numbering {scope} project.toml global">
   <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="thread" value="{slug}" />
   <input type="hidden" name="scope" value="{scope}" />
   <div class="settings-subhead-row">
     <strong class="small">{heading}</strong>
@@ -169,7 +173,10 @@ fn render_manuscript_format_settings_block(ws: &Workspace, csrf: &str) -> String
     <label class="settings-field"><span>Bibliography style</span><select name="bib_style">{b_opts}</select></label>
   </div>
   <label class="settings-field"><span>Extra preamble lines</span><textarea name="extra_preamble" rows="2" class="mono" placeholder="\usepackage{{microtype}}">{extra}</textarea></label>
-  <div><button type="submit">Save {scope} formatting</button></div>
+  <div class="settings-shared-actions">
+    <button type="button" data-settings-discard="manuscript-{scope}" hidden>Discard</button>
+    <button type="submit">Save {scope} formatting</button>
+  </div>
 </form>"#
         )
     };
@@ -296,7 +303,7 @@ pub(super) fn render_workspace_panel(
 
     let r_ws_theme = render_inline_row(
         None,
-        false,
+        RowOverrideState::None,
         "Default workspace theme",
         Some("Fallback theme used for static exports and collaborators without local overrides."),
         &ws_theme_ctrl,
@@ -305,7 +312,7 @@ pub(super) fn render_workspace_panel(
     );
     let r_ws_dev_eff = render_inline_row(
         None,
-        false,
+        RowOverrideState::None,
         "Fallback dev effort",
         None,
         &ws_dev_effort,
@@ -314,7 +321,7 @@ pub(super) fn render_workspace_panel(
     );
     let r_ws_ref_eff = render_inline_row(
         None,
-        false,
+        RowOverrideState::None,
         "Fallback referee effort",
         None,
         &ws_ref_effort,
@@ -327,16 +334,17 @@ pub(super) fn render_workspace_panel(
         "Default (700k)",
         "700000",
     );
+    let ws_cap_env = render_env_char_cap_notice();
     let r_ws_cap = render_inline_row(
         None,
-        false,
+        RowOverrideState::None,
         "Fallback Seam Audit char cap",
         Some(
             "Shared whole-manuscript Seam Audit cap in <code>project.toml</code> (<code>0</code> = unlimited). Local or Global settings override this.",
         ),
         &ws_cap_ctrl,
         "workspace fallback manuscript seam audit char cap limit budget oversized unlimited project.toml",
-        "",
+        &ws_cap_env,
     );
 
     format!(
@@ -418,7 +426,7 @@ pub(super) fn render_workspace_panel(
   </div>
   {ms_fmt_block}
 </section>"#,
-        ms_fmt_block = render_manuscript_format_settings_block(ws, csrf),
+        ms_fmt_block = render_manuscript_format_settings_block(ws, slug, csrf),
         pname = escape_html(&ws.config.name),
         pdesc = escape_html(&ws.config.description),
         pdf_cmd = escape_html(&pdf_cmd),

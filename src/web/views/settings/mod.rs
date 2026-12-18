@@ -177,9 +177,42 @@ pub(super) fn radio_opt(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowOverrideState {
+    None,
+    OverriddenHere,
+    ShadowedByRepo,
+}
+
+impl RowOverrideState {
+    pub(super) fn for_local(is_repo: bool, repo_has_override: bool) -> Self {
+        if !repo_has_override {
+            Self::None
+        } else if is_repo {
+            Self::OverriddenHere
+        } else {
+            Self::ShadowedByRepo
+        }
+    }
+}
+
+pub(super) fn render_env_char_cap_notice() -> String {
+    match crate::settings::inspect_env_manuscript_char_cap() {
+        crate::settings::EnvCharCapState::Unset => String::new(),
+        crate::settings::EnvCharCapState::Active(cap) => format!(
+            r#"<div class="settings-cap-env-note small">Active override: <code>AUTOCRANK_MANUSCRIPT_CHAR_CAP</code> forces <strong>{}</strong> in this process.</div>"#,
+            escape_html(&crate::settings::format_char_cap_short(cap))
+        ),
+        crate::settings::EnvCharCapState::Invalid(raw) => format!(
+            r#"<div class="settings-cap-env-note is-warn small">Ignored invalid <code>AUTOCRANK_MANUSCRIPT_CHAR_CAP={}</code> in environment; falling back to saved settings.</div>"#,
+            escape_html(&raw)
+        ),
+    }
+}
+
 pub(super) fn render_inline_row(
     pref_key: Option<&str>,
-    overridden: bool,
+    override_state: RowOverrideState,
     title: &str,
     desc_html: Option<&str>,
     ctrl_html: &str,
@@ -189,11 +222,27 @@ pub(super) fn render_inline_row(
     let key_attr = pref_key
         .map(|k| format!(r#" data-pref-row="{k}""#))
         .unwrap_or_default();
-    let dot_hidden = if overridden { "" } else { " hidden" };
+    let dot_hidden = if override_state == RowOverrideState::OverriddenHere {
+        ""
+    } else {
+        " hidden"
+    };
+    let shadow_hidden = if override_state == RowOverrideState::ShadowedByRepo {
+        ""
+    } else {
+        " hidden"
+    };
     let dot_html = pref_key
         .map(|k| {
             format!(
                 r#"<span class="settings-ovr-dot" data-ovr-dot="{k}" title="Overridden in this repo"{dot_hidden}></span>"#
+            )
+        })
+        .unwrap_or_default();
+    let shadow_html = pref_key
+        .map(|k| {
+            format!(
+                r#" <a href="/settings?scope=repo" class="settings-shadow-cue small" data-settings-scope="repo" data-shadow-cue="{k}" title="Repository override takes precedence over Global"{shadow_hidden}>Overridden in this repo</a>"#
             )
         })
         .unwrap_or_default();
@@ -204,7 +253,7 @@ pub(super) fn render_inline_row(
         r#"<div class="settings-item" data-search-item="1" data-search-terms="{terms}"{key_attr}>
   <div class="settings-item-top">
     <div class="settings-item-info">
-      <div class="settings-item-title">{dot_html}<span>{title}</span></div>
+      <div class="settings-item-title">{dot_html}<span>{title}</span>{shadow_html}</div>
       {desc}
     </div>
     <div class="settings-item-ctrl">{ctrl_html}</div>
@@ -338,17 +387,17 @@ fn render_settings_shell_inner(
         scope,
         sec == "appearance",
     );
-    let drivers_panel = local::render_drivers_sync_panel(
+    let local_ctx = local::LocalRenderCtx {
         ws,
-        &global_cfg,
-        &repo_cfg,
-        &inherited_for_repo,
-        &drivers,
+        global_cfg: &global_cfg,
+        repo_cfg: &repo_cfg,
+        inherited_for_repo: &inherited_for_repo,
+        drivers: &drivers,
         scope,
-        &slug,
-        &csrf,
-        sec == "drivers",
-    );
+        slug: &slug,
+        csrf: &csrf,
+    };
+    let drivers_panel = local::render_drivers_sync_panel(&local_ctx, sec == "drivers");
     let workspace_panel =
         repo::render_workspace_panel(ws, &drivers, &slug, &csrf, sec == "workspace");
     let thread_panel = repo::render_thread_panel(td, &slug, &csrf, sec == "thread");

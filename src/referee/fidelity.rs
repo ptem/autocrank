@@ -1,6 +1,7 @@
 use super::defs::{
-    DefRevisionQuery, collect_fidelity_def_deps, collect_transitive_defs_workspace,
-    compute_transitive_def_diffs_vs_oid, extend_fidelity_conventions_from_defs,
+    DefRevisionQuery, collect_fidelity_def_closure, collect_transitive_defs_workspace,
+    compute_transitive_def_diffs_vs_oid, extend_fidelity_conventions_from_closure,
+    extend_fidelity_conventions_from_defs,
 };
 use super::{
     FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, QUOTE_RETRY_MAX_SECS,
@@ -448,16 +449,15 @@ fn build_git_ref_baseline(
             })
         })
         .collect();
-    extend_fidelity_conventions_from_defs(
-        ws,
-        thread,
-        card,
-        &cur_doc.frontmatter.deps,
+    let def_closure = collect_fidelity_def_closure(&def_query);
+    extend_fidelity_conventions_from_closure(
+        &def_query,
+        &def_closure,
         &mut conv_ids,
         &mut linked_conventions,
     );
 
-    let linked_def_deps = collect_fidelity_def_deps(&def_query);
+    let linked_def_deps = def_closure.as_fidelity_tuples();
     let skip_self = cur_doc
         .frontmatter
         .audited_excerpt
@@ -665,12 +665,12 @@ pub(super) fn build_git_pair_baseline(
 
     let mut conv_ids: BTreeSet<String> = new_doc.frontmatter.conventions.iter().cloned().collect();
     conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
-    let linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
-        .into_iter()
+    let mut linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
+        .iter()
         .filter_map(|id| {
-            new_convs.get(&id).or_else(|| old_convs.get(&id)).map(|c| {
+            new_convs.get(id).or_else(|| old_convs.get(id)).map(|c| {
                 (
-                    id,
+                    id.clone(),
                     c.symbol.clone(),
                     c.definition.clone(),
                     c.source_notation.clone(),
@@ -679,9 +679,16 @@ pub(super) fn build_git_pair_baseline(
         })
         .collect();
 
-    // Load transitive Definition dep statements from committed `head_oid` (falling back to `base_oid`
-    // for unlinked definitions removed from the card).
-    let linked_def_deps = collect_fidelity_def_deps(&def_query);
+    // Load transitive Definition dep statements and conventions from committed `head_oid`
+    // (falling back to `base_oid` for unlinked definitions removed from the card).
+    let def_closure = collect_fidelity_def_closure(&def_query);
+    extend_fidelity_conventions_from_closure(
+        &def_query,
+        &def_closure,
+        &mut conv_ids,
+        &mut linked_conventions,
+    );
+    let linked_def_deps = def_closure.as_fidelity_tuples();
 
     let skip_self = new_doc
         .frontmatter

@@ -8,6 +8,12 @@ use crate::cli::manuscript_ops::{
     ManuscriptSetSlotArgs, run_manuscript_inspect, run_manuscript_meta, run_manuscript_seed,
     run_manuscript_set_prose, run_manuscript_set_slot,
 };
+use crate::cli::manuscript_struct::{
+    ManuscriptAddSectionArgs, ManuscriptEditSectionArgs, ManuscriptMoveArgs, ManuscriptPlaceArgs,
+    ManuscriptRemoveArgs, ManuscriptRemoveSectionArgs, run_manuscript_add_section,
+    run_manuscript_edit_section, run_manuscript_move, run_manuscript_place, run_manuscript_remove,
+    run_manuscript_remove_section,
+};
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, ManuscriptEngine, ManuscriptStartPreset,
@@ -58,6 +64,18 @@ pub(crate) enum ManuscriptAction {
     Inspect(ManuscriptInspectArgs),
     /// Update manuscript title, authors, or abstract block
     Meta(ManuscriptMetaArgs),
+    /// Add a section, subsection, subsubsection, or appendix heading
+    AddSection(ManuscriptAddSectionArgs),
+    /// Rename, promote, demote, move, or toggle appendix flag on a section heading
+    EditSection(ManuscriptEditSectionArgs),
+    /// Remove a section subtree (cards safely return to the unplaced pool)
+    RemoveSection(ManuscriptRemoveSectionArgs),
+    /// Place a card (or its missing upstream cone via `--with-cone`) into a manuscript section
+    Place(ManuscriptPlaceArgs),
+    /// Move a placed card slot or prose block between or within sections
+    Move(ManuscriptMoveArgs),
+    /// Remove a placed card slot (and companion deferred proof) or remove/stash a prose block
+    Remove(ManuscriptRemoveArgs),
     /// Create or update a fenced prose block and/or its `setup` flag
     SetProse(ManuscriptSetProseArgs),
     /// Update a card slot's mode, env, display title, backing helpers, or inner wording
@@ -312,6 +330,12 @@ pub(crate) async fn run_manuscript_command(
         ManuscriptAction::Seed(args) => run_manuscript_seed(cli_root, args)?,
         ManuscriptAction::Inspect(args) => run_manuscript_inspect(cli_root, args)?,
         ManuscriptAction::Meta(args) => run_manuscript_meta(cli_root, args)?,
+        ManuscriptAction::AddSection(args) => run_manuscript_add_section(cli_root, args)?,
+        ManuscriptAction::EditSection(args) => run_manuscript_edit_section(cli_root, args)?,
+        ManuscriptAction::RemoveSection(args) => run_manuscript_remove_section(cli_root, args)?,
+        ManuscriptAction::Place(args) => run_manuscript_place(cli_root, args)?,
+        ManuscriptAction::Move(args) => run_manuscript_move(cli_root, args)?,
+        ManuscriptAction::Remove(args) => run_manuscript_remove(cli_root, args)?,
         ManuscriptAction::SetProse(args) => run_manuscript_set_prose(cli_root, args)?,
         ManuscriptAction::SetSlot(args) => run_manuscript_set_slot(cli_root, args)?,
         ManuscriptAction::Fidelity(args) => {

@@ -5,6 +5,120 @@ use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, TaintCategory};
 use crate::workspace::{ThreadData, Workspace};
 
+/// Collect active blocker/attention lines (`(is_error, message)`) for a non-dead-end card.
+/// Shared by Board's `#cb-preview-drawer` and the global floating Card Modal.
+pub(crate) fn collect_card_blockers(
+    td: &ThreadData,
+    st: &crate::model::DerivedClaimState,
+    card_id: &str,
+) -> Vec<(bool, String)> {
+    let mut blockers: Vec<(bool, String)> = Vec::new();
+    if st.statement_lock_broken {
+        blockers.push((true, "Statement lock broken.".into()));
+    }
+    if let Some(r) = td.evidence.get(card_id).and_then(|e| e.referee.as_ref())
+        && st.referee_current
+        && matches!(
+            r.verdict,
+            crate::model::RefereeVerdict::Fail
+                | crate::model::RefereeVerdict::Gap
+                | crate::model::RefereeVerdict::Abstain
+        )
+        && let Some(lead) = r.lead_finding(200)
+    {
+        let prefix = if r.is_precheck() {
+            "Pre-check"
+        } else if r.verdict == crate::model::RefereeVerdict::Fail {
+            "Referee FAIL"
+        } else if r.verdict == crate::model::RefereeVerdict::Abstain {
+            "Referee ABSTAIN"
+        } else {
+            "Referee GAP"
+        };
+        blockers.push((
+            r.verdict != crate::model::RefereeVerdict::Abstain,
+            format!("{prefix}: {lead}"),
+        ));
+    }
+    if st.check_modified_since_referee {
+        blockers.push((
+            false,
+            "Check script modified since last referee pass.".into(),
+        ));
+    }
+    for te in &st.taint_entries {
+        let is_err = matches!(
+            te.category,
+            TaintCategory::Structural | TaintCategory::SuspectSource
+        );
+        let already_summarized = te.kind == crate::model::TaintKind::StatementLockBroken
+            || (te.kind == crate::model::TaintKind::DependencyCycle
+                && st.state == crate::model::EpistemicState::Cycle)
+            || (te.kind == crate::model::TaintKind::FormalCheckModified
+                && st.check_modified_since_referee)
+            || (te.kind == crate::model::TaintKind::OpenRefereeGap
+                && st.state == crate::model::EpistemicState::RefereeGap)
+            || (te.kind == crate::model::TaintKind::AbstainSignoffNoteRequired
+                && st.state == crate::model::EpistemicState::RefereeAbstain);
+        if !already_summarized {
+            blockers.push((is_err, te.message.clone()));
+        }
+    }
+    blockers
+}
+
+/// Collect direct live downstream dependents (`(thread, card_id, tone)`) for a card.
+/// Shared by Board's `#cb-preview-drawer` and the global floating Card Modal.
+pub(crate) fn collect_card_downstream(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    thread_slug: &str,
+    card_id: &str,
+) -> Vec<(String, String, &'static str)> {
+    let mut down_cards: Vec<(String, String, &'static str)> = Vec::new();
+    for (ot, otd) in &ws.threads {
+        for (oc, odoc) in &otd.claims {
+            if odoc.frontmatter.lifecycle != crate::model::Lifecycle::Active
+                || odoc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            if odoc.frontmatter.deps.iter().any(|raw| {
+                let (dt, dc) = crate::merkle::parse_card_ref(ot, raw);
+                dt == thread_slug && dc == card_id
+            }) {
+                let tone = ws_eval
+                    .card(ot, oc)
+                    .map(|s| crate::graph::card_status_glyph(s).tone)
+                    .unwrap_or("mute");
+                down_cards.push((ot.clone(), oc.clone(), tone));
+            }
+        }
+    }
+    down_cards
+}
+
+/// Collect dead ends targeting or branching from a card (`(thread, card_id, glyph, title)`).
+pub(crate) fn collect_card_dead_ends<'a>(
+    ws: &'a Workspace,
+    thread_slug: &str,
+    card_id: &str,
+) -> Vec<(String, String, &'static str, &'a str)> {
+    let mut seen_d = std::collections::BTreeSet::new();
+    let mut dead_links: Vec<(String, String, &'static str, &'a str)> = Vec::new();
+    for (dt, dc, ddoc) in ws.dead_ends_targeting(thread_slug, card_id) {
+        if seen_d.insert((dt.to_string(), dc.to_string())) {
+            dead_links.push((dt.to_string(), dc.to_string(), "×", &ddoc.frontmatter.title));
+        }
+    }
+    for (dt, dc, ddoc) in ws.dead_ends_branching_from(thread_slug, card_id) {
+        if seen_d.insert((dt.to_string(), dc.to_string())) {
+            dead_links.push((dt.to_string(), dc.to_string(), "↘", &ddoc.frontmatter.title));
+        }
+    }
+    dead_links
+}
+
 /// Read-only 2-column KaTeX preview drawer fragment for a workspace card (`GET /t/{t}/c/{c}/preview-drawer`).
 pub fn render_card_preview_drawer(
     ws: &Workspace,
@@ -94,58 +208,7 @@ pub fn render_card_preview_drawer(
         }
     } else {
         ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono">ATTENTION &amp; BLOCKERS</div>"#);
-        let mut blockers: Vec<(bool, String)> = Vec::new();
-        if st.statement_lock_broken {
-            blockers.push((true, "Statement lock broken.".into()));
-        }
-        if let Some(r) = td.evidence.get(card_id).and_then(|e| e.referee.as_ref())
-            && st.referee_current
-            && matches!(
-                r.verdict,
-                crate::model::RefereeVerdict::Fail
-                    | crate::model::RefereeVerdict::Gap
-                    | crate::model::RefereeVerdict::Abstain
-            )
-            && let Some(lead) = r.lead_finding(200)
-        {
-            let prefix = if r.is_precheck() {
-                "Pre-check"
-            } else if r.verdict == crate::model::RefereeVerdict::Fail {
-                "Referee FAIL"
-            } else if r.verdict == crate::model::RefereeVerdict::Abstain {
-                "Referee ABSTAIN"
-            } else {
-                "Referee GAP"
-            };
-            blockers.push((
-                r.verdict != crate::model::RefereeVerdict::Abstain,
-                format!("{prefix}: {lead}"),
-            ));
-        }
-        if st.check_modified_since_referee {
-            blockers.push((
-                false,
-                "Check script modified since last referee pass.".into(),
-            ));
-        }
-        for te in &st.taint_entries {
-            let is_err = matches!(
-                te.category,
-                TaintCategory::Structural | TaintCategory::SuspectSource
-            );
-            let already_summarized = te.kind == crate::model::TaintKind::StatementLockBroken
-                || (te.kind == crate::model::TaintKind::DependencyCycle
-                    && st.state == crate::model::EpistemicState::Cycle)
-                || (te.kind == crate::model::TaintKind::FormalCheckModified
-                    && st.check_modified_since_referee)
-                || (te.kind == crate::model::TaintKind::OpenRefereeGap
-                    && st.state == crate::model::EpistemicState::RefereeGap)
-                || (te.kind == crate::model::TaintKind::AbstainSignoffNoteRequired
-                    && st.state == crate::model::EpistemicState::RefereeAbstain);
-            if !already_summarized {
-                blockers.push((is_err, te.message.clone()));
-            }
-        }
+        let blockers = collect_card_blockers(td, st, card_id);
         if blockers.is_empty() {
             ctx_html.push_str(
                 r#"<div class="small t-ok" style="margin-bottom:10px">Clean on current revision.</div>"#,
@@ -244,26 +307,7 @@ pub fn render_card_preview_drawer(
     }
 
     // Direct downstream dependents (live cards only)
-    let mut down_cards: Vec<(String, String, &str)> = Vec::new();
-    for (ot, otd) in &ws.threads {
-        for (oc, odoc) in &otd.claims {
-            if odoc.frontmatter.lifecycle != crate::model::Lifecycle::Active
-                || odoc.frontmatter.kind == CardKind::DeadEnd
-            {
-                continue;
-            }
-            if odoc.frontmatter.deps.iter().any(|raw| {
-                let (dt, dc) = crate::merkle::parse_card_ref(ot, raw);
-                dt == td.slug && dc == card_id
-            }) {
-                let tone = ws_eval
-                    .card(ot, oc)
-                    .map(|s| crate::graph::card_status_glyph(s).tone)
-                    .unwrap_or("mute");
-                down_cards.push((ot.clone(), oc.clone(), tone));
-            }
-        }
-    }
+    let down_cards = collect_card_downstream(ws, ws_eval, &td.slug, card_id);
     if !down_cards.is_empty() {
         ctx_html.push_str(&format!(
             r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">DOWNSTREAM ({})</div><div class="cb-prev-chips">"#,
@@ -286,18 +330,7 @@ pub fn render_card_preview_drawer(
     }
 
     if !is_dead_end {
-        let mut seen_d = std::collections::BTreeSet::new();
-        let mut dead_links: Vec<(String, String, &'static str, &str)> = Vec::new();
-        for (dt, dc, ddoc) in ws.dead_ends_targeting(&td.slug, card_id) {
-            if seen_d.insert((dt.to_string(), dc.to_string())) {
-                dead_links.push((dt.to_string(), dc.to_string(), "×", &ddoc.frontmatter.title));
-            }
-        }
-        for (dt, dc, ddoc) in ws.dead_ends_branching_from(&td.slug, card_id) {
-            if seen_d.insert((dt.to_string(), dc.to_string())) {
-                dead_links.push((dt.to_string(), dc.to_string(), "↘", &ddoc.frontmatter.title));
-            }
-        }
+        let dead_links = collect_card_dead_ends(ws, &td.slug, card_id);
         if !dead_links.is_empty() {
             ctx_html.push_str(&format!(
                 r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">PRUNED APPROACHES ({})</div><div class="cb-prev-chips">"#,

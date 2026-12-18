@@ -55,7 +55,13 @@ pub struct RefereeReportPayload {
     history: Vec<RefereeHistoryView>,
 }
 
-fn verdict_tone(verdict: RefereeVerdict) -> &'static str {
+impl RefereeReportPayload {
+    pub(crate) fn total_runs(&self) -> usize {
+        self.passes.len().max(self.history.len())
+    }
+}
+
+pub(super) fn verdict_tone(verdict: RefereeVerdict) -> &'static str {
     match verdict {
         RefereeVerdict::Pass => "success",
         RefereeVerdict::Gap | RefereeVerdict::Abstain => "warning",
@@ -207,8 +213,8 @@ pub(crate) fn count_card_referee_reports(ev: Option<&EvidenceFile>) -> usize {
     cur.max(hist)
 }
 
-/// Render the shared `<dialog>` shell used by both Workbench (`wb-ref-report-modal`)
-/// and Board (`cb-ref-report-modal`).
+/// Render the shared `<dialog>` shell used by Workbench (`wb-ref-report-modal`),
+/// Board (`cb-ref-report-modal`), and Manuscript (`ms-ref-report-modal`).
 pub(crate) fn render_referee_report_modal_shell(id_prefix: &str) -> String {
     format!(
         r#"<dialog id="{id_prefix}-modal" class="cb-modal wb-ref-modal" aria-labelledby="{id_prefix}-title">
@@ -226,6 +232,127 @@ pub(crate) fn render_referee_report_modal_shell(id_prefix: &str) -> String {
   <div data-ref-modal-body="1" class="wb-ref-modal-body"></div>
 </dialog>"#
     )
+}
+
+/// Render the current passes and audit history as self-contained HTML for the Card Modal's
+/// `Referee report` tab, reusing the same `.wb-ref-pass-*` classes as the standalone modal.
+pub(crate) fn render_referee_report_inline_html(payload: &RefereeReportPayload) -> String {
+    let mut out = String::new();
+    let stale_note = payload
+        .outdated_note
+        .as_deref()
+        .map(|n| {
+            format!(
+                r#" &middot; <span class="t-warn">{}</span>"#,
+                escape_html(n)
+            )
+        })
+        .unwrap_or_default();
+    out.push_str(&format!(
+        r#"<div class="cm-ref-banner"><span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>{head}</span>{stale_note}</div>"#,
+        tone = payload.governing_tone,
+        head = escape_html(&payload.governing_heading),
+    ));
+
+    if !payload.passes.is_empty() {
+        for p in &payload.passes {
+            let unanch = if p.unanchored_quote {
+                r#" &middot; <span class="rr-status-inline warning">unanchored quote</span>"#
+            } else {
+                ""
+            };
+            let subs = render_subchecks_html(&p.subchecks);
+            let notes = if p.notes_html.is_empty() {
+                r#"<p class="muted">No notes recorded.</p>"#.to_string()
+            } else {
+                p.notes_html.clone()
+            };
+            out.push_str(&format!(
+                r#"<section class="wb-ref-pass-block">
+  <div class="wb-ref-pass-head">
+    <span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>Pass #{idx}: {verdict}</span>
+    <span class="small muted">{meta} &middot; {at}{unanch}</span>
+  </div>
+  {subs}
+  <div class="wb-ref-pass-notes md-rendered">{notes}</div>
+</section>"#,
+                tone = p.tone,
+                idx = p.index,
+                verdict = escape_html(&p.verdict),
+                meta = escape_html(&p.meta),
+                at = escape_html(&p.recorded_at),
+            ));
+        }
+    } else {
+        out.push_str(r#"<div class="small muted" style="margin:8px 0">No current referee pass recorded on this revision.</div>"#);
+    }
+
+    if !payload.history.is_empty() {
+        let mut hist_rows = String::new();
+        for h in &payload.history {
+            let rev_cls = if h.is_current_hash {
+                "wb-ref-rev-tag is-cur"
+            } else {
+                "wb-ref-rev-tag"
+            };
+            let rev_lbl = format!(
+                "{}{}",
+                if h.is_current_hash {
+                    "current "
+                } else {
+                    "prior "
+                },
+                escape_html(&h.short_hash)
+            );
+            let unanch = if h.unanchored_quote {
+                r#" &middot; <span class="rr-status-inline warning">unanchored quote</span>"#
+            } else {
+                ""
+            };
+            let sum_hint = if h.summary_only {
+                r#"<div class="small muted wb-ref-summary-hint">Summary only (recorded before full-text audit history retention).</div>"#
+            } else {
+                ""
+            };
+            let subs = render_subchecks_html(&h.subchecks);
+            let notes = if h.notes_html.is_empty() {
+                r#"<p class="muted">No notes recorded.</p>"#.to_string()
+            } else {
+                h.notes_html.clone()
+            };
+            hist_rows.push_str(&format!(
+                r#"<section class="wb-ref-pass-block">
+  <div class="wb-ref-pass-head">
+    <span class="wb-ref-pass-left">
+      <span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>Audit #{idx}: {verdict}</span>
+      <code class="{rev_cls}">{rev_lbl}</code>
+    </span>
+    <span class="small muted">{meta} &middot; {at}{unanch}</span>
+  </div>
+  {subs}{sum_hint}
+  <div class="wb-ref-pass-notes md-rendered">{notes}</div>
+</section>"#,
+                tone = h.tone,
+                idx = h.index,
+                verdict = escape_html(&h.verdict),
+                meta = escape_html(&h.meta),
+                at = escape_html(&h.recorded_at),
+            ));
+        }
+        let open_attr = if payload.passes.is_empty() {
+            " open"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            r#"<details class="cm-ref-hist"{open_attr}>
+  <summary class="cm-ref-hist-sum mono">AUDIT HISTORY ({})</summary>
+  <div class="cm-ref-hist-body">{hist_rows}</div>
+</details>"#,
+            payload.history.len()
+        ));
+    }
+    out
 }
 
 /// Build the full JSON payload (current passes + chronological audit history) for a card.

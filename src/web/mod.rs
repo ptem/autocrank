@@ -404,6 +404,21 @@ fn manuscript_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc
             post(manuscript::structure_manuscript_handler),
         ),
         (
+            "/manuscript/{slug}/undo",
+            Method::POST,
+            post(manuscript::undo_manuscript_handler),
+        ),
+        (
+            "/manuscript/{slug}/redo",
+            Method::POST,
+            post(manuscript::redo_manuscript_handler),
+        ),
+        (
+            "/manuscript/{slug}/section/save",
+            Method::POST,
+            post(manuscript::save_section_tex_handler),
+        ),
+        (
             "/manuscript/{slug}/meta",
             Method::POST,
             post(manuscript::update_meta_handler),
@@ -432,11 +447,6 @@ fn manuscript_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc
             "/manuscript/{slug}/slot/splice-backing",
             Method::POST,
             post(manuscript::splice_backing_handler),
-        ),
-        (
-            "/manuscript/{slug}/seed",
-            Method::POST,
-            post(manuscript::seed_manuscript_handler),
         ),
         (
             "/manuscript/{slug}/prose/save",
@@ -517,6 +527,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/t/{thread}/c/{claim}/preview-drawer",
             get(workbench::card_preview_drawer_handler),
+        )
+        .route(
+            "/t/{thread}/c/{claim}/modal",
+            get(threads::card_modal_handler),
         )
         .route(
             "/t/{thread}/c/{claim}/referee-report",

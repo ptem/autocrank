@@ -300,6 +300,58 @@ pub(crate) fn require_thread<'a>(
     })
 }
 
+const ALLOWED_WB_FILTERS: &[&str] = &[
+    "all",
+    "frontier",
+    "attention",
+    "verified",
+    "signoff",
+    "stale",
+];
+
+pub(crate) fn extract_referer_wb_view(
+    allowed_hosts: &[String],
+    headers: &HeaderMap,
+) -> (Option<String>, bool) {
+    let Some(raw) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) else {
+        return (None, false);
+    };
+    if !url_host_port_allowed(allowed_hosts, raw) {
+        return (None, false);
+    }
+    let Ok(u) = Url::parse(raw) else {
+        return (None, false);
+    };
+    let mut filter = None;
+    let mut inactive = false;
+    for (k, v) in u.query_pairs() {
+        if k == "filter" && v != "all" && ALLOWED_WB_FILTERS.contains(&v.as_ref()) {
+            filter = Some(v.into_owned());
+        } else if k == "inactive" && !v.is_empty() && v != "0" {
+            inactive = true;
+        }
+    }
+    (filter, inactive)
+}
+
+pub(crate) fn append_wb_view_from_referer(
+    base_url: &str,
+    allowed_hosts: &[String],
+    headers: &HeaderMap,
+) -> String {
+    let (filter, inactive) = extract_referer_wb_view(allowed_hosts, headers);
+    crate::web::urls::with_wb_view_query(base_url, filter.as_deref(), inactive)
+}
+
+pub(crate) fn wb_redirect(state: &AppState, headers: &HeaderMap, base_url: &str) -> Response {
+    Redirect::to(&append_wb_view_from_referer(
+        base_url,
+        &state.allowed_hosts,
+        headers,
+    ))
+    .into_response()
+}
+
 pub(crate) fn require_default_thread(
     ws: &Workspace,
 ) -> Result<&crate::workspace::ThreadData, Response> {
@@ -307,6 +359,15 @@ pub(crate) fn require_default_thread(
         .values()
         .next()
         .ok_or_else(|| (StatusCode::NOT_FOUND, "No threads initialized").into_response())
+}
+
+pub(crate) fn require_default_thread_or_redirect(
+    ws: &Workspace,
+) -> Result<&crate::workspace::ThreadData, Response> {
+    ws.threads
+        .values()
+        .next()
+        .ok_or_else(|| Redirect::to("/").into_response())
 }
 
 pub(crate) fn etag_matches(if_none_match: &str, etag: &str) -> bool {

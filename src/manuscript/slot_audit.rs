@@ -757,6 +757,56 @@ pub fn slot_mode_has_proof(ws: &Workspace, slot_insp: &super::sync::CardSlotInsp
     }
 }
 
+/// Look up statement fidelity and proof audit receipts for `slot_id`, falling back to any
+/// fingerprint-matching sibling slot for the same `card_ref` (so `Full <-> Defer/Sketch/Undo`
+/// mode transitions never discard valid hash-bound receipts without mutating `.evidence/`).
+pub fn resolve_slot_evidence_for_card(
+    receipts: &ManuscriptSlotReceiptsFile,
+    slot_id: &str,
+    card_ref: &str,
+    fp: Option<&SlotAuditFingerprints>,
+) -> (Option<SlotFidelityRecord>, Option<SlotProofAuditRecord>) {
+    let direct = receipts.slots.get(slot_id);
+    let mut stmt_rec = direct.and_then(|e| e.statement_fidelity.clone());
+    let mut proof_rec = direct.and_then(|e| e.proof_audit.clone());
+    if let Some(fp) = fp {
+        let pfx = format!("{card_ref}:");
+        if stmt_rec
+            .as_ref()
+            .is_none_or(|r| !r.matches_fingerprints(fp))
+            && let Some(matched) = receipts
+                .slots
+                .iter()
+                .filter(|(k, _)| k.as_str() != slot_id && k.starts_with(&pfx))
+                .find_map(|(_, ev)| {
+                    ev.statement_fidelity
+                        .as_ref()
+                        .filter(|r| r.matches_fingerprints(fp))
+                        .cloned()
+                })
+        {
+            stmt_rec = Some(matched);
+        }
+        if proof_rec
+            .as_ref()
+            .is_none_or(|r| !r.matches_fingerprints(fp))
+            && let Some(matched) = receipts
+                .slots
+                .iter()
+                .filter(|(k, _)| k.as_str() != slot_id && k.starts_with(&pfx))
+                .find_map(|(_, ev)| {
+                    ev.proof_audit
+                        .as_ref()
+                        .filter(|r| r.matches_fingerprints(fp))
+                        .cloned()
+                })
+        {
+            proof_rec = Some(matched);
+        }
+    }
+    (stmt_rec, proof_rec)
+}
+
 /// Evaluate current/stale/unchecked Statement Fidelity and Proof Audit state for every placed slot.
 pub fn evaluate_all_slot_audits(
     ws: &Workspace,
@@ -791,9 +841,8 @@ pub fn evaluate_all_slot_audits(
             && ((is_local_modified && (proof_differs || stmt_differs))
                 || (si.mode == CardRenderMode::Proof && fp.paired_statement_modified));
 
-        let ev = receipts.slots.get(&slot_id);
-        let stmt_rec = ev.and_then(|e| e.statement_fidelity.clone());
-        let proof_rec = ev.and_then(|e| e.proof_audit.clone());
+        let (stmt_rec, proof_rec) =
+            resolve_slot_evidence_for_card(receipts, &slot_id, &si.card_ref, Some(&fp));
 
         let statement_state = match &stmt_rec {
             Some(r) if r.matches_fingerprints(&fp) => SlotFidelityState::Current(r.verdict),

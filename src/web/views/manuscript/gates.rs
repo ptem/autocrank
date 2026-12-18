@@ -1,342 +1,58 @@
 use crate::drivers::DriversFile;
 use crate::manuscript::{
     CardSyncState, ManuscriptInspection, ManuscriptPrecheckReport, ManuscriptVerdict,
-    ManuscriptVerifyReceipt, ProseStashFile, heading_kind_label,
+    ManuscriptVerifyReceipt,
 };
 use crate::markdown::escape_html;
-use crate::merkle::WorkspaceEvaluation;
-use crate::model::{CardKind, EffortLevel, Lifecycle};
+use crate::model::EffortLevel;
 use crate::web::state::AccessMode;
-use crate::web::views::ui::{card_kind_code, render_driver_options};
-use crate::workspace::Workspace;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::web::views::ui::render_driver_options;
 
-pub(super) fn render_left_rail_inner(
-    ws: &Workspace,
-    ws_eval: &WorkspaceEvaluation,
-    insp: &ManuscriptInspection,
-    stash: &ProseStashFile,
-    mode: AccessMode,
-) -> String {
-    let ro = mode.is_read_only();
-    let placed_cards: BTreeSet<String> = insp
-        .manifest
-        .placed_cards()
-        .into_iter()
-        .map(|(c, _, _, _)| c)
-        .collect();
-
-    // Group unplaced non-dead-end active cards by thread.
-    let mut by_thread: BTreeMap<&str, Vec<(&str, &crate::model::ClaimDoc)>> = BTreeMap::new();
-    let mut unplaced_total = 0usize;
-    for (th_slug, td) in &ws.threads {
-        for (cid, card) in &td.claims {
-            if card.frontmatter.kind == CardKind::DeadEnd
-                || card.frontmatter.lifecycle != Lifecycle::Active
-            {
-                continue;
-            }
-            let full_ref = format!("{th_slug}/{cid}");
-            if !placed_cards.contains(&full_ref) {
-                by_thread
-                    .entry(th_slug.as_str())
-                    .or_default()
-                    .push((cid.as_str(), card));
-                unplaced_total += 1;
-            }
-        }
-    }
-
-    let heading_count = insp.manifest.sections.len();
-    let top_sec_count = insp.manifest.top_level_section_count();
-    let placed_count = placed_cards.len();
-    let metas = insp.manifest.heading_metas();
-    let mut pool_rows = String::new();
-    if unplaced_total == 0 {
-        pool_rows.push_str(
-            r#"<div class="ms-empty-note small muted">All active workspace cards are placed in this manuscript.</div>"#,
-        );
-    } else {
-        for (th, cards) in &by_thread {
-            let th_esc = escape_html(th);
-            pool_rows.push_str(&format!(
-                r#"<div class="ms-thread-head" data-ms-thread-group="{th_esc}"><span>{th_esc}</span><span class="tabular">{}</span></div>"#,
-                cards.len()
-            ));
-            for (cid, card) in cards {
-                let card_ref = format!("{th}/{cid}");
-                let is_missing = insp.missing_dep_pool.contains(&card_ref);
-                let is_clean = ws_eval.card(th, cid).is_some_and(|ev| ev.is_clean_green);
-                let has_flag = card.frontmatter.sources.iter().any(|rs| {
-                    let (sid, _) = crate::library::parse_source_ref(rs);
-                    ws.library
-                        .index
-                        .sources
-                        .get(sid)
-                        .is_some_and(|s| !s.scan_flags.is_empty())
-                });
-                let status_html = if is_missing {
-                    r#"<span class="ms-st warn"><span class="ms-dot warn"></span>Missing dep</span>"#
-                        .to_string()
-                } else if has_flag {
-                    r#"<span class="ms-st warn"><span class="ms-dot warn"></span>Flagged src</span>"#
-                        .to_string()
-                } else if !is_clean && card.frontmatter.kind == CardKind::Claim {
-                    r#"<span class="ms-st mute"><span class="ms-dot mute"></span>Unverified</span>"#
-                        .to_string()
-                } else {
-                    format!(
-                        r#"<span class="ms-st mute">{}</span>"#,
-                        card_kind_code(card.frontmatter.kind)
-                    )
-                };
-
-                let place_btn = if ro {
-                    String::new()
-                } else {
-                    format!(
-                        r#"<button type="button" class="btn ms-xs" data-ms-place-card="{}">+ Place</button>"#,
-                        escape_html(&card_ref)
-                    )
-                };
-                let drag_attr = if ro {
-                    String::new()
-                } else {
-                    format!(
-                        r#" draggable="true" data-ms-drag-card="{}""#,
-                        escape_html(&card_ref)
-                    )
-                };
-                let search_hay = escape_html(
-                    &format!("{} {}", card.frontmatter.title, card_ref).to_ascii_lowercase(),
-                );
-                pool_rows.push_str(&format!(
-                    r#"<div class="ms-tray-item{miss_cls}" data-ms-pool-item="1" data-ms-missing="{miss_flag}" data-ms-clean="{clean_flag}" data-ms-hay="{search_hay}"{drag_attr}>
-  <div class="ms-tray-top">
-    <span class="ms-tray-title" title="{title_esc}">{title_esc}</span>
-    {place_btn}
-  </div>
-  <div class="ms-tray-top">
-    <span class="mono subtle truncate ms-tray-slug">{slug_esc}</span>
-    {status_html}
-  </div>
-</div>"#,
-                    miss_cls = if is_missing { " is-missing-dep" } else { "" },
-                    miss_flag = if is_missing { "1" } else { "0" },
-                    clean_flag = if is_clean && !has_flag { "1" } else { "0" },
-                    title_esc = escape_html(&card.frontmatter.title),
-                    slug_esc = escape_html(cid),
-                ));
-            }
-        }
-    }
-
-    // Quiet collapsible Stashed prose tray (hidden completely when empty).
-    let stash_html = if stash.entries.is_empty() {
-        String::new()
-    } else {
-        let mut srows = String::new();
-        for entry in &stash.entries {
-            let preview_line = entry
-                .text
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("(empty snippet)");
-            let actions = if ro {
-                String::new()
-            } else {
-                format!(
-                    r#"<button type="button" class="btn ms-xs" data-ms-restore-stash="{}">+ Restore</button><button type="button" class="btn ms-icon-xs" data-ms-ask-delete-stash="{}" data-ms-label="{}" title="Delete stashed prose permanently">&times;</button>"#,
-                    escape_html(&entry.id),
-                    escape_html(&entry.id),
-                    escape_html(&entry.label)
-                )
-            };
-            srows.push_str(&format!(
-                r#"<div class="ms-stash-item">
-  <div class="ms-tray-top">
-    <span class="ms-tray-title" title="{prev_esc}">{prev_esc}</span>
-    <span class="ms-stash-acts">{actions}</span>
-  </div>
-  <div class="small subtle truncate">From {from_esc}</div>
-</div>"#,
-                prev_esc = escape_html(preview_line),
-                from_esc = escape_html(&entry.from_section),
-            ));
-        }
-        format!(
-            r#"<details class="ms-stash-box" open>
-  <summary class="ms-thread-head"><span>Stashed prose</span><span class="tabular">{}</span></summary>
-  <div class="ms-stash-list">{srows}</div>
-</details>"#,
-            stash.entries.len()
-        )
-    };
-
-    // Hierarchical Navigation pane with inline promote/demote and + child/section actions.
-    let mut nav_rows = String::new();
-    for (si, sec) in insp.manifest.sections.iter().enumerate() {
-        let meta = &metas[si];
-        let lvl = meta.level;
-        let sid = escape_html(&sec.id);
-        let title_esc = escape_html(&sec.title);
-        let num_esc = escape_html(&meta.number);
-        let drag_attr = if ro {
-            String::new()
-        } else {
-            format!(r#" draggable="true" data-ms-drag-sec="{si}""#)
-        };
-        let nav_acts = if ro {
-            String::new()
-        } else {
-            let mut acts = String::from(r#"<span class="ms-nav-acts">"#);
-            if meta.can_promote {
-                acts.push_str(&format!(
-                    r#"<button type="button" class="ms-nav-act" data-ms-promote-sec="{sid}" title="Promote to {}" aria-label="Promote heading">&larr;</button>"#,
-                    heading_kind_label(lvl - 1)
-                ));
-            }
-            if meta.can_demote {
-                acts.push_str(&format!(
-                    r#"<button type="button" class="ms-nav-act" data-ms-demote-sec="{sid}" title="Demote to {}" aria-label="Demote heading">&rarr;</button>"#,
-                    heading_kind_label(lvl + 1)
-                ));
-            }
-            let (add_lvl, add_title) = match lvl {
-                1 => (2u8, format!("Add subsection under {}", meta.number)),
-                2 => (3u8, format!("Add subsubsection under {}", meta.number)),
-                _ => (3u8, format!("Add subsubsection below {}", meta.number)),
-            };
-            acts.push_str(&format!(
-                r#"<button type="button" class="ms-nav-act is-add" data-ms-add-child="{sid}|{add_lvl}" title="{}" aria-label="{}">+</button>"#,
-                escape_html(&add_title),
-                escape_html(&add_title)
-            ));
-            acts.push_str("</span>");
-            acts
-        };
-        nav_rows.push_str(&format!(
-            r#"<div class="ms-nav-row is-l{lvl}" data-ms-nav-sec="{sid}" data-ms-sec-idx="{si}" data-ms-sec-level="{lvl}"{drag_attr}>
-  <button type="button" class="ms-nav-jump" data-ms-jump-sec="{sid}" title="{num_esc} {title_esc}"><span class="ms-nav-num mono">{num_esc}</span><span class="ms-nav-title">{title_esc}</span></button>
-  {nav_acts}
-</div>"#
-        ));
-        for it in &sec.items {
-            if let Some(slot_id) = it.effective_slot_id()
-                && let Some(slot) = insp.slots.get(&slot_id)
-            {
-                nav_rows.push_str(&render_nav_card_row(slot, lvl));
-            }
-        }
-    }
-    let nav_add_head = if ro {
-        String::new()
-    } else {
-        format!(
-            r#"<button type="button" class="btn ms-xs ghost" data-ms-insert-sec="{heading_count}" title="Add top-level section">+ Section</button>"#
-        )
-    };
-    let nav_add_foot = if ro {
-        String::new()
-    } else {
-        format!(
-            r#"<div class="ms-nav-foot"><button type="button" class="ms-nav-add-foot" data-ms-insert-sec="{heading_count}">+ Add section</button></div>"#
-        )
-    };
-    let toc_html = format!(
-        r#"<div class="ms-nav-head"><span class="mono subtle">{top_sec_count} sec &middot; {placed_count} cards</span>{nav_add_head}</div>
-<div class="ms-pane-scroll"><nav class="ms-nav-list" id="ms-nav-list" aria-label="Manuscript navigation">{nav_rows}{nav_add_foot}</nav></div>"#
-    );
-
-    format!(
-        r##"<div class="ms-rail-tabs" role="tablist">
-  <button type="button" class="ms-rail-tab is-active" data-ms-ltab="pool" role="tab" aria-selected="true">Card pool <span class="mono subtle tabular">{unplaced_total}</span></button>
-  <button type="button" class="ms-rail-tab" data-ms-ltab="map" role="tab" aria-selected="false">Navigation <span class="mono subtle tabular">{heading_count}</span></button>
-</div>
-<div class="ms-rail-panel" data-ms-lpanel="pool">
-  <div class="ms-tray-controls">
-    <input type="text" id="ms-pool-search" class="ms-inp" placeholder="Filter cards or threads..." aria-label="Filter unplaced cards" />
-    <div class="ms-seg ms-seg-full" id="ms-pool-filter">
-      <button type="button" data-ms-pfilter="all" class="is-active">All</button>
-      <button type="button" data-ms-pfilter="missing">Missing</button>
-      <button type="button" data-ms-pfilter="clean">Clean</button>
-    </div>
-  </div>
-  <div class="ms-pane-scroll">{pool_rows}{stash_html}</div>
-</div>
-<div class="ms-rail-panel" data-ms-lpanel="map" hidden>{toc_html}</div>"##
-    )
-}
-
-fn render_nav_card_row(slot: &crate::manuscript::CardSlotInspection, parent_level: u8) -> String {
-    let dot = match slot.state {
-        CardSyncState::LocalConflict | CardSyncState::MissingCard => {
-            r#"<span class="ms-dot err" title="Conflict"></span>"#
-        }
-        CardSyncState::CleanUpdate => {
-            r#"<span class="ms-dot warn" title="Upstream update"></span>"#
-        }
-        CardSyncState::LocalOverride => {
-            r#"<span class="ms-dot live" title="Local paper wording"></span>"#
-        }
-        CardSyncState::Synced => "",
-    };
-    format!(
-        r#"<button type="button" class="ms-nav-card is-under-l{parent_level}" data-ms-jump-slot="{slot_esc}" title="{env} {num}: {title}"><span class="ms-nav-card-code mono">{kind} {num}</span><span class="ms-nav-title">{title}</span>{dot}</button>"#,
-        slot_esc = escape_html(&slot.slot),
-        env = escape_html(&slot.env_label),
-        kind = escape_html(&slot.kind_code),
-        num = escape_html(&slot.display_number),
-        title = escape_html(&slot.title),
-    )
-}
-
-pub(super) fn count_right_rail_issues(
+pub(super) fn summarize_gates_issues(
     insp: &ManuscriptInspection,
     pre: &ManuscriptPrecheckReport,
-) -> usize {
-    pre.blockers.len()
+) -> (usize, bool) {
+    let conflicts = insp.conflict_slots().len();
+    let count = pre.blockers.len()
         + insp.clean_update_slots().len()
-        + insp.conflict_slots().len()
+        + conflicts
         + insp.missing_deps.values().map(Vec::len).sum::<usize>()
         + insp.out_of_order_deps.values().map(Vec::len).sum::<usize>()
         + insp.flagged_source_placed.len()
         + insp.unverified_backing.len()
-        + insp.macro_conflicts().len()
+        + insp.macro_conflicts().len();
+    (count, !pre.blockers.is_empty() || conflicts > 0)
 }
 
-pub(super) struct RightRailCtx<'a> {
+pub(super) struct GatesDrawerCtx<'a> {
     pub receipt: Option<&'a ManuscriptVerifyReceipt>,
     pub drivers: &'a DriversFile,
     pub default_referee: &'a str,
     pub default_effort: EffortLevel,
     pub active_job: Option<&'a str>,
+    pub issue_count: usize,
+    pub has_gate_err: bool,
     pub mode: AccessMode,
     pub csrf_token: &'a str,
 }
 
-pub(super) fn render_right_rail_inner(
+/// Render the on-demand slide-over Publication Gates drawer inner HTML (`Checks | Seam audit | Export`).
+/// Preserves ordered `[data-ms-rpanel="checks|seam|export"]`, `.ms-rr-sec`, and `[data-ms-seam-form]`
+/// so `manuscript-audit.js` SSE streaming and tests operate without modification.
+pub(super) fn render_gates_drawer_inner(
     insp: &ManuscriptInspection,
     pre: &ManuscriptPrecheckReport,
-    ctx: RightRailCtx<'_>,
+    ctx: &GatesDrawerCtx<'_>,
 ) -> String {
-    let RightRailCtx {
-        receipt,
-        drivers,
-        default_referee,
-        default_effort,
-        active_job,
-        mode,
-        csrf_token,
-    } = ctx;
-    let ro = mode.is_read_only();
+    let ro = ctx.mode.is_read_only();
     let slug_esc = escape_html(&insp.slug);
-    let csrf_esc = escape_html(csrf_token);
-    let issue_count = count_right_rail_issues(insp, pre);
-    let has_err = !pre.blockers.is_empty() || !insp.conflict_slots().is_empty();
+    let csrf_esc = escape_html(ctx.csrf_token);
+    let issue_count = ctx.issue_count;
+    let has_err = ctx.has_gate_err;
 
     let clean_slots = insp.clean_update_slots();
     let conflict_slots = insp.conflict_slots();
+    let macro_conflicts = insp.macro_conflicts();
     let override_slots: Vec<&str> = insp
         .slots
         .values()
@@ -348,7 +64,7 @@ pub(super) fn render_right_rail_inner(
     let mut checks_html = String::new();
     let accept_all_btn = if !ro && !clean_slots.is_empty() {
         format!(
-            r#"<button type="button" class="btn ms-xs" data-ms-accept-clean="1">Accept {} clean</button>"#,
+            r#"<button type="button" class="btn ms-xs" data-ms-accept-clean="1" title="Fast-forward all cleanly updated cards in the manuscript">Accept {} clean</button>"#,
             clean_slots.len()
         )
     } else {
@@ -365,7 +81,7 @@ pub(super) fn render_right_rail_inner(
         || !clean_slots.is_empty()
         || !insp.missing_deps.is_empty()
         || !insp.out_of_order_deps.is_empty()
-        || !insp.macro_conflicts().is_empty();
+        || !macro_conflicts.is_empty();
 
     if !has_sync_or_order {
         checks_html.push_str(
@@ -423,7 +139,7 @@ pub(super) fn render_right_rail_inner(
                 ));
             }
         }
-        for mc in insp.macro_conflicts() {
+        for mc in macro_conflicts {
             checks_html.push_str(&format!(
                 r#"<div class="ms-gate-row is-warn"><span class="muted">Macro clash:</span> <span class="mono">{}</span> differs across placed threads.</div>"#,
                 escape_html(&mc.command)
@@ -448,7 +164,7 @@ pub(super) fn render_right_rail_inner(
     }
     checks_html.push_str("</div>");
 
-    // Precheck section.
+    // Offline Precheck section.
     checks_html.push_str(
         r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Precheck</span><span class="mono">offline</span></div>"#,
     );
@@ -505,27 +221,13 @@ pub(super) fn render_right_rail_inner(
     checks_html.push_str("</div>");
 
     // 2. Seam audit tab body.
-    let (seam_tone, seam_html) = render_right_rail_seam_pane(
-        insp,
-        pre,
-        &slug_esc,
-        &csrf_esc,
-        &RightRailCtx {
-            receipt,
-            drivers,
-            default_referee,
-            default_effort,
-            active_job,
-            mode,
-            csrf_token,
-        },
-    );
+    let (seam_tone, seam_html) = render_seam_pane(insp, pre, &slug_esc, &csrf_esc, ctx);
 
     // 3. Export tab body.
     let src_name = insp.manifest.engine.source_filename();
-    let export_html = render_right_rail_export_pane(insp, &slug_esc, src_name, ro);
+    let export_html = render_export_pane(insp, &slug_esc, src_name, ro);
 
-    let active_seam = active_job.is_some();
+    let active_seam = ctx.active_job.is_some();
     let checks_badge = if issue_count > 0 {
         let tone = if has_err { "err" } else { "warn" };
         format!(r#" <span class="ms-st {tone} tabular">{issue_count}</span>"#)
@@ -539,10 +241,14 @@ pub(super) fn render_right_rail_inner(
     };
 
     format!(
-        r##"<div class="ms-rail-tabs" role="tablist">
-  <button type="button" class="ms-rail-tab{c_act}" data-ms-rtab="checks" role="tab">Checks{checks_badge}</button>
-  <button type="button" class="ms-rail-tab{s_act}" data-ms-rtab="seam" role="tab">Seam audit{seam_dot}</button>
-  <button type="button" class="ms-rail-tab" data-ms-rtab="export" role="tab">Export</button>
+        r##"<div class="ms-gates-head">
+  <span class="ms-gates-title">Publication gates</span>
+  <button type="button" class="btn ms-icon-xs" data-ms-close-gates="1" aria-label="Close gates drawer" title="Close (Esc)">&times;</button>
+</div>
+<div class="ms-rail-tabs" role="tablist">
+  <button type="button" class="ms-rail-tab{c_act}" data-ms-rtab="checks" role="tab" aria-selected="{c_sel}" title="Card sync status, dependency order, and offline prechecks">Checks{checks_badge}</button>
+  <button type="button" class="ms-rail-tab{s_act}" data-ms-rtab="seam" role="tab" aria-selected="{s_sel}" title="Run blind whole-manuscript referee seam audit">Seam audit{seam_dot}</button>
+  <button type="button" class="ms-rail-tab" data-ms-rtab="export" role="tab" aria-selected="false" title="Compile PDF, sync cards, configure formatting, or export to Gerby">Export</button>
 </div>
 <div class="ms-pane-scroll">
   <div data-ms-rpanel="checks"{c_hid}>{checks_html}</div>
@@ -555,17 +261,19 @@ pub(super) fn render_right_rail_inner(
 </div>"##,
         c_act = if active_seam { "" } else { " is-active" },
         s_act = if active_seam { " is-active" } else { "" },
+        c_sel = if active_seam { "false" } else { "true" },
+        s_sel = if active_seam { "true" } else { "false" },
         c_hid = if active_seam { " hidden" } else { "" },
         s_hid = if active_seam { "" } else { " hidden" },
     )
 }
 
-fn render_right_rail_seam_pane(
+fn render_seam_pane(
     insp: &ManuscriptInspection,
     pre: &ManuscriptPrecheckReport,
     slug_esc: &str,
     csrf_esc: &str,
-    ctx: &RightRailCtx<'_>,
+    ctx: &GatesDrawerCtx<'_>,
 ) -> (&'static str, String) {
     let ro = ctx.mode.is_read_only();
     let (seam_tone, seam_label) = match ctx.receipt {
@@ -674,7 +382,7 @@ fn render_right_rail_seam_pane(
             )
         };
         seam_html.push_str(&format!(
-            r#"<div class="ms-job-box" id="ms-live-job-box"><div class="ms-job-head"><span class="small muted" id="ms-job-label">Live seam audit output</span>{cancel_btn}</div><pre id="job-live-log" data-job-id="{jid_esc}" class="mono small"></pre></div>"#
+            r#"<div class="ms-job-box" id="ms-live-job-box"><div class="ms-job-head"><span class="small muted">Live seam audit output</span>{cancel_btn}</div><pre id="job-live-log" data-job-id="{jid_esc}" class="mono small" role="log" aria-live="polite" aria-atomic="false"></pre></div>"#
         ));
     }
     seam_html.push_str("</div>");
@@ -713,7 +421,7 @@ fn render_right_rail_seam_pane(
     (seam_tone, seam_html)
 }
 
-fn render_right_rail_export_pane(
+fn render_export_pane(
     insp: &ManuscriptInspection,
     slug_esc: &str,
     src_name: &str,

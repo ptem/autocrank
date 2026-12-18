@@ -27,25 +27,34 @@ window.__autocrankIsLibTreeEditing = function () {
   );
 };
 
+function readScopeMacros(el) {
+  var sc = el && el.querySelector(':scope > script[data-katex-macros="1"]');
+  if (!sc) return null;
+  try { var p = JSON.parse(sc.textContent || "{}"); return p && typeof p === "object" ? p : null; } catch (_) { return null; }
+}
+
 function renderAutocrankMath(root, extraMacros) {
   if (typeof window.renderMathInElement !== "function") return;
-  var macros = extraMacros
-    ? Object.assign({}, window.AUTOCRANK_MACROS || {}, extraMacros)
-    : (window.AUTOCRANK_MACROS || {});
+  var target = root || document.body;
+  var isScope = !!(target && target.classList && target.classList.contains("katex-macro-scope"));
+  var scopeMacros = isScope ? readScopeMacros(target) : null;
+  var macros = scopeMacros ? Object.assign({}, scopeMacros, extraMacros || {}) : (extraMacros ? Object.assign({}, window.AUTOCRANK_MACROS || {}, extraMacros) : (window.AUTOCRANK_MACROS || {}));
   try {
-    window.renderMathInElement(root || document.body, {
+    window.renderMathInElement(target, {
       delimiters: [
-        { left: "$$", right: "$$", display: true },
-        { left: "\\[", right: "\\]", display: true },
-        { left: "$", right: "$", display: false },
-        { left: "\\(", right: "\\)", display: false }
+        { left: "$$", right: "$$", display: true }, { left: "\\[", right: "\\]", display: true },
+        { left: "$", right: "$", display: false }, { left: "\\(", right: "\\)", display: false }
       ],
-      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code"],
-      macros: macros,
-      throwOnError: false,
-      errorColor: "var(--muted)"
+      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code"].concat(isScope ? [] : ["katex-macro-scope"]),
+      macros: macros, throwOnError: false, errorColor: "var(--muted)"
     });
   } catch (_) {}
+  if (!isScope && target && target.querySelectorAll) {
+    target.querySelectorAll(".katex-macro-scope").forEach(function (scEl) {
+      if (scEl.closest && scEl.closest("details:not([open])")) return;
+      renderAutocrankMath(scEl);
+    });
+  }
 }
 
 function applyRailState(side, hidden, persist) {
@@ -425,7 +434,13 @@ function submitInlineSaveForm(form, submitter) {
       if (res.ok && res.body && res.body.ok && res.body.redirect) {
         window.AUTOCRANK_DIRTY = false;
         if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
-        location.assign(res.body.redirect);
+        var nextUrl = new URL(res.body.redirect, location.href);
+        if (nextUrl.origin === location.origin && nextUrl.pathname === location.pathname && nextUrl.search === location.search) {
+          if (nextUrl.hash !== location.hash) location.hash = nextUrl.hash;
+          location.reload();
+        } else {
+          location.assign(res.body.redirect);
+        }
         return;
       }
       submitBtns.forEach(function (b) { b.disabled = false; });
@@ -458,7 +473,7 @@ document.addEventListener("input", function (e) {
 document.addEventListener("submit", function (e) {
   if (e.defaultPrevented) return;
   var form = e.target;
-  if (!form || !form.getAttribute || (form.closest && form.closest("[data-no-dirty]"))) return;
+  if (!form || !form.getAttribute) return;
   var msg = form.getAttribute("data-confirm-msg");
   if (msg && !window.confirm(msg)) {
     e.preventDefault();

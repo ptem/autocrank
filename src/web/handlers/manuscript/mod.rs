@@ -1,4 +1,5 @@
 mod audit;
+mod history;
 mod slots;
 mod structure;
 
@@ -6,9 +7,9 @@ pub use audit::{
     manuscript_audit_report_handler, slot_audit_proof_handler, slot_fidelity_handler,
     verify_workspace_manuscript_handler,
 };
+pub use history::{redo_manuscript_handler, save_section_tex_handler, undo_manuscript_handler};
 pub use slots::{
-    edit_slot_handler, seed_manuscript_handler, slot_editor_handler, splice_backing_handler,
-    update_meta_handler,
+    edit_slot_handler, slot_editor_handler, splice_backing_handler, update_meta_handler,
 };
 pub use structure::structure_manuscript_handler;
 
@@ -18,9 +19,9 @@ use crate::manuscript::{
     ManuscriptStartPreset, SeedTarget, compile_manuscript_pdf, compute_slot_diff_hunks,
     create_manuscript_with_options, export_manuscript_to_gerby_with_backing, inspect_manuscript,
     list_manuscripts, load_paper_manifest, manuscript_dir, parse_compile_error_summary,
-    parse_fenced_manuscript, parse_format_config_fields, save_global_manuscript_format,
-    save_paper_manifest, sync_manuscript_files, update_prose_block_in_file,
-    validate_manuscript_slug,
+    parse_fenced_manuscript, parse_format_config_fields, read_optional_file,
+    save_global_manuscript_format, save_paper_manifest, sync_manuscript_files,
+    update_prose_block_in_file, validate_manuscript_slug,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
@@ -93,7 +94,7 @@ pub async fn manuscript_index_handler(
         return Ok(Redirect::to(&dest).into_response());
     }
     let Some(td) = pick_active_thread(&ws, q.t.as_deref()) else {
-        return Err((StatusCode::NOT_FOUND, "No threads in workspace").into_response());
+        return Ok(Redirect::to("/").into_response());
     };
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
@@ -108,6 +109,7 @@ pub async fn manuscript_index_handler(
             active_job: None,
             msg: q.msg.as_deref(),
             err: q.err.as_deref(),
+            history: None,
         },
         chrome,
     );
@@ -124,7 +126,7 @@ pub async fn manuscript_page_handler(
     }
     let ws = load_ws(&state)?;
     let Some(td) = pick_active_thread(&ws, q.t.as_deref()) else {
-        return Err((StatusCode::NOT_FOUND, "No threads in workspace").into_response());
+        return Ok(Redirect::to("/").into_response());
     };
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
@@ -134,6 +136,7 @@ pub async fn manuscript_page_handler(
         q.job.as_deref()
     };
     let chrome = state.page_chrome().await;
+    let history = state.manuscript_history_summary(&slug);
     let html = render_manuscript_page(
         &ws,
         td,
@@ -144,6 +147,7 @@ pub async fn manuscript_page_handler(
             active_job,
             msg: q.msg.as_deref(),
             err: q.err.as_deref(),
+            history: Some(&history),
         },
         chrome,
     );
@@ -166,6 +170,7 @@ pub async fn manuscript_partial_handler(
     } else {
         q.job.as_deref()
     };
+    let history = state.manuscript_history_summary(&slug);
     let payload = build_manuscript_partial(
         &ws,
         &ws_eval,
@@ -176,6 +181,7 @@ pub async fn manuscript_partial_handler(
             active_job,
             msg: q.msg.as_deref(),
             err: q.err.as_deref(),
+            history: Some(&history),
         },
         state.mode,
         &state.csrf_token,
@@ -283,13 +289,27 @@ pub async fn new_manuscript_handler(
         .filter(|s| !s.is_empty())
         .collect();
     let seed = if !form.seed_for.trim().is_empty() {
-        form.seed_for
-            .trim()
-            .split_once('/')
-            .map(|(t, c)| SeedTarget::Cone {
-                thread: t.trim().to_string(),
-                card: c.trim().to_string(),
-            })
+        let sf = form.seed_for.trim();
+        let Some((t, c)) = sf.split_once('/') else {
+            return form_error_response(
+                &headers,
+                "/manuscript",
+                StatusCode::BAD_REQUEST,
+                format!("Invalid target card `{sf}` (expected `<thread>/<card>`)"),
+            );
+        };
+        if t.trim().is_empty() || c.trim().is_empty() {
+            return form_error_response(
+                &headers,
+                "/manuscript",
+                StatusCode::BAD_REQUEST,
+                format!("Invalid target card `{sf}` (expected `<thread>/<card>`)"),
+            );
+        }
+        Some(SeedTarget::Cone {
+            thread: t.trim().to_string(),
+            card: c.trim().to_string(),
+        })
     } else if !form.seed_thread.trim().is_empty() {
         Some(SeedTarget::Thread(form.seed_thread.trim().to_string()))
     } else {
@@ -346,24 +366,38 @@ pub async fn save_prose_handler(
     if validate_manuscript_slug(&slug).is_err() || req.prose_id.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "Invalid slug or prose_id");
     }
+    let _ms_guard = state.manuscript_lock.lock().await;
     let ws = match load_ws_api(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
     };
+    let before = history::capture_before_snapshot(&ws.root, &slug);
     let ws_eval = evaluate_workspace(&ws);
     let exp =
         (!req.expected_source_sha256.is_empty()).then_some(req.expected_source_sha256.as_str());
     match update_prose_block_in_file(&ws, &ws_eval, &slug, &req.prose_id, &req.text, exp) {
         Ok(new_sha) => {
+            let coalesce_key = format!("prose:{}", req.prose_id);
+            history::record_after_snapshot(
+                &state,
+                &slug,
+                "Edit prose",
+                Some(&coalesce_key),
+                before,
+            );
+            let hist_summary = state.manuscript_history_summary(&slug);
             let rendered_html = if req.text.trim().is_empty() {
                 r#"<span class="subtle">Click to write prose...</span>"#.to_string()
             } else {
-                crate::web::views::manuscript::render_manuscript_prose_preview(&req.text)
+                crate::web::views::manuscript::render_manuscript_prose_preview_for_slug(
+                    &ws, &ws_eval, &slug, &req.text,
+                )
             };
             Json(serde_json::json!({
                 "ok": true,
                 "source_sha256": new_sha,
-                "rendered_html": rendered_html
+                "rendered_html": rendered_html,
+                "history": hist_summary
             }))
             .into_response()
         }
@@ -398,15 +432,20 @@ pub async fn sync_cards_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
+    let _ms_guard = state.manuscript_lock.lock().await;
     let ws = match load_ws_api(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
     };
+    let before = history::capture_before_snapshot(&ws.root, &slug);
     let ws_eval = evaluate_workspace(&ws);
-    let act = match req.action.as_str() {
-        "accept_slot" => CardSyncAction::AcceptSlot(req.slot),
-        "accept_all_clean" => CardSyncAction::AcceptAllClean,
-        "keep_local" => CardSyncAction::KeepLocalOverride(req.slot),
+    let (act, hist_label) = match req.action.as_str() {
+        "accept_slot" => (CardSyncAction::AcceptSlot(req.slot), "Accept card update"),
+        "accept_all_clean" => (CardSyncAction::AcceptAllClean, "Sync all clean cards"),
+        "keep_local" => (
+            CardSyncAction::KeepLocalOverride(req.slot),
+            "Keep local wording",
+        ),
         other => {
             return json_err(
                 StatusCode::BAD_REQUEST,
@@ -417,21 +456,8 @@ pub async fn sync_cards_handler(
     if let Err(e) = sync_manuscript_files(&ws, &ws_eval, &slug, &act, &BTreeMap::new()) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    let drivers = load_drivers(&state.root).unwrap_or_default();
-    match build_manuscript_partial(
-        &ws,
-        &ws_eval,
-        &drivers,
-        &slug,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job: None,
-            msg: None,
-            err: None,
-        },
-        state.mode,
-        &state.csrf_token,
-    ) {
+    history::record_after_snapshot(&state, &slug, hist_label, None, before);
+    match history::build_partial_for_state(&state, &ws, &ws_eval, &slug, None, None) {
         Ok(partial) => Json(serde_json::json!({ "ok": true, "partial": partial })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -441,6 +467,8 @@ pub async fn sync_cards_handler(
 pub struct SaveFormatForm {
     #[serde(default)]
     csrf: String,
+    #[serde(default)]
+    thread: String,
     #[serde(default)]
     scope: String,
     #[serde(default)]
@@ -485,6 +513,7 @@ pub async fn save_paper_format_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return (StatusCode::BAD_REQUEST, "Invalid manuscript slug").into_response();
     }
+    let _ms_guard = state.manuscript_lock.lock().await;
     let ws = match load_ws_api(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
@@ -500,6 +529,7 @@ pub async fn save_paper_format_handler(
             );
         }
     };
+    let before = history::capture_before_snapshot(&ws.root, &slug);
     let mut manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
         Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
@@ -518,25 +548,19 @@ pub async fn save_paper_format_handler(
     ) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    history::record_after_snapshot(&state, &slug, "Update paper format", None, before);
     let dest = format!(
         "/manuscript/{}?msg=Paper+formatting+saved",
         percent_encode_query(&slug)
     );
     if wants_json(&headers) {
-        let drivers = load_drivers(&state.root).unwrap_or_default();
-        if let Ok(partial) = build_manuscript_partial(
+        if let Ok(partial) = history::build_partial_for_state(
+            &state,
             &ws,
             &ws_eval,
-            &drivers,
             &slug,
-            ManuscriptViewOpts {
-                active_slug: Some(&slug),
-                active_job: None,
-                msg: Some("Paper formatting saved."),
-                err: None,
-            },
-            state.mode,
-            &state.csrf_token,
+            Some("Paper formatting saved."),
+            None,
         ) {
             return Json(serde_json::json!({ "ok": true, "partial": partial })).into_response();
         }
@@ -550,44 +574,59 @@ pub async fn save_settings_manuscript_format_handler(
     headers: HeaderMap,
     Form(form): Form<SaveFormatForm>,
 ) -> Response {
-    if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return json_err(code, msg);
+    use crate::web::handlers::settings::{settings_err, settings_ok, verify_settings_mutation};
+    if let Err(resp) = verify_settings_mutation(&state, &headers, &form.csrf) {
+        return resp;
     }
+    let thread = Some(form.thread.as_str());
+    let err = |st, m: &str| settings_err(&headers, thread, "workspace", None, st, m);
     let parsed_fmt = match parse_format_config_fields(form.to_fields()) {
         Ok(f) => f,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()),
     };
 
     if form.scope.eq_ignore_ascii_case("project") {
         let proj_path = state.root.join("project.toml");
         let raw = match fs::read_to_string(&proj_path) {
             Ok(s) => s,
-            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
         let mut cfg: crate::model::ProjectConfig = match toml::from_str(&raw) {
             Ok(c) => c,
-            Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+            Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
         cfg.manuscript_format = (!parsed_fmt.is_empty()).then_some(parsed_fmt);
         let out = match toml::to_string_pretty(&cfg) {
             Ok(s) => s,
-            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
         if let Err(e) = atomic_write_bytes(&proj_path, out.as_bytes()) {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
-        return Json(
-            serde_json::json!({ "ok": true, "message": "Saved project paper formatting" }),
-        )
-        .into_response();
+        let msg = "Saved project paper formatting.";
+        return settings_ok(
+            &headers,
+            thread,
+            "workspace",
+            None,
+            msg,
+            serde_json::json!({ "ok": true, "message": msg }),
+        );
     }
 
     match save_global_manuscript_format(&parsed_fmt) {
         Ok(_) => {
-            Json(serde_json::json!({ "ok": true, "message": "Saved global paper formatting" }))
-                .into_response()
+            let msg = "Saved global paper formatting.";
+            settings_ok(
+                &headers,
+                thread,
+                "workspace",
+                None,
+                msg,
+                serde_json::json!({ "ok": true, "message": msg }),
+            )
         }
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 
@@ -659,10 +698,12 @@ pub async fn save_source_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
+    let _ms_guard = state.manuscript_lock.lock().await;
     let ws = match load_ws_api(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
     };
+    let before = history::capture_before_snapshot(&ws.root, &slug);
     let manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
         Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
@@ -672,9 +713,12 @@ pub async fn save_source_handler(
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let src_path = dir.join(manifest.engine.source_filename());
-    let existing = fs::read(&src_path).unwrap_or_default();
+    let existing = match read_optional_file(&src_path) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     if !req.expected_source_sha256.is_empty()
-        && sha256_bytes(&existing) != req.expected_source_sha256
+        && sha256_bytes(existing.as_bytes()) != req.expected_source_sha256
     {
         return json_err(
             StatusCode::CONFLICT,
@@ -683,9 +727,7 @@ pub async fn save_source_handler(
     }
     let normalized = req.raw_text.replace("\r\n", "\n");
     if !req.acknowledge_card_edits {
-        let existing_str = String::from_utf8_lossy(&existing);
-        let modified_cards =
-            detect_modified_card_blocks(&ws, &manifest, &existing_str, &normalized);
+        let modified_cards = detect_modified_card_blocks(&ws, &manifest, &existing, &normalized);
         if !modified_cards.is_empty() {
             return Json(serde_json::json!({
                 "ok": false,
@@ -698,21 +740,15 @@ pub async fn save_source_handler(
     if let Err(e) = atomic_write_bytes(&src_path, normalized.as_bytes()) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    history::record_after_snapshot(&state, &slug, "Edit raw source", None, before);
     let ws_eval = evaluate_workspace(&ws);
-    let drivers = load_drivers(&state.root).unwrap_or_default();
-    match build_manuscript_partial(
+    match history::build_partial_for_state(
+        &state,
         &ws,
         &ws_eval,
-        &drivers,
         &slug,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job: None,
-            msg: Some("Saved manuscript source."),
-            err: None,
-        },
-        state.mode,
-        &state.csrf_token,
+        Some("Saved manuscript source."),
+        None,
     ) {
         Ok(partial) => Json(serde_json::json!({ "ok": true, "partial": partial })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -799,13 +835,27 @@ pub async fn compile_manuscript_handler(
         Err(resp) => return resp,
     };
     match compile_manuscript_pdf(&ws, &slug).await {
-        Ok((_pdf, log_tail)) => Json(serde_json::json!({
-            "ok": true,
-            "pdf_url": format!("/manuscript/{}/pdf", percent_encode_query(&slug)),
-            "message": "Compiled paper.pdf.",
-            "log_tail": log_tail
-        }))
-        .into_response(),
+        Ok((pdf_path, log_tail)) => {
+            let pdf_version = fs::metadata(&pdf_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().to_string())
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().to_string());
+            let ws_eval = evaluate_workspace(&ws);
+            let pdf_anchors = inspect_manuscript(&ws, &ws_eval, &slug)
+                .map(|i| i.pdf_anchors)
+                .unwrap_or_default();
+            Json(serde_json::json!({
+                "ok": true,
+                "pdf_url": format!("/manuscript/{}/pdf", percent_encode_query(&slug)),
+                "pdf_version": pdf_version,
+                "pdf_anchors": pdf_anchors,
+                "message": "Compiled paper.pdf.",
+                "log_tail": log_tail
+            }))
+            .into_response()
+        }
         Err(e) => {
             let sum = parse_compile_error_summary(&e.to_string());
             (

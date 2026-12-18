@@ -1,23 +1,36 @@
+// Manuscript math/partial patching, Raw TeX view, compile flash, and Gerby export.
 (function () {
   window.autocrankCreateManuscriptTex = function (ctx) {
     var lastJumpLine = null;
     var lazyMathObserver = null;
+    var layoutResizeObserver = null;
+    var layoutSchedule = null;
+    var layoutWatchBound = false;
+    var resizeTimer = 0;
+
+    function typesetSlabTitles(slab) {
+      if (!slab || typeof renderAutocrankMath !== "function") return;
+      slab.querySelectorAll(".ms-slab-title").forEach(function (title) {
+        if (title.dataset.msMathDone === "1") return;
+        var txt = title.textContent || "";
+        if (txt.indexOf("$") >= 0 || txt.indexOf("\\(") >= 0 || txt.indexOf("\\[") >= 0) {
+          renderAutocrankMath(title);
+        }
+        title.dataset.msMathDone = "1";
+      });
+    }
 
     function typesetBlockMath(el) {
       if (!el || el.dataset.msMathDone === "1" || typeof renderAutocrankMath !== "function") return;
+      var sec = el.closest(".ms-sec-block");
+      if (sec && sec.classList.contains("is-rib-folded")) return;
       if (el.classList.contains("ms-card-slab")) {
-        var title = el.querySelector(".ms-slab-title");
-        if (title && title.dataset.msMathDone !== "1"
-            && (title.textContent.indexOf("$") >= 0 || title.textContent.indexOf("\\(") >= 0)) {
-          renderAutocrankMath(title);
-          title.dataset.msMathDone = "1";
-        }
-        var doc = el.closest(".ms-doc-canvas");
-        if (doc && doc.classList.contains("is-compact")) return;
+        typesetSlabTitles(el);
         var body = el.querySelector(".ms-card-slab-body");
         if (body) renderAutocrankMath(body);
         el.dataset.msMathDone = "1";
         markOverfullDisplayMath(el);
+        if (ctx.onMathTypeset) ctx.onMathTypeset();
         return;
       }
       if (el.classList.contains("ms-prose-block")) {
@@ -25,6 +38,7 @@
         if (ren) renderAutocrankMath(ren);
         el.dataset.msMathDone = "1";
         markOverfullDisplayMath(el);
+        if (ctx.onMathTypeset) ctx.onMathTypeset();
       }
     }
 
@@ -51,7 +65,7 @@
         renderAutocrankMath(hdr);
         hdr.dataset.msMathDone = "1";
       }
-      paperDoc.querySelectorAll(".ms-sec-title-ro").forEach(function (el) {
+      paperDoc.querySelectorAll(".ms-sec-title-ro, .ms-rib-title").forEach(function (el) {
         if (el.dataset.msMathDone !== "1"
             && (el.textContent.indexOf("$") >= 0 || el.textContent.indexOf("\\(") >= 0)) {
           renderAutocrankMath(el);
@@ -59,18 +73,10 @@
         }
       });
 
-      var isCompact = paperDoc.classList.contains("is-compact");
-      var blocks = paperDoc.querySelectorAll(".ms-card-slab, .ms-prose-block");
+      var blocks = paperDoc.querySelectorAll(".ms-sec-block:not(.is-rib-folded) .ms-card-slab, .ms-sec-block:not(.is-rib-folded) .ms-prose-block");
       if (!blocks.length) return;
 
-      if (isCompact) {
-        for (var c = 0; c < blocks.length; c++) {
-          if (blocks[c].classList.contains("ms-card-slab")) typesetBlockMath(blocks[c]);
-        }
-        return;
-      }
-
-      var scroller = paperDoc.closest(".ms-pane-scroll");
+      var scroller = document.getElementById("ms-paper-scroll");
       var scRect = (scroller && scroller.clientHeight > 0) ? scroller.getBoundingClientRect() : null;
       var eagerTop = scRect ? (scRect.top - 400) : -400;
       var eagerBottom = scRect ? (scRect.bottom + 700) : ((window.innerHeight || 1080) + 700);
@@ -86,10 +92,8 @@
             typesetBlockMath(blk);
             continue;
           }
-          if (br.top > eagerBottom) {
-            pastViewport = true;
-          }
-        } else if (!scRect && i < 4) {
+          if (br.top > eagerBottom) pastViewport = true;
+        } else if (!scRect && i < 6) {
           typesetBlockMath(blk);
           continue;
         }
@@ -101,7 +105,6 @@
         pending.forEach(typesetBlockMath);
         return;
       }
-
       lazyMathObserver = new IntersectionObserver(function (entries) {
         for (var e = 0; e < entries.length; e++) {
           if (!entries[e].isIntersecting) continue;
@@ -139,19 +142,19 @@
       var freshSecs = freshPaper.querySelectorAll(":scope > section.ms-sec-block");
       if (!sameOrderedKeys(liveSecs, freshSecs, "data-ms-sec-id")) return false;
 
+      // Ignore dynamically projected .ms-ghost-beat nodes when comparing section items!
       var itemSel = ":scope > .ms-sec-body > .ms-card-slab, :scope > .ms-sec-body > .ms-prose-block";
       for (var s = 0; s < liveSecs.length; s++) {
         var li = liveSecs[s].querySelectorAll(itemSel);
         var fi = freshSecs[s].querySelectorAll(itemSel);
         if (li.length !== fi.length) return false;
         for (var k = 0; k < li.length; k++) {
-          var lKey = li[k].getAttribute("data-ms-slot") || ("p:" + li[k].getAttribute("data-ms-prose-id"));
-          var fKey = fi[k].getAttribute("data-ms-slot") || ("p:" + fi[k].getAttribute("data-ms-prose-id"));
+          var lKey = li[k].getAttribute("data-ms-item-key");
+          var fKey = fi[k].getAttribute("data-ms-item-key");
           if (lKey !== fKey) return false;
         }
       }
 
-      // Structural skeleton matches: patch header, subbar, flash, TeX metadata, and ONLY changed blocks!
       var liveHead = centerEl.querySelector(".ms-center-head");
       var freshHead = freshRoot.querySelector(".ms-center-head");
       if (liveHead && freshHead) liveHead.replaceWith(freshHead);
@@ -165,18 +168,21 @@
         if (curHead && curHead.nextSibling) centerEl.insertBefore(freshFlash, curHead.nextSibling);
       }
 
-      var liveSub = centerEl.querySelector(".ms-paper-subbar");
-      var freshSub = freshRoot.querySelector(".ms-paper-subbar");
-      if (liveSub && freshSub) liveSub.replaceWith(freshSub);
-
-      var freshStyle = freshPaper.getAttribute("style");
-      if (freshStyle != null && livePaper.getAttribute("style") !== freshStyle) {
-        livePaper.setAttribute("style", freshStyle);
+      var liveCanvas = centerEl.querySelector("#ms-loom-canvas");
+      var freshCanvas = freshRoot.querySelector("#ms-loom-canvas");
+      if (liveCanvas && freshCanvas) {
+        var freshStyle = freshCanvas.getAttribute("style");
+        if (freshStyle != null && liveCanvas.getAttribute("style") !== freshStyle) {
+          liveCanvas.setAttribute("style", freshStyle);
+        }
       }
+      var liveMeas = centerEl.querySelector(".ms-paper-measure");
+      var freshMeas = freshRoot.querySelector(".ms-paper-measure");
+      if (liveMeas && freshMeas) liveMeas.replaceWith(freshMeas);
 
       var liveHdr = livePaper.querySelector("#ms-paper-header");
       var freshHdr = freshPaper.querySelector("#ms-paper-header");
-      if (liveHdr && freshHdr) {
+      if (liveHdr && freshHdr && !liveHdr.classList.contains("is-editing") && !liveHdr.querySelector(".is-editing")) {
         liveHdr.replaceWith(freshHdr);
         if (typeof renderAutocrankMath === "function") {
           renderAutocrankMath(freshHdr);
@@ -188,54 +194,56 @@
       for (var si = 0; si < liveSecs.length; si++) {
         var ls = liveSecs[si];
         var fs = freshSecs[si];
-        if (ls.className !== fs.className) ls.className = fs.className;
+        var wasFolded = ls.classList.contains("is-rib-folded");
+        ls.className = fs.className + (wasFolded ? " is-rib-folded" : "");
+        var lRib = ls.querySelector(":scope > .ms-rib-row");
+        var fRib = fs.querySelector(":scope > .ms-rib-row");
+        if (lRib && fRib && lRib.innerHTML !== fRib.innerHTML) {
+          fRib.hidden = lRib.hidden;
+          lRib.replaceWith(fRib);
+        }
         var lsh = ls.querySelector(":scope > .ms-sec-head");
         var fsh = fs.querySelector(":scope > .ms-sec-head");
         if (lsh && fsh && lsh.innerHTML !== fsh.innerHTML) {
+          fsh.hidden = lsh.hidden;
           lsh.replaceWith(fsh);
-          if (typeof renderAutocrankMath === "function") {
-            var roT = fsh.querySelector(".ms-sec-title-ro");
-            if (roT && (roT.textContent.indexOf("$") >= 0 || roT.textContent.indexOf("\\(") >= 0)) {
-              renderAutocrankMath(roT);
-              roT.dataset.msMathDone = "1";
-            }
-          }
         }
+        var lTex = ls.querySelector(":scope > .ms-sec-tex-wrap");
+        var fTex = fs.querySelector(":scope > .ms-sec-tex-wrap");
+        if (lTex && fTex && lTex.hidden) {
+          lTex.replaceWith(fTex);
+        }
+
         var lItems = ls.querySelectorAll(itemSel);
         var fItems = fs.querySelectorAll(itemSel);
         for (var j = 0; j < lItems.length; j++) {
           var lEl = lItems[j];
           var fEl = fItems[j];
           var wasTypeset = lEl.dataset.msMathDone === "1";
+          var wasFocused = lEl.classList.contains("is-focused");
           if (lEl.hasAttribute("data-ms-slot")) {
-            var sameSlab = lEl.getAttribute("data-ms-slab-sig") === fEl.getAttribute("data-ms-slab-sig")
-              && !lEl.classList.contains("is-editing")
-              && !lEl.querySelector(".ms-slab-editor, .ms-diff-drawer");
+            if (lEl.classList.contains("is-editing")) continue;
+            var sameSlab = lEl.getAttribute("data-ms-slab-sig") === fEl.getAttribute("data-ms-slab-sig");
             if (sameSlab) continue;
             var prevBody = lEl.querySelector(".ms-card-slab-body[data-ms-body-sig]");
             var nextBody = fEl.querySelector(".ms-card-slab-body[data-ms-body-sig]");
             var reuseBody = wasTypeset && prevBody && nextBody
               && prevBody.getAttribute("data-ms-body-sig") === nextBody.getAttribute("data-ms-body-sig");
+            if (wasFocused) fEl.classList.add("is-focused");
             lEl.replaceWith(fEl);
             if (reuseBody) {
               prevBody.hidden = false;
               nextBody.replaceWith(prevBody);
+              typesetSlabTitles(fEl);
               fEl.dataset.msMathDone = "1";
-              if (typeof renderAutocrankMath === "function") {
-                var tEl = fEl.querySelector(".ms-slab-title");
-                if (tEl && (tEl.textContent.indexOf("$") >= 0 || tEl.textContent.indexOf("\\(") >= 0)) {
-                  renderAutocrankMath(tEl);
-                  tEl.dataset.msMathDone = "1";
-                }
-              }
             } else if (wasTypeset) {
               typesetBlockMath(fEl);
             } else {
               needReobserve = true;
             }
           } else {
-            var sameProse = lEl.getAttribute("data-ms-block-sig") === fEl.getAttribute("data-ms-block-sig")
-              && !lEl.classList.contains("is-editing");
+            if (lEl.classList.contains("is-editing")) continue;
+            var sameProse = lEl.getAttribute("data-ms-block-sig") === fEl.getAttribute("data-ms-block-sig");
             if (sameProse) continue;
             lEl.replaceWith(fEl);
             if (wasTypeset) typesetBlockMath(fEl);
@@ -245,33 +253,40 @@
       }
       if (needReobserve) observeLazyMath(livePaper);
 
-      // Refresh hidden TeX source / meta and PDF panel without disturbing untouched Paper slabs.
+      // Update Stash popover in ws-bar if it changed, without touching Split PDF iframe stage!
+      var liveStash = centerEl.querySelector(".ms-stash-anchor");
+      var freshStash = freshRoot.querySelector(".ms-stash-anchor");
+      if (liveStash && freshStash) liveStash.replaceWith(freshStash);
+      else if (liveStash && !freshStash) liveStash.remove();
+      else if (!liveStash && freshStash) {
+        var wsLeft = centerEl.querySelector(".ms-ws-left");
+        if (wsLeft) wsLeft.appendChild(freshStash);
+      }
+
+      // Refresh Raw TeX backing fields without disturbing the active Paper/Split PDF pane.
       var liveTa = centerEl.querySelector("#ms-raw-source-ta");
       var freshTa = freshRoot.querySelector("#ms-raw-source-ta");
-      if (liveTa && freshTa) liveTa.value = freshTa.value;
+      var rawChanged = false;
+      if (liveTa && freshTa) {
+        if (liveTa.defaultValue !== freshTa.value) rawChanged = true;
+        liveTa.defaultValue = freshTa.value;
+        if (!liveTa.classList.contains("is-editing")) {
+          if (liveTa.value !== freshTa.value) rawChanged = true;
+          liveTa.value = freshTa.value;
+        }
+      }
       var liveMeta = centerEl.querySelector("#ms-tex-meta");
       var freshMeta = freshRoot.querySelector("#ms-tex-meta");
-      if (liveMeta && freshMeta) liveMeta.textContent = freshMeta.textContent;
+      if (liveMeta && freshMeta && liveMeta.textContent !== freshMeta.textContent) {
+        liveMeta.textContent = freshMeta.textContent;
+        rawChanged = true;
+      }
       var codePane = centerEl.querySelector("#ms-code-pane");
-      if (codePane) {
+      if (codePane && rawChanged) {
         codePane.dataset.msRendered = "";
         codePane.textContent = "";
       }
-      var livePdf = centerEl.querySelector('[data-ms-panel="pdf"]');
-      var freshPdf = freshRoot.querySelector('[data-ms-panel="pdf"]');
-      if (livePdf && freshPdf && livePdf.innerHTML !== freshPdf.innerHTML) {
-        livePdf.innerHTML = freshPdf.innerHTML;
-      }
       return true;
-    }
-
-    function applyCenterPartial(centerEl, centerHtml) {
-      if (!centerEl || typeof centerHtml !== "string") return false;
-      if (tryPatchCenterInPlace(centerEl, centerHtml)) return true;
-      var prevBodies = captureRenderedBodies(document.getElementById("ms-paper-doc"));
-      centerEl.innerHTML = centerHtml;
-      restoreAndTypesetMath(document.getElementById("ms-paper-doc"), prevBodies);
-      return false;
     }
 
     function captureRenderedBodies(paperDoc) {
@@ -279,55 +294,80 @@
       if (!paperDoc) return map;
       paperDoc.querySelectorAll(".ms-card-slab[data-ms-slot]").forEach(function (slab) {
         if (slab.dataset.msMathDone !== "1") return;
-        var key = "slot:" + slab.getAttribute("data-ms-slot");
         var body = slab.querySelector(".ms-card-slab-body[data-ms-body-sig]");
-        if (body) map[key] = { sig: body.getAttribute("data-ms-body-sig"), el: body };
+        if (body) map["slot:" + slab.getAttribute("data-ms-slot")] = { sig: body.getAttribute("data-ms-body-sig"), el: body };
       });
       paperDoc.querySelectorAll(".ms-prose-block[data-ms-prose-id]").forEach(function (blk) {
         if (blk.dataset.msMathDone !== "1") return;
-        var key = "prose:" + blk.getAttribute("data-ms-prose-id");
         var ren = blk.querySelector(".ms-prose-rendered[data-ms-body-sig]");
-        if (ren) map[key] = { sig: ren.getAttribute("data-ms-body-sig"), el: ren };
+        if (ren) map["prose:" + blk.getAttribute("data-ms-prose-id")] = { sig: ren.getAttribute("data-ms-body-sig"), el: ren };
       });
       return map;
     }
 
-    function restoreAndTypesetMath(paperDoc, prevBodies) {
-      if (!paperDoc || typeof renderAutocrankMath !== "function") return;
-      var cached = prevBodies || Object.create(null);
+    function applyCenterPartial(centerEl, centerHtml) {
+      if (!centerEl || typeof centerHtml !== "string") return false;
+      if (tryPatchCenterInPlace(centerEl, centerHtml)) return true;
 
-      paperDoc.querySelectorAll(".ms-card-slab[data-ms-slot]").forEach(function (slab) {
-        var body = slab.querySelector(".ms-card-slab-body");
-        if (!body) return;
-        var key = "slot:" + slab.getAttribute("data-ms-slot");
-        var sig = body.getAttribute("data-ms-body-sig");
-        var prev = cached[key];
-        if (prev && sig && prev.sig === sig) {
-          prev.el.hidden = false;
-          body.replaceWith(prev.el);
-          slab.dataset.msMathDone = "1";
-          var title = slab.querySelector(".ms-slab-title");
-          if (title && (title.textContent.indexOf("$") >= 0 || title.textContent.indexOf("\\(") >= 0)) {
-            renderAutocrankMath(title);
-            title.dataset.msMathDone = "1";
+      // Full structural swap: preserve Split PDF live iframe stage and active editors if present!
+      var prevBodies = captureRenderedBodies(document.getElementById("ms-paper-doc"));
+      var prevEditors = Object.create(null);
+      centerEl.querySelectorAll(".ms-card-slab.is-editing[data-ms-slot]").forEach(function (sl) {
+        var host = sl.querySelector(".ms-slab-editor-host");
+        if (host) prevEditors[sl.getAttribute("data-ms-slot")] = host;
+      });
+      var oldPdfStage = document.getElementById("ms-pdf-stage");
+      var oldPdfHasFrame = !!(oldPdfStage && oldPdfStage.querySelector("iframe.pdf-frame"));
+      if (oldPdfHasFrame && oldPdfStage.parentNode) {
+        oldPdfStage.parentNode.removeChild(oldPdfStage);
+      }
+      disconnectLayoutResizeObserver();
+      centerEl.innerHTML = centerHtml;
+      observeLayoutResize();
+      if (oldPdfHasFrame) {
+        var newPdfStage = document.getElementById("ms-pdf-stage");
+        if (newPdfStage && newPdfStage.parentNode) {
+          var freshSrc = newPdfStage.getAttribute("data-pdf-src");
+          if (freshSrc) oldPdfStage.setAttribute("data-pdf-src", freshSrc);
+          newPdfStage.replaceWith(oldPdfStage);
+        }
+      }
+
+      var paperDoc = document.getElementById("ms-paper-doc");
+      if (paperDoc && typeof renderAutocrankMath === "function") {
+        paperDoc.querySelectorAll(".ms-card-slab[data-ms-slot]").forEach(function (slab) {
+          var slotKey = slab.getAttribute("data-ms-slot");
+          var body = slab.querySelector(".ms-card-slab-body");
+          if (body) {
+            var prev = prevBodies["slot:" + slotKey];
+            if (prev && prev.sig && prev.sig === body.getAttribute("data-ms-body-sig")) {
+              prev.el.hidden = false;
+              body.replaceWith(prev.el);
+              typesetSlabTitles(slab);
+              slab.dataset.msMathDone = "1";
+            }
           }
-        }
-      });
-
-      paperDoc.querySelectorAll(".ms-prose-block[data-ms-prose-id]").forEach(function (blk) {
-        var ren = blk.querySelector(".ms-prose-rendered");
-        if (!ren) return;
-        var key = "prose:" + blk.getAttribute("data-ms-prose-id");
-        var sig = ren.getAttribute("data-ms-body-sig");
-        var prev = cached[key];
-        if (prev && sig && prev.sig === sig) {
-          prev.el.hidden = false;
-          ren.replaceWith(prev.el);
-          blk.dataset.msMathDone = "1";
-        }
-      });
-
-      observeLazyMath(paperDoc);
+          var savedHost = prevEditors[slotKey];
+          if (savedHost) {
+            var freshHost = slab.querySelector(".ms-slab-editor-host");
+            if (freshHost) freshHost.replaceWith(savedHost);
+            slab.classList.add("is-editing");
+            var bEl = slab.querySelector(".ms-card-slab-body");
+            if (bEl) bEl.hidden = true;
+          }
+        });
+        paperDoc.querySelectorAll(".ms-prose-block[data-ms-prose-id]").forEach(function (blk) {
+          var ren = blk.querySelector(".ms-prose-rendered");
+          if (!ren) return;
+          var prev = prevBodies["prose:" + blk.getAttribute("data-ms-prose-id")];
+          if (prev && prev.sig && prev.sig === ren.getAttribute("data-ms-body-sig")) {
+            prev.el.hidden = false;
+            ren.replaceWith(prev.el);
+            blk.dataset.msMathDone = "1";
+          }
+        });
+      }
+      return false;
     }
 
     function clearSourceJump() {
@@ -380,43 +420,29 @@
             var toks = rest.slice(6).trim().split(/\s+/);
             var slotKey = toks[0] || "";
             for (var t = 0; t < toks.length; t++) {
-              if (toks[t].indexOf("slot=") === 0) {
-                slotKey = toks[t].slice(5);
-                break;
-              }
+              if (toks[t].indexOf("slot=") === 0) { slotKey = toks[t].slice(5); break; }
             }
-            var bkey = "slot:" + slotKey;
-            blockKey = bkey;
-            inCardKey = bkey;
+            blockKey = "slot:" + slotKey;
+            inCardKey = blockKey;
             inCardState = slotStates[slotKey] || "";
             cls = "is-fence-card";
           } else if (rest.indexOf("end ") === 0 || rest === "end") {
-            blockKey = inCardKey;
-            inCardKey = null;
-            inCardState = "";
-            cls = "is-fence-card";
+            blockKey = inCardKey; inCardKey = null; inCardState = ""; cls = "is-fence-card";
           } else if (rest.indexOf("prose ") === 0) {
             var pid = rest.slice(6).trim().split(/\s+/)[0] || "";
-            var pkey = "prose:" + pid;
-            blockKey = pkey;
-            inProseKey = pkey;
-            cls = "is-fence-prose";
+            blockKey = "prose:" + pid; inProseKey = blockKey; cls = "is-fence-prose";
           } else if (rest.indexOf("end-prose") === 0) {
-            blockKey = inProseKey;
-            inProseKey = null;
-            cls = "is-fence-prose";
+            blockKey = inProseKey; inProseKey = null; cls = "is-fence-prose";
           } else {
             cls = "is-fence-prose";
           }
         } else if (inCardKey) {
           blockKey = inCardKey;
-          if (inCardState === "conflict") cls = "is-conflict-code";
-          else if (inCardState === "stale") cls = "is-stale-code";
-          else if (inCardState === "override") cls = "is-override-code";
-          else cls = "is-synced";
+          cls = inCardState === "conflict" ? "is-conflict-code"
+            : inCardState === "stale" ? "is-stale-code"
+            : inCardState === "override" ? "is-override-code" : "is-synced";
         } else if (inProseKey) {
-          blockKey = inProseKey;
-          cls = "is-prose-code";
+          blockKey = inProseKey; cls = "is-prose-code";
         }
 
         var blockAttr = blockKey ? (' data-ms-block="' + esc(blockKey) + '"') : "";
@@ -433,39 +459,6 @@
       codePane.innerHTML = chunks.join("");
       codePane.dataset.msRendered = "1";
       return codePane;
-    }
-
-    function syncTexViewState(isTex, isSplit, compact) {
-      var paperDoc = document.getElementById("ms-paper-doc");
-      var paperScroll = document.getElementById("ms-paper-scroll");
-      var previewCol = document.getElementById("ms-split-preview-col");
-      if (isTex) {
-        ensureCodePane();
-        if (isSplit && paperDoc && previewCol) {
-          if (paperDoc.parentElement !== previewCol) {
-            previewCol.appendChild(paperDoc);
-          }
-          paperDoc.classList.add("is-split-mirror");
-          paperDoc.classList.remove("is-compact");
-          observeLazyMath(paperDoc);
-        } else if (paperDoc && paperScroll) {
-          if (paperDoc.parentElement !== paperScroll) paperScroll.appendChild(paperDoc);
-          paperDoc.classList.remove("is-split-mirror");
-          paperDoc.classList.toggle("is-compact", !!compact);
-        }
-      } else {
-        if (paperDoc && paperScroll && paperDoc.parentElement !== paperScroll) {
-          paperScroll.appendChild(paperDoc);
-        }
-        if (paperDoc) {
-          paperDoc.classList.remove("is-split-mirror");
-          paperDoc.classList.toggle("is-compact", !!compact);
-          var paperPanel = document.querySelector('[data-ms-panel="paper"]');
-          if (paperPanel && !paperPanel.hidden) {
-            observeLazyMath(paperDoc);
-          }
-        }
-      }
     }
 
     function jumpToSourceBlock(blockKey, label) {
@@ -540,9 +533,7 @@
         jBtn.type = "button";
         jBtn.className = "btn ms-xs ghost";
         jBtn.textContent = "View L" + o.errorLine + " in TeX";
-        jBtn.addEventListener("click", function () {
-          jumpToSourceLine(o.errorLine, "Compile error");
-        });
+        jBtn.addEventListener("click", function () { jumpToSourceLine(o.errorLine, "Compile error"); });
         acts.appendChild(jBtn);
       }
       var pre = null;
@@ -586,9 +577,7 @@
       if (!ta || !lineNo || lineNo < 1) return;
       var lines = (ta.value || "").split("\n");
       var pos = 0;
-      for (var i = 0; i < Math.min(lineNo - 1, lines.length); i++) {
-        pos += lines[i].length + 1;
-      }
+      for (var i = 0; i < Math.min(lineNo - 1, lines.length); i++) pos += lines[i].length + 1;
       ta.focus();
       try { ta.setSelectionRange(pos, pos); } catch (_) {}
       var approxLineH = parseFloat(getComputedStyle(ta).lineHeight) || 19;
@@ -628,7 +617,7 @@
       if (note) {
         note.textContent = hasRemoved
           ? "Removing % autocrank:begin/end fence comments detaches sync tracking for that card. Card files under threads/ and Merkle hashes stay untouched."
-          : "Card files under threads/ and downstream Merkle hashes stay untouched. Modified block(s) will be marked as local paper wording so bulk card sync does not overwrite your wording, and you can diff or revert to the canonical card anytime.";
+          : "Card files under threads/ and downstream Merkle hashes stay untouched. Modified block(s) will be marked as local paper wording.";
       }
       if (dlg && typeof dlg.showModal === "function") dlg.showModal();
     }
@@ -660,15 +649,9 @@
       if (root && root.classList && (root.classList.contains("ms-card-slab") || root.classList.contains("ms-prose-block"))) {
         host = root;
       } else {
-        var paperDoc = document.getElementById("ms-paper-doc");
-        if (!paperDoc) return;
         var paperPanel = document.querySelector('[data-ms-panel="paper"]');
-        var texPanel = document.querySelector('[data-ms-panel="tex"]');
-        var previewCol = document.getElementById("ms-split-preview-col");
-        var paperVisible = (paperPanel && !paperPanel.hidden)
-          || (texPanel && !texPanel.hidden && previewCol && !previewCol.hidden);
-        if (!paperVisible) return;
-        host = paperDoc;
+        if (paperPanel && paperPanel.hidden) return;
+        host = document.getElementById("ms-paper-doc");
       }
       if (!host) return;
       var nodes = host.querySelectorAll(".katex-display");
@@ -681,38 +664,71 @@
         checks.push([el, el.scrollWidth > cw + 2]);
       }
       for (var j = 0; j < checks.length; j++) {
-        var item = checks[j];
-        var target = item[0];
-        var over = item[1];
+        var target = checks[j][0];
+        var over = checks[j][1];
         if (target.classList.contains("is-overfull") !== over) {
           target.classList.toggle("is-overfull", over);
-          if (over) {
-            target.setAttribute("title", "Wider than configured page textwidth — may trigger Overfull \\hbox in PDF");
-          } else {
-            target.removeAttribute("title");
-          }
+          if (over) target.setAttribute("title", "Wider than configured page textwidth");
+          else target.removeAttribute("title");
         }
       }
     }
 
-    function watchLayoutForOverfull(shellEl) {
-      var schedule = function () {
-        requestAnimationFrame(function () { markOverfullDisplayMath(shellEl); });
-      };
-      window.addEventListener("load", schedule);
-      window.addEventListener("resize", schedule);
-      if (document.fonts && document.fonts.ready) {
-        document.fonts.ready.then(schedule);
+    function disconnectLayoutResizeObserver() {
+      if (layoutResizeObserver) {
+        try { layoutResizeObserver.disconnect(); } catch (_) {}
+        layoutResizeObserver = null;
       }
-      if (typeof ResizeObserver === "function") {
-        var center = document.getElementById("ms-center");
-        if (center && !center._msOverfullRO) {
-          center._msOverfullRO = new ResizeObserver(schedule);
-          center._msOverfullRO.observe(center);
-        }
-      }
-      setTimeout(schedule, 60);
     }
+
+    function observeLayoutResize() {
+      if (!layoutSchedule || typeof ResizeObserver !== "function") return;
+      disconnectLayoutResizeObserver();
+      var sc = document.getElementById("ms-paper-scroll");
+      if (sc) {
+        layoutResizeObserver = new ResizeObserver(layoutSchedule);
+        layoutResizeObserver.observe(sc);
+      }
+    }
+
+    function watchLayoutForOverfull(shellEl) {
+      layoutSchedule = function () {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(function () {
+          requestAnimationFrame(function () {
+            markOverfullDisplayMath(shellEl);
+            if (ctx.onMathTypeset) ctx.onMathTypeset();
+          });
+        }, 80);
+      };
+      if (!layoutWatchBound) {
+        layoutWatchBound = true;
+        window.addEventListener("load", layoutSchedule);
+        window.addEventListener("resize", layoutSchedule);
+        if (document.fonts && document.fonts.ready) document.fonts.ready.then(layoutSchedule);
+      }
+      observeLayoutResize();
+    }
+
+    function confirmDiscardRawEdit() {
+      var ta = document.getElementById("ms-raw-source-ta");
+      if (!ta || !ta.classList.contains("is-editing")) return true;
+      if (!window.confirm("Discard unsaved Raw TeX edits?")) return false;
+      ta.value = ta.defaultValue;
+      ta.classList.remove("is-editing");
+      var sh = document.getElementById("ms-shell");
+      window.AUTOCRANK_DIRTY = !!(sh && sh.querySelector(".is-editing"));
+      return true;
+    }
+
+    document.addEventListener("input", function (ev) {
+      var ta = ev.target;
+      if (!ta || ta.id !== "ms-raw-source-ta") return;
+      var dirty = ta.value !== ta.defaultValue;
+      ta.classList.toggle("is-editing", dirty);
+      var sh = document.getElementById("ms-shell");
+      window.AUTOCRANK_DIRTY = dirty || !!(sh && sh.querySelector(".is-editing"));
+    });
 
     document.addEventListener("click", function (ev) {
       var id = ev.target && ev.target.id;
@@ -721,6 +737,32 @@
       if (dlg && dlg.open) dlg.close();
       if (id === "ms-raw-card-confirm") saveRawSource(true);
     });
+
+    function runCompile() {
+      var btn = document.getElementById("ms-compile-btn");
+      var st = document.getElementById("ms-compile-status");
+      if (btn) { btn.disabled = true; btn.textContent = "Compiling..."; }
+      if (st) st.textContent = "Compiling manuscript...";
+      ctx.postJson("/manuscript/" + encodeURIComponent(ctx.getSlug()) + "/compile", {}).then(function (res) {
+        if (btn) { btn.disabled = false; btn.textContent = "Compile"; }
+        if (res.ok && res.body) {
+          if (ctx.ackVersion) ctx.ackVersion();
+          if (st) st.textContent = res.body.message || "Compiled paper.pdf.";
+          ctx.showToast("Compiled paper.pdf.", false);
+          if (ctx.onCompiled) ctx.onCompiled(res.body);
+        } else {
+          var msg = (res.body && res.body.error) || "Compilation failed";
+          if (st) st.textContent = msg;
+          ctx.showToast(msg, true, {
+            errorLine: res.body && res.body.error_line,
+            logExcerpt: res.body && res.body.log_excerpt
+          });
+        }
+      }).catch(function (e) {
+        if (btn) { btn.disabled = false; btn.textContent = "Compile"; }
+        ctx.showToast("Compile error: " + (e.message || String(e)), true);
+      });
+    }
 
     function runGerbyExport() {
       var btn0 = document.getElementById("ms-gerby-btn");
@@ -757,7 +799,7 @@
       applyCenterPartial: applyCenterPartial,
       observeLazyMath: observeLazyMath,
       ensureMathFor: ensureMathFor,
-      syncTexViewState: syncTexViewState,
+      ensureCodePane: ensureCodePane,
       clearSourceJump: clearSourceJump,
       jumpToSourceBlock: jumpToSourceBlock,
       jumpToSourceLine: jumpToSourceLine,
@@ -765,8 +807,10 @@
       scrollRawTextareaToLine: scrollRawTextareaToLine,
       consumeJumpLine: consumeJumpLine,
       saveRawSource: saveRawSource,
+      confirmDiscardRawEdit: confirmDiscardRawEdit,
       markOverfullDisplayMath: markOverfullDisplayMath,
       watchLayoutForOverfull: watchLayoutForOverfull,
+      runCompile: runCompile,
       runGerbyExport: runGerbyExport
     };
   };

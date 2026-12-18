@@ -79,6 +79,9 @@ pub struct SyncState {
     /// Preserves `--pull-default` / feature-branch default-branch merging across conflict resume.
     #[serde(default)]
     pub pull_default_into_branch: bool,
+    /// Preserves `--pull-only` across conflict resume so finishing a pull does not push.
+    #[serde(default)]
+    pub pull_only: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -156,6 +159,7 @@ pub struct SyncStatus {
     pub overlap_paths: Vec<String>,
     pub last_fetch_unix: Option<i64>,
     pub in_merge_conflict: bool,
+    pub paused_pull_only: bool,
     pub conflicts: Vec<SyncConflict>,
     pub dirty_paths: Vec<String>,
     pub skipped_paths: Vec<(String, String)>,
@@ -1211,6 +1215,7 @@ pub async fn get_sync_status(root: &Path) -> SyncStatus {
             overlap_paths: Vec::new(),
             last_fetch_unix: None,
             in_merge_conflict: false,
+            paused_pull_only: false,
             conflicts: Vec::new(),
             dirty_paths: Vec::new(),
             skipped_paths: Vec::new(),
@@ -1255,6 +1260,7 @@ pub async fn get_sync_status(root: &Path) -> SyncStatus {
 
     let in_merge = crate::git::is_git_merge_in_progress(root);
     let saved = load_sync_state(root);
+    let paused_pull_only = in_merge && saved.as_ref().is_some_and(|s| s.pull_only);
     let mut conflicts = Vec::new();
     if in_merge {
         let unmerged = unmerged_paths_with_stages(root).await.unwrap_or_default();
@@ -1370,6 +1376,7 @@ pub async fn get_sync_status(root: &Path) -> SyncStatus {
         overlap_paths,
         last_fetch_unix,
         in_merge_conflict: in_merge,
+        paused_pull_only,
         conflicts,
         dirty_paths,
         skipped_paths: wt.skipped,
@@ -1504,6 +1511,7 @@ pub async fn resolve_sync_conflict(
                 managed_by_sync: false,
                 remaining_targets: Vec::new(),
                 pull_default_into_branch: false,
+                pull_only: false,
             },
         )?;
     }
@@ -2092,7 +2100,7 @@ async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog
     }
 }
 
-async fn verify_git_prereqs(root: &Path) -> Result<(String, String)> {
+async fn verify_git_prereqs(root: &Path, require_origin: bool) -> Result<(String, String, bool)> {
     let in_git = run_git_raw(root, &["rev-parse", "--is-inside-work-tree"], None).await?;
     if !in_git.success() || in_git.stdout.trim() != "true" {
         bail!("not a Git repository (run `git init -b main` and add an `origin` remote first)");
@@ -2106,7 +2114,8 @@ async fn verify_git_prereqs(root: &Path) -> Result<(String, String)> {
         );
     }
     let remote = run_git_raw(root, &["remote", "get-url", "origin"], None).await?;
-    if !remote.success() || remote.stdout.trim().is_empty() {
+    let has_origin = remote.success() && !remote.stdout.trim().is_empty();
+    if require_origin && !has_origin {
         bail!("no `origin` remote configured (run `git remote add origin <repo-url>` first)");
     }
     let name = run_git_raw(root, &["config", "user.name"], None).await?;
@@ -2126,7 +2135,7 @@ async fn verify_git_prereqs(root: &Path) -> Result<(String, String)> {
     }
     let branch = branch_out.stdout.trim().to_string();
     let default_branch = detect_default_branch(root, &branch).await;
-    Ok((branch, default_branch))
+    Ok((branch, default_branch, has_origin))
 }
 
 fn format_merge_commit_message(
@@ -2267,6 +2276,7 @@ async fn merge_targets_and_push(
                         managed_by_sync: true,
                         remaining_targets,
                         pull_default_into_branch: ctx.pull_default_into_branch,
+                        pull_only: ctx.opts.pull_only,
                     },
                 )?;
                 return Ok(MergePushResult::Paused(SyncOutcome::Conflicts {
@@ -2307,6 +2317,7 @@ async fn merge_targets_and_push(
                             managed_by_sync: true,
                             remaining_targets,
                             pull_default_into_branch: ctx.pull_default_into_branch,
+                            pull_only: ctx.opts.pull_only,
                         },
                     )?;
                     return Ok(MergePushResult::Paused(SyncOutcome::Conflicts {
@@ -2572,6 +2583,7 @@ fn collect_resume_conflicts(
 async fn resume_sync_merge(
     root: &Path,
     branch: String,
+    has_origin: bool,
     opts: &SyncOptions,
     evidence_lock: Option<&tokio::sync::Mutex<()>>,
 ) -> Result<SyncOutcome> {
@@ -2693,6 +2705,7 @@ async fn resume_sync_merge(
                     managed_by_sync: false,
                     remaining_targets: Vec::new(),
                     pull_default_into_branch: opts.pull_default_into_branch,
+                    pull_only: opts.pull_only || !has_origin,
                 }
             };
             save_sync_state(root, &next_state)?;
@@ -2725,7 +2738,13 @@ async fn resume_sync_merge(
     let target_label = saved
         .as_ref()
         .map(|s| s.target_ref.clone())
-        .unwrap_or_else(|| "remote".into());
+        .unwrap_or_else(|| {
+            if has_origin {
+                "remote".into()
+            } else {
+                "incoming".into()
+            }
+        });
     let merge_msg = format_merge_commit_message(&target_label, &branch, &override_cards);
     run_git_ok(root, &["commit", "-m", &merge_msg], None).await?;
     clear_sync_state(root);
@@ -2741,20 +2760,32 @@ async fn resume_sync_merge(
     };
     let effective_pull_default =
         opts.pull_default_into_branch || saved.as_ref().is_some_and(|s| s.pull_default_into_branch);
-    let remaining_targets = saved
-        .as_ref()
-        .map(|s| s.remaining_targets.clone())
-        .unwrap_or_default();
+    let effective_pull_only =
+        !has_origin || opts.pull_only || saved.as_ref().is_some_and(|s| s.pull_only);
+    let remaining_targets = if has_origin {
+        saved
+            .as_ref()
+            .map(|s| s.remaining_targets.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if !remaining_targets.is_empty() {
         remote_broken
             .extend(collect_remote_broken_locks(root, &default_branch, &remaining_targets).await);
     }
 
+    let effective_opts = SyncOptions {
+        allow_broken_lock: opts.allow_broken_lock,
+        pull_default_into_branch: opts.pull_default_into_branch,
+        pull_only: effective_pull_only,
+        skip_source_fetch: opts.skip_source_fetch,
+    };
     let ctx = MergePushContext {
         root,
         branch: &branch,
         default_branch: &default_branch,
-        opts,
+        opts: &effective_opts,
         pull_default_into_branch: effective_pull_default,
         allow_broken_lock: allow_override,
         pre_sync_head: head_sha(root).await,
@@ -2970,9 +3001,10 @@ pub async fn run_sync_with_lock(
             crate::drivers::COOK_WORKER_ENV
         );
     }
-    let (branch, _) = verify_git_prereqs(root).await?;
-    if crate::git::is_git_merge_in_progress(root) {
-        resume_sync_merge(root, branch, opts, evidence_lock).await
+    let in_merge = crate::git::is_git_merge_in_progress(root);
+    let (branch, _, has_origin) = verify_git_prereqs(root, !in_merge).await?;
+    if in_merge {
+        resume_sync_merge(root, branch, has_origin, opts, evidence_lock).await
     } else {
         run_fresh_sync(root, branch, opts, evidence_lock).await
     }

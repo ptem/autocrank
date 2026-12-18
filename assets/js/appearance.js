@@ -2,7 +2,7 @@
   var DEFAULT_LIGHT = {
     live: "#2563eb",
     success: "#15803d",
-    warning: "#a16207",
+    warning: "#854d0e",
     error: "#b91c1c",
     brand: "#c2410c"
   };
@@ -13,7 +13,6 @@
     error: "#f87171",
     brand: "#e85d26"
   };
-  var HEX_RE = /^#[0-9a-f]{6}$/i;
 
   function normHex(raw, fallback) {
     var s = typeof raw === "string" ? raw.trim() : "";

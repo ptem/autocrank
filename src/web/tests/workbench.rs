@@ -3569,3 +3569,91 @@ async fn workbench_referee_report_renders_markdown_subchecks_and_modal_safely() 
         );
     }
 }
+
+#[tokio::test]
+async fn preview_uses_edited_deps_referer_preserves_filter_and_zero_thread_workspace_recovers() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "wb-polish", "t1", VerificationMode::Hybrid).unwrap();
+    crate::workspace::create_thread(root, "t2", "T2", "Q", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Main Claim", CardKind::Claim).unwrap();
+    create_card(root, "t2", "helper-lemma", "Helper Lemma", CardKind::Claim).unwrap();
+    let app = TestApp::local_edit(root);
+
+    // 1. Live preview resolves bare [[helper-lemma]] using frontmatter deps from the edited buffer.
+    let raw_buf = "+++\ntitle = \"Main Claim\"\ndeps = [\"t2/helper-lemma\"]\n+++\n\n## Statement\n\nSee [[helper-lemma]].\n";
+    let pv_resp = app
+        .post_form(
+            "/t/t1/api/preview",
+            &format!("raw_text={}", percent_encode_query(raw_buf)),
+        )
+        .await;
+    assert_eq!(pv_resp.status(), StatusCode::OK);
+    let pv_html = TestApp::body_text(pv_resp).await;
+    assert!(pv_html.contains(r#"href="/t/t2/c/helper-lemma""#));
+    assert!(pv_html.contains(r#"data-cross-thread="1""#));
+
+    // 2. Card save preserves same-origin Referer filter and inactive query params.
+    let orig = std::fs::read_to_string(root.join("threads/t1/cards/c1.md")).unwrap();
+    let sha = crate::merkle::sha256_bytes(orig.as_bytes());
+    let save_resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/save")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header(
+                    header::REFERER,
+                    format!("http://{}/t/t1/c/c1?filter=frontier&inactive=1", app.host),
+                )
+                .header(header::ACCEPT, "application/json")
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf=test-csrf&expected_sha256={sha}&raw_text={}",
+                    percent_encode_query(&orig)
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let save_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(save_resp).await).unwrap();
+    let redir = save_json["redirect"].as_str().unwrap();
+    assert!(redir.contains("filter=frontier"), "got {redir}");
+    assert!(redir.contains("inactive=1"), "got {redir}");
+
+    // 3. Zero-thread workspace renders styled page on `/` and redirects secondary pages to `/`.
+    let empty_dir = tempdir().unwrap();
+    let empty_root = empty_dir.path();
+    init_workspace(empty_root, "empty-ws", "tmp", VerificationMode::Informal).unwrap();
+    std::fs::remove_dir_all(empty_root.join("threads/tmp")).unwrap();
+    let empty_app = TestApp::local_edit(empty_root);
+    let home_html = empty_app.get_ok("/").await;
+    assert!(home_html.contains("action=\"/threads/new\""));
+    for route in [
+        "/graph",
+        "/graph/map",
+        "/library",
+        "/manuscript",
+        "/stats",
+        "/settings",
+    ] {
+        let resp = empty_app.get(route).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SEE_OTHER,
+            "{route} must redirect on 0-thread workspace"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+    }
+}

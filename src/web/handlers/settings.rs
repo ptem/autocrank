@@ -8,8 +8,8 @@ use crate::settings::{
     save_project_config, save_thread_config, upsert_driver_in_scope, user_settings_path,
 };
 use crate::web::http::{
-    load_ws, load_ws_api, require_default_thread, require_thread, save_err_response,
-    verify_mutation, verify_mutation_json, wants_json,
+    load_ws, load_ws_api, require_default_thread, require_default_thread_or_redirect,
+    require_thread, save_err_response, verify_mutation, verify_mutation_json, wants_json,
 };
 use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views;
@@ -56,7 +56,7 @@ fn settings_redirect(
     format!("/settings?{}", params.join("&"))
 }
 
-fn settings_err(
+pub(crate) fn settings_err(
     headers: &HeaderMap,
     thread: Option<&str>,
     section: &str,
@@ -71,7 +71,7 @@ fn settings_err(
     }
 }
 
-fn settings_ok(
+pub(crate) fn settings_ok(
     headers: &HeaderMap,
     thread: Option<&str>,
     section: &str,
@@ -86,7 +86,7 @@ fn settings_ok(
     }
 }
 
-fn verify_settings_mutation(
+pub(crate) fn verify_settings_mutation(
     state: &AppState,
     headers: &HeaderMap,
     form_csrf: &str,
@@ -155,6 +155,7 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
 fn resolve_settings_target<'a>(
     ws: &'a Workspace,
     q: &SettingsQuery,
+    redirect_empty: bool,
 ) -> Result<
     (
         &'a crate::workspace::ThreadData,
@@ -165,6 +166,7 @@ fn resolve_settings_target<'a>(
 > {
     let td = match q.t.as_deref() {
         Some(slug) if ws.threads.contains_key(slug) => require_thread(ws, slug)?,
+        _ if redirect_empty => require_default_thread_or_redirect(ws)?,
         _ => require_default_thread(ws)?,
     };
     let section = views::normalize_settings_section(q.section.as_deref().unwrap_or("appearance"));
@@ -181,7 +183,7 @@ pub async fn settings_page_handler(
     Query(q): Query<SettingsQuery>,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
-    let (td, section, scope) = resolve_settings_target(&ws, &q)?;
+    let (td, section, scope) = resolve_settings_target(&ws, &q, true)?;
     let chrome = state.page_chrome().await;
     let html = views::render_settings_page(
         &ws,
@@ -200,7 +202,7 @@ pub async fn settings_overlay_handler(
     Query(q): Query<SettingsQuery>,
 ) -> Result<Response, Response> {
     let ws = load_ws_api(&state)?;
-    let (td, section, scope) = resolve_settings_target(&ws, &q)?;
+    let (td, section, scope) = resolve_settings_target(&ws, &q, false)?;
     let html = views::render_settings_overlay(
         &ws,
         td,

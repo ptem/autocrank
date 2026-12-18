@@ -23,8 +23,43 @@ window.__autocrankBoardOverlays = function (ctx) {
   var refLogPre = ctx.refLogPre;
   var refLogCancel = document.getElementById("cb-ref-log-cancel");
   var inspRefReportsBtn = document.getElementById("cb-insp-ref-reports");
+  var inspErrEl = document.getElementById("cb-insp-err");
+  var inspErrMsg = document.getElementById("cb-insp-err-msg");
+  var inspErrClose = document.getElementById("cb-insp-err-close");
+  var inspErrNodeId = null;
   var refReportModal = document.getElementById("cb-ref-report-modal");
   var refReportSeq = 0;
+
+  function setInspError(msg, nodeId) {
+    if (!inspErrEl || !inspErrMsg) return;
+    inspErrMsg.textContent = String(msg || "Request failed.");
+    inspErrNodeId = nodeId || null;
+    inspErrEl.hidden = false;
+  }
+  function clearInspError() {
+    if (!inspErrEl || !inspErrMsg) return;
+    inspErrMsg.textContent = "";
+    inspErrNodeId = null;
+    inspErrEl.hidden = true;
+  }
+  if (inspErrClose) {
+    inspErrClose.addEventListener("click", clearInspError);
+  }
+  function setModalRowError(row, msg) {
+    if (!row) return;
+    var el = row.querySelector(".cb-modal-row-err");
+    if (!msg) {
+      if (el) el.remove();
+      return;
+    }
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "cb-modal-row-err small t-err";
+      el.setAttribute("role", "alert");
+      row.appendChild(el);
+    }
+    el.textContent = String(msg);
+  }
 
   var previewOpen = false;
   var previewH = 220;
@@ -241,7 +276,8 @@ window.__autocrankBoardOverlays = function (ctx) {
         var swarmApi = ctx.getSwarmApi();
         var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
         if (swDrawer) swDrawer.style.height = previewH + "px";
-        setPreviewOpen(true);
+        previewOpen = true;
+        syncBottomDrawer();
         try { localStorage.setItem("autocrank_board_preview_h", String(previewH)); } catch (e) {}
       }
     }
@@ -295,17 +331,31 @@ window.__autocrankBoardOverlays = function (ctx) {
     if (typeof signoffModal.showModal === "function") signoffModal.showModal();
     fetch(url, opts)
       .then(function (r) {
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return r.text();
+        return r.text().then(function (txt) {
+          if (!r.ok) {
+            var parsed = null;
+            try { parsed = JSON.parse(txt); } catch (_) {}
+            var msg = window.autocrankDom && window.autocrankDom.extractHttpError
+              ? window.autocrankDom.extractHttpError(r.status, parsed, txt)
+              : ((txt || "").trim() || ("HTTP " + r.status));
+            throw new Error(msg);
+          }
+          return txt;
+        });
       })
       .then(function (html) {
         if (seq !== signoffSeq || !signoffModal.open) return;
         modalBody.innerHTML = html;
         if (typeof renderAutocrankMath === "function") renderAutocrankMath(modalBody);
       })
-      .catch(function () {
+      .catch(function (err) {
         if (seq !== signoffSeq || !signoffModal.open) return;
-        modalBody.innerHTML = '<div class="cb-modal-empty small muted">Failed to load sign-off items.</div>';
+        var box = document.createElement("div");
+        box.className = "cb-modal-empty small t-err";
+        box.setAttribute("role", "alert");
+        box.textContent = "Failed to load sign-off items: " + ((err && err.message) ? err.message : "network error");
+        modalBody.innerHTML = "";
+        modalBody.appendChild(box);
       });
   }
 
@@ -338,12 +388,13 @@ window.__autocrankBoardOverlays = function (ctx) {
           var targetStatus = wasVerified ? origStatus : "verified";
           vBtn.disabled = true;
           vBtn.textContent = wasVerified ? "Reverting\u2026" : "Verifying\u2026";
+          var row = vBtn.closest(".cb-modal-row");
+          setModalRowError(row, null);
           window.autocrankDom.postForm(vUrl, { csrf: DATA.csrf, status: targetStatus }, { headers: { "Accept": "application/json" } })
-            .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.data; })
+            .then(function (r) { if (!r.ok) throw new Error(r.error || ("HTTP " + r.status)); return r.data; })
             .then(function () {
               ctx.markBoardReloadPending();
               vBtn.disabled = false;
-              var row = vBtn.closest(".cb-modal-row");
               if (wasVerified) {
                 vBtn.setAttribute("data-cb-verified", "0");
                 vBtn.classList.add("primary");
@@ -366,9 +417,10 @@ window.__autocrankBoardOverlays = function (ctx) {
                 }
               }
             })
-            .catch(function () {
+            .catch(function (err) {
               vBtn.disabled = false;
               vBtn.textContent = wasVerified ? "Retry undo" : "Retry verify";
+              setModalRowError(row, (err && err.message) ? err.message : "Verification request failed.");
             });
           return;
         }
@@ -376,23 +428,25 @@ window.__autocrankBoardOverlays = function (ctx) {
         if (cBtn) {
           ev.preventDefault();
           var cUrl = cBtn.getAttribute("data-cb-clear-suspect-url");
+          var cRow = cBtn.closest(".cb-modal-row");
+          setModalRowError(cRow, null);
           cBtn.disabled = true;
           cBtn.textContent = "Clearing\u2026";
           window.autocrankDom.postForm(cUrl, { csrf: DATA.csrf, suspect: "0" }, { headers: { "Accept": "application/json" } })
-            .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.data; })
+            .then(function (r) { if (!r.ok) throw new Error(r.error || ("HTTP " + r.status)); return r.data; })
             .then(function () {
               ctx.markBoardReloadPending();
               cBtn.textContent = "Cleared \u2713";
-              var row = cBtn.closest(".cb-modal-row");
-              if (row) {
-                row.classList.add("is-verified");
-                var badge = row.querySelector(".cb-modal-status");
+              if (cRow) {
+                cRow.classList.add("is-verified");
+                var badge = cRow.querySelector(".cb-modal-status");
                 if (badge) { badge.className = "badge muted cb-modal-status"; badge.textContent = "cleared"; }
               }
             })
-            .catch(function () {
+            .catch(function (err) {
               cBtn.disabled = false;
               cBtn.textContent = "Retry clear";
+              setModalRowError(cRow, (err && err.message) ? err.message : "Clear suspect request failed.");
             });
         }
       });
@@ -408,10 +462,11 @@ window.__autocrankBoardOverlays = function (ctx) {
       ctx.setPinnedId(activeId);
       ctx.setStartingKey(info.cardKey);
       ctx.syncInspActions(info);
+      clearInspError();
       var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/run-referee";
       window.autocrankDom.postForm(url, { csrf: DATA.csrf, driver: inspDriver.value }, { headers: { "X-Autocrank-Async": "1" } })
         .then(function (r) {
-          if (!r.ok) throw new Error("HTTP " + r.status);
+          if (!r.ok) throw new Error(r.error || ("HTTP " + r.status));
           return r.data;
         })
         .then(function (res) {
@@ -422,11 +477,10 @@ window.__autocrankBoardOverlays = function (ctx) {
           ctx.syncRefLights();
           ctx.scheduleRefPoll();
         })
-        .catch(function () {
+        .catch(function (err) {
           ctx.setStartingKey(null);
-          inspRefBtn.disabled = false;
-          inspRefBtn.textContent = "Failed";
-          setTimeout(function () { ctx.syncRefLights(); }, 1800);
+          ctx.syncRefLights();
+          setInspError("Run referee failed: " + ((err && err.message) ? err.message : "network error"), activeId);
         });
     });
   }
@@ -592,6 +646,10 @@ window.__autocrankBoardOverlays = function (ctx) {
   }
 
   function syncRefReportsBtn(info) {
+    var curId = ctx.getFocusId();
+    if (inspErrEl && !inspErrEl.hidden && inspErrNodeId && curId !== inspErrNodeId) {
+      clearInspError();
+    }
     if (!inspRefReportsBtn) return;
     var count = (info && info.kind === "card" && !DATA.staticExport) ? (info.refereeReportCount || 0) : 0;
     inspRefReportsBtn.hidden = count <= 0;
@@ -605,16 +663,17 @@ window.__autocrankBoardOverlays = function (ctx) {
       var activeId = ctx.getFocusId();
       var info = activeId ? DATA.nodes[activeId] : null;
       if (!info || info.kind !== "card" || !refReportModal) return;
+      clearInspError();
       ctx.setPinnedId(activeId);
       var mySeq = ++refReportSeq;
       var origLabel = inspRefReportsBtn.textContent;
       inspRefReportsBtn.disabled = true;
       inspRefReportsBtn.textContent = "Loading\u2026";
       var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/referee-report";
-      fetch(url, { cache: "no-store" })
-        .then(function (r) {
-          if (!r.ok) throw new Error("HTTP " + r.status);
-          return r.json();
+      window.autocrankDom.getJson(url, { cache: "no-store" })
+        .then(function (res) {
+          if (!res.ok) throw new Error((res.body && res.body.error) || ("HTTP " + res.status));
+          return res.body;
         })
         .then(function (data) {
           if (mySeq !== refReportSeq) return;
@@ -624,17 +683,18 @@ window.__autocrankBoardOverlays = function (ctx) {
             window.autocrankOpenRefereeReportModal(refReportModal, data, null);
           }
         })
-        .catch(function () {
+        .catch(function (err) {
           if (mySeq !== refReportSeq) return;
           inspRefReportsBtn.disabled = false;
           inspRefReportsBtn.textContent = origLabel;
+          setInspError("Could not load referee reports: " + ((err && err.message) ? err.message : "network error"), activeId);
         });
     });
   }
 
   return {
     getPreviewOpen: function () { return previewOpen; },
-    setPreviewOpenRaw: function (v) { previewOpen = !!v; },
+    setPreviewOpenRaw: function (v) { previewOpen = !!v; previewLoadedId = null; },
     setPreviewOpen: setPreviewOpen,
     getBottomTab: function () { return bottomTab; },
     setBottomTab: function (v) { bottomTab = v; },

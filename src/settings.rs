@@ -172,7 +172,7 @@ impl ResolvedCustomTheme {
         Self {
             live: "#2563eb".to_string(),
             success: "#15803d".to_string(),
-            warning: "#a16207".to_string(),
+            warning: "#854d0e".to_string(),
             error: "#b91c1c".to_string(),
             brand: "#c2410c".to_string(),
         }
@@ -970,6 +970,7 @@ pub struct DriverProbe {
     pub status_label: String,
     pub status_tone: &'static str,  // "success" | "warning" | "muted"
     pub source_scope: &'static str, // "built-in" | "global" | "this repo"
+    pub config: DriverConfig,
 }
 
 pub fn inspect_drivers(ws_root: &Path) -> Vec<DriverProbe> {
@@ -1053,6 +1054,7 @@ pub fn inspect_drivers(ws_root: &Path) -> Vec<DriverProbe> {
                 target_summary,
                 status_label,
                 status_tone,
+                config: cfg,
             }
         })
         .collect()
@@ -1503,5 +1505,24 @@ mod tests {
             None
         );
         assert!(!repo_unlim.is_empty());
+
+        // Env char cap parser handles unset, active, unlimited, and invalid states purely.
+        assert_eq!(parse_env_manuscript_char_cap(None), EnvCharCapState::Unset);
+        assert_eq!(
+            parse_env_manuscript_char_cap(Some("  ")),
+            EnvCharCapState::Unset
+        );
+        assert_eq!(
+            parse_env_manuscript_char_cap(Some("0")),
+            EnvCharCapState::Active(None)
+        );
+        assert_eq!(
+            parse_env_manuscript_char_cap(Some("1.5M")),
+            EnvCharCapState::Active(Some(1_500_000))
+        );
+        assert_eq!(
+            parse_env_manuscript_char_cap(Some("not-a-number")),
+            EnvCharCapState::Invalid("not-a-number".to_string())
+        );
     }
 }

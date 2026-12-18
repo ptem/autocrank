@@ -59,7 +59,12 @@ impl RenderLinkContext {
             }
         }
 
+        // Pass 1: register statement-bearing slots first so Proof-only slots preceding or paired
+        // with a Statement slot always inherit the statement slot's resolved env + label key.
         for (card_ref, _, mode, env) in manifest.placed_cards() {
+            if mode == CardRenderMode::Proof {
+                continue;
+            }
             let Some((th, cid)) = card_ref.split_once('/') else {
                 continue;
             };
@@ -77,11 +82,29 @@ impl RenderLinkContext {
             ctx.card_label_keys
                 .entry(card_ref.clone())
                 .or_insert_with(|| label_key.clone());
-            if mode != CardRenderMode::Proof {
-                ctx.placed_labels
-                    .entry(card_ref)
-                    .or_insert_with(|| (env_label.to_string(), label_key));
+            ctx.placed_labels
+                .entry(card_ref)
+                .or_insert_with(|| (env_label.to_string(), label_key));
+        }
+        // Pass 2: fallback for standalone Proof-only cards with no statement slot.
+        for (card_ref, _, mode, env) in manifest.placed_cards() {
+            if mode != CardRenderMode::Proof || ctx.card_label_keys.contains_key(&card_ref) {
+                continue;
             }
+            let Some((th, cid)) = card_ref.split_once('/') else {
+                continue;
+            };
+            let Some(card) = ws.card(th, cid) else {
+                continue;
+            };
+            let (env_name, _, _) = env.resolve(card.frontmatter.kind, &card.frontmatter.title);
+            let collides = threads_per_slug.get(cid).is_some_and(|set| set.len() > 1);
+            let label_key = if collides {
+                format!("{env_name}:{th}-{cid}")
+            } else {
+                format!("{env_name}:{cid}")
+            };
+            ctx.card_label_keys.insert(card_ref, label_key);
         }
 
         ctx

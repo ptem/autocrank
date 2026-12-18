@@ -1,7 +1,7 @@
 use super::custom_theme::render_custom_theme_panel;
 use super::{
-    fmt_editor, fmt_effort, fmt_interval, fmt_preview_width, fmt_scheme, fmt_theme, radio_opt,
-    render_char_cap_ctrl, render_inline_row,
+    RowOverrideState, fmt_editor, fmt_effort, fmt_interval, fmt_preview_width, fmt_scheme,
+    fmt_theme, radio_opt, render_char_cap_ctrl, render_env_char_cap_notice, render_inline_row,
 };
 use crate::markdown::escape_html;
 use crate::model::EffortLevel;
@@ -195,7 +195,7 @@ fn render_workbench_and_board_blocks(
 
     let r_editor = render_inline_row(
         Some("editor_default"),
-        is_repo && repo_cfg.editor_default.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.editor_default.is_some()),
         "Default card view",
         Some("Auto opens Preview below 1720px and Split on ultrawide monitors."),
         &ed_ctrl,
@@ -204,7 +204,7 @@ fn render_workbench_and_board_blocks(
     );
     let r_width = render_inline_row(
         Some("preview_width"),
-        is_repo && repo_cfg.preview_width.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.preview_width.is_some()),
         "Preview text width",
         Some("Line measure for rendered mathematical prose in Workbench and Notes."),
         &pw_ctrl,
@@ -213,7 +213,7 @@ fn render_workbench_and_board_blocks(
     );
     let r_slugs = render_inline_row(
         Some("show_full_model_slugs"),
-        is_repo && repo_cfg.show_full_model_slugs.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.show_full_model_slugs.is_some()),
         "Runner model labels",
         Some(&slug_desc),
         &slug_ctrl,
@@ -222,7 +222,7 @@ fn render_workbench_and_board_blocks(
     );
     let r_grp = render_inline_row(
         Some("board_group_sources"),
-        is_repo && repo_cfg.board_group_sources.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.board_group_sources.is_some()),
         "Layer \u{2212}1 source grouping",
         Some(
             "Groups 2+ excerpts from the same paper into a collapsible stack on the Crank Board; suspect excerpts always stay visible.",
@@ -233,7 +233,7 @@ fn render_workbench_and_board_blocks(
     );
     let r_prev = render_inline_row(
         Some("board_preview_default_open"),
-        is_repo && repo_cfg.board_preview_default_open.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.board_preview_default_open.is_some()),
         "Inline KaTeX preview drawer",
         Some(
             "Keep the bottom preview drawer open by default on the Crank Board (toggle anytime with <code>Space</code>).",
@@ -348,7 +348,10 @@ pub(super) fn render_appearance_layout_panel(
 
     let r_theme = render_inline_row(
         Some("theme"),
-        is_repo && (repo_cfg.theme.is_some() || repo_cfg.has_any_custom_theme()),
+        RowOverrideState::for_local(
+            is_repo,
+            repo_cfg.theme.is_some() || repo_cfg.has_any_custom_theme(),
+        ),
         "Theme",
         Some("Applies immediately across the live workspace."),
         &theme_radios,
@@ -357,7 +360,7 @@ pub(super) fn render_appearance_layout_panel(
     );
     let r_scheme = render_inline_row(
         Some("color_scheme"),
-        is_repo && repo_cfg.color_scheme.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.color_scheme.is_some()),
         "Color scheme",
         Some("Follow OS preference or pin Dark or Light explicitly."),
         &scheme_ctrl,
@@ -402,9 +405,49 @@ fn render_configured_drivers_block(
     let driver_rows: String = drivers
         .iter()
         .map(|d| {
+            let (kind_val, cmd_val, base_url_val, model_val, api_key_env_val) = match &d.config {
+                crate::drivers::DriverConfig::Cli { cmd, .. } => (
+                    "cli",
+                    crate::settings::format_command_vec(cmd),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+                crate::drivers::DriverConfig::Anthropic {
+                    model, api_key_env, ..
+                } => (
+                    "anthropic",
+                    String::new(),
+                    String::new(),
+                    model.clone(),
+                    api_key_env.clone(),
+                ),
+                crate::drivers::DriverConfig::OpenAiCompat {
+                    base_url,
+                    model,
+                    api_key_env,
+                    ..
+                } => (
+                    "openai_compat",
+                    String::new(),
+                    base_url.clone(),
+                    model.clone(),
+                    api_key_env.clone().unwrap_or_default(),
+                ),
+            };
+            let explicit_fam = d.config.explicit_model_family().unwrap_or("");
+            let edit_btn = format!(
+                r#"<button type="button" class="rr-link-btn" data-drv-edit="1" data-drv-name="{n}" data-drv-kind="{kind_val}" data-drv-cmd="{cmd}" data-drv-base-url="{url}" data-drv-model="{model}" data-drv-api-key-env="{api_env}" data-drv-model-family="{fam}">Edit</button>"#,
+                n = escape_html(&d.name),
+                cmd = escape_html(&cmd_val),
+                url = escape_html(&base_url_val),
+                model = escape_html(&model_val),
+                api_env = escape_html(&api_key_env_val),
+                fam = escape_html(explicit_fam),
+            );
             let rm_btn = if d.source_scope == expected_scope_lbl {
                 format!(
-                    r#"<form method="post" action="/settings/driver" class="rr-inline-form" data-settings-ajax-form="driver" data-no-dirty="1">
+                    r#"{edit_btn}<form method="post" action="/settings/driver" class="rr-inline-form" data-settings-ajax-form="driver" data-no-dirty="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="thread" value="{slug}" />
   <input type="hidden" name="scope" value="{scope_str}" />
@@ -415,7 +458,10 @@ fn render_configured_drivers_block(
                     n = escape_html(&d.name)
                 )
             } else {
-                format!(r#"<span class="small muted">{}</span>"#, d.source_scope)
+                format!(
+                    r#"{edit_btn}<span class="small muted">{}</span>"#,
+                    d.source_scope
+                )
             };
             let fam_note = d
                 .model_family
@@ -539,34 +585,42 @@ fn render_seam_cap_row(
         &cap_inh_lbl,
         &cap_ph,
     );
+    let env_notice = render_env_char_cap_notice();
     render_inline_row(
         Some("manuscript_char_cap"),
-        is_repo && repo_cfg.manuscript_char_cap.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.manuscript_char_cap.is_some()),
         "Seam Audit char cap",
         Some(
             "Whole-manuscript body char cap for blind Seam Audit runs. Use <code>0</code> for unlimited or enter a custom count (e.g. <code>1.5M</code>). Overridden by <code>AUTOCRANK_MANUSCRIPT_CHAR_CAP</code>.",
         ),
         &cap_ctrl,
         "manuscript seam audit char cap limit budget oversized unlimited context window tokens",
-        "",
+        &env_notice,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders Drivers & Sync defaults, unattended permissions, sync interval, and driver CRUD"
-)]
-pub(super) fn render_drivers_sync_panel(
-    ws: &Workspace,
-    global_cfg: &LocalSettingsFile,
-    repo_cfg: &LocalSettingsFile,
-    inherited_for_repo: &EffectiveSettings,
-    drivers: &[DriverProbe],
-    scope: SettingsScope,
-    slug: &str,
-    csrf: &str,
-    is_active: bool,
-) -> String {
+pub(super) struct LocalRenderCtx<'a> {
+    pub ws: &'a Workspace,
+    pub global_cfg: &'a LocalSettingsFile,
+    pub repo_cfg: &'a LocalSettingsFile,
+    pub inherited_for_repo: &'a EffectiveSettings,
+    pub drivers: &'a [DriverProbe],
+    pub scope: SettingsScope,
+    pub slug: &'a str,
+    pub csrf: &'a str,
+}
+
+pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: bool) -> String {
+    let LocalRenderCtx {
+        ws,
+        global_cfg,
+        repo_cfg,
+        inherited_for_repo,
+        drivers,
+        scope,
+        slug,
+        csrf,
+    } = *ctx;
     let active_cfg = match scope {
         SettingsScope::Global => global_cfg,
         SettingsScope::Repo => repo_cfg,
@@ -752,7 +806,7 @@ pub(super) fn render_drivers_sync_panel(
     let sub = scope_subtitle(ws, scope);
     let r_dev = render_inline_row(
         Some("default_dev_driver"),
-        is_repo && repo_cfg.default_dev_driver.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.default_dev_driver.is_some()),
         "Default dev / cook driver",
         Some(
             "Preferred driver for Cook and Swarm dev workers without editing shared <code>project.toml</code>.",
@@ -763,7 +817,7 @@ pub(super) fn render_drivers_sync_panel(
     );
     let r_ref = render_inline_row(
         Some("default_referee_driver"),
-        is_repo && repo_cfg.default_referee_driver.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.default_referee_driver.is_some()),
         "Default blind referee driver",
         Some("Pick a separate model family from your dev driver for cross-family checks."),
         &ref_sel,
@@ -772,7 +826,7 @@ pub(super) fn render_drivers_sync_panel(
     );
     let r_dev_eff = render_inline_row(
         Some("default_dev_effort"),
-        is_repo && repo_cfg.default_dev_effort.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.default_dev_effort.is_some()),
         "Default dev / cook effort",
         None,
         &dev_eff_ctrl,
@@ -781,7 +835,7 @@ pub(super) fn render_drivers_sync_panel(
     );
     let r_ref_eff = render_inline_row(
         Some("default_referee_effort"),
-        is_repo && repo_cfg.default_referee_effort.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.default_referee_effort.is_some()),
         "Default blind referee effort",
         None,
         &ref_eff_ctrl,
@@ -791,7 +845,7 @@ pub(super) fn render_drivers_sync_panel(
     let r_cap = render_seam_cap_row(ws, active_cfg, repo_cfg, inherited_for_repo, is_repo);
     let r_unatt = render_inline_row(
         Some("allow_unattended_workers"),
-        is_repo && repo_cfg.allow_unattended_workers.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.allow_unattended_workers.is_some()),
         "Unattended Cook worker permissions",
         Some(
             "Allows headless workers in isolated worktrees to pass non-interactive permission flags (<code>claude</code>/<code>agy --dangerously-skip-permissions</code> &middot; <code>codex --sandbox workspace-write</code> &middot; <code>gemini --approval-mode yolo</code>). Local only.",
@@ -802,7 +856,7 @@ pub(super) fn render_drivers_sync_panel(
     );
     let r_sync = render_inline_row(
         Some("sync_auto_check_secs"),
-        is_repo && repo_cfg.sync_auto_check_secs.is_some(),
+        RowOverrideState::for_local(is_repo, repo_cfg.sync_auto_check_secs.is_some()),
         "Sync upstream check interval",
         Some(
             "Runs a non-blocking <code>git fetch --prune</code> when opening <code>/sync</code> if the last check is older than this interval.",

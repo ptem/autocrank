@@ -1,6 +1,5 @@
 use crate::manuscript::{
     CardSlotInspection, CardSyncState, DiffHunk, DiffLineKind, ManuscriptInspection,
-    ManuscriptPrecheckReport,
 };
 use crate::markdown::escape_html;
 use crate::web::state::{AccessMode, json_for_script};
@@ -89,18 +88,18 @@ pub(super) fn render_diff_fragment(
         String::new()
     } else if is_override {
         format!(
-            r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}">View in TeX</button><button type="button" class="btn ms-xs" data-ms-close-diff="{slot_esc}">Keep local wording</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}">Revert to card</button>"#
+            r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}" title="Jump to this fenced card block in Raw TeX view">View in TeX</button><button type="button" class="btn ms-xs" data-ms-close-diff="{slot_esc}" title="Keep local paper wording and close diff">Keep local wording</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}" title="Discard local edits and restore canonical card wording">Revert to card</button>"#
         )
     } else {
         let merge_btn = if is_conflict {
             format!(
-                r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}">Merge in TeX</button>"#
+                r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}" title="Open this block in Raw TeX to merge manually">Merge in TeX</button>"#
             )
         } else {
             String::new()
         };
         format!(
-            r#"{merge_btn}<button type="button" class="btn ms-xs" data-ms-keep-local="{slot_esc}">Keep local</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}">Accept upstream</button>"#
+            r#"{merge_btn}<button type="button" class="btn ms-xs" data-ms-keep-local="{slot_esc}" title="Keep local paper wording and clear the upstream conflict">Keep local</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}" title="Overwrite local wording with the updated canonical card">Accept upstream</button>"#
         )
     };
 
@@ -113,10 +112,10 @@ pub(super) fn render_diff_fragment(
     </div>
     <div class="ms-diff-ctrls">
       <div class="ms-seg ms-seg-xs">
-        <button type="button" class="is-active" data-ms-dmode="unified">Unified</button>
-        <button type="button" data-ms-dmode="split">Side-by-side</button>
+        <button type="button" class="is-active" data-ms-dmode="unified" title="Show unified inline diff">Unified</button>
+        <button type="button" data-ms-dmode="split" title="Compare paper wording and canonical card side-by-side">Side-by-side</button>
       </div>
-      <button type="button" class="btn ms-icon-xs" data-ms-close-diff="{slot_esc}" title="Close diff">&times;</button>
+      <button type="button" class="btn ms-icon-xs" data-ms-close-diff="{slot_esc}" aria-label="Close diff" title="Close diff">&times;</button>
     </div>
   </div>
   <div data-ms-dview="unified">{unified_html}</div>
@@ -132,11 +131,7 @@ pub(super) fn render_diff_fragment(
     )
 }
 
-pub(super) fn render_tex_view(
-    insp: &ManuscriptInspection,
-    _pre: &ManuscriptPrecheckReport,
-    mode: AccessMode,
-) -> String {
+pub(super) fn render_tex_view(insp: &ManuscriptInspection, mode: AccessMode) -> String {
     let ro = mode.is_read_only();
     let pfx = insp.manifest.engine.comment_prefix();
 
@@ -167,14 +162,14 @@ pub(super) fn render_tex_view(
     let edit_ctrl = if ro {
         String::new()
     } else {
-        r#"<button type="button" class="btn ms-xs" id="ms-raw-edit-toggle">Edit raw TeX</button><button type="button" class="btn ms-xs primary" id="ms-raw-save-btn" hidden>Save TeX</button>"#
+        r#"<button type="button" class="btn ms-xs" id="ms-raw-edit-toggle" title="Toggle editable raw TeX source">Edit raw TeX</button><button type="button" class="btn ms-xs primary" id="ms-raw-save-btn" title="Save whole-file raw TeX edits" hidden>Save TeX</button>"#
             .to_string()
     };
     let raw_ta = if ro {
         String::new()
     } else {
         format!(
-            r#"<textarea id="ms-raw-source-ta" class="ms-raw-ta mono" hidden>{}</textarea>"#,
+            r#"<textarea id="ms-raw-source-ta" class="ms-raw-ta mono" spellcheck="false" hidden>{}</textarea>"#,
             escape_html(&insp.source_raw)
         )
     };
@@ -182,48 +177,19 @@ pub(super) fn render_tex_view(
     format!(
         r##"<div class="ms-tex-subbar">
   <div class="ms-tex-subbar-left">
+    <button type="button" class="btn ms-xs ghost" data-ms-toggle-raw="1" title="Return to structured Proof Loom view">&larr; Back to Paper</button>
     <span class="mono">{rel_esc}</span>
     <span class="ms-jump-chip" id="ms-jump-chip" hidden><span id="ms-jump-chip-lbl"></span><button type="button" class="ms-jump-chip-x" id="ms-jump-clear" aria-label="Clear highlight" title="Clear highlight (Esc)">&times;</button></span>
   </div>
   <div class="ms-tex-subbar-right">
     {edit_ctrl}
-    <div class="ms-seg ms-seg-xs" id="ms-tex-split-seg">
-      <button type="button" class="is-active" data-ms-texsplit="1">Split preview</button>
-      <button type="button" data-ms-texsplit="0">TeX only</button>
-    </div>
   </div>
 </div>
-<div class="ms-split-view" id="ms-tex-split-host">
+<div class="ms-raw-host">
   <div class="ms-code-pane diff-view" id="ms-code-pane"></div>
   {raw_ta}
   <script type="application/json" id="ms-tex-meta">{tex_meta_json}</script>
-  <div class="ms-pane-scroll ms-split-preview-col" id="ms-split-preview-col"></div>
 </div>"##,
         rel_esc = escape_html(&insp.manifest.rel_source_path(&insp.slug)),
-    )
-}
-
-pub(super) fn render_pdf_view(insp: &ManuscriptInspection, mode: AccessMode) -> String {
-    if !insp.has_pdf {
-        let hint = if mode.is_read_only() {
-            "No compiled PDF is present for this manuscript."
-        } else {
-            "No compiled PDF yet. Click Compile in the header to build paper.pdf."
-        };
-        return format!(r#"<div class="ms-pdf-empty"><div class="muted">{hint}</div></div>"#);
-    }
-    let pdf_url = format!("/manuscript/{}/pdf", escape_html(&insp.slug));
-    let stale_bar = if insp.pdf_is_stale && !mode.is_read_only() {
-        format!(
-            r#"<div class="ms-tex-subbar"><span class="mono t-warn">paper.pdf is older than {}</span><button type="button" class="btn ms-xs warn-quiet" data-ms-compile="1">Recompile</button></div>"#,
-            escape_html(insp.manifest.engine.source_filename())
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        r##"{stale_bar}<div class="ms-pdf-stage" id="ms-pdf-stage" data-pdf-src="{pdf_url}">
-  <iframe class="pdf-frame ms-pdf-frame" id="ms-pdf-frame" src="{pdf_url}" title="Compiled manuscript PDF"></iframe>
-</div>"##
     )
 }

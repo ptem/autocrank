@@ -52,10 +52,12 @@ fn render_sync_bar(
     let probe_failed = last_probe.map(|p| !p.ok).unwrap_or(false);
 
     // Status dot and quiet single-line telemetry in `.sync-bar` (zero pills!)
-    let dot_cls = if !status.is_git_repo || !status.has_origin {
+    let dot_cls = if !status.is_git_repo {
         "muted"
-    } else if status.in_merge_conflict || probe_failed {
+    } else if status.in_merge_conflict || (status.has_origin && probe_failed) {
         "err"
+    } else if !status.has_origin {
+        "muted"
     } else if !status.overlap_paths.is_empty() || !broken_locks.is_empty() {
         "warn"
     } else {
@@ -77,7 +79,9 @@ fn render_sync_bar(
                 r#"<span class="sync-txt-err">Paused with {} conflict(s)</span>"#,
                 conflict_views.len()
             ));
-        } else if let Some(probe) = last_probe {
+        } else if status.has_origin
+            && let Some(probe) = last_probe
+        {
             if probe.ok {
                 let who = status
                     .git_user_name
@@ -118,10 +122,23 @@ fn render_sync_bar(
     let bar_actions = if !status.is_git_repo {
         String::new()
     } else if status.in_merge_conflict {
+        let (finish_label, pull_only_hidden) = if !status.has_origin {
+            (
+                "Finish merge",
+                r#"<input type="hidden" name="pull_only" value="1" />"#,
+            )
+        } else if status.paused_pull_only {
+            (
+                "Finish pull",
+                r#"<input type="hidden" name="pull_only" value="1" />"#,
+            )
+        } else {
+            ("Finish sync &amp; push", "")
+        };
         format!(
             r#"<div class="sync-actions">
   <form method="post" action="/sync/abort" style="display:inline"><input type="hidden" name="csrf" value="{csrf_esc}" />{thread_hidden}<button type="submit">Cancel sync</button></form>
-  <form method="post" action="/sync/run" style="display:inline"><input type="hidden" name="csrf" value="{csrf_esc}" />{thread_hidden}<button type="submit" class="primary">Finish sync &amp; push</button></form>
+  <form method="post" action="/sync/run" style="display:inline"><input type="hidden" name="csrf" value="{csrf_esc}" />{thread_hidden}{pull_only_hidden}<button type="submit" class="primary">{finish_label}</button></form>
 </div>"#
         )
     } else if !status.has_origin {
@@ -462,15 +479,24 @@ git push -u origin main</pre>
             .to_string()
     } else if status.in_merge_conflict {
         let is_feature_branch = status.branch.as_deref() != status.default_branch.as_deref();
-        conflicts::render_sync_conflicts_body(
-            &br,
+        let finish_label = if !status.has_origin {
+            "Finish merge"
+        } else if status.paused_pull_only {
+            "Finish pull"
+        } else {
+            "Finish sync &amp; push"
+        };
+        conflicts::render_sync_conflicts_body(&conflicts::SyncConflictsCtx {
+            br: &br,
             is_feature_branch,
+            has_origin: status.has_origin,
+            finish_label,
             conflict_views,
             last_report,
             suppress_duplicate_pause_report,
-            &csrf_esc,
-            &thread_hidden,
-        )
+            csrf_esc: &csrf_esc,
+            thread_hidden: &thread_hidden,
+        })
     } else {
         let (local_summary, local_rows) = panes::render_sync_local_pane(status, broken_locks, &br);
         let (upstream_title, upstream_summary, upstream_body) =

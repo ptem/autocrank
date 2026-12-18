@@ -8,8 +8,8 @@ use crate::library::{
 use crate::model::{ExcerptStatus, SourceKind};
 use crate::web::http::{
     form_error_response, html_partial_vary, is_partial_request, json_error, json_partial_vary,
-    load_ws, load_ws_api, require_default_thread, save_err_response, save_ok_response,
-    serve_pdf_file, verify_mutation, wants_json,
+    load_ws, load_ws_api, require_default_thread, require_default_thread_or_redirect,
+    save_err_response, save_ok_response, serve_pdf_file, verify_mutation, wants_json,
 };
 use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views;
@@ -18,7 +18,7 @@ use axum::{
     Form,
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -26,21 +26,26 @@ use std::sync::Arc;
 #[derive(Deserialize, Default)]
 pub struct LibraryQuery {
     q: Option<String>,
-    t: Option<String>,
+    pub(super) t: Option<String>,
     msg: Option<String>,
     err: Option<String>,
 }
 
-fn resolve_library_thread<'a>(
+pub(super) fn resolve_library_thread<'a>(
     ws: &'a crate::workspace::Workspace,
     t: Option<&str>,
+    redir: bool,
 ) -> Result<&'a crate::workspace::ThreadData, Response> {
     if let Some(slug) = t.map(str::trim).filter(|s| !s.is_empty())
         && let Some(td) = ws.threads.get(slug)
     {
         return Ok(td);
     }
-    require_default_thread(ws)
+    if redir {
+        require_default_thread_or_redirect(ws)
+    } else {
+        require_default_thread(ws)
+    }
 }
 
 pub(super) fn append_thread_param(url: &str, t: Option<&str>, root: &std::path::Path) -> String {
@@ -121,7 +126,7 @@ pub async fn library_index_handler(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
-    let td = resolve_library_thread(&ws, q.t.as_deref())?;
+    let td = resolve_library_thread(&ws, q.t.as_deref(), !is_partial_request(&headers))?;
     let search_report = match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(query_str) => {
             let root = state.root.clone();
@@ -196,7 +201,7 @@ pub async fn library_source_handler(
         )
             .into_response());
     }
-    let td = resolve_library_thread(&ws, q.t.as_deref())?;
+    let td = resolve_library_thread(&ws, q.t.as_deref(), !is_partial_request(&headers))?;
     if is_partial_request(&headers) {
         let partial = views::render_library_partial(
             &ws,
@@ -248,7 +253,7 @@ pub async fn library_excerpt_handler(
         )
             .into_response());
     }
-    let td = resolve_library_thread(&ws, q.t.as_deref())?;
+    let td = resolve_library_thread(&ws, q.t.as_deref(), !is_partial_request(&headers))?;
     if is_partial_request(&headers) {
         let partial = views::render_library_partial(
             &ws,
@@ -1090,49 +1095,4 @@ pub async fn library_verify_all_excerpts_handler(
     }
 }
 
-pub async fn excerpt_preview_drawer_handler(
-    State(state): State<Arc<AppState>>,
-    AxPath((source, excerpt)): AxPath<(String, String)>,
-    Query(q): Query<LibraryQuery>,
-) -> Result<Response, Response> {
-    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
-        return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
-    }
-    let ws = load_ws_api(&state)?;
-    if !ws
-        .library
-        .excerpts
-        .get(&source)
-        .is_some_and(|m| m.contains_key(&excerpt))
-    {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("Library excerpt `{source}#{excerpt}` not found"),
-        )
-            .into_response());
-    }
-    let td = resolve_library_thread(&ws, q.t.as_deref())?;
-    let html = views::render_excerpt_preview_drawer(&ws, &td.slug, &source, &excerpt);
-    Ok(Html(html).into_response())
-}
-
-pub async fn source_preview_drawer_handler(
-    State(state): State<Arc<AppState>>,
-    AxPath(source): AxPath<String>,
-    Query(q): Query<LibraryQuery>,
-) -> Result<Response, Response> {
-    if !is_valid_slug(&source) {
-        return Err((StatusCode::BAD_REQUEST, "Invalid source slug").into_response());
-    }
-    let ws = load_ws_api(&state)?;
-    if !ws.library.index.sources.contains_key(&source) {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("Library source `{source}` not found"),
-        )
-            .into_response());
-    }
-    let td = resolve_library_thread(&ws, q.t.as_deref())?;
-    let html = views::render_source_preview_drawer(&ws, &td.slug, &source);
-    Ok(Html(html).into_response())
-}
+pub use super::library_erratum::{excerpt_preview_drawer_handler, source_preview_drawer_handler};

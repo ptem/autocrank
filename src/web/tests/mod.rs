@@ -232,6 +232,9 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/settings/manuscript-format" => (form, format!("csrf={csrf}&scope=global&preset=amsart")),
         "/manuscript/new" => (form, format!("csrf={csrf}&title=Paper+One")),
         "/manuscript/{slug}/structure" => (json, r#"{"op":"add_section","title":"Intro"}"#.into()),
+        "/manuscript/{slug}/undo" => (json, "{}".into()),
+        "/manuscript/{slug}/redo" => (json, "{}".into()),
+        "/manuscript/{slug}/section/save" => (json, r#"{"sec_id":"sec-1","blocks":[]}"#.into()),
         "/manuscript/{slug}/meta" => (json, r#"{"title":"Paper One"}"#.into()),
         "/manuscript/{slug}/slot/edit" => {
             (json, r#"{"slot":"t1/c1:full","statement":"Hi"}"#.into())
@@ -243,7 +246,6 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
             (form, format!("csrf={csrf}&slot=t1/c1:full&driver=claude"))
         }
         "/manuscript/{slug}/slot/splice-backing" => (json, r#"{"slot":"t1/c1:full"}"#.into()),
-        "/manuscript/{slug}/seed" => (json, r#"{"thread":"t1"}"#.into()),
         "/manuscript/{slug}/prose/save" => (
             json,
             r#"{"prose_id":"prose-1","text":"Hello","expected_source_sha256":""}"#.into(),

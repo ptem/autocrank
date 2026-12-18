@@ -5,6 +5,7 @@ pub(crate) mod doctor;
 pub(crate) mod manuscript;
 pub(crate) mod manuscript_audit;
 pub(crate) mod manuscript_ops;
+pub(crate) mod manuscript_struct;
 pub(crate) mod ops;
 pub(crate) mod referee;
 pub(crate) mod serve;

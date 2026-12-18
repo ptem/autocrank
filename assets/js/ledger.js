@@ -95,13 +95,11 @@
   }
 
   function visibleKeys() {
-    var list = filteredItems();
-    if (state.facet.kind === "all" && state.groupBy === "scope") {
-      return list.filter(function (x) { return x.scope !== "shared"; })
-        .concat(list.filter(function (x) { return x.scope === "shared"; }))
-        .map(function (x) { return x.key; });
-    }
-    return list.map(function (x) { return x.key; });
+    var root = document.getElementById("conv-index-root");
+    if (!root) return [];
+    return Array.prototype.map.call(root.querySelectorAll(".conv-entry[data-conv-key]"), function (el) {
+      return el.getAttribute("data-conv-key");
+    });
   }
 
   function renderMath(el, extraMacros) {
@@ -428,7 +426,7 @@
     var excerpts = cur.excerpts || [];
 
     function cardLink(c, showThread) {
-      return "<a class='conv-ref-row' href='" + esc(c.href) + "'>" +
+      return "<a class='conv-ref-row' href='" + esc(c.href) + "' data-card-modal='" + esc(c.thread + "/" + c.id) + "' title='Inspect card details (Ctrl/middle-click opens Workbench)'>" +
         '<span class="conv-ref-top"><span class="conv-ref-kind">' + esc(c.kind) + (showThread ? " · " + esc(c.thread) : "") + '</span><span class="conv-ref-slug">' + esc(c.id) + '</span></span>' +
         '<span class="conv-ref-title">' + esc(c.title) + '</span></a>';
     }
@@ -524,16 +522,26 @@
     return out;
   }
 
+  var pvSeq = 0;
   function updateFormPreview(symEl, defEl, macEl, outEl) {
     if (!outEl) return;
-    var sym = (symEl && symEl.value || "").trim();
-    var def = (defEl && defEl.value || "").trim();
-    if (!sym && !def) {
-      outEl.innerHTML = '<span class="muted">Type symbol and definition...</span>';
-      return;
-    }
-    outEl.innerHTML = '<span class="conv-live-sym">' + esc(sym).replace(/\r?\n/g, "<br>") + '</span> ' + esc(def);
-    renderMath(outEl, parseMacroInput(macEl && macEl.value));
+    var sym = (symEl && symEl.value || "").trim(), def = (defEl && defEl.value || "").trim();
+    if (!sym && !def) { outEl.innerHTML = '<span class="muted">Type symbol and definition...</span>'; return; }
+    var extra = parseMacroInput(macEl && macEl.value), symHtml = '<span class="conv-live-sym">' + esc(sym).replace(/\r?\n/g, "<br>") + '</span> ';
+    var fallback = function () { outEl.innerHTML = symHtml + esc(def); renderMath(outEl, extra); };
+    if (readOnly || !def || typeof fetch !== "function" || !window.AUTOCRANK_CSRF) { fallback(); return; }
+    var seq = ++pvSeq, body = new URLSearchParams();
+    body.set("raw_text", def);
+    fetch("/t/" + encodeURIComponent(threadSlug) + "/api/preview-md", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "X-Autocrank-Csrf": window.AUTOCRANK_CSRF },
+      body: body.toString(), cache: "no-store"
+    }).then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
+      .then(function (html) {
+        if (seq !== pvSeq) return;
+        outEl.innerHTML = symHtml + '<div class="conv-live-def">' + html + "</div>";
+        renderMath(outEl, extra);
+      }).catch(function () { if (seq === pvSeq) fallback(); });
   }
 
   function populateEditForm() {
@@ -845,9 +853,7 @@
   // Guard SSE auto-reload whenever editing any input/textarea in Edit or New forms
   ["conv-edit-form", "conv-new-form"].forEach(function (fid) {
     var f = document.getElementById(fid);
-    if (!f) return;
-    f.addEventListener("input", function () { window.AUTOCRANK_DIRTY = true; });
-    f.addEventListener("submit", function () { window.AUTOCRANK_DIRTY = false; });
+    if (f) f.addEventListener("input", function () { window.AUTOCRANK_DIRTY = true; });
   });
 
   var editCancel = document.getElementById("conv-edit-cancel");

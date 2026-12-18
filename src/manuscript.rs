@@ -1,11 +1,17 @@
 pub mod bib;
 mod citations;
 pub mod compile;
+mod fences;
 pub mod format;
 pub mod gerby;
 pub mod headings;
+pub mod history;
 pub mod model;
+pub mod ops;
+pub mod pdf_anchors;
+pub mod pool;
 mod precheck;
+pub mod proof_ops;
 pub mod render;
 pub mod render_md;
 pub mod seed;
@@ -29,20 +35,33 @@ pub use gerby::{
     export_manuscript_to_gerby, export_manuscript_to_gerby_with_backing, export_workspace_to_gerby,
 };
 pub use headings::heading_kind_label;
+pub use history::{
+    HistoryApplyError, ManuscriptFilesSnapshot, ManuscriptHistoryStore, ManuscriptHistorySummary,
+};
+#[cfg(test)]
+pub use model::StashedProseEntry;
 pub use model::{
     BibStyle, CardEnvKind, CardRenderMode, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig,
     ManuscriptStartPreset, ManuscriptSummary, PaperFontSize, PaperItem, PaperManifest,
     PaperMargins, PaperPreset, PaperSection, ProseStashFile, ResolvedManuscriptFormat,
-    StashedProseEntry, ThmNumbering, WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts,
-    load_paper_manifest, load_prose_stash, manuscript_dir, save_paper_manifest, save_prose_stash,
+    ThmNumbering, WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest,
+    load_prose_stash, manuscript_dir, read_optional_file, save_paper_manifest, save_prose_stash,
     validate_manuscript_slug,
 };
+pub use ops::{
+    PlaceCardOpts, SectionBlockEdit, add_section_op, apply_section_block_edits,
+    collect_all_prose_ids, container_items_mut, default_heading_title, find_item_location,
+    heading_id_prefix, move_dep_before_op, move_item_to_op, next_unique_id, place_card_op,
+    place_card_with_cone_op, remove_item_at_op, stash_prose_items,
+};
+pub use precheck::extract_braced_args;
 pub use precheck::{
     extract_document_body, run_manuscript_prechecks_for_path,
     run_manuscript_prechecks_with_slot_evals,
 };
 #[cfg(test)]
 pub use precheck::{run_manuscript_prechecks, run_manuscript_prechecks_with_inspection};
+pub use proof_ops::{ProofPlacement, set_proof_placement_op, sync_companion_proof_env};
 pub use render::{DiffHunk, DiffLineKind, compute_slot_diff_hunks, strip_autocrank_fence_comments};
 pub use render_md::make_proof_sketch;
 pub use seed::{
@@ -53,7 +72,7 @@ pub use slot_audit::{
     SlotFidelityRecord, SlotFidelityState, SlotFidelityVerdict, SlotProofAuditRecord,
     SlotProofState, SlotProofVerdict, compute_all_slot_fingerprints, evaluate_all_slot_audits,
     load_manuscript_slot_receipts, manuscript_slug_from_slot_receipt_path,
-    rekey_slot_receipts_file, resolve_slot_id,
+    rekey_slot_receipts_file, resolve_slot_evidence_for_card, resolve_slot_id,
 };
 pub use slot_audit_run::{
     ManualSlotRecordInput, SlotAuditExecOptions, SlotFidelityRunResult, SlotProofRunResult,
@@ -187,10 +206,10 @@ pub struct ParsedManuscriptVerdict {
 /// Precedence: `AUTOCRANK_MANUSCRIPT_CHAR_CAP` env > `.autocrank/local.toml` >
 /// `~/.config/autocrank/settings.toml` > `project.toml` > `DEFAULT_MANUSCRIPT_CHAR_CAP` (700k).
 pub fn manuscript_char_budget_for_workspace(ws: Option<&Workspace>) -> Option<usize> {
-    if let Ok(raw) = std::env::var("AUTOCRANK_MANUSCRIPT_CHAR_CAP")
-        && let Ok(Some(n)) = crate::settings::parse_manuscript_char_cap_input(&raw)
+    if let crate::settings::EnvCharCapState::Active(cap) =
+        crate::settings::inspect_env_manuscript_char_cap()
     {
-        return (n > 0).then_some(n);
+        return cap;
     }
     if let Some(ws) = ws {
         return crate::settings::load_effective_settings(ws).manuscript_char_cap;
@@ -1388,6 +1407,7 @@ By @hayagriva2025. and #cite(<ghost2099>, supplement: [Thm 1]) we prove a rigoro
             id: "sec-app".into(),
             title: "Appendix".into(),
             level: 1,
+            appendix: true,
             items: vec![PaperItem::Card {
                 card: "t1/main-thm".into(),
                 mode: CardRenderMode::Proof,

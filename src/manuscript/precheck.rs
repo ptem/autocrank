@@ -232,7 +232,7 @@ fn contains_slug_token(line: &str, slug: &str) -> bool {
     false
 }
 
-fn extract_braced_args<'a>(line: &'a str, cmd: &str) -> Vec<&'a str> {
+pub fn extract_braced_args<'a>(line: &'a str, cmd: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(idx) = rest.find(cmd) {
@@ -306,7 +306,19 @@ pub fn run_manuscript_prechecks_with_slot_evals(
         char_budget: budget,
     };
 
-    let non_ws = body.chars().filter(|c| !c.is_whitespace()).count();
+    let typst_stripped_pre;
+    let body_for_len = if is_typst {
+        typst_stripped_pre = strip_typst_comments(body);
+        typst_stripped_pre.as_str()
+    } else {
+        body
+    };
+    let non_ws: usize = body_for_len
+        .lines()
+        .map(|l| if is_typst { l } else { strip_tex_comment(l) })
+        .flat_map(|l| l.chars())
+        .filter(|c| !c.is_whitespace())
+        .count();
     if non_ws < 80 {
         report.blockers.push(ManuscriptPrecheckFinding {
             code: "empty_manuscript".into(),
@@ -469,6 +481,15 @@ pub fn run_manuscript_prechecks_with_slot_evals(
     check_citations_and_sources(raw, body, body_start_line, rel_path, ws, td, &mut report);
 
     if let Some(ms_insp) = insp {
+        let has_any_item = ms_insp.manifest.sections.iter().any(|sec| {
+            !sec.items.is_empty() || sec.subsections.iter().any(|sub| !sub.items.is_empty())
+        });
+        if ms_insp.manifest.sections.is_empty() || !has_any_item {
+            report.blockers.push(ManuscriptPrecheckFinding {
+                code: "empty_outline".into(),
+                message: "Manuscript outline has no sections or items; add a section and place cards or prose before verification.".into(),
+            });
+        }
         for (slot_id, target) in &ms_insp.unplaced_wikilinks {
             report.warnings.push(ManuscriptPrecheckFinding {
                 code: "unplaced_wikilink".into(),

@@ -227,6 +227,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 active_job: None,
                 msg: None,
                 err: None,
+                history: None,
             },
             chrome.clone(),
         );
@@ -259,6 +260,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 active_job: None,
                 msg: None,
                 err: None,
+                history: None,
             },
             chrome.clone(),
         )

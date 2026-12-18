@@ -1,14 +1,16 @@
 mod dialogs;
-mod editor;
-mod rails;
+mod gates;
+mod loom;
+mod loom_beat;
+mod prose_render;
 mod slab_editor;
 mod tex;
 
 use crate::drivers::DriversFile;
 use crate::manuscript::{
-    CardSlotInspection, DiffHunk, ManuscriptPrecheckReport, ManuscriptVerifyReceipt,
-    ProseStashFile, WORKSPACE_MANUSCRIPT_NAMESPACE, evaluate_all_slot_audits, inspect_manuscript,
-    list_manuscripts, load_global_manuscript_format, load_manuscript_receipt,
+    CardSlotInspection, DiffHunk, ManuscriptHistorySummary, ManuscriptInspection,
+    ManuscriptSummary, ProseStashFile, WORKSPACE_MANUSCRIPT_NAMESPACE, evaluate_all_slot_audits,
+    inspect_manuscript, list_manuscripts, load_global_manuscript_format, load_manuscript_receipt,
     load_manuscript_slot_receipts, load_prose_stash, resolve_manuscript_format,
     run_manuscript_prechecks_with_slot_evals,
 };
@@ -27,7 +29,10 @@ pub struct ManuscriptPartialPayload {
     pub source_sha256: String,
     pub manifest_sha256: String,
     pub has_pdf: bool,
-    pub left_html: String,
+    pub pdf_is_stale: bool,
+    pub history: ManuscriptHistorySummary,
+    pub format_form: serde_json::Value,
+    pub loom_graph: serde_json::Value,
     pub center_html: String,
     pub right_html: String,
 }
@@ -37,6 +42,7 @@ pub struct ManuscriptViewOpts<'a> {
     pub active_job: Option<&'a str>,
     pub msg: Option<&'a str>,
     pub err: Option<&'a str>,
+    pub history: Option<&'a ManuscriptHistorySummary>,
 }
 
 pub use slab_editor::SlotEditorFragmentSpec;
@@ -53,8 +59,100 @@ pub fn render_manuscript_diff_fragment(
     tex::render_diff_fragment(slot, hunks, ro)
 }
 
-pub fn render_manuscript_prose_preview(input: &str) -> String {
-    editor::render_tex_prose_preview(input)
+pub fn render_manuscript_prose_preview_for_slug(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    slug: &str,
+    input: &str,
+) -> String {
+    if let Ok(insp) = inspect_manuscript(ws, ws_eval, slug) {
+        let rmap =
+            prose_render::CanvasRefMap::build(ws, &insp, crate::web::state::AccessMode::LocalEdit);
+        return prose_render::render_tex_prose_preview_with_refs(input, Some(&rmap));
+    }
+    prose_render::render_tex_prose_preview(input)
+}
+
+struct AssembledManuscriptView {
+    history: ManuscriptHistorySummary,
+    loom_graph: serde_json::Value,
+    center_html: String,
+    right_html: String,
+}
+
+struct ManuscriptRenderInputs<'a> {
+    ws: &'a Workspace,
+    ws_eval: &'a WorkspaceEvaluation,
+    drivers: &'a DriversFile,
+    summaries: &'a [ManuscriptSummary],
+    insp: &'a ManuscriptInspection,
+    stash: &'a ProseStashFile,
+    opts: &'a ManuscriptViewOpts<'a>,
+    mode: crate::web::state::AccessMode,
+    csrf_token: &'a str,
+}
+
+fn assemble_manuscript_view(inp: &ManuscriptRenderInputs<'_>) -> AssembledManuscriptView {
+    let ws = inp.ws;
+    let insp = inp.insp;
+    let rel_path = insp.manifest.rel_source_path(&insp.slug);
+    let slot_receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
+    let slot_evals = evaluate_all_slot_audits(ws, inp.ws_eval, insp, &slot_receipts);
+    let pre = run_manuscript_prechecks_with_slot_evals(
+        &insp.source_raw,
+        &rel_path,
+        Some(ws),
+        None,
+        Some(insp),
+        Some(&slot_evals),
+    );
+    let receipt = load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
+    let eff = crate::settings::load_effective_settings(ws);
+    let default_ref = eff
+        .default_referee_driver
+        .as_deref()
+        .unwrap_or("claude-code");
+    let (issue_count, has_gate_err) = gates::summarize_gates_issues(insp, &pre);
+    let history = inp.opts.history.cloned().unwrap_or_default();
+    let loom_graph = loom::build_loom_graph_json(ws, insp);
+
+    let center_html = loom::render_loom_workspace(
+        insp,
+        inp.stash,
+        &loom::LoomRenderCtx {
+            ws,
+            summaries: inp.summaries,
+            slot_evals: &slot_evals,
+            has_drivers: !inp.drivers.drivers.is_empty(),
+            issue_count,
+            has_gate_err,
+            mode: inp.mode,
+            msg: inp.opts.msg,
+            err: inp.opts.err,
+            history: &history,
+        },
+    );
+    let right_html = gates::render_gates_drawer_inner(
+        insp,
+        &pre,
+        &gates::GatesDrawerCtx {
+            receipt: receipt.as_ref(),
+            drivers: inp.drivers,
+            default_referee: default_ref,
+            default_effort: eff.default_referee_effort,
+            active_job: inp.opts.active_job,
+            issue_count,
+            has_gate_err,
+            mode: inp.mode,
+            csrf_token: inp.csrf_token,
+        },
+    );
+    AssembledManuscriptView {
+        history,
+        loom_graph,
+        center_html,
+        right_html,
+    }
 }
 
 pub fn build_manuscript_partial(
@@ -69,62 +167,39 @@ pub fn build_manuscript_partial(
     let summaries = list_manuscripts(&ws.root)?;
     let insp = inspect_manuscript(ws, ws_eval, slug)?;
     let stash = load_prose_stash(&ws.root, slug)?;
-    let rel_path = insp.manifest.rel_source_path(slug);
-    let slot_receipts = load_manuscript_slot_receipts(&ws.root, slug);
-    let slot_evals = evaluate_all_slot_audits(ws, ws_eval, &insp, &slot_receipts);
-    let pre = run_manuscript_prechecks_with_slot_evals(
-        &insp.source_raw,
-        &rel_path,
-        Some(ws),
-        None,
-        Some(&insp),
-        Some(&slot_evals),
-    );
-    let receipt = load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
-    let eff = crate::settings::load_effective_settings(ws);
-    let default_ref = eff
-        .default_referee_driver
-        .as_deref()
-        .unwrap_or("claude-code");
-    let issue_count = rails::count_right_rail_issues(&insp, &pre);
-
-    let left_html = rails::render_left_rail_inner(ws, ws_eval, &insp, &stash, mode);
-    let center_html = editor::render_center_inner(
-        &insp,
-        editor::CenterRenderCtx {
-            summaries: &summaries,
-            pre: &pre,
-            slot_evals: &slot_evals,
-            has_drivers: !drivers.drivers.is_empty(),
-            issue_count,
-            mode,
-            msg: opts.msg,
-            err: opts.err,
-        },
-    );
-    let right_html = rails::render_right_rail_inner(
-        &insp,
-        &pre,
-        rails::RightRailCtx {
-            receipt: receipt.as_ref(),
-            drivers,
-            default_referee: default_ref,
-            default_effort: eff.default_referee_effort,
-            active_job: opts.active_job,
-            mode,
-            csrf_token,
-        },
-    );
-
+    let view = assemble_manuscript_view(&ManuscriptRenderInputs {
+        ws,
+        ws_eval,
+        drivers,
+        summaries: &summaries,
+        insp: &insp,
+        stash: &stash,
+        opts: &opts,
+        mode,
+        csrf_token,
+    });
+    let fmt = insp.manifest.format.clone().unwrap_or_default();
+    let format_form = serde_json::json!({
+        "preset": fmt.preset.map(|v| v.as_str()).unwrap_or("inherit"),
+        "font_size": fmt.font_size.map(|v| v.as_str()).unwrap_or("inherit"),
+        "margins": fmt.margins.map(|v| v.as_str()).unwrap_or("inherit"),
+        "eq_numbering": fmt.eq_numbering.map(|v| v.as_str()).unwrap_or("inherit"),
+        "thm_numbering": fmt.thm_numbering.map(|v| v.as_str()).unwrap_or("inherit"),
+        "bib_style": fmt.bib_style.map(|v| v.as_str()).unwrap_or("inherit"),
+        "extra_preamble": fmt.extra_preamble.unwrap_or_default(),
+    });
     Ok(ManuscriptPartialPayload {
         slug: insp.slug,
         title: insp.manifest.title,
         source_sha256: insp.source_sha256,
         manifest_sha256: insp.manifest_sha256,
         has_pdf: insp.has_pdf,
-        left_html,
-        center_html,
-        right_html,
+        pdf_is_stale: insp.pdf_is_stale,
+        history: view.history,
+        format_form,
+        loom_graph: view.loom_graph,
+        center_html: view.center_html,
+        right_html: view.right_html,
     })
 }
 
@@ -157,53 +232,22 @@ pub fn render_manuscript_page(
         );
     };
     let stash: ProseStashFile = load_prose_stash(&ws.root, slug).unwrap_or_default();
-    let rel_path = insp.manifest.rel_source_path(slug);
-    let slot_receipts = load_manuscript_slot_receipts(&ws.root, slug);
-    let slot_evals = evaluate_all_slot_audits(ws, ws_eval, &insp, &slot_receipts);
-    let pre: ManuscriptPrecheckReport = run_manuscript_prechecks_with_slot_evals(
-        &insp.source_raw,
-        &rel_path,
-        Some(ws),
-        None,
-        Some(&insp),
-        Some(&slot_evals),
-    );
-    let receipt: Option<ManuscriptVerifyReceipt> =
-        load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
-    let eff = crate::settings::load_effective_settings(ws);
-    let default_ref = eff
-        .default_referee_driver
-        .as_deref()
-        .unwrap_or("claude-code");
-    let issue_count = rails::count_right_rail_issues(&insp, &pre);
-
-    let left_html = rails::render_left_rail_inner(ws, ws_eval, &insp, &stash, mode);
-    let center_html = editor::render_center_inner(
-        &insp,
-        editor::CenterRenderCtx {
-            summaries: &summaries,
-            pre: &pre,
-            slot_evals: &slot_evals,
-            has_drivers: !drivers.drivers.is_empty(),
-            issue_count,
-            mode,
-            msg: opts.msg,
-            err: opts.err,
-        },
-    );
-    let right_html = rails::render_right_rail_inner(
-        &insp,
-        &pre,
-        rails::RightRailCtx {
-            receipt: receipt.as_ref(),
-            drivers,
-            default_referee: default_ref,
-            default_effort: eff.default_referee_effort,
-            active_job: opts.active_job,
-            mode,
-            csrf_token,
-        },
-    );
+    let AssembledManuscriptView {
+        history,
+        loom_graph,
+        center_html,
+        right_html,
+    } = assemble_manuscript_view(&ManuscriptRenderInputs {
+        ws,
+        ws_eval,
+        drivers,
+        summaries: &summaries,
+        insp: &insp,
+        stash: &stash,
+        opts: &opts,
+        mode,
+        csrf_token,
+    });
 
     let global_fmt = load_global_manuscript_format();
     let inherited_fmt =
@@ -227,17 +271,23 @@ pub fn render_manuscript_page(
         "sourceSha": insp.source_sha256,
         "manifestSha": insp.manifest_sha256,
         "hasPdf": insp.has_pdf,
+        "pdfIsStale": insp.pdf_is_stale,
         "readOnly": mode.is_read_only(),
         "staticExport": mode.is_static_export(),
+        "history": history,
+        "loomGraph": loom_graph,
     }));
 
+    let drawer_hidden = if opts.active_job.is_some() {
+        ""
+    } else {
+        " hidden"
+    };
     let body = format!(
-        r##"<div class="shell-3col ms-shell" id="ms-shell" data-ms-slug="{slug_esc}">
-  <aside class="left-rail ms-left-rail" id="ms-left" aria-label="Card pool and navigation">{left_html}</aside>
-  <div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize card pool" title="Drag to resize &middot; &lt;120px to collapse &middot; double-click to reset ([)"><span class="sash-tip"></span></div>
-  <main class="center-pane ms-center-pane" id="ms-center">{center_html}</main>
-  <div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize publication gates" title="Drag to resize &middot; &lt;120px to collapse &middot; double-click to reset (])"><span class="sash-tip"></span></div>
-  <aside class="right-rail ms-right-rail" id="ms-right" aria-label="Publication gates">{right_html}</aside>
+        r##"<div class="ms-loom-shell ms-shell" id="ms-shell" data-ms-slug="{slug_esc}" data-static-prefix="">
+  <main class="ms-loom-main" id="ms-center">{center_html}</main>
+  <div class="ms-gates-backdrop" id="ms-gates-backdrop"{drawer_hidden}></div>
+  <div class="ms-gates-drawer" id="ms-right" role="dialog" aria-modal="true" tabindex="-1"{drawer_hidden} aria-label="Publication gates">{right_html}</div>
 </div>
 {dialogs_html}
 {report_modal_html}
@@ -245,8 +295,12 @@ pub fn render_manuscript_page(
 <script src="/assets/js/referee-modal.js" defer></script>
 <script src="/assets/js/manuscript-dnd.js" defer></script>
 <script src="/assets/js/manuscript-tex.js" defer></script>
+<script src="/assets/js/manuscript-loom.js" defer></script>
+<script src="/assets/js/manuscript-pdf.js" defer></script>
+<script src="/assets/js/manuscript-prose.js" defer></script>
 <script src="/assets/js/manuscript.js" defer></script>
 <script src="/assets/js/manuscript-slots.js" defer></script>
+<script src="/assets/js/manuscript-assist.js" defer></script>
 <script src="/assets/js/manuscript-audit.js" defer></script>"##,
         slug_esc = escape_html(slug),
     );

@@ -198,13 +198,15 @@ def run_export_and_a11y_suites(
             """(() => {
                   const rootLinks = Array.from(document.querySelectorAll('a[href^="/"], iframe[src^="/"]')).map(el => el.getAttribute('href') || el.getAttribute('src'));
                   const slabs = document.querySelectorAll('.ms-card-slab').length;
-                  document.querySelector('[data-ms-density="outline"]')?.click();
-                  const compactOk = !!document.getElementById('ms-paper-doc')?.classList.contains('is-compact');
-                  const pdfFrame = document.getElementById('ms-pdf-frame');
+                  document.querySelector('[data-ms-loom-mode="all"]')?.click();
+                  const fullOk = !!document.getElementById('ms-paper-doc')?.classList.contains('is-full-stream');
+                  document.querySelector('[data-ms-toggle-pdf="1"]')?.click();
+                  const stage = document.getElementById('ms-pdf-stage');
+                  const pdfFrame = stage?.querySelector('iframe.pdf-frame');
                   return {
                     slabs,
-                    compactOk,
-                    hasPdfSrc: !!(pdfFrame && (pdfFrame.getAttribute('src') || '').endsWith('paper.pdf')),
+                    fullOk,
+                    hasPdfSrc: !!(pdfFrame && (pdfFrame.getAttribute('src') || '').includes('paper.pdf')),
                     rootLinks,
                   };
                 })()""",
@@ -222,14 +224,14 @@ def run_export_and_a11y_suites(
             print(f"[FAIL] static-export-manuscript           -> {msg}")
         if (
             ms_export_res.get("slabs", 0) < 4
-            or not ms_export_res.get("compactOk")
+            or not ms_export_res.get("fullOk")
             or not ms_export_res.get("hasPdfSrc")
             or ms_export_res.get("rootLinks")
         ):
             failures.append(f"static-export-manuscript: {ms_export_res!r}")
             print(f"[FAIL] static-export-manuscript           -> {ms_export_res!r}")
         elif not suite8c_errs:
-            print(f"[PASS] static-export-manuscript           -> {ms_export_res['slabs']} cards + Compact + paper.pdf over file://, 0 root-absolute links")
+            print(f"[PASS] static-export-manuscript           -> {ms_export_res['slabs']} cards + Full Stream + Split PDF over file://, 0 root-absolute links")
 
     # 9. Narrow 760x900 responsive stacking, right-rail clamp, and keyboard :focus-visible outline
     navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")

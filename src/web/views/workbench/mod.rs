@@ -432,8 +432,10 @@ pub fn render_claim_workbench(
                 escape_html(&td.config.tools.join(", "))
             },
         );
+        let filter_esc = escape_html(filter);
+        let inact_flag = if show_inactive { "1" } else { "0" };
         let body_inner = format!(
-            r#"<div class="shell-3col">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{empty_center}</div><script src="/assets/js/workbench.js" defer></script>"#
+            r#"<div class="shell-3col" data-wb-thread="{slug}" data-wb-filter="{filter_esc}" data-wb-inactive="{inact_flag}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{empty_center}</div><script src="/assets/js/workbench.js" defer></script>"#
         );
         return page_shell(ws, td, "workbench", &td.slug, chrome, &body_inner);
     };
@@ -442,8 +444,10 @@ pub fn render_claim_workbench(
         ws, td, ws_eval, drivers, cid_raw, flash, err_flash, active_job, mode, csrf_token,
     );
     let slug_esc = escape_html(&td.slug);
+    let filter_esc = escape_html(filter);
+    let inact_flag = if show_inactive { "1" } else { "0" };
     let body_inner = format!(
-        r#"<div class="shell-3col" data-wb-thread="{slug_esc}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><main class="center-pane" id="wb-center">{center}</main><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div><script src="/assets/js/referee-modal.js" defer></script><script src="/assets/js/workbench.js" defer></script><script src="/assets/js/premise-peek.js" defer></script>"#,
+        r#"<div class="shell-3col" data-wb-thread="{slug_esc}" data-wb-filter="{filter_esc}" data-wb-inactive="{inact_flag}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><main class="center-pane" id="wb-center">{center}</main><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div><script src="/assets/js/referee-modal.js" defer></script><script src="/assets/js/workbench.js" defer></script><script src="/assets/js/premise-peek.js" defer></script>"#,
         center = panes.center_html,
         right = panes.right_html,
     );

@@ -710,7 +710,7 @@ fn render_target_deps_and_sources(
             emitted_convs,
         );
         if !conv_lines.is_empty() {
-            out.push_str("### Cross-thread upstream conventions\n");
+            out.push_str("### Upstream conventions\n");
             for l in &conv_lines {
                 push_anchored_bullet(
                     out,

@@ -8,17 +8,21 @@ use std::collections::BTreeMap;
 
 pub use crate::web::state::{AccessMode, PageChrome};
 
-fn katex_macros_map(ws: &Workspace, td: &ThreadData, active_tab: &str) -> BTreeMap<String, String> {
-    if active_tab == "manuscript" {
-        return crate::manuscript::workspace_katex_macros_map(ws, None);
-    }
+pub(super) fn thread_katex_macros(ws: &Workspace, thread_slug: &str) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for (cv, _, _) in ws.effective_conventions(&td.slug).values() {
+    for (cv, _, _) in ws.effective_conventions(thread_slug).values() {
         if let Some((ref k, ref v)) = cv.katex_macro {
             map.insert(k.clone(), v.clone());
         }
     }
     map
+}
+
+fn katex_macros_map(ws: &Workspace, td: &ThreadData, active_tab: &str) -> BTreeMap<String, String> {
+    if active_tab == "manuscript" {
+        return crate::manuscript::workspace_katex_macros_map(ws, None);
+    }
+    thread_katex_macros(ws, &td.slug)
 }
 
 pub(super) fn inline_wordmark_svg() -> String {
@@ -114,6 +118,74 @@ fn render_swarm_strip(
     )
 }
 
+pub fn render_empty_workspace_page(ws: &Workspace, csrf_token: &str, mode: AccessMode) -> String {
+    let eff = crate::settings::load_effective_settings(ws);
+    let eff_theme = escape_html(&eff.theme);
+    let eff_scheme = eff.color_scheme.as_str();
+    let proj = escape_html(&ws.config.name);
+    let wordmark_svg = inline_wordmark_svg();
+    let create_form = if mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<form method="post" action="/threads/new" class="form-stack" data-no-dirty="1" style="margin-top:16px;max-width:440px">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <label>First thread title
+        <input type="text" name="title" placeholder="e.g. Main proof" required />
+      </label>
+      <div style="display:flex;gap:8px;align-items:flex-end">
+        <label style="flex:1">Verification mode
+          <select name="mode">
+            <option value="informal" selected>informal</option>
+            <option value="hybrid">hybrid</option>
+            <option value="formal">formal</option>
+          </select>
+        </label>
+        <button type="submit" class="primary">Create thread</button>
+      </div>
+    </form>"#,
+            csrf = escape_html(csrf_token)
+        )
+    };
+    let body_inner = format!(
+        r#"<main class="center-pane" style="padding:36px 28px">
+  <div class="prose" style="margin:0 auto;max-width:64ch">
+    <h1 style="margin:0 0 8px">{proj}</h1>
+    <p class="muted">No threads exist in this workspace yet. Create your first thread below or run <code>autocrank new-thread &lt;slug&gt;</code> from your terminal.</p>
+    {create_form}
+  </div>
+</main>"#
+    );
+    let (head_css, stamped_body) = render_fallback_head_and_body(&eff, &body_inner);
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en" data-theme="{eff_theme}" data-color-scheme="{eff_scheme}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{proj} — autocrank</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  {head_css}
+</head>
+<body>
+  <div class="app-frame">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a href="/" class="brand" aria-label="autocrank">{wordmark_svg}</a>
+        <span class="vsep"></span>
+        <span class="small muted">{proj}</span>
+      </div>
+      <div class="topbar-right small muted tabular">
+        <a href="/sync" class="sync-nav-link">Sync</a>
+      </div>
+    </header>
+    {stamped_body}
+  </div>
+</body>
+</html>"#
+    )
+}
+
 pub fn page_shell(
     ws: &Workspace,
     active_thread: &ThreadData,
@@ -193,11 +265,19 @@ pub fn page_shell(
         "liveSync": live_sync_enabled,
         "swarmPoll": !mode.is_read_only(),
     }));
-    let cook_pan_tag = if mode.is_read_only() {
+    let card_modal_tag = if mode.is_static_export() {
         String::new()
     } else {
         format!(
-            "\n  <script src=\"{}\" defer></script>\n  <script src=\"{}\" defer></script>\n  <script src=\"{}\" defer></script>",
+            "\n  <script src=\"{}\" defer></script>",
+            crate::web::assets::app_js_url("card-modal.js", mode),
+        )
+    };
+    let cook_pan_tag = if mode.is_read_only() {
+        card_modal_tag
+    } else {
+        format!(
+            "{card_modal_tag}\n  <script src=\"{}\" defer></script>\n  <script src=\"{}\" defer></script>\n  <script src=\"{}\" defer></script>",
             crate::web::assets::app_js_url("swarm-strip.js", mode),
             crate::web::assets::app_js_url("cook-pan.js", mode),
             crate::web::assets::app_js_url("settings.js", mode),
@@ -397,10 +477,13 @@ pub fn page_shell(
         },
         ro_strip = ro_strip,
         stamped_body = stamped_body,
-        unlink_dialog = if mode.is_read_only() {
-            ""
-        } else {
-            r#"<dialog id="unlink-dialog" class="confirm-dialog" aria-labelledby="unlink-dialog-title">
+        unlink_dialog = match mode {
+            AccessMode::StaticExport { .. } => "",
+            AccessMode::ReadOnly => {
+                r#"<dialog id="card-modal" class="card-modal" data-no-dirty="1" aria-labelledby="card-modal-title"></dialog>"#
+            }
+            AccessMode::LocalEdit => {
+                r#"<dialog id="unlink-dialog" class="confirm-dialog" aria-labelledby="unlink-dialog-title">
     <h2 id="unlink-dialog-title">Unlink item?</h2>
     <p id="unlink-dialog-body"></p>
     <div class="confirm-dialog-actions">
@@ -408,7 +491,9 @@ pub fn page_shell(
       <button type="button" id="unlink-confirm" class="btn-danger">Remove</button>
     </div>
   </dialog>
-  <dialog id="settings-dialog" class="settings-dialog" data-no-dirty="1" aria-label="Settings"></dialog>"#
+  <dialog id="settings-dialog" class="settings-dialog" data-no-dirty="1" aria-label="Settings"></dialog>
+  <dialog id="card-modal" class="card-modal" data-no-dirty="1" aria-labelledby="card-modal-title"></dialog>"#
+            }
         },
     )
 }
@@ -774,11 +859,15 @@ pub(super) fn render_left_rail(
         "Show archived"
     };
 
+    let filter_base = match active_claim {
+        Some(cid) => format!("/t/{slug}/c/{}", escape_html(cid)),
+        None => format!("/t/{slug}"),
+    };
     let rail_head_right = if mode.is_static_export() {
         String::new()
     } else {
         format!(
-            r#"<a class="small muted" href="/t/{slug}?filter={f_cur}{toggle_inact}">{inact_txt}</a>"#,
+            r#"<a class="small muted" data-wb-rail-filter="1" href="{filter_base}?filter={f_cur}{toggle_inact}">{inact_txt}</a>"#,
             f_cur = escape_html(filter)
         )
     };
@@ -787,11 +876,11 @@ pub(super) fn render_left_rail(
     } else {
         format!(
             r#"<div class="rail-filters">
-      <a href="/t/{slug}?filter=all{inact_q}" class="{f_all}">All</a>
-      <a href="/t/{slug}?filter=frontier{inact_q}" class="{f_fr}" title="Unblocked next-step frontier ({fr_n})">Frontier</a>
-      <a href="/t/{slug}?filter=attention{inact_q}" class="{f_att}">Todo</a>
-      <a href="/t/{slug}?filter=verified{inact_q}" class="{f_ver}">Clean</a>
-      <a href="/t/{slug}?filter=signoff{inact_q}" class="{f_sgn}" title="Direct root cards needing human source sign-off or suspect review">Sign-off</a>
+      <a data-wb-rail-filter="1" href="{filter_base}?filter=all{inact_q}" class="{f_all}">All</a>
+      <a data-wb-rail-filter="1" href="{filter_base}?filter=frontier{inact_q}" class="{f_fr}" title="Unblocked next-step frontier ({fr_n})">Frontier</a>
+      <a data-wb-rail-filter="1" href="{filter_base}?filter=attention{inact_q}" class="{f_att}">Todo</a>
+      <a data-wb-rail-filter="1" href="{filter_base}?filter=verified{inact_q}" class="{f_ver}">Clean</a>
+      <a data-wb-rail-filter="1" href="{filter_base}?filter=signoff{inact_q}" class="{f_sgn}" title="Direct root cards needing human source sign-off or suspect review">Sign-off</a>
     </div>"#,
             f_all = if filter == "all" { "active" } else { "" },
             f_fr = if filter == "frontier" { "active" } else { "" },

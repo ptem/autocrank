@@ -6,6 +6,7 @@
 
   var activeEs = null;
   var activeJobId = null;
+  var refreshTimer = 0;
 
   function bridge() {
     return window.autocrankManuscript || null;
@@ -55,14 +56,18 @@
     box.hidden = false;
     box.innerHTML =
       '<div class="ms-job-head">' +
-        '<span class="small muted" id="ms-job-label">' + esc(label || "Live audit output") + "</span>" +
+        '<span class="small muted">' + esc(label || "Live audit output") + "</span>" +
         '<button type="button" class="btn ms-xs err-quiet" id="ms-job-cancel-btn" data-ms-cancel-job="' + esc(jobId) + '">Cancel</button>' +
       "</div>" +
-      '<pre id="job-live-log" data-job-id="' + esc(jobId) + '" class="mono small"></pre>';
+      '<pre id="job-live-log" data-job-id="' + esc(jobId) + '" class="mono small" role="log" aria-live="polite" aria-atomic="false"></pre>';
     return box.querySelector("#job-live-log");
   }
 
   function closeStream() {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = 0;
+    }
     if (activeEs) {
       try { activeEs.close(); } catch (_) {}
       activeEs = null;
@@ -97,21 +102,29 @@
       if (refresh) {
         var b = bridge();
         if (b && typeof b.refreshPartial === "function") {
-          setTimeout(function () { b.refreshPartial(); }, 180);
+          refreshTimer = setTimeout(function () {
+            refreshTimer = 0;
+            if (activeJobId === jobId) b.refreshPartial();
+          }, 180);
         }
       }
     }
 
     es.onmessage = function (ev) {
       var line = ev.data || "";
-      logEl.textContent += line + "\n";
+      logEl.append(line + "\n");
       logEl.scrollTop = logEl.scrollHeight;
-      if (line.indexOf("[done]") === 0 || line.indexOf("[error]") === 0) {
+      if (line.indexOf("[done]") === 0) {
         finishJob(true);
+      } else if (line.indexOf("[error]") === 0) {
+        finishJob(false);
       }
     };
     es.onerror = function () {
-      finishJob(true);
+      if (!logEl.textContent.trim()) {
+        logEl.textContent += "[error] Audit stream closed unexpectedly.\n";
+      }
+      finishJob(false);
     };
   }
 
@@ -150,6 +163,8 @@
       .catch(function (err) {
         var logEl = ensureLiveJobBox(label, "");
         if (logEl) logEl.textContent = "[error] " + (err && err.message ? err.message : "Network error");
+        var cancelBtn = document.getElementById("ms-job-cancel-btn");
+        if (cancelBtn) cancelBtn.hidden = true;
       });
   }
 

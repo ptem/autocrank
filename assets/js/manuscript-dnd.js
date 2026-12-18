@@ -1,252 +1,425 @@
+// Proof Loom drag-and-drop: handle-initiated pointer drag with floating ghost,
+// edge auto-scrolling, magnetic upper/lower-half drop snapping, click-Move labeled slots,
+// and section subtree drag.
 (function () {
   window.autocrankInitManuscriptDnd = function (shell, opts) {
     if (!shell || !opts || opts.readOnly) return;
-    if (shell._msDndDelegated) return;
-    shell._msDndDelegated = true;
+    if (shell._msDndBound) return;
+    shell._msDndBound = true;
 
     var sendStructure = opts.sendStructure;
-    var dragState = null;
-    var dropPlan = null;
-    var indicator = document.createElement("div");
-    indicator.className = "ms-drop-indicator";
-    indicator.innerHTML = '<span class="ms-drop-indicator-lbl"></span>';
+    var onMoveStateChange = opts.onMoveStateChange || function () {};
+    var ptrDrag = null;
+    var clickMove = null;
+    var scrollRaf = 0;
 
-    function clearDragVisuals() {
-      if (indicator.parentNode) indicator.parentNode.removeChild(indicator);
-      shell.querySelectorAll(".is-dragging").forEach(function (el) {
-        el.classList.remove("is-dragging");
+    var esc = window.autocrankDom.esc;
+
+    function clearDropHighlights() {
+      shell.querySelectorAll(".is-drag-over, .is-drop-hit").forEach(function (el) {
+        el.classList.remove("is-drag-over", "is-drop-hit");
       });
-      dropPlan = null;
     }
 
-    function placeIndicator(parent, refNode, labelText) {
-      if (!parent) return;
-      var lbl = indicator.querySelector(".ms-drop-indicator-lbl");
-      if (lbl) lbl.textContent = labelText;
-      if (indicator.parentNode !== parent || indicator.nextSibling !== refNode) {
-        parent.insertBefore(indicator, refNode || null);
+    function describeItemNode(el) {
+      if (!el) return "";
+      if (el.classList.contains("ms-card-slab")) {
+        var env = el.querySelector(".ms-beat-env");
+        var txt = env ? env.textContent.trim().replace(/\.$/, "") : "";
+        return txt || "card";
+      }
+      if (el.classList.contains("ms-prose-block")) return "prose";
+      return "";
+    }
+
+    function describeSecNode(secEl) {
+      if (!secEl) return "section";
+      var num = secEl.querySelector(".ms-sec-num, .ms-rib-num");
+      var inp = secEl.querySelector("input[data-ms-sec-title]");
+      var title = (inp && inp.value) || (secEl.querySelector(".ms-rib-title, .ms-sec-title-ro") || {}).textContent || "";
+      var n = num ? num.textContent.trim() : "";
+      var t = title.trim();
+      return (n && t) ? (n + " " + t) : (n || t || "section");
+    }
+
+    function clearMoveSlotDecorations() {
+      shell.querySelectorAll(".ms-move-slot-lbl, .ms-moving-strip, .ms-rib-drop-tag").forEach(function (n) {
+        n.remove();
+      });
+      shell.querySelectorAll(".is-move-slot, .is-move-noop, .is-moving-collapsed").forEach(function (el) {
+        el.classList.remove("is-move-slot", "is-move-noop", "is-moving-collapsed");
+      });
+    }
+
+    function decorateMoveTargets(spec, label, originEl, isClickMode) {
+      clearMoveSlotDecorations();
+      if (!spec) return;
+      var hint = isClickMode ? "click to place" : "drop here";
+
+      // In click-Move mode, collapse giant moving cards into a compact strip so destinations fit in view.
+      if (isClickMode && originEl && originEl.parentNode) {
+        originEl.classList.add("is-moving-collapsed");
+        var strip = document.createElement("div");
+        strip.className = "ms-moving-strip";
+        strip.innerHTML = '<span>Moving <strong>' + esc(label) + '</strong></span>'
+          + '<button type="button" class="ms-txt-act" data-ms-cancel-move="1">Cancel</button>';
+        originEl.parentNode.insertBefore(strip, originEl);
+      }
+
+      if (spec.kind === "item") {
+        shell.querySelectorAll(".ms-prose-seam[data-ms-drop-seam]").forEach(function (seam) {
+          var sp = (seam.getAttribute("data-ms-drop-seam") || "").split("|");
+          var tc = sp[0];
+          var ti = parseInt(sp[1], 10);
+          if (tc === spec.container && (ti === spec.index || ti === spec.index + 1)) {
+            seam.classList.add("is-move-noop");
+            return;
+          }
+          var nextSibling = seam.nextElementSibling;
+          while (nextSibling && (nextSibling.classList.contains("ms-ghost-beat") || nextSibling.classList.contains("ms-moving-strip"))) {
+            nextSibling = nextSibling.nextElementSibling;
+          }
+          var secEl = seam.closest(".ms-sec-block");
+          var nextDesc = nextSibling && nextSibling.classList.contains("ms-reorder-item")
+            ? describeItemNode(nextSibling)
+            : "";
+          var slotText = nextDesc
+            ? ("Place <strong>" + esc(label) + "</strong> before " + esc(nextDesc))
+            : ("Place <strong>" + esc(label) + "</strong> at end of " + esc(describeSecNode(secEl)));
+          seam.classList.add("is-move-slot");
+          var lblEl = document.createElement("div");
+          lblEl.className = "ms-move-slot-lbl";
+          lblEl.innerHTML = '<span>&#8627; ' + slotText + '</span><span class="mono ms-move-slot-hint">' + hint + '</span>';
+          seam.appendChild(lblEl);
+        });
+        shell.querySelectorAll(".ms-rib-row[data-ms-drop-sec]").forEach(function (rib) {
+          var right = rib.querySelector(".ms-rib-right");
+          if (right) {
+            var tag = document.createElement("span");
+            tag.className = "mono ms-rib-drop-tag";
+            tag.textContent = isClickMode ? "Click to move here" : "Drop into section";
+            right.prepend(tag);
+          }
+        });
+      } else if (spec.kind === "sec") {
+        shell.querySelectorAll(".ms-prose-seam.is-sec-seam[data-ms-sec-seam]").forEach(function (seam) {
+          var ti = parseInt(seam.getAttribute("data-ms-sec-seam") || "0", 10);
+          if (ti === spec.index || ti === spec.index + 1) {
+            seam.classList.add("is-move-noop");
+            return;
+          }
+          var nextSec = seam.nextElementSibling;
+          var slotText = (nextSec && nextSec.classList.contains("ms-sec-block"))
+            ? ("Move <strong>" + esc(label) + "</strong> before " + esc(describeSecNode(nextSec)))
+            : ("Move <strong>" + esc(label) + "</strong> to end of paper");
+          seam.classList.add("is-move-slot");
+          var lblEl = document.createElement("div");
+          lblEl.className = "ms-move-slot-lbl";
+          lblEl.innerHTML = '<span>&#8627; ' + slotText + '</span><span class="mono ms-move-slot-hint">' + hint + '</span>';
+          seam.appendChild(lblEl);
+        });
       }
     }
 
-    function isInteractiveChild(target) {
-      return !!(target && target.closest && target.closest("input, textarea, select, button, a"));
+    function setMoveVisuals(active, spec, label, originEl, isClickMode) {
+      shell.classList.toggle("is-move-mode", !!active);
+      shell.classList.toggle("is-click-move", !!(active && isClickMode));
+      var banner = document.getElementById("ms-move-banner");
+      var lblEl = document.getElementById("ms-move-label");
+      if (banner) banner.hidden = !(active && isClickMode);
+      if (lblEl && label) lblEl.textContent = label;
+      shell.querySelectorAll(".is-moving-origin").forEach(function (el) {
+        el.classList.remove("is-moving-origin");
+      });
+      if (active && originEl) originEl.classList.add("is-moving-origin");
+      shell.querySelectorAll(".ms-rib-row[data-ms-drop-sec]").forEach(function (r) {
+        r.classList.toggle("is-drop-ready", !!active);
+      });
+      if (active) decorateMoveTargets(spec, label, originEl, isClickMode);
+      else clearMoveSlotDecorations();
+      onMoveStateChange(!!active);
     }
 
-    function headingLevelLabel(lvl) {
-      if (lvl === 1) return "section";
-      if (lvl === 2) return "subsection";
-      return "subsubsection";
+    function cancelClickMove() {
+      if (!clickMove) return;
+      clickMove = null;
+      clearDropHighlights();
+      setMoveVisuals(false, null, "", null, false);
     }
 
-    function computeSubtreeEnd(nodes, srcIdx) {
-      if (srcIdx < 0 || srcIdx >= nodes.length) return srcIdx + 1;
-      var lvl = parseInt(nodes[srcIdx].getAttribute("data-ms-sec-level") || "1", 10);
-      var end = srcIdx + 1;
-      while (end < nodes.length) {
-        var nl = parseInt(nodes[end].getAttribute("data-ms-sec-level") || "1", 10);
-        if (nl <= lvl) break;
-        end += 1;
+    function parseSpec(raw) {
+      var parts = String(raw || "").split("|");
+      if (parts[0] === "item") {
+        return { kind: "item", container: parts[1], index: parseInt(parts[2], 10) };
       }
-      return end;
+      if (parts[0] === "sec") {
+        return { kind: "sec", index: parseInt(parts[1], 10) };
+      }
+      return null;
     }
 
-    // Track mousedown so dragging from text inside an input/button never hijacks text selection.
-    var lastDownInteractive = false;
-    shell.addEventListener("mousedown", function (ev) {
-      lastDownInteractive = isInteractiveChild(ev.target);
-    }, true);
-
-    shell.addEventListener("dragstart", function (ev) {
-      var target = ev.target && ev.target.closest
-        ? ev.target.closest("[data-ms-drag-card], [data-ms-drag-item], [data-ms-drag-sec]")
-        : null;
-      if (!target) return;
-
-      var isNavRow = target.classList.contains("ms-nav-row");
-      if (lastDownInteractive && !isNavRow && !ev.target.closest(".ms-drag-grip, .ms-prose-gutter")) {
-        ev.preventDefault();
-        return;
-      }
-      if (isNavRow && ev.target.closest(".ms-nav-acts")) {
-        ev.preventDefault();
-        return;
-      }
-
-      var cardRef = target.getAttribute("data-ms-drag-card");
-      if (cardRef) {
-        dragState = { kind: "pool", cardRef: cardRef, srcEl: target };
-        target.classList.add("is-dragging");
-        ev.dataTransfer.effectAllowed = "copyMove";
-        ev.dataTransfer.setData("text/plain", "pool:" + cardRef);
-        return;
-      }
-
-      var itemAttr = target.getAttribute("data-ms-drag-item");
-      if (itemAttr) {
-        if (target.classList.contains("is-editing")) {
-          ev.preventDefault();
-          return;
+    function executeDrop(spec, dz) {
+      if (!spec || !dz || dz.classList.contains("is-move-noop")) return false;
+      if (spec.kind === "item") {
+        var dropSec = dz.getAttribute("data-ms-drop-sec");
+        if (dropSec) {
+          sendStructure({
+            op: "drag_move",
+            container: spec.container,
+            index: spec.index,
+            target_container: "sec:" + dropSec
+          });
+          return true;
         }
-        var ip = itemAttr.split("|");
-        dragState = {
-          kind: "item",
-          container: ip[0],
-          index: parseInt(ip[1], 10),
-          srcEl: target
-        };
-        target.classList.add("is-dragging");
-        ev.dataTransfer.effectAllowed = "move";
-        ev.dataTransfer.setData("text/plain", "item:" + itemAttr);
-        return;
-      }
-
-      var secAttr = target.getAttribute("data-ms-drag-sec");
-      if (secAttr != null) {
-        var srcIdx = parseInt(secAttr, 10);
-        var host = isNavRow
-          ? document.getElementById("ms-nav-list")
-          : document.getElementById("ms-paper-doc");
-        var nodes = host
-          ? Array.from(host.querySelectorAll(isNavRow ? ":scope > .ms-nav-row" : ":scope > section.ms-sec-block"))
-          : [];
-        var endIdx = computeSubtreeEnd(nodes, srcIdx);
-        var srcNode = nodes[srcIdx] || target.closest(".ms-sec-block") || target;
-        var lvl = parseInt(srcNode.getAttribute("data-ms-sec-level") || "1", 10);
-        for (var d = srcIdx; d < endIdx && d < nodes.length; d++) {
-          nodes[d].classList.add("is-dragging");
+        var dropSeam = dz.getAttribute("data-ms-drop-seam");
+        if (dropSeam) {
+          var sp = dropSeam.split("|");
+          var targetContainer = sp[0];
+          var targetIdx = parseInt(sp[1], 10);
+          if (targetContainer === spec.container && (targetIdx === spec.index || targetIdx === spec.index + 1)) {
+            return false;
+          }
+          sendStructure({
+            op: "drag_move",
+            container: spec.container,
+            index: spec.index,
+            target_container: targetContainer,
+            target_index: targetIdx
+          });
+          return true;
         }
-        if (!isNavRow && srcNode && ev.dataTransfer && typeof ev.dataTransfer.setDragImage === "function") {
-          ev.dataTransfer.setDragImage(srcNode, 20, 18);
+      } else if (spec.kind === "sec") {
+        var secEl = dz.closest ? dz.closest(".ms-sec-block[data-ms-sec-idx]") : null;
+        var targetSecIdx = null;
+        if (dz.hasAttribute && dz.hasAttribute("data-ms-sec-seam")) {
+          targetSecIdx = parseInt(dz.getAttribute("data-ms-sec-seam"), 10);
+        } else if (secEl) {
+          targetSecIdx = parseInt(secEl.getAttribute("data-ms-sec-idx"), 10);
         }
-        dragState = {
-          kind: "sec",
-          index: srcIdx,
-          endIndex: endIdx,
-          level: lvl,
-          srcEl: srcNode
-        };
-        ev.dataTransfer.effectAllowed = "move";
-        ev.dataTransfer.setData("text/plain", "sec:" + secAttr);
+        if (targetSecIdx != null && !isNaN(targetSecIdx) && targetSecIdx !== spec.index) {
+          sendStructure({
+            op: "drag_move_section",
+            index: spec.index,
+            target_index: targetSecIdx
+          });
+          return true;
+        }
       }
-    });
+      return false;
+    }
 
-    shell.addEventListener("dragover", function (ev) {
-      if (!dragState) return;
-      var canvas = document.getElementById("ms-paper-doc");
-      var navList = document.getElementById("ms-nav-list");
+    // Magnetic drop-target hit testing: dragging over the top/bottom half of any card or prose beat
+    // automatically snaps to its adjacent insertion seam so you never have to pixel-hunt a thin gap.
+    function resolvePointerDropZone(spec, clientX, clientY) {
+      var under = document.elementFromPoint(clientX, clientY);
+      if (!under || !under.closest) return null;
+      if (spec.kind === "sec") {
+        var secDirect = under.closest("[data-ms-sec-seam], .ms-rib-row[data-ms-drop-sec], .ms-sec-head");
+        if (secDirect && !secDirect.classList.contains("is-move-noop")) return secDirect;
+        var secBlk = under.closest(".ms-sec-block[data-ms-sec-idx]");
+        if (secBlk) {
+          var sr = secBlk.getBoundingClientRect();
+          var pick = clientY < sr.top + sr.height / 2 ? secBlk.previousElementSibling : secBlk.nextElementSibling;
+          if (pick && pick.hasAttribute("data-ms-sec-seam") && !pick.classList.contains("is-move-noop")) return pick;
+        }
+        return null;
+      }
+      var direct = under.closest("[data-ms-drop-sec], [data-ms-drop-seam]");
+      if (direct && !direct.classList.contains("is-move-noop")) return direct;
+      var beat = under.closest(".ms-reorder-item");
+      if (beat) {
+        var br = beat.getBoundingClientRect();
+        var useBefore = clientY < br.top + br.height / 2;
+        var sib = useBefore ? beat.previousElementSibling : beat.nextElementSibling;
+        while (sib && sib.classList.contains("ms-ghost-beat")) {
+          sib = useBefore ? sib.previousElementSibling : sib.nextElementSibling;
+        }
+        if (sib && sib.hasAttribute("data-ms-drop-seam") && !sib.classList.contains("is-move-noop")) {
+          return sib;
+        }
+      }
+      var body = under.closest(".ms-sec-body[data-ms-item-list]");
+      if (body) {
+        var seams = body.querySelectorAll(":scope > .ms-prose-seam[data-ms-drop-seam]:not(.is-move-noop)");
+        var best = null;
+        var bestDist = Infinity;
+        for (var i = 0; i < seams.length; i++) {
+          var r = seams[i].getBoundingClientRect();
+          var d = Math.abs(clientY - (r.top + r.height / 2));
+          if (d < bestDist) { bestDist = d; best = seams[i]; }
+        }
+        return best;
+      }
+      return null;
+    }
 
-      if (dragState.kind === "sec") {
-        var inNav = !!(navList && navList.contains(ev.target));
-        var inCanvas = !!(canvas && canvas.contains(ev.target));
-        if (!inNav && !inCanvas) return;
+    function updatePointerHit(clientX, clientY) {
+      if (!ptrDrag || !ptrDrag.active) return;
+      var dz = resolvePointerDropZone(ptrDrag.spec, clientX, clientY);
+      if (ptrDrag.hitEl && ptrDrag.hitEl !== dz) {
+        ptrDrag.hitEl.classList.remove("is-drag-over", "is-drop-hit");
+      }
+      ptrDrag.hitEl = dz;
+      if (dz) {
+        dz.classList.add(dz.classList.contains("ms-prose-seam") ? "is-drop-hit" : "is-drag-over");
+      }
+    }
 
-        ev.preventDefault();
-        ev.dataTransfer.dropEffect = "move";
+    // Smooth edge auto-scroll inside #ms-paper-scroll while holding pointer drag near top/bottom edges.
+    function stopAutoScroll() {
+      if (scrollRaf) {
+        cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
+    }
 
-        var container = inNav ? navList : canvas;
-        var nodes = Array.from(
-          container.querySelectorAll(inNav ? ":scope > .ms-nav-row" : ":scope > section.ms-sec-block")
-        );
-        if (!nodes.length) return;
-
-        var chosenIdx = nodes.length;
-        var refEl = inNav ? container.querySelector(":scope > .ms-nav-foot") : null;
-        for (var i = 0; i < nodes.length; i++) {
-          if (nodes[i].hidden) continue;
-          var r = nodes[i].getBoundingClientRect();
-          if (ev.clientY < r.top + r.height / 2) {
-            chosenIdx = i;
-            refEl = nodes[i];
-            break;
+    function stepAutoScroll() {
+      scrollRaf = 0;
+      if (!ptrDrag || !ptrDrag.active) return;
+      var scroller = document.getElementById("ms-paper-scroll");
+      if (scroller) {
+        var sr = scroller.getBoundingClientRect();
+        var zone = Math.min(96, Math.max(48, sr.height * 0.16));
+        var y = ptrDrag.lastY;
+        var delta = 0;
+        if (y < sr.top + zone) {
+          var tTop = Math.min(1, Math.max(0, (sr.top + zone - y) / zone));
+          delta = -Math.round(4 + 18 * tTop * tTop);
+        } else if (y > sr.bottom - zone) {
+          var tBot = Math.min(1, Math.max(0, (y - (sr.bottom - zone)) / zone));
+          delta = Math.round(4 + 18 * tBot * tBot);
+        }
+        if (delta !== 0) {
+          var prev = scroller.scrollTop;
+          scroller.scrollTop = prev + delta;
+          if (scroller.scrollTop !== prev) {
+            updatePointerHit(ptrDrag.lastX, ptrDrag.lastY);
           }
         }
-        if (chosenIdx > dragState.index && chosenIdx < dragState.endIndex) {
-          chosenIdx = dragState.endIndex;
-          refEl = chosenIdx < nodes.length
-            ? nodes[chosenIdx]
-            : (inNav ? container.querySelector(":scope > .ms-nav-foot") : null);
-        }
-        dropPlan = { op: "drag_move_section", index: dragState.index, target_index: chosenIdx };
-        placeIndicator(container, refEl, "Move " + headingLevelLabel(dragState.level) + " here");
-        return;
       }
+      scrollRaf = requestAnimationFrame(stepAutoScroll);
+    }
 
-      if (!canvas || !canvas.contains(ev.target)) return;
+    function finishPointerDrag(commit) {
+      stopAutoScroll();
+      if (!ptrDrag) return;
+      var st = ptrDrag;
+      ptrDrag = null;
+      shell.classList.remove("is-dragging");
+      if (st.handle && st.pointerId != null) {
+        try { st.handle.releasePointerCapture(st.pointerId); } catch (_) {}
+      }
+      if (st.ghostEl && st.ghostEl.parentNode) st.ghostEl.parentNode.removeChild(st.ghostEl);
+      var hit = st.hitEl;
+      clearDropHighlights();
+      setMoveVisuals(false, null, "", null, false);
+      if (commit && st.active && hit) {
+        executeDrop(st.spec, hit);
+      }
+    }
+
+    shell.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== 0) return;
+      var handle = ev.target && ev.target.closest ? ev.target.closest("[data-ms-ptr-drag]") : null;
+      if (!handle) return;
+      var origin = handle.closest(".ms-reorder-item, .ms-sec-block");
+      if (origin && origin.classList.contains("is-editing")) return;
+      var spec = parseSpec(handle.getAttribute("data-ms-ptr-drag"));
+      if (!spec) return;
       ev.preventDefault();
-      ev.dataTransfer.dropEffect = dragState.kind === "pool" ? "copy" : "move";
-
-      // Pool card or placed item (card / prose): resolve exact heading container and index.
-      var listEl = ev.target.closest("[data-ms-item-list]");
-      if (!listEl) {
-        var grp = ev.target.closest("[data-ms-drop]");
-        if (grp) {
-          var dropKey = grp.getAttribute("data-ms-drop");
-          listEl = grp.querySelector('[data-ms-item-list="' + dropKey + '"]');
-        }
-      }
-      if (!listEl) return;
-
-      var targetContainer = listEl.getAttribute("data-ms-item-list");
-      var items = Array.from(listEl.querySelectorAll(":scope > .ms-reorder-item"));
-      var insertIdx = items.length;
-      var refNode = null;
-      for (var k = 0; k < items.length; k++) {
-        var ir = items[k].getBoundingClientRect();
-        if (ev.clientY < ir.top + ir.height / 2) {
-          insertIdx = k;
-          refNode = items[k];
-          break;
-        }
-      }
-
-      if (dragState.kind === "pool") {
-        dropPlan = {
-          op: "place_card",
-          container: targetContainer,
-          index: insertIdx,
-          card_ref: dragState.cardRef
-        };
-        placeIndicator(listEl, refNode, "Insert card here");
-      } else {
-        dropPlan = {
-          op: "drag_move",
-          container: dragState.container,
-          index: dragState.index,
-          target_container: targetContainer,
-          target_index: insertIdx
-        };
-        placeIndicator(listEl, refNode, "Move here");
-      }
+      cancelClickMove();
+      var title = handle.getAttribute("data-ms-drag-title") || (spec.kind === "sec" ? "Section" : "Item");
+      ptrDrag = {
+        handle: handle,
+        pointerId: ev.pointerId,
+        spec: spec,
+        title: title,
+        originEl: origin,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        lastX: ev.clientX,
+        lastY: ev.clientY,
+        active: false,
+        ghostEl: null,
+        hitEl: null
+      };
+      try { handle.setPointerCapture(ev.pointerId); } catch (_) {}
     });
 
-    shell.addEventListener("drop", function (ev) {
-      if (!dragState || !dropPlan) {
-        clearDragVisuals();
-        dragState = null;
-        return;
+    window.addEventListener("pointermove", function (ev) {
+      if (!ptrDrag) return;
+      ptrDrag.lastX = ev.clientX;
+      ptrDrag.lastY = ev.clientY;
+      if (!ptrDrag.active) {
+        if (Math.hypot(ev.clientX - ptrDrag.startX, ev.clientY - ptrDrag.startY) < 5) return;
+        ptrDrag.active = true;
+        shell.classList.add("is-dragging");
+        setMoveVisuals(true, ptrDrag.spec, ptrDrag.title, ptrDrag.originEl, false);
+        var g = document.createElement("div");
+        g.className = "ms-drag-ghost";
+        g.innerHTML = '<span class="mono ms-drag-ghost-tag">'
+          + esc(ptrDrag.spec.kind === "sec" ? "SECTION" : "MOVE")
+          + '</span><span class="truncate">' + esc(ptrDrag.title) + "</span>";
+        document.body.appendChild(g);
+        ptrDrag.ghostEl = g;
+        if (!scrollRaf) scrollRaf = requestAnimationFrame(stepAutoScroll);
       }
-      ev.preventDefault();
-      ev.stopPropagation();
-
-      var plan = dropPlan;
-      var st = dragState;
-      clearDragVisuals();
-      dragState = null;
-
-      // Skip no-op drops onto the exact same position or inside own subtree.
-      if (plan.op === "drag_move_section" && plan.target_index >= st.index && plan.target_index <= st.endIndex) {
-        return;
+      if (ptrDrag.ghostEl) {
+        ptrDrag.ghostEl.style.left = (ev.clientX + 14) + "px";
+        ptrDrag.ghostEl.style.top = (ev.clientY - 14) + "px";
       }
-      if (plan.op === "drag_move" && plan.target_container === st.container
-        && (plan.target_index === st.index || plan.target_index === st.index + 1)) {
-        return;
-      }
-      sendStructure(plan);
+      updatePointerHit(ev.clientX, ev.clientY);
     });
 
-    shell.addEventListener("dragend", function () {
-      clearDragVisuals();
-      dragState = null;
+    window.addEventListener("pointerup", function () {
+      if (ptrDrag) finishPointerDrag(true);
+    });
+    window.addEventListener("pointercancel", function () {
+      if (ptrDrag) finishPointerDrag(false);
+    });
+
+    // Click-Move fallback for keyboard/trackpad users with explicit labeled drop slots.
+    shell.addEventListener("click", function (ev) {
+      var startBtn = ev.target && ev.target.closest ? ev.target.closest("[data-ms-start-move]") : null;
+      if (startBtn) {
+        ev.stopPropagation();
+        var spec = parseSpec(startBtn.getAttribute("data-ms-start-move"));
+        if (!spec) return;
+        if (clickMove && clickMove.raw === startBtn.getAttribute("data-ms-start-move")) {
+          cancelClickMove();
+          return;
+        }
+        clickMove = {
+          raw: startBtn.getAttribute("data-ms-start-move"),
+          spec: spec,
+          label: startBtn.getAttribute("data-ms-move-label") || "Item"
+        };
+        setMoveVisuals(true, clickMove.spec, clickMove.label, startBtn.closest(".ms-reorder-item"), true);
+        return;
+      }
+      if (ev.target && ev.target.closest && ev.target.closest("[data-ms-cancel-move]")) {
+        cancelClickMove();
+        return;
+      }
+      if (clickMove) {
+        var targetZone = ev.target && ev.target.closest
+          ? ev.target.closest("[data-ms-drop-sec], [data-ms-drop-seam]")
+          : null;
+        if (targetZone && !targetZone.classList.contains("is-move-noop")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          var sp = clickMove.spec;
+          cancelClickMove();
+          executeDrop(sp, targetZone);
+        }
+      }
+    }, true);
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        if (ptrDrag) finishPointerDrag(false);
+        if (clickMove) cancelClickMove();
+      }
     });
   };
 })();

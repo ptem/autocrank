@@ -194,8 +194,13 @@ pub(crate) async fn run_sync_command(cli_root: Option<PathBuf>, args: SyncCliArg
                 "  1. Resolve each file (edit in browser/editor, ask Claude/Codex to combine them, or run:"
             );
             println!("       autocrank sync --resolve <path> --keep mine|theirs");
+            let finish_hint = if opts.pull_only {
+                "finish the pull"
+            } else {
+                "finish and push"
+            };
             println!(
-                "  2. Run `autocrank sync` again to finish and push (or `autocrank sync --abort` to cancel)."
+                "  2. Run `autocrank sync` again to {finish_hint} (or `autocrank sync --abort` to cancel)."
             );
             bail!("sync paused due to {} conflict(s)", conflicts.len());
         }

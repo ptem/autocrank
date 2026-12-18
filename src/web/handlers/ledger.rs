@@ -1,4 +1,7 @@
-use crate::web::http::{FlashQuery, form_error_response, load_ws, require_thread, verify_mutation};
+use crate::web::http::{
+    FlashQuery, form_error_response, load_ws, require_thread, save_err_response, save_ok_response,
+    verify_mutation, verify_mutation_json, wants_json,
+};
 use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views;
 use crate::workspace::{
@@ -52,24 +55,30 @@ pub async fn save_convention_handler(
     AxPath(thread): AxPath<String>,
     Form(form): Form<SaveConventionForm>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+    if wants_json(&headers) {
+        if let Err(resp) = verify_mutation_json(&state, &headers, Some(&form.csrf)) {
+            return resp;
+        }
+    } else if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
     if !is_valid_slug(&thread) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+        return save_err_response(&headers, StatusCode::BAD_REQUEST, "Invalid thread slug");
     }
     let ledger_url = format!("/t/{thread}/ledger");
+    let conv_err = |msg: &str| {
+        if wants_json(&headers) {
+            save_err_response(&headers, StatusCode::BAD_REQUEST, msg)
+        } else {
+            form_error_response(&headers, &ledger_url, StatusCode::BAD_REQUEST, msg)
+        }
+    };
     let key = form.key.trim();
     let sym_owned = form.symbol.replace("\r\n", "\n");
     let sym = sym_owned.trim();
     let def = form.definition.trim();
     if key.is_empty() || sym.is_empty() || def.is_empty() {
-        return form_error_response(
-            &headers,
-            &ledger_url,
-            StatusCode::BAD_REQUEST,
-            "Convention key, symbol, and definition are required",
-        );
+        return conv_err("Convention key, symbol, and definition are required");
     }
     let katex_macro = if form.katex_macro.trim().is_empty() {
         None
@@ -77,21 +86,11 @@ pub async fn save_convention_handler(
         let kt = k.trim();
         let vt = v.trim();
         if kt.is_empty() || vt.is_empty() {
-            return form_error_response(
-                &headers,
-                &ledger_url,
-                StatusCode::BAD_REQUEST,
-                "Invalid KaTeX macro (expected `\\macro=\\expansion`)",
-            );
+            return conv_err("Invalid KaTeX macro (expected `\\macro=\\expansion`)");
         }
         Some((kt.to_string(), vt.to_string()))
     } else {
-        return form_error_response(
-            &headers,
-            &ledger_url,
-            StatusCode::BAD_REQUEST,
-            "Invalid KaTeX macro (expected `\\macro=\\expansion`)",
-        );
+        return conv_err("Invalid KaTeX macro (expected `\\macro=\\expansion`)");
     };
     let src_note = if form.source_notation.trim().is_empty() {
         None
@@ -110,16 +109,11 @@ pub async fn save_convention_handler(
         format!("conv-{}", percent_encode_query(key))
     };
     match res {
-        Ok(()) => Redirect::to(&format!(
-            "/t/{thread}/ledger?msg=Saved%20convention#{anchor}",
-        ))
-        .into_response(),
-        Err(e) => form_error_response(
+        Ok(()) => save_ok_response(
             &headers,
-            &ledger_url,
-            StatusCode::BAD_REQUEST,
-            e.to_string(),
+            &format!("/t/{thread}/ledger?msg=Saved%20convention#{anchor}"),
         ),
+        Err(e) => conv_err(&e.to_string()),
     }
 }
 

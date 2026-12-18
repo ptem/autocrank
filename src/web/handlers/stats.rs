@@ -1,7 +1,7 @@
 use crate::audit::build_audit_report;
 use crate::drivers::load_drivers;
 use crate::merkle::evaluate_workspace;
-use crate::web::http::{load_ws, require_default_thread, require_thread};
+use crate::web::http::{load_ws, require_default_thread_or_redirect, require_thread};
 use crate::web::state::AppState;
 use crate::web::views;
 use axum::{
@@ -26,7 +26,7 @@ pub async fn stats_page_handler(
     let ws = load_ws(&state)?;
     let td = match q.t.as_deref() {
         Some(slug) if ws.threads.contains_key(slug) => require_thread(&ws, slug)?,
-        _ => require_default_thread(&ws)?,
+        _ => require_default_thread_or_redirect(&ws)?,
     };
     let td_slug = td.slug.clone();
     let scope_thread_only = q

@@ -1,7 +1,7 @@
 use crate::merkle::evaluate_workspace;
 use crate::model::VerificationMode;
 use crate::web::http::{
-    form_error_response, load_ws, load_ws_api, require_default_thread, require_thread,
+    form_error_response, load_ws, load_ws_api, require_default_thread_or_redirect, require_thread,
     verify_mutation, wants_html,
 };
 use crate::web::state::AppState;
@@ -35,7 +35,7 @@ pub async fn project_map_handler(
     let ws = load_ws(&state)?;
     let td = match q.thread.as_deref().filter(|s| ws.threads.contains_key(*s)) {
         Some(t) => require_thread(&ws, t)?,
-        None => require_default_thread(&ws)?,
+        None => require_default_thread_or_redirect(&ws)?,
     };
     let ws_eval = evaluate_workspace(&ws);
     let chrome = state.page_chrome().await;
@@ -79,6 +79,24 @@ pub async fn premise_peek_handler(
     }
     let ws_eval = evaluate_workspace(&ws);
     let html = views::render_premise_peek_fragment(&ws, &ws_eval, &thread, &claim);
+    Ok(Html(html).into_response())
+}
+
+/// Read-only floating Card Modal fragment (`GET /t/{thread}/c/{claim}/modal`).
+pub async fn card_modal_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
+    }
+    let ws = load_ws_api(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    if !td.claims.contains_key(&claim) {
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
+    }
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_card_modal_fragment(&ws, td, &ws_eval, &claim);
     Ok(Html(html).into_response())
 }
 

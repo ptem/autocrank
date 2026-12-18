@@ -91,6 +91,14 @@ fn strip_optional_bracket_only(inner: &str) -> String {
     {
         s = s[end_b + 1..].trim_start();
     }
+    if let Some(after_ph) = s.strip_prefix("\\ifdefined\\phantomsection\\phantomsection\\fi") {
+        s = after_ph.trim_start();
+    }
+    if let Some(after_lbl) = s.strip_prefix("\\label{ac-proof:")
+        && let Some(end_brace) = after_lbl.find('}')
+    {
+        s = after_lbl[end_brace + 1..].trim_start();
+    }
     s.trim().to_string()
 }
 
@@ -258,7 +266,7 @@ pub struct SlotEditRequest<'a> {
     pub proof: Option<&'a str>,
     pub raw_body: Option<&'a str>,
     pub expected_source_sha256: Option<&'a str>,
-    /// When `true` (used by `set_card_env` / `set_card_display_title` wrapper rewrites), advance
+    /// When `true` (used by `/slot/edit` and wrapper rewrites), advance
     /// the fence `local=` baseline to the new freshly-rendered hash so wrapper metadata edits do
     /// not falsely trigger `LocalConflict`.
     pub advance_local_baseline: bool,
@@ -267,6 +275,7 @@ pub struct SlotEditRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct SlotUpdateOutcome {
     pub source_sha256: String,
+    pub spliced_proof_tex: Option<String>,
 }
 
 fn find_slot_fence_span(
@@ -515,6 +524,7 @@ pub fn update_slot_block_in_file(
     atomic_write_bytes(&src_path, joined.as_bytes())?;
     Ok(SlotUpdateOutcome {
         source_sha256: sha256_bytes(joined.as_bytes()),
+        spliced_proof_tex: None,
     })
 }
 
@@ -578,6 +588,7 @@ pub fn rewrite_slot_outer_wrapper_in_file(
     ws_eval: &WorkspaceEvaluation,
     slug: &str,
     slot_id: &str,
+    advance_local_baseline: bool,
 ) -> Result<()> {
     let _ = update_slot_block_in_file(
         ws,
@@ -589,7 +600,7 @@ pub fn rewrite_slot_outer_wrapper_in_file(
             proof: None,
             raw_body: None,
             expected_source_sha256: None,
-            advance_local_baseline: true,
+            advance_local_baseline,
         },
     )?;
     Ok(())
@@ -607,6 +618,7 @@ pub fn splice_backing_proofs_into_slot(
 ) -> Result<SlotUpdateOutcome> {
     let manifest = load_paper_manifest(&ws.root, slug)?;
     let ManifestCardSlot {
+        card_ref,
         mode,
         backing: slot_backing,
         ..
@@ -618,10 +630,16 @@ pub fn splice_backing_proofs_into_slot(
         );
     }
 
-    let targets: Vec<String> = if selected_backing.is_empty() {
+    let targets: Vec<String> = if !selected_backing.is_empty() {
+        selected_backing.to_vec()
+    } else if !slot_backing.is_empty() {
         slot_backing.to_vec()
     } else {
-        selected_backing.to_vec()
+        manifest
+            .card_backing_map()
+            .get(card_ref)
+            .cloned()
+            .unwrap_or_default()
     };
     if targets.is_empty() {
         bail!("slot `{slot_id}` has no attached backing helper cards to splice");
@@ -684,13 +702,14 @@ pub fn splice_backing_proofs_into_slot(
         bail!("none of the selected backing cards resolved in the workspace");
     }
 
+    let spliced = additions.join("\n\n");
     let next_proof = if cur_parts.proof.trim().is_empty() {
-        additions.join("\n\n")
+        spliced.clone()
     } else {
-        format!("{}\n\n{}", cur_parts.proof.trim(), additions.join("\n\n"))
+        format!("{}\n\n{spliced}", cur_parts.proof.trim())
     };
 
-    update_slot_block_in_file(
+    let mut out = update_slot_block_in_file(
         ws,
         ws_eval,
         slug,
@@ -702,7 +721,9 @@ pub fn splice_backing_proofs_into_slot(
             expected_source_sha256,
             advance_local_baseline: false,
         },
-    )
+    )?;
+    out.spliced_proof_tex = Some(spliced);
+    Ok(out)
 }
 
 /// Update a single prose block inside `paper.tex` (or `.typ`) surgically without altering any
@@ -772,7 +793,7 @@ pub fn update_prose_block_in_file(
             &raw,
             &overrides,
             &CardSyncAction::PreserveExisting,
-        )
+        )?
     };
     atomic_write_bytes(&src_path, updated.as_bytes())?;
     Ok(sha256_bytes(updated.as_bytes()))

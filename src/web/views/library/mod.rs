@@ -23,6 +23,7 @@ pub struct LibraryPartial {
     pub pdf_tab_url: Option<String>,
     pub pdf_bar_title: String,
     pub pdf_empty_html: String,
+    pub transcript_html: Option<String>,
 }
 
 /// Renders only the main Library pane slots (`#lib-head-slot`, `#lib-left-slot`, `#lib-tree-groups`,
@@ -85,6 +86,7 @@ pub fn render_library_partial(
             pdf_tab_url: None,
             pdf_bar_title: String::new(),
             pdf_empty_html: String::new(),
+            transcript_html: None,
         };
     }
 
@@ -120,6 +122,7 @@ pub fn render_library_partial(
             pdf_tab_url: None,
             pdf_bar_title: String::new(),
             pdf_empty_html: String::new(),
+            transcript_html: None,
         };
     }
 
@@ -170,6 +173,7 @@ pub fn render_library_partial(
         pdf_tab_url: None,
         pdf_bar_title: String::new(),
         pdf_empty_html: String::new(),
+        transcript_html: None,
     }
 }
 
@@ -427,8 +431,10 @@ pub fn render_library_page(
 </aside>"#,
     );
     let has_pdf = partial.pdf_iframe_url.is_some();
+    let has_transcript = partial.transcript_html.is_some();
     let hid = |show: bool| if show { "" } else { " hidden" };
-    let pdf_bar_hidden = hid(has_pdf && partial.mode == "excerpt");
+    let pdf_bar_hidden = hid(has_pdf);
+    let seg_hidden = hid(has_pdf && has_transcript);
     let pdf_stage_hidden = if has_pdf {
         r#" data-pdf-ready="0""#
     } else {
@@ -451,6 +457,7 @@ pub fn render_library_page(
             )
         })
         .unwrap_or_default();
+    let transcript_html = partial.transcript_html.as_deref().unwrap_or("");
     let main_html = format!(
         r#"<main class="center-pane" id="lib-pane" data-lib-mode="{lib_mode}">
   <div id="lib-head-slot">{head_html}</div>
@@ -459,9 +466,16 @@ pub fn render_library_page(
     <div id="lib-pdf-slot">
       <div class="col-bar" id="lib-pdf-bar"{pdf_bar_hidden}>
         <span id="lib-pdf-title">{bar_title}</span>
-        <a id="lib-pdf-open" href="{pdf_tab_href}" target="_blank"{pdf_tab_hidden}>Open PDF in tab</a>
+        <div class="lib-pdf-bar-acts">
+          <div class="seg" id="lib-right-seg" role="group" aria-label="Right pane view"{seg_hidden}>
+            <button type="button" class="active" data-lib-right-mode="pdf">PDF</button>
+            <button type="button" data-lib-right-mode="transcript">Transcript</button>
+          </div>
+          <a id="lib-pdf-open" href="{pdf_tab_href}" target="_blank"{pdf_tab_hidden}>Open PDF in tab</a>
+        </div>
       </div>
       <div class="pdf-stage" id="lib-pdf-stage" data-pdf-source="{ps}" data-pdf-page="{pp}" data-pdf-url="{pu}"{pdf_stage_hidden}>{initial_iframe}</div>
+      <div id="lib-transcript-pane" class="lib-transcript-pane" hidden>{transcript_html}</div>
       <div id="lib-pdf-empty"{pdf_empty_hidden}>{empty_html}</div>
     </div>
   </div>

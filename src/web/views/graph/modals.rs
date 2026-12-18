@@ -350,6 +350,11 @@ pub(super) fn render_board_footer_and_modals(
     } else {
         r#"<div id="cb-drawer-sash" class="cb-drawer-sash" role="separator" aria-orientation="horizontal" aria-label="Resize preview drawer" title="Drag up to resize preview &middot; double-click to toggle"></div>"#
     };
+    let insp_err_html = if mode.is_static_export() {
+        ""
+    } else {
+        r#"<div id="cb-insp-err" class="cb-insp-err small t-err" role="alert" hidden><span id="cb-insp-err-msg"></span><button type="button" id="cb-insp-err-close" class="cb-insp-err-close" aria-label="Dismiss error">&times;</button></div>"#
+    };
     let preview_drawer_html = if mode.is_static_export() {
         ""
     } else {
@@ -398,6 +403,7 @@ pub(super) fn render_board_footer_and_modals(
     format!(
         r##"  <div class="cb-footer-wrap">
     {drawer_sash_html}
+    {insp_err_html}
     <div id="cb-inspector" class="cb-inspector">
       {preview_btn_html}
       {footer_tabs_html}

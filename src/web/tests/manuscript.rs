@@ -22,6 +22,39 @@ fn seed_two_thread_ws(root: &std::path::Path) {
     std::fs::write(&p, updated).unwrap();
 }
 
+async fn assert_settings_format_redirect_and_json(app: &TestApp) {
+    let body = "csrf=test-csrf&scope=project&preset=article&font_size=12pt&eq_numbering=leqno&thm_numbering=global&bib_style=plain";
+    let r_proj_fmt = app.post_form("/settings/manuscript-format", body).await;
+    assert_eq!(r_proj_fmt.status(), StatusCode::SEE_OTHER);
+    let loc = r_proj_fmt
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        loc.starts_with("/settings?") && loc.contains("section=workspace"),
+        "non-AJAX settings format POST must redirect back to /settings workspace section, got {loc}"
+    );
+    let r_proj_fmt_json = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/manuscript-format")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header(header::ACCEPT, "application/json")
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_proj_fmt_json.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     let dir = tempdir().unwrap();
@@ -68,7 +101,12 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     assert!(page_html.contains("Spectral Bounds"));
     assert!(page_html.contains(r#"id="ms-confirm-dialog""#));
     assert!(page_html.contains(r#"id="ms-raw-card-dialog""#));
-    assert!(page_html.contains(r#"id="ms-density-seg""#));
+    assert!(page_html.contains(r#"id="ms-loom-mode-seg""#));
+    assert!(page_html.contains(r#"id="ms-undo-btn""#));
+    assert!(page_html.contains(r#"id="ms-redo-btn""#));
+    assert!(page_html.contains(r#"id="ms-loom-svg""#));
+    assert!(page_html.contains(r#"id="ms-split-pdf-btn""#));
+    assert!(page_html.contains(r#"id="ms-gates-btn""#));
     assert!(page_html.contains("ms-grip-svg"));
     assert!(!page_html.contains("&#8942;"));
 
@@ -85,7 +123,7 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     let r_sub = app
         .post_json(
             "/manuscript/spectral-bounds/structure",
-            r#"{"op":"add_subsection","sec_id":"sec-2","title":"Proof Details"}"#,
+            r#"{"op":"add_child_heading","sec_id":"sec-2","title":"Proof Details"}"#,
         )
         .await;
     assert_eq!(r_sub.status(), StatusCode::OK);
@@ -101,12 +139,12 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     let r_c2 = app
         .post_json(
             "/manuscript/spectral-bounds/structure",
-            r#"{"op":"place_card","container":"sub:sec-2:sub-sec-2-1","card_ref":"t2/cross-corollary","mode":"full"}"#,
+            r#"{"op":"place_card","container":"sub:sec-2:sub-1","card_ref":"t2/cross-corollary","mode":"full"}"#,
         )
         .await;
     assert_eq!(r_c2.status(), StatusCode::OK);
 
-    // Drag-reorder sections (move sec-2 + its child sub-sec-2-1 above sec-1, then back) and verify order in paper.toml.
+    // Drag-reorder sections (move sec-2 + its child sub-1 above sec-1, then back) and verify order in paper.toml.
     let r_drag_sec = app
         .post_json(
             "/manuscript/spectral-bounds/structure",
@@ -117,7 +155,7 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     let m_swapped = crate::manuscript::load_paper_manifest(root, "spectral-bounds").unwrap();
     assert_eq!(m_swapped.sections[0].id, "sec-2");
     assert_eq!(m_swapped.sections[0].level, 1);
-    assert_eq!(m_swapped.sections[1].id, "sub-sec-2-1");
+    assert_eq!(m_swapped.sections[1].id, "sub-1");
     assert_eq!(m_swapped.sections[1].level, 2);
     assert_eq!(m_swapped.sections[2].id, "sec-1");
     let r_drag_sec_back = app
@@ -130,7 +168,7 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     let m_restored = crate::manuscript::load_paper_manifest(root, "spectral-bounds").unwrap();
     assert_eq!(m_restored.sections[0].id, "sec-1");
     assert_eq!(m_restored.sections[1].id, "sec-2");
-    assert_eq!(m_restored.sections[2].id, "sub-sec-2-1");
+    assert_eq!(m_restored.sections[2].id, "sub-1");
 
     // Save prose inline + verify 409 optimistic conflict guard.
     let r_prose_ok = app
@@ -250,13 +288,7 @@ async fn manuscript_end_to_end_lifecycle_stash_sync_format_and_static_export() {
     );
 
     // 5. Formatting cascade: project setting + per-paper override.
-    let r_proj_fmt = app
-        .post_form(
-            "/settings/manuscript-format",
-            "csrf=test-csrf&scope=project&preset=article&font_size=12pt&eq_numbering=leqno&thm_numbering=global&bib_style=plain",
-        )
-        .await;
-    assert_eq!(r_proj_fmt.status(), StatusCode::OK);
+    assert_settings_format_redirect_and_json(&app).await;
     let proj_toml = std::fs::read_to_string(root.join("project.toml")).unwrap();
     assert!(proj_toml.contains("[manuscript_format]"));
     assert!(proj_toml.contains("preset = \"article\""));
@@ -533,12 +565,13 @@ async fn manuscript_and_workspace_gerby_export_preserves_append_only_tags_and_ve
     assert!(tags_v1.contains("0002,lemma-t1-base-lemma\n"));
 
     // 2. Add another card and re-export: existing 4-char tags stay identical and only the new card mints 0003.
-    let _ = app
+    let r_p3 = app
         .post_json(
             "/manuscript/gerby-paper/structure",
             r#"{"op":"place_card","container":"sec:sec-1","card_ref":"t2/cross-corollary","mode":"full"}"#,
         )
         .await;
+    assert_eq!(r_p3.status(), StatusCode::OK);
     let r_exp2 = app
         .post_json(
             "/manuscript/gerby-paper/export-gerby",
@@ -880,4 +913,292 @@ async fn oversized_manuscript_gates_seam_audit_tab_only_and_clears_via_settings(
         seam_panel2.contains(r#"<button type="submit" class="btn">Run seam audit</button>"#),
         "Run seam audit button should be enabled when unlimited"
     );
+}
+
+#[tokio::test]
+async fn manuscript_proof_loom_undo_redo_defer_cone_and_section_save() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_two_thread_ws(root);
+
+    let app = TestApp::local_edit(root);
+    let create_resp = app
+        .post_form(
+            "/manuscript/new",
+            "csrf=test-csrf&title=Loom+Paper&slug=loom-paper&authors=Author&engine=tex",
+        )
+        .await;
+    assert_eq!(create_resp.status(), StatusCode::SEE_OTHER);
+
+    // 1. Place cone for t2/cross-corollary -> automatically places missing upstream t1/base-lemma before it.
+    let r_cone = app
+        .post_json(
+            "/manuscript/loom-paper/structure",
+            r#"{"op":"place_card_cone","card_ref":"t2/cross-corollary","container":"sec:sec-1"}"#,
+        )
+        .await;
+    assert_eq!(r_cone.status(), StatusCode::OK);
+    let cone_body: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_cone).await).unwrap();
+    assert_eq!(cone_body["ok"], true);
+    assert_eq!(cone_body["partial"]["history"]["can_undo"], true);
+    assert_eq!(cone_body["partial"]["history"]["can_redo"], false);
+
+    let m_cone = crate::manuscript::load_paper_manifest(root, "loom-paper").unwrap();
+    let placed_cards: Vec<String> = m_cone
+        .placed_cards()
+        .into_iter()
+        .map(|(c, _, _, _)| c)
+        .collect();
+    assert_eq!(
+        placed_cards,
+        vec![
+            "t1/base-lemma".to_string(),
+            "t2/cross-corollary".to_string()
+        ]
+    );
+
+    // 2. Edit slot statement & proof locally, then defer proof to Appendix A, switch to Sketch,
+    //    then back to Included and verify edits are preserved and companion Appendix proof is removed.
+    let r_slot_ed = app
+        .post_json(
+            "/manuscript/loom-paper/slot/edit",
+            r#"{"slot":"t2/cross-corollary:full","statement":"Polished corollary statement.","proof":"Detailed local proof body."}"#,
+        )
+        .await;
+    assert_eq!(r_slot_ed.status(), StatusCode::OK);
+
+    let r_defer = app
+        .post_json(
+            "/manuscript/loom-paper/structure",
+            r#"{"op":"set_proof_mode","slot":"t2/cross-corollary:full","placement":"deferred"}"#,
+        )
+        .await;
+    assert_eq!(r_defer.status(), StatusCode::OK);
+    let defer_body: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_defer).await).unwrap();
+    assert_eq!(defer_body["statement_slot"], "t2/cross-corollary:statement");
+    assert_eq!(defer_body["proof_slot"], "t2/cross-corollary:proof");
+
+    let ws_def = Workspace::load(root).unwrap();
+    let eval_def = evaluate_workspace(&ws_def);
+    let insp_def = inspect_manuscript(&ws_def, &eval_def, "loom-paper").unwrap();
+    assert!(insp_def.manifest.sections.iter().any(|s| s.appendix));
+    assert!(
+        insp_def.slots["t2/cross-corollary:statement"]
+            .current_statement_tex
+            .contains("Polished corollary statement.")
+    );
+    assert!(
+        insp_def.slots["t2/cross-corollary:proof"]
+            .current_proof_tex
+            .contains("Detailed local proof body.")
+    );
+
+    // Audit report sibling resolution: querying proof audit on statement slot works cleanly after deferral.
+    let rep_prf = app
+        .get_json(
+            "/manuscript/loom-paper/audit-report?kind=proof&slot=t2/cross-corollary:statement",
+        )
+        .await;
+    assert_eq!(rep_prf["governing_heading"], "Proof audit: NOT RUN");
+
+    // Switching to Sketch removes the companion Appendix proof slot while keeping local proof edits.
+    let r_sketch = app
+        .post_json(
+            "/manuscript/loom-paper/structure",
+            r#"{"op":"set_proof_mode","slot":"t2/cross-corollary:statement","placement":"sketch"}"#,
+        )
+        .await;
+    assert_eq!(r_sketch.status(), StatusCode::OK);
+    let m_sketch = crate::manuscript::load_paper_manifest(root, "loom-paper").unwrap();
+    assert!(
+        !m_sketch
+            .placed_cards()
+            .iter()
+            .any(|(c, _, m, _)| c == "t2/cross-corollary"
+                && *m == crate::manuscript::CardRenderMode::Proof)
+    );
+
+    // 3. Atomic structured Section TeX save (+ 409 stale SHA + 400 out-of-section rejection).
+    let good_sha = inspect_manuscript(&Workspace::load(root).unwrap(), &eval_def, "loom-paper")
+        .unwrap()
+        .source_sha256;
+    let r_sec_stale = app
+        .post_json(
+            "/manuscript/loom-paper/section/save",
+            r#"{"sec_id":"sec-1","expected_source_sha256":"deadbeef","blocks":[{"kind":"prose","id":"prose-intro","text":"Bad"}]}"#,
+        )
+        .await;
+    assert_eq!(r_sec_stale.status(), StatusCode::CONFLICT);
+
+    let r_sec_bad_slot = app
+        .post_json(
+            "/manuscript/loom-paper/section/save",
+            &serde_json::json!({
+                "sec_id": "sec-1",
+                "expected_source_sha256": good_sha,
+                "blocks": [{"kind": "card", "id": "nonexistent/card:full", "statement": "Nope"}]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_sec_bad_slot.status(), StatusCode::BAD_REQUEST);
+
+    let r_sec_ok = app
+        .post_json(
+            "/manuscript/loom-paper/section/save",
+            &serde_json::json!({
+                "sec_id": "sec-1",
+                "expected_source_sha256": good_sha,
+                "blocks": [
+                    {"kind": "prose", "id": "prose-intro", "text": "Atomic section prose update."},
+                    {"kind": "card", "id": "t1/base-lemma:full", "statement": "Atomic lemma statement."}
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_sec_ok.status(), StatusCode::OK);
+    let tex_after_sec =
+        std::fs::read_to_string(root.join("manuscripts/loom-paper/paper.tex")).unwrap();
+    assert!(tex_after_sec.contains("Atomic section prose update."));
+    assert!(tex_after_sec.contains("Atomic lemma statement."));
+
+    // 4. Multi-step Undo and Redo restore paper.tex & paper.toml cleanly.
+    let r_undo1 = app.post_json("/manuscript/loom-paper/undo", "{}").await;
+    assert_eq!(r_undo1.status(), StatusCode::OK);
+    let undo1_body: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_undo1).await).unwrap();
+    assert_eq!(undo1_body["ok"], true);
+    assert_eq!(undo1_body["history"]["can_redo"], true);
+    let tex_after_undo1 =
+        std::fs::read_to_string(root.join("manuscripts/loom-paper/paper.tex")).unwrap();
+    assert!(!tex_after_undo1.contains("Atomic section prose update."));
+
+    // Undo the Sketch switch -> Appendix proof slot reappears!
+    let r_undo2 = app.post_json("/manuscript/loom-paper/undo", "{}").await;
+    assert_eq!(r_undo2.status(), StatusCode::OK);
+    let m_after_undo2 = crate::manuscript::load_paper_manifest(root, "loom-paper").unwrap();
+    assert!(
+        m_after_undo2
+            .placed_cards()
+            .iter()
+            .any(|(c, _, m, _)| c == "t2/cross-corollary"
+                && *m == crate::manuscript::CardRenderMode::Proof)
+    );
+
+    // Redo restores Sketch and then the atomic section edit.
+    let r_redo1 = app.post_json("/manuscript/loom-paper/redo", "{}").await;
+    assert_eq!(r_redo1.status(), StatusCode::OK);
+    let r_redo2 = app.post_json("/manuscript/loom-paper/redo", "{}").await;
+    assert_eq!(r_redo2.status(), StatusCode::OK);
+    let tex_after_redo2 =
+        std::fs::read_to_string(root.join("manuscripts/loom-paper/paper.tex")).unwrap();
+    assert!(tex_after_redo2.contains("Atomic section prose update."));
+
+    // 5. External disk mutation causes 409 CONFLICT on undo and resets history stack safely.
+    let tex_path = root.join("manuscripts/loom-paper/paper.tex");
+    std::fs::write(
+        &tex_path,
+        format!("{tex_after_redo2}\n% external cli edit\n"),
+    )
+    .unwrap();
+    let r_ext_conflict = app.post_json("/manuscript/loom-paper/undo", "{}").await;
+    assert_eq!(r_ext_conflict.status(), StatusCode::CONFLICT);
+    let conflict_body: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_ext_conflict).await).unwrap();
+    assert_eq!(conflict_body["history"]["can_undo"], false);
+    assert_eq!(conflict_body["history"]["can_redo"], false);
+}
+
+#[tokio::test]
+async fn card_modal_endpoint_tooltips_and_fisheye_collapse_markup() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_two_thread_ws(root);
+
+    // Add a note and check on t2/cross-corollary so modal details render richly.
+    std::fs::create_dir_all(root.join("threads/t2/checks")).unwrap();
+    std::fs::write(root.join("threads/t2/checks/sanity.py"), "print('ok')\n").unwrap();
+    let c2_path = root.join("threads/t2/cards/cross-corollary.md");
+    std::fs::write(
+        &c2_path,
+        "+++\ntitle = \"Cross Corollary\"\nkind = \"claim\"\ndeps = [\"t1/base-lemma\"]\n\n[[checks]]\nid = \"sanity-1\"\nkind = \"sanity\"\npath = \"checks/sanity.py\"\n+++\n\n## Statement\n\nEvery $x \\in X$ satisfies $x^2 \\ge 0$.\n\n## Proof\n\nFollows directly from [[t1/base-lemma]].\n\n## Notes\n\nUnhashed reminder about sign convention.\n",
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let ro_app = TestApp::read_only(root);
+
+    // 1. Card modal endpoint works in both LocalEdit and ReadOnly, and rejects bad slugs / missing cards.
+    let modal_html = app.get_ok("/t/t2/c/cross-corollary/modal").await;
+    assert!(modal_html.contains(r#"data-cm-card="t2/cross-corollary""#));
+    assert!(modal_html.contains("STATEMENT"));
+    assert!(modal_html.contains("PROOF"));
+    assert!(modal_html.contains("NOTES"));
+    assert!(modal_html.contains("UNHASHED"));
+    assert!(modal_html.contains("CHECKS &amp; LEAN (1)"));
+    assert!(modal_html.contains("sanity-1"));
+    assert!(modal_html.contains(r#"data-card-modal="t1/base-lemma""#));
+    assert!(modal_html.contains(r#"href="/t/t2/c/cross-corollary""#));
+    assert!(modal_html.contains(r#"data-cm-macros="1""#));
+
+    let ro_modal = ro_app.get_ok("/t/t2/c/cross-corollary/modal").await;
+    assert!(ro_modal.contains(r#"data-cm-card="t2/cross-corollary""#));
+    assert!(!ro_modal.contains("method=\"post\""));
+
+    let bad_resp = app.get("/t/BAD%20SLUG/c/cross-corollary/modal").await;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    let miss_resp = app.get("/t/t2/c/no-such-card/modal").await;
+    assert_eq!(miss_resp.status(), StatusCode::NOT_FOUND);
+
+    // 2. Shell mounts <dialog id="card-modal"> and card-modal.js in LocalEdit and ReadOnly,
+    //    while StaticExport omits both so links fall back to direct navigation.
+    let wb_local = app.get_ok("/t/t1/c/base-lemma").await;
+    assert!(wb_local.contains(r#"id="card-modal""#));
+    assert!(wb_local.contains("card-modal.js"));
+    let wb_ro = ro_app.get_ok("/t/t1/c/base-lemma").await;
+    assert!(wb_ro.contains(r#"id="card-modal""#));
+    assert!(wb_ro.contains("card-modal.js"));
+
+    // 3. Create manuscript, place card, verify tooltips, Fisheye collapse button, and modal trigger.
+    let new_resp = app
+        .post_form(
+            "/manuscript/new",
+            "csrf=test-csrf&title=Modal+Check&slug=modal-check&engine=tex",
+        )
+        .await;
+    assert_eq!(new_resp.status(), StatusCode::SEE_OTHER);
+    let place_resp = app
+        .post_json(
+            "/manuscript/modal-check/structure",
+            r#"{"op":"place_card","container":"sec:sec-1","card_ref":"t2/cross-corollary","mode":"full"}"#,
+        )
+        .await;
+    assert_eq!(place_resp.status(), StatusCode::OK);
+    let ms_html = app.get_ok("/manuscript/modal-check").await;
+    assert!(ms_html.contains(r#"data-ms-collapse-sec="sec-1""#));
+    assert!(ms_html.contains(r#"data-ms-fold-beat="t2/cross-corollary:full""#));
+    assert!(ms_html.contains(r#"data-ms-fold-proof="t2/cross-corollary:full""#));
+    assert!(ms_html.contains(r#"data-card-modal="t2/cross-corollary""#));
+    assert!(ms_html.contains("Include the full proof inline right after the statement"));
+    assert!(ms_html.contains("Keep the statement here and move the full proof to Appendix A"));
+
+    let ed_html = app
+        .get_ok("/manuscript/modal-check/slot/editor?slot=t2%2Fcross-corollary%3Afull&container=sec%3Asec-1&idx=0")
+        .await;
+    assert!(ed_html.contains("Show a side-by-side companion pane"));
+    assert!(ed_html.contains("Rendered KaTeX preview of your current local LaTeX edits"));
+    assert!(ed_html.contains("Rendered statement and proof from the untouched card"));
+    assert!(ed_html.contains("Line diff between the canonical card and your local wording edits"));
+
+    // 4. Static export omits #card-modal and card-modal.js.
+    let out_dir = dir.path().join("site-modal");
+    export_static_site(root, &out_dir, false).unwrap();
+    assert_static_export_valid(&out_dir);
+    let exp_ms =
+        std::fs::read_to_string(out_dir.join("manuscript/modal-check/index.html")).unwrap();
+    assert!(!exp_ms.contains(r#"id="card-modal""#));
+    assert!(!exp_ms.contains("card-modal.js"));
 }

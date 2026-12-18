@@ -1,10 +1,12 @@
+use super::json_err;
 use crate::drivers::load_drivers;
 use crate::manuscript::{
     ManuscriptVerdict, SlotAuditExecOptions, SlotFidelityRunResult, SlotProofRunResult,
     VerifyManuscriptOptions, WORKSPACE_MANUSCRIPT_NAMESPACE, compute_all_slot_fingerprints,
     inspect_manuscript, load_manuscript_receipt, load_manuscript_slot_receipts,
-    load_paper_manifest, resolve_slot_id, run_slot_fidelity_with_driver,
-    run_slot_proof_audit_with_driver, validate_manuscript_slug, verify_manuscript_with_options,
+    load_paper_manifest, resolve_slot_evidence_for_card, resolve_slot_id,
+    run_slot_fidelity_with_driver, run_slot_proof_audit_with_driver, validate_manuscript_slug,
+    verify_manuscript_with_options,
 };
 use crate::markdown::render_markdown_with_math;
 use crate::merkle::evaluate_workspace;
@@ -29,14 +31,6 @@ fn wants_async_job(headers: &HeaderMap) -> bool {
         .get("x-autocrank-async")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
-fn json_err(code: StatusCode, msg: impl Into<String>) -> Response {
-    (
-        code,
-        Json(serde_json::json!({ "ok": false, "error": msg.into() })),
-    )
-        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -384,84 +378,65 @@ fn run_slot_audit_job(
             cancel_rx: Some(cancel_rx),
             evidence_lock: Some(&state_bg.evidence_lock),
         };
-        match kind {
+        enum SlotAuditLogOutcome {
+            Cancelled,
+            Completed {
+                warnings: Vec<String>,
+                verdict: String,
+                meta: String,
+                summary: String,
+            },
+        }
+        let outcome = match kind {
             SlotAuditKind::Fidelity => {
-                let res =
-                    run_slot_fidelity_with_driver(&ws, &ws_eval, &insp, &slot_bg, &exec_opts).await;
-                drop(log_tx);
-                let _ = pump.await;
-                match res {
-                    Ok(SlotFidelityRunResult::Cancelled) => {
-                        append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
-                    }
-                    Ok(SlotFidelityRunResult::Completed(out)) => {
-                        for w in &out.invocation.warnings {
-                            append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!(
-                                "Verdict: {} ({})",
-                                out.record.verdict,
-                                out.record.meta_summary()
-                            ),
-                        );
-                        if !out.record.summary.trim().is_empty() {
-                            append_job_line(
-                                &state_bg,
-                                &jid_bg,
-                                format!("Summary: {}", out.record.summary.trim()),
-                            );
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!("[done] verdict={}", out.record.verdict),
-                        );
-                    }
-                    Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}")),
-                }
+                run_slot_fidelity_with_driver(&ws, &ws_eval, &insp, &slot_bg, &exec_opts)
+                    .await
+                    .map(|r| match r {
+                        SlotFidelityRunResult::Cancelled => SlotAuditLogOutcome::Cancelled,
+                        SlotFidelityRunResult::Completed(out) => SlotAuditLogOutcome::Completed {
+                            warnings: out.invocation.warnings,
+                            verdict: out.record.verdict.to_string(),
+                            meta: out.record.meta_summary(),
+                            summary: out.record.summary,
+                        },
+                    })
             }
             SlotAuditKind::Proof => {
-                let res =
-                    run_slot_proof_audit_with_driver(&ws, &ws_eval, &insp, &slot_bg, &exec_opts)
-                        .await;
-                drop(log_tx);
-                let _ = pump.await;
-                match res {
-                    Ok(SlotProofRunResult::Cancelled) => {
-                        append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
-                    }
-                    Ok(SlotProofRunResult::Completed(out)) => {
-                        for w in &out.invocation.warnings {
-                            append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!(
-                                "Verdict: {} ({})",
-                                out.record.verdict,
-                                out.record.meta_summary()
-                            ),
-                        );
-                        if !out.record.summary.trim().is_empty() {
-                            append_job_line(
-                                &state_bg,
-                                &jid_bg,
-                                format!("Summary: {}", out.record.summary.trim()),
-                            );
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!("[done] verdict={}", out.record.verdict),
-                        );
-                    }
-                    Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}")),
-                }
+                run_slot_proof_audit_with_driver(&ws, &ws_eval, &insp, &slot_bg, &exec_opts)
+                    .await
+                    .map(|r| match r {
+                        SlotProofRunResult::Cancelled => SlotAuditLogOutcome::Cancelled,
+                        SlotProofRunResult::Completed(out) => SlotAuditLogOutcome::Completed {
+                            warnings: out.invocation.warnings,
+                            verdict: out.record.verdict.to_string(),
+                            meta: out.record.meta_summary(),
+                            summary: out.record.summary,
+                        },
+                    })
             }
+        };
+        drop(log_tx);
+        let _ = pump.await;
+        match outcome {
+            Ok(SlotAuditLogOutcome::Cancelled) => {
+                append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+            }
+            Ok(SlotAuditLogOutcome::Completed {
+                warnings,
+                verdict,
+                meta,
+                summary,
+            }) => {
+                for w in &warnings {
+                    append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+                }
+                append_job_line(&state_bg, &jid_bg, format!("Verdict: {verdict} ({meta})"));
+                if !summary.trim().is_empty() {
+                    append_job_line(&state_bg, &jid_bg, format!("Summary: {}", summary.trim()));
+                }
+                append_job_line(&state_bg, &jid_bg, format!("[done] verdict={verdict}"));
+            }
+            Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}")),
         }
     });
 
@@ -508,6 +483,91 @@ pub struct AuditReportQuery {
     slot: Option<String>,
 }
 
+fn build_seam_audit_report_response(
+    ws: &Workspace,
+    insp: &crate::manuscript::ManuscriptInspection,
+    slug: &str,
+) -> Response {
+    let rel_path = insp.manifest.rel_source_path(slug);
+    let rec_opt = load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
+    let Some(rec) = rec_opt else {
+        return Json(serde_json::json!({
+            "modal_title": format!("Seam audit · {}", insp.manifest.title),
+            "card_title": insp.manifest.title,
+            "card_ref": insp.slug,
+            "governing_heading": "NOT RUN",
+            "governing_tone": "muted",
+            "outdated_note": null,
+            "empty_message": "No whole-manuscript seam audit has been recorded yet.",
+            "passes": [],
+            "history": [],
+        }))
+        .into_response();
+    };
+    let is_stale = rec.file_hash != insp.source_sha256;
+    let tone = match rec.verdict {
+        ManuscriptVerdict::Pass => "success",
+        ManuscriptVerdict::NeedsRevision => "warning",
+        ManuscriptVerdict::Fail => "error",
+    };
+    let mut md_parts = Vec::new();
+    if !rec.summary.trim().is_empty() {
+        md_parts.push(format!("### Summary\n{}", rec.summary.trim()));
+    }
+    if !rec.must_fix.is_empty() {
+        md_parts.push(format!(
+            "### Must fix\n{}",
+            rec.must_fix
+                .iter()
+                .map(|m| format!("- {m}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !rec.ignorable.is_empty() {
+        md_parts.push(format!(
+            "### Ignorable notes\n{}",
+            rec.ignorable
+                .iter()
+                .map(|i| format!("- {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    let notes_md = md_parts.join("\n\n");
+    let notes_html = render_markdown_with_math(&notes_md);
+    let outdated_note = is_stale.then(|| {
+        format!(
+            "Stale: bound to {}, current source is {}",
+            &rec.file_hash[..8.min(rec.file_hash.len())],
+            &insp.source_sha256[..8.min(insp.source_sha256.len())]
+        )
+    });
+    Json(serde_json::json!({
+        "modal_title": format!("Seam audit · {}", insp.manifest.title),
+        "card_title": insp.manifest.title,
+        "card_ref": insp.slug,
+        "governing_heading": format!("Seam audit: {}", rec.verdict),
+        "governing_tone": tone,
+        "outdated_note": outdated_note,
+        "empty_message": "No whole-manuscript seam audit recorded.",
+        "passes": [{
+            "index": 1,
+            "heading": format!("Seam audit: {}", rec.verdict),
+            "verdict": rec.verdict.to_string(),
+            "tone": tone,
+            "meta": rec.reviewer,
+            "recorded_at": rec.verified_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+            "unanchored_quote": false,
+            "subchecks": [],
+            "notes_md": notes_md,
+            "notes_html": notes_html,
+        }],
+        "history": [],
+    }))
+    .into_response()
+}
+
 /// Read-only JSON endpoint returning `referee-modal.js`-compatible audit report payloads for whole-draft
 /// Seam Audits (`?kind=seam`) or per-slot Statement Fidelity / Proof Audits (`?kind=fidelity|proof&slot=...`).
 pub async fn manuscript_audit_report_handler(
@@ -529,287 +589,23 @@ pub async fn manuscript_audit_report_handler(
     };
 
     match q.kind.trim().to_ascii_lowercase().as_str() {
-        "seam" | "" => {
-            let rel_path = insp.manifest.rel_source_path(&slug);
-            let rec_opt =
-                load_manuscript_receipt(&ws.root, WORKSPACE_MANUSCRIPT_NAMESPACE, &rel_path);
-            let Some(rec) = rec_opt else {
-                return Json(serde_json::json!({
-                    "modal_title": format!("Seam audit · {}", insp.manifest.title),
-                    "card_title": insp.manifest.title,
-                    "card_ref": insp.slug,
-                    "governing_heading": "NOT RUN",
-                    "governing_tone": "muted",
-                    "outdated_note": null,
-                    "empty_message": "No whole-manuscript seam audit has been recorded yet.",
-                    "passes": [],
-                    "history": [],
-                }))
-                .into_response();
-            };
-            let is_stale = rec.file_hash != insp.source_sha256;
-            let tone = match rec.verdict {
-                ManuscriptVerdict::Pass => "success",
-                ManuscriptVerdict::NeedsRevision => "warning",
-                ManuscriptVerdict::Fail => "error",
-            };
-            let mut md_parts = Vec::new();
-            if !rec.summary.trim().is_empty() {
-                md_parts.push(format!("### Summary\n{}", rec.summary.trim()));
-            }
-            if !rec.must_fix.is_empty() {
-                md_parts.push(format!(
-                    "### Must fix\n{}",
-                    rec.must_fix
-                        .iter()
-                        .map(|m| format!("- {m}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ));
-            }
-            if !rec.ignorable.is_empty() {
-                md_parts.push(format!(
-                    "### Ignorable notes\n{}",
-                    rec.ignorable
-                        .iter()
-                        .map(|i| format!("- {i}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ));
-            }
-            let notes_md = md_parts.join("\n\n");
-            let notes_html = render_markdown_with_math(&notes_md);
-            let outdated_note = is_stale.then(|| {
-                format!(
-                    "Stale: bound to {}, current source is {}",
-                    &rec.file_hash[..8.min(rec.file_hash.len())],
-                    &insp.source_sha256[..8.min(insp.source_sha256.len())]
-                )
-            });
-            Json(serde_json::json!({
-                "modal_title": format!("Seam audit · {}", insp.manifest.title),
-                "card_title": insp.manifest.title,
-                "card_ref": insp.slug,
-                "governing_heading": format!("Seam audit: {}", rec.verdict),
-                "governing_tone": tone,
-                "outdated_note": outdated_note,
-                "empty_message": "No whole-manuscript seam audit recorded.",
-                "passes": [{
-                    "index": 1,
-                    "heading": format!("Seam audit: {}", rec.verdict),
-                    "verdict": rec.verdict.to_string(),
-                    "tone": tone,
-                    "meta": rec.reviewer,
-                    "recorded_at": rec.verified_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-                    "unanchored_quote": false,
-                    "subchecks": [],
-                    "notes_md": notes_md,
-                    "notes_html": notes_html,
-                }],
-                "history": [],
-            }))
-            .into_response()
-        }
-        "fidelity" => {
-            let raw_slot = q.slot.as_deref().unwrap_or("");
-            let slot_id = match resolve_slot_id(&insp, raw_slot) {
-                Ok(s) => s,
-                Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
-            };
-            let receipts = load_manuscript_slot_receipts(&ws.root, &slug);
-            let fps = compute_all_slot_fingerprints(&ws, &ws_eval, &insp);
-            let fp = fps.get(&slot_id);
-            let ev = receipts.slots.get(&slot_id);
-            let slot_label = insp
-                .slots
-                .get(&slot_id)
-                .map(|s| {
-                    format!(
-                        "{} {} ({})",
-                        s.env_label, s.display_number, s.effective_title
-                    )
-                })
-                .unwrap_or_else(|| slot_id.clone());
-
-            let mut passes = Vec::new();
-            let mut outdated_note: Option<String> = None;
-            let mut governing_heading = "Statement fidelity: NOT RUN".to_string();
-            let mut governing_tone = "muted";
-
-            if let Some(rec) = ev.and_then(|e| e.statement_fidelity.as_ref()) {
-                let is_cur = fp.is_some_and(|f| rec.matches_fingerprints(f));
-                governing_heading = format!("Statement fidelity: {}", rec.verdict);
-                governing_tone = rec.verdict.modal_tone();
-                if !is_cur {
-                    outdated_note = Some(format!(
-                        "Stale: bound to {} / defs:{}",
-                        rec.short_hash_tag(),
-                        &rec.preceding_defs_sha12[..8.min(rec.preceding_defs_sha12.len())]
-                    ));
-                }
-                let notes_md = if rec.notes.trim().is_empty() {
-                    rec.summary.clone()
-                } else {
-                    rec.notes.clone()
-                };
-                passes.push(serde_json::json!({
-                    "index": 1,
-                    "heading": format!("Statement fidelity: {}", rec.verdict),
-                    "verdict": rec.verdict.to_string(),
-                    "tone": rec.verdict.modal_tone(),
-                    "meta": rec.meta_summary(),
-                    "recorded_at": rec.recorded_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-                    "unanchored_quote": false,
-                    "subchecks": [],
-                    "notes_md": notes_md,
-                    "notes_html": render_markdown_with_math(&notes_md),
-                }));
-            }
-
-            let history: Vec<serde_json::Value> = ev
-                .map(|e| e.statement_history.as_slice())
-                .unwrap_or(&[])
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(idx, h)| {
-                    let is_cur = fp.is_some_and(|f| h.matches_fingerprints(f));
-                    let notes_md = if h.notes.trim().is_empty() {
-                        h.summary.clone()
-                    } else {
-                        h.notes.clone()
-                    };
-                    serde_json::json!({
-                        "index": idx + 1,
-                        "heading": format!("Fidelity #{}: {}", idx + 1, h.verdict),
-                        "verdict": h.verdict.to_string(),
-                        "tone": h.verdict.modal_tone(),
-                        "short_hash": h.short_hash_tag(),
-                        "is_current_hash": is_cur,
-                        "meta": h.meta_summary(),
-                        "recorded_at": h.recorded_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-                        "unanchored_quote": false,
-                        "subchecks": [],
-                        "notes_md": notes_md,
-                        "notes_html": render_markdown_with_math(&notes_md),
-                        "summary_only": false,
-                    })
-                })
-                .collect();
-
-            Json(serde_json::json!({
-                "modal_title": format!("Statement fidelity · {slot_label}"),
-                "card_title": slot_label,
-                "card_ref": slot_id,
-                "governing_heading": governing_heading,
-                "governing_tone": governing_tone,
-                "outdated_note": outdated_note,
-                "empty_message": "No Statement Fidelity audit recorded for this slot yet.",
-                "passes": passes,
-                "history": history,
-            }))
-            .into_response()
-        }
-        "proof" => {
-            let raw_slot = q.slot.as_deref().unwrap_or("");
-            let slot_id = match resolve_slot_id(&insp, raw_slot) {
-                Ok(s) => s,
-                Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
-            };
-            let receipts = load_manuscript_slot_receipts(&ws.root, &slug);
-            let fps = compute_all_slot_fingerprints(&ws, &ws_eval, &insp);
-            let fp = fps.get(&slot_id);
-            let ev = receipts.slots.get(&slot_id);
-            let slot_label = insp
-                .slots
-                .get(&slot_id)
-                .map(|s| {
-                    format!(
-                        "{} {} ({})",
-                        s.env_label, s.display_number, s.effective_title
-                    )
-                })
-                .unwrap_or_else(|| slot_id.clone());
-
-            let mut passes = Vec::new();
-            let mut outdated_note: Option<String> = None;
-            let mut governing_heading = "Proof audit: NOT RUN".to_string();
-            let mut governing_tone = "muted";
-
-            if let Some(rec) = ev.and_then(|e| e.proof_audit.as_ref()) {
-                let is_cur = fp.is_some_and(|f| rec.matches_fingerprints(f));
-                governing_heading = format!("Proof audit: {}", rec.verdict);
-                governing_tone = rec.verdict.modal_tone();
-                if !is_cur {
-                    outdated_note = Some(format!(
-                        "Stale: bound to {} / stmt:{}",
-                        rec.short_hash_tag(),
-                        &rec.slot_stmt_sha12[..8.min(rec.slot_stmt_sha12.len())]
-                    ));
-                }
-                let notes_md = if rec.notes.trim().is_empty() {
-                    rec.summary.clone()
-                } else {
-                    rec.notes.clone()
-                };
-                passes.push(serde_json::json!({
-                    "index": 1,
-                    "heading": format!("Proof audit: {}", rec.verdict),
-                    "verdict": rec.verdict.to_string(),
-                    "tone": rec.verdict.modal_tone(),
-                    "meta": rec.meta_summary(),
-                    "recorded_at": rec.recorded_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-                    "unanchored_quote": false,
-                    "subchecks": [],
-                    "notes_md": notes_md,
-                    "notes_html": render_markdown_with_math(&notes_md),
-                }));
-            }
-
-            let history: Vec<serde_json::Value> = ev
-                .map(|e| e.proof_history.as_slice())
-                .unwrap_or(&[])
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(idx, h)| {
-                    let is_cur = fp.is_some_and(|f| h.matches_fingerprints(f));
-                    let notes_md = if h.notes.trim().is_empty() {
-                        h.summary.clone()
-                    } else {
-                        h.notes.clone()
-                    };
-                    serde_json::json!({
-                        "index": idx + 1,
-                        "heading": format!("Proof audit #{}: {}", idx + 1, h.verdict),
-                        "verdict": h.verdict.to_string(),
-                        "tone": h.verdict.modal_tone(),
-                        "short_hash": h.short_hash_tag(),
-                        "is_current_hash": is_cur,
-                        "meta": h.meta_summary(),
-                        "recorded_at": h.recorded_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-                        "unanchored_quote": false,
-                        "subchecks": [],
-                        "notes_md": notes_md,
-                        "notes_html": render_markdown_with_math(&notes_md),
-                        "summary_only": false,
-                    })
-                })
-                .collect();
-
-            Json(serde_json::json!({
-                "modal_title": format!("Proof audit · {slot_label}"),
-                "card_title": slot_label,
-                "card_ref": slot_id,
-                "governing_heading": governing_heading,
-                "governing_tone": governing_tone,
-                "outdated_note": outdated_note,
-                "empty_message": "No Proof Audit recorded for this slot yet.",
-                "passes": passes,
-                "history": history,
-            }))
-            .into_response()
-        }
+        "seam" | "" => build_seam_audit_report_response(&ws, &insp, &slug),
+        "fidelity" => build_slot_audit_report_response(
+            &ws,
+            &ws_eval,
+            &insp,
+            &slug,
+            q.slot.as_deref().unwrap_or(""),
+            SlotAuditKind::Fidelity,
+        ),
+        "proof" => build_slot_audit_report_response(
+            &ws,
+            &ws_eval,
+            &insp,
+            &slug,
+            q.slot.as_deref().unwrap_or(""),
+            SlotAuditKind::Proof,
+        ),
         other => json_err(
             StatusCode::BAD_REQUEST,
             format!(
@@ -817,4 +613,184 @@ pub async fn manuscript_audit_report_handler(
             ),
         ),
     }
+}
+
+struct SlotAuditRecordView {
+    verdict: String,
+    tone: &'static str,
+    meta: String,
+    recorded_at: String,
+    short_hash: String,
+    stale_detail: String,
+    is_current: bool,
+    notes_md: String,
+}
+
+fn build_slot_audit_report_response(
+    ws: &Workspace,
+    ws_eval: &crate::merkle::WorkspaceEvaluation,
+    insp: &crate::manuscript::ManuscriptInspection,
+    slug: &str,
+    raw_slot: &str,
+    kind: SlotAuditKind,
+) -> Response {
+    let slot_id = match resolve_slot_id(insp, raw_slot) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let receipts = load_manuscript_slot_receipts(&ws.root, slug);
+    let fps = compute_all_slot_fingerprints(ws, ws_eval, insp);
+    let fp = fps.get(&slot_id);
+    let card_ref = insp
+        .slots
+        .get(&slot_id)
+        .map(|s| s.card_ref.as_str())
+        .unwrap_or("");
+    let (stmt_rec, proof_rec) = resolve_slot_evidence_for_card(&receipts, &slot_id, card_ref, fp);
+    let ev_hist = receipts.slots.get(&slot_id);
+    let slot_label = insp
+        .slots
+        .get(&slot_id)
+        .map(|s| {
+            format!(
+                "{} {} ({})",
+                s.env_label, s.display_number, s.effective_title
+            )
+        })
+        .unwrap_or_else(|| slot_id.clone());
+
+    let (title_prefix, hist_prefix, empty_msg, active_view, hist_views): (
+        &str,
+        &str,
+        &str,
+        Option<SlotAuditRecordView>,
+        Vec<SlotAuditRecordView>,
+    ) = match kind {
+        SlotAuditKind::Fidelity => {
+            let map_rec = |r: &crate::manuscript::SlotFidelityRecord| SlotAuditRecordView {
+                verdict: r.verdict.to_string(),
+                tone: r.verdict.modal_tone(),
+                meta: r.meta_summary(),
+                recorded_at: r.recorded_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                short_hash: r.short_hash_tag(),
+                stale_detail: format!(
+                    "defs:{}",
+                    &r.preceding_defs_sha12[..8.min(r.preceding_defs_sha12.len())]
+                ),
+                is_current: fp.is_some_and(|f| r.matches_fingerprints(f)),
+                notes_md: if r.notes.trim().is_empty() {
+                    r.summary.clone()
+                } else {
+                    r.notes.clone()
+                },
+            };
+            (
+                "Statement fidelity",
+                "Fidelity",
+                "No Statement Fidelity audit recorded for this slot yet.",
+                stmt_rec.as_ref().map(map_rec),
+                ev_hist
+                    .map(|e| e.statement_history.as_slice())
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(map_rec)
+                    .collect(),
+            )
+        }
+        SlotAuditKind::Proof => {
+            let map_rec = |r: &crate::manuscript::SlotProofAuditRecord| SlotAuditRecordView {
+                verdict: r.verdict.to_string(),
+                tone: r.verdict.modal_tone(),
+                meta: r.meta_summary(),
+                recorded_at: r.recorded_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                short_hash: r.short_hash_tag(),
+                stale_detail: format!(
+                    "stmt:{}",
+                    &r.slot_stmt_sha12[..8.min(r.slot_stmt_sha12.len())]
+                ),
+                is_current: fp.is_some_and(|f| r.matches_fingerprints(f)),
+                notes_md: if r.notes.trim().is_empty() {
+                    r.summary.clone()
+                } else {
+                    r.notes.clone()
+                },
+            };
+            (
+                "Proof audit",
+                "Proof audit",
+                "No Proof Audit recorded for this slot yet.",
+                proof_rec.as_ref().map(map_rec),
+                ev_hist
+                    .map(|e| e.proof_history.as_slice())
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(map_rec)
+                    .collect(),
+            )
+        }
+    };
+
+    let mut passes = Vec::new();
+    let mut outdated_note: Option<String> = None;
+    let mut governing_heading = format!("{title_prefix}: NOT RUN");
+    let mut governing_tone = "muted";
+
+    if let Some(rec) = active_view {
+        governing_heading = format!("{title_prefix}: {}", rec.verdict);
+        governing_tone = rec.tone;
+        if !rec.is_current {
+            outdated_note = Some(format!(
+                "Stale: bound to {} / {}",
+                rec.short_hash, rec.stale_detail
+            ));
+        }
+        passes.push(serde_json::json!({
+            "index": 1,
+            "heading": format!("{title_prefix}: {}", rec.verdict),
+            "verdict": rec.verdict,
+            "tone": rec.tone,
+            "meta": rec.meta,
+            "recorded_at": rec.recorded_at,
+            "unanchored_quote": false,
+            "subchecks": [],
+            "notes_md": rec.notes_md,
+            "notes_html": render_markdown_with_math(&rec.notes_md),
+        }));
+    }
+
+    let history: Vec<serde_json::Value> = hist_views
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(idx, h)| {
+            serde_json::json!({
+                "index": idx + 1,
+                "heading": format!("{hist_prefix} #{}: {}", idx + 1, h.verdict),
+                "verdict": h.verdict,
+                "tone": h.tone,
+                "short_hash": h.short_hash,
+                "is_current_hash": h.is_current,
+                "meta": h.meta,
+                "recorded_at": h.recorded_at,
+                "unanchored_quote": false,
+                "subchecks": [],
+                "notes_md": h.notes_md,
+                "notes_html": render_markdown_with_math(&h.notes_md),
+                "summary_only": false,
+            })
+        })
+        .collect();
+
+    Json(serde_json::json!({
+        "modal_title": format!("{title_prefix} · {slot_label}"),
+        "card_title": slot_label,
+        "card_ref": slot_id,
+        "governing_heading": governing_heading,
+        "governing_tone": governing_tone,
+        "outdated_note": outdated_note,
+        "empty_message": empty_msg,
+        "passes": passes,
+        "history": history,
+    }))
+    .into_response()
 }

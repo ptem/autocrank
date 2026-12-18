@@ -269,28 +269,42 @@
     });
   }
 
+  var inspectorSeq = 0;
+
   function loadThreadInspector(slug, onDone) {
     var drawer = qs("#cb-preview-drawer");
     if (!drawer) return;
     var bodyEl = qs("#cb-preview-body", drawer);
     var isDedicatedMapDrawer = !!bodyEl;
-    drawer.hidden = false;
-    drawer.classList.add("is-open");
-    if (!isDedicatedMapDrawer) {
-      if (!drawer.style.height || parseInt(drawer.style.height, 10) < 220) {
-        drawer.style.height = "250px";
-      }
-      var prevBtn = qs("#cb-preview-btn");
-      if (prevBtn) {
-        prevBtn.setAttribute("aria-expanded", "true");
-        prevBtn.classList.add("is-on");
+    var seq = ++inspectorSeq;
+    if (!isDedicatedMapDrawer && window.__autocrankBoard) {
+      window.__autocrankBoard.setBottomTab("preview");
+      window.__autocrankBoard.setPreviewOpenRaw(true);
+      window.__autocrankBoard.syncBottomDrawer();
+    } else {
+      drawer.hidden = false;
+      drawer.classList.add("is-open");
+      if (!isDedicatedMapDrawer) {
+        if (!drawer.style.height || parseInt(drawer.style.height, 10) < 220) {
+          drawer.style.height = "250px";
+        }
+        var prevBtn = qs("#cb-preview-btn");
+        if (prevBtn) {
+          prevBtn.setAttribute("aria-expanded", "true");
+          prevBtn.classList.add("is-on");
+        }
       }
     }
-    fetch("/t/" + encodeURIComponent(slug) + "/inspector-drawer")
+    fetch("/t/" + encodeURIComponent(slug) + "/inspector-drawer", { cache: "no-store" })
       .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
         return r.text();
       })
       .then(function (html) {
+        if (seq !== inspectorSeq) return;
+        if (!isDedicatedMapDrawer && window.__autocrankBoard && !window.__autocrankBoard.getPreviewOpen()) {
+          return;
+        }
         if (isDedicatedMapDrawer) {
           bodyEl.innerHTML = html;
           hydrateThreadInspectorHeader(bodyEl, document);
@@ -314,6 +328,7 @@
         if (typeof onDone === "function") onDone();
       })
       .catch(function (err) {
+        if (seq !== inspectorSeq) return;
         showInlineNotice("Failed to load thread inspector: " + err.message, true);
       });
   }
@@ -492,30 +507,22 @@
             window.history.replaceState(window.history.state, "", "/graph/map?thread=" + enc);
           } catch (_) {}
         }
-        var sel = qs('header.topbar select[aria-label="Select thread"]');
-        if (sel && Array.prototype.some.call(sel.options, function (o) { return o.value === slug; })) {
-          sel.value = slug;
+        if (typeof window.autocrankSyncTopbarThread === "function") {
+          window.autocrankSyncTopbarThread(slug);
         }
         var thisLink = qs('#cb-scope-hud a[href^="/t/"]');
         if (thisLink) thisLink.setAttribute("href", "/t/" + enc + "/graph");
-        var wbLink = qs('header.topbar nav.nav a[href^="/t/"]:not([data-nav="board"]):not([href$="/ledger"])');
-        if (wbLink) wbLink.setAttribute("href", "/t/" + enc);
-        if (typeof window.autocrankSyncBoardScope === "function") {
-          window.autocrankSyncBoardScope();
-        }
-        loadThreadInspector(slug, function () {
-          wireDrawerJumpButtons();
-        });
+        loadThreadInspector(slug);
       }
     }
 
-    function wireDrawerJumpButtons() {
-      qsa("[data-pm-inspect-thread]", qs("#cb-preview-drawer")).forEach(function (btn) {
-        if (btn._pmJump) return;
-        btn._pmJump = true;
-        btn.addEventListener("click", function () {
-          selectThread(btn.getAttribute("data-pm-inspect-thread"));
-        });
+    var mapDrawer = qs("#cb-preview-drawer");
+    if (mapDrawer) {
+      mapDrawer.addEventListener("click", function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest("[data-pm-inspect-thread]") : null;
+        if (!btn || !mapDrawer.contains(btn)) return;
+        var target = btn.getAttribute("data-pm-inspect-thread");
+        if (target) selectThread(target);
       });
     }
 
@@ -609,7 +616,6 @@
     });
 
     hydrateThreadInspectorHeader(qs("#cb-preview-body"));
-    wireDrawerJumpButtons();
     fitMap();
     drawEdges();
     window.addEventListener("resize", fitMap);
@@ -698,6 +704,16 @@
         loadThreadInspector(slug);
       });
     });
+    var boardDrawer = qs("#cb-preview-drawer");
+    if (boardDrawer) {
+      boardDrawer.addEventListener("click", function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest("[data-pm-inspect-thread]") : null;
+        if (!btn || !boardDrawer.contains(btn)) return;
+        ev.stopPropagation();
+        var slug = btn.getAttribute("data-pm-inspect-thread");
+        if (slug) loadThreadInspector(slug);
+      });
+    }
   }
 
   document.addEventListener("DOMContentLoaded", function () {

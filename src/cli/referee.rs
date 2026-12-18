@@ -26,7 +26,10 @@ pub(crate) enum RefereeAction {
         /// PASS | GAP | FAIL | ABSTAIN (omit to auto-parse from stdin)
         #[arg(long)]
         verdict: Option<String>,
-        #[arg(long, default_value = "manual-hitl")]
+        /// Read fenced `autocrank-verdict` output from stdin (optional; piped stdin is also auto-read when `--verdict` and `--notes` are omitted)
+        #[arg(long, conflicts_with = "notes")]
+        stdin: bool,
+        #[arg(long, default_value = "manual-hitl", alias = "driver")]
         reviewer: String,
         #[arg(long)]
         notes: Option<String>,
@@ -106,6 +109,7 @@ pub(crate) async fn run_referee_command(
             thread,
             claim,
             verdict,
+            stdin,
             reviewer,
             notes,
         } => {
@@ -126,12 +130,12 @@ pub(crate) async fn run_referee_command(
             }
             let raw_notes = match notes {
                 Some(n) => n,
-                None if std::io::stdin().is_terminal() => {
+                None if !stdin && std::io::stdin().is_terminal() => {
                     if verdict.is_some() {
                         String::new()
                     } else {
                         bail!(
-                            "no referee output on stdin (interactive terminal); pipe a fenced `autocrank-verdict` block on stdin or pass `--verdict <PASS|GAP|FAIL|ABSTAIN> --notes \"...\"`"
+                            "no referee output on stdin (interactive terminal); pipe a fenced `autocrank-verdict` block on stdin (or pass `--stdin`) or pass `--verdict <PASS|GAP|FAIL|ABSTAIN> --notes \"...\"`"
                         );
                     }
                 }

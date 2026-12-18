@@ -80,7 +80,8 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    distill key heuristics, source errata, or open `?` questions into `## Notes` or `notes/scratch.md`.
 7. **Use CLI helpers for metadata, shared conventions, threads, and cross-thread links:** put shared workspace
    notation in root `conventions.toml` (`autocrank convention add --shared ...` or `autocrank convention promote <thread> <key>`),
-   thread-specific overrides in `threads/<thread>/conventions.toml`, relocate or extract cards without staling unchanged proofs via
+   thread-specific overrides in `threads/<thread>/conventions.toml`, factor helper cards via
+   `autocrank card extract <thread> <card> "<title>"`, relocate or extract threads without staling unchanged proofs via
    `autocrank card move` / `autocrank thread extract|merge|settle|export|park`, and wire local or cross-thread dependencies,
    excerpts, conventions, or Lean declarations via
    `autocrank link <thread> <card> --dep <card-or-other-thread/card> --source ... --conv ... [--lean-file ...] [--lean-decl ...]`.

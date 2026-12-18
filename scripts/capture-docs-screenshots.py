@@ -223,11 +223,13 @@ def main() -> int:
                 "name": "manuscript-editor",
                 "path": "/manuscript/sl2-spectral-gap",
                 "after_js": (
-                    "sessionStorage.removeItem('autocrank_ms_compact');"
-                    "document.querySelector('[data-ms-density=\"editor\"]')?.click();"
-                    "document.querySelector('[data-ms-ltab=\"map\"]')?.click();"
+                    "sessionStorage.removeItem('autocrank_ms_loom_mode');"
+                    "document.querySelector('[data-ms-loom-mode=\"fisheye\"]')?.click();"
+                    "document.querySelector('[data-ms-rib=\"sec-3\"]')?.click();"
+                    "document.querySelector('.ms-card-slab[data-ms-slot=\"spectral-gap/mixing-time-corollary:full\"]')?.click();"
+                    "document.querySelector('[data-ms-pin-slot=\"spectral-gap/cheeger-inequality:statement\"]')?.click();"
                 ),
-                "ready_js": "!document.querySelector('[data-ms-lpanel=\"map\"]').hidden && document.querySelectorAll('#ms-paper-doc .katex').length > 0",
+                "ready_js": "document.querySelector('.ms-card-slab.is-focused') !== null && document.querySelectorAll('#ms-loom-svg path').length >= 1 && document.querySelectorAll('#ms-paper-doc .katex').length > 0 && !document.getElementById('ms-float-dock').hidden",
             },
             {
                 "name": "stats-share",

@@ -1,17 +1,17 @@
+use super::history::{build_partial_for_state, capture_before_snapshot, record_after_snapshot};
 use super::json_err;
-use crate::drivers::load_drivers;
 use crate::manuscript::{
-    CardEnvKind, CardSyncAction, PaperItem, SeedTarget, SlotEditRequest, extract_slot_inner_parts,
-    load_paper_manifest, manuscript_dir, parse_fenced_manuscript, save_paper_manifest,
-    seed_manuscript, slot_local_matches_upstream_fresh, splice_backing_proofs_into_slot,
-    sync_manuscript_files, update_slot_block_in_file, validate_manuscript_slug,
+    CardEnvKind, CardRenderMode, CardSyncAction, PaperItem, SlotEditRequest,
+    extract_slot_inner_parts, inspect_manuscript, load_paper_manifest, manuscript_dir,
+    read_optional_file, save_paper_manifest, slot_local_matches_upstream_fresh,
+    splice_backing_proofs_into_slot, sync_companion_proof_env, sync_manuscript_files,
+    update_slot_block_in_file, validate_manuscript_slug,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{load_ws_api, verify_mutation};
 use crate::web::state::AppState;
 use crate::web::views::manuscript::{
-    ManuscriptViewOpts, SlotEditorFragmentSpec, build_manuscript_partial,
-    render_manuscript_slot_editor_fragment,
+    SlotEditorFragmentSpec, render_manuscript_slot_editor_fragment,
 };
 use axum::{
     Json,
@@ -48,10 +48,12 @@ pub async fn update_meta_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
+    let _ms_guard = state.manuscript_lock.lock().await;
     let ws = match load_ws_api(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
     };
+    let before = capture_before_snapshot(&ws.root, &slug);
     let mut manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
         Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
@@ -107,21 +109,8 @@ pub async fn update_meta_handler(
     ) {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    let drivers = load_drivers(&state.root).unwrap_or_default();
-    match build_manuscript_partial(
-        &ws,
-        &ws_eval,
-        &drivers,
-        &slug,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job: None,
-            msg: None,
-            err: None,
-        },
-        state.mode,
-        &state.csrf_token,
-    ) {
+    record_after_snapshot(&state, &slug, "Update paper header", None, before);
+    match build_partial_for_state(&state, &ws, &ws_eval, &slug, None, None) {
         Ok(partial) => Json(serde_json::json!({ "ok": true, "partial": partial })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -148,84 +137,33 @@ pub async fn slot_editor_handler(
         Ok(w) => w,
         Err(resp) => return resp,
     };
-    let manifest = match load_paper_manifest(&ws.root, &slug) {
-        Ok(m) => m,
+    let ws_eval = evaluate_workspace(&ws);
+    let insp = match inspect_manuscript(&ws, &ws_eval, &slug) {
+        Ok(i) => i,
         Err(e) => return (StatusCode::NOT_FOUND, e.to_string()).into_response(),
     };
     let slot_id = q.slot.trim();
-    let mut matched = None;
-    'outer: for sec in &manifest.sections {
+    let Some(slot_insp) = insp.slots.get(slot_id) else {
+        return (StatusCode::NOT_FOUND, "Card slot not found in manuscript").into_response();
+    };
+    let mut default_ckey = String::new();
+    let mut default_idx = 0usize;
+    'outer: for sec in &insp.manifest.sections {
         for (ii, it) in sec.items.iter().enumerate() {
-            if let PaperItem::Card {
-                card,
-                mode,
-                env,
-                slot,
-                display_title,
-                backing,
-            } = it
-                && PaperItem::card_slot_id(card, *mode, slot.as_deref()) == slot_id
-            {
-                matched = Some((
-                    card.as_str(),
-                    *mode,
-                    *env,
-                    display_title.as_deref(),
-                    backing.as_slice(),
-                    format!("sec:{}", sec.id),
-                    ii,
-                ));
+            if it.effective_slot_id().as_deref() == Some(slot_id) {
+                default_ckey = format!("sec:{}", sec.id);
+                default_idx = ii;
                 break 'outer;
             }
         }
-        for sub in &sec.subsections {
-            for (ii, it) in sub.items.iter().enumerate() {
-                if let PaperItem::Card {
-                    card,
-                    mode,
-                    env,
-                    slot,
-                    display_title,
-                    backing,
-                } = it
-                    && PaperItem::card_slot_id(card, *mode, slot.as_deref()) == slot_id
-                {
-                    matched = Some((
-                        card.as_str(),
-                        *mode,
-                        *env,
-                        display_title.as_deref(),
-                        backing.as_slice(),
-                        format!("sec:{}", sub.id),
-                        ii,
-                    ));
-                    break 'outer;
-                }
-            }
-        }
     }
-    let Some((card_ref, mode, env, display_title, backing, default_ckey, default_idx)) = matched
-    else {
-        return (StatusCode::NOT_FOUND, "Card slot not found in manuscript").into_response();
-    };
-    let dir = match manuscript_dir(&ws.root, &slug) {
-        Ok(d) => d,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    };
-    let src_path = dir.join(manifest.engine.source_filename());
-    let source_raw = fs::read_to_string(&src_path).unwrap_or_default();
-    let parsed = parse_fenced_manuscript(&source_raw, manifest.engine);
-    let current_body = parsed
+    let current_body = insp
+        .parsed
         .card_blocks
         .get(slot_id)
         .map(|b| b.body.as_str())
         .unwrap_or("");
-    let ext = extract_slot_inner_parts(current_body, mode, manifest.engine);
-    let title = card_ref
-        .split_once('/')
-        .and_then(|(th, cid)| ws.card(th, cid))
-        .map(|c| c.frontmatter.title.as_str())
-        .unwrap_or(card_ref);
+    let ext = extract_slot_inner_parts(current_body, slot_insp.mode, insp.manifest.engine);
     let ckey = if q.container.trim().is_empty() {
         default_ckey.as_str()
     } else {
@@ -236,18 +174,46 @@ pub async fn slot_editor_handler(
     } else {
         q.index
     };
+    let mut available_refs: Vec<(String, String)> = Vec::new();
+    for dep in &slot_insp.direct_deps {
+        if let Some(ds) = insp
+            .slots
+            .values()
+            .find(|s| s.card_ref == *dep && s.mode != CardRenderMode::Proof)
+        {
+            available_refs.push((
+                ds.label_key.clone(),
+                format!("{} {}", ds.env_label, ds.display_number),
+            ));
+        }
+    }
+    for s in insp.slots.values() {
+        if s.slot == slot_id || s.mode == CardRenderMode::Proof || s.label_key.is_empty() {
+            continue;
+        }
+        if !available_refs.iter().any(|(k, _)| k == &s.label_key) {
+            available_refs.push((
+                s.label_key.clone(),
+                format!("{} {}", s.env_label, s.display_number),
+            ));
+        }
+    }
     let html = render_manuscript_slot_editor_fragment(&SlotEditorFragmentSpec {
         slot_id,
-        mode,
-        env,
-        title,
-        display_title,
-        backing,
+        mode: slot_insp.mode,
+        env: slot_insp.env,
+        engine: insp.manifest.engine,
+        title: &slot_insp.title,
+        display_title: slot_insp.display_title.as_deref(),
+        backing: &slot_insp.backing,
         raw_wrapper_fallback: ext.raw_wrapper_fallback,
         current_body_raw: current_body,
         current_statement_tex: &ext.statement,
         current_proof_tex: &ext.proof,
-        source_filename: manifest.engine.source_filename(),
+        canonical_statement_tex: &slot_insp.fresh_statement_tex,
+        canonical_proof_tex: &slot_insp.fresh_proof_tex,
+        available_refs: &available_refs,
+        source_filename: insp.manifest.engine.source_filename(),
         ckey,
         idx,
     });
@@ -289,10 +255,12 @@ pub async fn edit_slot_handler(
     if validate_manuscript_slug(&slug).is_err() || req.slot.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "Invalid slug or slot id");
     }
+    let _ms_guard = state.manuscript_lock.lock().await;
     let ws = match load_ws_api(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
     };
+    let before = capture_before_snapshot(&ws.root, &slug);
     let slot_id = req.slot.trim();
     let dir = match manuscript_dir(&ws.root, &slug) {
         Ok(d) => d,
@@ -304,6 +272,7 @@ pub async fn edit_slot_handler(
         || req.clear_display_title
         || req.backing.is_some();
     let mut advance_local_baseline = false;
+    let mut companion_env_sync: Option<(String, CardEnvKind)> = None;
 
     if has_meta_fields {
         let manifest_raw = match fs::read_to_string(dir.join("paper.toml")) {
@@ -325,7 +294,10 @@ pub async fn edit_slot_handler(
         manifest.normalize_headings();
 
         let src_path = dir.join(manifest.engine.source_filename());
-        let existing_src = fs::read_to_string(&src_path).unwrap_or_default();
+        let existing_src = match read_optional_file(&src_path) {
+            Ok(s) => s,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
         if !req.expected_source_sha256.trim().is_empty()
             && sha256_bytes(existing_src.as_bytes()) != req.expected_source_sha256.trim()
         {
@@ -343,16 +315,34 @@ pub async fn edit_slot_handler(
         } else {
             None
         };
-        let next_backing = req.backing.as_ref().map(|raw_list| {
+        let next_backing = if let Some(ref raw_list) = req.backing {
             let mut clean = Vec::new();
             for b in raw_list {
                 let t = b.trim();
-                if !t.is_empty() && t.contains('/') && !clean.iter().any(|x| x == t) {
-                    clean.push(t.to_string());
+                if t.is_empty() {
+                    continue;
+                }
+                let Some((th, card)) = t.split_once('/') else {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid backing card ref `{t}` (expected `<thread>/<card>`)"),
+                    );
+                };
+                if th.trim().is_empty() || card.trim().is_empty() {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid backing card ref `{t}` (expected `<thread>/<card>`)"),
+                    );
+                }
+                let norm = format!("{}/{}", th.trim(), card.trim());
+                if !clean.iter().any(|x| x == &norm) {
+                    clean.push(norm);
                 }
             }
-            clean
-        });
+            Some(clean)
+        } else {
+            None
+        };
 
         let old_manifest = manifest.clone();
         let mut manifest_changed = false;
@@ -379,6 +369,9 @@ pub async fn edit_slot_handler(
                         *env = ne;
                         manifest_changed = true;
                         wrapper_changed = true;
+                        if *mode != CardRenderMode::Proof {
+                            companion_env_sync = Some((card.clone(), ne));
+                        }
                     }
                     if req.clear_display_title {
                         if display_title.is_some() {
@@ -442,21 +435,13 @@ pub async fn edit_slot_handler(
         }
     };
 
-    let drivers = load_drivers(&state.root).unwrap_or_default();
-    match build_manuscript_partial(
-        &ws,
-        &ws_eval,
-        &drivers,
-        &slug,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job: None,
-            msg: None,
-            err: None,
-        },
-        state.mode,
-        &state.csrf_token,
-    ) {
+    if let Some((card_ref, ne)) = companion_env_sync
+        && let Err(e) = sync_companion_proof_env(&ws, &ws_eval, &slug, &card_ref, ne)
+    {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    record_after_snapshot(&state, &slug, "Edit slot wording", None, before);
+    match build_partial_for_state(&state, &ws, &ws_eval, &slug, None, None) {
         Ok(partial) => Json(serde_json::json!({
             "ok": true,
             "source_sha256": outcome.source_sha256,
@@ -488,14 +473,16 @@ pub async fn splice_backing_handler(
     if validate_manuscript_slug(&slug).is_err() || req.slot.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "Invalid slug or slot id");
     }
+    let _ms_guard = state.manuscript_lock.lock().await;
     let ws = match load_ws_api(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
     };
+    let before = capture_before_snapshot(&ws.root, &slug);
     let ws_eval = evaluate_workspace(&ws);
     let expected = (!req.expected_source_sha256.trim().is_empty())
         .then_some(req.expected_source_sha256.as_str());
-    if let Err(e) = splice_backing_proofs_into_slot(
+    let outcome = match splice_backing_proofs_into_slot(
         &ws,
         &ws_eval,
         &slug,
@@ -503,97 +490,22 @@ pub async fn splice_backing_handler(
         &req.backing,
         expected,
     ) {
-        return json_err(StatusCode::BAD_REQUEST, e.to_string());
-    }
-    let drivers = load_drivers(&state.root).unwrap_or_default();
-    match build_manuscript_partial(
-        &ws,
-        &ws_eval,
-        &drivers,
-        &slug,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job: None,
-            msg: Some("Spliced backing helper proof(s) into local slot wording."),
-            err: None,
-        },
-        state.mode,
-        &state.csrf_token,
-    ) {
-        Ok(partial) => Json(serde_json::json!({ "ok": true, "partial": partial })).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-#[derive(Deserialize)]
-pub struct SeedManuscriptRequest {
-    #[serde(default)]
-    thread: String,
-    #[serde(default)]
-    for_card: String,
-}
-
-pub async fn seed_manuscript_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxPath(slug): AxPath<String>,
-    Json(req): Json<SeedManuscriptRequest>,
-) -> Response {
-    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
-    }
-    if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
-    }
-    let target = if !req.for_card.trim().is_empty() {
-        let Some((th, card)) = req.for_card.trim().split_once('/') else {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                "Expected `<thread>/<card>` for `for_card`",
-            );
-        };
-        SeedTarget::Cone {
-            thread: th.trim().to_string(),
-            card: card.trim().to_string(),
-        }
-    } else if !req.thread.trim().is_empty() {
-        SeedTarget::Thread(req.thread.trim().to_string())
-    } else {
-        return json_err(StatusCode::BAD_REQUEST, "Pass `thread` or `for_card`");
-    };
-
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
-        Err(resp) => return resp,
-    };
-    let ws_eval = evaluate_workspace(&ws);
-    let outcome = match seed_manuscript(&ws, &ws_eval, &slug, target) {
         Ok(o) => o,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let drivers = load_drivers(&state.root).unwrap_or_default();
-    let msg = format!(
-        "Seeded {} card(s) ({} already placed).",
-        outcome.added_cards.len(),
-        outcome.skipped_existing
-    );
-    match build_manuscript_partial(
+    record_after_snapshot(&state, &slug, "Splice backing proofs", None, before);
+    match build_partial_for_state(
+        &state,
         &ws,
         &ws_eval,
-        &drivers,
         &slug,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job: None,
-            msg: Some(&msg),
-            err: None,
-        },
-        state.mode,
-        &state.csrf_token,
+        Some("Spliced backing helper proof(s) into local slot wording."),
+        None,
     ) {
         Ok(partial) => Json(serde_json::json!({
             "ok": true,
-            "added": outcome.added_cards.len(),
+            "source_sha256": outcome.source_sha256,
+            "spliced_proof_tex": outcome.spliced_proof_tex,
             "partial": partial
         }))
         .into_response(),

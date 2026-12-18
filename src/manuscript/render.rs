@@ -368,29 +368,6 @@ pub struct CardRenderOpts<'a> {
     pub link_ctx: Option<&'a RenderLinkContext>,
 }
 
-pub fn render_card_block(
-    td: &ThreadData,
-    card_slug: &str,
-    card: &ClaimDoc,
-    mode: CardRenderMode,
-    env: CardEnvKind,
-    engine: ManuscriptEngine,
-) -> RenderedCardParts {
-    render_card_block_with_opts(
-        td,
-        card_slug,
-        card,
-        CardRenderOpts {
-            mode,
-            env,
-            display_title: None,
-            backing: &[],
-            engine,
-            link_ctx: None,
-        },
-    )
-}
-
 pub fn render_card_block_with_opts(
     td: &ThreadData,
     card_slug: &str,
@@ -507,8 +484,8 @@ pub(super) fn assemble_card_block_body(a: &CardBlockAssembly<'_>) -> String {
             if include_full_proof && !a.pf_tex.is_empty() {
                 if a.mode == CardRenderMode::Proof {
                     parts.push(format!(
-                        "\\begin{{proof}}[Proof of {}~\\ref{{{}}}]\n{}\n\\end{{proof}}",
-                        a.ref_env_label, a.ref_label_key, a.pf_tex
+                        "\\begin{{proof}}[Proof of {}~\\ref{{{}}}]\n\\ifdefined\\phantomsection\\phantomsection\\fi\\label{{ac-proof:{}}}\n{}\n\\end{{proof}}",
+                        a.ref_env_label, a.ref_label_key, a.ref_label_key, a.pf_tex
                     ));
                 } else {
                     parts.push(format!("\\begin{{proof}}\n{}\n\\end{{proof}}", a.pf_tex));

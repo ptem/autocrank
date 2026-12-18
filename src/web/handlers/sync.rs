@@ -235,16 +235,18 @@ pub async fn sync_run_handler(
                 changelog,
             }) => {
                 let st_now = crate::sync::get_sync_status(&state.root).await;
-                let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
-                *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(crate::sync::UpstreamProbe {
-                        ok: true,
-                        transport: tr.clone(),
-                        summary: format!("{tr} ready"),
-                        detail: None,
-                        hint: None,
-                        checked_unix: Utc::now().timestamp(),
-                    });
+                if st_now.has_origin {
+                    let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+                    *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(crate::sync::UpstreamProbe {
+                            ok: true,
+                            transport: tr.clone(),
+                            summary: format!("{tr} ready"),
+                            detail: None,
+                            hint: None,
+                            checked_unix: Utc::now().timestamp(),
+                        });
+                }
                 views::SyncWebReport {
                     ok: true,
                     headline: format!(
@@ -269,16 +271,18 @@ pub async fn sync_run_handler(
                 skipped_files,
             }) => {
                 let st_now = crate::sync::get_sync_status(&state.root).await;
-                let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
-                *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(crate::sync::UpstreamProbe {
-                        ok: true,
-                        transport: tr.clone(),
-                        summary: format!("{tr} ready"),
-                        detail: None,
-                        hint: None,
-                        checked_unix: Utc::now().timestamp(),
-                    });
+                if st_now.has_origin {
+                    let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+                    *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(crate::sync::UpstreamProbe {
+                            ok: true,
+                            transport: tr.clone(),
+                            summary: format!("{tr} ready"),
+                            detail: None,
+                            hint: None,
+                            checked_unix: Utc::now().timestamp(),
+                        });
+                }
                 views::SyncWebReport {
                     ok: false,
                     headline: format!(

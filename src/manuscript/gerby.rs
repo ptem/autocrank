@@ -2,8 +2,10 @@ use super::bib::render_bib_for_source_ids;
 use super::format::{detect_tex_macro_arity, workspace_katex_macros_map};
 use super::model::{CardEnvKind, CardRenderMode, ManuscriptEngine, PaperItem};
 use super::render::{
-    escape_tex_title_preserving_math, render_card_block, strip_autocrank_fence_comments,
+    CardRenderOpts, escape_tex_title_preserving_math, render_card_block_with_opts,
+    strip_autocrank_fence_comments,
 };
+use super::render_md::RenderLinkContext;
 use super::sync::inspect_manuscript;
 use crate::library::parse_source_ref;
 use crate::merkle::WorkspaceEvaluation;
@@ -233,31 +235,79 @@ fn collect_card_sources(ws: &Workspace, td: &ThreadData, cid: &str, out: &mut BT
     }
 }
 
-fn render_card_for_gerby(
-    td: &ThreadData,
-    card_slug: &str,
+struct GerbyCardRenderOpts<'a> {
+    td: &'a ThreadData,
+    card_slug: &'a str,
     mode: CardRenderMode,
     env: CardEnvKind,
-    existing_body: Option<&str>,
-    gerby_label: &str,
-) -> Option<String> {
-    let card = td.claims.get(card_slug)?;
-    let (env_name, _, _) = env.resolve(card.frontmatter.kind, &card.frontmatter.title);
-    let legacy_label = format!("{env_name}:{card_slug}");
-    let raw = match existing_body {
+    existing_body: Option<&'a str>,
+    gerby_label: Option<&'a str>,
+    link_ctx: Option<&'a RenderLinkContext>,
+}
+
+fn render_card_for_gerby(opts: GerbyCardRenderOpts<'_>) -> Option<(String, String)> {
+    let card = opts.td.claims.get(opts.card_slug)?;
+    let (env_name, _, _) = opts
+        .env
+        .resolve(card.frontmatter.kind, &card.frontmatter.title);
+    let legacy_label = opts
+        .link_ctx
+        .map(|ctx| {
+            ctx.label_key_for(
+                &format!("{}/{}", opts.td.slug, opts.card_slug),
+                env_name,
+                opts.card_slug,
+            )
+        })
+        .unwrap_or_else(|| format!("{env_name}:{}", opts.card_slug));
+    let raw = match opts.existing_body {
         Some(b) if !b.trim().is_empty() => strip_autocrank_fence_comments(b, false),
-        _ => render_card_block(td, card_slug, card, mode, env, ManuscriptEngine::Tex).body,
+        _ => {
+            render_card_block_with_opts(
+                opts.td,
+                opts.card_slug,
+                card,
+                CardRenderOpts {
+                    mode: opts.mode,
+                    env: opts.env,
+                    display_title: None,
+                    backing: &[],
+                    engine: ManuscriptEngine::Tex,
+                    link_ctx: opts.link_ctx,
+                },
+            )
+            .body
+        }
     };
-    let rewritten = raw
-        .replace(
+    let rewritten = if let Some(gl) = opts.gerby_label {
+        raw.replace(
             &format!("\\label{{{legacy_label}}}"),
-            &format!("\\label{{{gerby_label}}}"),
+            &format!("\\label{{{gl}}}"),
         )
-        .replace(
-            &format!("\\ref{{{legacy_label}}}"),
-            &format!("\\ref{{{gerby_label}}}"),
-        );
-    Some(rewritten.trim().to_string())
+    } else {
+        raw
+    };
+    Some((legacy_label, rewritten.trim().to_string()))
+}
+
+fn rewrite_gerby_refs(chapters: &mut [(String, String)], map: &BTreeMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    for (_, body) in chapters.iter_mut() {
+        for (legacy, gerby) in map {
+            let old_ref = format!("\\ref{{{legacy}}}");
+            let new_ref = format!("\\ref{{{gerby}}}");
+            if body.contains(&old_ref) {
+                *body = body.replace(&old_ref, &new_ref);
+            }
+            let old_eqref = format!("\\eqref{{{legacy}}}");
+            let new_eqref = format!("\\eqref{{{gerby}}}");
+            if body.contains(&old_eqref) {
+                *body = body.replace(&old_eqref, &new_eqref);
+            }
+        }
+    }
 }
 
 struct GerbyBundle<'a> {
@@ -372,9 +422,17 @@ pub fn export_manuscript_to_gerby_with_backing(
     let insp = inspect_manuscript(ws, ws_eval, slug)?;
     let mut ledger = GerbyTagLedger::load(&out_dir.join("tags").join("tags"))?;
     let mut used_in_run: BTreeSet<String> = BTreeSet::new();
-    let mut emitted_backing: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_backing: BTreeSet<String> = insp
+        .manifest
+        .placed_cards()
+        .into_iter()
+        .filter(|(_, _, mode, _)| *mode != CardRenderMode::Proof)
+        .map(|(card_ref, _, _, _)| card_ref)
+        .collect();
+    let link_ctx = RenderLinkContext::build(ws, &insp.manifest);
     let mut source_ids: BTreeSet<String> = BTreeSet::new();
     let mut chapters: Vec<(String, String)> = Vec::new();
+    let mut legacy_to_gerby: BTreeMap<String, String> = BTreeMap::new();
     let mut cards_exported = 0usize;
     let mut cards_skipped_unverified = 0usize;
 
@@ -463,14 +521,23 @@ pub fn export_manuscript_to_gerby_with_backing(
                                 &mut used_in_run,
                             );
                             ledger.mint_or_get(&b_lbl)?;
-                            if let Some(rendered) = render_card_for_gerby(
-                                btd,
-                                bcid,
-                                CardRenderMode::Full,
-                                crate::manuscript::CardEnvKind::Auto,
-                                None,
-                                &b_lbl,
-                            ) {
+                            if let Some((legacy_lbl, rendered)) =
+                                render_card_for_gerby(GerbyCardRenderOpts {
+                                    td: btd,
+                                    card_slug: bcid,
+                                    mode: CardRenderMode::Full,
+                                    env: crate::manuscript::CardEnvKind::Auto,
+                                    existing_body: None,
+                                    gerby_label: Some(&b_lbl),
+                                    link_ctx: Some(&link_ctx),
+                                })
+                            {
+                                legacy_to_gerby
+                                    .entry(legacy_lbl)
+                                    .or_insert_with(|| b_lbl.clone());
+                                legacy_to_gerby
+                                    .entry(format!("{b_env_name}:{bcid}"))
+                                    .or_insert_with(|| b_lbl.clone());
                                 cur_body.push_str(&rendered);
                                 cur_body.push_str("\n\n");
                                 cards_exported += 1;
@@ -496,15 +563,14 @@ pub fn export_manuscript_to_gerby_with_backing(
                     collect_card_sources(ws, td, cid, &mut source_ids);
                     let (env_name, _, _) =
                         env.resolve(claim.frontmatter.kind, &claim.frontmatter.title);
-                    let lbl_base = if *mode == CardRenderMode::Proof {
-                        format!("{th}-{cid}-proof")
+                    let g_lbl_opt = if *mode == CardRenderMode::Proof {
+                        None
                     } else {
-                        format!("{th}-{cid}")
-                    };
-                    let g_lbl = unique_label(env_name, &lbl_base, &mut used_in_run);
-                    if *mode != CardRenderMode::Proof {
+                        let g_lbl =
+                            unique_label(env_name, &format!("{th}-{cid}"), &mut used_in_run);
                         ledger.mint_or_get(&g_lbl)?;
-                    }
+                        Some(g_lbl)
+                    };
                     let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
                     let existing = (insp.manifest.engine == ManuscriptEngine::Tex)
                         .then(|| {
@@ -514,9 +580,25 @@ pub fn export_manuscript_to_gerby_with_backing(
                                 .map(|b| b.body.as_str())
                         })
                         .flatten();
-                    if let Some(rendered) =
-                        render_card_for_gerby(td, cid, *mode, *env, existing, &g_lbl)
+                    if let Some((legacy_lbl, rendered)) =
+                        render_card_for_gerby(GerbyCardRenderOpts {
+                            td,
+                            card_slug: cid,
+                            mode: *mode,
+                            env: *env,
+                            existing_body: existing,
+                            gerby_label: g_lbl_opt.as_deref(),
+                            link_ctx: Some(&link_ctx),
+                        })
                     {
+                        if let Some(ref g_lbl) = g_lbl_opt {
+                            legacy_to_gerby
+                                .entry(legacy_lbl)
+                                .or_insert_with(|| g_lbl.clone());
+                            legacy_to_gerby
+                                .entry(format!("{env_name}:{cid}"))
+                                .or_insert_with(|| g_lbl.clone());
+                        }
                         cur_body.push_str(&rendered);
                         cur_body.push_str("\n\n");
                         cards_exported += 1;
@@ -526,6 +608,7 @@ pub fn export_manuscript_to_gerby_with_backing(
         }
     }
     flush_chapter(&mut cur_name, &mut cur_body, &mut chapters);
+    rewrite_gerby_refs(&mut chapters, &legacy_to_gerby);
 
     // Also include any library source cited directly inside prose blocks via \cite{...}.
     let all_tex: String = chapters.iter().map(|(_, b)| b.as_str()).collect();
@@ -628,6 +711,7 @@ pub fn export_workspace_to_gerby(
         .collect();
 
     let mut chapters: Vec<(String, String)> = Vec::new();
+    let mut legacy_to_gerby: BTreeMap<String, String> = BTreeMap::new();
     let mut cards_exported = 0usize;
     let mut cards_skipped_unverified = 0usize;
 
@@ -695,14 +779,18 @@ pub fn export_workspace_to_gerby(
                 CardEnvKind::Auto.resolve(card.frontmatter.kind, &card.frontmatter.title);
             let g_lbl = unique_label(env_name, &format!("{th}-{cid}"), &mut used_in_run);
             ledger.mint_or_get(&g_lbl)?;
-            if let Some(rendered) = render_card_for_gerby(
+            if let Some((legacy_lbl, rendered)) = render_card_for_gerby(GerbyCardRenderOpts {
                 td,
-                cid,
-                CardRenderMode::Full,
-                CardEnvKind::Auto,
-                None,
-                &g_lbl,
-            ) {
+                card_slug: cid,
+                mode: CardRenderMode::Full,
+                env: CardEnvKind::Auto,
+                existing_body: None,
+                gerby_label: Some(&g_lbl),
+                link_ctx: None,
+            }) {
+                legacy_to_gerby
+                    .entry(legacy_lbl)
+                    .or_insert_with(|| g_lbl.clone());
                 body.push_str(&rendered);
                 body.push_str("\n\n");
                 cards_exported += 1;
@@ -710,6 +798,7 @@ pub fn export_workspace_to_gerby(
         }
         chapters.push((format!("{:02}-{}.tex", ti + 1, gerby_safe_slug(th)), body));
     }
+    rewrite_gerby_refs(&mut chapters, &legacy_to_gerby);
 
     let macros = workspace_katex_macros_map(ws, None);
     let title = if ws.config.name.trim().is_empty() {

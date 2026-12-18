@@ -1,15 +1,16 @@
 use crate::drivers::load_drivers;
 use crate::frontier::compute_next_frontier;
-use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
+use crate::markdown::escape_html;
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::model::*;
 use crate::referee::{
     FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt, is_read_only_safe_git_ref,
 };
 use crate::web::http::{
-    FlashQuery, form_error_response, html_partial_vary, is_partial_request, json_partial_vary,
-    load_ws, load_ws_api, merge_conflict_api_response, require_default_thread, require_thread,
-    save_err_response, save_ok_response, verify_mutation,
+    FlashQuery, append_wb_view_from_referer, form_error_response, html_partial_vary,
+    is_partial_request, json_partial_vary, load_ws, load_ws_api, merge_conflict_api_response,
+    require_default_thread_or_redirect, require_thread, save_err_response, save_ok_response,
+    verify_mutation, wb_redirect,
 };
 use crate::web::state::{
     AppState, is_job_cancellable, is_job_running, percent_encode_query,
@@ -35,7 +36,12 @@ pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Respon
     if let Some(first) = crate::workspace::default_landing_thread_slug(&ws) {
         Ok(Redirect::temporary(&format!("/t/{first}")).into_response())
     } else {
-        Ok(Html("<h1>autocrank</h1><p>No threads found. Run <code>autocrank new-thread &lt;slug&gt;</code>.</p>").into_response())
+        Ok(Html(views::render_empty_workspace_page(
+            &ws,
+            &state.csrf_token,
+            state.mode,
+        ))
+        .into_response())
     }
 }
 
@@ -122,7 +128,7 @@ async fn render_graph_for_scope(
     let (td, scope) = match thread {
         Some(t) => (require_thread(&ws, t)?, crate::graph::GraphScope::Thread(t)),
         None => (
-            require_default_thread(&ws)?,
+            require_default_thread_or_redirect(&ws)?,
             crate::graph::GraphScope::Workspace,
         ),
     };
@@ -623,7 +629,7 @@ pub async fn lock_statement_handler(
                 "Statement unlocked"
             };
             let url = urls::card_url_with_query(&thread, &claim, "msg", msg);
-            Ok(Redirect::to(&url).into_response())
+            Ok(wb_redirect(&state, &headers, &url))
         }
         Err(e) => Err(form_error_response(
             &headers,
@@ -665,10 +671,11 @@ pub async fn set_claim_lifecycle_handler(
             } else {
                 "&inactive=1"
             };
-            Redirect::to(&format!(
-                "/t/{thread}/c/{claim}?msg=Lifecycle%20updated{extra}"
-            ))
-            .into_response()
+            wb_redirect(
+                &state,
+                &headers,
+                &format!("/t/{thread}/c/{claim}?msg=Lifecycle%20updated{extra}"),
+            )
         }
         Err(e) => form_error_response(&headers, &card_url, StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -694,15 +701,25 @@ pub async fn set_priority_handler(
     }
     let Some(prio) = CardPriority::parse(&form.priority) else {
         let err_enc = percent_encode_query(&format!("Invalid priority `{}`", form.priority.trim()));
-        return Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response();
+        return wb_redirect(
+            &state,
+            &headers,
+            &format!("/t/{thread}/c/{claim}?err={err_enc}"),
+        );
     };
     match set_claim_priority(&state.root, &thread, &claim, prio) {
-        Ok(()) => {
-            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Priority%20updated")).into_response()
-        }
+        Ok(()) => wb_redirect(
+            &state,
+            &headers,
+            &format!("/t/{thread}/c/{claim}?msg=Priority%20updated"),
+        ),
         Err(e) => {
             let err_enc = percent_encode_query(&e.to_string());
-            Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response()
+            wb_redirect(
+                &state,
+                &headers,
+                &format!("/t/{thread}/c/{claim}?err={err_enc}"),
+            )
         }
     }
 }
@@ -729,7 +746,11 @@ pub async fn set_card_kind_handler(
     }
     let Some(new_kind) = CardKind::parse(&form.kind) else {
         let err_enc = percent_encode_query(&format!("Invalid card kind `{}`", form.kind.trim()));
-        return Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response();
+        return wb_redirect(
+            &state,
+            &headers,
+            &format!("/t/{thread}/c/{claim}?err={err_enc}"),
+        );
     };
     let force = form
         .force
@@ -756,11 +777,19 @@ pub async fn set_card_kind_handler(
                 }
             }
             let msg_enc = percent_encode_query(&msg);
-            Redirect::to(&format!("/t/{thread}/c/{claim}?msg={msg_enc}")).into_response()
+            wb_redirect(
+                &state,
+                &headers,
+                &format!("/t/{thread}/c/{claim}?msg={msg_enc}"),
+            )
         }
         Err(e) => {
             let err_enc = percent_encode_query(&e.to_string());
-            Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response()
+            wb_redirect(
+                &state,
+                &headers,
+                &format!("/t/{thread}/c/{claim}?err={err_enc}"),
+            )
         }
     }
 }
@@ -818,7 +847,7 @@ pub async fn new_claim_handler(
         seed,
         src_note,
     ) {
-        Ok((slug, _)) => Redirect::to(&format!("/t/{thread}/c/{slug}")).into_response(),
+        Ok((slug, _)) => wb_redirect(&state, &headers, &format!("/t/{thread}/c/{slug}")),
         Err(e) => {
             if let Some(sn) = src_note {
                 let err_clipped: String = e.to_string().chars().take(280).collect();
@@ -924,9 +953,11 @@ pub async fn new_dead_end_handler(
             notes: None,
         },
     ) {
-        Ok((slug, _)) => {
-            Redirect::to(&format!("/t/{thread}/c/{slug}?msg=Dead%20end%20logged")).into_response()
-        }
+        Ok((slug, _)) => wb_redirect(
+            &state,
+            &headers,
+            &format!("/t/{thread}/c/{slug}?msg=Dead%20end%20logged"),
+        ),
         Err(e) => form_error_response(&headers, &back_url, StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -993,81 +1024,17 @@ pub async fn save_claim_handler(
     if let Err(e) = crate::workspace::atomic_write_bytes(&path, normalized.as_bytes()) {
         return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    save_ok_response(&headers, &format!("/t/{thread}/c/{claim}?msg=Saved"))
+    let dest = append_wb_view_from_referer(
+        &format!("/t/{thread}/c/{claim}?msg=Saved"),
+        &state.allowed_hosts,
+        &headers,
+    );
+    save_ok_response(&headers, &dest)
 }
 
-#[derive(Deserialize)]
-pub struct PreviewForm {
-    raw_text: String,
-}
-
-pub async fn preview_claim_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxPath(thread): AxPath<String>,
-    Form(form): Form<PreviewForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
-    }
-    let ws = Workspace::load(&state.root).ok();
-    match split_frontmatter(&form.raw_text) {
-        Ok((_, body)) => {
-            let html = match ws.as_ref() {
-                Some(w) => render_markdown_in_workspace(&body, w, &thread),
-                None => render_markdown_with_math(&body),
-            };
-            Html(format!(r#"<div class="prose">{html}</div>"#)).into_response()
-        }
-        Err(e) => Html(format!(
-            r#"<div class="alert error">Frontmatter parse error: {}</div>"#,
-            escape_html(&e.to_string())
-        ))
-        .into_response(),
-    }
-}
-
-pub async fn preview_md_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxPath(thread): AxPath<String>,
-    Form(form): Form<PreviewForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
-    }
-    let html = match Workspace::load(&state.root) {
-        Ok(w) => render_markdown_in_workspace(&form.raw_text, &w, &thread),
-        Err(_) => render_markdown_with_math(&form.raw_text),
-    };
-    Html(html).into_response()
-}
-
-pub async fn preview_excerpt_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxPath(thread): AxPath<String>,
-    Form(form): Form<PreviewForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
-    }
-    let ws = Workspace::load(&state.root).ok();
-    match crate::library::split_excerpt_frontmatter(&form.raw_text) {
-        Ok((_, body)) => {
-            let html = match ws.as_ref() {
-                Some(w) => render_markdown_in_workspace(&body, w, &thread),
-                None => render_markdown_with_math(&body),
-            };
-            Html(html).into_response()
-        }
-        Err(e) => Html(format!(
-            r#"<div class="alert error">Frontmatter parse error: {}</div>"#,
-            escape_html(&e.to_string())
-        ))
-        .into_response(),
-    }
-}
+pub use super::workbench_jobs::{
+    preview_claim_handler, preview_excerpt_handler, preview_md_handler,
+};
 
 #[derive(Deserialize)]
 pub struct UpdateLinkForm {
@@ -1111,7 +1078,7 @@ pub async fn update_claim_links_handler(
     };
     let add = form.op != "remove";
     match update_claim_link(&state.root, &thread, &claim, field, value, add) {
-        Ok(_) => Redirect::to(&format!("/t/{thread}/c/{claim}")).into_response(),
+        Ok(_) => wb_redirect(&state, &headers, &format!("/t/{thread}/c/{claim}")),
         Err(e) => form_error_response(
             &headers,
             &format!("/t/{thread}/c/{claim}"),

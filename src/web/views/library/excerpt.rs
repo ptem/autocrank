@@ -33,7 +33,7 @@ fn render_library_excerpt_meta_strip(
                     });
             if cites_direct || audits_direct {
                 let chip = format!(
-                    r#"<a class="chip-hairline" href="{href}" title="{title}">{t}/{c}</a>"#,
+                    r#"<a class="chip-hairline" href="{href}" data-card-modal="{t}/{c}" title="{title} (click to inspect card; Ctrl/middle-click opens Workbench)">{t}/{c}</a>"#,
                     href = escape_html(&crate::web::urls::card_url(t_slug, c_id)),
                     t = escape_html(t_slug),
                     c = escape_html(c_id),
@@ -319,7 +319,7 @@ pub(super) fn render_library_excerpt_partial(
   </div>
   <textarea name="raw_text" class="code-ed" style="min-height:240px" spellcheck="false"
     hx-post="/t/{tslug}/api/preview-excerpt"
-    hx-trigger="keyup changed delay:250ms"
+    hx-trigger="input changed delay:250ms"
     hx-target="#ex-preview"
     hx-swap="innerHTML">{raw}</textarea>
   <div class="col-bar" style="border-top:1px solid var(--border)">
@@ -420,6 +420,19 @@ pub(super) fn render_library_excerpt_partial(
         tone = ex_glyph.tone,
         title = escape_html(&ex_doc.frontmatter.title),
     );
+    let transcript_html = if show_pdf_iframe {
+        src.and_then(|s| {
+            super::rail::render_transcript_pane(
+                ws,
+                active_thread,
+                sid,
+                s,
+                Some(&ex_doc.frontmatter),
+            )
+        })
+    } else {
+        None
+    };
     LibraryPartial {
         title: format!("{} — Library — autocrank", ex_doc.frontmatter.title),
         mode: "excerpt",
@@ -436,6 +449,7 @@ pub(super) fn render_library_excerpt_partial(
         pdf_tab_url,
         pdf_bar_title,
         pdf_empty_html,
+        transcript_html,
     }
 }
 
@@ -563,6 +577,11 @@ pub(super) fn render_library_source_partial(
         cit = escape_html(&src.citation),
         note = escape_html(&src.ref_note),
     );
+    let transcript_html = if show_pdf_iframe {
+        super::rail::render_transcript_pane(ws, active_thread, sid, src, None)
+    } else {
+        None
+    };
     LibraryPartial {
         title: format!("{} — Library — autocrank", src.citation),
         mode: "source",
@@ -577,7 +596,12 @@ pub(super) fn render_library_source_partial(
         pdf_page: None,
         pdf_iframe_url,
         pdf_tab_url,
-        pdf_bar_title: String::new(),
+        pdf_bar_title: if show_pdf_iframe {
+            "Original PDF".to_string()
+        } else {
+            String::new()
+        },
         pdf_empty_html,
+        transcript_html,
     }
 }

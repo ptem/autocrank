@@ -43,8 +43,8 @@ pub(crate) struct ManuscriptSlotAuditRecordArgs {
     /// Explicit verdict (fidelity: EQUIVALENT|STRONGER|WEAKENED|DIFFERENT|ABSTAIN; proof: PASS|GAP|FAIL|ABSTAIN)
     #[arg(long)]
     pub verdict: Option<String>,
-    /// Read raw fenced referee output from stdin (`autocrank-fidelity` or `autocrank-slot-proof`)
-    #[arg(long)]
+    /// Read raw fenced referee output from stdin (`autocrank-fidelity` or `autocrank-slot-proof`; piped stdin is also auto-read when `--verdict` is omitted)
+    #[arg(long, conflicts_with = "verdict")]
     pub stdin: bool,
     /// Optional concise summary override
     #[arg(long)]
@@ -53,8 +53,8 @@ pub(crate) struct ManuscriptSlotAuditRecordArgs {
     #[arg(long)]
     pub notes: Option<String>,
     /// Reviewer/driver label recorded in the receipt (default: `subagent`)
-    #[arg(long, default_value = "subagent")]
-    pub driver: String,
+    #[arg(long, default_value = "subagent", visible_alias = "driver")]
+    pub reviewer: String,
     /// Optional model identifier recorded in the receipt
     #[arg(long)]
     pub model: Option<String>,
@@ -249,8 +249,10 @@ pub(crate) async fn run_manuscript_audit_proof_command(
     Ok(())
 }
 
-fn read_opt_stdin(enabled: bool) -> Result<Option<String>> {
-    if !enabled {
+fn read_opt_stdin(explicit_stdin: bool, has_verdict: bool) -> Result<Option<String>> {
+    use std::io::IsTerminal;
+    let should_read = explicit_stdin || (!has_verdict && !std::io::stdin().is_terminal());
+    if !should_read {
         return Ok(None);
     }
     let mut buf = String::new();
@@ -268,7 +270,7 @@ pub(crate) fn run_manuscript_record_fidelity_command(
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
     let insp = inspect_manuscript(&ws, &ws_eval, &args.slug)?;
-    let raw_stdin = read_opt_stdin(args.stdin)?;
+    let raw_stdin = read_opt_stdin(args.stdin, args.verdict.is_some())?;
     let (slot_id, rec) = record_slot_fidelity(
         &ws,
         &ws_eval,
@@ -279,7 +281,7 @@ pub(crate) fn run_manuscript_record_fidelity_command(
             raw_output: raw_stdin.as_deref(),
             summary: args.summary.as_deref(),
             notes: args.notes.as_deref(),
-            driver: &args.driver,
+            driver: &args.reviewer,
             model: args.model.as_deref(),
             effort: args.effort.as_deref(),
         },
@@ -301,7 +303,7 @@ pub(crate) fn run_manuscript_record_proof_command(
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
     let insp = inspect_manuscript(&ws, &ws_eval, &args.slug)?;
-    let raw_stdin = read_opt_stdin(args.stdin)?;
+    let raw_stdin = read_opt_stdin(args.stdin, args.verdict.is_some())?;
     let (slot_id, rec) = record_slot_proof_audit(
         &ws,
         &ws_eval,
@@ -312,7 +314,7 @@ pub(crate) fn run_manuscript_record_proof_command(
             raw_output: raw_stdin.as_deref(),
             summary: args.summary.as_deref(),
             notes: args.notes.as_deref(),
-            driver: &args.driver,
+            driver: &args.reviewer,
             model: args.model.as_deref(),
             effort: args.effort.as_deref(),
         },

@@ -112,23 +112,6 @@ pub enum PromptRole {
     Fidelity,
 }
 
-impl PromptRole {
-    pub fn from_str(s: &str) -> Result<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "context" => Ok(Self::Context),
-            "scout" => Ok(Self::Scout),
-            "falsify" => Ok(Self::Falsify),
-            "develop" => Ok(Self::Develop),
-            "fix" | "fixer" => Ok(Self::Fix),
-            "referee" => Ok(Self::Referee),
-            "fidelity" => Ok(Self::Fidelity),
-            _ => bail!(
-                "unknown role `{s}` (expected context | scout | falsify | develop | fix | referee | fidelity)"
-            ),
-        }
-    }
-}
-
 pub(super) fn fence_lang_for_path(path: &str) -> &'static str {
     match Path::new(path)
         .extension()

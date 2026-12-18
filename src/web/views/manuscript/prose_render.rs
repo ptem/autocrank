@@ -1,0 +1,860 @@
+use crate::bibtex::extract_bibtex_cite_keys;
+use crate::manuscript::{CardRenderMode, ManuscriptInspection};
+use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::web::state::AccessMode;
+use crate::workspace::Workspace;
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+pub(crate) struct CanvasCardTarget {
+    pub env_label: String,
+    pub display_num: String,
+    pub slot_id: Option<String>,
+    pub card_ref: String,
+    pub title: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct CanvasCiteTarget {
+    pub source_id: String,
+    pub cite_key: String,
+    pub title: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct CanvasExcerptTarget {
+    pub source_id: String,
+    pub excerpt_slug: String,
+    pub short_label: String,
+    pub title: String,
+}
+
+/// Manuscript-scoped cross-reference map used by the Paper canvas renderer to turn `\ref{...}`,
+/// `\cite[...]{...}`, and known card/excerpt slugs inside `\texttt{...}` into readable, clickable
+/// references without altering underlying LaTeX source.
+#[derive(Default)]
+pub(crate) struct CanvasRefMap {
+    pub by_label: BTreeMap<String, CanvasCardTarget>,
+    pub by_card_key: BTreeMap<String, CanvasCardTarget>,
+    pub by_cite: BTreeMap<String, CanvasCiteTarget>,
+    pub by_excerpt: BTreeMap<String, CanvasExcerptTarget>,
+    pub is_static_export: bool,
+}
+
+impl CanvasRefMap {
+    pub(crate) fn build(ws: &Workspace, insp: &ManuscriptInspection, mode: AccessMode) -> Self {
+        let mut map = Self {
+            is_static_export: mode.is_static_export(),
+            ..Self::default()
+        };
+
+        let mut slug_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for td in ws.threads.values() {
+            for cid in td.claims.keys() {
+                *slug_counts.entry(cid.as_str()).or_insert(0) += 1;
+            }
+        }
+
+        // Register all workspace cards first (unplaced fallback), then overlay placed slots with numbers.
+        for (th, td) in &ws.threads {
+            for (cid, doc) in &td.claims {
+                let card_ref = format!("{th}/{cid}");
+                let tgt = CanvasCardTarget {
+                    env_label: String::new(),
+                    display_num: String::new(),
+                    slot_id: None,
+                    card_ref: card_ref.clone(),
+                    title: doc.frontmatter.title.clone(),
+                };
+                map.by_card_key.insert(card_ref, tgt.clone());
+                if slug_counts.get(cid.as_str()).copied().unwrap_or(0) == 1 {
+                    map.by_card_key.insert(cid.clone(), tgt);
+                }
+            }
+        }
+
+        // Placed statement-bearing slots take priority with live display numbers and jump targets.
+        let mut placed_slug_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for s in insp.slots.values() {
+            if s.mode == CardRenderMode::Proof {
+                continue;
+            }
+            if let Some((_, cid)) = s.card_ref.split_once('/') {
+                *placed_slug_counts.entry(cid).or_insert(0) += 1;
+            }
+        }
+        for (sid, s) in &insp.slots {
+            if s.mode == CardRenderMode::Proof {
+                continue;
+            }
+            let tgt = CanvasCardTarget {
+                env_label: s.env_label.clone(),
+                display_num: s.display_number.clone(),
+                slot_id: Some(sid.clone()),
+                card_ref: s.card_ref.clone(),
+                title: s.effective_title.clone(),
+            };
+            if !s.label_key.is_empty() {
+                map.by_label.insert(s.label_key.clone(), tgt.clone());
+            }
+            map.by_card_key.insert(s.card_ref.clone(), tgt.clone());
+            if let Some((_, cid)) = s.card_ref.split_once('/')
+                && placed_slug_counts.get(cid).copied().unwrap_or(0) == 1
+            {
+                map.by_card_key.insert(cid.to_string(), tgt);
+            }
+        }
+
+        // Library sources (by both BibTeX cite key and source ID) and excerpts (`source#slug`).
+        for (sid, src) in &ws.library.index.sources {
+            let cite_key = src
+                .bibtex
+                .as_deref()
+                .and_then(|b| extract_bibtex_cite_keys(b).into_iter().next())
+                .unwrap_or_else(|| sid.clone());
+            let entry = CanvasCiteTarget {
+                source_id: sid.clone(),
+                cite_key: cite_key.clone(),
+                title: src.citation.clone(),
+            };
+            map.by_cite.insert(sid.clone(), entry.clone());
+            map.by_cite.insert(cite_key, entry);
+        }
+        for (sid, ex_map) in &ws.library.excerpts {
+            for (ex_slug, ex_doc) in ex_map {
+                let loc = ex_doc.frontmatter.locator.as_deref().unwrap_or("").trim();
+                let short_label = if !loc.is_empty() {
+                    format!("{sid}, {loc}")
+                } else {
+                    let t = ex_doc.frontmatter.title.trim();
+                    if !t.is_empty() && t.chars().count() <= 36 {
+                        format!("{sid}, {t}")
+                    } else {
+                        format!("{sid}#{ex_slug}")
+                    }
+                };
+                map.by_excerpt.insert(
+                    format!("{sid}#{ex_slug}"),
+                    CanvasExcerptTarget {
+                        source_id: sid.clone(),
+                        excerpt_slug: ex_slug.clone(),
+                        short_label,
+                        title: ex_doc.frontmatter.title.clone(),
+                    },
+                );
+            }
+        }
+
+        map
+    }
+}
+
+/// Convert lightweight LaTeX prose markup outside math spans (`\textbf{}`, `\emph{}`, `\textit{}`,
+/// `\texttt{}`, `\cite[...]{}`, `\ref{}`, `\eqref{}`, nested `enumerate`/`itemize` lists, and `~`)
+/// into clean Markdown before running `render_markdown_with_math`.
+pub(crate) fn render_tex_prose_preview(input: &str) -> String {
+    render_tex_prose_preview_with_refs(input, None)
+}
+
+pub(crate) fn render_tex_prose_preview_with_refs(
+    input: &str,
+    refs: Option<&CanvasRefMap>,
+) -> String {
+    let mut ref_slots: Vec<String> = Vec::new();
+    let sentinel = unique_ref_sentinel(input);
+    let converted = tex_prose_to_markdown(input, refs, &sentinel, &mut ref_slots);
+    let html = render_markdown_with_math(&converted);
+    if ref_slots.is_empty() {
+        return html;
+    }
+    restore_ref_slots(&html, &sentinel, &ref_slots)
+}
+
+fn unique_ref_sentinel(input: &str) -> String {
+    let mut s = "ACMSREFTOK".to_string();
+    while input.contains(&s) {
+        s.push('X');
+    }
+    s
+}
+
+fn restore_ref_slots(html: &str, sentinel: &str, slots: &[String]) -> String {
+    if !html.contains(sentinel) {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + slots.len() * 32);
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find(sentinel) {
+        let start = pos + rel;
+        out.push_str(&html[pos..start]);
+        let after = start + sentinel.len();
+        if let Some(end_rel) = html[after..].find('Z')
+            && let Ok(idx) = html[after..after + end_rel].parse::<usize>()
+            && let Some(snip) = slots.get(idx)
+        {
+            out.push_str(snip);
+            pos = after + end_rel + 1;
+            continue;
+        }
+        out.push_str(sentinel);
+        pos = after;
+    }
+    out.push_str(&html[pos..]);
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    Itemize,
+    Enumerate,
+}
+
+/// Find the byte index of the `}` matching the `{` immediately before `after_open`, tracking
+/// nested `{...}` and escaped `\{`/`\}` safely.
+fn find_balanced_brace_end(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Skip an optional `[...]` argument (e.g. `\begin{enumerate}[(a)]`, `\item[(i)]`, `\cite[Thm. 1]{k}`).
+fn strip_optional_bracket_arg(s: &str) -> (Option<&str>, &str) {
+    let trimmed = s.trim_start_matches([' ', '\t']);
+    let Some(after_open) = trimmed.strip_prefix('[') else {
+        return (None, s);
+    };
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return (Some(&after_open[..i]), &after_open[i + 1..]);
+            }
+        }
+        i += 1;
+    }
+    (None, s)
+}
+
+fn ends_with_env_word(out: &str, env_label: &str) -> bool {
+    let trimmed = out.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{00A0}');
+    let word = trimmed
+        .rsplit(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    if word.is_empty() {
+        return false;
+    }
+    if word.eq_ignore_ascii_case(env_label) {
+        return true;
+    }
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "theorem"
+            | "theorems"
+            | "thm"
+            | "lemma"
+            | "lemmas"
+            | "lem"
+            | "proposition"
+            | "propositions"
+            | "prop"
+            | "corollary"
+            | "corollaries"
+            | "cor"
+            | "definition"
+            | "definitions"
+            | "def"
+            | "example"
+            | "remark"
+            | "conjecture"
+            | "section"
+            | "appendix"
+    )
+}
+
+fn push_ref_slot(out: &mut String, sentinel: &str, slots: &mut Vec<String>, html: String) {
+    let idx = slots.len();
+    slots.push(html);
+    out.push_str(&format!("{sentinel}{idx}Z"));
+}
+
+fn render_placed_card_ref_html(tgt: &CanvasCardTarget, include_env: bool, paren: bool) -> String {
+    let label = if include_env && !tgt.env_label.is_empty() {
+        format!("{} {}", tgt.env_label, tgt.display_num)
+    } else {
+        tgt.display_num.clone()
+    };
+    let disp = if paren { format!("({label})") } else { label };
+    let tip = format!(
+        "Jump to {} {}: {}",
+        tgt.env_label, tgt.display_num, tgt.title
+    );
+    let sid = tgt.slot_id.as_deref().unwrap_or("");
+    format!(
+        r#"<button type="button" class="ms-inline-ref" data-ms-jump-slot="{}" title="{}">{}</button>"#,
+        escape_html(sid),
+        escape_html(&tip),
+        escape_html(&disp),
+    )
+}
+
+fn render_unplaced_card_ref_html(tgt: &CanvasCardTarget, is_static: bool) -> String {
+    let disp = if !tgt.title.trim().is_empty() && tgt.title.chars().count() <= 44 {
+        tgt.title.as_str()
+    } else {
+        tgt.card_ref.split('/').next_back().unwrap_or(&tgt.card_ref)
+    };
+    let tip = format!("Unplaced card {}: {}", tgt.card_ref, tgt.title);
+    if !is_static && let Some((th, cid)) = tgt.card_ref.split_once('/') {
+        let th_e = escape_html(th);
+        let cid_e = escape_html(cid);
+        return format!(
+            r#"<a class="ms-inline-ref is-unplaced" href="/t/{th_e}/c/{cid_e}" data-card-modal="{th_e}/{cid_e}" title="{}">{}</a>"#,
+            escape_html(&tip),
+            escape_html(disp),
+        );
+    }
+    format!(
+        r#"<span class="ms-inline-ref is-unplaced" title="{}">{}</span>"#,
+        escape_html(&tip),
+        escape_html(disp),
+    )
+}
+
+fn render_cite_html(refs: &CanvasRefMap, keys_raw: &str, opt_note: Option<&str>) -> String {
+    let keys: Vec<&str> = keys_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return String::new();
+    }
+    let note_suffix = opt_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(", {s}"))
+        .unwrap_or_default();
+    if keys.len() == 1
+        && let Some(ct) = refs.by_cite.get(keys[0])
+    {
+        let text = format!("[{}{note_suffix}]", ct.cite_key);
+        let tip = if ct.title.is_empty() {
+            ct.source_id.clone()
+        } else {
+            format!("{} — {}", ct.source_id, ct.title)
+        };
+        if refs.is_static_export {
+            return format!(
+                r#"<span class="ms-inline-cite" title="{}">{}</span>"#,
+                escape_html(&tip),
+                escape_html(&text),
+            );
+        }
+        let href = crate::web::urls::library_source_url(&ct.source_id, None);
+        return format!(
+            r#"<a class="ms-inline-cite" href="{}" title="{}">{}</a>"#,
+            escape_html(&href),
+            escape_html(&tip),
+            escape_html(&text),
+        );
+    }
+    let joined = format!("[{}{note_suffix}]", keys.join(", "));
+    format!(
+        r#"<span class="ms-inline-cite">{}</span>"#,
+        escape_html(&joined)
+    )
+}
+
+fn render_excerpt_ref_html(ex: &CanvasExcerptTarget, is_static: bool) -> String {
+    let text = format!("[{}]", ex.short_label);
+    let tip = format!("{}#{} — {}", ex.source_id, ex.excerpt_slug, ex.title);
+    if is_static {
+        return format!(
+            r#"<span class="ms-inline-cite" title="{}">{}</span>"#,
+            escape_html(&tip),
+            escape_html(&text),
+        );
+    }
+    let href = crate::web::urls::library_excerpt_url(&ex.source_id, &ex.excerpt_slug, None);
+    format!(
+        r#"<a class="ms-inline-cite" href="{}" title="{}">{}</a>"#,
+        escape_html(&href),
+        escape_html(&tip),
+        escape_html(&text),
+    )
+}
+
+fn cont_indent_cols(stack: &[(ListKind, usize, usize)]) -> usize {
+    stack.iter().map(|(_, _, w)| *w).sum()
+}
+
+fn item_indent_cols(stack: &[(ListKind, usize, usize)]) -> usize {
+    stack
+        .iter()
+        .take(stack.len().saturating_sub(1))
+        .map(|(_, _, w)| *w)
+        .sum()
+}
+
+fn next_line_is_list_control(s: &str) -> bool {
+    let t = s.trim_start_matches([' ', '\t']);
+    t.starts_with("\\item")
+        || t.starts_with("\\begin{enumerate}")
+        || t.starts_with("\\begin{itemize}")
+        || t.starts_with("\\end{enumerate}")
+        || t.starts_with("\\end{itemize}")
+}
+
+fn tex_prose_to_markdown(
+    input: &str,
+    refs: Option<&CanvasRefMap>,
+    sentinel: &str,
+    ref_slots: &mut Vec<String>,
+) -> String {
+    let mut list_stack: Vec<(ListKind, usize, usize)> = Vec::new();
+    tex_prose_to_markdown_inner(input, &mut list_stack, refs, sentinel, ref_slots)
+}
+
+fn try_consume_inline_cmd(
+    rest: &str,
+    out: &mut String,
+    refs: Option<&CanvasRefMap>,
+    sentinel: &str,
+    ref_slots: &mut Vec<String>,
+) -> Option<usize> {
+    // 3. `\cite[opt]{keys}` (with optional bracket note).
+    if let Some(after_cite) = rest.strip_prefix("\\cite")
+        && after_cite
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'{' || b == b'[')
+    {
+        let (opt_note, rem) = strip_optional_bracket_arg(after_cite);
+        if let Some(after_brace) = rem.strip_prefix('{')
+            && let Some(end_brace) = find_balanced_brace_end(after_brace)
+        {
+            let inner = &after_brace[..end_brace];
+            let consumed = rest.len() - (after_brace.len() - end_brace - 1);
+            if let Some(rmap) = refs {
+                let html = render_cite_html(rmap, inner, opt_note);
+                push_ref_slot(out, sentinel, ref_slots, html);
+            } else {
+                let note_s = opt_note
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(", {s}"))
+                    .unwrap_or_default();
+                out.push_str(&format!("`[{inner}{note_s}]`"));
+            }
+            return Some(consumed);
+        }
+    }
+
+    // 4. Cross-references: `\ref{}`, `\eqref{}`, `\autoref{}`, `\cref{}`, `\Cref{}`.
+    for (cmd, force_env, paren) in [
+        ("\\ref{", false, false),
+        ("\\eqref{", false, true),
+        ("\\autoref{", true, false),
+        ("\\cref{", true, false),
+        ("\\Cref{", true, false),
+    ] {
+        if let Some(after) = rest.strip_prefix(cmd)
+            && let Some(end_brace) = find_balanced_brace_end(after)
+        {
+            let key = after[..end_brace].trim();
+            if let Some(rmap) = refs
+                && let Some(tgt) = rmap.by_label.get(key)
+                && tgt.slot_id.is_some()
+            {
+                let include_env = force_env || !ends_with_env_word(out, &tgt.env_label);
+                let html = render_placed_card_ref_html(tgt, include_env, paren);
+                push_ref_slot(out, sentinel, ref_slots, html);
+            } else if paren {
+                out.push_str(&format!("`({key})`"));
+            } else {
+                out.push_str(&format!("`{key}`"));
+            }
+            return Some(cmd.len() + end_brace + 1);
+        }
+    }
+
+    // 5. Inline formatting (`\texttt` with smart slug resolution, plus `\textbf`, `\emph`, `\textit`).
+    if let Some(after) = rest.strip_prefix("\\texttt{")
+        && let Some(end_brace) = find_balanced_brace_end(after)
+    {
+        let clean = after[..end_brace]
+            .replace("\\_", "_")
+            .replace("\\%", "%")
+            .replace("\\#", "#")
+            .replace("\\&", "&");
+        let trimmed = clean.trim();
+        let resolved_html = refs.and_then(|rmap| {
+            if let Some(ex) = rmap.by_excerpt.get(trimmed) {
+                Some(render_excerpt_ref_html(ex, rmap.is_static_export))
+            } else {
+                rmap.by_card_key.get(trimmed).map(|tgt| {
+                    if tgt.slot_id.is_some() {
+                        let include_env = !ends_with_env_word(out, &tgt.env_label);
+                        render_placed_card_ref_html(tgt, include_env, false)
+                    } else {
+                        render_unplaced_card_ref_html(tgt, rmap.is_static_export)
+                    }
+                })
+            }
+        });
+        if let Some(html) = resolved_html {
+            push_ref_slot(out, sentinel, ref_slots, html);
+        } else {
+            out.push('`');
+            out.push_str(&clean);
+            out.push('`');
+        }
+        return Some("\\texttt{".len() + end_brace + 1);
+    }
+
+    for (cmd, delim) in [("\\textbf{", "**"), ("\\emph{", "*"), ("\\textit{", "*")] {
+        if let Some(after) = rest.strip_prefix(cmd)
+            && let Some(end_brace) = find_balanced_brace_end(after)
+        {
+            out.push_str(delim);
+            out.push_str(&tex_prose_to_markdown_inner(
+                &after[..end_brace],
+                &mut Vec::new(),
+                refs,
+                sentinel,
+                ref_slots,
+            ));
+            out.push_str(delim);
+            return Some(cmd.len() + end_brace + 1);
+        }
+    }
+    None
+}
+
+fn tex_prose_to_markdown_inner(
+    input: &str,
+    list_stack: &mut Vec<(ListKind, usize, usize)>,
+    refs: Option<&CanvasRefMap>,
+    sentinel: &str,
+    ref_slots: &mut Vec<String>,
+) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 48);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // 0. Keep continuation paragraphs and display math indented inside active list items
+        //    so CommonMark never prematurely closes an outer `<ol>` after nested bullets/math.
+        if bytes[i] == b'\n' && !list_stack.is_empty() {
+            out.push('\n');
+            i += 1;
+            let mut j = i;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] != b'\n' && !next_line_is_list_control(&input[j..]) {
+                let pad = cont_indent_cols(list_stack);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                i = j;
+            }
+            continue;
+        }
+
+        // 1. Pass display and inline math spans through verbatim.
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'$' && bytes[i + 1] == b'$') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'$' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && (bytes[i + 1] == b'(' || bytes[i + 1] == b'[')
+        {
+            let close = if bytes[i + 1] == b'(' { b')' } else { b']' };
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'\\' && bytes[i + 1] == close {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+
+        let rest = &input[i..];
+
+        // 2. LaTeX list environments (`enumerate`, `itemize`) and `\item`.
+        if bytes[i] == b'\\' {
+            if let Some(after) = rest
+                .strip_prefix("\\begin{enumerate}")
+                .or_else(|| rest.strip_prefix("\\begin{itemize}"))
+            {
+                let kind = if rest.starts_with("\\begin{enumerate}") {
+                    ListKind::Enumerate
+                } else {
+                    ListKind::Itemize
+                };
+                let (_, rem) = strip_optional_bracket_arg(after);
+                let consumed = rest.len() - rem.len();
+                let init_w = match kind {
+                    ListKind::Enumerate => 3,
+                    ListKind::Itemize => 2,
+                };
+                list_stack.push((kind, 0, init_w));
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                if list_stack.len() == 1 && !out.ends_with("\n\n") && !out.is_empty() {
+                    out.push('\n');
+                }
+                i += consumed;
+                continue;
+            }
+            if let Some(after) = rest
+                .strip_prefix("\\end{enumerate}")
+                .or_else(|| rest.strip_prefix("\\end{itemize}"))
+            {
+                let consumed = rest.len() - after.len();
+                list_stack.pop();
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                if list_stack.is_empty() {
+                    out.push('\n');
+                }
+                i += consumed;
+                continue;
+            }
+            if let Some(after_item) = rest.strip_prefix("\\item")
+                && after_item
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphabetic())
+            {
+                let (opt_lbl, rem) = strip_optional_bracket_arg(after_item);
+                let rem = rem.trim_start_matches([' ', '\t']);
+                let consumed = rest.len() - rem.len();
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                let pad = item_indent_cols(list_stack);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                if let Some((kind, counter, width)) = list_stack.last_mut() {
+                    *counter += 1;
+                    match kind {
+                        ListKind::Enumerate => {
+                            let m = format!("{counter}. ");
+                            *width = m.len();
+                            out.push_str(&m);
+                        }
+                        ListKind::Itemize => {
+                            *width = 2;
+                            out.push_str("- ");
+                        }
+                    }
+                } else {
+                    out.push_str("- ");
+                }
+                if let Some(lbl) = opt_lbl
+                    && !lbl.trim().is_empty()
+                {
+                    out.push_str("**");
+                    out.push_str(&tex_prose_to_markdown_inner(
+                        lbl.trim(),
+                        &mut Vec::new(),
+                        refs,
+                        sentinel,
+                        ref_slots,
+                    ));
+                    out.push_str("** ");
+                }
+                i += consumed;
+                continue;
+            }
+
+            if let Some(consumed) =
+                try_consume_inline_cmd(rest, &mut out, refs, sentinel, ref_slots)
+            {
+                i += consumed;
+                continue;
+            }
+
+            // 6. Common LaTeX text escapes outside math.
+            let mut unescaped = false;
+            for (esc, plain) in [
+                ("\\textasciicircum{}", "^"),
+                ("\\_", "_"),
+                ("\\&", "&"),
+                ("\\%", "%"),
+                ("\\#", "#"),
+            ] {
+                if rest.starts_with(esc) {
+                    out.push_str(plain);
+                    i += esc.len();
+                    unescaped = true;
+                    break;
+                }
+            }
+            if unescaped {
+                continue;
+            }
+        } else if bytes[i] == b'{' {
+            if rest.starts_with("{[}") {
+                out.push('[');
+                i += 3;
+                continue;
+            }
+            if rest.starts_with("{]}") {
+                out.push(']');
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'~' {
+            out.push('\u{00A0}');
+            i += 1;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_nested_tex_lists_and_textbf_containing_inline_math() {
+        let tex = "Intro $x_1$.\n\\begin{enumerate}\n\\item \\textbf{(Well-defined $2$-abacus involution)} For $\\lambda \\in \\mathcal{P}$:\n\\begin{itemize}\n\\item preserves $|\\lambda|$;\\item swaps $2$-hooks.\n\\end{itemize}\n\\item[(ii)] Second property.\n\\end{enumerate}";
+        let html = render_tex_prose_preview(tex);
+        assert!(!html.contains("\\begin{enumerate}"));
+        assert!(!html.contains("\\begin{itemize}"));
+        assert!(!html.contains("\\item"));
+        assert!(!html.contains("\\textbf{"));
+        assert!(html.contains("<ol>"));
+        assert!(html.contains("<ul>"));
+        assert!(html.contains("<strong>(Well-defined $2$-abacus involution)</strong>"));
+        assert!(html.contains("<strong>(ii)</strong> Second property."));
+    }
+
+    #[test]
+    fn multi_paragraph_nested_enumerate_keeps_single_ordered_list() {
+        let tex = "\\begin{enumerate}\n\\item \\textbf{(Part 1)} Suppose:\n\\begin{itemize}\n\\item $\\Delta(t) \\ge 0$,\n\\item when $n \\ge 1$, $\\Delta(n+1) \\ge 0$,\n\\end{itemize}\nthen there exists an injection\n$$\\coprod_{j=1}^M P_j \\hookrightarrow Q$$\nand hence the bound holds.\n\\item \\textbf{(Part 2)} Second item.\n\\item \\textbf{(Part 3)} Third item.\n\\end{enumerate}";
+        let html = render_tex_prose_preview(tex);
+        assert_eq!(
+            html.matches("<ol>").count(),
+            1,
+            "nested itemize + continuation text + display math must NOT split <ol>: {html}"
+        );
+        assert!(html.contains("<strong>(Part 2)</strong>"));
+        assert!(html.contains("<strong>(Part 3)</strong>"));
+    }
+
+    #[test]
+    fn resolves_refs_cites_and_known_slugs_without_duplicating_env_word() {
+        let mut rmap = CanvasRefMap::default();
+        rmap.by_label.insert(
+            "thm:main".into(),
+            CanvasCardTarget {
+                env_label: "Theorem".into(),
+                display_num: "6.1".into(),
+                slot_id: Some("t1/main:full".into()),
+                card_ref: "t1/main".into(),
+                title: "Main Result".into(),
+            },
+        );
+        rmap.by_cite.insert(
+            "han-2008".into(),
+            CanvasCiteTarget {
+                source_id: "han-2008".into(),
+                cite_key: "han-2008".into(),
+                title: "Hook lengths".into(),
+            },
+        );
+        rmap.by_excerpt.insert(
+            "han-2008#thm-5-12".into(),
+            CanvasExcerptTarget {
+                source_id: "han-2008".into(),
+                excerpt_slug: "thm-5-12".into(),
+                short_label: "han-2008, Theorem 5.12".into(),
+                title: "Bivariate generating function".into(),
+            },
+        );
+        let tex = "By Theorem~\\ref{thm:main}, bare \\ref{thm:main}, \\cite[Thm. 1]{han-2008}, and \\texttt{han-2008\\#thm-5-12}.";
+        let html = render_tex_prose_preview_with_refs(tex, Some(&rmap));
+        assert!(
+            html.contains(">6.1</button>"),
+            "expected non-duplicated number: {html}"
+        );
+        assert!(
+            html.contains(">Theorem 6.1</button>"),
+            "expected full label for bare ref: {html}"
+        );
+        assert!(
+            html.contains("[han-2008, Thm. 1]"),
+            "expected cite with note: {html}"
+        );
+        assert!(
+            html.contains("[han-2008, Theorem 5.12]"),
+            "expected resolved excerpt slug: {html}"
+        );
+    }
+}

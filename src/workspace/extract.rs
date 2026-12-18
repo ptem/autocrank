@@ -3,10 +3,12 @@ use super::{
     serialize_toml_frontmatter, slugify, unique_slug_in, update_claim_link,
     write_new_file_exclusive,
 };
+use crate::library::parse_source_ref;
 use crate::merkle::parse_card_ref;
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,7 @@ pub struct ExtractCardOptions {
 pub struct ExtractCardOutcome {
     pub thread: String,
     pub source_card: String,
+    pub source_kind: String,
     pub new_slug: String,
     pub new_path: String,
     pub kind: String,
@@ -39,7 +42,44 @@ pub struct ExtractCardOutcome {
     pub follow_up_commands: Vec<String>,
 }
 
-fn normalize_dep_refs(thread: &str, new_slug: &str, raw_deps: &[String]) -> Result<Vec<String>> {
+fn card_reaches_target(
+    ws: &Workspace,
+    start_thread: &str,
+    start_card: &str,
+    target_thread: &str,
+    target_card: &str,
+) -> bool {
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    queue.push_back((start_thread.to_string(), start_card.to_string()));
+    while let Some((t, c)) = queue.pop_front() {
+        if !visited.insert((t.clone(), c.clone())) {
+            continue;
+        }
+        if t == target_thread && c == target_card {
+            return true;
+        }
+        let Some(doc) = ws.card(&t, &c) else {
+            continue;
+        };
+        if doc.frontmatter.kind == CardKind::DeadEnd {
+            continue;
+        }
+        for dep in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(&t, dep);
+            queue.push_back((dt.to_string(), dc.to_string()));
+        }
+    }
+    false
+}
+
+fn normalize_dep_refs(
+    ws: &Workspace,
+    thread: &str,
+    source_card: &str,
+    new_slug: &str,
+    raw_deps: &[String],
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in raw_deps {
         let trimmed = raw.trim();
@@ -52,6 +92,19 @@ fn normalize_dep_refs(thread: &str, new_slug: &str, raw_deps: &[String]) -> Resu
         }
         if dt == thread && dc == new_slug {
             bail!("extracted card `{thread}/{new_slug}` cannot depend on itself");
+        }
+        if dt == thread && dc == source_card {
+            bail!(
+                "extracted card `{thread}/{new_slug}` cannot depend on source card `{thread}/{source_card}` (would create a dependency cycle)"
+            );
+        }
+        if ws.card(dt, dc).is_none() {
+            bail!("unknown dependency card `{dt}/{dc}`");
+        }
+        if card_reaches_target(ws, dt, dc, thread, source_card) {
+            bail!(
+                "extracted card `{thread}/{new_slug}` cannot depend on `{dt}/{dc}` because `{dt}/{dc}` transitively depends on `{thread}/{source_card}` (would create a dependency cycle)"
+            );
         }
         let norm = if dt == thread {
             dc.to_string()
@@ -80,6 +133,9 @@ pub fn extract_card(root: &Path, opts: ExtractCardOptions) -> Result<ExtractCard
             "unsupported extracted card kind `{}` (expected `claim` or `definition`)",
             opts.kind.label()
         );
+    }
+    if opts.kind == CardKind::Definition && opts.proof.is_some() {
+        bail!("cannot supply proof text when extracting a `definition` card");
     }
     let title = opts.title.trim();
     if title.is_empty() {
@@ -180,7 +236,16 @@ pub fn extract_card(root: &Path, opts: ExtractCardOptions) -> Result<ExtractCard
     };
     for c in &opts.extra_conventions {
         let trimmed = c.trim();
-        if !trimmed.is_empty() && !conventions.iter().any(|x| x == trimmed) {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if ws.resolve_convention(&opts.thread, trimmed).is_none() {
+            bail!(
+                "unknown convention `{trimmed}` in thread `{}` or workspace root",
+                opts.thread
+            );
+        }
+        if !conventions.iter().any(|x| x == trimmed) {
             conventions.push(trimmed.to_string());
         }
     }
@@ -192,12 +257,28 @@ pub fn extract_card(root: &Path, opts: ExtractCardOptions) -> Result<ExtractCard
     };
     for s in &opts.extra_sources {
         let trimmed = s.trim();
-        if !trimmed.is_empty() && !sources.iter().any(|x| x == trimmed) {
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (src_id, ex_slug) = parse_source_ref(trimmed);
+        if ws.resolve_source(&opts.thread, src_id).is_none() {
+            bail!("unknown source `{src_id}` in `--source {trimmed}`");
+        }
+        if let Some(ex) = ex_slug
+            && !ws
+                .library
+                .excerpts
+                .get(src_id)
+                .is_some_and(|m| m.contains_key(ex))
+        {
+            bail!("unknown excerpt `{src_id}#{ex}` in `--source {trimmed}`");
+        }
+        if !sources.iter().any(|x| x == trimmed) {
             sources.push(trimmed.to_string());
         }
     }
 
-    let deps = normalize_dep_refs(&opts.thread, &new_slug, &opts.deps)?;
+    let deps = normalize_dep_refs(&ws, &opts.thread, &opts.source_card, &new_slug, &opts.deps)?;
     let fm = ClaimFrontmatter {
         title: title.to_string(),
         kind: opts.kind,
@@ -278,6 +359,7 @@ pub fn extract_card(root: &Path, opts: ExtractCardOptions) -> Result<ExtractCard
     Ok(ExtractCardOutcome {
         thread: opts.thread,
         source_card: opts.source_card,
+        source_kind: src_doc.frontmatter.kind.label().to_string(),
         new_slug,
         new_path: rel_path,
         kind: opts.kind.label().to_string(),
@@ -304,8 +386,13 @@ pub fn format_extract_summary(out: &ExtractCardOutcome) -> String {
         lines.push(format!("  sources: {}", out.copied_sources.join(", ")));
     }
     if out.wired_dep_on_source {
+        let prose_lbl = match out.source_kind.as_str() {
+            "definition" => "source definition prose",
+            "example" => "source example prose",
+            _ => "source statement/proof prose",
+        };
         lines.push(format!(
-            "  wired `deps += [\"{}\"]` on `{}/{}` (source statement/proof prose left untouched for manual cleanup)",
+            "  wired `deps += [\"{}\"]` on `{}/{}` ({prose_lbl} left untouched for manual cleanup)",
             out.new_slug, out.thread, out.source_card
         ));
     } else if out.source_was_locked {
@@ -343,7 +430,7 @@ mod tests {
             explicit_slug: None,
             kind,
             statement: Some("Every $x \\in G$ satisfies $x^2 = 1$.".into()),
-            proof: Some("Immediate from the hypothesis.".into()),
+            proof: (kind == CardKind::Claim).then(|| "Immediate from the hypothesis.".into()),
             copy_conventions: true,
             extra_conventions: Vec::new(),
             copy_sources: false,
@@ -487,6 +574,51 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("is settled")
+        );
+    }
+
+    #[test]
+    fn validates_definition_proof_missing_deps_and_transitive_cycles() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "extract-valid", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "base", "Base", CardKind::Claim).unwrap();
+        create_card(root, "t1", "downstream", "Downstream", CardKind::Claim).unwrap();
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "downstream",
+            crate::workspace::CardLinkField::Deps,
+            "base",
+            true,
+        )
+        .unwrap();
+
+        let mut def_with_proof = base_opts("base", "Bad Def", CardKind::Definition);
+        def_with_proof.proof = Some("illegal proof".into());
+        assert!(
+            extract_card(root, def_with_proof)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot supply proof text")
+        );
+
+        let mut missing_dep = base_opts("base", "Missing Dep", CardKind::Claim);
+        missing_dep.deps = vec!["no-such-card".into()];
+        assert!(
+            extract_card(root, missing_dep)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown dependency card")
+        );
+
+        let mut cycle_dep = base_opts("base", "Cycle Dep", CardKind::Claim);
+        cycle_dep.deps = vec!["downstream".into()];
+        assert!(
+            extract_card(root, cycle_dep)
+                .unwrap_err()
+                .to_string()
+                .contains("dependency cycle")
         );
     }
 }

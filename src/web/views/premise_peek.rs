@@ -1,8 +1,18 @@
+use super::shell::thread_katex_macros;
 use super::ui::badge_class;
 use crate::markdown::{escape_html, render_markdown_for_card};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, EpistemicState, ThreadStatus};
+use crate::web::state::json_for_script;
 use crate::workspace::Workspace;
+
+fn render_katex_macros_script(ws: &Workspace, thread: &str) -> String {
+    let macros = thread_katex_macros(ws, thread);
+    format!(
+        r#"<script type="application/json" data-katex-macros="1">{}</script>"#,
+        json_for_script(&macros)
+    )
+}
 
 const LOCK_ICON_10: &str = r#"<svg class="pm-lock-ic" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>"#;
 
@@ -91,8 +101,10 @@ pub fn render_premise_peek_fragment(
     let title_e = escape_html(&doc.frontmatter.title);
     let dot_cls = glyph.tone;
 
+    let macros_script = render_katex_macros_script(ws, thread);
     format!(
-        r#"<div class="{peek_cls}" data-peek-key="{te}/{ce}">
+        r#"<div class="{peek_cls} katex-macro-scope" data-peek-key="{te}/{ce}">
+  {macros_script}
   <div class="wb-premise-peek-head">
     <span class="wb-premise-peek-id">
       <span class="st-dot {dot_cls}"></span>
@@ -174,6 +186,7 @@ pub fn render_cross_thread_premise_item(
         format!(r#"<div class="premise-foot">{unlink_html}</div>"#)
     };
 
+    let macros_script = render_katex_macros_script(ws, dep_t);
     Some(format!(
         r#"<div class="{item_cls}">
   <details class="premise-peek-details">
@@ -181,7 +194,8 @@ pub fn render_cross_thread_premise_item(
       <span class="premise-peek-label">{lock}<span class="rr-tag-prefix">{dt_e}/</span>{ktag}{title}</span>
       <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{lbl}</span>
     </summary>
-    <div class="premise-peek-expand">
+    <div class="premise-peek-expand katex-macro-scope">
+      {macros_script}
       <div class="prose premise-peek-prose">{stmt_html}</div>
       <div class="premise-peek-bar mono">
         <span>{hash} &middot; {note_txt}{kind_hint}</span>

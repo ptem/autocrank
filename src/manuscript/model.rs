@@ -380,16 +380,6 @@ impl CardRenderMode {
             Self::Appendix => "appendix",
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Full => "Full",
-            Self::Statement => "Statement",
-            Self::Proof => "Proof only",
-            Self::Sketch => "Sketch",
-            Self::Appendix => "Appendix",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -553,6 +543,10 @@ pub struct PaperSection {
         skip_serializing_if = "is_default_heading_level"
     )]
     pub level: u8,
+    /// When `true`, renders this section (and its nested headings) inside the paper's `\appendix`
+    /// block with alphabetic numbering (`A`, `A.1`, ...).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub appendix: bool,
     #[serde(default)]
     pub items: Vec<PaperItem>,
     /// Legacy nested subsections (auto-flattened into `level = 2` headings on load).
@@ -808,6 +802,16 @@ pub fn save_paper_manifest(root: &Path, slug: &str, manifest: &PaperManifest) ->
     let toml_text = toml::to_string_pretty(manifest)?;
     atomic_write_bytes(&path, toml_text.as_bytes())?;
     Ok(path)
+}
+
+/// Read a UTF-8 file if present, returning an empty string only when missing (`NotFound`),
+/// while propagating any real I/O or UTF-8 decode error.
+pub fn read_optional_file(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("failed to read `{}`", path.display())),
+    }
 }
 
 pub fn load_prose_stash(root: &Path, slug: &str) -> Result<ProseStashFile> {

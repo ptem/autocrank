@@ -1,5 +1,8 @@
 use super::workbench::{format_web_fidelity_error, parse_web_fidelity_target};
 use crate::drivers::load_drivers;
+use crate::markdown::{
+    escape_html, render_markdown_in_workspace, render_markdown_with_deps, render_markdown_with_math,
+};
 use crate::merkle::evaluate_workspace;
 use crate::model::*;
 use crate::referee::{
@@ -9,18 +12,20 @@ use crate::referee::{
     record_manual_referee_pass_with_subchecks,
 };
 use crate::runners::run_bound_check_with_lock;
-use crate::web::http::{form_error_response, load_ws, require_thread, verify_mutation};
+use crate::web::http::{
+    form_error_response, load_ws, require_thread, verify_mutation, wb_redirect,
+};
 use crate::web::state::{
     ActiveJobInfo, AppState, append_job_line, next_job_id, percent_encode_query,
     register_cancellable_job, register_job, snapshot_active_referee_details,
     snapshot_active_referees, spawn_job_stream_pump, try_claim_active_job,
 };
-use crate::workspace::{Workspace, is_valid_slug};
+use crate::workspace::{Workspace, is_valid_slug, split_frontmatter};
 use axum::{
     Form,
     extract::{Path as AxPath, State},
     http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Response},
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -175,8 +180,11 @@ pub async fn run_referee_handler(
             .to_string();
             return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
         }
-        return Redirect::to(&format!("/t/{thread}/c/{claim}?job={existing_job_id}"))
-            .into_response();
+        return wb_redirect(
+            &state,
+            &headers,
+            &format!("/t/{thread}/c/{claim}?job={existing_job_id}"),
+        );
     }
 
     let job_id = new_job_id;
@@ -194,7 +202,7 @@ pub async fn run_referee_handler(
         ),
     );
 
-    let state_bg = state;
+    let state_bg = Arc::clone(&state);
     let jid_bg = job_id.clone();
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
@@ -378,7 +386,11 @@ pub async fn run_referee_handler(
         .to_string();
         return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
     }
-    Redirect::to(&format!("/t/{thread}/c/{claim}?job={job_id}")).into_response()
+    wb_redirect(
+        &state,
+        &headers,
+        &format!("/t/{thread}/c/{claim}?job={job_id}"),
+    )
 }
 
 #[derive(Deserialize)]
@@ -413,8 +425,11 @@ pub async fn run_fidelity_handler(
             Ok(v) => v,
             Err(msg) => {
                 let encoded = percent_encode_query(&msg);
-                return Redirect::to(&format!("/t/{thread}/c/{claim}?err={encoded}"))
-                    .into_response();
+                return wb_redirect(
+                    &state,
+                    &headers,
+                    &format!("/t/{thread}/c/{claim}?err={encoded}"),
+                );
             }
         };
 
@@ -466,8 +481,11 @@ pub async fn run_fidelity_handler(
         }
     };
     if let Some(existing_job_id) = existing_job {
-        return Redirect::to(&format!("/t/{thread}/c/{claim}?job={existing_job_id}"))
-            .into_response();
+        return wb_redirect(
+            &state,
+            &headers,
+            &format!("/t/{thread}/c/{claim}?job={existing_job_id}"),
+        );
     }
 
     let job_id = new_job_id;
@@ -485,7 +503,7 @@ pub async fn run_fidelity_handler(
         ),
     );
 
-    let state_bg = state;
+    let state_bg = Arc::clone(&state);
     let jid_bg = job_id.clone();
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
@@ -601,7 +619,11 @@ pub async fn run_fidelity_handler(
         }
     });
 
-    Redirect::to(&format!("/t/{thread}/c/{claim}?job={job_id}")).into_response()
+    wb_redirect(
+        &state,
+        &headers,
+        &format!("/t/{thread}/c/{claim}?job={job_id}"),
+    )
 }
 
 #[derive(Deserialize)]
@@ -627,8 +649,11 @@ pub async fn run_check_handler(
     let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
         Ok(g) => g,
         Err(existing_job_id) => {
-            return Redirect::to(&format!("/t/{thread}/c/{claim}?job={existing_job_id}"))
-                .into_response();
+            return wb_redirect(
+                &state,
+                &headers,
+                &format!("/t/{thread}/c/{claim}?job={existing_job_id}"),
+            );
         }
     };
     let job_guard = register_job(&state, job_id.clone());
@@ -641,7 +666,7 @@ pub async fn run_check_handler(
         ),
     );
 
-    let state_bg = state;
+    let state_bg = Arc::clone(&state);
     let jid_bg = job_id.clone();
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
@@ -716,7 +741,11 @@ pub async fn run_check_handler(
         }
     });
 
-    Redirect::to(&format!("/t/{thread}/c/{claim}?job={job_id}")).into_response()
+    wb_redirect(
+        &state,
+        &headers,
+        &format!("/t/{thread}/c/{claim}?job={job_id}"),
+    )
 }
 
 #[derive(Deserialize)]
@@ -798,10 +827,11 @@ pub async fn record_referee_handler(
             e.to_string(),
         )
     })?;
-    Ok(Redirect::to(&format!(
-        "/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded"
+    Ok(wb_redirect(
+        &state,
+        &headers,
+        &format!("/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded"),
     ))
-    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -867,5 +897,82 @@ pub async fn verify_claim_handler(
     } else {
         "Human%20sign-off%20recorded"
     };
-    Ok(Redirect::to(&format!("/t/{thread}/c/{claim}?msg={msg}")).into_response())
+    Ok(wb_redirect(
+        &state,
+        &headers,
+        &format!("/t/{thread}/c/{claim}?msg={msg}"),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct PreviewForm {
+    raw_text: String,
+}
+
+pub async fn preview_claim_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<PreviewForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    let ws = Workspace::load(&state.root).ok();
+    match split_frontmatter(&form.raw_text) {
+        Ok((fm, body)) => {
+            let html = match ws.as_ref() {
+                Some(w) => render_markdown_with_deps(&body, w, &thread, &fm.deps),
+                None => render_markdown_with_math(&body),
+            };
+            Html(format!(r#"<div class="prose">{html}</div>"#)).into_response()
+        }
+        Err(e) => Html(format!(
+            r#"<div class="alert error">Frontmatter parse error: {}</div>"#,
+            escape_html(&e.to_string())
+        ))
+        .into_response(),
+    }
+}
+
+pub async fn preview_md_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<PreviewForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    let html = match Workspace::load(&state.root) {
+        Ok(w) => render_markdown_in_workspace(&form.raw_text, &w, &thread),
+        Err(_) => render_markdown_with_math(&form.raw_text),
+    };
+    Html(html).into_response()
+}
+
+pub async fn preview_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<PreviewForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    let ws = Workspace::load(&state.root).ok();
+    match crate::library::split_excerpt_frontmatter(&form.raw_text) {
+        Ok((_, body)) => {
+            let html = match ws.as_ref() {
+                Some(w) => render_markdown_in_workspace(&body, w, &thread),
+                None => render_markdown_with_math(&body),
+            };
+            Html(html).into_response()
+        }
+        Err(e) => Html(format!(
+            r#"<div class="alert error">Frontmatter parse error: {}</div>"#,
+            escape_html(&e.to_string())
+        ))
+        .into_response(),
+    }
 }

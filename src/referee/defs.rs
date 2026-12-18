@@ -172,7 +172,7 @@ pub(super) struct DefRevisionQuery<'a> {
 
 /// Collect transitive upstream `Definition` cards across both current and historical deps,
 /// loading from `head_oid` (or live `ws` when `head_oid` is `None`) with fallback to `base_oid`.
-pub(super) fn collect_fidelity_def_deps(q: &DefRevisionQuery<'_>) -> Vec<(String, String, String)> {
+pub(super) fn collect_fidelity_def_closure(q: &DefRevisionQuery<'_>) -> TransitiveDefClosure {
     let mut combined_deps: Vec<String> = q.cur_deps.to_vec();
     for d in q.old_deps {
         if !combined_deps.contains(d) {
@@ -180,7 +180,7 @@ pub(super) fn collect_fidelity_def_deps(q: &DefRevisionQuery<'_>) -> Vec<(String
         }
     }
     let mut cache: BTreeMap<(String, String), Option<ClaimDoc>> = BTreeMap::new();
-    let closure = collect_transitive_defs_with_loader(q.thread, q.card, &combined_deps, |t, c| {
+    collect_transitive_defs_with_loader(q.thread, q.card, &combined_deps, |t, c| {
         let key = (t.to_string(), c.to_string());
         if let Some(hit) = cache.get(&key) {
             return hit.clone();
@@ -197,8 +197,7 @@ pub(super) fn collect_fidelity_def_deps(q: &DefRevisionQuery<'_>) -> Vec<(String
         };
         cache.insert(key, parsed.clone());
         parsed
-    });
-    closure.as_fidelity_tuples()
+    })
 }
 
 /// Compute human-readable diffs across all direct and transitively inherited `Definition` deps
@@ -420,6 +419,98 @@ pub(super) fn collect_upstream_convention_lines(
         }
     }
     lines
+}
+
+fn load_conventions_file_at_oid<'a>(
+    root: &Path,
+    oid: &str,
+    rel: &str,
+    cache: &'a mut BTreeMap<(String, String), BTreeMap<String, crate::model::Convention>>,
+) -> &'a BTreeMap<String, crate::model::Convention> {
+    cache
+        .entry((oid.to_string(), rel.to_string()))
+        .or_insert_with(|| {
+            let Some(bytes) = git_show_file_bytes(root, oid, rel) else {
+                return BTreeMap::new();
+            };
+            let Ok(raw) = String::from_utf8(bytes) else {
+                return BTreeMap::new();
+            };
+            match toml::from_str::<crate::model::ConventionsFile>(&raw) {
+                Ok(cf) => cf.symbols,
+                Err(_) => BTreeMap::new(),
+            }
+        })
+}
+
+fn resolve_convention_at_oid(
+    root: &Path,
+    oid: &str,
+    thread: &str,
+    key: &str,
+    cache: &mut BTreeMap<(String, String), BTreeMap<String, crate::model::Convention>>,
+) -> Option<(crate::model::Convention, bool)> {
+    let th_rel = format!("threads/{thread}/conventions.toml");
+    if let Some(cv) = load_conventions_file_at_oid(root, oid, &th_rel, cache).get(key) {
+        return Some((cv.clone(), false));
+    }
+    load_conventions_file_at_oid(root, oid, "conventions.toml", cache)
+        .get(key)
+        .map(|cv| (cv.clone(), true))
+}
+
+/// Collect convention definitions referenced by a transitive `DEF` closure, resolving from
+/// `head_oid` (strictly git-revision isolated when `Some`) or live `ws` with `base_oid` fallback.
+pub(super) fn extend_fidelity_conventions_from_closure(
+    q: &DefRevisionQuery<'_>,
+    closure: &TransitiveDefClosure,
+    seen_ids: &mut BTreeSet<String>,
+    out: &mut Vec<(String, String, String, Option<String>)>,
+) {
+    let mut oid_cache = BTreeMap::new();
+    for def in &closure.all_defs {
+        for ck in &def.conventions {
+            let resolved = match q.head_oid {
+                Some(h) => {
+                    resolve_convention_at_oid(&q.ws.root, h, &def.thread, ck, &mut oid_cache)
+                        .or_else(|| {
+                            resolve_convention_at_oid(
+                                &q.ws.root,
+                                q.base_oid,
+                                &def.thread,
+                                ck,
+                                &mut oid_cache,
+                            )
+                        })
+                }
+                None => {
+                    q.ws.resolve_convention(&def.thread, ck)
+                        .map(|(cv, shared)| (cv.clone(), shared))
+                        .or_else(|| {
+                            resolve_convention_at_oid(
+                                &q.ws.root,
+                                q.base_oid,
+                                &def.thread,
+                                ck,
+                                &mut oid_cache,
+                            )
+                        })
+                }
+            };
+            let Some((cv, is_shared)) = resolved else {
+                continue;
+            };
+            let label = if is_shared || def.thread == q.thread {
+                ck.clone()
+            } else {
+                format!("{}:{ck}", def.thread)
+            };
+            if !seen_ids.insert(label.clone()) {
+                continue;
+            }
+            out.push((label, cv.symbol, cv.definition, cv.source_notation));
+        }
+    }
 }
 
 /// Collect convention definitions referenced by a card's transitive `DEF` closure in the live

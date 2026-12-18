@@ -37,6 +37,38 @@ pub(super) fn resolve_source_transcript_on_disk(
     Some((rel.to_string(), text))
 }
 
+pub(super) fn render_transcript_pane(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    sid: &str,
+    src: &LibrarySource,
+    ex_fm: Option<&ExcerptFrontmatter>,
+) -> Option<String> {
+    let (tr_rel, tr_text) = resolve_source_transcript_on_disk(ws, sid, src)?;
+    let rendered = render_markdown_in_workspace(&tr_text, ws, &active_thread.slug);
+    let ext_link = ex_fm
+        .and_then(|fm| excerpt_canonical_url(src, fm))
+        .or_else(|| {
+            src.canonical_doi_url()
+                .or_else(|| src.safe_web_url().map(str::to_string))
+        })
+        .map(|u| {
+            format!(
+                r#"<a href="{}" target="_blank" rel="noopener">Open external source &#8599;</a>"#,
+                escape_html(&u)
+            )
+        })
+        .unwrap_or_default();
+    Some(format!(
+        r#"<div class="lib-transcript-head">
+  <span>Transcript &middot; <code>library/{rel}</code></span>
+  {ext_link}
+</div>
+<div class="lib-transcript-body prose">{rendered}</div>"#,
+        rel = escape_html(&tr_rel),
+    ))
+}
+
 pub(super) fn render_reference_right_pane(
     ws: &Workspace,
     active_thread: &ThreadData,
@@ -46,29 +78,8 @@ pub(super) fn render_reference_right_pane(
     mode: AccessMode,
 ) -> String {
     let sid_esc = escape_html(sid);
-    if let Some((tr_rel, tr_text)) = resolve_source_transcript_on_disk(ws, sid, src) {
-        let rendered = render_markdown_in_workspace(&tr_text, ws, &active_thread.slug);
-        let ext_link = ex_fm
-            .and_then(|fm| excerpt_canonical_url(src, fm))
-            .or_else(|| {
-                src.canonical_doi_url()
-                    .or_else(|| src.safe_web_url().map(str::to_string))
-            })
-            .map(|u| {
-                format!(
-                    r#"<a href="{}" target="_blank" rel="noopener">Open external source &#8599;</a>"#,
-                    escape_html(&u)
-                )
-            })
-            .unwrap_or_default();
-        return format!(
-            r#"<div class="lib-transcript-head">
-  <span>Transcript &middot; <code>library/{rel}</code></span>
-  {ext_link}
-</div>
-<div class="lib-transcript-body prose">{rendered}</div>"#,
-            rel = escape_html(&tr_rel),
-        );
+    if let Some(html) = render_transcript_pane(ws, active_thread, sid, src, ex_fm) {
+        return html;
     }
 
     let kind_lbl = src.effective_kind().label();

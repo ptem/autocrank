@@ -1921,7 +1921,7 @@ where
             {
                 bail!(
                     "refusing to run `{action}` from an agent shell (`{var}` is set).\n\
-                     This sign-off is human-only: run it yourself in a regular interactive terminal (outside this agent/IDE) or `autocrank serve`."
+                     This action is human-only: run it yourself in a regular interactive terminal (outside this agent/IDE) or `autocrank serve`."
                 );
             }
         }
@@ -1929,7 +1929,7 @@ where
     if !is_tty {
         bail!(
             "refusing to run `{action}` without an interactive terminal (TTY).\n\
-             This sign-off is human-only: run this command interactively yourself or use `autocrank serve`."
+             This action is human-only: run this command interactively yourself or use `autocrank serve`."
         );
     }
     Ok(())

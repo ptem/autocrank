@@ -574,6 +574,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/t/t1/signoff-modal",
         "/t/t1/c/c1/signoff-modal",
         "/t/t1/c/c1/preview-drawer",
+        "/t/t1/c/c1/modal",
         "/library/book-1990/preview-drawer",
         "/library/book-1990/e/theorem-1/preview-drawer",
         "/t/t1/c/c1/diff",
@@ -912,6 +913,7 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
         overlap_paths: Vec::new(),
         last_fetch_unix: None,
         in_merge_conflict: false,
+        paused_pull_only: false,
         conflicts: Vec::new(),
         dirty_paths: Vec::new(),
         skipped_paths: Vec::new(),
@@ -1004,7 +1006,7 @@ async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers
         .collect();
     assert_eq!(
         post_specs.len(),
-        72,
+        74,
         "update sample_post_payload when adding or removing LocalEdit POST routes"
     );
 
@@ -1426,15 +1428,48 @@ async fn hostile_fixture_html_escaping_json_ids_and_iframes_hold() {
         .unwrap();
     assert!(git_init.success());
 
+    // Seed a manuscript containing the hostile card & prose so Proof Loom + JSON graph escaping are checked.
+    {
+        let ws_hostile = Workspace::load(root).unwrap();
+        let eval_hostile = evaluate_workspace(&ws_hostile);
+        crate::manuscript::create_manuscript_with_options(
+            &ws_hostile,
+            &eval_hostile,
+            crate::manuscript::CreateManuscriptOptions {
+                slug: "hostile-paper".into(),
+                title: "Hostile'\"<script>alert(1)</script> Paper".into(),
+                authors: vec!["A'\"<script>".into()],
+                engine: crate::manuscript::ManuscriptEngine::Tex,
+                preset: crate::manuscript::ManuscriptStartPreset::Paper,
+                abstract_text: None,
+                seed: Some(crate::manuscript::SeedTarget::Thread("t1".into())),
+            },
+        )
+        .unwrap();
+        crate::manuscript::update_prose_block_in_file(
+            &ws_hostile,
+            &eval_hostile,
+            "hostile-paper",
+            "prose-intro",
+            "Intro </script><!-- <script>alert(1)</script> [bad](javascript:alert(1))",
+            None,
+        )
+        .unwrap();
+    }
+
     let app = TestApp::local_edit(root);
     let pages = [
         "/t/t1/c/c1",
+        "/t/t1/c/c1/modal",
         "/t/t1/c/c1?job=foo%0Abar",
         "/t/t1/c/c-tex",
+        "/t/t1/c/c-tex/modal",
         "/t/t1/c/c-lean",
+        "/t/t1/c/c-lean/modal",
         "/t/t1/graph",
         "/t/t1/ledger",
         "/t/t1/notes?file=draft.tex",
+        "/manuscript/hostile-paper",
         "/library",
         "/library/p1/e/lemma-1",
         "/settings?t=t1&section=local",

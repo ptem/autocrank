@@ -207,13 +207,13 @@ enum Commands {
     },
     /// Export a self-contained prompt packet for HITL paste or piping into an agent CLI
     #[command(
-        override_usage = "autocrank prompt <ROLE> <THREAD> [CLAIM] [OPTIONS]\n       autocrank prompt --role <ROLE> <THREAD> [CLAIM] [OPTIONS]"
+        override_usage = "autocrank prompt <ROLE> <THREAD> [CLAIM] [OPTIONS]\n       autocrank prompt <ROLE> <THREAD>/<CLAIM> [OPTIONS]\n       autocrank prompt <manuscript-fidelity|manuscript-proof> <MANUSCRIPT> <SLOT>\n       autocrank prompt --role <ROLE> <THREAD> [CLAIM] [OPTIONS]"
     )]
     Prompt {
-        /// Optional role flag alias (equivalent to passing `<ROLE>` positionally): context | scout | falsify | develop | fix | referee | fidelity
+        /// Optional role flag alias (equivalent to passing `<ROLE>` positionally): context | scout | falsify | develop | fix | referee | fidelity | manuscript-fidelity | manuscript-proof
         #[arg(long = "role", value_name = "ROLE")]
         role_flag: Option<String>,
-        /// Positional arguments: `<ROLE> <THREAD> [CLAIM]` (or `<THREAD> [CLAIM]` when `--role` is passed)
+        /// Positional arguments: `<ROLE> <THREAD> [CLAIM]`, `<ROLE> <THREAD>/<CLAIM>`, or `<ROLE> <MANUSCRIPT> <SLOT>` (omit `<ROLE>` when `--role` is passed)
         #[arg(required = true, num_args = 1..=3, value_name = "ARG")]
         args: Vec<String>,
         /// Baseline git revision for `fidelity` role (e.g. HEAD~1 or commit SHA)
@@ -552,6 +552,12 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             ManuscriptAction::New { .. }
             | ManuscriptAction::Seed(_)
             | ManuscriptAction::Meta(_)
+            | ManuscriptAction::AddSection(_)
+            | ManuscriptAction::EditSection(_)
+            | ManuscriptAction::RemoveSection(_)
+            | ManuscriptAction::Place(_)
+            | ManuscriptAction::Move(_)
+            | ManuscriptAction::Remove(_)
             | ManuscriptAction::SetProse(_)
             | ManuscriptAction::SetSlot(_)
             | ManuscriptAction::Sync { .. }

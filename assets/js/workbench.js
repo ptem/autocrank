@@ -268,7 +268,18 @@ function initJobLiveStream() {
               if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
               return;
             }
-            window.location = redirectUrl;
+            var nextUrl = redirectUrl;
+            try {
+              var curParams = new URLSearchParams(window.location.search);
+              var u = new URL(redirectUrl, window.location.origin);
+              var f = curParams.get("filter");
+              if (f && f !== "all" && !u.searchParams.has("filter")) u.searchParams.set("filter", f);
+              if (curParams.has("inactive") && curParams.get("inactive") !== "0" && !u.searchParams.has("inactive")) {
+                u.searchParams.set("inactive", "1");
+              }
+              nextUrl = u.pathname + u.search + u.hash;
+            } catch (_) {}
+            window.location = nextUrl;
           }, 800);
         }
       } else {

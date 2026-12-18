@@ -1,15 +1,17 @@
-use super::editor::render_tex_prose_preview;
+use super::prose_render::{CanvasRefMap, render_tex_prose_preview_with_refs};
 use crate::manuscript::{
-    CardEnvKind, CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptInspection,
-    SlotAuditEval, SlotFidelityState, SlotProofState,
+    CardEnvKind, CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptEngine,
+    ManuscriptInspection, SlotAuditEval, SlotFidelityState, SlotProofState,
 };
 use crate::markdown::escape_html;
-use crate::web::state::AccessMode;
+use crate::web::state::{AccessMode, json_for_script};
 
 /// Render the editable Title / Authors / Abstract header at the top of the Paper canvas.
-/// Keeps the default read surface flat and clean while exposing inline metadata & abstract editing
-/// in `LocalEdit` mode.
-pub(super) fn render_paper_header_block(insp: &ManuscriptInspection, mode: AccessMode) -> String {
+pub(super) fn render_paper_header_block(
+    insp: &ManuscriptInspection,
+    mode: AccessMode,
+    refs: &CanvasRefMap,
+) -> String {
     let ro = mode.is_read_only();
     let title_esc = escape_html(&insp.manifest.title);
     let authors_str = insp.manifest.authors.join(", ");
@@ -31,7 +33,7 @@ pub(super) fn render_paper_header_block(insp: &ManuscriptInspection, mode: Acces
     let edit_meta_btn = if ro {
         String::new()
     } else {
-        r#"<button type="button" class="btn ms-xs ghost ms-hdr-edit-btn" data-ms-open-meta="1">Edit header</button>"#
+        r#"<button type="button" class="btn ms-xs ghost ms-hdr-edit-btn" data-ms-open-meta="1" title="Edit manuscript title, authors, and abstract">Edit header</button>"#
             .to_string()
     };
 
@@ -73,7 +75,7 @@ pub(super) fn render_paper_header_block(insp: &ManuscriptInspection, mode: Acces
         let rendered = if abs_raw.trim().is_empty() {
             r#"<span class="subtle">Click to write abstract...</span>"#.to_string()
         } else {
-            render_tex_prose_preview(abs_raw)
+            render_tex_prose_preview_with_refs(abs_raw, Some(refs))
         };
         let open_attr = if ro {
             String::new()
@@ -87,7 +89,7 @@ pub(super) fn render_paper_header_block(insp: &ManuscriptInspection, mode: Acces
                 r#"<div class="ms-prose-edit-wrap" hidden>
   <textarea class="ms-prose-editor" data-ms-prose-ta="{pid_esc}" rows="4">{}</textarea>
   <div class="ms-prose-edit-bar">
-    <span class="mono"><span data-ms-prose-status="{pid_esc}">synced to {}</span></span>
+    <span class="mono"><span data-ms-prose-status="{pid_esc}" role="status" aria-live="polite">synced to {}</span></span>
     <div class="ms-prose-edit-acts">
       <button type="button" class="btn ms-xs primary" data-ms-prose-done="{pid_esc}">Done</button>
     </div>
@@ -97,9 +99,16 @@ pub(super) fn render_paper_header_block(insp: &ManuscriptInspection, mode: Acces
                 escape_html(insp.manifest.engine.source_filename()),
             )
         };
+        let abs_edit_btn = if ro {
+            String::new()
+        } else {
+            format!(
+                r#"<button type="button" class="ms-txt-act" data-ms-open-prose="{pid_esc}" title="Edit abstract inline">Edit</button>"#
+            )
+        };
         format!(
             r#"<div class="ms-prose-block ms-abstract-block" data-ms-prose-id="{pid_esc}">
-  <div class="ms-abstract-label mono subtle">Abstract</div>
+  <div class="ms-abstract-head"><div class="ms-abstract-label mono subtle">Abstract</div>{abs_edit_btn}</div>
   <div class="ms-prose-rendered"{open_attr}>{rendered}</div>
   {edit_wrap}
 </div>"#
@@ -125,6 +134,7 @@ pub struct SlotEditorFragmentSpec<'a> {
     pub slot_id: &'a str,
     pub mode: CardRenderMode,
     pub env: CardEnvKind,
+    pub engine: ManuscriptEngine,
     pub title: &'a str,
     pub display_title: Option<&'a str>,
     pub backing: &'a [String],
@@ -132,12 +142,16 @@ pub struct SlotEditorFragmentSpec<'a> {
     pub current_body_raw: &'a str,
     pub current_statement_tex: &'a str,
     pub current_proof_tex: &'a str,
+    pub canonical_statement_tex: &'a str,
+    pub canonical_proof_tex: &'a str,
+    pub available_refs: &'a [(String, String)],
     pub source_filename: &'a str,
     pub ckey: &'a str,
     pub idx: usize,
 }
 
-/// Render the inline inner-LaTeX/Typst editor drawer for a single card slab on demand.
+/// Render the `Edit LaTeX` inline drawer for a card beat with auto-growing textareas,
+/// quick `\ref` insert chips, live symbol preservation feedback, and opt-in Split preview.
 pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> String {
     let slot_esc = escape_html(spec.slot_id);
     let ckey_esc = escape_html(spec.ckey);
@@ -170,36 +184,55 @@ pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> Stri
         ""
     };
     let disp_title_val = match spec.display_title {
-        Some("") => String::new(),
+        Some("") | None => String::new(),
         Some(t) => escape_html(t),
-        None => String::new(),
     };
     let disp_title_ph = escape_html(spec.title);
     let backing_val = escape_html(&spec.backing.join(", "));
 
+    let refs_bar = if !spec.available_refs.is_empty() && !spec.raw_wrapper_fallback {
+        let mut chips = String::new();
+        for (lkey, lbl) in spec.available_refs.iter().take(12) {
+            chips.push_str(&format!(
+                r#"<button type="button" class="ms-ref-chip mono" data-ms-ins-ref="{}" title="Insert \ref{{{}}} at cursor">{}</button>"#,
+                escape_html(lkey),
+                escape_html(lkey),
+                escape_html(lbl),
+            ));
+        }
+        format!(
+            r#"<div class="ms-edit-refs-bar"><span class="mono subtle">REFS:</span>{chips}</div>"#
+        )
+    } else {
+        String::new()
+    };
+
     let body_inputs = if spec.raw_wrapper_fallback {
         format!(
-            r#"<div class="small muted">This slot uses a custom outer wrapper in <span class="mono">{src_name}</span>. Edit the raw fenced block below or switch to the TeX tab.</div>
-<label class="small">Raw block body
-  <textarea class="ms-prose-editor mono" data-ms-slot-raw="{slot_esc}" rows="6">{}</textarea>
-</label>"#,
+            r#"<div class="small muted ms-edit-note">This slot uses a custom outer wrapper in <span class="mono">{src_name}</span>. Edit the raw fenced block below or switch to Raw TeX.</div>
+<div class="ms-edit-field">
+  <div class="ms-edit-field-lbl mono subtle">RAW BLOCK BODY</div>
+  <textarea class="ms-tex-ta mono" data-ms-slot-raw="{slot_esc}" rows="6" spellcheck="false">{}</textarea>
+</div>"#,
             escape_html(spec.current_body_raw)
         )
     } else {
         let mut fields = String::new();
         if spec.mode != CardRenderMode::Proof {
             fields.push_str(&format!(
-                r#"<label class="small">Statement ({src_name} inner wording)
-  <textarea class="ms-prose-editor mono" data-ms-slot-stmt="{slot_esc}" rows="4">{}</textarea>
-</label>"#,
+                r#"<div class="ms-edit-field">
+  <div class="ms-edit-field-lbl mono subtle">STATEMENT ({src_name})</div>
+  <textarea class="ms-tex-ta mono" data-ms-slot-stmt="{slot_esc}" rows="4" spellcheck="false">{}</textarea>
+</div>"#,
                 escape_html(spec.current_statement_tex)
             ));
         }
         if spec.mode != CardRenderMode::Statement {
             fields.push_str(&format!(
-                r#"<label class="small">Proof ({src_name} inner wording)
-  <textarea class="ms-prose-editor mono" data-ms-slot-proof="{slot_esc}" rows="6">{}</textarea>
-</label>"#,
+                r#"<div class="ms-edit-field">
+  <div class="ms-edit-field-lbl mono subtle">PROOF ({src_name})</div>
+  <textarea class="ms-tex-ta mono" data-ms-slot-proof="{slot_esc}" rows="5" spellcheck="false">{}</textarea>
+</div>"#,
                 escape_html(spec.current_proof_tex)
             ));
         }
@@ -214,29 +247,62 @@ pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> Stri
         String::new()
     };
 
+    let meta_json = json_for_script(&serde_json::json!({
+        "engine": spec.engine.as_str(),
+        "mode": spec.mode.as_str(),
+        "canonicalStmt": spec.canonical_statement_tex,
+        "canonicalProof": spec.canonical_proof_tex,
+    }));
+
     format!(
         r##"<div class="ms-slab-editor" data-ms-slab-editor="{slot_esc}" data-ms-container="{ckey_esc}" data-ms-idx="{idx}">
-  {body_inputs}
-  <div class="ms-slab-meta-grid">
-    <label class="small">Environment
-      <select class="ms-sel-xs" data-ms-slot-env="{slot_esc}">{env_opts}</select>
-    </label>
-    <label class="small">Display title
-      <input type="text" class="ms-inp" data-ms-slot-title="{slot_esc}" value="{disp_title_val}" placeholder="{disp_title_ph}" />
-    </label>
-    <label class="small ms-setup-chk"><input type="checkbox" data-ms-slot-hide-title="{slot_esc}"{hide_title_chk} /> Omit title</label>
-  </div>
-  <label class="small">Backing helpers (comma-separated <span class="mono">thread/card</span>, reference-only by default)
-    <input type="text" class="ms-inp mono" data-ms-slot-backing="{slot_esc}" value="{backing_val}" placeholder="e.g. main/helper-lemma-1" />
-  </label>
-  <div class="ms-prose-edit-bar">
-    <span class="small subtle">Edits stay local to {src_name}; canonical card under <span class="mono">threads/</span> stays untouched.</span>
-    <div class="ms-prose-edit-acts">
-      {splice_btn}
-      <button type="button" class="btn ms-xs ghost" data-ms-slot-cancel="{slot_esc}">Cancel</button>
-      <button type="button" class="btn ms-xs primary" data-ms-slot-save="{slot_esc}">Save wording</button>
+  <div class="ms-edit-topbar">
+    <div class="ms-edit-topbar-left">
+      <span class="mono subtle">EDIT LATEX</span>
+      <span class="mono ms-sym-status" data-ms-sym-status="{slot_esc}" role="status" aria-live="polite"></span>
+    </div>
+    <div class="ms-edit-topbar-right">
+      <button type="button" class="ms-txt-act" data-ms-toggle-split-edit="{slot_esc}" aria-pressed="false" title="Show a side-by-side companion pane (Live preview, Canonical card, or Diff)">Split preview</button>
+      <button type="button" class="btn ms-xs ghost" data-ms-slot-cancel="{slot_esc}" title="Discard unsaved local edits for this card">Cancel</button>
+      <button type="button" class="btn ms-xs primary" data-ms-slot-save="{slot_esc}" title="Save local wording, environment, title, and backing helpers to {src_name} without editing the canonical card">Save wording</button>
     </div>
   </div>
+  <div class="ms-sym-dropped" data-ms-sym-dropped="{slot_esc}" hidden></div>
+  {refs_bar}
+  <div class="ms-inbeat-grid" data-ms-inbeat-grid="{slot_esc}">
+    <div class="ms-inbeat-editor">{body_inputs}</div>
+    <div class="ms-inbeat-companion" data-ms-inbeat-companion="{slot_esc}" hidden>
+      <div class="ms-inbeat-comp-head">
+        <div class="ms-seg ms-seg-xs">
+          <button type="button" class="is-active" data-ms-split-tab="{slot_esc}|preview" title="Rendered KaTeX preview of your current local LaTeX edits">Live preview</button>
+          <button type="button" data-ms-split-tab="{slot_esc}|canonical" title="Rendered statement and proof from the untouched card under threads/">Canonical</button>
+          <button type="button" data-ms-split-tab="{slot_esc}|diff" title="Line diff between the canonical card and your local wording edits">Diff</button>
+        </div>
+      </div>
+      <div class="ms-inbeat-comp-body" data-ms-split-pane="{slot_esc}|preview"></div>
+      <div class="ms-inbeat-comp-body ms-inbeat-comp-canon" data-ms-split-pane="{slot_esc}|canonical" hidden></div>
+      <div class="ms-inbeat-comp-body diff-view mono" data-ms-split-pane="{slot_esc}|diff" hidden></div>
+    </div>
+  </div>
+  <div class="ms-slab-meta-section">
+    <div class="ms-slab-meta-grid">
+      <label class="small" title="LaTeX theorem environment emitted for this card"><span>Environment</span>
+        <select class="ms-sel-xs" data-ms-slot-env="{slot_esc}">{env_opts}</select>
+      </label>
+      <label class="small" title="Optional custom title shown in the manuscript instead of the card title"><span>Display title</span>
+        <input type="text" class="ms-inp" data-ms-slot-title="{slot_esc}" value="{disp_title_val}" placeholder="{disp_title_ph}" />
+      </label>
+      <label class="small ms-setup-chk" title="Render the theorem environment without a bracketed title"><input type="checkbox" data-ms-slot-hide-title="{slot_esc}"{hide_title_chk} /> <span>Omit title</span></label>
+    </div>
+    <div class="ms-slab-backing-row">
+      <label class="small ms-backing-lbl" title="Comma-separated helper card refs (thread/card) audited as supporting proof steps without placing them as standalone theorems"><span>Backing helpers (<span class="mono">thread/card</span>)</span>
+        <input type="text" class="ms-inp mono" data-ms-slot-backing="{slot_esc}" value="{backing_val}" placeholder="e.g. main/helper-lemma-1" />
+      </label>
+      {splice_btn}
+    </div>
+    <div class="small subtle">Edits stay local to {src_name}; canonical card under <span class="mono">threads/</span> stays untouched.</div>
+  </div>
+  <script type="application/json" data-ms-slot-meta="{slot_esc}">{meta_json}</script>
 </div>"##
     )
 }
@@ -291,7 +357,7 @@ pub(super) fn render_slot_audit_bar(
         }
         if !is_static && ev.statement_record.is_some() {
             grp.push_str(&format!(
-                r#"<button type="button" class="btn ms-xs ghost" data-ms-open-report="fidelity" data-ms-report-slot="{slot_esc}">Report</button>"#
+                r#"<button type="button" class="btn ms-xs ghost" data-ms-open-report="fidelity" data-ms-report-slot="{slot_esc}" title="Open full Statement Fidelity referee report">Report</button>"#
             ));
         }
         grp.push_str("</span>");
@@ -316,7 +382,7 @@ pub(super) fn render_slot_audit_bar(
         }
         if !is_static && ev.proof_record.is_some() {
             grp.push_str(&format!(
-                r#"<button type="button" class="btn ms-xs ghost" data-ms-open-report="proof" data-ms-report-slot="{slot_esc}">Report</button>"#
+                r#"<button type="button" class="btn ms-xs ghost" data-ms-open-report="proof" data-ms-report-slot="{slot_esc}" title="Open full Proof Audit referee report">Report</button>"#
             ));
         }
         grp.push_str("</span>");

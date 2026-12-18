@@ -5,7 +5,7 @@
       balmer: { custom_dark_live: "#00efff", custom_dark_success: "#00efff", custom_dark_warning: "#c88cff", custom_dark_error: "#ff5c5c", custom_dark_brand: "#00efff" }
     },
     light: {
-      "default": { custom_light_live: "#2563eb", custom_light_success: "#15803d", custom_light_warning: "#a16207", custom_light_error: "#b91c1c", custom_light_brand: "#c2410c" },
+      "default": { custom_light_live: "#2563eb", custom_light_success: "#15803d", custom_light_warning: "#854d0e", custom_light_error: "#b91c1c", custom_light_brand: "#c2410c" },
       balmer: { custom_light_live: "#2800ff", custom_light_success: "#007585", custom_light_warning: "#6b00bd", custom_light_error: "#cc0000", custom_light_brand: "#007585" }
     }
   };
@@ -23,20 +23,31 @@
     var c = s.replace(/[,_\s]/g, "");
     var m = /^(\d+)(?:\.(\d+))?([km])?$/.exec(c);
     if (!m) return null;
-    if (!m[3]) return m[2] ? null : String(parseInt(m[1], 10));
+    if (!m[3]) {
+      if (m[2]) return null;
+      var plain = Number(m[1]);
+      return Number.isSafeInteger(plain) ? String(plain) : null;
+    }
     var exp = m[3] === "m" ? 6 : 3, frac = m[2] || "";
     if (frac.length > exp) return null;
-    var val = parseInt(m[1], 10) * Math.pow(10, exp) + (frac ? parseInt(frac, 10) * Math.pow(10, exp - frac.length) : 0);
-    return String(val);
+    var val = Number(m[1]) * Math.pow(10, exp) + (frac ? Number(frac) * Math.pow(10, exp - frac.length) : 0);
+    return Number.isSafeInteger(val) ? String(val) : null;
   }
 
   function syncCapCtrl(ctrl) {
-    if (!ctrl) return;
+    if (!ctrl) return true;
     var inp = ctrl.querySelector('[data-cap-input="1"]');
     var norm = normCapPreset(inp ? inp.value : "");
+    var valid = norm !== null;
+    if (inp) {
+      inp.classList.toggle("is-invalid", !valid);
+      if (!valid) inp.setAttribute("aria-invalid", "true");
+      else inp.removeAttribute("aria-invalid");
+    }
     ctrl.querySelectorAll("[data-cap-preset]").forEach(function (b) {
-      b.classList.toggle("active", norm !== null && b.getAttribute("data-cap-preset") === norm);
+      b.classList.toggle("active", valid && b.getAttribute("data-cap-preset") === norm);
     });
+    return valid;
   }
 
   function parseHexNorm(raw) {
@@ -209,14 +220,29 @@
     var customPanel = root.querySelector("#settings-custom-theme");
     var statusTimer = null;
 
-    var sharedForms = {
-      workspace: root.querySelector('[data-shared-form="workspace"]'),
-      thread: root.querySelector('[data-shared-form="thread"]')
+    var sharedForms = {}, sharedInitial = {}, sharedDirty = {};
+    root.querySelectorAll("[data-shared-form]").forEach(function (f) {
+      var k = f.getAttribute("data-shared-form");
+      if (!k) return;
+      sharedForms[k] = f;
+      sharedInitial[k] = snapshotFormMap(f);
+      sharedDirty[k] = false;
+    });
+    var hasSharedDirty = function () {
+      return Object.keys(sharedDirty).some(function (k) { return !!sharedDirty[k]; });
     };
-    var sharedInitial = { workspace: snapshotFormMap(sharedForms.workspace), thread: snapshotFormMap(sharedForms.thread) };
-    var sharedDirty = { workspace: false, thread: false };
-    var hasSharedDirty = function () { return !!(sharedDirty.workspace || sharedDirty.thread); };
     var isLocalSection = function (s) { return s === "appearance" || s === "drivers"; };
+    var INVALID_CAP_MSG = "Invalid char cap (use 0, 700k, 1.5M, or an integer)";
+
+    function findInvalidCapInput(selectorOrContainer) {
+      var list = typeof selectorOrContainer === "string"
+        ? root.querySelectorAll(selectorOrContainer)
+        : (selectorOrContainer ? selectorOrContainer.querySelectorAll('[data-cap-input="1"]') : []);
+      for (var i = 0; i < list.length; i++) {
+        if (!syncCapCtrl(closestIn(root, list[i], '[data-cap-ctrl="1"]'))) return list[i];
+      }
+      return null;
+    }
 
     function setStatus(text, tone, autoClearMs) {
       if (!statusEl) return;
@@ -250,13 +276,20 @@
       if (scopeWrap) scopeWrap.hidden = !local;
       if (ovrCountEl) { ovrCountEl.hidden = count === 0; ovrCountEl.textContent = count > 0 ? ("(" + count + ")") : ""; }
       if (resetForm) resetForm.hidden = !(local && activeScope === "repo" && count > 0);
+      var keyHasOverride = function (key) {
+        return !!repoOverrideSet[key] || (key === "theme" && !!repoOverrideSet.custom_theme);
+      };
       root.querySelectorAll("[data-ovr-dot]").forEach(function (dot) {
         var key = dot.getAttribute("data-ovr-dot");
-        dot.hidden = !(activeScope === "repo" && (!!repoOverrideSet[key] || (key === "theme" && !!repoOverrideSet.custom_theme)));
+        dot.hidden = !(activeScope === "repo" && keyHasOverride(key));
+      });
+      root.querySelectorAll("[data-shadow-cue]").forEach(function (cue) {
+        var key = cue.getAttribute("data-shadow-cue");
+        cue.hidden = !(activeScope === "global" && keyHasOverride(key));
       });
     }
 
-    function updateUrls() {
+    function syncScopeLinkHrefs() {
       var tEnc = encodeURIComponent(meta.thread || ""), sEnc = encodeURIComponent(activeSection), scEnc = encodeURIComponent(activeScope);
       root.querySelectorAll("[data-settings-scope]").forEach(function (a) {
         a.setAttribute("href", "/settings?t=" + tEnc + "&section=" + sEnc + "&scope=" + encodeURIComponent(a.getAttribute("data-settings-scope")));
@@ -264,6 +297,11 @@
       var fullLink = root.querySelector('[data-settings-full-link="1"]');
       if (fullLink) fullLink.setAttribute("href", "/settings?t=" + tEnc + "&section=" + sEnc + "&scope=" + scEnc);
       root.querySelectorAll('[data-sync-section="1"]').forEach(function (inp) { inp.value = activeSection; });
+    }
+
+    function updateUrls() {
+      syncScopeLinkHrefs();
+      var tEnc = encodeURIComponent(meta.thread || ""), sEnc = encodeURIComponent(activeSection), scEnc = encodeURIComponent(activeScope);
       if (!isOverlay && typeof history.replaceState === "function") {
         try { history.replaceState(null, "", "/settings?t=" + tEnc + "&section=" + sEnc + "&scope=" + scEnc); } catch (_) {}
       }
@@ -364,6 +402,7 @@
     function flushLocalSave() {
       if (!localForm) return;
       if (refreshCustomContrastWarnings(root).invalidCount > 0) { setStatus("Invalid hex (use #rrggbb)", "error", 0); return; }
+      if (findInvalidCapInput('[data-cap-input="1"][form="settings-local-form"]')) { setStatus(INVALID_CAP_MSG, "error", 0); return; }
       if (saveInFlight) { saveQueued = true; return; }
       saveInFlight = true;
       saveQueued = false;
@@ -473,6 +512,28 @@
         restoreFormMap(sharedForms[dk], sharedInitial[dk]);
         if (sharedForms[dk]) sharedForms[dk].querySelectorAll('[data-cap-ctrl="1"]').forEach(syncCapCtrl);
         refreshSharedDirtyUi(dk);
+      } else if ((el = closestIn(root, ev.target, '[data-drv-edit="1"]'))) {
+        ev.preventDefault();
+        var drvDetails = root.querySelector(".settings-drv-details");
+        var drvForm = drvDetails && drvDetails.querySelector(".settings-drv-form");
+        if (drvDetails && drvForm) {
+          drvDetails.open = true;
+          var setField = function (name, val) {
+            var f = drvForm.querySelector('[name="' + name + '"]');
+            if (f) f.value = val || "";
+          };
+          setField("name", el.getAttribute("data-drv-name"));
+          setField("kind", el.getAttribute("data-drv-kind") || "openai_compat");
+          setField("cmd", el.getAttribute("data-drv-cmd"));
+          setField("base_url", el.getAttribute("data-drv-base-url"));
+          setField("model", el.getAttribute("data-drv-model"));
+          setField("api_key_env", el.getAttribute("data-drv-api-key-env"));
+          setField("model_family", el.getAttribute("data-drv-model-family"));
+          syncDriverKindFields(root);
+          drvDetails.scrollIntoView({ block: "nearest" });
+          var focusField = drvForm.querySelector('[name="name"]');
+          if (focusField) focusField.focus();
+        }
       } else if ((el = closestIn(root, ev.target, '[data-copy-flake="1"]'))) {
         ev.preventDefault();
         var pre = root.querySelector('[data-flake-preview="1"]');
@@ -502,13 +563,14 @@
         return;
       }
       if (t.hasAttribute("data-cap-input")) {
-        syncCapCtrl(closestIn(root, t, '[data-cap-ctrl="1"]'));
+        var capValid = syncCapCtrl(closestIn(root, t, '[data-cap-ctrl="1"]'));
         if (t.getAttribute("form") === "settings-local-form") {
-          if (normCapPreset(t.value) !== null) {
+          if (capValid) {
             if (overlayCtx) overlayCtx.needsPageRefresh = true;
             queueLocalSave(380);
           } else {
             clearTimeout(saveTimer);
+            setStatus(INVALID_CAP_MSG, "error", 0);
           }
           return;
         }
@@ -522,6 +584,13 @@
       if (!t) return;
       if (t.hasAttribute("data-drv-kind-sel")) { syncDriverKindFields(root); return; }
       if (t.getAttribute("form") === "settings-local-form" && t.name) {
+        if (t.hasAttribute("data-cap-input")) {
+          if (!syncCapCtrl(closestIn(root, t, '[data-cap-ctrl="1"]'))) {
+            clearTimeout(saveTimer);
+            setStatus(INVALID_CAP_MSG, "error", 0);
+            return;
+          }
+        }
         if (t.name === "theme" && customPanel) customPanel.style.display = readLocalVal("theme") === "custom" ? "" : "none";
         if (NON_CSS_PREFS[t.name] && overlayCtx) overlayCtx.needsPageRefresh = true;
         applyOptimisticAppearance(t.name);
@@ -550,6 +619,12 @@
         return;
       }
       if (form.hasAttribute("data-shared-form")) {
+        var badCap = findInvalidCapInput(form);
+        if (badCap) {
+          setStatus(INVALID_CAP_MSG, "error", 0);
+          badCap.focus();
+          return;
+        }
         var kind = form.getAttribute("data-shared-form");
         setStatus("Saving...", "", 0);
         postFormJson(form.getAttribute("action"), serializeFormPairs(form)).then(function (res) {
@@ -578,9 +653,22 @@
     root.addEventListener("keydown", function (ev) {
       if ((ev.ctrlKey || ev.metaKey) && ev.key && ev.key.toLowerCase() === "s") {
         ev.preventDefault();
-        if (activeSection === "workspace" && sharedForms.workspace && sharedDirty.workspace) sharedForms.workspace.requestSubmit();
-        else if (activeSection === "thread" && sharedForms.thread && sharedDirty.thread) sharedForms.thread.requestSubmit();
-        else if (isLocalSection(activeSection)) queueLocalSave(0);
+        if (isLocalSection(activeSection)) {
+          queueLocalSave(0);
+        } else {
+          var panel = root.querySelector('[data-settings-panel="' + activeSection + '"]');
+          var activeForm = closestIn(root, document.activeElement, "[data-shared-form]");
+          var targetForm = null;
+          if (activeForm && panel && panel.contains(activeForm) && sharedDirty[activeForm.getAttribute("data-shared-form")]) {
+            targetForm = activeForm;
+          } else if (panel) {
+            var pForms = panel.querySelectorAll("[data-shared-form]");
+            for (var fi = 0; fi < pForms.length; fi++) {
+              if (sharedDirty[pForms[fi].getAttribute("data-shared-form")]) { targetForm = pForms[fi]; break; }
+            }
+          }
+          if (targetForm) targetForm.requestSubmit();
+        }
       } else if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isTypingEl(ev.target)) {
         if (searchEl) { ev.preventDefault(); searchEl.focus(); searchEl.select(); }
       } else if (ev.key === "Escape") {
@@ -597,6 +685,7 @@
     syncDriverKindFields(root);
     refreshCustomContrastWarnings(root);
     updateScopeUi();
+    syncScopeLinkHrefs();
 
     return {
       hasSharedDirty: hasSharedDirty,

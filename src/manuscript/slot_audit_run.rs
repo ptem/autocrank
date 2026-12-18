@@ -884,7 +884,7 @@ pub fn record_slot_fidelity(
         (v, sum, n)
     } else {
         bail!(
-            "pass either `--verdict <VERDICT>` or `--stdin` with a fenced `autocrank-fidelity` block"
+            "pass `--verdict <VERDICT>` or pipe a fenced `autocrank-fidelity` block on stdin (with or without `--stdin`)"
         );
     };
     let rec = SlotFidelityRecord {
@@ -948,7 +948,7 @@ pub fn record_slot_proof_audit(
         (v, sum, n)
     } else {
         bail!(
-            "pass either `--verdict <VERDICT>` or `--stdin` with a fenced `autocrank-slot-proof` block"
+            "pass `--verdict <VERDICT>` or pipe a fenced `autocrank-slot-proof` block on stdin (with or without `--stdin`)"
         );
     };
     let rec = SlotProofAuditRecord {
@@ -1052,6 +1052,7 @@ mod tests {
             id: "sec-intro".into(),
             title: "Introduction".into(),
             level: 1,
+            appendix: false,
             items: vec![
                 PaperItem::Prose {
                     prose: "prose-narrative".into(),

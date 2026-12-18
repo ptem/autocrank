@@ -337,6 +337,9 @@ pub struct AppState {
     pub evidence_lock: Arc<AsyncMutex<()>>,
     /// Serializes Git sync and Swarm landing operations independently from `.evidence/` check runs.
     pub sync_lock: Arc<AsyncMutex<()>>,
+    /// Serializes manuscript file mutations and Undo/Redo snapshots per server instance.
+    pub manuscript_lock: Arc<AsyncMutex<()>>,
+    pub manuscript_history: Mutex<crate::manuscript::ManuscriptHistoryStore>,
     pub jobs: Mutex<JobStore>,
     /// Active non-referee background jobs (`"check:..."`, `"manuscript:..."` -> `job_id`) for dedup.
     pub active_jobs: Mutex<HashMap<String, String>>,
@@ -362,6 +365,8 @@ impl AppState {
             allowed_hosts,
             evidence_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
+            manuscript_lock: Arc::new(AsyncMutex::new(())),
+            manuscript_history: Mutex::new(crate::manuscript::ManuscriptHistoryStore::default()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_jobs: Mutex::new(HashMap::new()),
             active_referees: Mutex::new(HashMap::new()),
@@ -393,6 +398,19 @@ impl AppState {
         let sync_indicator = self.sync_indicator().await;
         PageChrome::new(self.mode, &self.csrf_token, sync_indicator)
             .with_swarm_strip(self.swarm_strip_summary())
+    }
+
+    pub fn manuscript_history_summary(
+        &self,
+        slug: &str,
+    ) -> crate::manuscript::ManuscriptHistorySummary {
+        if self.mode.is_read_only() {
+            return crate::manuscript::ManuscriptHistorySummary::default();
+        }
+        self.manuscript_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .summary(slug)
     }
 }
 

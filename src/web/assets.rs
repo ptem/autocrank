@@ -39,6 +39,10 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
     ("dom.js", include_str!("../../assets/js/dom.js")),
     ("core.js", include_str!("../../assets/js/core.js")),
     ("nav.js", include_str!("../../assets/js/nav.js")),
+    (
+        "card-modal.js",
+        include_str!("../../assets/js/card-modal.js"),
+    ),
     ("workbench.js", include_str!("../../assets/js/workbench.js")),
     (
         "referee-modal.js",
@@ -85,12 +89,28 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
         include_str!("../../assets/js/manuscript-tex.js"),
     ),
     (
+        "manuscript-loom.js",
+        include_str!("../../assets/js/manuscript-loom.js"),
+    ),
+    (
+        "manuscript-pdf.js",
+        include_str!("../../assets/js/manuscript-pdf.js"),
+    ),
+    (
+        "manuscript-prose.js",
+        include_str!("../../assets/js/manuscript-prose.js"),
+    ),
+    (
         "manuscript.js",
         include_str!("../../assets/js/manuscript.js"),
     ),
     (
         "manuscript-slots.js",
         include_str!("../../assets/js/manuscript-slots.js"),
+    ),
+    (
+        "manuscript-assist.js",
+        include_str!("../../assets/js/manuscript-assist.js"),
     ),
     (
         "manuscript-audit.js",

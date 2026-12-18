@@ -493,8 +493,9 @@ pub(super) fn render_center_pane(
     let diff_btn = if ctx.mode.is_static_export() {
         String::new()
     } else {
+        let a = if ro { ", false" } else { "" };
         format!(
-            r##"<button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>"##
+            r##"<button type="button" data-mode-btn="diff" onclick="setViewMode('diff'{a})" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>"##
         )
     };
     let init_preview = ctx
@@ -539,7 +540,7 @@ pub(super) fn render_center_pane(
     </div>
     <textarea name="raw_text" class="code-ed" spellcheck="false"
       hx-post="/t/{slug}/api/preview"
-      hx-trigger="keyup changed delay:250ms"
+      hx-trigger="input changed delay:250ms"
       hx-target="#live-preview-wrap"
       hx-swap="innerHTML">{raw_esc}</textarea>
   </form>

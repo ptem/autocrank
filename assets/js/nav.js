@@ -1,27 +1,12 @@
-window.autocrankSyncLibraryThread = function () {
-  if (!document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return;
-  if (!/^\/library(\/|$)/.test(location.pathname)) return;
+window.autocrankSyncTopbarThread = function (target) {
+  if (!target || !document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return false;
   var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
-  if (!sel) return;
-  var urlT = null;
-  try { urlT = new URLSearchParams(location.search || "").get("t"); } catch (_) {}
-  var saved = null;
-  try { saved = sessionStorage.getItem("autocrank_last_thread"); } catch (_) {}
-  var target = (!window.__autocrankLibUrlSynced && urlT) ? urlT : (saved || urlT);
-  window.__autocrankLibUrlSynced = true;
-  if (!target) return;
+  if (!sel) return false;
   var valid = Array.from(sel.options).some(function (o) { return o.value === target; });
-  if (!valid) return;
+  if (!valid) return false;
   try { sessionStorage.setItem("autocrank_last_thread", target); } catch (_) {}
   var enc = encodeURIComponent(target);
   sel.value = target;
-  if (urlT && urlT !== target && window.history && typeof window.history.replaceState === "function") {
-    try {
-      var u = new URL(location.href);
-      u.searchParams.set("t", target);
-      window.history.replaceState(window.history.state, "", u.pathname + u.search + u.hash);
-    } catch (_) {}
-  }
   var selOpt = sel.options[sel.selectedIndex];
   var modeEl = document.querySelector("header.topbar .topbar-meta > span:first-child");
   if (selOpt && modeEl && selOpt.getAttribute("data-mode")) {
@@ -45,6 +30,30 @@ window.autocrankSyncLibraryThread = function () {
   });
   var swarmOpen = document.getElementById("swarm-strip-open");
   if (swarmOpen) swarmOpen.setAttribute("href", "/t/" + enc + "/graph");
+  if (typeof window.autocrankSyncBoardScope === "function") {
+    window.autocrankSyncBoardScope();
+  }
+  return true;
+};
+
+window.autocrankSyncLibraryThread = function () {
+  if (!document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return;
+  if (!/^\/library(\/|$)/.test(location.pathname)) return;
+  var urlT = null;
+  try { urlT = new URLSearchParams(location.search || "").get("t"); } catch (_) {}
+  var saved = null;
+  try { saved = sessionStorage.getItem("autocrank_last_thread"); } catch (_) {}
+  var target = (!window.__autocrankLibUrlSynced && urlT) ? urlT : (saved || urlT);
+  window.__autocrankLibUrlSynced = true;
+  if (!window.autocrankSyncTopbarThread(target)) return;
+  var enc = encodeURIComponent(target);
+  if (urlT && urlT !== target && window.history && typeof window.history.replaceState === "function") {
+    try {
+      var u = new URL(location.href);
+      u.searchParams.set("t", target);
+      window.history.replaceState(window.history.state, "", u.pathname + u.search + u.hash);
+    } catch (_) {}
+  }
   document.querySelectorAll("input.js-active-thread").forEach(function (inp) {
     inp.value = target;
   });
@@ -56,9 +65,6 @@ window.autocrankSyncLibraryThread = function () {
       if (window.htmx && typeof window.htmx.process === "function") window.htmx.process(ta);
     }
   });
-  if (typeof window.autocrankSyncBoardScope === "function") {
-    window.autocrankSyncBoardScope();
-  }
 };
 
 window.autocrankSyncBoardScope = function () {
@@ -300,8 +306,13 @@ document.addEventListener("DOMContentLoaded", function () {
     var shell = document.querySelector(".shell-3col[data-wb-thread]");
     if (!wbCenter || !wbRight || !shell) return false;
     if (url.searchParams.has("job")) return false;
+    var curFilter = shell.getAttribute("data-wb-filter") || "all";
+    var curInactive = shell.getAttribute("data-wb-inactive") === "1";
+    var nextFilter = url.searchParams.get("filter") || "all";
+    var nextInactive = url.searchParams.has("inactive") && url.searchParams.get("inactive") !== "0";
+    if (nextFilter !== curFilter || nextInactive !== curInactive) return false;
     var curThread = shell.getAttribute("data-wb-thread") || "";
-    var m = url.pathname.match(/^\/t\/([^/]+)\/c\/([^/]+)$/);
+    var m = url.pathname.match(/^\/t\/([^/]+)(?:\/c\/([^/]+))?$/);
     if (!m) return false;
     try {
       return decodeURIComponent(m[1]) === curThread;
@@ -320,11 +331,12 @@ document.addEventListener("DOMContentLoaded", function () {
     return /^\/library\/[^/]+(?:\/e\/[^/]+)?$/.test(p);
   }
 
-  function syncLibraryPdf(data) {
+  function syncLibraryPdf(data, preserveScroll) {
     var bar = document.getElementById("lib-pdf-bar");
     var barTitle = document.getElementById("lib-pdf-title");
     var openLink = document.getElementById("lib-pdf-open");
     var stage = document.getElementById("lib-pdf-stage");
+    var trPane = document.getElementById("lib-transcript-pane");
     var emptyBox = document.getElementById("lib-pdf-empty");
     if (!stage) return;
 
@@ -332,6 +344,13 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!nextUrl) {
       if (bar) bar.hidden = true;
       stage.hidden = true;
+      if (trPane) {
+        trPane.innerHTML = "";
+        trPane.hidden = true;
+      }
+      if (typeof window.autocrankSyncLibRightMode === "function") {
+        window.autocrankSyncLibRightMode(false, false);
+      }
       if (data.mode !== "other") {
         ++pdfSwapSeq;
         stage.__pdfRevealGen = (stage.__pdfRevealGen || 0) + 1;
@@ -348,18 +367,29 @@ document.addEventListener("DOMContentLoaded", function () {
       return;
     }
 
+    var curSource = stage.getAttribute("data-pdf-source") || "";
+    var curUrl = stage.getAttribute("data-pdf-url") || "";
+    var nextSource = data.pdf_source || "";
+    var sameSource = curSource && curSource === nextSource;
+    var prevTrScroll = (preserveScroll && sameSource && trPane) ? trPane.scrollTop : 0;
+
     if (emptyBox) emptyBox.hidden = true;
     stage.hidden = false;
-    if (bar) bar.hidden = data.mode !== "excerpt";
+    if (bar) bar.hidden = false;
     if (barTitle) barTitle.textContent = data.pdf_bar_title || "Original PDF";
     if (openLink) {
       openLink.href = data.pdf_tab_url || "#";
       openLink.hidden = !data.pdf_tab_url;
     }
+    var hasTr = !!(data.transcript_html && String(data.transcript_html).trim());
+    if (trPane) {
+      trPane.innerHTML = hasTr ? data.transcript_html : "";
+      if (preserveScroll && sameSource) trPane.scrollTop = prevTrScroll;
+    }
+    if (typeof window.autocrankSyncLibRightMode === "function") {
+      window.autocrankSyncLibRightMode(hasTr, !!(preserveScroll || sameSource));
+    }
 
-    var curSource = stage.getAttribute("data-pdf-source") || "";
-    var curUrl = stage.getAttribute("data-pdf-url") || "";
-    var nextSource = data.pdf_source || "";
     var nextPage = data.pdf_page != null ? String(data.pdf_page) : "";
     var curFrame = stage.querySelector("iframe.pdf-frame.is-active");
 
@@ -488,6 +518,15 @@ document.addEventListener("DOMContentLoaded", function () {
           try { activeCard.scrollIntoView({ block: "nearest" }); } catch (_) {}
         }
       }
+      if (data.thread && data.card_id) {
+        var nextBase = "/t/" + encodeURIComponent(data.thread) + "/c/" + encodeURIComponent(data.card_id);
+        rail.querySelectorAll('a[data-wb-rail-filter="1"]').forEach(function (a) {
+          try {
+            var u = new URL(a.getAttribute("href") || "", location.origin);
+            a.setAttribute("href", nextBase + u.search);
+          } catch (_) {}
+        });
+      }
     }
 
     var nextP = document.querySelector(".ws-preview-col");
@@ -555,7 +594,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     renderAutocrankMath(headSlot);
     renderAutocrankMath(leftSlot);
-    syncLibraryPdf(data);
+    syncLibraryPdf(data, preserveScroll);
     if (emptyBox && !emptyBox.hidden) {
       renderAutocrankMath(emptyBox);
       emptyBox.scrollTop = preserveScroll ? prevEmptyScroll : 0;
@@ -680,7 +719,9 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   };
 
-  document.addEventListener("click", function (ev) {
+  // Listen on window in the bubble phase so document-level feature handlers
+  // (card-modal.js, premise-peek.js, etc.) run first and set defaultPrevented.
+  window.addEventListener("click", function (ev) {
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
       return;
     }

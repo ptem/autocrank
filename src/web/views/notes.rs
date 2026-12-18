@@ -123,7 +123,7 @@ fn render_note_center_main(
     <div class="col-bar"><span><code>notes/{f_esc}</code></span><button type="submit" class="primary">Save</button></div>
     <textarea name="raw_text" class="code-ed" spellcheck="false"
       hx-post="/t/{slug}/api/preview-md"
-      hx-trigger="keyup changed delay:250ms"
+      hx-trigger="input changed delay:250ms"
       hx-target="#note-preview-body"
       hx-swap="innerHTML">{raw}</textarea>
   </div>

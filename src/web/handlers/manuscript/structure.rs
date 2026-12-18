@@ -1,25 +1,25 @@
+use super::history::{build_partial_for_state, capture_before_snapshot, record_after_snapshot};
 use super::json_err;
-use crate::drivers::load_drivers;
 use crate::library::detect_llm_chat_artifact_line;
 use crate::manuscript::{
-    CardEnvKind, CardRenderMode, CardSyncAction, CardSyncState, PaperItem, PaperManifest,
-    PaperSection, ParsedManuscriptSource, ProseStashFile, StashedProseEntry, heading_kind_label,
-    inspect_manuscript, load_prose_stash, manuscript_dir, parse_fenced_manuscript,
-    rewrite_slot_outer_wrapper_in_file, save_paper_manifest, save_prose_stash,
+    CardEnvKind, CardRenderMode, CardSyncAction, PaperItem, PaperManifest, PaperSection,
+    ParsedManuscriptSource, PlaceCardOpts, ProofPlacement, ProseStashFile, add_section_op,
+    collect_all_prose_ids, container_items_mut, default_heading_title, heading_id_prefix,
+    load_prose_stash, manuscript_dir, move_dep_before_op, move_item_to_op, next_unique_id,
+    parse_fenced_manuscript, place_card_op, place_card_with_cone_op, read_optional_file,
+    save_paper_manifest, save_prose_stash, set_proof_placement_op, stash_prose_items,
     sync_manuscript_files, validate_manuscript_slug,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{load_ws_api, verify_mutation};
 use crate::web::state::AppState;
-use crate::web::views::manuscript::{ManuscriptViewOpts, build_manuscript_partial};
-use crate::workspace::atomic_write_bytes;
+use crate::workspace::{Workspace, atomic_write_bytes};
 use axum::{
     Json,
     extract::{Path as AxPath, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -33,8 +33,6 @@ pub struct StructureRequest {
     #[serde(default)]
     sec_id: String,
     #[serde(default)]
-    sub_id: String,
-    #[serde(default)]
     container: String,
     #[serde(default)]
     target_container: String,
@@ -42,8 +40,6 @@ pub struct StructureRequest {
     index: Option<usize>,
     #[serde(default)]
     target_index: Option<usize>,
-    #[serde(default)]
-    delta: Option<isize>,
     #[serde(default)]
     level: Option<u8>,
     #[serde(default)]
@@ -53,15 +49,11 @@ pub struct StructureRequest {
     #[serde(default)]
     mode: String,
     #[serde(default)]
+    placement: String,
+    #[serde(default)]
     env: String,
     #[serde(default)]
     slot: String,
-    #[serde(default)]
-    display_title: Option<String>,
-    #[serde(default)]
-    clear_display_title: bool,
-    #[serde(default)]
-    backing: Option<Vec<String>>,
     #[serde(default)]
     prose_id: String,
     #[serde(default)]
@@ -72,75 +64,8 @@ pub struct StructureRequest {
     stash_id: String,
 }
 
-fn next_unique_id(prefix: &str, existing: &[String]) -> String {
-    let mut n = 1usize;
-    loop {
-        let cand = format!("{prefix}-{n}");
-        if !existing.iter().any(|x| x == &cand) {
-            return cand;
-        }
-        n += 1;
-    }
-}
-
-fn collect_all_prose_ids(manifest: &PaperManifest) -> Vec<String> {
-    let mut ids = Vec::new();
-    for s in &manifest.sections {
-        for it in &s.items {
-            if let PaperItem::Prose { prose, .. } = it {
-                ids.push(prose.clone());
-            }
-        }
-        for sb in &s.subsections {
-            for it in &sb.items {
-                if let PaperItem::Prose { prose, .. } = it {
-                    ids.push(prose.clone());
-                }
-            }
-        }
-    }
-    ids
-}
-
-fn container_items_mut<'a>(
-    manifest: &'a mut PaperManifest,
-    ckey: &str,
-) -> Option<&'a mut Vec<PaperItem>> {
-    if let Some(sec_id) = ckey.strip_prefix("sec:") {
-        return manifest
-            .sections
-            .iter_mut()
-            .find(|s| s.id == sec_id)
-            .map(|s| &mut s.items);
-    }
-    if let Some(rest) = ckey.strip_prefix("sub:")
-        && let Some((_sec_id, sub_id)) = rest.split_once(':')
-    {
-        return manifest
-            .sections
-            .iter_mut()
-            .find(|s| s.id == sub_id)
-            .map(|s| &mut s.items);
-    }
-    None
-}
-
-fn default_heading_title(level: u8) -> String {
-    format!("New {}", heading_kind_label(level))
-}
-
-fn heading_id_prefix(level: u8) -> &'static str {
-    match level {
-        1 => "sec",
-        2 => "sub",
-        _ => "subsub",
-    }
-}
-
 fn resolve_target_heading_id(req: &StructureRequest) -> &str {
-    if !req.sub_id.is_empty() {
-        &req.sub_id
-    } else if !req.sec_id.is_empty() {
+    if !req.sec_id.is_empty() {
         &req.sec_id
     } else if let Some(sec_id) = req.container.strip_prefix("sec:") {
         sec_id
@@ -153,87 +78,27 @@ fn resolve_target_heading_id(req: &StructureRequest) -> &str {
     }
 }
 
-fn take_first_card_item(manifest: &mut PaperManifest, card_ref: &str) -> Option<PaperItem> {
-    let mut extracted: Option<PaperItem> = None;
-    for s in &mut manifest.sections {
-        if let Some(pos) = s
-            .items
-            .iter()
-            .position(|it| matches!(it, PaperItem::Card { card, .. } if card == card_ref))
-        {
-            let it = s.items.remove(pos);
-            if extracted.is_none() {
-                extracted = Some(it);
-            }
-        }
-        s.items
-            .retain(|it| !matches!(it, PaperItem::Card { card, .. } if card == card_ref));
-        for sb in &mut s.subsections {
-            if extracted.is_none()
-                && let Some(pos) = sb
-                    .items
-                    .iter()
-                    .position(|it| matches!(it, PaperItem::Card { card, .. } if card == card_ref))
-            {
-                extracted = Some(sb.items.remove(pos));
-            }
-            sb.items
-                .retain(|it| !matches!(it, PaperItem::Card { card, .. } if card == card_ref));
-        }
-    }
-    extracted
-}
-
-fn find_card_item_by_slot_mut<'a>(
-    manifest: &'a mut PaperManifest,
-    slot_id: &str,
-) -> Option<&'a mut PaperItem> {
-    for s in &mut manifest.sections {
-        for it in &mut s.items {
-            if it.effective_slot_id().as_deref() == Some(slot_id) {
-                return Some(it);
-            }
-        }
-        for sb in &mut s.subsections {
-            for it in &mut sb.items {
-                if it.effective_slot_id().as_deref() == Some(slot_id) {
-                    return Some(it);
-                }
-            }
-        }
-    }
-    None
-}
-
-enum PostSyncSlotFollowup {
-    None,
-    AcceptSlot(String),
-    RewriteWrapper(String),
-}
-
-fn stash_prose_items(
-    items: &[PaperItem],
-    parsed: &ParsedManuscriptSource,
-    from_section: &str,
-    stash: &mut ProseStashFile,
-) {
-    for it in items {
-        if let PaperItem::Prose { prose, label, .. } = it {
-            let text = parsed
-                .prose_blocks
-                .get(prose)
-                .map(|p| p.text.clone())
-                .unwrap_or_default();
-            if !text.trim().is_empty() {
-                stash.entries.push(StashedProseEntry {
-                    id: format!("stash-{}-{}", prose, Utc::now().timestamp_millis()),
-                    label: label.clone().unwrap_or_else(|| from_section.to_string()),
-                    text,
-                    from_section: from_section.to_string(),
-                    stashed_at: Utc::now(),
-                });
-            }
-        }
+fn history_label_for_op(op: &str) -> &'static str {
+    match op {
+        "add_section" => "Add section",
+        "add_child_heading" => "Add subsection",
+        "split_heading" => "Split section",
+        "promote_heading" => "Promote heading",
+        "demote_heading" => "Demote heading",
+        "rename_section" => "Rename section",
+        "drag_move_section" => "Reorder sections",
+        "delete_section" => "Remove section",
+        "add_prose" => "Add prose block",
+        "delete_prose" => "Remove prose block",
+        "restore_stash" => "Restore stashed prose",
+        "delete_stash" => "Delete stash entry",
+        "place_card" => "Place card",
+        "place_card_cone" => "Place card with cone",
+        "move_dep_before" => "Fix dependency order",
+        "remove_card" => "Remove card",
+        "set_prose_setup" => "Toggle setup prose",
+        "drag_move" => "Move item",
+        _ => "Edit manuscript structure",
     }
 }
 
@@ -243,34 +108,14 @@ fn apply_section_op(
     parsed: &ParsedManuscriptSource,
     stash: &mut ProseStashFile,
     focus_sec_id: &mut Option<String>,
-) -> bool {
+) -> Result<bool, String> {
     match req.op.as_str() {
         "add_section" => {
             let level = req.level.unwrap_or(1).clamp(1, 3);
-            let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
-            let sid = next_unique_id(heading_id_prefix(level), &ids);
-            let title = if req.title.trim().is_empty() {
-                default_heading_title(level)
-            } else {
-                req.title.trim().to_string()
-            };
-            let idx = req
-                .index
-                .unwrap_or(manifest.sections.len())
-                .min(manifest.sections.len());
-            manifest.sections.insert(
-                idx,
-                PaperSection {
-                    id: sid.clone(),
-                    title,
-                    level,
-                    items: Vec::new(),
-                    subsections: Vec::new(),
-                },
-            );
-            manifest.normalize_headings();
+            let sid = add_section_op(manifest, &req.title, level, req.index, None, false)
+                .map_err(|e| e.to_string())?;
             *focus_sec_id = Some(sid);
-            true
+            Ok(true)
         }
         "add_child_heading" => {
             let target_id = resolve_target_heading_id(req);
@@ -281,27 +126,18 @@ fn apply_section_op(
                     .unwrap_or((parent_lvl + 1).min(3))
                     .clamp(1, (parent_lvl + 1).min(3));
                 let insert_pos = manifest.subtree_end(pos);
-                let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
-                let nid = next_unique_id(heading_id_prefix(level), &ids);
-                let title = if req.title.trim().is_empty() {
-                    default_heading_title(level)
-                } else {
-                    req.title.trim().to_string()
-                };
-                manifest.sections.insert(
-                    insert_pos,
-                    PaperSection {
-                        id: nid.clone(),
-                        title,
-                        level,
-                        items: Vec::new(),
-                        subsections: Vec::new(),
-                    },
-                );
-                manifest.normalize_headings();
-                *focus_sec_id = Some(nid);
+                let sid = add_section_op(
+                    manifest,
+                    &req.title,
+                    level,
+                    Some(insert_pos),
+                    None,
+                    manifest.sections[pos].appendix,
+                )
+                .map_err(|e| e.to_string())?;
+                *focus_sec_id = Some(sid);
             }
-            true
+            Ok(true)
         }
         "split_heading" => {
             let target_id = resolve_target_heading_id(req);
@@ -329,6 +165,7 @@ fn apply_section_op(
                         id: nid.clone(),
                         title,
                         level,
+                        appendix: manifest.sections[pos].appendix,
                         items: tail,
                         subsections: Vec::new(),
                     },
@@ -336,7 +173,7 @@ fn apply_section_op(
                 manifest.normalize_headings();
                 *focus_sec_id = Some(nid);
             }
-            true
+            Ok(true)
         }
         "promote_heading" => {
             let target_id = resolve_target_heading_id(req).to_string();
@@ -345,7 +182,7 @@ fn apply_section_op(
             {
                 *focus_sec_id = Some(target_id);
             }
-            true
+            Ok(true)
         }
         "demote_heading" => {
             let target_id = resolve_target_heading_id(req).to_string();
@@ -354,9 +191,9 @@ fn apply_section_op(
             {
                 *focus_sec_id = Some(target_id);
             }
-            true
+            Ok(true)
         }
-        "rename_section" | "rename_subsection" => {
+        "rename_section" => {
             let target_id = resolve_target_heading_id(req);
             if let Some(s) = manifest.sections.iter_mut().find(|s| s.id == target_id) {
                 let t = req.title.trim();
@@ -364,21 +201,15 @@ fn apply_section_op(
                     s.title = t.to_string();
                 }
             }
-            true
-        }
-        "move_section" => {
-            if let (Some(i), Some(d)) = (req.index, req.delta) {
-                manifest.move_heading_sibling(i, d);
-            }
-            true
+            Ok(true)
         }
         "drag_move_section" => {
             if let (Some(src), Some(dst)) = (req.index, req.target_index) {
                 manifest.drag_move_heading_subtree(src, dst);
             }
-            true
+            Ok(true)
         }
-        "delete_section" | "delete_subsection" => {
+        "delete_section" => {
             let target_id = resolve_target_heading_id(req);
             if let Some(pos) = manifest.sections.iter().position(|s| s.id == target_id) {
                 let end = manifest.subtree_end(pos);
@@ -390,51 +221,21 @@ fn apply_section_op(
                 }
                 manifest.normalize_headings();
             }
-            true
+            Ok(true)
         }
-        "add_subsection" => {
-            if let Some(pos) = manifest.sections.iter().position(|s| s.id == req.sec_id) {
-                let parent_lvl = manifest.sections[pos].level.clamp(1, 3);
-                let level = (parent_lvl + 1).min(3);
-                let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
-                let sbid = next_unique_id(&format!("sub-{}", req.sec_id), &ids);
-                let title = if req.title.trim().is_empty() {
-                    default_heading_title(level)
-                } else {
-                    req.title.trim().to_string()
-                };
-                let end = manifest.subtree_end(pos);
-                let insert_pos = match req.index {
-                    None => end,
-                    Some(rel) => (pos + 1 + rel).min(end),
-                };
-                manifest.sections.insert(
-                    insert_pos,
-                    PaperSection {
-                        id: sbid.clone(),
-                        title,
-                        level,
-                        items: Vec::new(),
-                        subsections: Vec::new(),
-                    },
-                );
-                manifest.normalize_headings();
-                *focus_sec_id = Some(sbid);
-            }
-            true
-        }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
 fn apply_item_op(
+    ws: &Workspace,
     req: &StructureRequest,
     manifest: &mut PaperManifest,
     parsed: &ParsedManuscriptSource,
     stash: &mut ProseStashFile,
     prose_overrides: &mut BTreeMap<String, String>,
     new_prose_id: &mut Option<String>,
-) -> bool {
+) -> Result<bool, String> {
     match req.op.as_str() {
         "add_prose" => {
             let existing_ids = collect_all_prose_ids(manifest);
@@ -452,7 +253,7 @@ fn apply_item_op(
                 prose_overrides.insert(pid.clone(), String::new());
                 *new_prose_id = Some(pid);
             }
-            true
+            Ok(true)
         }
         "delete_prose" => {
             if let Some(items) = container_items_mut(manifest, &req.container)
@@ -464,7 +265,7 @@ fn apply_item_op(
                     stash_prose_items(&[removed], parsed, &req.title, stash);
                 }
             }
-            true
+            Ok(true)
         }
         "restore_stash" => {
             if let Some(pos) = stash.entries.iter().position(|e| e.id == req.stash_id) {
@@ -476,6 +277,7 @@ fn apply_item_op(
                         id: "sec-1".into(),
                         title: "Introduction".into(),
                         level: 1,
+                        appendix: false,
                         items: Vec::new(),
                         subsections: Vec::new(),
                     });
@@ -488,88 +290,81 @@ fn apply_item_op(
                 prose_overrides.insert(pid.clone(), entry.text);
                 *new_prose_id = Some(pid);
             }
-            true
+            Ok(true)
         }
         "delete_stash" => {
             stash.entries.retain(|e| e.id != req.stash_id);
-            true
+            Ok(true)
         }
         "place_card" => {
-            let target_items = if req.container.is_empty() {
-                if manifest.sections.is_empty() {
-                    manifest.sections.push(PaperSection {
-                        id: "sec-1".into(),
-                        title: "Introduction".into(),
-                        level: 1,
-                        items: Vec::new(),
-                        subsections: Vec::new(),
-                    });
-                }
-                Some(&mut manifest.sections[0].items)
-            } else {
-                container_items_mut(manifest, &req.container)
-            };
-            if let Some(items) = target_items
-                && !req.card_ref.trim().is_empty()
-            {
-                let idx = req.index.unwrap_or(items.len()).min(items.len());
-                items.insert(
-                    idx,
-                    PaperItem::Card {
-                        card: req.card_ref.trim().to_string(),
-                        mode: CardRenderMode::parse(&req.mode).unwrap_or(CardRenderMode::Full),
-                        env: CardEnvKind::Auto,
-                        slot: None,
-                        display_title: None,
-                        backing: Vec::new(),
+            let card_ref = req.card_ref.trim();
+            if !card_ref.is_empty() {
+                let sec_opt = (!req.container.trim().is_empty()).then_some(req.container.as_str());
+                let mode = CardRenderMode::parse(&req.mode).unwrap_or(CardRenderMode::Full);
+                let env = CardEnvKind::parse(&req.env).unwrap_or(CardEnvKind::Auto);
+                place_card_op(
+                    ws,
+                    manifest,
+                    card_ref,
+                    PlaceCardOpts {
+                        sec_id: sec_opt,
+                        index: req.index,
+                        mode,
+                        env,
+                        allow_duplicate: false,
                     },
-                );
+                )
+                .map_err(|e| e.to_string())?;
             }
-            true
+            Ok(true)
+        }
+        "place_card_cone" => {
+            let sec_opt = (!req.container.trim().is_empty()).then_some(req.container.as_str());
+            let mode = CardRenderMode::parse(&req.mode).unwrap_or(CardRenderMode::Full);
+            let env = CardEnvKind::parse(&req.env).unwrap_or(CardEnvKind::Auto);
+            place_card_with_cone_op(
+                ws,
+                manifest,
+                req.card_ref.trim(),
+                sec_opt,
+                req.index,
+                mode,
+                env,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(true)
         }
         "move_dep_before" => {
-            let dep = req.card_ref.trim().to_string();
-            let existing_item = take_first_card_item(manifest, &dep).unwrap_or(PaperItem::Card {
-                card: dep,
-                mode: CardRenderMode::Full,
-                env: CardEnvKind::Auto,
-                slot: None,
-                display_title: None,
-                backing: Vec::new(),
-            });
-            if let Some(items) = container_items_mut(manifest, &req.container) {
-                let idx = req.index.unwrap_or(0).min(items.len());
-                items.insert(idx, existing_item);
+            let dep = req.card_ref.trim();
+            if !dep.is_empty() {
+                move_dep_before_op(manifest, dep, &req.container, req.index.unwrap_or(0))
+                    .map_err(|e| e.to_string())?;
             }
-            true
+            Ok(true)
         }
         "remove_card" => {
-            if let Some(items) = container_items_mut(manifest, &req.container)
+            let removed_stmt_card = if let Some(items) =
+                container_items_mut(manifest, &req.container)
                 && let Some(idx) = req.index
                 && idx < items.len()
             {
-                items.remove(idx);
-            }
-            true
-        }
-        "set_card_mode" => {
-            if let Some(cmode) = CardRenderMode::parse(&req.mode)
-                && let Some(items) = container_items_mut(manifest, &req.container)
-                && let Some(idx) = req.index
-                && let Some(PaperItem::Card {
-                    card, mode, slot, ..
-                }) = items.get_mut(idx)
-            {
-                let old_base = format!("{card}:{}", mode.as_str());
-                if let Some(existing_slot) = slot.as_deref()
-                    && (existing_slot == old_base
-                        || existing_slot.starts_with(&format!("{old_base}#")))
-                {
-                    *slot = None;
+                match items.remove(idx) {
+                    PaperItem::Card { card, mode, .. } if mode != CardRenderMode::Proof => {
+                        Some(card)
+                    }
+                    _ => None,
                 }
-                *mode = cmode;
+            } else {
+                None
+            };
+            if let Some(card_ref) = removed_stmt_card {
+                for s in &mut manifest.sections {
+                    s.items.retain(|it| {
+                        !matches!(it, PaperItem::Card { card, mode, .. } if card == &card_ref && *mode == CardRenderMode::Proof)
+                    });
+                }
             }
-            true
+            Ok(true)
         }
         "set_prose_setup" => {
             let flag = req.setup.unwrap_or(false);
@@ -599,60 +394,22 @@ fn apply_item_op(
             {
                 *setup = flag;
             }
-            true
-        }
-        "set_card_backing" => {
-            let slot_key = req.slot.trim();
-            let target_item = if !slot_key.is_empty() {
-                find_card_item_by_slot_mut(manifest, slot_key)
-            } else {
-                container_items_mut(manifest, &req.container)
-                    .and_then(|items| req.index.and_then(|idx| items.get_mut(idx)))
-            };
-            if let Some(PaperItem::Card { backing, .. }) = target_item
-                && let Some(ref raw_list) = req.backing
-            {
-                let mut clean = Vec::new();
-                for b in raw_list {
-                    let t = b.trim();
-                    if !t.is_empty() && t.contains('/') && !clean.iter().any(|x| x == t) {
-                        clean.push(t.to_string());
-                    }
-                }
-                *backing = clean;
-            }
-            true
-        }
-        "move_item" => {
-            if let (Some(idx), Some(delta)) = (req.index, req.delta)
-                && let Some(items) = container_items_mut(manifest, &req.container)
-            {
-                let next = idx as isize + delta;
-                if idx < items.len() && next >= 0 && (next as usize) < items.len() {
-                    items.swap(idx, next as usize);
-                }
-            }
-            true
+            Ok(true)
         }
         "drag_move" => {
-            if let Some(src_idx) = req.index
-                && let Some(src_items) = container_items_mut(manifest, &req.container)
-                && src_idx < src_items.len()
-            {
-                let same_container = req.container == req.target_container;
-                let moved = src_items.remove(src_idx);
-                if let Some(dst_items) = container_items_mut(manifest, &req.target_container) {
-                    let mut dst_idx = req.target_index.unwrap_or(dst_items.len());
-                    if same_container && src_idx < dst_idx {
-                        dst_idx = dst_idx.saturating_sub(1);
-                    }
-                    let clamped = dst_idx.min(dst_items.len());
-                    dst_items.insert(clamped, moved);
-                }
+            if let Some(src_idx) = req.index {
+                move_item_to_op(
+                    manifest,
+                    &req.container,
+                    src_idx,
+                    &req.target_container,
+                    req.target_index,
+                )
+                .map_err(|e| e.to_string())?;
             }
-            true
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -668,6 +425,7 @@ pub async fn structure_manuscript_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
+    let _ms_guard = state.manuscript_lock.lock().await;
     let ws = match load_ws_api(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
@@ -688,13 +446,17 @@ pub async fn structure_manuscript_handler(
             "Manuscript structure changed on disk; reload before editing.",
         );
     }
+    let before = capture_before_snapshot(&ws.root, &slug);
     let mut manifest: PaperManifest = match toml::from_str(&manifest_raw) {
         Ok(m) => m,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
     manifest.normalize_headings();
     let src_path = dir.join(manifest.engine.source_filename());
-    let existing_src = fs::read_to_string(&src_path).unwrap_or_default();
+    let existing_src = match read_optional_file(&src_path) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
 
     if req.op == "strip_llm_blockers" {
         let cleaned: Vec<&str> = existing_src
@@ -708,21 +470,15 @@ pub async fn structure_manuscript_handler(
         if let Err(e) = atomic_write_bytes(&src_path, next_src.as_bytes()) {
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
+        record_after_snapshot(&state, &slug, "Strip LLM artifact lines", None, before);
         let ws_eval = evaluate_workspace(&ws);
-        let drivers = load_drivers(&state.root).unwrap_or_default();
-        return match build_manuscript_partial(
+        return match build_partial_for_state(
+            &state,
             &ws,
             &ws_eval,
-            &drivers,
             &slug,
-            ManuscriptViewOpts {
-                active_slug: Some(&slug),
-                active_job: None,
-                msg: Some("Stripped leftover LLM artifact lines."),
-                err: None,
-            },
-            state.mode,
-            &state.csrf_token,
+            Some("Stripped leftover LLM artifact lines."),
+            None,
         ) {
             Ok(partial) => {
                 Json(serde_json::json!({ "ok": true, "partial": partial })).into_response()
@@ -732,70 +488,73 @@ pub async fn structure_manuscript_handler(
     }
 
     let ws_eval = evaluate_workspace(&ws);
+
+    if req.op == "set_proof_mode" {
+        let slot_id = req.slot.trim();
+        if slot_id.is_empty() {
+            return json_err(StatusCode::BAD_REQUEST, "Missing `slot` for proof mode op");
+        }
+        let raw = if !req.placement.trim().is_empty() {
+            req.placement.as_str()
+        } else {
+            req.mode.as_str()
+        };
+        let Some(placement) = ProofPlacement::parse(raw, None) else {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid proof placement `{raw}`"),
+            );
+        };
+        let label = match placement {
+            ProofPlacement::Deferred { .. } => "Defer proof to Appendix",
+            ProofPlacement::Included => "Include proof inline",
+            ProofPlacement::Sketch => "Switch proof to sketch",
+            ProofPlacement::Omit => "Omit proof",
+        };
+        let out = match set_proof_placement_op(&ws, &ws_eval, &slug, slot_id, placement) {
+            Ok(o) => o,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        record_after_snapshot(&state, &slug, label, None, before);
+        return match build_partial_for_state(&state, &ws, &ws_eval, &slug, None, None) {
+            Ok(partial) => Json(serde_json::json!({
+                "ok": true,
+                "partial": partial,
+                "statement_slot": out.statement_slot,
+                "proof_slot": out.proof_slot
+            }))
+            .into_response(),
+            Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
+
     let parsed = parse_fenced_manuscript(&existing_src, manifest.engine);
-    let mut stash = load_prose_stash(&ws.root, &slug).unwrap_or_default();
+    let mut stash = match load_prose_stash(&ws.root, &slug) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let stash_len_before = stash.entries.len();
     let mut prose_overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut new_prose_id: Option<String> = None;
     let mut focus_sec_id: Option<String> = None;
-    let mut slot_followup = PostSyncSlotFollowup::None;
 
-    let handled = if req.op == "set_card_env" || req.op == "set_card_display_title" {
-        let pre_insp = inspect_manuscript(&ws, &ws_eval, &slug).ok();
-        let slot_key = req.slot.trim();
-        let target_item = if !slot_key.is_empty() {
-            find_card_item_by_slot_mut(&mut manifest, slot_key)
-        } else {
-            container_items_mut(&mut manifest, &req.container)
-                .and_then(|items| req.index.and_then(|idx| items.get_mut(idx)))
-        };
-        if let Some(PaperItem::Card {
-            card,
-            mode,
-            env,
-            slot,
-            display_title,
-            ..
-        }) = target_item
-        {
-            let eff_slot = PaperItem::card_slot_id(card, *mode, slot.as_deref());
-            if req.op == "set_card_env" {
-                let Some(next_env) = CardEnvKind::parse(&req.env) else {
-                    return json_err(
-                        StatusCode::BAD_REQUEST,
-                        format!("Invalid env `{}`", req.env),
-                    );
-                };
-                *env = next_env;
-            } else if req.clear_display_title {
-                *display_title = None;
-            } else if let Some(ref dt) = req.display_title {
-                *display_title = Some(dt.trim().to_string());
-            }
-            let prev_state = pre_insp
-                .as_ref()
-                .and_then(|pi| pi.slots.get(&eff_slot))
-                .map(|s| s.state);
-            slot_followup = match prev_state {
-                Some(CardSyncState::Synced) => PostSyncSlotFollowup::AcceptSlot(eff_slot),
-                Some(CardSyncState::LocalOverride) => {
-                    PostSyncSlotFollowup::RewriteWrapper(eff_slot)
-                }
-                _ => PostSyncSlotFollowup::None,
-            };
-        }
-        true
-    } else {
-        apply_section_op(&req, &mut manifest, &parsed, &mut stash, &mut focus_sec_id)
-            || apply_item_op(
+    let handled =
+        match apply_section_op(&req, &mut manifest, &parsed, &mut stash, &mut focus_sec_id) {
+            Ok(true) => true,
+            Ok(false) => match apply_item_op(
+                &ws,
                 &req,
                 &mut manifest,
                 &parsed,
                 &mut stash,
                 &mut prose_overrides,
                 &mut new_prose_id,
-            )
-    };
+            ) {
+                Ok(b) => b,
+                Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+            },
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+        };
     if !handled {
         return json_err(StatusCode::BAD_REQUEST, format!("Unknown op `{}`", req.op));
     }
@@ -809,32 +568,18 @@ pub async fn structure_manuscript_handler(
     {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    let sync_action = match &slot_followup {
-        PostSyncSlotFollowup::AcceptSlot(s) => CardSyncAction::AcceptSlot(s.clone()),
-        _ => CardSyncAction::PreserveExisting,
-    };
-    if let Err(e) = sync_manuscript_files(&ws, &ws_eval, &slug, &sync_action, &prose_overrides) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    if let PostSyncSlotFollowup::RewriteWrapper(ref slot_id) = slot_followup {
-        let _ = rewrite_slot_outer_wrapper_in_file(&ws, &ws_eval, &slug, slot_id);
-    }
-
-    let drivers = load_drivers(&state.root).unwrap_or_default();
-    match build_manuscript_partial(
+    if let Err(e) = sync_manuscript_files(
         &ws,
         &ws_eval,
-        &drivers,
         &slug,
-        ManuscriptViewOpts {
-            active_slug: Some(&slug),
-            active_job: None,
-            msg: None,
-            err: None,
-        },
-        state.mode,
-        &state.csrf_token,
+        &CardSyncAction::PreserveExisting,
+        &prose_overrides,
     ) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    record_after_snapshot(&state, &slug, history_label_for_op(&req.op), None, before);
+
+    match build_partial_for_state(&state, &ws, &ws_eval, &slug, None, None) {
         Ok(partial) => Json(serde_json::json!({
             "ok": true,
             "partial": partial,

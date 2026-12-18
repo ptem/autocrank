@@ -169,6 +169,7 @@ pub fn create_manuscript_with_options(
             id: "sec-1".to_string(),
             title: "Introduction".to_string(),
             level: 1,
+            appendix: false,
             items: vec![PaperItem::Prose {
                 prose: "prose-intro".to_string(),
                 label: Some("Introduction".to_string()),
@@ -177,6 +178,10 @@ pub fn create_manuscript_with_options(
             subsections: Vec::new(),
         }],
     };
+    if let Some(ref seed_target) = opts.seed {
+        validate_seed_target(ws, seed_target)?;
+    }
+
     save_paper_manifest(&ws.root, &opts.slug, &manifest)?;
 
     let mut prose_init = BTreeMap::new();
@@ -208,6 +213,41 @@ pub fn create_manuscript_with_options(
     Ok(src_path)
 }
 
+fn validate_seed_target(ws: &Workspace, target: &SeedTarget) -> Result<()> {
+    match target {
+        SeedTarget::Thread(th) => {
+            let td = ws
+                .threads
+                .get(th)
+                .ok_or_else(|| anyhow!("unknown thread `{th}`"))?;
+            if !td.parse_errors.is_empty() {
+                bail!(
+                    "cannot seed thread `{th}` because {} card(s) failed to parse: {}",
+                    td.parse_errors.len(),
+                    td.parse_errors.join("; ")
+                );
+            }
+        }
+        SeedTarget::Cone { thread, card } => {
+            let td = ws
+                .threads
+                .get(thread)
+                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+            if !td.parse_errors.is_empty() {
+                bail!(
+                    "cannot seed cone `{thread}/{card}` because {} card(s) in `{thread}` failed to parse: {}",
+                    td.parse_errors.len(),
+                    td.parse_errors.join("; ")
+                );
+            }
+            if !td.claims.contains_key(card) {
+                bail!("unknown card `{thread}/{card}`");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Seed active non-dead-end cards from a thread or an upstream card cone into an existing
 /// manuscript in topological dependency order, skipping cards already placed.
 pub fn seed_manuscript(
@@ -216,6 +256,7 @@ pub fn seed_manuscript(
     slug: &str,
     target: SeedTarget,
 ) -> Result<SeedOutcome> {
+    validate_seed_target(ws, &target)?;
     let mut manifest = load_paper_manifest(&ws.root, slug)?;
 
     let (section_title, raw_refs): (String, Vec<String>) = match &target {
@@ -329,6 +370,7 @@ pub fn seed_manuscript(
             id: sec_id,
             title: "Preliminaries and definitions".to_string(),
             level: 1,
+            appendix: false,
             items,
             subsections: Vec::new(),
         });
@@ -346,6 +388,7 @@ pub fn seed_manuscript(
             id: sec_id,
             title,
             level: 1,
+            appendix: false,
             items,
             subsections: Vec::new(),
         });

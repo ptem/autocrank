@@ -431,7 +431,7 @@ pub fn render_thread_inspector_drawer(
             )
         };
         iface_rows.push_str(&format!(
-            r#"<div class="pm-iface-row"><div class="pm-iface-l"><span class="st-dot {tone}"></span><span class="pm-kind mono">{kind_lbl}</span><a href="/t/{slug_e}/c/{cid_e}" class="pm-iface-title">{ct}</a></div>{exp_ctrl}</div>"#,
+            r#"<div class="pm-iface-row"><div class="pm-iface-l"><span class="st-dot {tone}"></span><span class="pm-kind mono">{kind_lbl}</span><a href="/t/{slug_e}/c/{cid_e}" data-card-modal="{slug_e}/{cid_e}" class="pm-iface-title" title="Inspect card details (Ctrl/middle-click opens Workbench)">{ct}</a></div>{exp_ctrl}</div>"#,
             cid_e = escape_html(cid),
             ct = escape_html(&doc.frontmatter.title),
         ));

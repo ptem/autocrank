@@ -1,3 +1,4 @@
+mod card_modal;
 mod graph;
 mod job_stream;
 mod ledger;
@@ -17,6 +18,7 @@ mod thread_nav;
 mod ui;
 mod workbench;
 
+pub use card_modal::render_card_modal_fragment;
 pub use graph::{
     GraphLiveControls, SignoffModalScope, render_card_preview_drawer,
     render_excerpt_preview_drawer, render_graph_page, render_graph_page_with_opts,
@@ -32,7 +34,7 @@ pub use project_map::{render_project_map_page, render_thread_inspector_drawer};
 pub use settings::{
     normalize_settings_section, render_settings_overlay, render_settings_page, repo_override_keys,
 };
-pub use shell::PageChrome;
+pub use shell::{PageChrome, render_empty_workspace_page};
 pub use stats::render_stats_page;
 pub use sync::{SyncConflictView, SyncWebReport, render_sync_page};
 pub use workbench::{render_claim_diff_fragment, render_claim_panes, render_claim_workbench};

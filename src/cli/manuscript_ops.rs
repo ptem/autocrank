@@ -1,11 +1,13 @@
+use crate::cli::manuscript_struct::resolve_insertion_target;
 use crate::cli::resolve_root;
 use crate::manuscript::{
-    CardEnvKind, CardRenderMode, CardSyncAction, CardSyncState, PaperItem, SeedTarget,
-    SlotEditRequest, SlotFidelityState, SlotProofState, evaluate_all_slot_audits,
-    inspect_manuscript, load_manuscript_slot_receipts, load_paper_manifest,
-    rewrite_slot_outer_wrapper_in_file, run_manuscript_prechecks_with_slot_evals,
-    save_paper_manifest, seed_manuscript, splice_backing_proofs_into_slot, sync_manuscript_files,
-    update_prose_block_in_file, update_slot_block_in_file,
+    CardEnvKind, CardRenderMode, CardSyncAction, CardSyncState, PaperItem, ProofPlacement,
+    SeedTarget, SlotEditRequest, SlotFidelityState, SlotProofState, evaluate_all_slot_audits,
+    find_item_location, inspect_manuscript, load_manuscript_slot_receipts, load_paper_manifest,
+    move_item_to_op, rewrite_slot_outer_wrapper_in_file, run_manuscript_prechecks_with_slot_evals,
+    save_paper_manifest, seed_manuscript, set_proof_placement_op, splice_backing_proofs_into_slot,
+    sync_companion_proof_env, sync_manuscript_files, update_prose_block_in_file,
+    update_slot_block_in_file,
 };
 use crate::merkle::evaluate_workspace;
 use crate::workspace::Workspace;
@@ -84,6 +86,12 @@ pub(crate) struct ManuscriptSetProseArgs {
     /// Section id to append a brand-new prose block into if `<prose-id>` is not yet in `paper.toml`
     #[arg(long)]
     pub section: Option<String>,
+    /// Insert or reposition immediately before an existing slot id, prose id, or card ref
+    #[arg(long, conflicts_with = "after")]
+    pub before: Option<String>,
+    /// Insert or reposition immediately after an existing slot id, prose id, or card ref
+    #[arg(long, conflicts_with = "before")]
+    pub after: Option<String>,
     /// Optional short label for a new prose block
     #[arg(long)]
     pub label: Option<String>,
@@ -96,8 +104,17 @@ pub(crate) struct ManuscriptSetSlotArgs {
     /// Card slot id (e.g. `main/thm-1:full`)
     pub slot: String,
     /// Render mode: full | statement | proof | sketch | appendix
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["defer_proof", "undefer_proof"])]
     pub mode: Option<String>,
+    /// Defer this card's proof into an Appendix section (sets main slot to statement + adds proof slot in §A)
+    #[arg(long, conflicts_with_all = ["mode", "undefer_proof"])]
+    pub defer_proof: bool,
+    /// Target Appendix section id when using `--defer-proof` (defaults to existing or new `sec-appendix`)
+    #[arg(long, requires = "defer_proof")]
+    pub appendix_section: Option<String>,
+    /// Return a deferred proof from Appendix back into the main card slot (`full` mode)
+    #[arg(long, conflicts_with_all = ["mode", "defer_proof"])]
+    pub undefer_proof: bool,
     /// Theorem environment: auto | theorem | lemma | proposition | corollary | definition | example | remark | conjecture
     #[arg(long)]
     pub env: Option<String>,
@@ -430,9 +447,15 @@ pub(crate) fn run_manuscript_set_prose(
     }
 
     if !found {
-        let Some(ref sec_id) = args.section else {
+        let (sec_opt, idx_opt) = resolve_insertion_target(
+            &manifest,
+            args.section.as_deref(),
+            args.before.as_deref(),
+            args.after.as_deref(),
+        )?;
+        let Some(ref sec_id) = sec_opt else {
             bail!(
-                "prose block `{}` not found in `manuscripts/{}/paper.toml`; pass `--section <sec-id>` to create it",
+                "prose block `{}` not found in `manuscripts/{}/paper.toml`; pass `--section <sec-id>` (or `--before`/`--after`) to create it",
                 args.prose_id,
                 args.slug
             );
@@ -442,11 +465,27 @@ pub(crate) fn run_manuscript_set_prose(
             .iter_mut()
             .find(|s| s.id == *sec_id)
             .ok_or_else(|| anyhow!("unknown section `{sec_id}` in manuscript `{}`", args.slug))?;
-        sec.items.push(PaperItem::Prose {
-            prose: args.prose_id.clone(),
-            label: args.label,
-            setup: args.setup.unwrap_or(false),
-        });
+        let ins_idx = idx_opt.unwrap_or(sec.items.len()).min(sec.items.len());
+        sec.items.insert(
+            ins_idx,
+            PaperItem::Prose {
+                prose: args.prose_id.clone(),
+                label: args.label,
+                setup: args.setup.unwrap_or(false),
+            },
+        );
+        manifest_changed = true;
+    } else if args.before.is_some() || args.after.is_some() {
+        let (src_si, src_ii) = find_item_location(&manifest, &args.prose_id)?;
+        let src_sec_id = manifest.sections[src_si].id.clone();
+        let (dst_sec_opt, dst_idx_opt) = resolve_insertion_target(
+            &manifest,
+            args.section.as_deref(),
+            args.before.as_deref(),
+            args.after.as_deref(),
+        )?;
+        let dst_sec = dst_sec_opt.as_deref().unwrap_or(&src_sec_id);
+        move_item_to_op(&mut manifest, &src_sec_id, src_ii, dst_sec, dst_idx_opt)?;
         manifest_changed = true;
     }
 
@@ -473,6 +512,106 @@ pub(crate) fn run_manuscript_set_prose(
     Ok(())
 }
 
+fn resolve_cli_slot_id(
+    ws: &Workspace,
+    ws_eval: &crate::merkle::WorkspaceEvaluation,
+    slug: &str,
+    raw_slot: &str,
+    allow_stale_mode_fallback: bool,
+) -> Result<String> {
+    let insp = inspect_manuscript(ws, ws_eval, slug)?;
+    let query = raw_slot.trim();
+    if insp.slots.contains_key(query) {
+        return Ok(query.to_string());
+    }
+    let matches_for_card = |card_ref: &str| -> Vec<&crate::manuscript::CardSlotInspection> {
+        insp.slots
+            .values()
+            .filter(|s| s.card_ref == card_ref)
+            .collect()
+    };
+    let pick_unique =
+        |cand: Vec<&crate::manuscript::CardSlotInspection>| -> Result<Option<String>> {
+            if cand.len() == 1 {
+                return Ok(Some(cand[0].slot.clone()));
+            }
+            let non_proof: Vec<_> = cand
+                .iter()
+                .copied()
+                .filter(|s| s.mode != CardRenderMode::Proof)
+                .collect();
+            if non_proof.len() == 1 {
+                return Ok(Some(non_proof[0].slot.clone()));
+            }
+            if cand.len() > 1 {
+                let list: Vec<&str> = cand.iter().map(|s| s.slot.as_str()).collect();
+                bail!(
+                    "ambiguous card reference `{query}` in manuscript `{slug}` (matching slots: {})",
+                    list.join(", ")
+                );
+            }
+            Ok(None)
+        };
+    if !query.contains(':')
+        && let Some(resolved) = pick_unique(matches_for_card(query))?
+    {
+        return Ok(resolved);
+    }
+    if allow_stale_mode_fallback
+        && let Some((card_part, _)) = query.split_once(':')
+        && let Some(resolved) = pick_unique(matches_for_card(card_part))?
+    {
+        return Ok(resolved);
+    }
+    bail!("unknown card slot `{raw_slot}` in manuscript `{slug}`")
+}
+
+fn warn_dangling_refs_for_label(
+    ws: &Workspace,
+    slug: &str,
+    engine: crate::manuscript::ManuscriptEngine,
+    old_label: &str,
+    new_label: &str,
+) {
+    let Ok(dir) = crate::manuscript::manuscript_dir(&ws.root, slug) else {
+        return;
+    };
+    let src_path = dir.join(engine.source_filename());
+    let Ok(raw) = std::fs::read_to_string(&src_path) else {
+        return;
+    };
+    let mut hit_lines = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let lno = idx + 1;
+        let hit = match engine {
+            crate::manuscript::ManuscriptEngine::Tex => {
+                let code = line.split('%').next().unwrap_or(line);
+                ["\\ref{", "\\eqref{", "\\autoref{", "\\cref{", "\\Cref{"]
+                    .iter()
+                    .any(|cmd| {
+                        crate::manuscript::extract_braced_args(code, cmd)
+                            .into_iter()
+                            .any(|r| r == old_label)
+                    })
+            }
+            crate::manuscript::ManuscriptEngine::Typst => {
+                let code = line.split("//").next().unwrap_or(line);
+                code.contains(&format!("@{old_label}"))
+            }
+        };
+        if hit {
+            hit_lines.push(lno.to_string());
+        }
+    }
+    if !hit_lines.is_empty() {
+        eprintln!(
+            "[warn] `--env` renamed label `{old_label}` -> `{new_label}`, but {} line(s) still reference `{old_label}` (lines {}); update prose/local overrides or run `autocrank manuscript sync {slug}`.",
+            hit_lines.len(),
+            hit_lines.join(", ")
+        );
+    }
+}
+
 pub(crate) fn run_manuscript_set_slot(
     cli_root: Option<PathBuf>,
     args: ManuscriptSetSlotArgs,
@@ -480,11 +619,128 @@ pub(crate) fn run_manuscript_set_slot(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
+
+    let is_placement_or_mode = args.defer_proof || args.undefer_proof || args.mode.is_some();
+    let mut active_slot =
+        resolve_cli_slot_id(&ws, &ws_eval, &args.slug, &args.slot, is_placement_or_mode)?;
+    // Handle proof-placement / mode transitions first via shared carryover op so local edits,
+    // conflicts, and companion Appendix proofs stay intact.
+    if args.defer_proof {
+        let out = set_proof_placement_op(
+            &ws,
+            &ws_eval,
+            &args.slug,
+            &active_slot,
+            ProofPlacement::Deferred {
+                appendix_sec_id: args.appendix_section,
+            },
+        )?;
+        active_slot = out.statement_slot;
+    } else if args.undefer_proof {
+        let out = set_proof_placement_op(
+            &ws,
+            &ws_eval,
+            &args.slug,
+            &active_slot,
+            ProofPlacement::Included,
+        )?;
+        active_slot = out.statement_slot;
+    } else if let Some(ref m_raw) = args.mode {
+        let cmode = CardRenderMode::parse(m_raw).ok_or_else(|| {
+            anyhow!("invalid `--mode {m_raw}` (expected full|statement|proof|sketch|appendix)")
+        })?;
+        match cmode {
+            CardRenderMode::Full => {
+                let out = set_proof_placement_op(
+                    &ws,
+                    &ws_eval,
+                    &args.slug,
+                    &active_slot,
+                    ProofPlacement::Included,
+                )?;
+                active_slot = out.statement_slot;
+            }
+            CardRenderMode::Statement => {
+                let out = set_proof_placement_op(
+                    &ws,
+                    &ws_eval,
+                    &args.slug,
+                    &active_slot,
+                    ProofPlacement::Omit,
+                )?;
+                active_slot = out.statement_slot;
+            }
+            CardRenderMode::Sketch => {
+                let out = set_proof_placement_op(
+                    &ws,
+                    &ws_eval,
+                    &args.slug,
+                    &active_slot,
+                    ProofPlacement::Sketch,
+                )?;
+                active_slot = out.statement_slot;
+            }
+            CardRenderMode::Proof | CardRenderMode::Appendix => {
+                let mut m_tmp = load_paper_manifest(&root, &args.slug)?;
+                let mut switched = false;
+                for sec in &mut m_tmp.sections {
+                    for it in &mut sec.items {
+                        if let PaperItem::Card {
+                            card, mode, slot, ..
+                        } = it
+                            && PaperItem::card_slot_id(card, *mode, slot.as_deref()) == active_slot
+                        {
+                            *slot = None;
+                            *mode = cmode;
+                            active_slot = PaperItem::card_slot_id(card, *mode, None);
+                            switched = true;
+                            break;
+                        }
+                    }
+                    if switched {
+                        break;
+                    }
+                }
+                if !switched {
+                    bail!(
+                        "unknown card slot `{}` in manuscript `{}`",
+                        args.slot,
+                        args.slug
+                    );
+                }
+                m_tmp.ensure_unique_slots();
+                save_paper_manifest(&root, &args.slug, &m_tmp)?;
+                sync_manuscript_files(
+                    &ws,
+                    &ws_eval,
+                    &args.slug,
+                    &CardSyncAction::PreserveExisting,
+                    &BTreeMap::new(),
+                )?;
+            }
+        }
+    }
+
     let pre_insp = inspect_manuscript(&ws, &ws_eval, &args.slug)?;
-    let prev_state = pre_insp.slots.get(&args.slot).map(|s| s.state);
+    let prev_state = pre_insp.slots.get(&active_slot).map(|s| s.state);
+    let was_fenced = pre_insp.parsed.card_blocks.contains_key(&active_slot);
+    let old_label_key = pre_insp
+        .slots
+        .get(&active_slot)
+        .map(|s| s.label_key.clone())
+        .unwrap_or_default();
+    let prev_synced_slots: std::collections::BTreeSet<String> = pre_insp
+        .slots
+        .iter()
+        .filter(|(k, s)| k.as_str() != active_slot && s.state == CardSyncState::Synced)
+        .map(|(k, _)| k.clone())
+        .collect();
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
-    let mut target_slot_after = args.slot.clone();
+    let mut target_slot_after = String::new();
+    let mut target_card_ref = String::new();
+    let mut target_mode = CardRenderMode::Full;
+    let mut changed_env: Option<CardEnvKind> = None;
     let mut manifest_changed = false;
     let mut wrapper_changed = false;
     let mut found = false;
@@ -503,43 +759,40 @@ pub(crate) fn run_manuscript_set_slot(
                 display_title,
                 backing,
             } = it
-                && PaperItem::card_slot_id(card, *mode, slot.as_deref()) == args.slot
+                && PaperItem::card_slot_id(card, *mode, slot.as_deref()) == active_slot
             {
                 found = true;
-                if let Some(ref m_raw) = args.mode {
-                    let cmode = CardRenderMode::parse(m_raw).ok_or_else(|| {
-                        anyhow!("invalid `--mode {m_raw}` (expected full|statement|proof|sketch|appendix)")
-                    })?;
-                    let old_base = format!("{card}:{}", mode.as_str());
-                    if let Some(existing_s) = slot.as_deref()
-                        && (existing_s == old_base
-                            || existing_s.starts_with(&format!("{old_base}#")))
-                    {
-                        *slot = None;
-                    }
-                    *mode = cmode;
-                    manifest_changed = true;
-                    wrapper_changed = true;
-                }
+                target_card_ref = card.clone();
+                target_mode = *mode;
                 if let Some(ref e_raw) = args.env {
                     let cenv = CardEnvKind::parse(e_raw)
                         .ok_or_else(|| anyhow!("invalid `--env {e_raw}`"))?;
-                    *env = cenv;
-                    manifest_changed = true;
-                    wrapper_changed = true;
+                    if *env != cenv {
+                        *env = cenv;
+                        changed_env = Some(cenv);
+                        manifest_changed = true;
+                        wrapper_changed = true;
+                    }
                 }
                 if args.hide_title {
-                    *display_title = Some(String::new());
-                    manifest_changed = true;
-                    wrapper_changed = true;
+                    if *display_title != Some(String::new()) {
+                        *display_title = Some(String::new());
+                        manifest_changed = true;
+                        wrapper_changed = true;
+                    }
                 } else if args.clear_display_title {
-                    *display_title = None;
-                    manifest_changed = true;
-                    wrapper_changed = true;
+                    if display_title.is_some() {
+                        *display_title = None;
+                        manifest_changed = true;
+                        wrapper_changed = true;
+                    }
                 } else if let Some(ref dt) = args.display_title {
-                    *display_title = Some(dt.trim().to_string());
-                    manifest_changed = true;
-                    wrapper_changed = true;
+                    let next_dt = Some(dt.trim().to_string());
+                    if *display_title != next_dt {
+                        *display_title = next_dt;
+                        manifest_changed = true;
+                        wrapper_changed = true;
+                    }
                 }
                 if args.clear_backing {
                     backing.clear();
@@ -583,18 +836,29 @@ pub(crate) fn run_manuscript_set_slot(
         );
     }
 
+    let has_body_edit = args.statement_file.is_some()
+        || args.statement.is_some()
+        || args.proof_file.is_some()
+        || args.proof.is_some();
+
     if manifest_changed {
-        manifest.ensure_unique_slots();
-        save_paper_manifest(&root, &args.slug, &manifest)?;
-        let sync_action = if wrapper_changed && prev_state == Some(CardSyncState::Synced) {
-            CardSyncAction::AcceptSlot(target_slot_after.clone())
-        } else {
-            CardSyncAction::PreserveExisting
-        };
-        sync_manuscript_files(&ws, &ws_eval, &args.slug, &sync_action, &BTreeMap::new())?;
-        if wrapper_changed && prev_state == Some(CardSyncState::LocalOverride) {
-            rewrite_slot_outer_wrapper_in_file(&ws, &ws_eval, &args.slug, &target_slot_after)?;
-        }
+        sync_slot_manifest_update(SlotManifestSyncCtx {
+            root: &root,
+            ws: &ws,
+            ws_eval: &ws_eval,
+            slug: &args.slug,
+            manifest: &mut manifest,
+            target_slot_after: &target_slot_after,
+            target_card_ref: &target_card_ref,
+            target_mode,
+            old_label_key: &old_label_key,
+            prev_state,
+            prev_synced_slots: &prev_synced_slots,
+            changed_env,
+            wrapper_changed,
+            was_fenced,
+            has_body_edit,
+        })?;
     }
 
     let stmt_opt = if let Some(ref p) = args.statement_file {
@@ -637,5 +901,92 @@ pub(crate) fn run_manuscript_set_slot(
         "Updated slot `{}` in manuscript `{}`.",
         target_slot_after, args.slug
     );
+    Ok(())
+}
+
+struct SlotManifestSyncCtx<'a> {
+    root: &'a std::path::Path,
+    ws: &'a Workspace,
+    ws_eval: &'a crate::merkle::WorkspaceEvaluation,
+    slug: &'a str,
+    manifest: &'a mut crate::manuscript::PaperManifest,
+    target_slot_after: &'a str,
+    target_card_ref: &'a str,
+    target_mode: CardRenderMode,
+    old_label_key: &'a str,
+    prev_state: Option<CardSyncState>,
+    prev_synced_slots: &'a std::collections::BTreeSet<String>,
+    changed_env: Option<CardEnvKind>,
+    wrapper_changed: bool,
+    was_fenced: bool,
+    has_body_edit: bool,
+}
+
+fn sync_slot_manifest_update(ctx: SlotManifestSyncCtx<'_>) -> Result<()> {
+    ctx.manifest.ensure_unique_slots();
+    save_paper_manifest(ctx.root, ctx.slug, ctx.manifest)?;
+    let mut accept_set = std::collections::BTreeSet::new();
+    if ctx.wrapper_changed && ctx.prev_state == Some(CardSyncState::Synced) {
+        accept_set.insert(ctx.target_slot_after.to_string());
+    }
+    if ctx.changed_env.is_some() {
+        accept_set.extend(ctx.prev_synced_slots.iter().cloned());
+    }
+    let sync_action = if accept_set.is_empty() {
+        CardSyncAction::PreserveExisting
+    } else {
+        CardSyncAction::AcceptSlots(accept_set)
+    };
+    sync_manuscript_files(
+        ctx.ws,
+        ctx.ws_eval,
+        ctx.slug,
+        &sync_action,
+        &BTreeMap::new(),
+    )?;
+    if ctx.wrapper_changed
+        && ctx.was_fenced
+        && !ctx.has_body_edit
+        && matches!(
+            ctx.prev_state,
+            Some(
+                CardSyncState::LocalOverride
+                    | CardSyncState::CleanUpdate
+                    | CardSyncState::LocalConflict
+            )
+        )
+    {
+        let advance_local = ctx.prev_state == Some(CardSyncState::LocalOverride);
+        rewrite_slot_outer_wrapper_in_file(
+            ctx.ws,
+            ctx.ws_eval,
+            ctx.slug,
+            ctx.target_slot_after,
+            advance_local,
+        )?;
+    }
+    if let Some(ne) = ctx.changed_env
+        && ctx.target_mode != CardRenderMode::Proof
+        && !ctx.target_card_ref.is_empty()
+    {
+        sync_companion_proof_env(ctx.ws, ctx.ws_eval, ctx.slug, ctx.target_card_ref, ne)?;
+    }
+    if ctx.changed_env.is_some()
+        && !ctx.old_label_key.is_empty()
+        && let Ok(post_insp) = inspect_manuscript(ctx.ws, ctx.ws_eval, ctx.slug)
+        && let Some(new_lbl) = post_insp
+            .slots
+            .get(ctx.target_slot_after)
+            .map(|s| s.label_key.as_str())
+        && new_lbl != ctx.old_label_key
+    {
+        warn_dangling_refs_for_label(
+            ctx.ws,
+            ctx.slug,
+            ctx.manifest.engine,
+            ctx.old_label_key,
+            new_lbl,
+        );
+    }
     Ok(())
 }

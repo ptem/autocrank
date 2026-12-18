@@ -1,4 +1,4 @@
-use super::model::{PaperItem, PaperManifest, PaperSection};
+use super::model::{PaperManifest, PaperSection};
 
 pub fn heading_kind_label(level: u8) -> &'static str {
     match level {
@@ -8,31 +8,39 @@ pub fn heading_kind_label(level: u8) -> &'static str {
     }
 }
 
+fn appendix_major_label(n: usize) -> String {
+    if n == 0 {
+        return "A".to_string();
+    }
+    let mut rem = n;
+    let mut chars = Vec::new();
+    while rem > 0 {
+        rem -= 1;
+        chars.push((b'A' + (rem % 26) as u8) as char);
+        rem /= 26;
+    }
+    chars.into_iter().rev().collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadingMeta {
-    pub index: usize,
     pub level: u8,
     pub number: String,
-    pub major_number: usize,
+    pub major_label: String,
     pub sub_number: usize,
     pub subtree_end: usize,
-    pub child_count: usize,
     pub can_promote: bool,
     pub can_demote: bool,
-    pub demote_block_reason: Option<&'static str>,
-    pub can_move_up: bool,
-    pub can_move_down: bool,
-    pub subtree_prose_count: usize,
-    pub subtree_card_count: usize,
 }
 
 impl PaperManifest {
-    /// Flatten legacy `[[sections.subsections]]` entries into flat `level = 2` headings and enforce
-    /// valid LaTeX 1..=3 heading hierarchy (first heading is level 1; no heading skips a level).
+    /// Flatten legacy `[[sections.subsections]]` entries into flat `level = 2` headings, enforce
+    /// appendix-tail ordering (LaTeX `\appendix` is one-way), and enforce valid 1..=3 hierarchy.
     pub fn normalize_headings(&mut self) {
         let mut flat: Vec<PaperSection> = Vec::with_capacity(self.sections.len());
         for mut sec in std::mem::take(&mut self.sections) {
             sec.level = sec.level.clamp(1, 3);
+            let parent_app = sec.appendix;
             let legacy_subs = std::mem::take(&mut sec.subsections);
             flat.push(sec);
             for sub in legacy_subs {
@@ -40,21 +48,47 @@ impl PaperManifest {
                     id: sub.id,
                     title: sub.title,
                     level: 2,
+                    appendix: parent_app,
                     items: sub.items,
                     subsections: Vec::new(),
                 });
             }
         }
-        let mut prev_level = 0u8;
-        for sec in &mut flat {
-            if prev_level == 0 {
+        // Group level-1 subtrees so non-appendix sections always precede appendix sections,
+        // and every descendant inherits its top-level section's `appendix` flag.
+        let mut main_secs: Vec<PaperSection> = Vec::with_capacity(flat.len());
+        let mut app_secs: Vec<PaperSection> = Vec::new();
+        let mut in_app_subtree = false;
+        let mut seen_any = false;
+        for mut sec in flat {
+            if !seen_any || sec.level == 1 {
                 sec.level = 1;
-            } else if sec.level > prev_level + 1 {
-                sec.level = prev_level + 1;
+                in_app_subtree = sec.appendix;
+                seen_any = true;
+            } else {
+                sec.appendix = in_app_subtree;
             }
-            prev_level = sec.level;
+            if in_app_subtree {
+                app_secs.push(sec);
+            } else {
+                main_secs.push(sec);
+            }
         }
-        self.sections = flat;
+        let fix_levels = |list: &mut [PaperSection]| {
+            let mut prev_level = 0u8;
+            for sec in list {
+                if prev_level == 0 {
+                    sec.level = 1;
+                } else if sec.level > prev_level + 1 {
+                    sec.level = prev_level + 1;
+                }
+                prev_level = sec.level;
+            }
+        };
+        fix_levels(&mut main_secs);
+        fix_levels(&mut app_secs);
+        main_secs.extend(app_secs);
+        self.sections = main_secs;
     }
 
     pub fn top_level_section_count(&self) -> usize {
@@ -66,46 +100,40 @@ impl PaperManifest {
             return self.sections.len();
         };
         let lvl = sec.level.clamp(1, 3);
+        let app = sec.appendix;
         let mut end = idx + 1;
-        while end < self.sections.len() && self.sections[end].level.clamp(1, 3) > lvl {
+        while end < self.sections.len()
+            && self.sections[end].appendix == app
+            && self.sections[end].level.clamp(1, 3) > lvl
+        {
             end += 1;
         }
         end
     }
 
-    pub fn prev_sibling_index(&self, idx: usize) -> Option<usize> {
-        let lvl = self.sections.get(idx)?.level.clamp(1, 3);
-        let mut p = idx;
-        while p > 0 {
-            p -= 1;
-            let pl = self.sections[p].level.clamp(1, 3);
-            if pl < lvl {
-                return None;
-            }
-            if pl == lvl {
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    pub fn next_sibling_index(&self, idx: usize) -> Option<usize> {
-        let lvl = self.sections.get(idx)?.level.clamp(1, 3);
-        let end = self.subtree_end(idx);
-        (end < self.sections.len() && self.sections[end].level.clamp(1, 3) == lvl).then_some(end)
-    }
-
     pub fn heading_metas(&self) -> Vec<HeadingMeta> {
         let mut out = Vec::with_capacity(self.sections.len());
         let (mut c1, mut c2, mut c3) = (0usize, 0usize, 0usize);
+        let mut in_appendix = false;
         for (i, sec) in self.sections.iter().enumerate() {
             let lvl = sec.level.clamp(1, 3);
-            let number = match lvl {
+            if sec.appendix && !in_appendix {
+                in_appendix = true;
+                c1 = 0;
+                c2 = 0;
+                c3 = 0;
+            }
+            let (number, major_label) = match lvl {
                 1 => {
                     c1 += 1;
                     c2 = 0;
                     c3 = 0;
-                    format!("{c1}")
+                    let maj = if sec.appendix {
+                        appendix_major_label(c1)
+                    } else {
+                        format!("{c1}")
+                    };
+                    (maj.clone(), maj)
                 }
                 2 => {
                     if c1 == 0 {
@@ -113,7 +141,12 @@ impl PaperManifest {
                     }
                     c2 += 1;
                     c3 = 0;
-                    format!("{c1}.{c2}")
+                    let maj = if sec.appendix {
+                        appendix_major_label(c1)
+                    } else {
+                        format!("{c1}")
+                    };
+                    (format!("{maj}.{c2}"), maj)
                 }
                 _ => {
                     if c1 == 0 {
@@ -123,52 +156,28 @@ impl PaperManifest {
                         c2 = 1;
                     }
                     c3 += 1;
-                    format!("{c1}.{c2}.{c3}")
+                    let maj = if sec.appendix {
+                        appendix_major_label(c1)
+                    } else {
+                        format!("{c1}")
+                    };
+                    (format!("{maj}.{c2}.{c3}"), maj)
                 }
             };
             let end = self.subtree_end(i);
-            let (can_demote, demote_block_reason) = if lvl >= 3 {
-                (false, Some("Maximum heading depth (3 levels) reached"))
-            } else if i == 0 {
-                (false, Some("First heading must remain a top-level section"))
-            } else if self.sections[i - 1].level.clamp(1, 3) < lvl {
-                (
-                    false,
-                    Some("Needs a preceding heading at the same depth to nest under"),
-                )
-            } else if (i..end).any(|k| self.sections[k].level.clamp(1, 3) >= 3) {
-                (
-                    false,
-                    Some("Contains a subsubsection (max heading depth is 3)"),
-                )
-            } else {
-                (true, None)
-            };
-            let mut subtree_prose_count = 0usize;
-            let mut subtree_card_count = 0usize;
-            for s in &self.sections[i..end] {
-                for it in &s.items {
-                    match it {
-                        PaperItem::Prose { .. } => subtree_prose_count += 1,
-                        PaperItem::Card { .. } => subtree_card_count += 1,
-                    }
-                }
-            }
+            let can_demote = lvl < 3
+                && i > 0
+                && self.sections[i - 1].appendix == sec.appendix
+                && self.sections[i - 1].level.clamp(1, 3) >= lvl
+                && !(i..end).any(|k| self.sections[k].level.clamp(1, 3) >= 3);
             out.push(HeadingMeta {
-                index: i,
                 level: lvl,
                 number,
-                major_number: c1,
+                major_label,
                 sub_number: c2,
                 subtree_end: end,
-                child_count: end.saturating_sub(i + 1),
                 can_promote: lvl > 1,
                 can_demote,
-                demote_block_reason,
-                can_move_up: self.prev_sibling_index(i).is_some(),
-                can_move_down: self.next_sibling_index(i).is_some(),
-                subtree_prose_count,
-                subtree_card_count,
             });
         }
         out
@@ -202,33 +211,6 @@ impl PaperManifest {
         }
         self.normalize_headings();
         true
-    }
-
-    pub fn move_heading_sibling(&mut self, idx: usize, delta: isize) -> bool {
-        self.normalize_headings();
-        if delta < 0 {
-            let Some(prev) = self.prev_sibling_index(idx) else {
-                return false;
-            };
-            let end = self.subtree_end(idx);
-            let block: Vec<PaperSection> = self.sections.drain(idx..end).collect();
-            self.sections.splice(prev..prev, block);
-            self.normalize_headings();
-            return true;
-        }
-        if delta > 0 {
-            let Some(next) = self.next_sibling_index(idx) else {
-                return false;
-            };
-            let end = self.subtree_end(idx);
-            let next_end = self.subtree_end(next);
-            let block: Vec<PaperSection> = self.sections.drain(idx..end).collect();
-            let dst = next_end.saturating_sub(block.len());
-            self.sections.splice(dst..dst, block);
-            self.normalize_headings();
-            return true;
-        }
-        false
     }
 
     pub fn drag_move_heading_subtree(&mut self, src: usize, target_index: usize) -> bool {

@@ -241,3 +241,31 @@ pub fn format_command_vec(cmd: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvCharCapState {
+    Unset,
+    Active(Option<usize>),
+    Invalid(String),
+}
+
+pub fn parse_env_manuscript_char_cap(raw: Option<&str>) -> EnvCharCapState {
+    let Some(s) = raw else {
+        return EnvCharCapState::Unset;
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return EnvCharCapState::Unset;
+    }
+    match crate::settings::parse_manuscript_char_cap_input(trimmed) {
+        Ok(Some(0)) => EnvCharCapState::Active(None),
+        Ok(Some(n)) => EnvCharCapState::Active(Some(n)),
+        Ok(None) => EnvCharCapState::Unset,
+        Err(_) => EnvCharCapState::Invalid(trimmed.to_string()),
+    }
+}
+
+pub fn inspect_env_manuscript_char_cap() -> EnvCharCapState {
+    let val = std::env::var("AUTOCRANK_MANUSCRIPT_CHAR_CAP").ok();
+    parse_env_manuscript_char_cap(val.as_deref())
+}
