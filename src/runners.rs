@@ -293,12 +293,18 @@ fn check_lean_text_for_bypass(
 }
 
 /// Recursively collect local `.lean` files under `dir` up to `max_files`, returning `true` if the
-/// scan was truncated (at least one additional `.lean` file exists beyond `max_files`).
+/// scan was truncated or encountered an unreadable directory/entry (fail-closed).
 fn collect_local_lean_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return false;
+        return true;
     };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for item in rd {
+        match item {
+            Ok(e) => entries.push(e.path()),
+            Err(_) => return true,
+        }
+    }
     entries.sort();
     for p in entries {
         let name = p.file_name().and_then(OsStr::to_str).unwrap_or("");
@@ -578,28 +584,12 @@ pub async fn execute_bound_check(
     claim_id: &str,
     check_id: &str,
 ) -> Result<CheckReceipt> {
-    execute_bound_check_with_env(ws, thread_slug, claim_id, check_id, false).await
-}
-
-/// Like `execute_bound_check`, optionally propagating `AUTOCRANK_COOK_WORKER=1` into the
-/// check subprocess environment during automated `cook`/`swarm` runs.
-pub async fn execute_bound_check_with_env(
-    ws: &Workspace,
-    thread_slug: &str,
-    claim_id: &str,
-    check_id: &str,
-    cook_worker: bool,
-) -> Result<CheckReceipt> {
     match execute_bound_check_with_options(
         ws,
         thread_slug,
         claim_id,
         check_id,
-        BoundCheckOptions {
-            timeout: None,
-            cancel_rx: None,
-            cook_worker,
-        },
+        BoundCheckOptions::default(),
     )
     .await?
     {
@@ -1060,14 +1050,22 @@ async fn run_lean_formal_check(
         if rem.is_zero() {
             return Ok(LeanCheckOutcome::TimedOut);
         }
-        let (lc_bin, lc_args): (&str, Vec<&str>) = if let Some((lb, ref pref)) = lake_prefix {
-            let mut a = pref.clone();
-            a.extend(["env", "leanchecker", "--fresh", module.as_str()]);
-            (lb, a)
-        } else {
-            ("leanchecker", vec!["--fresh", module.as_str()])
+        let Some((lb, ref pref)) = lake_prefix else {
+            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                passed: false,
+                exit_code: EXIT_MISSING_MODULE,
+                stdout: clean_stdout,
+                stderr: format!(
+                    "{stderr}\n[autocrank] `fresh_checker = true` requires `lake` on PATH for formal_proof check `{}`",
+                    spec.id
+                ),
+                lean_axioms: Some(axioms),
+                lean_signature: sig,
+            }));
         };
-        let mut lc_cmd = Command::new(lc_bin);
+        let mut lc_args = pref.clone();
+        lc_args.extend(["env", "leanchecker", "--fresh", module.as_str()]);
+        let mut lc_cmd = Command::new(lb);
         lc_cmd.args(&lc_args).current_dir(&workdir);
         if cook_worker {
             lc_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
@@ -1093,7 +1091,7 @@ async fn run_lean_formal_check(
                     exit_code: EXIT_FRESH_CHECKER_FAIL,
                     stdout: clean_stdout,
                     stderr: format!(
-                        "{stderr}\n[autocrank] failed to spawn `{lc_bin} {}`: {e} (install `leanchecker` or disable `fresh_checker`)",
+                        "{stderr}\n[autocrank] failed to spawn `{lb} {}`: {e} (install `leanchecker` or disable `fresh_checker`)",
                         lc_args.join(" ")
                     ),
                     lean_axioms: Some(axioms),

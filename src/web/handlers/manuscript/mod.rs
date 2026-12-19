@@ -13,7 +13,6 @@ pub use slots::{
 };
 pub use structure::structure_manuscript_handler;
 
-use crate::drivers::load_drivers;
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, FormatFormFields, ManuscriptEngine,
     ManuscriptStartPreset, SeedTarget, compile_manuscript_pdf, compute_slot_diff_hunks,
@@ -25,7 +24,8 @@ use crate::manuscript::{
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
-    form_error_response, load_ws_api, load_ws_cached, serve_pdf_file, verify_mutation, wants_json,
+    form_error_response, load_ws_api, load_ws_cached, load_ws_cached_api, serve_pdf_file,
+    verify_mutation, wants_json,
 };
 use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views::manuscript::{
@@ -83,7 +83,13 @@ pub async fn manuscript_index_handler(
 ) -> Result<Response, Response> {
     let cw = load_ws_cached(&state)?;
     let ws = &cw.ws;
-    let list = list_manuscripts(&ws.root).unwrap_or_default();
+    let (list, list_err) = match list_manuscripts(&ws.root) {
+        Ok(l) => (l, None),
+        Err(e) => (
+            Vec::new(),
+            Some(format!("Could not list manuscripts: {e:#}")),
+        ),
+    };
     if let Some(first) = list.first() {
         let mut dest = format!("/manuscript/{}", percent_encode_query(&first.slug));
         if let Some(ref t) = q.t
@@ -100,6 +106,7 @@ pub async fn manuscript_index_handler(
     let ws_eval = cw.eval();
     let drivers = cw.drivers();
     let chrome = state.page_chrome().await;
+    let err = q.err.as_deref().or(list_err.as_deref());
     let html = render_manuscript_page(
         ws,
         td,
@@ -109,7 +116,7 @@ pub async fn manuscript_index_handler(
             active_slug: None,
             active_job: None,
             msg: q.msg.as_deref(),
-            err: q.err.as_deref(),
+            err,
             history: None,
         },
         chrome,
@@ -164,9 +171,10 @@ pub async fn manuscript_partial_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return Err(json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug"));
     }
-    let ws = load_ws_api(&state)?;
-    let ws_eval = evaluate_workspace(&ws);
-    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
+    let drivers = cw.drivers();
     let active_job = if state.mode.is_read_only() {
         None
     } else {
@@ -174,7 +182,7 @@ pub async fn manuscript_partial_handler(
     };
     let history = state.manuscript_history_summary(&slug);
     let payload = build_manuscript_partial(
-        &ws,
+        ws,
         &ws_eval,
         &drivers,
         &slug,
@@ -222,9 +230,10 @@ pub async fn manuscript_diff_handler(
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
-    let ws_eval = evaluate_workspace(&ws);
-    let insp = inspect_manuscript(&ws, &ws_eval, &slug)
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
+    let insp = inspect_manuscript(ws, &ws_eval, &slug)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()).into_response())?;
     let card_ref = format!("{thread}/{card}");
     let slot = q
@@ -235,7 +244,7 @@ pub async fn manuscript_diff_handler(
     let Some(slot) = slot else {
         return Err((StatusCode::NOT_FOUND, "Card slot not found in manuscript").into_response());
     };
-    let hunks = compute_slot_diff_hunks(&ws, &insp, slot);
+    let hunks = compute_slot_diff_hunks(ws, &insp, slot);
     Ok(Html(render_manuscript_diff_fragment(
         slot,
         &hunks,

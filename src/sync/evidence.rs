@@ -70,9 +70,38 @@ fn apply_json_merge_outcome<T: serde::Serialize>(
     Ok(())
 }
 
+fn parse_json_triple<T: serde::de::DeserializeOwned>(
+    base_txt: &Option<String>,
+    ours_txt: &Option<String>,
+    theirs_txt: &Option<String>,
+    path: &str,
+    sink: &mut JsonMergeSink<'_>,
+) -> Option<(Option<T>, Option<T>, Option<T>)> {
+    match (
+        parse_opt_json::<T>(base_txt, "base", path),
+        parse_opt_json::<T>(ours_txt, "ours", path),
+        parse_opt_json::<T>(theirs_txt, "theirs", path),
+    ) {
+        (Ok(b), Ok(o), Ok(t)) => Some((b, o, t)),
+        (rb, ro, rt) => {
+            let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
+                .into_iter()
+                .flatten()
+                .collect();
+            sink.remaining_conflicts.push(SyncConflict {
+                path: path.to_string(),
+                reason: reasons.join("; "),
+                has_ours: ours_txt.is_some(),
+                has_theirs: theirs_txt.is_some(),
+            });
+            None
+        }
+    }
+}
+
 pub(crate) async fn resolve_deferred_evidence(
     root: &Path,
-    merge_base: &str,
+    merge_base: Option<&str>,
     target_ref: &str,
     deferred_evidence: &[(String, StructuredFileKind)],
     auto_resolved: &mut Vec<String>,
@@ -83,7 +112,7 @@ pub(crate) async fn resolve_deferred_evidence(
     }
     // Batch all 3*M blob reads through one `git cat-file --batch` reader.
     let root_buf = root.to_path_buf();
-    let mb_str = merge_base.to_string();
+    let mb_opt = merge_base.map(str::to_string);
     let tr_str = target_ref.to_string();
     let req_paths: Vec<String> = deferred_evidence.iter().map(|(p, _)| p.clone()).collect();
     let triple_blobs = tokio::task::spawn_blocking(move || {
@@ -91,7 +120,9 @@ pub(crate) async fn resolve_deferred_evidence(
         req_paths
             .into_iter()
             .map(|p| {
-                let b = reader.read_repo_blob_utf8(&mb_str, &p);
+                let b = mb_opt
+                    .as_deref()
+                    .and_then(|mb| reader.read_repo_blob_utf8(mb, &p));
                 let o = reader.read_repo_blob_utf8("HEAD", &p);
                 let t = reader.read_repo_blob_utf8(&tr_str, &p);
                 (b, o, t)
@@ -116,25 +147,14 @@ pub(crate) async fn resolve_deferred_evidence(
 
         match kind {
             StructuredFileKind::CardEvidenceJson => {
-                let (b, o, t) = match (
-                    parse_opt_json::<EvidenceFile>(&base_txt, "base", path),
-                    parse_opt_json::<EvidenceFile>(&ours_txt, "ours", path),
-                    parse_opt_json::<EvidenceFile>(&theirs_txt, "theirs", path),
-                ) {
-                    (Ok(b), Ok(o), Ok(t)) => (b, o, t),
-                    (rb, ro, rt) => {
-                        let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                        sink.remaining_conflicts.push(SyncConflict {
-                            path: path.clone(),
-                            reason: reasons.join("; "),
-                            has_ours: ours_txt.is_some(),
-                            has_theirs: theirs_txt.is_some(),
-                        });
-                        continue;
-                    }
+                let Some((b, o, t)) = parse_json_triple::<EvidenceFile>(
+                    &base_txt,
+                    &ours_txt,
+                    &theirs_txt,
+                    path,
+                    &mut sink,
+                ) else {
+                    continue;
                 };
 
                 let (cur_merkle, cur_legacies, cur_checks, cur_kind) =
@@ -159,25 +179,14 @@ pub(crate) async fn resolve_deferred_evidence(
                 )?;
             }
             StructuredFileKind::ManuscriptReceiptJson => {
-                let (b, o, t) = match (
-                    parse_opt_json::<ManuscriptVerifyReceipt>(&base_txt, "base", path),
-                    parse_opt_json::<ManuscriptVerifyReceipt>(&ours_txt, "ours", path),
-                    parse_opt_json::<ManuscriptVerifyReceipt>(&theirs_txt, "theirs", path),
-                ) {
-                    (Ok(b), Ok(o), Ok(t)) => (b, o, t),
-                    (rb, ro, rt) => {
-                        let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                        sink.remaining_conflicts.push(SyncConflict {
-                            path: path.clone(),
-                            reason: reasons.join("; "),
-                            has_ours: ours_txt.is_some(),
-                            has_theirs: theirs_txt.is_some(),
-                        });
-                        continue;
-                    }
+                let Some((b, o, t)) = parse_json_triple::<ManuscriptVerifyReceipt>(
+                    &base_txt,
+                    &ours_txt,
+                    &theirs_txt,
+                    path,
+                    &mut sink,
+                ) else {
+                    continue;
                 };
 
                 let rel_ms = o
@@ -208,25 +217,14 @@ pub(crate) async fn resolve_deferred_evidence(
                 )?;
             }
             StructuredFileKind::ManuscriptSlotReceiptJson => {
-                let (b, o, t) = match (
-                    parse_opt_json::<ManuscriptSlotReceiptsFile>(&base_txt, "base", path),
-                    parse_opt_json::<ManuscriptSlotReceiptsFile>(&ours_txt, "ours", path),
-                    parse_opt_json::<ManuscriptSlotReceiptsFile>(&theirs_txt, "theirs", path),
-                ) {
-                    (Ok(b), Ok(o), Ok(t)) => (b, o, t),
-                    (rb, ro, rt) => {
-                        let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                        sink.remaining_conflicts.push(SyncConflict {
-                            path: path.clone(),
-                            reason: reasons.join("; "),
-                            has_ours: ours_txt.is_some(),
-                            has_theirs: theirs_txt.is_some(),
-                        });
-                        continue;
-                    }
+                let Some((b, o, t)) = parse_json_triple::<ManuscriptSlotReceiptsFile>(
+                    &base_txt,
+                    &ours_txt,
+                    &theirs_txt,
+                    path,
+                    &mut sink,
+                ) else {
+                    continue;
                 };
 
                 let current_fps = manuscript_slug_from_slot_receipt_path(path)
@@ -254,25 +252,14 @@ pub(crate) async fn resolve_deferred_evidence(
                 )?;
             }
             StructuredFileKind::ExcerptReceiptJson => {
-                let (b, o, t) = match (
-                    parse_opt_json::<ExcerptVerifyReceipt>(&base_txt, "base", path),
-                    parse_opt_json::<ExcerptVerifyReceipt>(&ours_txt, "ours", path),
-                    parse_opt_json::<ExcerptVerifyReceipt>(&theirs_txt, "theirs", path),
-                ) {
-                    (Ok(b), Ok(o), Ok(t)) => (b, o, t),
-                    (rb, ro, rt) => {
-                        let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                        sink.remaining_conflicts.push(SyncConflict {
-                            path: path.clone(),
-                            reason: reasons.join("; "),
-                            has_ours: ours_txt.is_some(),
-                            has_theirs: theirs_txt.is_some(),
-                        });
-                        continue;
-                    }
+                let Some((b, o, t)) = parse_json_triple::<ExcerptVerifyReceipt>(
+                    &base_txt,
+                    &ours_txt,
+                    &theirs_txt,
+                    path,
+                    &mut sink,
+                ) else {
+                    continue;
                 };
                 let cur_body_hash = path
                     .strip_prefix(".evidence/_excerpts/")

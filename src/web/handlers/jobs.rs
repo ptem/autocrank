@@ -1,5 +1,4 @@
-use crate::merkle::evaluate_workspace;
-use crate::web::http::{json_error, load_ws_api, require_thread, verify_mutation_json};
+use crate::web::http::{json_error, load_ws_cached_api, require_thread, verify_mutation_json};
 use crate::web::state::{AppState, JobCancelOutcome, cancel_job, lock_jobs};
 use crate::web::views::referee_report::build_referee_report_payload;
 use crate::workspace::is_valid_slug;
@@ -132,18 +131,19 @@ pub async fn claim_referee_report_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid thread or claim slug");
     }
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
-    let td = match require_thread(&ws, &thread) {
+    let ws = &cw.ws;
+    let td = match require_thread(ws, &thread) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
     if !td.claims.contains_key(&claim) {
         return json_error(StatusCode::NOT_FOUND, "Claim not found");
     }
-    let ws_eval = evaluate_workspace(&ws);
+    let ws_eval = cw.eval();
     let body = match build_referee_report_payload(td, &ws_eval, &claim) {
         Some(payload) => serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
         None => serde_json::json!({

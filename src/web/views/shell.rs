@@ -156,6 +156,11 @@ pub fn render_empty_workspace_page(ws: &Workspace, csrf_token: &str, mode: Acces
   </div>
 </main>"#
     );
+    let sync_link = if mode.is_read_only() {
+        ""
+    } else {
+        r#"<a href="/sync" class="sync-nav-link">Sync</a>"#
+    };
     let (head_css, stamped_body) = render_fallback_head_and_body(&eff, &body_inner);
     format!(
         r#"<!DOCTYPE html>
@@ -176,7 +181,7 @@ pub fn render_empty_workspace_page(ws: &Workspace, csrf_token: &str, mode: Acces
         <span class="small muted">{proj}</span>
       </div>
       <div class="topbar-right small muted tabular">
-        <a href="/sync" class="sync-nav-link">Sync</a>
+        {sync_link}
       </div>
     </header>
     {stamped_body}

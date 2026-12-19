@@ -2,12 +2,11 @@ mod eval_cache;
 pub use eval_cache::LeanEvalCache;
 pub(crate) use eval_cache::extra_lean_fingerprint_roots;
 
-use crate::merkle::{CardKey, parse_card_ref, sha256_file};
+use crate::merkle::{CardKey, parse_card_ref};
 use crate::model::{CardKind, CheckKind, CheckSpec, ClaimDoc, Lifecycle};
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -589,47 +588,6 @@ pub(crate) fn lake_source_roots_for_workdir(ws_root: &Path, workdir: &Path) -> V
     roots
 }
 
-fn resolve_lean_source_roots(
-    ws_root: &Path,
-    thread_dir: &Path,
-    check_path: &Path,
-    module: Option<&str>,
-) -> Vec<PathBuf> {
-    let Ok(ws_canon) = ws_root.canonicalize() else {
-        return Vec::new();
-    };
-    let workdir = resolve_lean_workdir(ws_root, thread_dir, check_path);
-    let has_lakefile =
-        workdir.join("lakefile.toml").is_file() || workdir.join("lakefile.lean").is_file();
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(mod_root) = module_derived_root(check_path, module) {
-        candidates.push(mod_root);
-    }
-    if has_lakefile {
-        expand_lakefile_candidates_on_disk(&ws_canon, &workdir, &mut candidates);
-        candidates.push(workdir.clone());
-    } else {
-        candidates.push(workdir.clone());
-        if let Some(parent) = check_path.parent() {
-            candidates.push(parent.to_path_buf());
-        }
-    }
-
-    let mut roots: Vec<PathBuf> = Vec::new();
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    for cand in candidates {
-        if let Ok(c) = cand.canonicalize()
-            && c.is_dir()
-            && c.starts_with(&ws_canon)
-            && seen.insert(c.clone())
-        {
-            roots.push(c);
-        }
-    }
-    roots
-}
-
 fn module_to_rel_lean(module: &str) -> Option<PathBuf> {
     let mut rel = PathBuf::new();
     let segs: Vec<&str> = module.split('.').collect();
@@ -658,76 +616,7 @@ pub fn resolve_local_lean_imports(
     check_path: &Path,
     module: Option<&str>,
 ) -> LeanImportClosure {
-    let mut out = LeanImportClosure::default();
-    let Ok(ws_canon) = ws_root.canonicalize() else {
-        return out;
-    };
-    let Ok(main_canon) = check_path.canonicalize() else {
-        return out;
-    };
-    if !main_canon.is_file() || !main_canon.starts_with(&ws_canon) {
-        return out;
-    }
-
-    let roots = resolve_lean_source_roots(ws_root, thread_dir, &main_canon, module);
-    if roots.is_empty() {
-        return out;
-    }
-
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-    visited.insert(main_canon.clone());
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-    queue.push_back(main_canon);
-
-    while let Some(cur) = queue.pop_front() {
-        let Ok(raw) = fs::read_to_string(&cur) else {
-            continue;
-        };
-        for imp_mod in parse_lean_imports(&raw) {
-            let Some(rel_lean) = module_to_rel_lean(&imp_mod) else {
-                continue;
-            };
-            for root in &roots {
-                let cand = root.join(&rel_lean);
-                if !cand.is_file() {
-                    continue;
-                }
-                let Ok(cand_c) = cand.canonicalize() else {
-                    continue;
-                };
-                if !cand_c.starts_with(&ws_canon) {
-                    continue;
-                }
-                // Never descend into `.lake` packages
-                if cand_c
-                    .strip_prefix(&ws_canon)
-                    .ok()
-                    .is_some_and(|r| r.components().any(|c| c.as_os_str() == OsStr::new(".lake")))
-                {
-                    continue;
-                }
-                if !visited.insert(cand_c.clone()) {
-                    break;
-                }
-                if out.imports.len() >= MAX_LEAN_LOCAL_IMPORTS {
-                    out.truncated = true;
-                    out.import_paths.sort();
-                    return out;
-                }
-                if let (Some(ws_rel), Some(sha)) =
-                    (workspace_rel_path(&ws_canon, &cand_c), sha256_file(&cand_c))
-                {
-                    out.imports.insert(ws_rel, sha);
-                    out.import_paths.push(cand_c.clone());
-                    queue.push_back(cand_c);
-                }
-                break;
-            }
-        }
-    }
-
-    out.import_paths.sort();
-    out
+    LeanEvalCache::default().resolve_local_lean_imports(ws_root, thread_dir, check_path, module)
 }
 
 /// Deterministic check file hash for a `CheckSpec` given `main_sha` and resolved local imports.
@@ -753,18 +642,7 @@ pub fn compute_check_file_hash_and_imports(
     thread_dir: &Path,
     spec: &CheckSpec,
 ) -> Option<(String, BTreeMap<String, String>)> {
-    let check_path = safe_join(thread_dir, &spec.path).ok()?;
-    if !check_path.is_file() {
-        return None;
-    }
-    let main_sha = sha256_file(&check_path)?;
-    if spec.kind != CheckKind::FormalProof {
-        return Some((main_sha, BTreeMap::new()));
-    }
-    let closure =
-        resolve_local_lean_imports(ws_root, thread_dir, &check_path, spec.module.as_deref());
-    let digest = compute_lean_closure_hash(&main_sha, &closure.imports);
-    Some((digest, closure.imports))
+    LeanEvalCache::default().compute_check_file_hash_and_imports(ws_root, thread_dir, spec)
 }
 
 /// Convenience wrapper returning only the canonical check file hash (closure hash for multi-file
@@ -800,6 +678,57 @@ fn normalize_rel_str(p: &Path) -> Option<String> {
 /// returning `(closure_hash, ws_rel_path -> raw_utf8_text)` for the main file and every local
 /// imported `.lean` file. Used by `referee.rs::render_check_modified_section` so `CHECK_MODIFIED`
 /// verifies historical closure hashes and emits diffs for changed imported Lean files.
+/// Collect workspace-relative paths of all Lean/Lake config files (`lakefile.toml`,
+/// `lakefile.lean`, `lean-toolchain`) governing `check_abs` (its resolved Lake workdir, thread dir,
+/// workspace root, and confined 1-hop `[[require]]` sub-lakefiles).
+pub(crate) fn collect_lean_config_rel_paths(
+    ws_root: &Path,
+    thread_dir: &Path,
+    check_abs: &Path,
+) -> Vec<String> {
+    let mut rels: BTreeSet<String> = BTreeSet::new();
+    let canon_root = ws_root
+        .canonicalize()
+        .unwrap_or_else(|_| ws_root.to_path_buf());
+    let mut add_dir_cfgs = |dir: &Path| {
+        let dir_can = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let rel_dir = dir_can
+            .strip_prefix(&canon_root)
+            .ok()
+            .or_else(|| dir.strip_prefix(ws_root).ok());
+        let Some(rel_dir) = rel_dir else { return };
+        for cfg_name in ["lakefile.toml", "lakefile.lean", "lean-toolchain"] {
+            let p = dir.join(cfg_name);
+            if p.is_file() {
+                let rel = if rel_dir.as_os_str().is_empty() {
+                    cfg_name.to_string()
+                } else {
+                    format!(
+                        "{}/{cfg_name}",
+                        rel_dir.to_string_lossy().replace('\\', "/")
+                    )
+                };
+                rels.insert(rel);
+            }
+        }
+    };
+    add_dir_cfgs(ws_root);
+    add_dir_cfgs(thread_dir);
+    let workdir = resolve_lean_workdir(ws_root, thread_dir, check_abs);
+    add_dir_cfgs(&workdir);
+    if workdir.join("lakefile.toml").is_file() || workdir.join("lakefile.lean").is_file() {
+        let toml_txt = fs::read_to_string(workdir.join("lakefile.toml")).ok();
+        let lean_txt = fs::read_to_string(workdir.join("lakefile.lean")).ok();
+        for sd in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
+            let sub_dir = workdir.join(sd);
+            if sub_dir.is_dir() {
+                add_dir_cfgs(&sub_dir);
+            }
+        }
+    }
+    rels.into_iter().collect()
+}
+
 pub fn resolve_git_lean_closure(
     ws_root: &Path,
     thread_slug: &str,
@@ -854,17 +783,32 @@ pub fn resolve_git_lean_closure(
     };
 
     let thread_prefix = format!("threads/{thread_slug}");
-    let t_toml = read_text(&mut reader, &format!("{thread_prefix}/lakefile.toml"));
-    let t_lean = read_text(&mut reader, &format!("{thread_prefix}/lakefile.lean"));
-    let r_toml = read_text(&mut reader, "lakefile.toml");
-    let r_lean = read_text(&mut reader, "lakefile.lean");
+    let mut found_lake: Option<(PathBuf, Option<String>, Option<String>)> = None;
+    let mut cur_dir = Path::new(&main_rel).parent().map(Path::to_path_buf);
+    while let Some(dir) = cur_dir {
+        let dir_str = dir.to_string_lossy().replace('\\', "/");
+        let toml_rel = if dir_str.is_empty() {
+            "lakefile.toml".to_string()
+        } else {
+            format!("{dir_str}/lakefile.toml")
+        };
+        let lean_rel = if dir_str.is_empty() {
+            "lakefile.lean".to_string()
+        } else {
+            format!("{dir_str}/lakefile.lean")
+        };
+        let t_txt = read_text(&mut reader, &toml_rel);
+        let l_txt = read_text(&mut reader, &lean_rel);
+        if t_txt.is_some() || l_txt.is_some() {
+            found_lake = Some((dir, t_txt, l_txt));
+            break;
+        }
+        cur_dir = dir.parent().map(Path::to_path_buf);
+    }
 
-    let (workdir_rel, lake_toml, lake_lean, has_lake) = if t_toml.is_some() || t_lean.is_some() {
-        (PathBuf::from(&thread_prefix), t_toml, t_lean, true)
-    } else if r_toml.is_some() || r_lean.is_some() {
-        (PathBuf::new(), r_toml, r_lean, true)
-    } else {
-        (
+    let (workdir_rel, lake_toml, lake_lean, has_lake) = match found_lake {
+        Some((dir, t_txt, l_txt)) => (dir, t_txt, l_txt, true),
+        None => (
             Path::new(&main_rel)
                 .parent()
                 .map(Path::to_path_buf)
@@ -872,7 +816,7 @@ pub fn resolve_git_lean_closure(
             None,
             None,
             false,
-        )
+        ),
     };
 
     let mut root_rels: Vec<PathBuf> = Vec::new();
@@ -881,7 +825,20 @@ pub fn resolve_git_lean_closure(
     }
     if has_lake {
         for sd in parse_lakefile_src_dirs_from_texts(lake_toml.as_deref(), lake_lean.as_deref()) {
-            root_rels.push(workdir_rel.join(sd));
+            let sub = workdir_rel.join(&sd);
+            let sub_norm = normalize_rel_str(&sub);
+            if let Some(sub_s) = sub_norm.as_deref() {
+                let st = read_text(&mut reader, &format!("{sub_s}/lakefile.toml"));
+                let sl = read_text(&mut reader, &format!("{sub_s}/lakefile.lean"));
+                if st.is_some() || sl.is_some() {
+                    for nested_sd in
+                        parse_lakefile_src_dirs_from_texts(st.as_deref(), sl.as_deref())
+                    {
+                        root_rels.push(sub.join(nested_sd));
+                    }
+                }
+            }
+            root_rels.push(sub);
         }
         root_rels.push(workdir_rel.clone());
     } else {
@@ -1805,6 +1762,7 @@ pub fn collect_workspace_lean_advisories(ws: &Workspace) -> Vec<LeanAdvisory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merkle::sha256_file;
     use crate::model::VerificationMode;
     use crate::workspace::init_workspace;
 

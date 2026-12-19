@@ -28,6 +28,54 @@ pub struct RenderLinkContext {
 }
 
 impl RenderLinkContext {
+    /// Build a workspace-wide link context for all exported `(thread, card)` pairs (used by
+    /// `export_workspace_to_gerby` so `[[...]]` wiki-links and cross-thread labels resolve cleanly).
+    pub fn build_for_workspace(ws: &Workspace, exported_cards: &[(String, String)]) -> Self {
+        let mut ctx = Self::default();
+        for (th, td) in &ws.threads {
+            for (cid, doc) in &td.claims {
+                ctx.card_titles
+                    .insert(format!("{th}/{cid}"), doc.frontmatter.title.clone());
+            }
+        }
+        for (sid, src) in &ws.library.index.sources {
+            let key = src
+                .bibtex
+                .as_deref()
+                .and_then(|b| extract_bibtex_cite_keys(b).into_iter().next())
+                .unwrap_or_else(|| sid.clone());
+            ctx.source_cite_keys.insert(sid.clone(), key);
+        }
+        let mut threads_per_slug: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (th, cid) in exported_cards {
+            threads_per_slug
+                .entry(cid.clone())
+                .or_default()
+                .insert(th.clone());
+        }
+        for (th, cid) in exported_cards {
+            let Some(card) = ws.card(th, cid) else {
+                continue;
+            };
+            let (env_name, env_label, _) = super::model::CardEnvKind::Auto
+                .resolve(card.frontmatter.kind, &card.frontmatter.title);
+            let collides = threads_per_slug.get(cid).is_some_and(|set| set.len() > 1);
+            let label_key = if collides {
+                format!("{env_name}:{th}-{cid}")
+            } else {
+                format!("{env_name}:{cid}")
+            };
+            let card_ref = format!("{th}/{cid}");
+            ctx.card_label_keys
+                .entry(card_ref.clone())
+                .or_insert_with(|| label_key.clone());
+            ctx.placed_labels
+                .entry(card_ref)
+                .or_insert_with(|| (env_label.to_string(), label_key));
+        }
+        ctx
+    }
+
     pub fn build(ws: &Workspace, manifest: &PaperManifest) -> Self {
         let mut ctx = Self::default();
         for (th, td) in &ws.threads {
@@ -510,6 +558,11 @@ fn convert_inline_md(
                     out.push_str("\\texttt{");
                     for &c in &chars[i + 1..i + 1 + rel] {
                         match c {
+                            '\\' => out.push_str("\\textbackslash{}"),
+                            '{' => out.push_str("\\{"),
+                            '}' => out.push_str("\\}"),
+                            '$' => out.push_str("\\$"),
+                            '~' => out.push_str("\\textasciitilde{}"),
                             '_' => out.push_str("\\_"),
                             '%' => out.push_str("\\%"),
                             '#' => out.push_str("\\#"),

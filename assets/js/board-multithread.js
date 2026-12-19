@@ -535,7 +535,11 @@
       el.addEventListener("dblclick", function (ev) {
         ev.stopPropagation();
         var slug = el.getAttribute("data-pm-node");
-        if (slug) window.location.href = "/t/" + encodeURIComponent(slug) + "/graph";
+        if (!slug) return;
+        var enc = encodeURIComponent(slug);
+        window.location.href = cfg.staticExport
+          ? ("../../t/" + enc + "/graph/index.html")
+          : ("/t/" + enc + "/graph");
       });
     });
 

@@ -781,7 +781,7 @@ pub(crate) fn run_audit_command(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let ws_eval = evaluate_workspace(&ws);
-    let drivers = load_drivers(&ws.root).unwrap_or_default();
+    let drivers = load_drivers(&ws.root)?;
     let thread_filter = thread.or(thread_flag);
     let report =
         crate::audit::build_audit_report(&ws, &ws_eval, &drivers, thread_filter.as_deref())?;

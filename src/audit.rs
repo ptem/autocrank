@@ -485,27 +485,28 @@ fn probe_git_audit_info(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
-    let status_bytes = Command::new("git")
+    let status_out = Command::new("git")
         .arg("-C")
         .arg(&ws.root)
         .args(["status", "--porcelain=v1", "-z", "-uall", "--", "."])
         .output()
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| o.stdout)
-        .unwrap_or_default();
-
+        .filter(|o| o.status.success());
     let mut dirty_set = BTreeSet::new();
-    for raw in parse_porcelain_z_paths(&status_bytes) {
-        let rel = if !prefix.is_empty() {
-            raw.strip_prefix(&prefix).unwrap_or(&raw)
-        } else {
-            &raw
-        };
-        let clean = rel.trim_start_matches("./");
-        if !clean.is_empty() && !is_local_only_ignored_path(clean) {
-            dirty_set.insert(clean.to_string());
+    if let Some(out) = status_out {
+        for raw in parse_porcelain_z_paths(&out.stdout) {
+            let rel = if !prefix.is_empty() {
+                raw.strip_prefix(&prefix).unwrap_or(&raw)
+            } else {
+                &raw
+            };
+            let clean = rel.trim_start_matches("./");
+            if !clean.is_empty() && !is_local_only_ignored_path(clean) {
+                dirty_set.insert(clean.to_string());
+            }
         }
+    } else {
+        dirty_set.insert("<git status failed>".to_string());
     }
     let dirty_paths: Vec<String> = dirty_set.into_iter().collect();
     let dirty = !dirty_paths.is_empty();
@@ -911,7 +912,7 @@ fn compute_math_merkle_root(
             h.update(format!("THREAD:{t_slug}|MODE:{}\n", td.config.mode).as_bytes());
         }
     }
-    let mut has_formal_check = false;
+    let mut lean_cfg_rels: BTreeSet<String> = BTreeSet::new();
     for key in cone_cards {
         let Some(td) = ws.threads.get(&key.thread) else {
             continue;
@@ -943,8 +944,12 @@ fn compute_math_merkle_root(
                 .then_with(|| a.fresh_checker.cmp(&b.fresh_checker))
         });
         for spec in checks {
-            if spec.kind == CheckKind::FormalProof {
-                has_formal_check = true;
+            if spec.kind == CheckKind::FormalProof
+                && let Ok(abs) = safe_join(&td.dir, &spec.path)
+            {
+                lean_cfg_rels.extend(crate::lean::collect_lean_config_rel_paths(
+                    &ws.root, &td.dir, &abs,
+                ));
             }
             let sha = crate::lean::compute_check_file_hash(&ws.root, &td.dir, spec)
                 .unwrap_or_else(|| "MISSING".to_string());
@@ -967,22 +972,11 @@ fn compute_math_merkle_root(
             );
         }
     }
-    if has_formal_check {
-        for cfg_name in ["lakefile.toml", "lakefile.lean", "lean-toolchain"] {
-            let p = ws.root.join(cfg_name);
-            if let Some(sha) = sha256_file(&p) {
-                h.update(format!("LEAN_CFG:{cfg_name}|{sha}\n").as_bytes());
-            }
-            for t_slug in cone_threads {
-                if let Some(td) = ws.threads.get(t_slug) {
-                    let tp = td.dir.join(cfg_name);
-                    if let Some(sha) = sha256_file(&tp) {
-                        h.update(
-                            format!("LEAN_CFG:threads/{t_slug}/{cfg_name}|{sha}\n").as_bytes(),
-                        );
-                    }
-                }
-            }
+    for cfg_rel in lean_cfg_rels {
+        if let Ok(p) = safe_join(&ws.root, &cfg_rel)
+            && let Some(sha) = sha256_file(&p)
+        {
+            h.update(format!("LEAN_CFG:{cfg_rel}|{sha}\n").as_bytes());
         }
     }
     for pe in sanitized_parse_errors {
@@ -1523,6 +1517,8 @@ fn collect_source_blast_radii(
                     let title = ex.frontmatter.title.clone();
                     if ex.frontmatter.suspect {
                         (title, "suspect".to_string(), "suspect".to_string())
+                    } else if ex.frontmatter.has_erratum() {
+                        (title, "erratum".to_string(), "erratum".to_string())
                     } else {
                         match ws.library.effective_excerpt_status(&sid, &slug) {
                             EffectiveExcerptStatus::Verified => {
@@ -1575,11 +1571,12 @@ fn collect_source_blast_radii(
         match status {
             "missing" => 0,
             "suspect" => 1,
-            "corrupt_receipt" => 2,
-            "modified_after_verify" => 3,
-            "ocr_unverified" => 4,
-            "draft" => 5,
-            _ => 6,
+            "erratum" => 2,
+            "corrupt_receipt" => 3,
+            "modified_after_verify" => 4,
+            "ocr_unverified" => 5,
+            "draft" => 6,
+            _ => 7,
         }
     };
     excerpts.sort_by(|a, b| {

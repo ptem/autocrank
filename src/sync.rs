@@ -2071,7 +2071,7 @@ async fn merge_target_ref(
     // Evaluate post-merge Merkle hashes and resolve `.evidence/` + `_manuscripts/` receipts.
     resolve_deferred_evidence(
         root,
-        &merge_base,
+        Some(&merge_base),
         "MERGE_HEAD",
         &deferred_evidence,
         auto_resolved,
@@ -2682,18 +2682,30 @@ async fn resume_sync_merge(
     // Include any `.evidence/` or receipt files modified on BOTH sides (even if Git's
     // textual 3-way merge succeeded without conflict markers before pausing on a card
     // conflict) unless the user already resolved them explicitly.
-    let mb = run_git_raw(root, &["merge-base", "HEAD", "MERGE_HEAD"], None)
-        .await
-        .ok()
-        .filter(|o| o.success())
-        .map(|o| o.stdout.trim().to_string())
-        .unwrap_or_else(|| "HEAD".into());
-    if mb != "HEAD"
+    let mb_out = run_git_raw(root, &["merge-base", "HEAD", "MERGE_HEAD"], None).await?;
+    let mb: Option<String> = if mb_out.success() {
+        let s = mb_out.stdout.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    } else if mb_out.code == 1 && mb_out.stderr.trim().is_empty() {
+        // Exit 1 with empty stderr indicates unrelated histories (no common ancestor).
+        None
+    } else {
+        bail!(
+            "git merge-base HEAD MERGE_HEAD failed during sync resume: {}",
+            mb_out.stderr.trim()
+        );
+    };
+    if let Some(ref mb_sha) = mb
         && let (Ok(ours_diff), Ok(theirs_diff)) = (
-            run_git_ok(root, &["diff", "--name-only", &format!("{mb}..HEAD")], None).await,
             run_git_ok(
                 root,
-                &["diff", "--name-only", &format!("{mb}..MERGE_HEAD")],
+                &["diff", "--name-only", &format!("{mb_sha}..HEAD")],
+                None,
+            )
+            .await,
+            run_git_ok(
+                root,
+                &["diff", "--name-only", &format!("{mb_sha}..MERGE_HEAD")],
                 None,
             )
             .await,
@@ -2719,7 +2731,7 @@ async fn resume_sync_merge(
         let mut ev_conflicts = Vec::new();
         resolve_deferred_evidence(
             root,
-            &mb,
+            mb.as_deref(),
             "MERGE_HEAD",
             &deferred_evidence,
             &mut auto_resolved,

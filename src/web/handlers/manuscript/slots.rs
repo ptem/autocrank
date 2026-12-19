@@ -8,7 +8,7 @@ use crate::manuscript::{
     update_slot_block_in_file, validate_manuscript_slug,
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
-use crate::web::http::{load_ws_api, verify_mutation};
+use crate::web::http::{load_ws_api, load_ws_cached_api, verify_mutation};
 use crate::web::state::AppState;
 use crate::web::views::manuscript::{
     SlotEditorFragmentSpec, render_manuscript_slot_editor_fragment,
@@ -133,12 +133,13 @@ pub async fn slot_editor_handler(
     if validate_manuscript_slug(&slug).is_err() || q.slot.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "Invalid slug or slot id").into_response();
     }
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
-    let ws_eval = evaluate_workspace(&ws);
-    let insp = match inspect_manuscript(&ws, &ws_eval, &slug) {
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
+    let insp = match inspect_manuscript(ws, &ws_eval, &slug) {
         Ok(i) => i,
         Err(e) => return (StatusCode::NOT_FOUND, e.to_string()).into_response(),
     };
@@ -491,7 +492,15 @@ pub async fn splice_backing_handler(
         expected,
     ) {
         Ok(o) => o,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.starts_with("CONFLICT:") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return json_err(code, msg);
+        }
     };
     record_after_snapshot(&state, &slug, "Splice backing proofs", None, before);
     match build_partial_for_state(

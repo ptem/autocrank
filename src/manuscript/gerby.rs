@@ -504,10 +504,36 @@ pub fn export_manuscript_to_gerby_with_backing(
             match item {
                 PaperItem::Prose { prose, .. } => {
                     if let Some(pb) = insp.parsed.prose_blocks.get(prose) {
-                        let clean = strip_autocrank_fence_comments(&pb.text, false);
-                        if !clean.trim().is_empty() {
-                            cur_body.push_str(clean.trim());
-                            cur_body.push_str("\n\n");
+                        let is_typst = insp.manifest.engine == ManuscriptEngine::Typst;
+                        let clean = strip_autocrank_fence_comments(&pb.text, is_typst);
+                        let trimmed = clean.trim();
+                        if !trimmed.is_empty() {
+                            if is_typst {
+                                // Convert Typst prose blocks so Gerby `.tex` chapters never get raw
+                                // `//` comments or `#` directives verbatim.
+                                for line in trimmed.lines() {
+                                    let l = line.trim_end();
+                                    let l_trim = l.trim_start();
+                                    if l_trim.starts_with("//") {
+                                        continue;
+                                    }
+                                    if let Some(h) = l_trim.strip_prefix("===") {
+                                        let t = escape_tex_title_preserving_math(h.trim(), false);
+                                        cur_body.push_str(&format!("\\subsubsection{{{t}}}\n"));
+                                    } else if let Some(h) = l_trim.strip_prefix("==") {
+                                        let t = escape_tex_title_preserving_math(h.trim(), false);
+                                        cur_body.push_str(&format!("\\subsection{{{t}}}\n"));
+                                    } else {
+                                        cur_body
+                                            .push_str(&escape_tex_title_preserving_math(l, false));
+                                        cur_body.push('\n');
+                                    }
+                                }
+                                cur_body.push('\n');
+                            } else {
+                                cur_body.push_str(trimmed);
+                                cur_body.push_str("\n\n");
+                            }
                         }
                     }
                 }
@@ -738,6 +764,27 @@ pub fn export_workspace_to_gerby(
         })
         .collect();
 
+    let mut exported_pairs: Vec<(String, String)> = Vec::new();
+    for th in &ordered_threads {
+        if let Some(td) = ws.threads.get(th) {
+            for (cid, card) in &td.claims {
+                if card.frontmatter.kind == CardKind::DeadEnd
+                    || card.frontmatter.lifecycle != Lifecycle::Active
+                {
+                    continue;
+                }
+                if verified_only
+                    && card.frontmatter.kind == CardKind::Claim
+                    && !ws_eval.card(th, cid).is_some_and(|e| e.is_clean_green)
+                {
+                    continue;
+                }
+                exported_pairs.push((th.clone(), cid.clone()));
+            }
+        }
+    }
+    let link_ctx = super::render_md::RenderLinkContext::build_for_workspace(ws, &exported_pairs);
+
     let mut chapters: Vec<(String, String)> = Vec::new();
     let mut legacy_to_gerby: BTreeMap<String, String> = BTreeMap::new();
     let mut cards_exported = 0usize;
@@ -814,10 +861,13 @@ pub fn export_workspace_to_gerby(
                 env: CardEnvKind::Auto,
                 existing_body: None,
                 gerby_label: Some(&g_lbl),
-                link_ctx: None,
+                link_ctx: Some(&link_ctx),
             }) {
                 legacy_to_gerby
                     .entry(legacy_lbl)
+                    .or_insert_with(|| g_lbl.clone());
+                legacy_to_gerby
+                    .entry(format!("{env_name}:{th}-{cid}"))
                     .or_insert_with(|| g_lbl.clone());
                 body.push_str(&rendered);
                 body.push_str("\n\n");

@@ -178,13 +178,19 @@
     var url = "/manuscript/" + encodeURIComponent(slug) + "/audit-report?kind=" + encodeURIComponent(kind || "seam");
     if (slot) url += "&slot=" + encodeURIComponent(slot);
     fetch(url, { headers: { "Accept": "application/json" }, cache: "no-store" })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (data) {
-        if (data && !data.error) {
-          window.autocrankOpenRefereeReportModal(dlg, data);
+      .then(function (r) {
+        return r.json().catch(function () { return null; }).then(function (data) {
+          return { ok: r.ok, data: data };
+        });
+      })
+      .then(function (res) {
+        if (res.ok && res.data && !res.data.error) {
+          window.autocrankOpenRefereeReportModal(dlg, res.data);
+        } else {
+          toast((res.data && res.data.error) || "Could not load audit report.", true);
         }
       })
-      .catch(function () {});
+      .catch(function () { toast("Network error loading audit report.", true); });
   }
 
   // Intercept Seam Audit form submission for live streaming + cancellation.
@@ -240,6 +246,7 @@
     var cancelJid = btn.getAttribute("data-ms-cancel-job");
     if (cancelJid) {
       ev.preventDefault();
+      var prevCancelLbl = btn.textContent;
       btn.disabled = true;
       btn.textContent = "Cancelling...";
       fetch("/api/jobs/" + encodeURIComponent(cancelJid) + "/cancel", {
@@ -249,7 +256,13 @@
           "X-Autocrank-CSRF": getCsrf()
         },
         body: "{}"
-      }).catch(function () {});
+      }).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+      }).catch(function () {
+        btn.disabled = false;
+        btn.textContent = prevCancelLbl;
+        toast("Could not cancel audit job.", true);
+      });
       return;
     }
 

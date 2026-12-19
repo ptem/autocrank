@@ -3,7 +3,6 @@ use crate::drivers::load_drivers;
 use crate::markdown::{
     escape_html, render_markdown_in_workspace, render_markdown_with_deps, render_markdown_with_math,
 };
-use crate::merkle::evaluate_workspace;
 use crate::model::*;
 use crate::referee::{
     FidelityExecOptions, FidelityExecResult, ManualRefereeSubchecks, RefereeExecOptions,
@@ -17,8 +16,8 @@ use crate::web::http::{
 };
 use crate::web::state::{
     ActiveJobInfo, AppState, append_job_line, next_job_id, percent_encode_query,
-    register_cancellable_job, register_job, snapshot_active_referee_details,
-    snapshot_active_referees, spawn_job_stream_pump, try_claim_active_job,
+    register_cancellable_job, register_job, snapshot_active_referee_details, spawn_job_stream_pump,
+    try_claim_active_job,
 };
 use crate::workspace::{Workspace, is_valid_slug, split_frontmatter};
 use axum::{
@@ -50,8 +49,11 @@ impl Drop for ActiveRefGuard {
 }
 
 pub async fn referee_status_handler(State(state): State<Arc<AppState>>) -> Response {
-    let running = snapshot_active_referees(&state);
     let raw_details = snapshot_active_referee_details(&state);
+    let running: std::collections::BTreeMap<String, String> = raw_details
+        .iter()
+        .map(|(k, v)| (k.clone(), v.job_id.clone()))
+        .collect();
     let show_full = if raw_details.is_empty() {
         false
     } else {
@@ -130,17 +132,15 @@ pub async fn run_referee_handler(
     let model_override = form.model.trim();
     let model_raw = if !model_override.is_empty() {
         model_override.to_string()
-    } else if !driver_name.is_empty() {
-        driver_name.clone()
     } else {
-        "referee".to_string()
+        driver_name.clone()
     };
-    let next_pass_num = Workspace::load(&state.root)
+    let next_pass_num = crate::web::http::load_ws_cached_api(&state)
         .ok()
-        .and_then(|ws| {
-            let ws_eval = evaluate_workspace(&ws);
+        .and_then(|cw| {
+            let ws_eval = cw.eval();
             let st = ws_eval.card(&thread, &claim)?;
-            let td = ws.threads.get(&thread)?;
+            let td = cw.ws.threads.get(&thread)?;
             let ev = td.evidence.get(&claim)?;
             let n = ev
                 .all_referee_passes()

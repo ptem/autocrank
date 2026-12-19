@@ -254,8 +254,8 @@ pub(crate) fn collect_card_artifact_paths(
                 out.insert(imp_rel.clone());
             }
             if include_formal_thread_configs {
-                for cfg_name in ["lakefile.toml", "lakefile.lean", "lean-toolchain"] {
-                    out.insert(format!("threads/{}/{cfg_name}", td.slug));
+                for cfg_rel in crate::lean::collect_lean_config_rel_paths(&ws.root, &td.dir, &abs) {
+                    out.insert(cfg_rel);
                 }
             }
         }

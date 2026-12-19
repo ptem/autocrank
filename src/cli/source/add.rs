@@ -192,7 +192,9 @@ async fn run_source_add_local_path(
     if local_path.is_dir() {
         let pdfs = collect_pdf_files(&[local_path.to_path_buf()]);
         if pdfs.is_empty() {
-            println!("No .pdf files found under {}", local_path.display());
+            if !args.json {
+                println!("No .pdf files found under {}", local_path.display());
+            }
             return Ok(());
         }
         let mut existing_shas: BTreeMap<String, String> = load_library(root)
@@ -205,10 +207,12 @@ async fn run_source_add_local_path(
             if let Ok(bytes) = std::fs::read(&f) {
                 let sha = crate::merkle::sha256_bytes(&bytes);
                 if let Some(existing_slug) = existing_shas.get(&sha) {
-                    println!(
-                        "Skipped {} (already registered as `{existing_slug}`)",
-                        f.display()
-                    );
+                    if !args.json {
+                        println!(
+                            "Skipped {} (already registered as `{existing_slug}`)",
+                            f.display()
+                        );
+                    }
                     continue;
                 }
                 let (slug, entry) = add_local_pdf_with_options(
@@ -224,11 +228,13 @@ async fn run_source_add_local_path(
                 )
                 .await?;
                 existing_shas.insert(sha, slug.clone());
-                println!(
-                    "Added local PDF `{slug}` [{}] — {}",
-                    entry.provenance.label(),
-                    entry.citation
-                );
+                if !args.json {
+                    println!(
+                        "Added local PDF `{slug}` [{}] — {}",
+                        entry.provenance.label(),
+                        entry.citation
+                    );
+                }
                 print_source_scan_warnings(&slug, &entry.scan_flags);
             }
         }
@@ -261,16 +267,20 @@ async fn run_source_add_local_path(
                     flags = reloaded.scan_flags.clone();
                 }
             }
-            println!(
-                "Added BibTeX source `{slug}` [{}, {}] — {}",
-                entry.effective_kind().label(),
-                entry.provenance.label(),
-                entry.citation
-            );
+            if !args.json {
+                println!(
+                    "Added BibTeX source `{slug}` [{}, {}] — {}",
+                    entry.effective_kind().label(),
+                    entry.provenance.label(),
+                    entry.citation
+                );
+            }
             print_source_scan_warnings(slug, &flags);
         }
         for (key, reason) in &rep.skipped {
-            println!("Skipped `{key}` ({reason})");
+            if !args.json {
+                println!("Skipped `{key}` ({reason})");
+            }
         }
     } else {
         let (slug, entry) = add_local_pdf_with_options(
@@ -291,11 +301,13 @@ async fn run_source_add_local_path(
             },
         )
         .await?;
-        println!(
-            "Added local PDF `{slug}` [{}] — {}",
-            entry.provenance.label(),
-            entry.citation
-        );
+        if !args.json {
+            println!(
+                "Added local PDF `{slug}` [{}] — {}",
+                entry.provenance.label(),
+                entry.citation
+            );
+        }
         print_source_scan_warnings(&slug, &entry.scan_flags);
     }
     Ok(())
@@ -335,12 +347,14 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                     transcript: args.transcript.as_deref(),
                 },
             )?;
-            println!(
-                "Added reference `{slug}` [{}, {}] — {}",
-                entry.effective_kind().label(),
-                entry.provenance.label(),
-                entry.citation
-            );
+            if !args.json {
+                println!(
+                    "Added reference `{slug}` [{}, {}] — {}",
+                    entry.effective_kind().label(),
+                    entry.provenance.label(),
+                    entry.citation
+                );
+            }
             print_source_scan_warnings(&slug, &entry.scan_flags);
         } else if let Some(ref raw_doi) = args.doi {
             let (slug, mut entry) = add_doi_source(
@@ -367,12 +381,14 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                     entry = reloaded;
                 }
             }
-            println!(
-                "Added DOI source `{slug}` [{}, {}] — {}",
-                entry.effective_kind().label(),
-                entry.provenance.label(),
-                entry.citation
-            );
+            if !args.json {
+                println!(
+                    "Added DOI source `{slug}` [{}, {}] — {}",
+                    entry.effective_kind().label(),
+                    entry.provenance.label(),
+                    entry.citation
+                );
+            }
             print_source_scan_warnings(&slug, &entry.scan_flags);
         } else {
             bail!(
@@ -456,11 +472,13 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                     entry = reloaded;
                 }
             }
-            println!(
-                "Added arXiv source `{slug}` [{}] — {}",
-                entry.provenance.label(),
-                entry.citation
-            );
+            if !args.json {
+                println!(
+                    "Added arXiv source `{slug}` [{}] — {}",
+                    entry.provenance.label(),
+                    entry.citation
+                );
+            }
             print_source_scan_warnings(&slug, &entry.scan_flags);
         } else if let Some((grouped, label, loc)) = parse_grouped_ref_target(target) {
             let mut out = add_grouped_reference_excerpt(
@@ -479,20 +497,22 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
             )? {
                 out.source = updated;
             }
-            if let Some(ex) = out.excerpt_slug {
-                let verb = if out.reused_excerpt {
-                    "Reused"
+            if !args.json {
+                if let Some(ex) = out.excerpt_slug {
+                    let verb = if out.reused_excerpt {
+                        "Reused"
+                    } else {
+                        "Added"
+                    };
+                    println!("{verb} {label} excerpt `{}#{ex}` ({loc})", out.source_id);
                 } else {
-                    "Added"
-                };
-                println!("{verb} {label} excerpt `{}#{ex}` ({loc})", out.source_id);
-            } else {
-                println!(
-                    "Added {label} source `{}` [{}] — {}",
-                    out.source_id,
-                    out.source.provenance.label(),
-                    out.source.citation
-                );
+                    println!(
+                        "Added {label} source `{}` [{}] — {}",
+                        out.source_id,
+                        out.source.provenance.label(),
+                        out.source.citation
+                    );
+                }
             }
         } else if normalize_doi(target).is_some() {
             let (slug, mut entry) = add_doi_source(
@@ -519,12 +539,14 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                     entry = reloaded;
                 }
             }
-            println!(
-                "Added DOI source `{slug}` [{}, {}] — {}",
-                entry.effective_kind().label(),
-                entry.provenance.label(),
-                entry.citation
-            );
+            if !args.json {
+                println!(
+                    "Added DOI source `{slug}` [{}, {}] — {}",
+                    entry.effective_kind().label(),
+                    entry.provenance.label(),
+                    entry.citation
+                );
+            }
             print_source_scan_warnings(&slug, &entry.scan_flags);
         } else if target.trim().starts_with("https://") || target.trim().starts_with("http://") {
             let (slug, entry) = add_url_pdf_with_options(
@@ -545,11 +567,13 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 },
             )
             .await?;
-            println!(
-                "Added URL PDF `{slug}` [{}] — {}",
-                entry.provenance.label(),
-                entry.citation
-            );
+            if !args.json {
+                println!(
+                    "Added URL PDF `{slug}` [{}] — {}",
+                    entry.provenance.label(),
+                    entry.citation
+                );
+            }
             print_source_scan_warnings(&slug, &entry.scan_flags);
         } else {
             let (slug, entry) = add_local_pdf_with_options(
@@ -570,32 +594,42 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 },
             )
             .await?;
-            println!(
-                "Added local PDF `{slug}` [{}] — {}",
-                entry.provenance.label(),
-                entry.citation
-            );
+            if !args.json {
+                println!(
+                    "Added local PDF `{slug}` [{}] — {}",
+                    entry.provenance.label(),
+                    entry.citation
+                );
+            }
             print_source_scan_warnings(&slug, &entry.scan_flags);
         }
     }
     if args.json {
-        let after = load_library(root);
-        let added: Vec<serde_json::Value> = after
-            .index
-            .sources
-            .iter()
-            .filter(|(k, _)| !before_slugs.contains(*k))
-            .map(|(k, s)| {
-                serde_json::json!({
-                    "id": k,
-                    "citation": s.citation,
-                    "kind": s.effective_kind().label(),
-                    "provenance": s.provenance.label(),
-                    "scan_flags": s.scan_flags,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&added)?);
+        print_source_add_json(root, &before_slugs)?;
     }
+    Ok(())
+}
+
+fn print_source_add_json(
+    root: &Path,
+    before_slugs: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let after = load_library(root);
+    let added: Vec<serde_json::Value> = after
+        .index
+        .sources
+        .iter()
+        .filter(|(k, _)| !before_slugs.contains(*k))
+        .map(|(k, s)| {
+            serde_json::json!({
+                "id": k,
+                "citation": s.citation,
+                "kind": s.effective_kind().label(),
+                "provenance": s.provenance.label(),
+                "scan_flags": s.scan_flags,
+            })
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&added)?);
     Ok(())
 }

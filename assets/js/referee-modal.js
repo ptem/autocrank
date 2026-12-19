@@ -28,14 +28,8 @@
 
   function copyWithFeedback(btn, text, doneLabel) {
     if (!text) return;
-    var orig = btn ? btn.textContent : "";
-    var finish = function () {
-      if (!btn) return;
-      btn.textContent = doneLabel || "Copied";
-      setTimeout(function () { btn.textContent = orig; }, 1200);
-    };
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      navigator.clipboard.writeText(text).then(finish).catch(function () {});
+    if (typeof window.autocrankCopyText === "function") {
+      window.autocrankCopyText(btn, text, doneLabel || "Copied", 1200);
     }
   }
 

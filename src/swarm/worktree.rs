@@ -541,7 +541,7 @@ pub async fn land_branch_into_workspace_with_options(
         // Resolve card, manuscript, and excerpt evidence JSON files using post-merge workspace hashes.
         crate::sync::resolve_deferred_evidence(
             ws_root,
-            &merge_base,
+            Some(&merge_base),
             &branch_ref,
             &deferred_evidence,
             &mut auto_resolved,

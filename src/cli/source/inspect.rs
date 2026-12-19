@@ -149,7 +149,12 @@ pub(super) fn run_source_list(root: &Path, args: SourceListArgs) -> Result<()> {
         None => None,
     };
 
-    let ws = Workspace::load(root).ok();
+    let needs_ws = args.thread.is_some() || only_filter.as_deref() == Some("unused");
+    let ws = if needs_ws {
+        Some(Workspace::load(root)?)
+    } else {
+        Workspace::load(root).ok()
+    };
     let lib = load_library(root);
     let thread_cited = args
         .thread

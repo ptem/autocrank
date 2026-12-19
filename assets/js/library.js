@@ -150,8 +150,6 @@
     if (st.tab === "sources") {
       host.innerHTML = L.renderSourcesView();
       L.renderMath(host);
-      var sortSel = L.byId("lib-src-sort");
-      if (sortSel) sortSel.onchange = function (ev) { st.sortKey = ev.target.value; L.savePref("autocrank_lib_sort_key", st.sortKey); L.renderAll({ preserveScroll: false, skipUrl: true }); };
       if (o.preserveScroll) { var sc = L.byId("lib-sources-scroll"); if (sc) sc.scrollTop = prevScroll; }
     } else if (st.tab === "reader") {
       host.innerHTML = L.renderReaderTab();
@@ -345,6 +343,12 @@
           var row = L.byId("lib-he-conv-row");
           if (row) { row.innerHTML = L.renderDraftConvsInner(found.src, addConvEx, st.activeDraft.convs); L.renderMath(row); }
         }
+        return;
+      }
+      if (t.id === "lib-src-sort") {
+        st.sortKey = t.value;
+        L.savePref("autocrank_lib_sort_key", st.sortKey);
+        L.renderAll({ preserveScroll: false, skipUrl: true });
         return;
       }
       var bulkSid = t.getAttribute("data-bulk-chk");

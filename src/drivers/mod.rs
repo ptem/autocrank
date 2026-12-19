@@ -579,20 +579,20 @@ pub fn is_driver_runnable(cfg: &DriverConfig) -> bool {
             let Ok(parsed) = url::Url::parse(base_url) else {
                 return false;
             };
-            let host = parsed.host_str().unwrap_or("");
-            if matches!(host, "127.0.0.1" | "localhost" | "::1") {
-                let port = parsed.port_or_known_default().unwrap_or(80);
-                let Ok(addrs) = (host, port).to_socket_addrs() else {
-                    return false;
-                };
-                for addr in addrs {
-                    if TcpStream::connect_timeout(&addr, Duration::from_millis(25)).is_ok() {
-                        return true;
-                    }
+            let port = parsed.port_or_known_default().unwrap_or(80);
+            let probe = |addr| TcpStream::connect_timeout(&addr, Duration::from_millis(25)).is_ok();
+            match parsed.host() {
+                Some(url::Host::Ipv4(ip)) if ip.is_loopback() => {
+                    probe(std::net::SocketAddr::new(ip.into(), port))
                 }
-                false
-            } else {
-                !host.is_empty()
+                Some(url::Host::Ipv6(ip)) if ip.is_loopback() => {
+                    probe(std::net::SocketAddr::new(ip.into(), port))
+                }
+                Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => (d, port)
+                    .to_socket_addrs()
+                    .is_ok_and(|a| a.into_iter().any(probe)),
+                Some(_) => true,
+                None => false,
             }
         }
     }

@@ -3454,7 +3454,7 @@ async fn job_cancel_endpoint_cancels_running_referee_and_enforces_states() {
     }
     assert!(finished, "cancelled referee job should terminate promptly");
     assert!(
-        snapshot_active_referees(&app.state).is_empty(),
+        snapshot_active_referee_details(&app.state).is_empty(),
         "active_referees should clear after cancellation"
     );
     let lines = {

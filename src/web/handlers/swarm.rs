@@ -1,12 +1,11 @@
-use crate::drivers::{apply_cooldowns_to_catalog, load_drivers, probe_driver_catalog};
+use crate::drivers::{apply_cooldowns_to_catalog, probe_driver_catalog};
 use crate::frontier::check_card_cookable;
-use crate::merkle::evaluate_workspace;
 use crate::model::EffortLevel;
 use crate::swarm::{
     SwarmConfig, SwarmTarget, commit_workspace_changes_for_swarm, inspect_git_preflight,
     inspect_targets_env_preflight,
 };
-use crate::web::http::{json_error, verify_mutation_json};
+use crate::web::http::{json_error, load_ws_cached_api, verify_mutation_json};
 use crate::web::state::AppState;
 use crate::workspace::{Workspace, is_valid_slug};
 use axum::{
@@ -58,13 +57,18 @@ pub async fn start_swarm_handler(
         return resp;
     }
 
-    let (def_dev_effort, def_ref_effort) = match crate::workspace::Workspace::load(&state.root) {
-        Ok(ws) => {
-            let eff = crate::settings::load_effective_settings(&ws);
-            (eff.default_dev_effort, eff.default_referee_effort)
+    let ws = match Workspace::load(&state.root) {
+        Ok(ws) => ws,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("workspace load failed: {e:#}") })),
+            )
+                .into_response();
         }
-        Err(_) => (EffortLevel::High, EffortLevel::High),
     };
+    let eff = crate::settings::load_effective_settings(&ws);
+    let (def_dev_effort, def_ref_effort) = (eff.default_dev_effort, eff.default_referee_effort);
     let dev_effort = req
         .dev_effort
         .as_deref()
@@ -181,27 +185,22 @@ pub async fn swarm_preflight_handler(
     Query(q): Query<PreflightQuery>,
 ) -> Response {
     let force_refresh = matches!(q.refresh.as_deref(), Some("1" | "true" | "yes"));
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("workspace load failed: {e:#}") })),
-            )
-                .into_response();
-        }
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
     };
-    let ws_eval = evaluate_workspace(&ws);
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let mut cookable_targets: Vec<(String, String)> = Vec::new();
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
-            if check_card_cookable(&ws, &ws_eval, t_slug, c_id).is_ok() {
+            if check_card_cookable(ws, &ws_eval, t_slug, c_id).is_ok() {
                 cookable_targets.push((t_slug.clone(), c_id.clone()));
             }
         }
     }
-    let env = inspect_targets_env_preflight(&ws, &cookable_targets);
-    let git = inspect_git_preflight(&ws, &cookable_targets).await;
+    let env = inspect_targets_env_preflight(ws, &cookable_targets);
+    let git = inspect_git_preflight(ws, &cookable_targets).await;
 
     let cooldowns = state.swarm.active_cooldowns_map();
     let cached_drivers = if !force_refresh {
@@ -216,13 +215,13 @@ pub async fn swarm_preflight_handler(
         apply_cooldowns_to_catalog(&mut entries, &cooldowns);
         entries
     } else {
-        let drivers_cfg = load_drivers(&state.root).unwrap_or_default();
+        let drivers_cfg = cw.drivers();
         let probed = probe_driver_catalog(&state.root, &drivers_cfg, &cooldowns).await;
         state.swarm.store_driver_catalog(probed.clone());
         probed
     };
 
-    let eff = crate::settings::load_effective_settings(&ws);
+    let eff = crate::settings::load_effective_settings(ws);
     let body = serde_json::json!({
         "env": env,
         "git": git,

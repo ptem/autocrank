@@ -51,6 +51,8 @@ const HANDWAVE_PHRASES: &[&str] = &[
 
 const PLACEHOLDER_STATEMENTS: &[&str] = &[
     "state the precise claim, objects, maps, and reduction to the known classical case.",
+    "state the extracted lemma or claim precisely here.",
+    "state the precise definition here.",
     "give the precise setup, objects, assumptions, and constructions here.",
     "describe the worked example, toy model, or computational experiment here.",
     "describe the approach that was attempted here.",

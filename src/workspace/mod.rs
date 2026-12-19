@@ -1858,7 +1858,15 @@ pub fn migrate_routes(root: &Path) -> Result<MigrateRoutesOutcome> {
                 .join(slug)
                 .join("notes")
                 .join("scratch.md");
-            let mut cur = fs::read_to_string(&scratch_path).unwrap_or_default();
+            let mut cur = match fs::read_to_string(&scratch_path) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => {
+                    return Err(
+                        anyhow::Error::new(e).context(format!("read {}", scratch_path.display()))
+                    );
+                }
+            };
             if !cur.is_empty() && !cur.ends_with('\n') {
                 cur.push('\n');
             }

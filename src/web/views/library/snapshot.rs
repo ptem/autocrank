@@ -104,6 +104,7 @@ pub struct ExcerptIndexItem {
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceIndexItem {
     pub id: String,
+    pub version_etag: String,
     pub ref_code: String,
     pub citation: String,
     pub title: String,
@@ -153,6 +154,7 @@ pub struct TexEnvSummary {
     pub is_trusted: bool,
     pub label: Option<String>,
     pub preview: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -520,20 +522,60 @@ fn build_source_index_item(
         .map(|s| s.iter().cloned().collect())
         .unwrap_or_default();
 
-    etag_buf.push_str(&format!(
-        "S:{sid}:{}:{}:{}:{}:{}:{}:{};",
+    let mut src_etag_buf = String::with_capacity(256);
+    for ex in &excerpts {
+        src_etag_buf.push_str(&format!(
+            "E:{}:{}:{}:{}:{}:{}:{};",
+            ex.slug,
+            ex.raw_sha256,
+            ex.effective_status,
+            ex.suspect,
+            ex.erratum.as_deref().unwrap_or(""),
+            ex.used_by.len(),
+            ex.audited_by.len()
+        ));
+        for u in &ex.used_by {
+            src_etag_buf.push_str(&format!("u:{}:{};", u.key, u.tone));
+        }
+        for a in &ex.audited_by {
+            src_etag_buf.push_str(&format!("a:{}:{};", a.key, a.tone));
+        }
+        for m in &ex.manuscripts {
+            src_etag_buf.push_str(m);
+            src_etag_buf.push(',');
+        }
+    }
+    let transcript_hash = transcript_loaded
+        .as_ref()
+        .map(|(_, text)| crate::merkle::sha256_bytes(text.as_bytes()))
+        .unwrap_or_default();
+    src_etag_buf.push_str(&format!(
+        "S:{sid}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",
         src.citation,
+        src.effective_kind().label(),
         src.provenance.label(),
+        src.doi.as_deref().unwrap_or(""),
+        src.url.as_deref().unwrap_or(""),
+        src.identifier.as_deref().unwrap_or(""),
+        src.ref_note,
+        src.bibtex.as_deref().unwrap_or(""),
         has_pdf,
         has_tex,
-        has_transcript,
-        scan_flags.len(),
-        used_by.len()
+        transcript_hash,
+        src.scan_flags.join("|"),
+        used_by.len(),
+        src_ms.join(","),
     ));
+    for u in &used_by {
+        src_etag_buf.push_str(&format!("su:{}:{};", u.key, u.tone));
+    }
+    let src_version_etag = crate::merkle::sha256_bytes(src_etag_buf.as_bytes())[..16].to_string();
+    etag_buf.push_str(&format!("SE:{sid}:{src_version_etag};"));
 
     (
         SourceIndexItem {
             id: sid.to_string(),
+            version_etag: src_version_etag,
             ref_code: String::new(),
             citation: src.citation.clone(),
             title,
@@ -684,10 +726,16 @@ fn build_library_snapshot_inner(
     }
     assign_canonical_ref_codes(&mut sources, &surnames_per_source);
     for cv in &conventions {
+        let (km_k, km_v) = cv
+            .katex_macro
+            .as_ref()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .unwrap_or(("", ""));
         etag_buf.push_str(&format!(
-            "C:{}:{}:{};",
+            "C:{}:{}:{}:{km_k}={km_v}:{};",
             cv.key,
             cv.symbol,
+            cv.definition,
             cv.source_notation.as_deref().unwrap_or("")
         ));
     }
@@ -741,6 +789,7 @@ pub fn build_source_detail(
         Vec::new()
     };
     let indexed_envs = IndexedTexEnvs::new(raw_envs);
+    let include_tex_body = !is_static && !mode.is_read_only();
     let tex_envs: Vec<TexEnvSummary> = indexed_envs
         .entries()
         .iter()
@@ -750,6 +799,15 @@ pub fn build_source_detail(
             is_trusted: e.is_trusted,
             label: e.label.clone(),
             preview: e.preview.clone(),
+            body: if include_tex_body {
+                if e.is_trusted {
+                    clean_tex_env_inner(&e.inner)
+                } else {
+                    e.full_block.clone()
+                }
+            } else {
+                String::new()
+            },
         })
         .collect();
 

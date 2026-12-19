@@ -13,7 +13,7 @@ use crate::web::http::{
 };
 use crate::web::state::{
     AppState, is_job_cancellable, is_job_running, percent_encode_query,
-    snapshot_active_referee_details, snapshot_active_referees,
+    snapshot_active_referee_details,
 };
 use crate::web::{urls, views};
 use crate::workspace::{
@@ -144,10 +144,15 @@ async fn render_graph_for_scope(
     let (drivers, active_refs, active_details, swarm_snap) = if state.mode.is_read_only() {
         (None, None, None, None)
     } else {
+        let det = snapshot_active_referee_details(state);
+        let refs: std::collections::BTreeMap<String, String> = det
+            .iter()
+            .map(|(k, v)| (k.clone(), v.job_id.clone()))
+            .collect();
         (
             Some(cw.drivers()),
-            Some(snapshot_active_referees(state)),
-            Some(snapshot_active_referee_details(state)),
+            Some(refs),
+            Some(det),
             state.swarm.snapshot(),
         )
     };

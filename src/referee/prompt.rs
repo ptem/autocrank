@@ -536,6 +536,7 @@ fn render_target_card_body(
                         t.kind,
                         crate::model::TaintKind::OpenRefereeGap
                             | crate::model::TaintKind::AbstainSignoffNoteRequired
+                            | crate::model::TaintKind::MissingFormalCheck
                     )
             })
             .map(|t| t.message.as_str())

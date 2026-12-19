@@ -284,8 +284,9 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
         bail!("refusing to compile source starting with `-`: `{src_name}`");
     }
 
-    // Refresh references.bib best-effort before TeX/Typst compilation.
-    let _ = export_manuscript_bib(ws, slug, &manifest);
+    // Refresh references.bib before TeX/Typst compilation (fail closed on write/export error).
+    export_manuscript_bib(ws, slug, &manifest)
+        .with_context(|| format!("export references.bib for manuscript `{slug}`"))?;
 
     let configured = ws.config.pdf_compiler.clone();
     let is_typst = manifest.engine == ManuscriptEngine::Typst;

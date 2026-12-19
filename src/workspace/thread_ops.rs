@@ -579,6 +579,7 @@ fn collect_files_recursive(base: &Path, cur: &Path, out: &mut Vec<String>) -> Re
 fn check_no_leftovers_for_delete_src(
     ws: &Workspace,
     src_thread: &str,
+    dst_thread: &str,
     moved_card_set: &BTreeSet<String>,
     moved_rel_files: &BTreeSet<String>,
     moved_note_rels: &BTreeSet<String>,
@@ -594,11 +595,33 @@ fn check_no_leftovers_for_delete_src(
             continue;
         }
         if rel == "conventions.toml" {
+            let dst_td_opt = ws.threads.get(dst_thread);
             let remaining_convs: Vec<&String> = src_td
                 .conventions
                 .symbols
-                .keys()
-                .filter(|k| !promoted_convs.contains(*k))
+                .iter()
+                .filter(|(k, src_cv)| {
+                    if promoted_convs.contains(*k) {
+                        return false;
+                    }
+                    let already_matches =
+                        match dst_td_opt.and_then(|d| d.conventions.symbols.get(*k)) {
+                            Some(dst_cv) => {
+                                dst_cv.symbol.trim() == src_cv.symbol.trim()
+                                    && dst_cv.definition.trim() == src_cv.definition.trim()
+                                    && dst_cv.source_notation.as_deref().map(str::trim)
+                                        == src_cv.source_notation.as_deref().map(str::trim)
+                            }
+                            None => ws.conventions.symbols.get(*k).is_some_and(|sh_cv| {
+                                sh_cv.symbol.trim() == src_cv.symbol.trim()
+                                    && sh_cv.definition.trim() == src_cv.definition.trim()
+                                    && sh_cv.source_notation.as_deref().map(str::trim)
+                                        == src_cv.source_notation.as_deref().map(str::trim)
+                            }),
+                        };
+                    !already_matches
+                })
+                .map(|(k, _)| k)
                 .collect();
             if !remaining_convs.is_empty() {
                 leftovers.push(format!(
@@ -751,6 +774,7 @@ pub fn merge_thread(
         check_no_leftovers_for_delete_src(
             &ws,
             src_thread,
+            dst_thread,
             &moved_card_set,
             &moved_rel_files,
             &moved_note_rels,

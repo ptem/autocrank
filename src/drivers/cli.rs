@@ -425,12 +425,7 @@ pub fn prepare_cli_invocation(
                 args.push("--model".into());
                 args.push(m.trim().to_string());
             }
-            let effective_model = opts
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| cli_flag_value(&args, "--model"));
+            let effective_model = cli_flag_value(&args, "--model");
             if let Some(e) = opts.effort
                 && !has_cli_flag(&args, "--effort")
                 && !effective_model.is_some_and(agy_model_disallows_effort_flag)

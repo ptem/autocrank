@@ -213,25 +213,46 @@ pub fn render_manuscript_page(
 ) -> String {
     let mode = chrome.mode;
     let csrf_token = chrome.csrf_token;
-    let summaries = list_manuscripts(&ws.root).unwrap_or_default();
+    let (summaries, list_err) = match list_manuscripts(&ws.root) {
+        Ok(s) => (s, None),
+        Err(e) => (
+            Vec::new(),
+            Some(format!("Could not list manuscripts: {e:#}")),
+        ),
+    };
 
     let Some(slug) = opts
         .active_slug
         .or_else(|| summaries.first().map(|s| s.slug.as_str()))
     else {
-        return render_empty_manuscript_page(ws, active_thread, opts.msg, opts.err, chrome);
+        let err = opts.err.or(list_err.as_deref());
+        return render_empty_manuscript_page(ws, active_thread, opts.msg, err, chrome);
     };
 
-    let Ok(insp) = inspect_manuscript(ws, ws_eval, slug) else {
-        return render_empty_manuscript_page(
-            ws,
-            active_thread,
-            opts.msg,
-            Some(&format!("Could not load manuscript `{slug}`.")),
-            chrome,
-        );
+    let insp = match inspect_manuscript(ws, ws_eval, slug) {
+        Ok(i) => i,
+        Err(e) => {
+            return render_empty_manuscript_page(
+                ws,
+                active_thread,
+                opts.msg,
+                Some(&format!("Could not load manuscript `{slug}`: {e:#}")),
+                chrome,
+            );
+        }
     };
-    let stash: ProseStashFile = load_prose_stash(&ws.root, slug).unwrap_or_default();
+    let (stash, stash_err) = match load_prose_stash(&ws.root, slug) {
+        Ok(s) => (s, None),
+        Err(e) => (
+            ProseStashFile::default(),
+            Some(format!("Could not load prose stash for `{slug}`: {e:#}")),
+        ),
+    };
+    let merged_err = opts.err.or(list_err.as_deref()).or(stash_err.as_deref());
+    let view_opts = ManuscriptViewOpts {
+        err: merged_err,
+        ..opts
+    };
     let AssembledManuscriptView {
         history,
         loom_graph,
@@ -244,7 +265,7 @@ pub fn render_manuscript_page(
         summaries: &summaries,
         insp: &insp,
         stash: &stash,
-        opts: &opts,
+        opts: &view_opts,
         mode,
         csrf_token,
     });

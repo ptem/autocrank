@@ -179,6 +179,7 @@ fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str, &[String])>
     let mut link_drop_stack: Vec<bool> = Vec::new();
     let mut img_drop_stack: Vec<bool> = Vec::new();
     let mut active_link_depth = 0usize;
+    let mut active_image_depth = 0usize;
     let mut in_code_block = false;
 
     for ev in Parser::new_ext(&protected, opts) {
@@ -237,6 +238,7 @@ fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str, &[String])>
                 let title_raw = restore_raw_slots(&title, &sentinel, &math_slots, &wiki_slots);
                 if let Some(safe_dest) = sanitize_markdown_url(&dest_raw, true) {
                     img_drop_stack.push(false);
+                    active_image_depth += 1;
                     events.push(Event::Start(Tag::Image {
                         link_type,
                         dest_url: CowStr::Boxed(safe_dest.into_boxed_str()),
@@ -250,6 +252,7 @@ fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str, &[String])>
             Event::End(TagEnd::Image) => {
                 let dropped = img_drop_stack.pop().unwrap_or(false);
                 if !dropped {
+                    active_image_depth = active_image_depth.saturating_sub(1);
                     events.push(Event::End(TagEnd::Image));
                 }
             }
@@ -273,17 +276,23 @@ fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str, &[String])>
                         if let Some((kind, idx, end)) = parse_slot_marker(&text, after_prefix) {
                             match kind {
                                 b'M' => {
-                                    if let Some((_, snippet)) = math_slots.get(idx) {
-                                        events.push(Event::Html(CowStr::Boxed(
-                                            snippet.clone().into_boxed_str(),
-                                        )));
+                                    if let Some((raw_src, snippet)) = math_slots.get(idx) {
+                                        if active_image_depth > 0 {
+                                            events.push(Event::Text(CowStr::Boxed(
+                                                raw_src.clone().into_boxed_str(),
+                                            )));
+                                        } else {
+                                            events.push(Event::Html(CowStr::Boxed(
+                                                snippet.clone().into_boxed_str(),
+                                            )));
+                                        }
                                         pos = end;
                                         continue;
                                     }
                                 }
                                 b'W' => {
                                     if let Some((raw_src, snippet)) = wiki_slots.get(idx) {
-                                        if active_link_depth > 0 {
+                                        if active_link_depth > 0 || active_image_depth > 0 {
                                             events.push(Event::Text(CowStr::Boxed(
                                                 raw_src.clone().into_boxed_str(),
                                             )));

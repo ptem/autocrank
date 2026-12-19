@@ -588,9 +588,15 @@ pub async fn save_driver_handler(
         );
     }
     let model_family = (!mf.is_empty() && mf != "auto").then_some(mf);
-    let existing = crate::drivers::load_drivers(&state.root)
-        .ok()
-        .and_then(|d| d.drivers.get(form.name.trim()).cloned());
+    let existing = match crate::drivers::load_drivers(&state.root) {
+        Ok(d) => d.drivers.get(form.name.trim()).cloned(),
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                &format!("Cannot read existing drivers.toml before saving: {e}"),
+            );
+        }
+    };
 
     let cfg = match form.kind.trim() {
         "cli" => match parse_command_vec(&form.cmd) {

@@ -89,7 +89,26 @@ fn collect_card_owned_rel_files(
             out.push((p.to_string(), true));
         }
     }
+    if let Some(ref pdf) = doc.frontmatter.pdf_file {
+        let p = pdf.trim();
+        if !p.is_empty() {
+            out.push((p.to_string(), false));
+        }
+    }
     out
+}
+
+fn rel_path_has_symlink_component(base: &Path, rel: &str) -> bool {
+    let mut cur = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        if let std::path::Component::Normal(part) = comp {
+            cur.push(part);
+            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn canonical_rel_in_thread(thread_dir: &Path, rel: &str) -> Result<(PathBuf, Option<String>)> {
@@ -162,10 +181,9 @@ fn check_moved_files(
                 }
                 continue;
             };
-            // Refuse moving symlinks that alias another path inside the thread.
-            let raw_path = safe_join(&src_td.dir, &rel)?;
-            if fs::symlink_metadata(&raw_path).is_ok_and(|m| m.file_type().is_symlink()) && is_moved
-            {
+            // Refuse moving symlinks that alias another path inside the thread (walk raw
+            // components before `safe_join` canonicalizes symlink hops).
+            if is_moved && rel_path_has_symlink_component(&src_td.dir, &rel) {
                 bail!(
                     "cannot relocate symlinked file `threads/{src_thread}/{rel}`; replace with a regular file before moving"
                 );
@@ -431,14 +449,18 @@ pub fn plan_move_cards(
                 moved_cards: &moved_set,
                 remaining_src_cards: &remaining_src_cards,
             };
+            let sup_ch = doc.frontmatter.superseded_by.as_deref().is_some_and(|raw| {
+                let (st, sc) = parse_card_ref(t_slug, raw);
+                st == src_thread && moved_set.contains(sc)
+            });
             let notes_ch = rewrite_card_notes_section(&doc.body, &wctx).is_some();
-            if deps_ch || tgts_ch {
+            if deps_ch || tgts_ch || sup_ch {
                 rewired_cards.push(format!("{post_t}/{cid}"));
             }
             if notes_ch {
                 updated_notes.push(format!("threads/{post_t}/cards/{cid}.md (## Notes)"));
             }
-            if !is_moved && (deps_ch || tgts_ch || notes_ch) {
+            if !is_moved && (deps_ch || tgts_ch || sup_ch || notes_ch) {
                 affected_remaining_cards.insert((t_slug.clone(), cid.clone()));
             }
         }
@@ -534,10 +556,27 @@ fn rewrite_card_file_for_move(
         wctx.dst_thread,
         wctx.moved_cards,
     );
+    let mut sup_ch = false;
+    let next_sup = fm.superseded_by.as_deref().map(|raw| {
+        let (st, sc) = parse_card_ref(owner_pre_thread, raw);
+        if st == wctx.src_thread && wctx.moved_cards.contains(sc) {
+            sup_ch = true;
+            if owner_post_thread == wctx.dst_thread {
+                sc.to_string()
+            } else {
+                format!("{}/{sc}", wctx.dst_thread)
+            }
+        } else {
+            raw.to_string()
+        }
+    });
     let new_body_opt = rewrite_card_notes_section(&body, wctx);
-    if always_write || deps_ch || tgts_ch || new_body_opt.is_some() {
+    if always_write || deps_ch || tgts_ch || sup_ch || new_body_opt.is_some() {
         fm.deps = new_deps;
         fm.targets = new_targets;
+        if sup_ch {
+            fm.superseded_by = next_sup;
+        }
         let final_body = new_body_opt.as_deref().unwrap_or(&body);
         let serialized = serialize_toml_frontmatter(&fm, final_body)?;
         atomic_write_bytes(dst_path, serialized.as_bytes())?;
@@ -698,7 +737,7 @@ pub(super) fn execute_move_cards_with_ws(
         write_thread_config(root, &plan.dst_thread, &dst_cfg)?;
     }
 
-    // 6. Rewrite affected workspace manuscripts.
+    // 6. Rewrite affected workspace manuscripts and library excerpt `superseded_by` refs.
     for ms_slug in &plan.updated_manuscripts {
         rewrite_manuscript_card_refs(
             root,
@@ -707,6 +746,28 @@ pub(super) fn execute_move_cards_with_ws(
             &plan.dst_thread,
             &moved_set,
         )?;
+    }
+    for (sid, ex_map) in &ws_before.library.excerpts {
+        for (ex_slug, ex_doc) in ex_map {
+            if let Some(raw_sup) = ex_doc.frontmatter.superseded_by_card()
+                && let Some((st, sc)) = raw_sup.split_once('/')
+                && st == plan.src_thread
+                && moved_set.contains(sc)
+            {
+                let ex_path = root
+                    .join("library")
+                    .join("excerpts")
+                    .join(sid)
+                    .join(format!("{ex_slug}.md"));
+                if ex_path.is_file() {
+                    let raw = fs::read_to_string(&ex_path)?;
+                    let (mut fm, body) = crate::library::split_excerpt_frontmatter(&raw)?;
+                    fm.superseded_by = Some(format!("{}/{sc}", plan.dst_thread));
+                    let updated = serialize_toml_frontmatter(&fm, &body)?;
+                    atomic_write_bytes(&ex_path, updated.as_bytes())?;
+                }
+            }
+        }
     }
 
     // 7. Reload once and verify post-move Merkle hashes against pre-move canonical hashes.

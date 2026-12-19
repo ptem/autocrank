@@ -369,14 +369,16 @@ pub(crate) fn run_new_card_command(cli_root: Option<PathBuf>, args: NewCardCliAr
         for d in deps {
             update_claim_link(&root, &thread, &res.0, CardLinkField::Deps, &d, true)?;
         }
-        for s in sources {
-            update_claim_link(&root, &thread, &res.0, CardLinkField::Sources, &s, true)?;
-        }
-        for c in conventions {
-            update_claim_link(&root, &thread, &res.0, CardLinkField::Conventions, &c, true)?;
-        }
         res
     };
+    for (field, vals) in [
+        (CardLinkField::Sources, sources),
+        (CardLinkField::Conventions, conventions),
+    ] {
+        for v in vals {
+            update_claim_link(&root, &thread, &resolved_slug, field, &v, true)?;
+        }
+    }
     println!(
         "Created {} card `{thread}/{resolved_slug}` at {}",
         parsed_kind.label(),

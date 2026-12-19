@@ -611,18 +611,6 @@ impl AppState {
     }
 }
 
-pub(crate) fn snapshot_active_referees(state: &AppState) -> BTreeMap<String, String> {
-    let guard = state
-        .active_referees
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard
-        .iter()
-        .filter(|(k, _)| !k.starts_with("fidelity:"))
-        .map(|(k, v)| (k.clone(), v.job_id.clone()))
-        .collect()
-}
-
 pub(crate) fn snapshot_active_referee_details(state: &AppState) -> BTreeMap<String, ActiveJobInfo> {
     let guard = state
         .active_referees

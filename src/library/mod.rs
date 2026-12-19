@@ -1950,10 +1950,10 @@ pub fn save_excerpt_raw(
     let need_rewrite_fm = auto_verified || (want_verify && fm.status != ExcerptStatus::Verified);
     let to_write = if need_rewrite_fm {
         fm.status = ExcerptStatus::Verified;
-        match toml::to_string_pretty(&fm) {
-            Ok(fm_str) => format!("+++\n{fm_str}+++\n{body}"),
-            Err(_) => raw_text.replace("\r\n", "\n"),
-        }
+        let fm_str = toml::to_string_pretty(&fm).map_err(|e| {
+            SaveExcerptError::Internal(anyhow::anyhow!("serialize excerpt frontmatter: {e}"))
+        })?;
+        format!("+++\n{fm_str}+++\n{body}")
     } else {
         raw_text.replace("\r\n", "\n")
     };

@@ -303,7 +303,10 @@
             var eb = L.byId("lib-cf-err"); if (eb) { eb.hidden = false; eb.textContent = (res.body && res.body.error) || "Failed to clear scan note."; }
             okBtn.disabled = false;
           }
-        }).catch(function () { okBtn.disabled = false; });
+        }).catch(function () {
+          var eb = L.byId("lib-cf-err"); if (eb) { eb.hidden = false; eb.textContent = "Network error while clearing scan note."; }
+          okBtn.disabled = false;
+        });
       };
     });
   };
@@ -334,6 +337,17 @@
 
     L.openGenericModal("New excerpt", '<code class="mono small muted">' + esc(src._ref || src.id) + "</code>", body, foot, function () {
       var cBtn = L.byId("lib-nex-cancel"); if (cBtn) cBtn.onclick = L.closeGenericModal;
+      var texSel = L.byId("lib-nex-tex");
+      if (texSel) texSel.onchange = function () {
+        var idx = parseInt(texSel.value, 10);
+        if (isNaN(idx)) return;
+        var picked = envs.find(function (e) { return e.index === idx; });
+        if (!picked) return;
+        var tIn = L.byId("lib-nex-title"), lIn = L.byId("lib-nex-loc"), bIn = L.byId("lib-nex-body");
+        if (tIn && !tIn.value.trim()) tIn.value = picked.label || (picked.env_name + " #" + picked.index);
+        if (lIn && !lIn.value.trim()) lIn.value = picked.label || (picked.env_name + " #" + picked.index);
+        if (bIn) bIn.value = picked.body || picked.preview || "";
+      };
       var form = L.byId("lib-new-ex-form");
       if (form) form.onsubmit = function (ev) {
         ev.preventDefault();
@@ -353,7 +367,10 @@
             var eb = L.byId("lib-nex-err"); if (eb) { eb.hidden = false; eb.textContent = body.error || res.error || "Failed to add excerpt."; }
             if (sub) sub.disabled = false;
           }
-        }).catch(function () { if (sub) sub.disabled = false; });
+        }).catch(function () {
+          var eb = L.byId("lib-nex-err"); if (eb) { eb.hidden = false; eb.textContent = "Network error while adding excerpt."; }
+          if (sub) sub.disabled = false;
+        });
       };
     });
   };
@@ -394,7 +411,10 @@
             var eb = L.byId("lib-aud-err"); if (eb) { eb.hidden = false; eb.textContent = body.error || res.error || "Failed to create audit claim."; }
             if (sub) sub.disabled = false;
           }
-        }).catch(function () { if (sub) sub.disabled = false; });
+        }).catch(function () {
+          var eb = L.byId("lib-aud-err"); if (eb) { eb.hidden = false; eb.textContent = "Network error while creating audit claim."; }
+          if (sub) sub.disabled = false;
+        });
       };
     });
   };
@@ -681,10 +701,17 @@
           st.remoteSearch.loading = false;
           if (st.searchQuery.trim() !== q) return;
           st.remoteSearch.query = q;
+          st.remoteSearch.error = "";
           st.remoteSearch.hits = (data && Array.isArray(data.hits)) ? data.hits : [];
           L.renderSearchPopover();
         })
-        .catch(function () { st.remoteSearch.loading = false; });
+        .catch(function () {
+          st.remoteSearch.loading = false;
+          if (st.searchQuery.trim() !== q) return;
+          st.remoteSearch.error = "Search unavailable";
+          st.remoteSearch.hits = [];
+          L.renderSearchPopover();
+        });
     }, 150);
   };
 

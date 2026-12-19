@@ -895,7 +895,7 @@
         var deltas = [];
         nextSnap.sources.forEach(function (s) {
           var prevS = prevSnap.sources.find(function (x) { return x.id === s.id; });
-          if (!prevS || prevS.has_pdf !== s.has_pdf || prevS.has_transcript !== s.has_transcript || prevS.scan_flags.length !== s.scan_flags.length) {
+          if (!prevS || (s.version_etag && prevS.version_etag !== s.version_etag) || prevS.has_pdf !== s.has_pdf || prevS.has_transcript !== s.has_transcript || prevS.scan_flags.length !== s.scan_flags.length || prevS.excerpts.length !== s.excerpts.length) {
             changedSources.add(s.id);
           }
           s.excerpts.forEach(function (e) {
@@ -903,12 +903,11 @@
             if (!old) {
               changedSources.add(s.id);
               if (o.fromLiveSync) deltas.push({ msg: "Added " + shortRef(s) + " " + (e.locator || e.slug), sourceId: s.id, exKey: k });
-            } else if (old.ex.raw_sha256 !== e.raw_sha256 || old.ex.effective_status !== e.effective_status || old.ex.suspect !== e.suspect) {
+            } else if (old.ex.raw_sha256 !== e.raw_sha256 || old.ex.effective_status !== e.effective_status || old.ex.suspect !== e.suspect || old.ex.erratum !== e.erratum) {
               changedSources.add(s.id);
               var wasStaged = st.stagedMap.has(k);
               if (old.ex.body_hash !== e.body_hash || e.suspect || e.effective_status === "verified") {
                 st.stagedMap.delete(k);
-                st.extAttestedMap.delete(k);
               }
               if (o.fromLiveSync) {
                 var suf = (wasStaged && old.ex.body_hash !== e.body_hash) ? " (auto-unstaged)" : "";
@@ -917,15 +916,21 @@
             }
           });
         });
-        changedSources.forEach(function (sid) { L.detailCache.delete(sid); L.detailPending.delete(sid); });
+        var convsChanged = JSON.stringify(prevSnap.conventions || []) !== JSON.stringify(nextSnap.conventions || []);
+        if (convsChanged) {
+          L.detailCache.clear();
+          L.detailPending.clear();
+        } else {
+          changedSources.forEach(function (sid) { L.detailCache.delete(sid); L.detailPending.delete(sid); });
+        }
         var countChanged = nextSnap.sources.length !== (prevSnap.sources || []).length;
         st.snap = nextSnap;
         st.etag = nextSnap.version_etag || "";
         if (deltas.length) st.agentDeltas = st.agentDeltas.concat(deltas).slice(-12);
         L.rebuildSearchIndex();
 
-        var affects = !o.fromLiveSync || countChanged || changedSources.size > 0;
-        if (o.fromLiveSync && !countChanged && changedSources.size > 0) {
+        var affects = !o.fromLiveSync || countChanged || convsChanged || changedSources.size > 0;
+        if (o.fromLiveSync && !countChanged && !convsChanged && changedSources.size > 0) {
           if (st.tab === "reader") affects = changedSources.has(st.activePaperId);
           else if (st.tab === "verify") affects = changedSources.has(st.verifyPaperId) || st.stagedMap.size > 0;
         }

@@ -11,7 +11,7 @@ use crate::manuscript::{
 use crate::markdown::render_markdown_with_math;
 use crate::merkle::evaluate_workspace;
 use crate::model::EffortLevel;
-use crate::web::http::{form_error_response, load_ws_api, verify_mutation};
+use crate::web::http::{form_error_response, load_ws_api, load_ws_cached_api, verify_mutation};
 use crate::web::state::{
     AppState, append_job_line, next_job_id, percent_encode_query, register_cancellable_job,
     spawn_job_stream_pump, try_claim_active_job,
@@ -578,20 +578,21 @@ pub async fn manuscript_audit_report_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
-    let ws_eval = evaluate_workspace(&ws);
-    let insp = match inspect_manuscript(&ws, &ws_eval, &slug) {
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
+    let insp = match inspect_manuscript(ws, &ws_eval, &slug) {
         Ok(i) => i,
         Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
     };
 
     match q.kind.trim().to_ascii_lowercase().as_str() {
-        "seam" | "" => build_seam_audit_report_response(&ws, &insp, &slug),
+        "seam" | "" => build_seam_audit_report_response(ws, &insp, &slug),
         "fidelity" => build_slot_audit_report_response(
-            &ws,
+            ws,
             &ws_eval,
             &insp,
             &slug,
@@ -599,7 +600,7 @@ pub async fn manuscript_audit_report_handler(
             SlotAuditKind::Fidelity,
         ),
         "proof" => build_slot_audit_report_response(
-            &ws,
+            ws,
             &ws_eval,
             &insp,
             &slug,

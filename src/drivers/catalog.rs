@@ -543,13 +543,7 @@ async fn probe_openai_compat_catalog(
     runnable: bool,
     default_cooldown: Option<String>,
 ) -> DriverCatalogEntry {
-    let is_local = url::Url::parse(&base_url)
-        .ok()
-        .and_then(|u| {
-            u.host_str()
-                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1"))
-        })
-        .unwrap_or(false);
+    let is_local = crate::drivers::is_loopback_http_url(&base_url);
     let auth_status = match api_key_env.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(k) if runnable => format!("API key set (`{k}`)"),
         Some(k) => format!("Missing env `{k}`"),
