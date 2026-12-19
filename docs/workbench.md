@@ -4,39 +4,33 @@
 
 Start the local workbench with `autocrank serve` (default `http://127.0.0.1:8765`). It works completely offline: HTMX, KaTeX, fonts, and icons are compiled into the binary.
 
-## Three-column layout and view modes
+## Card Studio modal and view modes
 
-The workbench splits into three columns clamped cleanly to viewport height (each pane scrolls independently):
+Clicking any card from **Board**, **Lab**, **Manuscript**, **Library**, **Conventions**, or **Sync** opens the **Card Studio** modal over your active view without losing your scroll position or graph camera (direct `/t/{thread}/c/{card}` links redirect to `/t/{thread}/graph?card={card}` and open Card Studio automatically):
 
-- **Left rail (`Cards`, `Dead ends`, and `Notes & scratch`):** filter cards by `All`, `Frontier` (unblocked `autocrank next` leaves), `Todo`, `Clean`, or `Sign-off` (direct root cards waiting on human source verification or suspect review), toggle `Show archived` (both filter and archived toggles persist across card saves and actions), see subtle `DEF` / `EX` role tags and `LOCK` / `LOCK!` indicators alongside each card's short Merkle hash, add a new `claim` / `def` / `ex` card inline, expand the collapsible **Dead ends** list below the form to inspect or add pruned `DEAD` cards, or open free-form Markdown / LaTeX notes. Workspaces with zero threads show a guided empty-state create-thread form on `/`.
-- **Center pane:** renders the full card (`## Statement` / `## Definition` / `## Example` / `## Approach` + `## Obstruction`, `## Proof`, `## Notes`) or scratch note with KaTeX using every macro from both workspace-root and thread `conventions.toml`, resolves nLab-style `[[slug]]` wiki-links (`[[card]]`, `[[thread/card]]`, `[[slug|label]]`, `[[source#excerpt]]`, including live resolution against unsaved frontmatter `deps` in preview) while skipping math spans like `$\mathbb{Z}_p[[T]]$`, opens a collapsible PDF drawer for `pdf_file` or `proof_file` (stripping `#label` fragments cleanly when compiling `.tex`/`.typ`), and supports full-file Markdown editing plus an inline Git `Diff` view against `HEAD`. Preview line width defaults to **Wide (`104ch`)** and is configurable in **Settings** (`Standard 76ch`, `Wide 104ch`, `Full width`).
-- **Right rail (`Inspector`):** pins **Blockers** (with extracted lead `GAP`/`FAIL`/pre-check findings, a `Full report ↓` jump, and concrete action cues) and driver-aware **Actions** (**Run referee**, de-emphasized to **Re-run referee** when unchanged, plus **Copy card context** on every card kind including `DEF` and in live `--read-only`, **Copy blind referee prompt** on `CLAIM`/`EX`, and inline **Lock statement** / **Locked · Unlock**; copy buttons are omitted in static HTML exports) above three clean tabs:
-  - **`Audit`:** bound checks (with live output and Lean axioms/type signatures), deterministic pre-check warnings/blockers, governing and multi-pass referee verdicts (including `ABSTAIN`, attempt count, `single-family`/`cross-family` coverage, and `unanchored quote` flags), **Get second opinion** drawer (`driver`, optional `model`, `effort`), **Verify (human sign-off)** with an explicit finding-bound GAP waiver checkbox (never waives `FAIL`; `ABSTAIN` requires a non-empty override note), manual verdict drawer, collapsed **Statement fidelity check** subform (with baseline selector, driver run, and **Copy blind fidelity prompt**), **Kind** selector (disabled when statement-locked, with a proof-preservation checkbox when converting off `claim`), and **Lifecycle** control.
-  - **`Premises`:** **Audited excerpt** link (for cards created via `card from-excerpt`), local and cross-thread upstream cards, cross-thread **Used by**, cited excerpts, and the `+ Link premise` picker.
-  - **`Notation`:** linked conventions glossary with `shared` / `thread` indicators, `source_notation` mappings, and confirm-guarded **Unlink**.
+- **Left document column (Read & Edit):** renders the full card (`## Statement` / `## Definition` / `## Example` / `## Approach` + `## Obstruction`, `## Proof`, `## Notes`) with KaTeX using every macro from both workspace-root and thread `conventions.toml`, resolves nLab-style `[[slug]]` wiki-links (`[[card]]`, `[[thread/card]]`, `[[slug|label]]`, `[[source#excerpt]]`) while skipping math spans like `$\mathbb{Z}_p[[T]]$`, and includes an inline PDF preview drawer when `pdf_file` or `proof_file` is bound. Click **Edit note** for quick unhashed `## Notes` edits without touching the Merkle hash, or click **Edit card** for the full structured editor (`Sections` + `Raw .md` toggle, left-aligned `+` premise/source/convention chip rows with staged undo, explicit confirmation before saving any hashed change, and live 409 disk-conflict diff recovery).
+- **Right companion column (`Preview`, `Audit`, `Diff`, `Referee`, `Lean`):** separated by a draggable vertical sash (persisted across Read and Edit modes; double-click to reset).
+  - **`Preview` (Edit mode):** live-rendered KaTeX preview of your draft statement, proof, notes, and unsaved wiki-links.
+  - **`Audit`:** pins **Blockers** (with extracted lead `GAP`/`FAIL`/pre-check findings and action cues) and driver-aware controls (**Run referee**, **Copy card context**, **Copy blind referee prompt**, inline **Lock statement** / **Unlock**), bound checks (with live streaming output, prior failure history, and Lean axiom/signature summaries), upstream **Premises** & **Used by** DAG chips, cited **Sources** (with suspect and scan flags), linked **Conventions**, **Verify (human sign-off)** with finding-bound GAP waiver, manual verdict drawer, **Statement fidelity check** subform, and **Kind**, **Lifecycle**, and **Priority** selectors.
+  - **`Diff`:** lazy-loaded Git diff against `HEAD` (or live draft-vs-disk conflict diff on HTTP 409), with an **Expand** toggle for wide reading.
+  - **`Referee`:** full multi-pass referee reports (including `ABSTAIN`, attempt counts, `single-family`/`cross-family` coverage, and `unanchored quote` flags) plus **Get second opinion**.
+  - **`Lean`:** side-by-side read-only Lean 4 source viewer with the card's bound declarations highlighted (shown whenever `lean_file` or a `formal_proof` check is attached).
 
-![Wide 16:9 Split view showing raw Markdown editor, live KaTeX preview, and the Notation right-rail tab with expanded source_notation mappings](./images/workbench-split-conventions.png)
+![Card Studio modal in Edit mode showing structured Sections fields, left-aligned link chip pickers, live KaTeX preview, and sticky save impact footer](./images/workbench-split-conventions.png)
 
-### Responsive defaults
+### Navigation, shortcuts, and Lab editor defaults
 
-- On wide monitors (`>= 1720px`), cards and Markdown notes open in **Split** mode (editor + live preview side by side) by default, or you can pin **Preview** / **Split** permanently in **Settings**.
-- On half-screen or laptop windows (`< 1720px`), they open in **Preview** mode so proofs stay easy to read beside a sidecar terminal or editor. Clicking **Split**, **Preview**, **Edit**, or **Diff** overrides auto-switching for the rest of the page view.
-- On half-screen windows (`821px` to `1200px`), the left `Cards` rail starts collapsed so the proof and right inspector stay side by side.
-
-### Keyboard shortcuts, floating Card Modal, and sidebar handles
-
-- `[`: toggle the left **Cards** rail (or hover the subtle handle along the left edge of the center pane).
-- `]`: toggle the right **Inspector** rail (or hover the subtle handle along the right edge of the center pane).
-- `Ctrl+S` / `Cmd+S`: save the active card, note, or excerpt form.
-- **Floating Card Modal:** clicking a card reference from Board, Library, Conventions, or Manuscript opens a floating read-only inspection dialog without losing your scroll position or active view. Follow premise links inside the modal and press `Alt+Left` (or click **Back**) to walk back through your inspection history, or `Ctrl`/`Cmd`/middle-click any link to jump straight to the full Workbench.
-- Click the monospace `thread/card` slug under the status badge to copy it to your clipboard.
+- **In-modal DAG traversal:** click any premise, downstream card, or wiki-link inside Card Studio to walk the proof graph in place; press `Alt+Left` (or click **Back**) to step back through your history, or click **Show on Board** (when opened from Lab, Library, or Manuscript) to focus the card on the Crank Board.
+- **Keyboard shortcuts:** `Cmd/Ctrl+Enter` or `Cmd/Ctrl+S` saves the active card, note, or excerpt form; `Escape` unwinds popovers, save confirmations, unlock prompts, and Edit mode cleanly before closing the modal (never dropping dirty drafts without confirmation).
+- Click the monospace `thread/card` slug in the Card Studio header to copy it to your clipboard.
+- In **Research Lab** (`/t/{thread}/notes`), Markdown files open in **Split** mode on desktop (`>= 1100px`) by default, or you can pin **Preview** or **Split** permanently in **Settings** (`Editor default`).
 
 ### Live disk sync
 
-While you work with an agent in another window, the workbench polls `/api/version` every 2 seconds (watching `project.toml`, root `conventions.toml`, `threads/`, `library/`, `manuscripts/`, and `.evidence/`):
+While you work with an agent in another window, the browser polls `/api/version` every 2 seconds (watching `project.toml`, root `conventions.toml`, `threads/`, `library/`, `manuscripts/`, and `.evidence/`):
 
-- If you have no unsaved edits in the browser, the page reloads automatically and restores your scroll position in both the preview pane and right rail.
-- If you are typing in an editor or have a popover open, the workbench never clobbers your cursor; it shows a quiet **Reload** banner at the top of the center pane instead.
+- If you have no unsaved edits in the browser, the page reloads automatically and restores your scroll position.
+- If you are typing in Card Studio, Lab, or an inline drawer, or have a popover open, the workbench never clobbers your cursor; it defers the reload and shows a quiet **Reload** banner instead.
 
 ---
 
@@ -52,7 +46,7 @@ What makes the Crank Board practical for auditing real projects:
 
 - **Strict topological flow & thread swimlanes:** roots and definitions sit on the left; dependent lemmas and theorems flow left-to-right by longest-path depth with 3-pass barycenter crossing reduction. In **Active threads** mode, each thread gets its own horizontal swimlane ordered topologically from foundational threads at the top to downstream threads below; cross-thread dependencies appear as dashed wires (and as external portal cards in single-thread mode).
 - **Semantic string colors:** red strings appear **only** on real blockers (`Falsified`, `Referee gap`, `Cycle`, broken statement lock, failed check, broken link, or suspect sources). Cyan/green wires mean verified/clean, violet/amber mean stale, waiting on upstream deps, or waiting on source verification, and muted slate means untested.
-- **Pinned cones, floating Card Modal, and inline KaTeX preview drawer:** clicking any card pins its exact transitive **Upstream** premises and **Downstream blast radius**, dimming unrelated nodes and populating the **Audit Inspector** footer and full-width KaTeX preview drawer (open by default; toggle with `Space` or the centered chevron in the footer bar; click empty canvas or press `Escape` to unpin) with blocker summary, **Run referee** (dispatched in-place without leaving the board, lighting up a live top-rule sweep on the card via `/api/referee-status`), and **Open card →** (which opens the floating Card Modal in place; `Ctrl`/`Cmd`/middle-click, double-clicking a card, pressing `Enter`, or clicking a card's top-right `↗` icon opens the full Workbench directly).
+- **Pinned cones, Card Studio modal, and inline KaTeX preview drawer:** clicking any card pins its exact transitive **Upstream** premises and **Downstream blast radius**, dimming unrelated nodes and populating the **Audit Inspector** footer and full-width KaTeX preview drawer (open by default; toggle with `Space` or the centered chevron in the footer bar; click empty canvas or press `Escape` to unpin) with blocker summary, **Run referee** (dispatched in-place without leaving the board, lighting up a live top-rule sweep on the card via `/api/referee-status`), and **Open card →** (which opens the full **Card Studio** modal in place, as do double-clicking a card, pressing `Enter`, or clicking a card's top-right `↗` icon). Open the **Cards (N)** drawer on the top left to filter by status, toggle **Show archived**, or create a new card inline.
 - **Frontier (`F`), Sources (`S`), Dead ends (`D`), and Jump to card (`/`):** click **Frontier** (or press `F`) to highlight your `autocrank next` unblocked leaves in place without moving the camera; click **Sources** (or press `S`) to reveal the left Library source column (with scrollable 5-card containers and live-bending arrows for multi-excerpt papers); click **Dead ends** (or press `D`) to reveal flush-nested `DEAD` cards tucked under the claims they attacked (with thread-wide dead ends in a bottom-left tray and full KaTeX preview on click); press `/` to jump to any card by slug or title substring; press `0` to `Fit`.
 - **Board Cook & single-card Cook:** click **Cook (N)** in the top-right toolbar (primary when frontier claims are ready, or **Cook card** in the bottom inspector on any cookable claim) to run bounded cook + blind referee passes in isolated git worktrees with configurable max steps, per-step timeout, concurrency, and cross-family second opinions. Non-frontier claims display an explicit `DEPS` and staleness warning (and same-wave ancestor/descendant pairs are blocked). When a worker changes a card's statement, kind, linked conventions, sources, excerpts, bound checks, or helper files, or returns `ABSTAIN`, autocrank holds that branch in **Review** (`ReviewRequired`) or **Abstained** rather than auto-landing. The Cook logs drawer lists every drift reason, shows the branch diff, offers an opt-in **Check statement fidelity** button against the pre-run base commit, and lets you click **Land branch** or **Discard branch**.
 
@@ -64,7 +58,7 @@ Even at 56 cards and 72 dependencies across 5 interacting research threads, the 
 
 ## Two-pane Conventions Index of Notation (`/t/{thread}/ledger`)
 
-- Clicking a symbol in the Workbench right-rail **Notation** tab expands its full KaTeX definition, `shared` / `thread` scope label, original `Source:` notation mapping, a link to the **Conventions** page, and a confirmation-guarded **Unlink** control so a stray click never changes a Merkle hash by accident.
+- Clicking a linked convention chip inside **Card Studio** opens its full definition on the **Conventions** page, and removing or adding conventions in Card Studio's editor uses explicit confirmation before changing the card's Merkle hash.
 - The **Conventions** tab (`/t/{thread}/ledger`) presents a full-bleed two-pane **Index of notation**:
   - **Left index:** search symbols, keys, definitions, source mappings, and macros (`/`), slice by **All effective**, **Overrides**, **Unused**, **KaTeX macros**, **Flagged SRC**, or any individual Library paper, switch between **By scope** (thread vs shared workspace `conventions.toml`) and **By paper** views, and click **+ New convention** to add a symbol.
   - **Right inspector (`Details`, `Edit`, `Macros`):** inspect rendered KaTeX, shadowed shared definitions, clickable **Used by** cards and excerpts, KaTeX macro expansions, and inline **Copy TeX**, **Copy key**, **Promote to shared**, **Revert override**, or **Delete** controls.
@@ -120,7 +114,7 @@ Click **Settings** in the top-right corner to open the floating Settings dialog 
   - **Active thread (`thread.toml`):** thread title, research question, and verification mode.
 - **System (`Environment`):** read-only diagnostics of detected CLIs, math runners, PDF tools, and `flake.nix` tool keys.
 
-![Floating Settings dialog open over the dark Workbench showing live search, Global vs This repo scope toggle, Appearance & Layout instant-apply controls, and Repository and System sidebar groups](./images/settings-local.png)
+![Floating Settings dialog open over the dark Crank Board showing live search, Global vs This repo scope toggle, Appearance & Layout instant-apply controls, and Repository and System sidebar groups](./images/settings-local.png)
 
 `autocrank` ships with two built-in themes plus a custom hex palette, all supporting `System`, `Dark`, and `Light` color schemes:
 
@@ -128,4 +122,4 @@ Click **Settings** in the top-right corner to open the floating Settings dialog 
 - **`Balmer`:** high-contrast obsidian/quartz optical bench built around the four visible Hydrogen Balmer emission lines (`H-α 656.3nm #ff0000`, `H-β 486.1nm #00efff`, `H-γ 434.1nm #2800ff`, `H-δ 410.1nm #7d00db`), with a `2px` first-order diffraction hairline across the top edge.
 - **`Custom (Hex)`:** separate dark and light palettes for primary, secondary, and semantic accent hex codes in `/settings`, with live WCAG AA (`4.5:1`) contrast warnings.
 
-![Workbench in Balmer light mode on quartz white with wide KaTeX preview, Audit right rail, Lean 4 and Python checks, and high-contrast blue, cyan, and violet spectral accents](./images/workbench-balmer-light.png)
+![Card Studio modal in Balmer light mode on quartz white with KaTeX preview, Audit companion pane, Lean 4 and Python checks, and high-contrast blue, cyan, and violet spectral accents](./images/workbench-balmer-light.png)

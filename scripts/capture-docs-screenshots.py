@@ -145,9 +145,9 @@ def main() -> int:
             },
             {
                 "name": "cards-workbench-anatomy",
-                "path": "/t/spectral-gap/c/mixing-time-corollary",
-                "after_js": "setViewMode('preview', false);",
-                "ready_js": "document.getElementById('split-ws').getAttribute('data-view-mode') === 'preview'",
+                "path": "/t/spectral-gap/graph?card=mixing-time-corollary",
+                "after_js": None,
+                "ready_js": "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/mixing-time-corollary\"]') !== null && document.querySelectorAll('#card-modal .katex').length >= 1",
             },
             {
                 "name": "cards-library-src",
@@ -171,26 +171,22 @@ def main() -> int:
             },
             {
                 "name": "workbench-dark",
-                "path": "/t/spectral-gap/c/quasirandom-multiplicity",
-                "after_js": "setViewMode('preview', false);",
-                "ready_js": "document.getElementById('split-ws').getAttribute('data-view-mode') === 'preview'",
+                "path": "/t/spectral-gap/graph?card=quasirandom-multiplicity",
+                "after_js": "(function go(){ var b = document.querySelector('#card-modal [data-cm-tab=\"lean\"]'); if (b) b.click(); else setTimeout(go, 30); })()",
+                "ready_js": "document.querySelector('#card-modal[open] [data-cm-panel=\"lean\"]:not([hidden])') !== null && document.querySelectorAll('#card-modal .katex').length >= 1",
             },
             {
                 "name": "workbench-balmer-light",
-                "path": "/t/spectral-gap/c/cheeger-inequality",
+                "path": "/t/spectral-gap/graph?card=cheeger-inequality",
                 "theme": "light",
-                "after_js": "document.documentElement.setAttribute('data-theme', 'balmer'); setViewMode('preview', false);",
-                "ready_js": "document.getElementById('split-ws').getAttribute('data-view-mode') === 'preview'",
+                "after_js": "document.documentElement.setAttribute('data-theme', 'balmer');",
+                "ready_js": "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/cheeger-inequality\"]') !== null && document.querySelectorAll('#card-modal .katex').length >= 1",
             },
             {
                 "name": "workbench-split-conventions",
-                "path": "/t/spectral-gap/c/flattening-lemma",
-                "after_js": (
-                    "setViewMode('split', false);"
-                    "setRightRailTab('notation', false);"
-                    "Array.from(document.querySelectorAll('[data-rr-panel=\"notation\"] details')).slice(0, 3).forEach(d => d.setAttribute('open', ''));"
-                ),
-                "ready_js": "document.querySelector('.rr-tab[data-rr-tab=\"notation\"].active') !== null",
+                "path": "/t/spectral-gap/graph?card=mixing-time-corollary",
+                "after_js": "(function go(){ var b = document.querySelector('#card-modal [data-cm-act=\"edit-card\"]'); if (b) b.click(); else setTimeout(go, 30); })()",
+                "ready_js": "document.querySelector('#card-modal [data-cm-edit-form]') !== null && document.querySelector('#card-modal [data-cm-panel=\"preview\"]:not([hidden])') !== null && document.querySelectorAll('#cm-live-preview .katex').length >= 1",
             },
             {
                 "name": "crank-board-workspace",
@@ -240,7 +236,7 @@ def main() -> int:
             },
             {
                 "name": "settings-local",
-                "path": "/t/spectral-gap/c/cheeger-inequality",
+                "path": "/t/spectral-gap/graph",
                 "after_js": (
                     "const a = document.querySelector('[data-settings-trigger=\"1\"]');"
                     "if (a) { a.href = '/settings?t=spectral-gap&section=appearance&scope=repo'; a.click(); }"

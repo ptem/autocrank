@@ -65,10 +65,10 @@ autocrank next                           # list unblocked frontier cards
 
 ## Views
 
-Card Workbench (Markdown and KaTeX, bound Lean 4 and Python checks, statement locks, and blind referee verdicts):
+Card Studio modal (structured Markdown/KaTeX reading and editing, bound Lean 4 and Python checks, statement locks, and blind referee verdicts):
 
 <p align="center">
-  <img alt="autocrank Workbench" src="./docs/images/workbench-dark.png" width="960" />
+  <img alt="autocrank Card Studio" src="./docs/images/workbench-dark.png" width="960" />
 </p>
 
 Library source verifier (side-by-side comparison of transcribed `SRC` excerpts against the source page):
@@ -94,7 +94,7 @@ Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocran
 - [Cards & sources](./docs/cards.md): Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`), Library cards (`SRC`), states, and manual vs automated actions
 - [Workflows](./docs/workflows.md): the 4-step daily loop, five ways to work, reading papers, checks, and blind audits
 - [Working with agents](./docs/agents.md): Claude Code, OpenAI Codex, Antigravity, Gemini CLI, web chatbots, and worker permissions
-- [The web workbench](./docs/workbench.md): Board, Workbench, Library verifier, Stats, and themes
+- [The web workbench](./docs/workbench.md): Board, Card Studio modal, Research Lab, Library verifier, Stats, and themes
 - [Team workflow & sharing](./docs/sharing.md): collaborator setup, `autocrank sync`, CI, and static HTML export
 - [CLI reference](./docs/cli-reference.md)
 
