@@ -135,15 +135,10 @@ pub(super) fn render_fidelity_section(ctx: &ClaimPaneCtx<'_>, fid_prompt_url: &s
         })
         .unwrap_or_default();
 
-    let auto_baseline = crate::referee::resolve_fidelity_baseline(
-        ctx.ws,
-        &ctx.td.slug,
-        ctx.cid_raw,
-        &crate::referee::FidelityTarget::Auto,
-        15,
-    )
-    .ok()
-    .map(|b| b.label);
+    let auto_baseline = match ctx.auto_fidelity_label.as_ref() {
+        Some(cached) => cached.clone(),
+        None => crate::referee::resolve_fidelity_auto_label(ctx.ws, &ctx.td.slug, ctx.cid_raw, 15),
+    };
     let has_auto = auto_baseline.is_some();
     let auto_opt_lbl = match auto_baseline.as_deref() {
         Some(lbl) => format!("Auto ({})", escape_html(lbl)),

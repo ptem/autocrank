@@ -3,7 +3,9 @@ use crate::library::{
     SearchOptions, SearchTier, clear_source_scan_flags, hydrate_arxiv_source, hydrate_url_pdf,
     search_library_in_data_with_options,
 };
-use crate::web::http::{etag_matches, json_error, load_ws_api, verify_mutation};
+use crate::web::http::{
+    etag_matches, json_error, load_ws_api, load_ws_cached_api, verify_mutation,
+};
 use crate::web::state::AppState;
 use crate::web::views;
 use crate::workspace::is_valid_slug;
@@ -34,10 +36,9 @@ pub async fn library_state_handler(
     Query(q): Query<LibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let ws = load_ws_api(&state)?;
-    let td = resolve_library_thread(&ws, q.t.as_deref(), false)?;
-    let snapshot = views::build_library_snapshot(&ws, td, state.mode, 0);
-    let etag = format!("\"{}\"", snapshot.version_etag);
+    let cw = load_ws_cached_api(&state)?;
+    let td = resolve_library_thread(&cw.ws, q.t.as_deref(), false)?;
+    let (etag, json_bytes) = cw.library_snapshot_json(td, state.mode);
 
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
@@ -54,7 +55,11 @@ pub async fn library_state_handler(
     {
         return Ok((StatusCode::NOT_MODIFIED, hdrs).into_response());
     }
-    Ok((hdrs, axum::Json(snapshot)).into_response())
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok((hdrs, json_bytes.to_vec()).into_response())
 }
 
 /// `GET /library/{source}/detail`: lazy per-source rich detail (pre-rendered KaTeX HTML for

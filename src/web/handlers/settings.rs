@@ -99,21 +99,24 @@ pub(crate) fn verify_settings_mutation(
     }
 }
 
-fn load_ws_for_settings(state: &AppState, headers: &HeaderMap) -> Result<Workspace, Response> {
+fn load_ws_for_settings(state: &AppState, headers: &HeaderMap) -> Result<Arc<Workspace>, Response> {
     if !wants_json(headers) {
         return load_ws(state);
     }
-    Workspace::load(&state.root).map_err(|e| {
-        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
-            save_err_response(
-                headers,
-                StatusCode::CONFLICT,
-                "Workspace has an unresolved Git merge conflict. Open /sync to resolve.",
-            )
-        } else {
-            save_err_response(headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        }
-    })
+    state
+        .cached_workspace()
+        .map(|cw| Arc::clone(&cw.ws))
+        .map_err(|e| {
+            if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
+                save_err_response(
+                    headers,
+                    StatusCode::CONFLICT,
+                    "Workspace has an unresolved Git merge conflict. Open /sync to resolve.",
+                )
+            } else {
+                save_err_response(headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            }
+        })
 }
 
 fn effective_appearance_json(eff: &EffectiveSettings) -> serde_json::Value {

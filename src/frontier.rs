@@ -99,9 +99,29 @@ pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardK
 /// currently holds check, referee, or human sign-off receipts that would stale on a `citation`
 /// change. Includes inactive (`parked`/`superseded`/`abandoned`) citers because `compute_hash`
 /// still hashes upstream `deps` regardless of lifecycle.
-pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, usize, bool) {
+fn blast_radius_for_direct(
+    ws: &Workspace,
+    rev_all: &BTreeMap<CardKey, Vec<CardKey>>,
+    direct: &BTreeSet<CardKey>,
+) -> (usize, usize, bool) {
+    let mut all = direct.clone();
+    all.extend(collect_downstream_cards(rev_all, direct.iter().cloned()));
+    let has_receipts = all.iter().any(|k| {
+        ws.threads
+            .get(&k.thread)
+            .and_then(|td| td.evidence.get(&k.card))
+            .is_some_and(|ev| {
+                !ev.checks.is_empty() || ev.referee.is_some() || ev.human_signoff.is_some()
+            })
+    });
+    (direct.len(), all.len(), has_receipts)
+}
+
+/// Precompute `(direct_citers, total_downstream_affected, any_has_receipts)` for every cited
+/// source in one single $O(V + E)$ reverse-adjacency pass (instead of rebuilding `rev_all` per source).
+pub fn precompute_source_blast_radii(ws: &Workspace) -> BTreeMap<String, (usize, usize, bool)> {
     let mut rev_all: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
-    let mut direct: BTreeSet<CardKey> = BTreeSet::new();
+    let mut direct_by_src: BTreeMap<String, BTreeSet<CardKey>> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for (c_id, doc) in &td.claims {
             if doc.frontmatter.kind == CardKind::DeadEnd {
@@ -115,26 +135,25 @@ pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, 
                     .or_default()
                     .push(me.clone());
             }
-            let cites = doc.frontmatter.sources.iter().any(|raw| {
+            for raw in &doc.frontmatter.sources {
                 let (sid, _) = parse_source_ref(raw);
-                sid == source_id
-            });
-            if cites {
-                direct.insert(me);
+                direct_by_src
+                    .entry(sid.to_string())
+                    .or_default()
+                    .insert(me.clone());
             }
         }
     }
-    let mut all = direct.clone();
-    all.extend(collect_downstream_cards(&rev_all, direct.iter().cloned()));
-    let has_receipts = all.iter().any(|k| {
-        ws.threads
-            .get(&k.thread)
-            .and_then(|td| td.evidence.get(&k.card))
-            .is_some_and(|ev| {
-                !ev.checks.is_empty() || ev.referee.is_some() || ev.human_signoff.is_some()
-            })
-    });
-    (direct.len(), all.len(), has_receipts)
+    direct_by_src
+        .into_iter()
+        .map(|(sid, direct)| (sid, blast_radius_for_direct(ws, &rev_all, &direct)))
+        .collect()
+}
+
+pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, usize, bool) {
+    precompute_source_blast_radii(ws)
+        .remove(source_id)
+        .unwrap_or((0, 0, false))
 }
 
 /// Build workspace-wide reverse dependency adjacency map (`upstream -> [active non-dead-end downstream cards]`).

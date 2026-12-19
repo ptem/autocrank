@@ -306,8 +306,19 @@ pub fn build_library_snapshot(
     mode: AccessMode,
     static_depth: usize,
 ) -> LibraryWorkspaceSnapshot {
-    let ms_cites = WorkspaceManuscriptCitations::collect(ws);
-    build_library_snapshot_with_ms(ws, active_thread, &ms_cites, mode, static_depth)
+    let ms = WorkspaceManuscriptCitations::collect(ws);
+    build_library_snapshot_with_ms(ws, active_thread, &ms, mode, static_depth)
+}
+
+pub fn build_library_snapshot_with_eval(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    active_thread: &ThreadData,
+    mode: AccessMode,
+    static_depth: usize,
+) -> LibraryWorkspaceSnapshot {
+    let ms = WorkspaceManuscriptCitations::collect(ws);
+    build_library_snapshot_inner(ws, eval, active_thread, &ms, mode, static_depth)
 }
 
 #[derive(Default)]
@@ -407,14 +418,10 @@ fn build_source_index_item(
     src: &LibrarySource,
     maps: &ReverseCitationMaps,
     ms_cites: &WorkspaceManuscriptCitations,
+    blast_radii: &BTreeMap<String, (usize, usize, bool)>,
     etag_buf: &mut String,
 ) -> (SourceIndexItem, Vec<String>) {
     let meta = parse_source_meta(sid, src);
-    let title = meta.title;
-    let authors = meta.authors;
-    let year = meta.year;
-    let cite_key = meta.cite_key;
-    let surnames = meta.surnames;
     let has_pdf = resolve_local_pdf_blob(&ws.root, sid, src).is_ok();
     let expects_pdf = src.expects_pdf_blob();
     let can_hydrate_remote =
@@ -423,11 +430,11 @@ fn build_source_index_item(
         .tex_dir
         .as_ref()
         .is_some_and(|d| ws.root.join("library").join(d).is_dir());
-    let has_transcript = resolve_source_transcript_on_disk(ws, sid, src).is_some();
-    let transcript_pages = if has_transcript {
-        transcript_page_coverage(&ws.root, src)
-    } else {
-        Vec::new()
+    let transcript_loaded = resolve_source_transcript_on_disk(ws, sid, src);
+    let has_transcript = transcript_loaded.is_some();
+    let transcript_pages = match (&src.transcript, transcript_loaded.as_ref()) {
+        (Some(_), Some((_, text))) => crate::library::parse_transcript_page_coverage(text),
+        _ => Vec::new(),
     };
     let canonical_url = src
         .canonical_doi_url()
@@ -445,7 +452,14 @@ fn build_source_index_item(
             }
         })
         .collect();
-    let (blast_direct, blast_total, _) = crate::frontier::source_citation_blast_radius(ws, sid);
+    let (blast_direct, blast_total, _) = blast_radii.get(sid).copied().unwrap_or((0, 0, false));
+    let (title, authors, year, cite_key, surnames) = (
+        meta.title,
+        meta.authors,
+        meta.year,
+        meta.cite_key,
+        meta.surnames,
+    );
 
     let mut excerpts: Vec<ExcerptIndexItem> = ws
         .library
@@ -617,30 +631,40 @@ pub fn build_library_snapshot_with_ms(
     mode: AccessMode,
     static_depth: usize,
 ) -> LibraryWorkspaceSnapshot {
+    let eval = evaluate_workspace(ws);
+    build_library_snapshot_inner(ws, &eval, active_thread, ms_cites, mode, static_depth)
+}
+
+fn build_library_snapshot_inner(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    active_thread: &ThreadData,
+    ms_cites: &WorkspaceManuscriptCitations,
+    mode: AccessMode,
+    static_depth: usize,
+) -> LibraryWorkspaceSnapshot {
     let is_static = mode.is_static_export();
     let prefix = if is_static && static_depth > 0 {
         "../".repeat(static_depth)
     } else {
         String::new()
     };
-    let card_href = |t: &str, c: &str| -> String {
+    let card_href = |t: &str, c: &str| {
         if is_static && static_depth > 0 {
             format!("{prefix}t/{t}/c/{c}/index.html")
         } else {
             urls::card_url(t, c)
         }
     };
-    let rw = |html: String| -> String {
+    let rw = |html: String| {
         if is_static && static_depth > 0 {
             rewrite_html_links(&html, static_depth)
         } else {
             html
         }
     };
-
-    let eval = evaluate_workspace(ws);
-    let maps = collect_reverse_citation_maps(ws, &eval, &card_href);
-
+    let maps = collect_reverse_citation_maps(ws, eval, &card_href);
+    let blast_radii = crate::frontier::precompute_source_blast_radii(ws);
     let threads: Vec<ThreadBrief> = ws
         .threads
         .iter()
@@ -651,7 +675,6 @@ pub fn build_library_snapshot_with_ms(
             status: td.config.status.label().to_string(),
         })
         .collect();
-
     let manuscripts: Vec<ManuscriptBrief> = ms_cites
         .manuscripts
         .iter()
@@ -669,30 +692,18 @@ pub fn build_library_snapshot_with_ms(
         })
         .collect();
 
+    let render_md = |s: &str| rw(render_markdown_in_workspace(s, ws, &active_thread.slug));
     let conventions: Vec<SharedConventionItem> = ws
         .conventions
         .symbols
         .iter()
         .map(|(key, cv)| {
-            let sym_html = rw(render_markdown_in_workspace(
-                &cv.symbol,
-                ws,
-                &active_thread.slug,
-            ));
-            let def_html = rw(render_markdown_in_workspace(
-                &cv.definition,
-                ws,
-                &active_thread.slug,
-            ));
             let sn = cv
                 .source_notation
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let sn_html = sn
-                .as_deref()
-                .map(|s| rw(render_markdown_in_workspace(s, ws, &active_thread.slug)));
             let ledger_href = if is_static && static_depth > 0 {
                 format!(
                     "{prefix}t/{}/ledger/index.html#shared-conv-{key}",
@@ -704,11 +715,11 @@ pub fn build_library_snapshot_with_ms(
             SharedConventionItem {
                 key: key.clone(),
                 symbol: cv.symbol.clone(),
-                symbol_html: sym_html,
+                symbol_html: render_md(&cv.symbol),
                 definition: cv.definition.clone(),
-                definition_html: def_html,
+                definition_html: render_md(&cv.definition),
+                source_notation_html: sn.as_deref().map(render_md),
                 source_notation: sn,
-                source_notation_html: sn_html,
                 katex_macro: cv.katex_macro.clone(),
                 ledger_href,
             }
@@ -720,12 +731,11 @@ pub fn build_library_snapshot_with_ms(
     let mut surnames_per_source = Vec::with_capacity(ws.library.index.sources.len());
     for (sid, src) in &ws.library.index.sources {
         let (item, surnames) =
-            build_source_index_item(ws, sid, src, &maps, ms_cites, &mut etag_buf);
+            build_source_index_item(ws, sid, src, &maps, ms_cites, &blast_radii, &mut etag_buf);
         sources.push(item);
         surnames_per_source.push(surnames);
     }
     assign_canonical_ref_codes(&mut sources, &surnames_per_source);
-
     for cv in &conventions {
         etag_buf.push_str(&format!(
             "C:{}:{}:{};",
@@ -734,10 +744,8 @@ pub fn build_library_snapshot_with_ms(
             cv.source_notation.as_deref().unwrap_or("")
         ));
     }
-    let version_etag = crate::merkle::sha256_bytes(etag_buf.as_bytes())[..16].to_string();
-
     LibraryWorkspaceSnapshot {
-        version_etag,
+        version_etag: crate::merkle::sha256_bytes(etag_buf.as_bytes())[..16].to_string(),
         active_thread: active_thread.slug.clone(),
         read_only: mode.is_read_only(),
         static_export: is_static,

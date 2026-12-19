@@ -208,13 +208,7 @@ pub fn is_read_only_safe_git_ref(raw: &str) -> bool {
 }
 
 pub(super) fn is_inside_git_work_tree(root: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+    crate::git::resolve_git_dirs(root).is_some()
 }
 
 pub(super) fn resolve_git_commit_oid(root: &Path, git_ref: &str) -> Result<String> {

@@ -682,10 +682,14 @@ pub fn load_global_settings() -> LocalSettingsFile {
 }
 
 pub fn load_repo_settings(ws_root: &Path) -> LocalSettingsFile {
+    let path = repo_settings_path(ws_root);
+    if !path.is_file() {
+        return LocalSettingsFile::default();
+    }
     if crate::drivers::is_git_tracked_file(ws_root, ".autocrank/local.toml") {
         return LocalSettingsFile::default();
     }
-    load_local_settings_file(&repo_settings_path(ws_root))
+    load_local_settings_file(&path)
 }
 
 /// Pure precedence resolver: built-in <- `project.toml` <- global <- repo-local.

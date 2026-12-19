@@ -38,6 +38,7 @@ pub(super) struct ClaimPaneCtx<'a> {
     pub(super) effective_settings: Option<EffectiveSettings>,
     pub(super) effective_ref_driver: Option<String>,
     pub(super) runnable: Vec<(&'a str, &'a DriverConfig)>,
+    pub(super) auto_fidelity_label: Option<Option<String>>,
 }
 
 impl<'a> ClaimPaneCtx<'a> {
@@ -85,7 +86,13 @@ impl<'a> ClaimPaneCtx<'a> {
             effective_settings,
             effective_ref_driver,
             runnable,
+            auto_fidelity_label: None,
         }
+    }
+
+    fn with_auto_fidelity_label(mut self, label: Option<Option<String>>) -> Self {
+        self.auto_fidelity_label = label;
+        self
     }
 
     pub(super) fn ref_rec(&self) -> Option<&'a RefereeRecord> {
@@ -175,25 +182,38 @@ impl<'a> ClaimPaneCtx<'a> {
     }
 }
 
+pub(crate) struct ClaimPaneRenderReq<'a> {
+    pub ws: &'a Workspace,
+    pub td: &'a ThreadData,
+    pub ws_eval: &'a WorkspaceEvaluation,
+    pub drivers: &'a DriversFile,
+    pub cid_raw: &'a str,
+    pub flash: Option<&'a str>,
+    pub err_flash: Option<&'a str>,
+    pub active_job: Option<super::ActiveJobView<'a>>,
+    pub mode: AccessMode,
+    pub csrf_token: &'a str,
+    pub auto_fidelity_label: Option<Option<String>>,
+}
+
 /// Renders only the inner HTML for `#wb-center` and `#wb-right` so full SSR and
 /// in-place partial card swaps share one single rendering path.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "workbench SSR pane renderer accepting explicit workspace, eval, flash, job, and mode parameters"
-)]
-pub fn render_claim_panes(
-    ws: &Workspace,
-    td: &ThreadData,
-    ws_eval: &WorkspaceEvaluation,
-    drivers: &DriversFile,
-    cid_raw: &str,
-    flash: Option<&str>,
-    err_flash: Option<&str>,
-    active_job: Option<super::ActiveJobView<'_>>,
-    mode: AccessMode,
-    csrf_token: &str,
-) -> ClaimPanes {
-    let ctx = ClaimPaneCtx::new(ws, td, ws_eval, drivers, cid_raw, mode, csrf_token);
+pub(crate) fn render_claim_panes_req(req: ClaimPaneRenderReq<'_>) -> ClaimPanes {
+    let ClaimPaneRenderReq {
+        ws,
+        td,
+        ws_eval,
+        drivers,
+        cid_raw,
+        flash,
+        err_flash,
+        active_job,
+        mode,
+        csrf_token,
+        auto_fidelity_label,
+    } = req;
+    let ctx = ClaimPaneCtx::new(ws, td, ws_eval, drivers, cid_raw, mode, csrf_token)
+        .with_auto_fidelity_label(auto_fidelity_label);
     let lean = lean::render_lean_column(&ctx);
     let center_html = center::render_center_pane(&ctx, flash, err_flash, active_job, &lean);
 
@@ -360,6 +380,21 @@ pub fn render_claim_panes(
     }
 }
 
+pub(crate) struct ClaimWorkbenchRenderReq<'a> {
+    pub ws: &'a Workspace,
+    pub td: &'a ThreadData,
+    pub ws_eval: &'a WorkspaceEvaluation,
+    pub drivers: &'a DriversFile,
+    pub claim_id: Option<&'a str>,
+    pub filter: &'a str,
+    pub show_inactive: bool,
+    pub flash: Option<&'a str>,
+    pub err_flash: Option<&'a str>,
+    pub active_job: Option<super::ActiveJobView<'a>>,
+    pub chrome: PageChrome<'a>,
+    pub auto_fidelity_label: Option<Option<String>>,
+}
+
 /// Full 16:9 three-column card workbench (direct actions in right rail, workspace-wide Merkle DAG).
 #[expect(
     clippy::too_many_arguments,
@@ -378,6 +413,37 @@ pub fn render_claim_workbench(
     active_job: Option<super::ActiveJobView<'_>>,
     chrome: PageChrome<'_>,
 ) -> String {
+    render_claim_workbench_req(ClaimWorkbenchRenderReq {
+        ws,
+        td,
+        ws_eval,
+        drivers,
+        claim_id,
+        filter,
+        show_inactive,
+        flash,
+        err_flash,
+        active_job,
+        chrome,
+        auto_fidelity_label: None,
+    })
+}
+
+pub(crate) fn render_claim_workbench_req(req: ClaimWorkbenchRenderReq<'_>) -> String {
+    let ClaimWorkbenchRenderReq {
+        ws,
+        td,
+        ws_eval,
+        drivers,
+        claim_id,
+        filter,
+        show_inactive,
+        flash,
+        err_flash,
+        active_job,
+        chrome,
+        auto_fidelity_label,
+    } = req;
     let mode = chrome.mode;
     let csrf_token = chrome.csrf_token;
     let left_rail = render_left_rail(
@@ -440,9 +506,19 @@ pub fn render_claim_workbench(
         return page_shell(ws, td, "workbench", &td.slug, chrome, &body_inner);
     };
 
-    let panes = render_claim_panes(
-        ws, td, ws_eval, drivers, cid_raw, flash, err_flash, active_job, mode, csrf_token,
-    );
+    let panes = render_claim_panes_req(ClaimPaneRenderReq {
+        ws,
+        td,
+        ws_eval,
+        drivers,
+        cid_raw,
+        flash,
+        err_flash,
+        active_job,
+        mode,
+        csrf_token,
+        auto_fidelity_label,
+    });
     let slug_esc = escape_html(&td.slug);
     let filter_esc = escape_html(filter);
     let inact_flag = if show_inactive { "1" } else { "0" };

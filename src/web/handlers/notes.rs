@@ -1,11 +1,9 @@
-use crate::drivers::load_drivers;
 use crate::manuscript::{VerifyManuscriptOptions, verify_manuscript_with_options};
 use crate::markdown::escape_html;
-use crate::merkle::evaluate_workspace;
 use crate::runners::compile_pdf;
 use crate::web::http::{
-    form_error_response, load_ws, load_ws_api, require_thread, save_err_response, save_ok_response,
-    serve_pdf_file, verify_mutation,
+    form_error_response, load_ws_api, load_ws_cached, require_thread, save_err_response,
+    save_ok_response, serve_pdf_file, verify_mutation,
 };
 use crate::web::state::{
     AppState, append_job_line, next_job_id, percent_encode_query, register_job,
@@ -36,10 +34,11 @@ pub async fn notes_handler(
     AxPath(thread): AxPath<String>,
     Query(q): Query<NotesQuery>,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
-    let td = require_thread(&ws, &thread)?;
-    let ws_eval = evaluate_workspace(&ws);
-    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
+    let td = require_thread(ws, &thread)?;
+    let ws_eval = cw.eval();
+    let drivers = cw.drivers();
     let active_job = if state.mode.is_read_only() {
         None
     } else {
@@ -47,7 +46,7 @@ pub async fn notes_handler(
     };
     let chrome = state.page_chrome().await;
     let html = views::render_notes_workbench(
-        &ws,
+        ws,
         td,
         &ws_eval,
         &drivers,

@@ -4,7 +4,7 @@ mod ssr;
 
 pub use snapshot::{
     LibraryBootPayload, LibraryExportCatalog, LibraryWorkspaceSnapshot, build_library_snapshot,
-    build_source_detail,
+    build_library_snapshot_with_eval, build_source_detail,
 };
 
 use crate::web::state::PageChrome;

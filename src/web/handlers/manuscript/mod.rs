@@ -198,8 +198,7 @@ pub async fn manuscript_pdf_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return Err((StatusCode::BAD_REQUEST, "Invalid manuscript slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
-    let dir = manuscript_dir(&ws.root, &slug)
+    let dir = manuscript_dir(&state.root, &slug)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
     let pdf = dir.join("paper.pdf");
     if !pdf.is_file() {

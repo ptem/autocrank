@@ -821,7 +821,7 @@ fn split_clause_expr_and_where(clause: &str) -> (&str, Option<&str>) {
             b'$' => in_math = !in_math,
             b'(' | b'{' | b'[' if !in_math => depth += 1,
             b')' | b'}' | b']' if !in_math => depth = depth.saturating_sub(1),
-            _ if !in_math && depth == 0 && clause[i..].starts_with(" in ") => {
+            _ if !in_math && depth == 0 && bytes[i..].starts_with(b" in ") => {
                 let expr = clause[..i].trim();
                 let loc = clause[i + 4..].trim();
                 if !expr.is_empty() && !loc.is_empty() {
@@ -1071,5 +1071,13 @@ mod tests {
             strip_suspect_bullet_from_notes(notes, Some("Omitted (-1)^c sign factor.")),
             "Sign error note."
         );
+    }
+
+    #[test]
+    fn split_clause_handles_multibyte_utf8_punctuation() {
+        let sn = "$k = \\bar{k}/\\mathbb{F}_q$ in lec02 pp. 3, 5\u{2013}7";
+        let (expr, loc) = split_clause_expr_and_where(sn);
+        assert_eq!(expr, "$k = \\bar{k}/\\mathbb{F}_q$");
+        assert_eq!(loc, Some("lec02 pp. 3, 5\u{2013}7"));
     }
 }

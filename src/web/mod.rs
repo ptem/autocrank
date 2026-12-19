@@ -36,7 +36,14 @@ async fn security_headers_middleware(
         return err.into_response();
     }
 
+    let is_read_only_preview = req.uri().path().ends_with("/api/preview")
+        || req.uri().path().ends_with("/api/preview-md")
+        || req.uri().path().ends_with("/api/preview-excerpt");
+    let is_mutating = !matches!(*req.method(), Method::GET | Method::HEAD) && !is_read_only_preview;
     let mut resp = next.run(req).await;
+    if is_mutating {
+        state.invalidate_workspace_cache();
+    }
     let hdrs = resp.headers_mut();
     hdrs.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -815,6 +822,25 @@ pub async fn serve_on_listener(
 
 const MAX_FINGERPRINT_DEPTH: usize = 32;
 
+fn hash_file_metadata(md: &fs::Metadata, hasher: &mut std::collections::hash_map::DefaultHasher) {
+    use std::hash::Hash;
+    md.file_type().is_symlink().hash(hasher);
+    md.len().hash(hasher);
+    if let Ok(modified) = md.modified()
+        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        dur.as_secs().hash(hasher);
+        dur.subsec_nanos().hash(hasher);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        md.ino().hash(hasher);
+        md.ctime().hash(hasher);
+        md.ctime_nsec().hash(hasher);
+    }
+}
+
 fn hash_dir_metadata(
     dir: &std::path::Path,
     depth: usize,
@@ -861,20 +887,13 @@ fn hash_dir_metadata(
             if ft.is_dir() {
                 hash_dir_metadata(&p, depth + 1, hasher);
             } else {
-                ft.is_symlink().hash(hasher);
-                md.len().hash(hasher);
-                if let Ok(modified) = md.modified()
-                    && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
-                {
-                    dur.as_secs().hash(hasher);
-                    dur.subsec_nanos().hash(hasher);
-                }
+                hash_file_metadata(&md, hasher);
             }
         }
     }
 }
 
-fn workspace_fingerprint(root: &std::path::Path) -> u64 {
+pub(crate) fn workspace_fingerprint(root: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for rel in [
@@ -884,18 +903,14 @@ fn workspace_fingerprint(root: &std::path::Path) -> u64 {
         "lakefile.toml",
         "lakefile.lean",
         "lean-toolchain",
+        "drivers.toml",
+        ".autocrank/drivers.toml",
+        ".autocrank/local.toml",
     ] {
         let p = root.join(rel);
         if let Ok(md) = fs::symlink_metadata(&p) {
             rel.hash(&mut hasher);
-            md.file_type().is_symlink().hash(&mut hasher);
-            md.len().hash(&mut hasher);
-            if let Ok(m) = md.modified()
-                && let Ok(dur) = m.duration_since(std::time::UNIX_EPOCH)
-            {
-                dur.as_secs().hash(&mut hasher);
-                dur.subsec_nanos().hash(&mut hasher);
-            }
+            hash_file_metadata(&md, &mut hasher);
         }
     }
     for sub in [
@@ -922,13 +937,7 @@ fn workspace_fingerprint(root: &std::path::Path) -> u64 {
                 name.hash(&mut hasher);
             }
             if let Ok(md) = fs::symlink_metadata(&p) {
-                md.len().hash(&mut hasher);
-                if let Ok(m) = md.modified()
-                    && let Ok(dur) = m.duration_since(std::time::UNIX_EPOCH)
-                {
-                    dur.as_secs().hash(&mut hasher);
-                    dur.subsec_nanos().hash(&mut hasher);
-                }
+                hash_file_metadata(&md, &mut hasher);
             }
         }
     }

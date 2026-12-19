@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
 /// Resolved per-worktree (`git_dir`) and shared repository (`common_dir`) Git metadata paths.
@@ -137,6 +139,173 @@ pub(crate) fn ensure_git_info_exclude_entry(ws_root: &Path, pattern: &str) {
     }
 }
 
+/// Pure-Rust zero-subprocess lookup of a Git ref SHA from loose `refs/...` or `packed-refs`.
+pub(crate) fn read_ref_sha_fast(common_dir: &Path, ref_name: &str) -> Option<String> {
+    let loose = common_dir.join(ref_name);
+    if let Ok(raw) = fs::read_to_string(&loose) {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(packed) = fs::read_to_string(common_dir.join("packed-refs")) {
+        for line in packed.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                continue;
+            }
+            if let Some((sha, name)) = line.split_once(' ')
+                && name.trim() == ref_name
+                && sha.len() >= 40
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Some(sha.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Pure-Rust zero-subprocess lookup of the current `HEAD` commit OID (returns `None` if unborn
+/// or outside a git work tree).
+pub(crate) fn read_head_oid_fast(root: &Path) -> Option<String> {
+    let dirs = resolve_git_dirs(root)?;
+    let head_raw = fs::read_to_string(dirs.git_dir.join("HEAD")).ok()?;
+    let trimmed = head_raw.trim();
+    if let Some(ref_name) = trimmed.strip_prefix("ref:") {
+        read_ref_sha_fast(&dirs.common_dir, ref_name.trim())
+    } else if trimmed.len() >= 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Stateful, lazily spawned `git cat-file --batch` session with in-memory memoization.
+/// Replaces $O(N)$ sequential `git show` subprocess spawns with a single child process.
+pub(crate) struct GitBatchReader {
+    root: PathBuf,
+    child: Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
+    cache: HashMap<String, Option<Vec<u8>>>,
+    failed: bool,
+}
+
+impl GitBatchReader {
+    pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            child: None,
+            cache: HashMap::new(),
+            failed: false,
+        }
+    }
+
+    /// Read a workspace-relative blob (`<git_ref>:./<rel_path>`), supporting monorepo subdirs.
+    pub(crate) fn read_workspace_blob(&mut self, git_ref: &str, rel_path: &str) -> Option<&[u8]> {
+        if !crate::workspace::is_safe_git_oid_or_head(git_ref)
+            || rel_path.contains('\0')
+            || rel_path.contains('\n')
+            || rel_path.contains('\r')
+        {
+            return None;
+        }
+        let rel_clean = rel_path.trim_start_matches("./");
+        let spec = format!("{git_ref}:./{rel_clean}");
+        self.read_spec(&spec)
+    }
+
+    fn ensure_started(&mut self) -> bool {
+        if self.child.is_some() {
+            return true;
+        }
+        if self.failed {
+            return false;
+        }
+        let Ok(mut child) = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            self.failed = true;
+            return false;
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.failed = true;
+            return false;
+        };
+        self.child = Some((child, stdin, BufReader::new(stdout)));
+        true
+    }
+
+    fn read_spec(&mut self, spec: &str) -> Option<&[u8]> {
+        if !self.cache.contains_key(spec) {
+            let val = self.fetch_uncached(spec);
+            self.cache.insert(spec.to_string(), val);
+        }
+        self.cache.get(spec).and_then(|v| v.as_deref())
+    }
+
+    fn fetch_uncached(&mut self, spec: &str) -> Option<Vec<u8>> {
+        if !self.ensure_started() {
+            return None;
+        }
+        let (_, stdin, stdout) = self.child.as_mut()?;
+        if writeln!(stdin, "{spec}").is_err() || stdin.flush().is_err() {
+            self.shutdown();
+            self.failed = true;
+            return None;
+        }
+        let mut header = String::new();
+        if stdout.read_line(&mut header).ok()? == 0 {
+            self.shutdown();
+            self.failed = true;
+            return None;
+        }
+        let line = header.trim_end_matches(['\r', '\n']);
+        if line.ends_with(" missing") || line.ends_with(" ambiguous") {
+            return None;
+        }
+        let mut parts = line.split_whitespace();
+        let _oid = parts.next()?;
+        let obj_type = parts.next()?;
+        let size: usize = parts.next()?.parse().ok()?;
+        let mut buf = vec![0u8; size];
+        if stdout.read_exact(&mut buf).is_err() {
+            self.shutdown();
+            self.failed = true;
+            return None;
+        }
+        // Consume trailing LF written by `git cat-file --batch` after object payload.
+        let mut lf = [0u8; 1];
+        if stdout.read_exact(&mut lf).is_err() {
+            self.shutdown();
+            self.failed = true;
+            return None;
+        }
+        if obj_type == "blob" { Some(buf) } else { None }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some((mut child, stdin, stdout)) = self.child.take() {
+            drop(stdin);
+            drop(stdout);
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for GitBatchReader {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +427,44 @@ mod tests {
         assert!(lines.contains(&"*.tmp"));
         assert_eq!(lines.iter().filter(|&&l| l == ".ledger/").count(), 1);
         assert_eq!(lines.iter().filter(|&&l| l == ".autocrank/").count(), 1);
+    }
+
+    #[test]
+    fn git_batch_reader_and_head_oid_work_for_root_and_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("subws");
+        fs::create_dir_all(&sub).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("root.txt"), "root-body\n").unwrap();
+        fs::write(sub.join("nested.txt"), "nested-body\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let oid = read_head_oid_fast(&sub).expect("head oid");
+        assert_eq!(oid.len(), 40);
+
+        let mut reader = GitBatchReader::new(&sub);
+        assert_eq!(
+            reader.read_workspace_blob(&oid, "nested.txt"),
+            Some(b"nested-body\n".as_slice())
+        );
+        assert_eq!(reader.read_workspace_blob(&oid, "does-not-exist.txt"), None);
+        // Cached hit returns identical slice
+        assert_eq!(
+            reader.read_workspace_blob(&oid, "nested.txt"),
+            Some(b"nested-body\n".as_slice())
+        );
     }
 }

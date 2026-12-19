@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
 pub(crate) const MAX_JOBS_RETAINED: usize = 50;
@@ -328,6 +328,96 @@ impl From<&str> for ActiveJobInfo {
     }
 }
 
+type LibrarySnapshotCache = HashMap<(String, bool), (String, Arc<[u8]>)>;
+type FidelityAutoLabelCache = HashMap<(String, String, Option<String>), Option<String>>;
+
+/// Cached parsed workspace + lazily computed Merkle evaluation, drivers, library snapshots,
+/// and per-card fidelity auto-labels, keyed by `workspace_fingerprint(&root)`.
+pub(crate) struct CachedWorkspace {
+    pub fingerprint: u64,
+    pub ws: Arc<crate::workspace::Workspace>,
+    eval: OnceLock<Arc<crate::merkle::WorkspaceEvaluation>>,
+    drivers: OnceLock<Arc<crate::drivers::DriversFile>>,
+    library_snapshots: Mutex<LibrarySnapshotCache>,
+    fidelity_auto_labels: Mutex<FidelityAutoLabelCache>,
+}
+
+impl CachedWorkspace {
+    fn new(fingerprint: u64, ws: crate::workspace::Workspace) -> Self {
+        Self {
+            fingerprint,
+            ws: Arc::new(ws),
+            eval: OnceLock::new(),
+            drivers: OnceLock::new(),
+            library_snapshots: Mutex::new(HashMap::new()),
+            fidelity_auto_labels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn eval(&self) -> Arc<crate::merkle::WorkspaceEvaluation> {
+        Arc::clone(
+            self.eval
+                .get_or_init(|| Arc::new(crate::merkle::evaluate_workspace(&self.ws))),
+        )
+    }
+
+    pub(crate) fn drivers(&self) -> Arc<crate::drivers::DriversFile> {
+        Arc::clone(self.drivers.get_or_init(|| {
+            Arc::new(crate::drivers::load_drivers(&self.ws.root).unwrap_or_default())
+        }))
+    }
+
+    pub(crate) fn library_snapshot_json(
+        &self,
+        td: &crate::workspace::ThreadData,
+        mode: AccessMode,
+    ) -> (String, Arc<[u8]>) {
+        let key = (td.slug.clone(), mode.is_read_only());
+        if let Some(hit) = self
+            .library_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+        let eval = self.eval();
+        let snap =
+            crate::web::views::build_library_snapshot_with_eval(&self.ws, &eval, td, mode, 0);
+        let etag = format!("\"{}\"", snap.version_etag);
+        let json: Arc<[u8]> = serde_json::to_vec(&snap)
+            .unwrap_or_else(|_| b"{}".to_vec())
+            .into();
+        let entry = (etag, json);
+        self.library_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, entry.clone());
+        entry
+    }
+
+    pub(crate) fn fidelity_auto_label(&self, thread: &str, card: &str) -> Option<String> {
+        let head_oid = crate::git::read_head_oid_fast(&self.ws.root);
+        let key = (thread.to_string(), card.to_string(), head_oid);
+        if let Some(hit) = self
+            .fidelity_auto_labels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+        let computed = crate::referee::resolve_fidelity_auto_label(&self.ws, thread, card, 15);
+        self.fidelity_auto_labels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, computed.clone());
+        computed
+    }
+}
+
 pub struct AppState {
     pub root: PathBuf,
     pub mode: AccessMode,
@@ -349,6 +439,8 @@ pub struct AppState {
     pub swarm: Arc<crate::swarm::SwarmManager>,
     pub last_sync: Mutex<Option<SyncWebReport>>,
     pub last_probe: Mutex<Option<crate::sync::UpstreamProbe>>,
+    workspace_cache: Mutex<Option<Arc<CachedWorkspace>>>,
+    sync_indicator_cache: Mutex<Option<(String, String, crate::sync::SyncNavIndicator)>>,
 }
 
 impl AppState {
@@ -373,14 +465,67 @@ impl AppState {
             swarm: Arc::new(crate::swarm::SwarmManager::new()),
             last_sync: Mutex::new(None),
             last_probe: Mutex::new(None),
+            workspace_cache: Mutex::new(None),
+            sync_indicator_cache: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn invalidate_workspace_cache(&self) {
+        *self
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn cached_workspace(&self) -> anyhow::Result<Arc<CachedWorkspace>> {
+        let fp = crate::web::workspace_fingerprint(&self.root);
+        if let Some(hit) = self
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|c| c.fingerprint == fp)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let ws = crate::workspace::Workspace::load(&self.root)?;
+        let entry = Arc::new(CachedWorkspace::new(fp, ws));
+        *self
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&entry));
+        Ok(entry)
     }
 
     pub async fn sync_indicator(&self) -> crate::sync::SyncNavIndicator {
         if self.mode.is_read_only() {
-            crate::sync::SyncNavIndicator::Clean
-        } else {
-            crate::sync::quick_sync_indicator_async(&self.root).await
+            return crate::sync::SyncNavIndicator::Clean;
+        }
+        match crate::sync::quick_sync_check_refs(&self.root) {
+            crate::sync::QuickSyncRefState::Resolved(ind) => ind,
+            crate::sync::QuickSyncRefState::NeedRevList {
+                local_sha,
+                remote_sha,
+                remote_ref,
+            } => {
+                if let Some(cached) = self
+                    .sync_indicator_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|(l, r, _)| l == &local_sha && r == &remote_sha)
+                    .map(|(_, _, ind)| *ind)
+                {
+                    return cached;
+                }
+                let ind = crate::sync::count_behind_remote_ref_async(&self.root, &remote_ref).await;
+                *self
+                    .sync_indicator_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((local_sha, remote_sha, ind));
+                ind
+            }
         }
     }
 

@@ -918,10 +918,10 @@ pub async fn preview_claim_handler(
     if let Err(e) = verify_mutation(&state, &headers, None) {
         return e.into_response();
     }
-    let ws = Workspace::load(&state.root).ok();
+    let ws = crate::web::http::load_ws_api(&state).ok();
     match split_frontmatter(&form.raw_text) {
         Ok((fm, body)) => {
-            let html = match ws.as_ref() {
+            let html = match ws.as_deref() {
                 Some(w) => render_markdown_with_deps(&body, w, &thread, &fm.deps),
                 None => render_markdown_with_math(&body),
             };
@@ -944,7 +944,7 @@ pub async fn preview_md_handler(
     if let Err(e) = verify_mutation(&state, &headers, None) {
         return e.into_response();
     }
-    let html = match Workspace::load(&state.root) {
+    let html = match crate::web::http::load_ws_api(&state) {
         Ok(w) => render_markdown_in_workspace(&form.raw_text, &w, &thread),
         Err(_) => render_markdown_with_math(&form.raw_text),
     };
@@ -960,10 +960,10 @@ pub async fn preview_excerpt_handler(
     if let Err(e) = verify_mutation(&state, &headers, None) {
         return e.into_response();
     }
-    let ws = Workspace::load(&state.root).ok();
+    let ws = crate::web::http::load_ws_api(&state).ok();
     match crate::library::split_excerpt_frontmatter(&form.raw_text) {
         Ok((_, body)) => {
-            let html = match ws.as_ref() {
+            let html = match ws.as_deref() {
                 Some(w) => render_markdown_in_workspace(&body, w, &thread),
                 None => render_markdown_with_math(&body),
             };

@@ -1,4 +1,3 @@
-use crate::drivers::load_drivers;
 use crate::frontier::compute_next_frontier;
 use crate::markdown::escape_html;
 use crate::merkle::{evaluate_workspace, sha256_bytes};
@@ -8,9 +7,9 @@ use crate::referee::{
 };
 use crate::web::http::{
     FlashQuery, append_wb_view_from_referer, form_error_response, html_partial_vary,
-    is_partial_request, json_partial_vary, load_ws, load_ws_api, merge_conflict_api_response,
-    require_default_thread_or_redirect, require_thread, save_err_response, save_ok_response,
-    verify_mutation, wb_redirect,
+    is_partial_request, json_partial_vary, load_ws, load_ws_api, load_ws_cached,
+    merge_conflict_api_response, require_default_thread_or_redirect, require_thread,
+    save_err_response, save_ok_response, verify_mutation, wb_redirect,
 };
 use crate::web::state::{
     AppState, is_job_cancellable, is_job_running, percent_encode_query,
@@ -59,13 +58,14 @@ pub async fn thread_workbench_handler(
     Query(q): Query<QueueQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
-    let td = require_thread(&ws, &thread)?;
-    let ws_eval = evaluate_workspace(&ws);
-    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
+    let td = require_thread(ws, &thread)?;
+    let ws_eval = cw.eval();
+    let drivers = cw.drivers();
     let filter = q.filter.as_deref().unwrap_or("all");
     let frontier_first = if filter == "frontier" {
-        compute_next_frontier(&ws, &ws_eval, Some(&thread))
+        compute_next_frontier(ws, &ws_eval, Some(&thread))
             .into_iter()
             .next()
             .map(|item| item.card)
@@ -73,39 +73,44 @@ pub async fn thread_workbench_handler(
         None
     };
     let first_claim = frontier_first.as_deref().or_else(|| td.default_card_id());
+    let auto_fid = first_claim
+        .filter(|id| td.claims.contains_key(*id))
+        .map(|cid| cw.fidelity_auto_label(&thread, cid));
 
     if is_partial_request(&headers)
         && let Some(cid) = first_claim.filter(|id| td.claims.contains_key(*id))
     {
-        let panes = views::render_claim_panes(
-            &ws,
+        let panes = views::render_claim_panes_req(views::ClaimPaneRenderReq {
+            ws,
             td,
-            &ws_eval,
-            &drivers,
-            cid,
-            None,
-            None,
-            None,
-            state.mode,
-            &state.csrf_token,
-        );
+            ws_eval: &ws_eval,
+            drivers: &drivers,
+            cid_raw: cid,
+            flash: None,
+            err_flash: None,
+            active_job: None,
+            mode: state.mode,
+            csrf_token: &state.csrf_token,
+            auto_fidelity_label: auto_fid,
+        });
         return Ok(json_partial_vary(panes));
     }
 
     let chrome = state.page_chrome().await;
-    let html = views::render_claim_workbench(
-        &ws,
+    let html = views::render_claim_workbench_req(views::ClaimWorkbenchRenderReq {
+        ws,
         td,
-        &ws_eval,
-        &drivers,
-        first_claim,
+        ws_eval: &ws_eval,
+        drivers: &drivers,
+        claim_id: first_claim,
         filter,
-        q.inactive.is_some(),
-        q.msg.as_deref(),
-        q.err.as_deref(),
-        None,
+        show_inactive: q.inactive.is_some(),
+        flash: q.msg.as_deref(),
+        err_flash: q.err.as_deref(),
+        active_job: None,
         chrome,
-    );
+        auto_fidelity_label: auto_fid,
+    });
     Ok(html_partial_vary(html))
 }
 
@@ -124,27 +129,28 @@ async fn render_graph_for_scope(
     thread: Option<&str>,
     ws_opts: crate::graph::WorkspaceViewOpts,
 ) -> Result<Response, Response> {
-    let ws = load_ws(state)?;
+    let cw = load_ws_cached(state)?;
+    let ws = &cw.ws;
     let (td, scope) = match thread {
-        Some(t) => (require_thread(&ws, t)?, crate::graph::GraphScope::Thread(t)),
+        Some(t) => (require_thread(ws, t)?, crate::graph::GraphScope::Thread(t)),
         None => (
-            require_default_thread_or_redirect(&ws)?,
+            require_default_thread_or_redirect(ws)?,
             crate::graph::GraphScope::Workspace,
         ),
     };
-    let ws_eval = evaluate_workspace(&ws);
+    let ws_eval = cw.eval();
     let (drivers, active_refs, active_details, swarm_snap) = if state.mode.is_read_only() {
         (None, None, None, None)
     } else {
         (
-            Some(load_drivers(&state.root).unwrap_or_default()),
+            Some(cw.drivers()),
             Some(snapshot_active_referees(state)),
             Some(snapshot_active_referee_details(state)),
             state.swarm.snapshot(),
         )
     };
     let live = match (
-        drivers.as_ref(),
+        drivers.as_deref(),
         active_refs.as_ref(),
         active_details.as_ref(),
     ) {
@@ -157,7 +163,7 @@ async fn render_graph_for_scope(
         _ => None,
     };
     let chrome = state.page_chrome().await;
-    let html = views::render_graph_page_with_opts(&ws, td, &ws_eval, scope, &ws_opts, live, chrome);
+    let html = views::render_graph_page_with_opts(ws, td, &ws_eval, scope, &ws_opts, live, chrome);
     Ok(Html(html).into_response())
 }
 
@@ -272,16 +278,18 @@ pub async fn workbench_handler(
     Query(q): Query<FlashQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
-    let td = require_thread(&ws, &thread)?;
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
+    let td = require_thread(ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             return Err(Redirect::to("/sync").into_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let ws_eval = evaluate_workspace(&ws);
-    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let ws_eval = cw.eval();
+    let drivers = cw.drivers();
+    let auto_fid = Some(cw.fidelity_auto_label(&thread, &claim));
     let active_job_id = if state.mode.is_read_only() {
         None
     } else {
@@ -299,18 +307,19 @@ pub async fn workbench_handler(
         })
     };
     if is_partial_request(&headers) && active_job_id.is_none() {
-        let panes = views::render_claim_panes(
-            &ws,
+        let panes = views::render_claim_panes_req(views::ClaimPaneRenderReq {
+            ws,
             td,
-            &ws_eval,
-            &drivers,
-            &claim,
-            q.msg.as_deref(),
-            q.err.as_deref(),
-            None,
-            state.mode,
-            &state.csrf_token,
-        );
+            ws_eval: &ws_eval,
+            drivers: &drivers,
+            cid_raw: &claim,
+            flash: q.msg.as_deref(),
+            err_flash: q.err.as_deref(),
+            active_job: None,
+            mode: state.mode,
+            csrf_token: &state.csrf_token,
+            auto_fidelity_label: auto_fid,
+        });
         return Ok(json_partial_vary(panes));
     }
     let active_job = active_job_id.as_deref().map(|jid| views::ActiveJobView {
@@ -319,19 +328,20 @@ pub async fn workbench_handler(
         cancellable: is_job_cancellable(&state, jid),
     });
     let chrome = state.page_chrome().await;
-    let html = views::render_claim_workbench(
-        &ws,
+    let html = views::render_claim_workbench_req(views::ClaimWorkbenchRenderReq {
+        ws,
         td,
-        &ws_eval,
-        &drivers,
-        Some(&claim),
-        q.filter.as_deref().unwrap_or("all"),
-        q.inactive.is_some(),
-        q.msg.as_deref(),
-        q.err.as_deref(),
+        ws_eval: &ws_eval,
+        drivers: &drivers,
+        claim_id: Some(&claim),
+        filter: q.filter.as_deref().unwrap_or("all"),
+        show_inactive: q.inactive.is_some(),
+        flash: q.msg.as_deref(),
+        err_flash: q.err.as_deref(),
         active_job,
         chrome,
-    );
+        auto_fidelity_label: auto_fid,
+    });
     Ok(html_partial_vary(html))
 }
 

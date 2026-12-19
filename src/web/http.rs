@@ -1,4 +1,4 @@
-use crate::web::state::{AccessMode, AppState, percent_encode_query};
+use crate::web::state::{AccessMode, AppState, CachedWorkspace, percent_encode_query};
 use crate::workspace::Workspace;
 use anyhow::Result;
 use axum::{
@@ -7,6 +7,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::fs;
+use std::sync::Arc;
 use url::Url;
 
 #[derive(Deserialize, Default)]
@@ -255,16 +256,21 @@ pub(crate) fn verify_mutation_json(
     verify_mutation(state, headers, form_csrf).map_err(|(code, msg)| json_error(code, msg))
 }
 
-/// Full-page GET and HTML form POST workspace loader: redirects with `303 See Other` to `/sync`
-/// while an active Git merge conflict (`MERGE_HEAD`) breaks workspace TOML/card parsing.
-pub(crate) fn load_ws(state: &AppState) -> Result<Workspace, Response> {
-    Workspace::load(&state.root).map_err(|e| {
+/// Full-page GET and HTML form POST workspace loader (fingerprint-cached in `AppState`):
+/// redirects with `303 See Other` to `/sync` while an active Git merge conflict (`MERGE_HEAD`)
+/// breaks workspace TOML/card parsing.
+pub(crate) fn load_ws_cached(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
+    state.cached_workspace().map_err(|e| {
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             Redirect::to("/sync").into_response()
         } else {
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
         }
     })
+}
+
+pub(crate) fn load_ws(state: &AppState) -> Result<Arc<Workspace>, Response> {
+    load_ws_cached(state).map(|cw| Arc::clone(&cw.ws))
 }
 
 pub(crate) fn merge_conflict_api_response() -> Response {
@@ -275,16 +281,21 @@ pub(crate) fn merge_conflict_api_response() -> Response {
         .into_response()
 }
 
-/// Non-page API, prompt, drawer, modal, PDF, and HTMX workspace loader: returns `409 Conflict`
-/// instead of redirecting to `/sync` HTML when `MERGE_HEAD` breaks workspace parsing.
-pub(crate) fn load_ws_api(state: &AppState) -> Result<Workspace, Response> {
-    Workspace::load(&state.root).map_err(|e| {
+/// Non-page API, prompt, drawer, modal, PDF, and HTMX workspace loader (fingerprint-cached in
+/// `AppState`): returns `409 Conflict` instead of redirecting to `/sync` HTML when `MERGE_HEAD`
+/// breaks workspace parsing.
+pub(crate) fn load_ws_cached_api(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
+    state.cached_workspace().map_err(|e| {
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             merge_conflict_api_response()
         } else {
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
         }
     })
+}
+
+pub(crate) fn load_ws_api(state: &AppState) -> Result<Arc<Workspace>, Response> {
+    load_ws_cached_api(state).map(|cw| Arc::clone(&cw.ws))
 }
 
 pub(crate) fn require_thread<'a>(

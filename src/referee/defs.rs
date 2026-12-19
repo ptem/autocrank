@@ -1,9 +1,9 @@
-use super::{git_show_file_bytes, render_unified_diff, truncate_finding_text};
+use super::{render_unified_diff, truncate_finding_text};
+use crate::git::GitBatchReader;
 use crate::merkle::{CardKey, WorkspaceEvaluation, compute_card_statement_hash, parse_card_ref};
 use crate::model::*;
 use crate::workspace::{Workspace, parse_claim_file};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 /// An upstream `CardKind::Definition` card reached by walking `deps` transitively.
 #[derive(Debug, Clone)]
@@ -137,27 +137,36 @@ pub fn collect_transitive_defs_workspace(
     })
 }
 
-/// Collect transitive upstream `Definition` cards at a committed git revision.
-pub fn collect_transitive_defs_git(
-    root: &Path,
+fn load_card_at_oid(reader: &mut GitBatchReader, oid: &str, t: &str, c: &str) -> Option<ClaimDoc> {
+    let rel = format!("threads/{t}/cards/{c}.md");
+    let bytes = reader.read_workspace_blob(oid, &rel)?;
+    let raw = std::str::from_utf8(bytes).ok()?;
+    parse_claim_file(raw).ok()
+}
+
+/// Collect transitive upstream `Definition` cards at a committed git revision using a batched
+/// `git cat-file --batch` session, also returning the parsed card cache to avoid re-parsing.
+pub(super) fn collect_transitive_defs_git_batched(
+    reader: &mut GitBatchReader,
     oid: &str,
     root_thread: &str,
     root_card: &str,
     root_deps: &[String],
-) -> TransitiveDefClosure {
+) -> (
+    TransitiveDefClosure,
+    BTreeMap<(String, String), Option<ClaimDoc>>,
+) {
     let mut cache: BTreeMap<(String, String), Option<ClaimDoc>> = BTreeMap::new();
-    collect_transitive_defs_with_loader(root_thread, root_card, root_deps, |t, c| {
+    let closure = collect_transitive_defs_with_loader(root_thread, root_card, root_deps, |t, c| {
         let key = (t.to_string(), c.to_string());
         if let Some(hit) = cache.get(&key) {
             return hit.clone();
         }
-        let rel = format!("threads/{t}/cards/{c}.md");
-        let parsed = git_show_file_bytes(root, oid, &rel)
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|raw| parse_claim_file(&raw).ok());
+        let parsed = load_card_at_oid(reader, oid, t, c);
         cache.insert(key, parsed.clone());
         parsed
-    })
+    });
+    (closure, cache)
 }
 
 pub(super) struct DefRevisionQuery<'a> {
@@ -172,7 +181,10 @@ pub(super) struct DefRevisionQuery<'a> {
 
 /// Collect transitive upstream `Definition` cards across both current and historical deps,
 /// loading from `head_oid` (or live `ws` when `head_oid` is `None`) with fallback to `base_oid`.
-pub(super) fn collect_fidelity_def_closure(q: &DefRevisionQuery<'_>) -> TransitiveDefClosure {
+pub(super) fn collect_fidelity_def_closure(
+    q: &DefRevisionQuery<'_>,
+    reader: &mut GitBatchReader,
+) -> TransitiveDefClosure {
     let mut combined_deps: Vec<String> = q.cur_deps.to_vec();
     for d in q.old_deps {
         if !combined_deps.contains(d) {
@@ -185,29 +197,85 @@ pub(super) fn collect_fidelity_def_closure(q: &DefRevisionQuery<'_>) -> Transiti
         if let Some(hit) = cache.get(&key) {
             return hit.clone();
         }
-        let rel = format!("threads/{t}/cards/{c}.md");
-        let load_oid = |o: &str| {
-            git_show_file_bytes(&q.ws.root, o, &rel)
-                .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|raw| parse_claim_file(&raw).ok())
-        };
         let parsed = match q.head_oid {
-            Some(h) => load_oid(h).or_else(|| load_oid(q.base_oid)),
-            None => q.ws.card(t, c).cloned().or_else(|| load_oid(q.base_oid)),
+            Some(h) => load_card_at_oid(reader, h, t, c)
+                .or_else(|| load_card_at_oid(reader, q.base_oid, t, c)),
+            None => {
+                q.ws.card(t, c)
+                    .cloned()
+                    .or_else(|| load_card_at_oid(reader, q.base_oid, t, c))
+            }
         };
         cache.insert(key, parsed.clone());
         parsed
     })
 }
 
+/// Fast boolean predicate: returns true iff any transitive upstream `Definition` was added,
+/// removed, or had its statement/kind hash changed between `base_oid` and current workspace.
+pub(super) fn has_any_transitive_def_diff_vs_oid(
+    q: &DefRevisionQuery<'_>,
+    cur_closure: &TransitiveDefClosure,
+    reader: &mut GitBatchReader,
+) -> bool {
+    let (old_closure, old_docs) =
+        collect_transitive_defs_git_batched(reader, q.base_oid, q.thread, q.card, q.old_deps);
+    let old_set = old_closure.all_def_keys();
+    let cur_set = cur_closure.all_def_keys();
+    if old_set != cur_set {
+        for (dt, dc) in old_set.union(&cur_set) {
+            let old_doc = old_docs
+                .get(&(dt.clone(), dc.clone()))
+                .cloned()
+                .flatten()
+                .or_else(|| load_card_at_oid(reader, q.base_oid, dt, dc));
+            let cur_doc = q.ws.card(dt, dc);
+            let is_def = old_doc
+                .as_ref()
+                .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
+                || cur_doc.is_some_and(|d| d.frontmatter.kind == CardKind::Definition);
+            if is_def {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (dt, dc) in &old_set {
+        let old_doc = old_docs
+            .get(&(dt.clone(), dc.clone()))
+            .cloned()
+            .flatten()
+            .or_else(|| load_card_at_oid(reader, q.base_oid, dt, dc));
+        let cur_doc = q.ws.card(dt, dc);
+        match (old_doc, cur_doc) {
+            (Some(a), Some(b)) => {
+                if compute_card_statement_hash(a.frontmatter.kind, &a.statement_section)
+                    != compute_card_statement_hash(b.frontmatter.kind, &b.statement_section)
+                {
+                    return true;
+                }
+            }
+            (None, Some(_)) | (Some(_), None) => return true,
+            (None, None) => {}
+        }
+    }
+    false
+}
+
 /// Compute human-readable diffs across all direct and transitively inherited `Definition` deps
 /// between `base_oid` and `head_oid` (or live workspace when `head_oid` is `None`).
-pub(super) fn compute_transitive_def_diffs_vs_oid(q: &DefRevisionQuery<'_>) -> Vec<String> {
-    let root = &q.ws.root;
-    let old_closure = collect_transitive_defs_git(root, q.base_oid, q.thread, q.card, q.old_deps);
-    let cur_closure = match q.head_oid {
-        Some(h) => collect_transitive_defs_git(root, h, q.thread, q.card, q.cur_deps),
-        None => collect_transitive_defs_workspace(q.ws, q.thread, q.card, q.cur_deps),
+pub(super) fn compute_transitive_def_diffs_vs_oid(
+    q: &DefRevisionQuery<'_>,
+    reader: &mut GitBatchReader,
+) -> Vec<String> {
+    let (old_closure, old_docs) =
+        collect_transitive_defs_git_batched(reader, q.base_oid, q.thread, q.card, q.old_deps);
+    let (cur_closure, cur_docs) = match q.head_oid {
+        Some(h) => collect_transitive_defs_git_batched(reader, h, q.thread, q.card, q.cur_deps),
+        None => (
+            collect_transitive_defs_workspace(q.ws, q.thread, q.card, q.cur_deps),
+            BTreeMap::new(),
+        ),
     };
     let old_set = old_closure.all_def_keys();
     let cur_set = cur_closure.all_def_keys();
@@ -218,14 +286,17 @@ pub(super) fn compute_transitive_def_diffs_vs_oid(q: &DefRevisionQuery<'_>) -> V
         let key = (dt.clone(), dc.clone());
         let in_old = old_set.contains(&key);
         let in_cur = cur_set.contains(&key);
-        let rel = format!("threads/{dt}/cards/{dc}.md");
-        let old_doc = git_show_file_bytes(root, q.base_oid, &rel)
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| parse_claim_file(&s).ok());
+        let old_doc = old_docs
+            .get(&key)
+            .cloned()
+            .flatten()
+            .or_else(|| load_card_at_oid(reader, q.base_oid, &dt, &dc));
         let cur_doc = match q.head_oid {
-            Some(h) => git_show_file_bytes(root, h, &rel)
-                .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|s| parse_claim_file(&s).ok()),
+            Some(h) => cur_docs
+                .get(&key)
+                .cloned()
+                .flatten()
+                .or_else(|| load_card_at_oid(reader, h, &dt, &dc)),
             None => q.ws.card(&dt, &dc).cloned(),
         };
         let is_def = old_doc
@@ -422,7 +493,7 @@ pub(super) fn collect_upstream_convention_lines(
 }
 
 fn load_conventions_file_at_oid<'a>(
-    root: &Path,
+    reader: &mut GitBatchReader,
     oid: &str,
     rel: &str,
     cache: &'a mut BTreeMap<(String, String), BTreeMap<String, crate::model::Convention>>,
@@ -430,13 +501,13 @@ fn load_conventions_file_at_oid<'a>(
     cache
         .entry((oid.to_string(), rel.to_string()))
         .or_insert_with(|| {
-            let Some(bytes) = git_show_file_bytes(root, oid, rel) else {
+            let Some(bytes) = reader.read_workspace_blob(oid, rel) else {
                 return BTreeMap::new();
             };
-            let Ok(raw) = String::from_utf8(bytes) else {
+            let Ok(raw) = std::str::from_utf8(bytes) else {
                 return BTreeMap::new();
             };
-            match toml::from_str::<crate::model::ConventionsFile>(&raw) {
+            match toml::from_str::<crate::model::ConventionsFile>(raw) {
                 Ok(cf) => cf.symbols,
                 Err(_) => BTreeMap::new(),
             }
@@ -444,17 +515,17 @@ fn load_conventions_file_at_oid<'a>(
 }
 
 fn resolve_convention_at_oid(
-    root: &Path,
+    reader: &mut GitBatchReader,
     oid: &str,
     thread: &str,
     key: &str,
     cache: &mut BTreeMap<(String, String), BTreeMap<String, crate::model::Convention>>,
 ) -> Option<(crate::model::Convention, bool)> {
     let th_rel = format!("threads/{thread}/conventions.toml");
-    if let Some(cv) = load_conventions_file_at_oid(root, oid, &th_rel, cache).get(key) {
+    if let Some(cv) = load_conventions_file_at_oid(reader, oid, &th_rel, cache).get(key) {
         return Some((cv.clone(), false));
     }
-    load_conventions_file_at_oid(root, oid, "conventions.toml", cache)
+    load_conventions_file_at_oid(reader, oid, "conventions.toml", cache)
         .get(key)
         .map(|cv| (cv.clone(), true))
 }
@@ -466,29 +537,28 @@ pub(super) fn extend_fidelity_conventions_from_closure(
     closure: &TransitiveDefClosure,
     seen_ids: &mut BTreeSet<String>,
     out: &mut Vec<(String, String, String, Option<String>)>,
+    reader: &mut GitBatchReader,
 ) {
     let mut oid_cache = BTreeMap::new();
     for def in &closure.all_defs {
         for ck in &def.conventions {
             let resolved = match q.head_oid {
-                Some(h) => {
-                    resolve_convention_at_oid(&q.ws.root, h, &def.thread, ck, &mut oid_cache)
-                        .or_else(|| {
-                            resolve_convention_at_oid(
-                                &q.ws.root,
-                                q.base_oid,
-                                &def.thread,
-                                ck,
-                                &mut oid_cache,
-                            )
-                        })
-                }
+                Some(h) => resolve_convention_at_oid(reader, h, &def.thread, ck, &mut oid_cache)
+                    .or_else(|| {
+                        resolve_convention_at_oid(
+                            reader,
+                            q.base_oid,
+                            &def.thread,
+                            ck,
+                            &mut oid_cache,
+                        )
+                    }),
                 None => {
                     q.ws.resolve_convention(&def.thread, ck)
                         .map(|(cv, shared)| (cv.clone(), shared))
                         .or_else(|| {
                             resolve_convention_at_oid(
-                                &q.ws.root,
+                                reader,
                                 q.base_oid,
                                 &def.thread,
                                 ck,

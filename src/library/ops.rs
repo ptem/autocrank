@@ -847,6 +847,20 @@ pub fn format_source_bibtex(slug: &str, src: &LibrarySource) -> String {
     out
 }
 
+/// Extract page anchor labels (`=== PAGE N ===`) from already-loaded transcript text.
+pub fn parse_transcript_page_coverage(text: &str) -> Vec<String> {
+    let mut pages = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("=== PAGE ")
+            && let Some(lbl) = rest.strip_suffix(" ===")
+        {
+            pages.push(lbl.trim().to_string());
+        }
+    }
+    pages
+}
+
 /// Count page anchors (`=== PAGE N ===`) inside a source's tracked transcript or cache.
 pub fn transcript_page_coverage(root: &Path, src: &LibrarySource) -> Vec<String> {
     let lib_dir = root.join("library");
@@ -859,16 +873,7 @@ pub fn transcript_page_coverage(root: &Path, src: &LibrarySource) -> Vec<String>
     let Some(text) = raw else {
         return Vec::new();
     };
-    let mut pages = Vec::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("=== PAGE ")
-            && let Some(lbl) = rest.strip_suffix(" ===")
-        {
-            pages.push(lbl.trim().to_string());
-        }
-    }
-    pages
+    parse_transcript_page_coverage(&text)
 }
 
 /// Check if a source's local PDF blob is currently present on disk.

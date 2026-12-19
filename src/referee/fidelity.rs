@@ -1,18 +1,20 @@
 use super::defs::{
-    DefRevisionQuery, collect_fidelity_def_closure, collect_transitive_defs_workspace,
-    compute_transitive_def_diffs_vs_oid, extend_fidelity_conventions_from_closure,
-    extend_fidelity_conventions_from_defs,
+    DefRevisionQuery, TransitiveDefClosure, collect_fidelity_def_closure,
+    collect_transitive_defs_workspace, compute_transitive_def_diffs_vs_oid,
+    extend_fidelity_conventions_from_closure, extend_fidelity_conventions_from_defs,
+    has_any_transitive_def_diff_vs_oid,
 };
 use super::{
     FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, QUOTE_RETRY_MAX_SECS,
-    QUOTE_RETRY_MIN_REMAINING_SECS, extract_last_fenced_verdict_block, git_show_file_bytes,
-    is_cancelled, is_empty_finding_field, is_inside_git_work_tree, merge_retry_invocation,
+    QUOTE_RETRY_MIN_REMAINING_SECS, extract_last_fenced_verdict_block, is_cancelled,
+    is_empty_finding_field, is_inside_git_work_tree, merge_retry_invocation,
     parse_single_verdict_token, parse_verdict_field_header, render_unified_diff,
     resolve_git_commit_oid, truncate_head_and_tail,
 };
 use crate::drivers::{
     DriverConfig, DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options_streaming,
 };
+use crate::git::{GitBatchReader, read_head_oid_fast};
 use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
 use crate::merkle::compute_card_statement_hash;
 use crate::model::*;
@@ -162,23 +164,23 @@ pub enum FidelityExecResult {
 }
 
 fn load_effective_conventions_at_oid(
-    root: &Path,
+    reader: &mut GitBatchReader,
     oid: &str,
     thread: &str,
 ) -> BTreeMap<String, Convention> {
     let mut map = BTreeMap::new();
-    if let Some(bytes) = git_show_file_bytes(root, oid, "conventions.toml")
-        && let Ok(raw) = String::from_utf8(bytes)
-        && let Ok(cf) = toml::from_str::<ConventionsFile>(&raw)
+    if let Some(bytes) = reader.read_workspace_blob(oid, "conventions.toml")
+        && let Ok(raw) = std::str::from_utf8(bytes)
+        && let Ok(cf) = toml::from_str::<ConventionsFile>(raw)
     {
         for (k, v) in cf.symbols {
             map.insert(k, v);
         }
     }
     let thread_rel = format!("threads/{thread}/conventions.toml");
-    if let Some(bytes) = git_show_file_bytes(root, oid, &thread_rel)
-        && let Ok(raw) = String::from_utf8(bytes)
-        && let Ok(cf) = toml::from_str::<ConventionsFile>(&raw)
+    if let Some(bytes) = reader.read_workspace_blob(oid, &thread_rel)
+        && let Ok(raw) = std::str::from_utf8(bytes)
+        && let Ok(cf) = toml::from_str::<ConventionsFile>(raw)
     {
         for (k, v) in cf.symbols {
             map.insert(k, v);
@@ -269,7 +271,7 @@ fn collect_linked_def_deps_workspace(
 }
 
 fn collect_context_excerpts_from_git_oid(
-    root: &Path,
+    reader: &mut GitBatchReader,
     oid: &str,
     ws: &Workspace,
     seed_refs: &[String],
@@ -291,9 +293,10 @@ fn collect_context_excerpts_from_git_oid(
     }
     while let Some((sid, ex)) = queue.pop_front() {
         let rel = format!("library/excerpts/{sid}/{ex}.md");
-        let doc_owned = git_show_file_bytes(root, oid, &rel)
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|raw| crate::library::parse_excerpt_doc(&raw).ok())
+        let doc_owned = reader
+            .read_workspace_blob(oid, &rel)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|raw| crate::library::parse_excerpt_doc(raw).ok())
             .or_else(|| {
                 ws.library
                     .excerpts
@@ -395,16 +398,22 @@ fn build_git_ref_baseline(
     cur_doc: &ClaimDoc,
     oid: &str,
     to_git_sha: Option<String>,
+    reader: &mut GitBatchReader,
 ) -> Result<FidelityBaseline> {
     let card_rel = format!("threads/{thread}/cards/{card}.md");
-    let old_bytes = git_show_file_bytes(&ws.root, oid, &card_rel).ok_or_else(|| {
-        anyhow!(
-            "card `{thread}/{card}` does not exist at git revision `{}`",
-            &oid[..7.min(oid.len())]
-        )
-    })?;
-    let old_raw = String::from_utf8(old_bytes)
-        .map_err(|_| anyhow!("card `{thread}/{card}` at `{oid}` is not valid UTF-8"))?;
+    let old_raw = reader
+        .read_workspace_blob(oid, &card_rel)
+        .ok_or_else(|| {
+            anyhow!(
+                "card `{thread}/{card}` does not exist at git revision `{}`",
+                &oid[..7.min(oid.len())]
+            )
+        })
+        .and_then(|b| {
+            std::str::from_utf8(b)
+                .map(str::to_string)
+                .map_err(|_| anyhow!("card `{thread}/{card}` at `{oid}` is not valid UTF-8"))
+        })?;
     let old_doc = parse_claim_file(&old_raw)?;
 
     let before_stmt = old_doc.statement_section.trim().to_string();
@@ -412,7 +421,7 @@ fn build_git_ref_baseline(
     let from_sh = compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section);
     let to_sh = compute_card_statement_hash(cur_doc.frontmatter.kind, &cur_doc.statement_section);
 
-    let old_convs = load_effective_conventions_at_oid(&ws.root, oid, thread);
+    let old_convs = load_effective_conventions_at_oid(reader, oid, thread);
     let mut cur_convs = ws.conventions.symbols.clone();
     for (k, v) in &ws.threads[thread].conventions.symbols {
         cur_convs.insert(k.clone(), v.clone());
@@ -432,7 +441,7 @@ fn build_git_ref_baseline(
         old_deps: &old_doc.frontmatter.deps,
         cur_deps: &cur_doc.frontmatter.deps,
     };
-    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query);
+    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query, reader);
 
     let mut conv_ids: BTreeSet<String> = cur_doc.frontmatter.conventions.iter().cloned().collect();
     conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
@@ -449,12 +458,13 @@ fn build_git_ref_baseline(
             })
         })
         .collect();
-    let def_closure = collect_fidelity_def_closure(&def_query);
+    let def_closure = collect_fidelity_def_closure(&def_query, reader);
     extend_fidelity_conventions_from_closure(
         &def_query,
         &def_closure,
         &mut conv_ids,
         &mut linked_conventions,
+        reader,
     );
 
     let linked_def_deps = def_closure.as_fidelity_tuples();
@@ -623,29 +633,27 @@ pub(super) fn build_git_pair_baseline(
 ) -> Result<FidelityBaseline> {
     let base_oid = resolve_git_commit_oid(&ws.root, base_ref)?;
     let head_oid = resolve_git_commit_oid(&ws.root, head_ref)?;
+    let mut reader = GitBatchReader::new(&ws.root);
     let card_rel = format!("threads/{thread}/cards/{card}.md");
-    let old_bytes = git_show_file_bytes(&ws.root, &base_oid, &card_rel).ok_or_else(|| {
-        anyhow!(
-            "card `{thread}/{card}` does not exist at base commit `{}`",
-            &base_oid[..7.min(base_oid.len())]
-        )
-    })?;
-    let new_bytes = git_show_file_bytes(&ws.root, &head_oid, &card_rel).ok_or_else(|| {
-        anyhow!(
-            "card `{thread}/{card}` does not exist at branch commit `{}`",
-            &head_oid[..7.min(head_oid.len())]
-        )
-    })?;
-    let old_doc = parse_claim_file(&String::from_utf8(old_bytes)?)?;
-    let new_doc = parse_claim_file(&String::from_utf8(new_bytes)?)?;
+    let read_card = |r: &mut GitBatchReader, oid: &str, role: &str| -> Result<ClaimDoc> {
+        let bytes = r.read_workspace_blob(oid, &card_rel).ok_or_else(|| {
+            anyhow!(
+                "card `{thread}/{card}` does not exist at {role} commit `{}`",
+                &oid[..7.min(oid.len())]
+            )
+        })?;
+        parse_claim_file(std::str::from_utf8(bytes)?)
+    };
+    let old_doc = read_card(&mut reader, &base_oid, "base")?;
+    let new_doc = read_card(&mut reader, &head_oid, "branch")?;
 
     let before_stmt = old_doc.statement_section.trim().to_string();
     let after_stmt = new_doc.statement_section.trim().to_string();
     let from_sh = compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section);
     let to_sh = compute_card_statement_hash(new_doc.frontmatter.kind, &new_doc.statement_section);
 
-    let old_convs = load_effective_conventions_at_oid(&ws.root, &base_oid, thread);
-    let new_convs = load_effective_conventions_at_oid(&ws.root, &head_oid, thread);
+    let old_convs = load_effective_conventions_at_oid(&mut reader, &base_oid, thread);
+    let new_convs = load_effective_conventions_at_oid(&mut reader, &head_oid, thread);
     let convention_diffs = compute_convention_diffs(
         &old_doc.frontmatter.conventions,
         &new_doc.frontmatter.conventions,
@@ -661,7 +669,7 @@ pub(super) fn build_git_pair_baseline(
         old_deps: &old_doc.frontmatter.deps,
         cur_deps: &new_doc.frontmatter.deps,
     };
-    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query);
+    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query, &mut reader);
 
     let mut conv_ids: BTreeSet<String> = new_doc.frontmatter.conventions.iter().cloned().collect();
     conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
@@ -681,12 +689,13 @@ pub(super) fn build_git_pair_baseline(
 
     // Load transitive Definition dep statements and conventions from committed `head_oid`
     // (falling back to `base_oid` for unlinked definitions removed from the card).
-    let def_closure = collect_fidelity_def_closure(&def_query);
+    let def_closure = collect_fidelity_def_closure(&def_query, &mut reader);
     extend_fidelity_conventions_from_closure(
         &def_query,
         &def_closure,
         &mut conv_ids,
         &mut linked_conventions,
+        &mut reader,
     );
     let linked_def_deps = def_closure.as_fidelity_tuples();
 
@@ -699,7 +708,7 @@ pub(super) fn build_git_pair_baseline(
             e.map(|ex| (s, ex))
         });
     let context_excerpts = collect_context_excerpts_from_git_oid(
-        &ws.root,
+        &mut reader,
         &head_oid,
         ws,
         &new_doc.frontmatter.sources,
@@ -726,11 +735,170 @@ pub(super) fn build_git_pair_baseline(
     })
 }
 
-fn baseline_has_any_change(b: &FidelityBaseline) -> bool {
-    b.from_statement_hash != b.to_statement_hash
-        || b.before_kind != b.after_kind
-        || !b.convention_diffs.is_empty()
-        || !b.dep_def_diffs.is_empty()
+struct AutoScanState<'a> {
+    ws: &'a Workspace,
+    thread: &'a str,
+    card: &'a str,
+    card_rel: String,
+    cur_doc: &'a ClaimDoc,
+    cur_sh: String,
+    cur_convs: BTreeMap<String, Convention>,
+    cur_def_closure: TransitiveDefClosure,
+}
+
+impl<'a> AutoScanState<'a> {
+    fn new(ws: &'a Workspace, thread: &'a str, card: &'a str, cur_doc: &'a ClaimDoc) -> Self {
+        let mut cur_convs = ws.conventions.symbols.clone();
+        for (k, v) in &ws.threads[thread].conventions.symbols {
+            cur_convs.insert(k.clone(), v.clone());
+        }
+        let cur_def_closure =
+            collect_transitive_defs_workspace(ws, thread, card, &cur_doc.frontmatter.deps);
+        Self {
+            ws,
+            thread,
+            card,
+            card_rel: format!("threads/{thread}/cards/{card}.md"),
+            cur_doc,
+            cur_sh: compute_card_statement_hash(
+                cur_doc.frontmatter.kind,
+                &cur_doc.statement_section,
+            ),
+            cur_convs,
+            cur_def_closure,
+        }
+    }
+
+    fn oid_has_any_change(&self, oid: &str, reader: &mut GitBatchReader) -> bool {
+        let Some(old_doc) = reader
+            .read_workspace_blob(oid, &self.card_rel)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|raw| parse_claim_file(raw).ok())
+        else {
+            return false;
+        };
+        if old_doc.frontmatter.kind != self.cur_doc.frontmatter.kind
+            || compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section)
+                != self.cur_sh
+        {
+            return true;
+        }
+        if !old_doc.frontmatter.conventions.is_empty()
+            || !self.cur_doc.frontmatter.conventions.is_empty()
+        {
+            let old_convs = load_effective_conventions_at_oid(reader, oid, self.thread);
+            if !compute_convention_diffs(
+                &old_doc.frontmatter.conventions,
+                &self.cur_doc.frontmatter.conventions,
+                &old_convs,
+                &self.cur_convs,
+            )
+            .is_empty()
+            {
+                return true;
+            }
+        }
+        let def_query = DefRevisionQuery {
+            ws: self.ws,
+            base_oid: oid,
+            head_oid: None,
+            thread: self.thread,
+            card: self.card,
+            old_deps: &old_doc.frontmatter.deps,
+            cur_deps: &self.cur_doc.frontmatter.deps,
+        };
+        has_any_transitive_def_diff_vs_oid(&def_query, &self.cur_def_closure, reader)
+    }
+}
+
+/// Find the first automatic git baseline OID (`(oid, is_dirty_head)`) using one batched
+/// `git cat-file --batch` session without constructing diffs or excerpt context until a match hits.
+fn find_auto_git_baseline_oid(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    cur_doc: &ClaimDoc,
+    max_git_depth: usize,
+    reader: &mut GitBatchReader,
+) -> Option<(String, bool)> {
+    if !is_inside_git_work_tree(&ws.root) {
+        return None;
+    }
+    let scan = AutoScanState::new(ws, thread, card, cur_doc);
+    let mut seen_oids: BTreeSet<String> = BTreeSet::new();
+    let head_oid =
+        read_head_oid_fast(&ws.root).or_else(|| resolve_git_commit_oid(&ws.root, "HEAD").ok());
+
+    // 1. Dirty working tree vs HEAD first
+    if let Some(ref h_oid) = head_oid
+        && seen_oids.insert(h_oid.clone())
+        && scan.oid_has_any_change(h_oid, reader)
+    {
+        return Some((h_oid.clone(), true));
+    }
+
+    // 2. Recent commits touching the card file
+    for oid in git_log_oids_for_paths(
+        &ws.root,
+        std::slice::from_ref(&scan.card_rel),
+        max_git_depth,
+    ) {
+        if seen_oids.insert(oid.clone()) && scan.oid_has_any_change(&oid, reader) {
+            return Some((oid, false));
+        }
+    }
+
+    // 3. Recent commits touching conventions or linked Definition deps
+    let mut aux_paths = vec![
+        "conventions.toml".to_string(),
+        format!("threads/{thread}/conventions.toml"),
+    ];
+    for (dt, dc) in scan.cur_def_closure.all_def_keys() {
+        aux_paths.push(format!("threads/{dt}/cards/{dc}.md"));
+    }
+    for oid in git_log_oids_for_paths(&ws.root, &aux_paths, max_git_depth.min(20)) {
+        if seen_oids.insert(oid.clone()) && scan.oid_has_any_change(&oid, reader) {
+            return Some((oid, false));
+        }
+    }
+    None
+}
+
+/// Fast UI helper: resolves only the human-readable auto-baseline label using one batched git session.
+pub fn resolve_fidelity_auto_label(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    max_git_depth: usize,
+) -> Option<String> {
+    let cur_doc = ws.card(thread, card)?;
+    let mut reader = GitBatchReader::new(&ws.root);
+    if let Some((oid, _)) =
+        find_auto_git_baseline_oid(ws, thread, card, cur_doc, max_git_depth, &mut reader)
+    {
+        return Some(format!("git:{}", &oid[..7.min(oid.len())]));
+    }
+    let (sid, ex_slug) = cur_doc
+        .frontmatter
+        .audited_excerpt
+        .as_deref()
+        .and_then(|ae| {
+            let (s, e) = parse_source_ref(ae);
+            Some((s, e?))
+        })?;
+    let ex_doc = ws
+        .library
+        .index
+        .sources
+        .contains_key(sid)
+        .then(|| ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)))
+        .flatten()?;
+    let v = ex_doc.verbatim_body.trim();
+    (!v.is_empty()
+        && !v
+            .to_ascii_lowercase()
+            .contains("transcribe the exact theorem statement"))
+    .then(|| format!("excerpt:{sid}#{ex_slug}"))
 }
 
 pub fn resolve_fidelity_baseline(
@@ -748,7 +916,6 @@ pub fn resolve_fidelity_baseline(
     {
         return build_git_pair_baseline(ws, thread, card, base_oid, head_oid, label);
     }
-
     let td = ws
         .threads
         .get(thread)
@@ -757,82 +924,43 @@ pub fn resolve_fidelity_baseline(
         .claims
         .get(card)
         .ok_or_else(|| anyhow!("unknown card `{thread}/{card}`"))?;
-    let head_oid = resolve_git_commit_oid(&ws.root, "HEAD").ok();
     let clean_to_git_sha = crate::workspace::git_head_if_card_cone_clean(ws, thread, card);
+    let mut reader = GitBatchReader::new(&ws.root);
 
     match target {
         FidelityTarget::GitRef(r) => {
             let oid = resolve_git_commit_oid(&ws.root, r)?;
-            build_git_ref_baseline(ws, thread, card, cur_doc, &oid, clean_to_git_sha)
+            build_git_ref_baseline(
+                ws,
+                thread,
+                card,
+                cur_doc,
+                &oid,
+                clean_to_git_sha,
+                &mut reader,
+            )
         }
         FidelityTarget::Excerpt => {
             build_excerpt_baseline(ws, thread, card, cur_doc, clean_to_git_sha)
         }
         FidelityTarget::Auto => {
-            if is_inside_git_work_tree(&ws.root) {
-                let mut seen_oids: BTreeSet<String> = BTreeSet::new();
-                // 1. Check dirty working tree vs HEAD first (working tree differs from HEAD,
-                //    so `to_git_sha` is strictly `None`).
-                if let Some(ref h_oid) = head_oid
-                    && seen_oids.insert(h_oid.clone())
-                    && let Ok(b) = build_git_ref_baseline(ws, thread, card, cur_doc, h_oid, None)
-                    && baseline_has_any_change(&b)
-                {
-                    return Ok(b);
-                }
-
-                // 2. Walk recent commits touching the card file
-                let card_rel = format!("threads/{thread}/cards/{card}.md");
-                for oid in git_log_oids_for_paths(&ws.root, &[card_rel], max_git_depth) {
-                    if !seen_oids.insert(oid.clone()) {
-                        continue;
-                    }
-                    if let Ok(b) = build_git_ref_baseline(
-                        ws,
-                        thread,
-                        card,
-                        cur_doc,
-                        &oid,
-                        clean_to_git_sha.clone(),
-                    ) && baseline_has_any_change(&b)
-                    {
-                        return Ok(b);
-                    }
-                }
-
-                // 3. Walk recent commits touching conventions or linked Definition deps
-                let mut aux_paths = vec![
-                    "conventions.toml".to_string(),
-                    format!("threads/{thread}/conventions.toml"),
-                ];
-                let closure =
-                    collect_transitive_defs_workspace(ws, thread, card, &cur_doc.frontmatter.deps);
-                for (dt, dc) in closure.all_def_keys() {
-                    aux_paths.push(format!("threads/{dt}/cards/{dc}.md"));
-                }
-                for oid in git_log_oids_for_paths(&ws.root, &aux_paths, max_git_depth.min(20)) {
-                    if !seen_oids.insert(oid.clone()) {
-                        continue;
-                    }
-                    if let Ok(b) = build_git_ref_baseline(
-                        ws,
-                        thread,
-                        card,
-                        cur_doc,
-                        &oid,
-                        clean_to_git_sha.clone(),
-                    ) && baseline_has_any_change(&b)
-                    {
-                        return Ok(b);
-                    }
-                }
+            if let Some((oid, is_dirty)) =
+                find_auto_git_baseline_oid(ws, thread, card, cur_doc, max_git_depth, &mut reader)
+            {
+                let to_sha = (!is_dirty).then_some(clean_to_git_sha).flatten();
+                return build_git_ref_baseline(
+                    ws,
+                    thread,
+                    card,
+                    cur_doc,
+                    &oid,
+                    to_sha,
+                    &mut reader,
+                );
             }
-
-            // 4. Fall back to `audited_excerpt` when present
             if cur_doc.frontmatter.audited_excerpt.is_some() {
                 return build_excerpt_baseline(ws, thread, card, cur_doc, clean_to_git_sha);
             }
-
             bail!(
                 "no prior statement, convention, or linked definition revision found in git history for `{thread}/{card}` and card has no `audited_excerpt`; pass `--against <git-ref>`"
             )

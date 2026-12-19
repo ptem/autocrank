@@ -900,23 +900,27 @@ fn read_git_ref_sha(git_dir: &Path, ref_name: &str) -> Option<String> {
     None
 }
 
-enum QuickSyncCheck {
+pub(crate) enum QuickSyncRefState {
     Resolved(SyncNavIndicator),
-    NeedRevList { remote_ref: String },
+    NeedRevList {
+        local_sha: String,
+        remote_sha: String,
+        remote_ref: String,
+    },
 }
 
-fn quick_sync_check_refs(root: &Path) -> QuickSyncCheck {
+pub(crate) fn quick_sync_check_refs(root: &Path) -> QuickSyncRefState {
     let Some(dirs) = crate::git::resolve_git_dirs(root) else {
-        return QuickSyncCheck::Resolved(SyncNavIndicator::Clean);
+        return QuickSyncRefState::Resolved(SyncNavIndicator::Clean);
     };
     if dirs.git_dir.join("MERGE_HEAD").is_file() {
-        return QuickSyncCheck::Resolved(SyncNavIndicator::Conflict);
+        return QuickSyncRefState::Resolved(SyncNavIndicator::Conflict);
     }
     let Ok(head_raw) = fs::read_to_string(dirs.git_dir.join("HEAD")) else {
-        return QuickSyncCheck::Resolved(SyncNavIndicator::Clean);
+        return QuickSyncRefState::Resolved(SyncNavIndicator::Clean);
     };
     let Some(branch) = head_raw.trim().strip_prefix("ref: refs/heads/") else {
-        return QuickSyncCheck::Resolved(SyncNavIndicator::Clean);
+        return QuickSyncRefState::Resolved(SyncNavIndicator::Clean);
     };
     let local_sha = read_git_ref_sha(&dirs.common_dir, &format!("refs/heads/{branch}"));
     let remote_ref = format!("refs/remotes/origin/{branch}");
@@ -924,30 +928,40 @@ fn quick_sync_check_refs(root: &Path) -> QuickSyncCheck {
     if let (Some(l), Some(r)) = (local_sha, remote_sha)
         && l != r
     {
-        return QuickSyncCheck::NeedRevList { remote_ref };
+        return QuickSyncRefState::NeedRevList {
+            local_sha: l,
+            remote_sha: r,
+            remote_ref,
+        };
     }
-    QuickSyncCheck::Resolved(SyncNavIndicator::Clean)
+    QuickSyncRefState::Resolved(SyncNavIndicator::Clean)
 }
 
-/// Async topbar sync indicator for Tokio web handlers (zero network I/O; 0 subprocesses in
-/// the common clean case, non-blocking `tokio::process::Command` when local and remote refs differ).
-pub async fn quick_sync_indicator_async(root: &Path) -> SyncNavIndicator {
+pub(crate) async fn count_behind_remote_ref_async(
+    root: &Path,
+    remote_ref: &str,
+) -> SyncNavIndicator {
+    if let Ok(out) = Command::new("git")
+        .args(["rev-list", "--count", &format!("HEAD..{remote_ref}")])
+        .current_dir(root)
+        .kill_on_drop(true)
+        .output()
+        .await
+        && out.status.success()
+        && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+        && n > 0
+    {
+        return SyncNavIndicator::Behind(n);
+    }
+    SyncNavIndicator::Clean
+}
+
+#[cfg(test)]
+async fn quick_sync_indicator_async(root: &Path) -> SyncNavIndicator {
     match quick_sync_check_refs(root) {
-        QuickSyncCheck::Resolved(ind) => ind,
-        QuickSyncCheck::NeedRevList { remote_ref } => {
-            if let Ok(out) = Command::new("git")
-                .args(["rev-list", "--count", &format!("HEAD..{remote_ref}")])
-                .current_dir(root)
-                .kill_on_drop(true)
-                .output()
-                .await
-                && out.status.success()
-                && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
-                && n > 0
-            {
-                return SyncNavIndicator::Behind(n);
-            }
-            SyncNavIndicator::Clean
+        QuickSyncRefState::Resolved(ind) => ind,
+        QuickSyncRefState::NeedRevList { remote_ref, .. } => {
+            count_behind_remote_ref_async(root, &remote_ref).await
         }
     }
 }

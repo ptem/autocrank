@@ -27,8 +27,9 @@ pub use graph::{
 pub use job_stream::ActiveJobView;
 pub use ledger::render_ledger_page;
 pub use library::{
-    LibraryExportCatalog, LibraryViewOpts, build_library_snapshot, build_source_detail,
-    render_library_page, render_library_page_with_catalog,
+    LibraryExportCatalog, LibraryViewOpts, build_library_snapshot,
+    build_library_snapshot_with_eval, build_source_detail, render_library_page,
+    render_library_page_with_catalog,
 };
 pub use manuscript::{ManuscriptViewOpts, render_manuscript_page};
 pub use notes::render_notes_workbench;
@@ -40,4 +41,7 @@ pub use settings::{
 pub use shell::{PageChrome, render_empty_workspace_page};
 pub use stats::render_stats_page;
 pub use sync::{SyncConflictView, SyncWebReport, render_sync_page};
-pub use workbench::{render_claim_diff_fragment, render_claim_panes, render_claim_workbench};
+pub(crate) use workbench::{
+    ClaimPaneRenderReq, ClaimWorkbenchRenderReq, render_claim_panes_req, render_claim_workbench_req,
+};
+pub use workbench::{render_claim_diff_fragment, render_claim_workbench};
