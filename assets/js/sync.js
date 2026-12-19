@@ -1,7 +1,7 @@
 (function () {
   function copySyncCmd(btn, text) {
     if (!btn) return;
-    if (typeof window.Autocrank.copyText === "function") {
+    if (window.Autocrank && typeof window.Autocrank.copyText === "function") {
       window.Autocrank.copyText(btn, text, "Copied", 1400);
       return;
     }
@@ -39,7 +39,7 @@
   (function () {
     var shell = document.querySelector("main.sync-shell[data-auto-check='1']");
     if (!shell || typeof fetch !== "function") return;
-    var csrf = shell.getAttribute("data-auto-check-csrf") || window.Autocrank.csrf || "";
+    var csrf = shell.getAttribute("data-auto-check-csrf") || (window.Autocrank && window.Autocrank.csrf) || "";
     var threadSlug = shell.getAttribute("data-auto-check-thread") || "";
     var el = document.getElementById("sync-auto-msg");
     if (el) el.textContent = " \u00b7 Checking upstream\u2026";
