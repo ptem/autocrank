@@ -2474,8 +2474,18 @@
         var editA = document.createElement("a");
         editA.className = "cb-card-row-edit";
         editA.href = it.href;
-        editA.title = "Open Card Editor";
-        editA.setAttribute("aria-label", "Open " + it.title + " in Card Editor");
+        if (!DATA.staticExport) {
+          editA.setAttribute("data-card-modal", it.thread + "/" + it.slug);
+          editA.addEventListener("click", function (ev) {
+            if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+            if (typeof window.Autocrank.openCardModal === "function") {
+              ev.preventDefault();
+              window.Autocrank.openCardModal(it.thread, it.slug);
+            }
+          });
+        }
+        editA.title = "Inspect card (Ctrl/middle-click opens full editor)";
+        editA.setAttribute("aria-label", "Inspect " + it.title);
         editA.textContent = "\u2197";
         row.appendChild(editA);
         frag.appendChild(row);
@@ -2529,8 +2539,18 @@
       var openLink = document.createElement("a");
       openLink.className = "cb-card-row-edit";
       openLink.href = resolveCardEditHref(id, n);
-      openLink.title = "Open Card Editor";
-      openLink.setAttribute("aria-label", "Open " + n.title + " in Card Editor");
+      if (!DATA.staticExport) {
+        openLink.setAttribute("data-card-modal", n.thread + "/" + n.slug);
+        openLink.addEventListener("click", function (ev) {
+          if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+          if (typeof window.Autocrank.openCardModal === "function") {
+            ev.preventDefault();
+            window.Autocrank.openCardModal(n.thread, n.slug);
+          }
+        });
+      }
+      openLink.title = "Inspect card (Ctrl/middle-click opens full editor)";
+      openLink.setAttribute("aria-label", "Inspect " + n.title);
       openLink.textContent = "\u2197";
       rowEl.appendChild(openLink);
       frag.appendChild(rowEl);

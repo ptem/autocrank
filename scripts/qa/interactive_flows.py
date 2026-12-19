@@ -220,10 +220,15 @@ def _suite_b_notes_promotion(cdp: SimpleCDPClient, mut_url: str, failures: list[
                   const firstRow = drawer && drawer.querySelector('.cb-card-row-main');
                   if (firstRow) firstRow.click();
                   const pinnedAfterClick = b ? b.getFocusId() : null;
+                  const firstInspect = drawer && drawer.querySelector('.cb-card-row-edit');
+                  if (firstInspect) firstInspect.click();
+                  const modalDlg = document.getElementById('card-modal');
+                  const modalOpened = !!(modalDlg && modalDlg.open);
+                  if (modalDlg && modalDlg.open) modalDlg.close();
                   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
                   const closedOnEsc = !!(drawer && drawer.hidden);
                   const stillPinned = !!(b && b.getFocusId() === pinnedAfterClick);
-                  return { selectFocus, previewOpen, qsAfter, openAll, frontierCnt, pinnedAfterClick, closedOnEsc, stillPinned };
+                  return { selectFocus, previewOpen, qsAfter, openAll, frontierCnt, pinnedAfterClick, modalOpened, closedOnEsc, stillPinned };
                 })()""",
         ) or {}
         b_errs = _check_errors(cdp, mut_url, "flow-b-board-cards-drawer", failures)
@@ -234,6 +239,7 @@ def _suite_b_notes_promotion(cdp: SimpleCDPClient, mut_url: str, failures: list[
             or not board_res.get("openAll")
             or board_res.get("frontierCnt", 0) < 1
             or not board_res.get("pinnedAfterClick")
+            or not board_res.get("modalOpened")
             or not board_res.get("closedOnEsc")
             or not board_res.get("stillPinned")
         ):
