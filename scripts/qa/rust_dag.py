@@ -1,0 +1,246 @@
+"""Stdlib-only Rust module import graph and Tarjan SCC analyzer for autocrank.
+
+Python 3.12+ stdlib-only. Consumes the test-, comment-, and string-stripped stream from
+`qa.rust_lexer` and builds both:
+- the top-level module graph (`src/<mod>.rs` + `src/<mod>/**`), and
+- the collapsed depth-3 `src/web/` subtree graph (`web`, `web::<infra>`,
+  `web::handlers::<name>`, `web::views::<name>`).
+"""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from typing import Any
+
+_USE_STMT_RE = re.compile(
+    r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);",
+    re.DOTALL,
+)
+_INLINE_PATH_RE = re.compile(r"\b((?:crate|super)(?:::[A-Za-z_][A-Za-z0-9_]*)+)")
+
+
+def _rel_to_module_parts(rel: str) -> list[str]:
+    """Map `src/a/b.rs` or `src/a/b/mod.rs` to module path segments `['a', 'b']`."""
+    sub = rel.removeprefix("src/").removesuffix(".rs")
+    parts = sub.split("/")
+    if parts[-1] == "mod":
+        parts = parts[:-1]
+    return parts
+
+
+def _collapse_web_node(parts: list[str]) -> str:
+    if len(parts) >= 3 and parts[1] in ("views", "handlers"):
+        return "::".join(parts[:3])
+    if len(parts) >= 2:
+        return "::".join(parts[:2])
+    return "web"
+
+
+def _expand_use_tree(tree: str) -> list[list[str]]:
+    """Expand a Rust `use` path tree (supporting nested `{...}`) into path segment lists."""
+    s = tree.strip()
+    if not s:
+        return []
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(s):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(s[start:i].strip())
+            start = i + 1
+    items.append(s[start:].strip())
+
+    paths: list[list[str]] = []
+    for item in items:
+        if not item:
+            continue
+        brace = item.find("{")
+        if brace == -1:
+            clean = item.split(" as ", 1)[0].strip()
+            segs = [p.strip() for p in clean.split("::") if p.strip()]
+            if segs:
+                paths.append(segs)
+        else:
+            prefix = item[:brace].strip().rstrip(":")
+            prefix_segs = [p.strip() for p in prefix.split("::") if p.strip()]
+            close = item.rfind("}")
+            inner = item[brace + 1 : close] if close > brace else item[brace + 1 :]
+            for sub in _expand_use_tree(inner):
+                if sub == ["self"]:
+                    if prefix_segs:
+                        paths.append(list(prefix_segs))
+                else:
+                    paths.append(prefix_segs + sub)
+    return paths
+
+
+def _resolve_target_mod(
+    cur_parts: list[str],
+    raw_segs: list[str],
+    known_mods: set[tuple[str, ...]],
+    *,
+    allow_child_relative: bool = False,
+) -> tuple[str, ...] | None:
+    if not raw_segs:
+        return None
+    if raw_segs[0] == "crate":
+        resolved = raw_segs[1:]
+    elif raw_segs[0] == "super":
+        up = 0
+        while up < len(raw_segs) and raw_segs[up] == "super":
+            up += 1
+        if up > len(cur_parts):
+            return None
+        resolved = cur_parts[:-up] + raw_segs[up:]
+    elif raw_segs[0] == "self":
+        resolved = cur_parts + raw_segs[1:]
+    elif allow_child_relative and tuple(cur_parts + raw_segs[:1]) in known_mods:
+        resolved = cur_parts + raw_segs
+    else:
+        return None
+
+    for k in range(len(resolved), 0, -1):
+        cand = tuple(resolved[:k])
+        if cand in known_mods:
+            return cand
+    return None
+
+
+def _tarjan_sccs(nodes: set[str], adj: dict[str, set[str]]) -> list[list[str]]:
+    index = 0
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    sccs: list[list[str]] = []
+
+    for start in sorted(nodes):
+        if start in indices:
+            continue
+        call_stack: list[tuple[str, list[str], int]] = [(start, sorted(adj.get(start, ())), 0)]
+        indices[start] = lowlink[start] = index
+        index += 1
+        stack.append(start)
+        on_stack.add(start)
+
+        while call_stack:
+            v, nbrs, pos = call_stack[-1]
+            if pos < len(nbrs):
+                call_stack[-1] = (v, nbrs, pos + 1)
+                w = nbrs[pos]
+                if w not in indices:
+                    indices[w] = lowlink[w] = index
+                    index += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, sorted(adj.get(w, ())), 0))
+                elif w in on_stack and indices[w] < lowlink[v]:
+                    lowlink[v] = indices[w]
+            else:
+                call_stack.pop()
+                if lowlink[v] == indices[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    if len(comp) > 1:
+                        sccs.append(sorted(comp))
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+
+    sccs.sort(key=lambda c: (-len(c), c[0]))
+    return sccs
+
+
+def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
+    """Compute top-level and collapsed depth-3 `src/web/` import graphs and Tarjan SCCs."""
+    file_mods: dict[str, list[str]] = {}
+    known_mods: set[tuple[str, ...]] = set()
+    top_nodes: set[str] = set()
+    web_nodes: set[str] = set()
+
+    for rel in rust_code_only:
+        parts = _rel_to_module_parts(rel)
+        if not parts:
+            continue
+        file_mods[rel] = parts
+        for k in range(1, len(parts) + 1):
+            known_mods.add(tuple(parts[:k]))
+        top_nodes.add(parts[0])
+        if parts[0] == "web":
+            web_nodes.add(_collapse_web_node(parts))
+
+    top_adj: dict[str, set[str]] = defaultdict(set)
+    web_adj: dict[str, set[str]] = defaultdict(set)
+    web_views_bad: set[tuple[str, str]] = set()
+
+    for rel, code in rust_code_only.items():
+        parts = file_mods.get(rel)
+        if not parts:
+            continue
+        src_top = parts[0]
+        src_web = _collapse_web_node(parts) if src_top == "web" else None
+
+        use_paths: list[list[str]] = []
+        use_spans: list[tuple[int, int]] = []
+        for m in _USE_STMT_RE.finditer(code):
+            use_spans.append((m.start(), m.end()))
+            use_paths.extend(_expand_use_tree(m.group(1)))
+
+        if use_spans:
+            chunks: list[str] = []
+            prev = 0
+            for s, e in use_spans:
+                chunks.append(code[prev:s])
+                chunks.append(" ")
+                prev = e
+            chunks.append(code[prev:])
+            non_use = "".join(chunks)
+        else:
+            non_use = code
+
+        inline_paths = [m.group(1).split("::") for m in _INLINE_PATH_RE.finditer(non_use)]
+
+        for segs, allow_rel in (
+            *[(p, True) for p in use_paths],
+            *[(p, False) for p in inline_paths],
+        ):
+            tgt = _resolve_target_mod(parts, segs, known_mods, allow_child_relative=allow_rel)
+            if tgt is None:
+                continue
+            dst_top = tgt[0]
+            if dst_top != src_top:
+                top_adj[src_top].add(dst_top)
+            if src_web is not None and dst_top == "web":
+                dst_web = _collapse_web_node(list(tgt))
+                if dst_web != src_web:
+                    web_adj[src_web].add(dst_web)
+                    if src_web.startswith("web::views") and (
+                        dst_web in ("web::state", "web::http", "web::handlers")
+                        or dst_web.startswith("web::handlers::")
+                    ):
+                        web_views_bad.add((src_web, dst_web))
+
+    top_sccs = _tarjan_sccs(top_nodes, top_adj)
+    web_sccs = _tarjan_sccs(web_nodes, web_adj)
+
+    return {
+        "top_sccs": top_sccs,
+        "top_scc_count": len(top_sccs),
+        "top_max_scc_size": max((len(c) for c in top_sccs), default=0),
+        "top_outgoing": {k: sorted(v) for k, v in sorted(top_adj.items()) if v},
+        "web_sccs": web_sccs,
+        "web_scc_count": len(web_sccs),
+        "web_views_to_state_or_handlers": len(web_views_bad),
+        "web_views_bad_edges": sorted(f"{a} -> {b}" for a, b in web_views_bad),
+    }

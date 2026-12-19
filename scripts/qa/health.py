@@ -21,6 +21,12 @@ from qa.rust_lexer import (
     strip_rust_tests,
     strip_rust_tests_with_spans,
 )
+from qa.rust_metrics import (
+    collect_rust_metrics,
+    evaluate_rust_metrics,
+    print_rust_report,
+    update_rust_baseline,
+)
 
 BASELINE_PATH = SCRIPTS_DIR / "health-baseline.json"
 TEST_ONLY_PREFIXES = ("src/web/tests/",)
@@ -167,7 +173,7 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     return {
         "file_locs": file_locs,
         "raw_locs": raw_locs,
-        "rust_code_only": rust_code_only,
+        "rust_metrics": collect_rust_metrics(rust_code_only),
         "hits": hits,
         "counts": {k: len(v) for k, v in hits.items()},
         "test_fn_counts": test_fn_counts,
@@ -210,6 +216,9 @@ def evaluate_baseline(
         if actual > cap:
             sample = ", ".join(metrics["hits"].get(key, [])[:6])
             failures.append(f"RATCHET {key}: {actual} > baseline {cap} ({sample})")
+
+    if "rust_metrics" in metrics:
+        failures.extend(evaluate_rust_metrics(metrics["rust_metrics"], baseline))
 
     return failures
 
@@ -258,11 +267,20 @@ def update_baseline_file(
         else:
             new_counts[key] = actual
 
-    updated = {
+    updated: dict[str, Any] = {
         "default_ceilings": defaults,
         "grandfathered_files": new_gf,
         "counts": new_counts,
     }
+    if "rust_metrics" in metrics:
+        rust_updated, rust_blocked = update_rust_baseline(
+            metrics["rust_metrics"],
+            old,
+            had_existing_baseline=had_existing_baseline,
+            allow_increase=allow_increase,
+        )
+        blocked.extend(rust_blocked)
+        updated.update(rust_updated)
     if not blocked:
         baseline_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
     return updated, blocked
@@ -289,6 +307,9 @@ def print_report(metrics: dict[str, Any], baseline: dict[str, Any]) -> None:
         actual = metrics["counts"].get(key, 0)
         mark = "OK" if actual <= cap else "FAIL"
         print(f"  [{mark:4s}] {key:30s} {actual:3d} / {cap:<3d}")
+
+    if "rust_metrics" in metrics:
+        print_rust_report(metrics["rust_metrics"], baseline)
 
     print("\n#[expect(...)] breakdown across src/:")
     for lint, cnt in metrics["expect_lints"].items():
