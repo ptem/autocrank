@@ -17,7 +17,16 @@ _USE_STMT_RE = re.compile(
     r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);",
     re.DOTALL,
 )
-_INLINE_PATH_RE = re.compile(r"\b((?:crate|super)(?:::[A-Za-z_][A-Za-z0-9_]*)+)")
+_INLINE_PATH_RE = re.compile(r"(::)?\b([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+)")
+_AS_ALIAS_RE = re.compile(r"\s+as\s+")
+
+DEFAULT_PURE_LEAVES: list[str] = ["git", "identifiers", "subprocess"]
+DAG_CAP_KEYS = (
+    "top_max_scc_size",
+    "top_scc_count",
+    "web_scc_count",
+    "web_views_to_state_or_handlers",
+)
 
 
 def _rel_to_module_parts(rel: str) -> list[str]:
@@ -61,12 +70,18 @@ def _expand_use_tree(tree: str) -> list[list[str]]:
             continue
         brace = item.find("{")
         if brace == -1:
-            clean = item.split(" as ", 1)[0].strip()
+            clean = _AS_ALIAS_RE.split(item, maxsplit=1)[0].strip()
+            if clean.startswith("::"):
+                # Rust 2018+ leading `::crate_name::...` is always an external crate.
+                continue
             segs = [p.strip() for p in clean.split("::") if p.strip()]
             if segs:
                 paths.append(segs)
         else:
-            prefix = item[:brace].strip().rstrip(":")
+            raw_prefix = item[:brace].strip()
+            if raw_prefix.startswith("::"):
+                continue
+            prefix = raw_prefix.rstrip(":")
             prefix_segs = [p.strip() for p in prefix.split("::") if p.strip()]
             close = item.rfind("}")
             inner = item[brace + 1 : close] if close > brace else item[brace + 1 :]
@@ -80,11 +95,9 @@ def _expand_use_tree(tree: str) -> list[list[str]]:
 
 
 def _resolve_target_mod(
-    cur_parts: list[str],
+    resolve_parts: list[str],
     raw_segs: list[str],
     known_mods: set[tuple[str, ...]],
-    *,
-    allow_child_relative: bool = False,
 ) -> tuple[str, ...] | None:
     if not raw_segs:
         return None
@@ -94,13 +107,13 @@ def _resolve_target_mod(
         up = 0
         while up < len(raw_segs) and raw_segs[up] == "super":
             up += 1
-        if up > len(cur_parts):
+        if up > len(resolve_parts):
             return None
-        resolved = cur_parts[:-up] + raw_segs[up:]
+        resolved = resolve_parts[:-up] + raw_segs[up:]
     elif raw_segs[0] == "self":
-        resolved = cur_parts + raw_segs[1:]
-    elif allow_child_relative and tuple(cur_parts + raw_segs[:1]) in known_mods:
-        resolved = cur_parts + raw_segs
+        resolved = resolve_parts + raw_segs[1:]
+    elif tuple(resolve_parts + raw_segs[:1]) in known_mods:
+        resolved = resolve_parts + raw_segs
     else:
         return None
 
@@ -189,13 +202,15 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
         if not parts:
             continue
         src_top = parts[0]
+        # Crate roots (`src/main.rs`, `src/lib.rs`) resolve child/self imports from crate root `[]`.
+        resolve_parts = [] if rel in ("src/main.rs", "src/lib.rs") else parts
         src_web = _collapse_web_node(parts) if src_top == "web" else None
 
-        use_paths: list[list[str]] = []
+        raw_paths: list[list[str]] = []
         use_spans: list[tuple[int, int]] = []
         for m in _USE_STMT_RE.finditer(code):
             use_spans.append((m.start(), m.end()))
-            use_paths.extend(_expand_use_tree(m.group(1)))
+            raw_paths.extend(_expand_use_tree(m.group(1)))
 
         if use_spans:
             chunks: list[str] = []
@@ -209,13 +224,14 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
         else:
             non_use = code
 
-        inline_paths = [m.group(1).split("::") for m in _INLINE_PATH_RE.finditer(non_use)]
+        for m in _INLINE_PATH_RE.finditer(non_use):
+            if m.group(1):
+                # Explicit `::external_crate::...` path
+                continue
+            raw_paths.append(m.group(2).split("::"))
 
-        for segs, allow_rel in (
-            *[(p, True) for p in use_paths],
-            *[(p, False) for p in inline_paths],
-        ):
-            tgt = _resolve_target_mod(parts, segs, known_mods, allow_child_relative=allow_rel)
+        for segs in raw_paths:
+            tgt = _resolve_target_mod(resolve_parts, segs, known_mods)
             if tgt is None:
                 continue
             dst_top = tgt[0]
@@ -244,3 +260,78 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
         "web_views_to_state_or_handlers": len(web_views_bad),
         "web_views_bad_edges": sorted(f"{a} -> {b}" for a, b in web_views_bad),
     }
+
+
+def evaluate_module_graph(mg: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
+    failures: list[str] = []
+    mg_cap = baseline.get("module_graph")
+    if not isinstance(mg_cap, dict):
+        return failures
+    for key in DAG_CAP_KEYS:
+        cap = mg_cap.get(key)
+        actual = mg.get(key, 0)
+        if cap is not None and actual > cap:
+            extra = ""
+            if key == "web_views_to_state_or_handlers" and mg.get("web_views_bad_edges"):
+                extra = f" ({', '.join(mg['web_views_bad_edges'][:4])})"
+            elif key == "web_scc_count" and mg.get("web_sccs"):
+                extra = f" ({mg['web_sccs'][0][:5]})"
+            failures.append(f"DAG {key}: {actual} > baseline {cap}{extra}")
+    for leaf in mg_cap.get("pure_leaves", []):
+        outs = mg["top_outgoing"].get(leaf, [])
+        if outs:
+            failures.append(f"DAG pure_leaf `{leaf}` gained outgoing deps: {', '.join(outs)}")
+    return failures
+
+
+def update_module_graph_baseline(
+    mg: dict[str, Any],
+    old: dict[str, Any],
+    *,
+    had_existing_baseline: bool,
+    allow_increase: bool,
+) -> tuple[dict[str, Any], list[str]]:
+    blocked: list[str] = []
+    old_mg = old.get("module_graph")
+    has_old_mg = had_existing_baseline and isinstance(old_mg, dict)
+    pure_leaves = (
+        list(old_mg.get("pure_leaves", DEFAULT_PURE_LEAVES))
+        if has_old_mg
+        else list(DEFAULT_PURE_LEAVES)
+    )
+    new_leaves: list[str] = []
+    for leaf in pure_leaves:
+        outs = mg["top_outgoing"].get(leaf, [])
+        if outs:
+            if allow_increase:
+                continue
+            blocked.append(f"module_graph.pure_leaves `{leaf}` gained deps: {', '.join(outs)}")
+            new_leaves.append(leaf)
+        else:
+            new_leaves.append(leaf)
+
+    new_mg: dict[str, Any] = {}
+    for key in DAG_CAP_KEYS:
+        actual = mg.get(key, 0)
+        prev = old_mg.get(key) if has_old_mg else None
+        if prev is not None and actual > prev and not allow_increase:
+            blocked.append(f"module_graph.{key}: {actual} > previous cap {prev}")
+            new_mg[key] = prev
+        else:
+            new_mg[key] = actual
+    new_mg["pure_leaves"] = new_leaves
+    return new_mg, blocked
+
+
+def print_module_graph_report(mg: dict[str, Any], baseline: dict[str, Any]) -> None:
+    mg_cap = baseline.get("module_graph", {})
+    print("\nModule DAG & SCC health:")
+    for key in DAG_CAP_KEYS:
+        actual = mg.get(key, 0)
+        cap = mg_cap.get(key)
+        cap_s = str(cap) if cap is not None else "-"
+        mark = "OK" if (cap is None or actual <= cap) else "FAIL"
+        print(f"  [{mark:4s}] {key:32s} {actual:3d} / {cap_s}")
+    leaves = mg_cap.get("pure_leaves", DEFAULT_PURE_LEAVES)
+    leaf_status = [f"{lf}({len(mg['top_outgoing'].get(lf, []))})" for lf in leaves]
+    print(f"  Pure leaves (outgoing deps): {', '.join(leaf_status)}")

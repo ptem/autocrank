@@ -14,11 +14,11 @@ _ITEM_PREFIX_RE = re.compile(
     r"\s*(?:pub(?:\([^)]*\))?\s+)?"
     r"(?:(?:default|unsafe|async|const)\s+)*"
     r"(?:extern\s+(?:\"[^\"]*\"\s+)?)?"
-    r"(fn|struct|enum|union|trait|impl|mod|use|static|type|const)\b"
+    r"(fn|struct|enum|union|trait|impl|mod|use|static|type|const|if)\b"
 )
+_INNER_CFG_TEST_RE = re.compile(r"#!\[\s*cfg\(\s*test\s*\)\s*\]")
+_SEMI_ONLY_ITEMS = frozenset({"const", "static", "type", "use"})
 
-# Fast regex-anchored matcher for Rust comments, strings, raw/byte/c strings, and char literals.
-# Block comments (`/*`) delegate to a nesting helper; raw strings match closing `"` + hashes.
 _LEX_PATTERN = (
     r"//[^\n]*"
     r"|/\*"
@@ -27,7 +27,7 @@ _LEX_PATTERN = (
     r"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
 )
 _LEX_RE = re.compile(_LEX_PATTERN, re.DOTALL)
-_CFG_OR_LEX_RE = re.compile(r"#\[\s*cfg\(\s*test\s*\)\s*\]|" + _LEX_PATTERN, re.DOTALL)
+_CFG_OR_LEX_RE = re.compile(r"#!?\s*\[\s*cfg\(\s*test\s*\)\s*\]|" + _LEX_PATTERN, re.DOTALL)
 _BRACE_OR_LEX_RE = re.compile(r"[{}]|" + _LEX_PATTERN, re.DOTALL)
 
 
@@ -130,12 +130,99 @@ def _skip_rust_attributes(src: str, idx: int) -> int:
     return i
 
 
+def _rewind_preceding_attrs(src: str, attr_start: int, floor: int) -> int:
+    """Walk backward over immediately preceding outer `#[...]` attributes on the same item."""
+    pos = attr_start
+    while pos > floor:
+        k = pos
+        while k > floor and src[k - 1].isspace():
+            k -= 1
+        if k <= floor or src[k - 1] != "]":
+            break
+        depth = 1
+        j = k - 2
+        while j >= floor and depth > 0:
+            if src[j] == "]":
+                depth += 1
+            elif src[j] == "[":
+                depth -= 1
+            j -= 1
+        # Expect `#[` right before the matched `[` (not `#![`)
+        if depth == 0 and j >= floor and src[j] == "#" and (j == floor or src[j - 1] != "!"):
+            pos = j
+        else:
+            break
+    return pos
+
+
+def _consume_else_chain(src: str, pos: int) -> int:
+    """Consume any `else { ... }` / `else if ... { ... }` trailing a `#[cfg(test)] if`."""
+    n = len(src)
+    cur = pos
+    while True:
+        k = cur
+        while k < n and src[k].isspace():
+            k += 1
+        if not re.match(r"else\b", src[k:]):
+            return cur
+        k += 4
+        paren = 0
+        bracket = 0
+        while k < n:
+            sk = skip_rust_string_or_comment(src, k)
+            if sk is not None:
+                k = sk
+                continue
+            ch = src[k]
+            if ch == "(":
+                paren += 1
+            elif ch == ")" and paren > 0:
+                paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]" and bracket > 0:
+                bracket -= 1
+            elif ch == "{" and paren == 0 and bracket == 0:
+                cur = find_matching_brace(src, k)
+                break
+            k += 1
+        else:
+            return n
+
+
 def _find_cfg_test_item_end(src: str, start: int) -> int:
     """Find the end offset of a non-`mod` `#[cfg(test)]`-gated Rust item or struct field."""
     n = len(src)
     item_m = _ITEM_PREFIX_RE.match(src, start)
     item_kw = item_m.group(1) if item_m else None
     is_field_or_variant = item_kw is None
+
+    # `const`, `static`, `type`, `use` always terminate at top-level `;` (skipping any `{...}`).
+    if item_kw in _SEMI_ONLY_ITEMS:
+        end = start
+        paren = 0
+        bracket = 0
+        while end < n:
+            sk = skip_rust_string_or_comment(src, end)
+            if sk is not None:
+                end = sk
+                continue
+            ch = src[end]
+            if ch == "(":
+                paren += 1
+            elif ch == ")" and paren > 0:
+                paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]" and bracket > 0:
+                bracket -= 1
+            elif ch == "{":
+                end = find_matching_brace(src, end)
+                continue
+            elif ch == ";" and paren == 0 and bracket == 0:
+                return end + 1
+            end += 1
+        return n
 
     end = start
     paren = 0
@@ -146,7 +233,8 @@ def _find_cfg_test_item_end(src: str, start: int) -> int:
         if sk is not None:
             end = sk
             continue
-        if src[end : end + 2] == "->":
+        two = src[end : end + 2]
+        if two in ("->", "=>", "<=", ">=", "<<", ">>"):
             end += 2
             continue
         ch = src[end]
@@ -163,24 +251,27 @@ def _find_cfg_test_item_end(src: str, start: int) -> int:
         elif ch == ">" and angle > 0:
             angle -= 1
         elif ch == "{" and paren == 0 and bracket == 0:
+            if angle > 0 and item_kw != "if":
+                # Const-generic brace expression inside `<...>` (e.g. `Arr<{ 1 + 1 }>`).
+                end = find_matching_brace(src, end)
+                continue
             end = find_matching_brace(src, end)
-            k = end
-            while k < n and src[k].isspace():
-                k += 1
-            if item_kw == "use" and k < n and src[k] == ";":
-                end = k + 1
-            elif is_field_or_variant and k < n and src[k] == ",":
-                end = k + 1
-            break
+            if item_kw == "if":
+                end = _consume_else_chain(src, end)
+            elif is_field_or_variant:
+                k = end
+                while k < n and src[k].isspace():
+                    k += 1
+                if k < n and src[k] == ",":
+                    end = k + 1
+            return end
         elif ch == ";" and paren == 0 and bracket == 0 and angle == 0:
-            end += 1
-            break
+            return end + 1
         elif is_field_or_variant and paren == 0 and bracket == 0 and angle == 0:
             if ch == ",":
-                end += 1
-                break
+                return end + 1
             if ch == "}":
-                break
+                return end
         end += 1
     return end
 
@@ -197,30 +288,37 @@ def strip_rust_tests_with_spans(src: str) -> tuple[str, list[tuple[int, int]]]:
             out.append(src[pos:])
             break
         start = m.start()
-        if start > pos:
-            out.append(src[pos:start])
         tok = m.group(0)
         if tok.startswith("#"):
+            if _INNER_CFG_TEST_RE.match(tok):
+                # Crate/file-level `#![cfg(test)]` marks the entire file as test-only.
+                return "\n" * src.count("\n"), [(0, n)]
+            attr_start = _rewind_preceding_attrs(src, start, pos)
+            if attr_start > pos:
+                out.append(src[pos:attr_start])
             j = _skip_rust_attributes(src, m.end())
             mod_m = _MOD_HEADER_RE.match(src, j)
             if mod_m:
                 end = find_matching_brace(src, mod_m.end() - 1)
             else:
                 end = _find_cfg_test_item_end(src, j)
-            spans.append((start, end))
-            out.append("\n" * src[start:end].count("\n"))
-            pos = end
-        elif tok == "/*":
-            end = _advance_block_comment(src, start)
-            out.append(src[start:end])
-            pos = end
-        elif m.group(1) is not None:
-            end = _advance_raw_string(src, m.end(), m.group(1))
-            out.append(src[start:end])
+            spans.append((attr_start, end))
+            out.append("\n" * src[attr_start:end].count("\n"))
             pos = end
         else:
-            out.append(tok)
-            pos = m.end()
+            if start > pos:
+                out.append(src[pos:start])
+            if tok == "/*":
+                end = _advance_block_comment(src, start)
+                out.append(src[start:end])
+                pos = end
+            elif m.group(1) is not None:
+                end = _advance_raw_string(src, m.end(), m.group(1))
+                out.append(src[start:end])
+                pos = end
+            else:
+                out.append(tok)
+                pos = m.end()
     return "".join(out), spans
 
 

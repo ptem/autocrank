@@ -10,23 +10,31 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from qa.rust_dag import analyze_module_graph
+from qa.rust_dag import (
+    analyze_module_graph,
+    evaluate_module_graph,
+    print_module_graph_report,
+    update_module_graph_baseline,
+)
 
 DEFAULT_FUNCTION_CEILINGS: dict[str, int] = {
     "max_cognitive": 80,
     "max_nesting": 6,
 }
 
-DEFAULT_PURE_LEAVES: list[str] = ["git", "identifiers", "subprocess"]
-
+# Keep comparison/compound operators, blanked string/char literals, and numbers intact so
+# `x == "" || y` is never confused with `x = || y`.
 _TOKEN_RE = re.compile(
-    r"=>|->|&&|\|\||::"
+    r"=>|->|&&|\|\||::|==|!=|<=|>=|<<|>>|\+=|-=|\*=|/=|%=|&=|\|=|\^="
+    r"|\"\"|''"
     r"|'[A-Za-z_][A-Za-z0-9_]*"
+    r"|[0-9][0-9A-Za-z_.]*"
     r"|[A-Za-z_][A-Za-z0-9_]*"
-    r"|[{}()\[\]<>;,=|]"
+    r"|[{}()\[\]<>;,=|:!+]"
 )
 
-_CLOSURE_PREV = frozenset({"=", "(", ",", "{", "=>", "return", "move", ""})
+_CLOSURE_PREV = frozenset({"=", "(", "[", ",", "{", "=>", "return", "move", ""})
+_IMPL_ITEM_PREV = frozenset({"", ";", "}", "{", "]", "unsafe", "default"})
 
 
 def _clean_impl_header(tokens: list[str]) -> str:
@@ -70,16 +78,15 @@ def _find_matching_token(tokens: list[str], open_idx: int, open_tok: str, close_
     return i - 1
 
 
-def _find_fn_body_open(tokens: list[str], fn_idx: int) -> int | None:
-    """Given index of `fn` keyword, return index of body `{` or None for bodyless decls."""
-    n = len(tokens)
+def _find_fn_body_or_semi(tokens: list[str], fn_idx: int, limit: int) -> tuple[str | None, int]:
+    """Return `('{', idx)` for fn body, `(';', idx)` for bodyless decl, or `(None, fn_idx)`."""
     i = fn_idx + 1
-    if i >= n or not re.match(r"^[A-Za-z_]", tokens[i]):
-        return None
+    if i >= limit or not re.match(r"^[A-Za-z_]", tokens[i]):
+        return None, fn_idx
     i += 1
     paren = 0
     bracket = 0
-    while i < n:
+    while i < limit:
         t = tokens[i]
         if t == "(":
             paren += 1
@@ -90,10 +97,64 @@ def _find_fn_body_open(tokens: list[str], fn_idx: int) -> int | None:
         elif t == "]" and bracket > 0:
             bracket -= 1
         elif t == "{" and paren == 0 and bracket == 0:
-            return i
+            return "{", i
         elif t == ";" and paren == 0 and bracket == 0:
-            return None
+            return ";", i
         i += 1
+    return None, fn_idx
+
+
+def _find_item_block_open(tokens: list[str], kw_idx: int, limit: int) -> int | None:
+    """Find `{` opening an `impl`/`trait` item without crossing `;` or `}`."""
+    j = kw_idx + 1
+    paren = 0
+    bracket = 0
+    while j < limit:
+        t = tokens[j]
+        if t == "(":
+            paren += 1
+        elif t == ")" and paren > 0:
+            paren -= 1
+        elif t == "[":
+            bracket += 1
+        elif t == "]" and bracket > 0:
+            bracket -= 1
+        elif paren == 0 and bracket == 0:
+            if t == "{":
+                return j
+            if t in (";", "}"):
+                return None
+        j += 1
+    return None
+
+
+def _closure_block_open(tokens: list[str], after_bar: int, limit: int) -> int | None:
+    """Return index of `{` opening a closure body (skipping `-> Result<A, B>`), or None."""
+    k = after_bar
+    if k >= limit or tokens[k] != "->":
+        return k if (k < limit and tokens[k] == "{") else None
+    k += 1
+    angle = paren = bracket = 0
+    while k < limit:
+        t = tokens[k]
+        if t == "<":
+            angle += 1
+        elif t == ">" and angle > 0:
+            angle -= 1
+        elif t == "(":
+            paren += 1
+        elif t == ")" and paren > 0:
+            paren -= 1
+        elif t == "[":
+            bracket += 1
+        elif t == "]" and bracket > 0:
+            bracket -= 1
+        elif angle == 0 and paren == 0 and bracket == 0:
+            if t == "{":
+                return k
+            if t in (";", ",", ")"):
+                return None
+        k += 1
     return None
 
 
@@ -105,59 +166,90 @@ def _score_fn_body(
     outer_qual: str,
     results: list[tuple[str, int, int]],
 ) -> tuple[int, int]:
-    """Score one function body; nested `fn`/`impl` blocks are scored independently."""
+    """Score one function body; nested `fn`/`impl`/`trait` items are scored independently."""
     cog = 0
     depth = 0
     max_nest = 0
     brace_stack: list[bool] = []
     paren_depth = 0
-    pending_ctrl: str | None = None
-    pending_pat_let = False
+    bracket_depth = 0
+    # Stack of `(kind, ctrl_paren, ctrl_bracket, ctrl_brace)` so nested scopes stay isolated.
+    pending_ctrls: list[tuple[str, int, int, int]] = []
+    # Pattern guard `(end_tok, pat_paren, pat_bracket, pat_brace)` for `if let`/`while let` (`=`) & `for` (`in`).
+    pat_guard: tuple[str, int, int, int] | None = None
     last_bool_op: str | None = None
     prev_tok = "{"
+
+    def drop_stale_ctrls(p: int, b: int) -> None:
+        while pending_ctrls and (pending_ctrls[-1][1] > p or pending_ctrls[-1][2] > b):
+            pending_ctrls.pop()
+
+    def top_ctrl_matches() -> bool:
+        return bool(
+            pending_ctrls
+            and pending_ctrls[-1][1] == paren_depth
+            and pending_ctrls[-1][2] == bracket_depth
+            and pending_ctrls[-1][3] == len(brace_stack)
+        )
 
     i = open_brace + 1
     while i < close_brace:
         tok = tokens[i]
 
-        if tok == "impl" and paren_depth == 0:
-            j = i + 1
-            while j < close_brace and tokens[j] != "{":
-                j += 1
-            if j < close_brace:
-                end_b = _find_matching_token(tokens, j, "{", "}")
-                hdr = _clean_impl_header(tokens[i + 1 : j])
+        if tok in ("impl", "trait") and prev_tok in _IMPL_ITEM_PREV:
+            body_open = _find_item_block_open(tokens, i, close_brace)
+            if body_open is not None:
+                end_b = _find_matching_token(tokens, body_open, "{", "}")
+                hdr = (
+                    _clean_impl_header(tokens[i + 1 : body_open])
+                    if tok == "impl"
+                    else (tokens[i + 1] if i + 1 < body_open else "")
+                )
                 sub_qual = f"{outer_qual}::{hdr}" if outer_qual and hdr else (hdr or outer_qual)
-                _scan_item_range(tokens, j + 1, end_b, rel, sub_qual, results)
+                _scan_item_range(tokens, body_open + 1, end_b, rel, sub_qual, results)
                 i = end_b + 1
                 prev_tok = "}"
                 continue
 
-        if tok == "fn" and paren_depth == 0 and i + 1 < close_brace and re.match(r"^[A-Za-z_]", tokens[i + 1]):
-            body_open = _find_fn_body_open(tokens, i)
-            if body_open is not None and body_open < close_brace:
-                body_close = _find_matching_token(tokens, body_open, "{", "}")
+        if tok == "fn" and i + 1 < close_brace and re.match(r"^[A-Za-z_]", tokens[i + 1]):
+            kind, pos_tok = _find_fn_body_or_semi(tokens, i, close_brace)
+            if kind == "{":
+                body_close = _find_matching_token(tokens, pos_tok, "{", "}")
                 inner_name = tokens[i + 1]
                 inner_qual = f"{outer_qual}::{inner_name}" if outer_qual else inner_name
-                icog, inest = _score_fn_body(tokens, body_open, body_close, rel, inner_qual, results)
+                icog, inest = _score_fn_body(tokens, pos_tok, body_close, rel, inner_qual, results)
                 results.append((inner_qual, icog, inest))
                 i = body_close + 1
                 prev_tok = "}"
+                continue
+            if kind == ";":
+                i = pos_tok + 1
+                prev_tok = ";"
                 continue
 
         if tok == "(":
             paren_depth += 1
         elif tok == ")" and paren_depth > 0:
             paren_depth -= 1
+            drop_stale_ctrls(paren_depth, bracket_depth)
+            if pat_guard and pat_guard[1] > paren_depth:
+                pat_guard = None
+        elif tok == "[":
+            bracket_depth += 1
+        elif tok == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+            drop_stale_ctrls(paren_depth, bracket_depth)
+            if pat_guard and pat_guard[2] > bracket_depth:
+                pat_guard = None
         elif tok == "{":
-            if pending_pat_let:
+            if pat_guard is not None:
                 brace_stack.append(False)
-            elif pending_ctrl is not None and paren_depth == 0:
+            elif top_ctrl_matches():
+                pending_ctrls.pop()
                 brace_stack.append(True)
                 depth += 1
                 if depth > max_nest:
                     max_nest = depth
-                pending_ctrl = None
                 last_bool_op = None
             else:
                 brace_stack.append(False)
@@ -165,69 +257,80 @@ def _score_fn_body(
             if brace_stack and brace_stack.pop():
                 depth -= 1
             last_bool_op = None
-        elif tok == "=":
-            if pending_pat_let:
-                pending_pat_let = False
+        elif (
+            pat_guard is not None
+            and tok == pat_guard[0]
+            and paren_depth == pat_guard[1]
+            and bracket_depth == pat_guard[2]
+            and len(brace_stack) == pat_guard[3]
+        ):
+            pat_guard = None
         elif tok == "=>":
-            pending_ctrl = None
-            pending_pat_let = False
+            if top_ctrl_matches():
+                pending_ctrls.pop()
+            pat_guard = None
             last_bool_op = None
         elif tok in (";", ","):
             last_bool_op = None
+            if top_ctrl_matches() and (tok == ";" or pat_guard is None):
+                pending_ctrls.pop()
             if tok == ";":
-                pending_ctrl = None
-                pending_pat_let = False
+                pat_guard = None
         elif tok in ("&&", "||"):
             if tok == "||" and prev_tok in _CLOSURE_PREV:
-                k = i + 1
-                if k < close_brace and tokens[k] == "->":
-                    while k < close_brace and tokens[k] not in ("{", ";", ","):
-                        k += 1
-                if k < close_brace and tokens[k] == "{" and paren_depth == 0:
-                    pending_ctrl = "closure"
+                c_open = _closure_block_open(tokens, i + 1, close_brace)
+                if c_open is not None:
+                    pending_ctrls.append(("closure", paren_depth, bracket_depth, len(brace_stack)))
+                    i = c_open - 1
             else:
                 if last_bool_op != tok:
                     cog += 1
                     last_bool_op = tok
                 if tok == "&&" and i + 1 < close_brace and tokens[i + 1] == "let":
-                    pending_pat_let = True
+                    pat_guard = ("=", paren_depth, bracket_depth, len(brace_stack))
         elif tok == "if":
             if prev_tok == "else":
                 cog += 1
-                pending_ctrl = "else_if"
+                pending_ctrls.append(("else_if", paren_depth, bracket_depth, len(brace_stack)))
             else:
                 cog += 1 + depth
-                pending_ctrl = "if"
+                pending_ctrls.append(("if", paren_depth, bracket_depth, len(brace_stack)))
             if i + 1 < close_brace and tokens[i + 1] == "let":
-                pending_pat_let = True
+                pat_guard = ("=", paren_depth, bracket_depth, len(brace_stack))
             last_bool_op = None
         elif tok == "else":
             nxt = tokens[i + 1] if i + 1 < close_brace else ""
             if nxt != "if":
                 cog += 1 if prev_tok == "}" else (1 + depth)
-                pending_ctrl = "else"
+                pending_ctrls.append(("else", paren_depth, bracket_depth, len(brace_stack)))
                 last_bool_op = None
         elif tok in ("while", "for", "loop", "match"):
             cog += 1 + depth
-            pending_ctrl = tok
+            pending_ctrls.append((tok, paren_depth, bracket_depth, len(brace_stack)))
             if tok == "while" and i + 1 < close_brace and tokens[i + 1] == "let":
-                pending_pat_let = True
+                pat_guard = ("=", paren_depth, bracket_depth, len(brace_stack))
+            elif tok == "for":
+                pat_guard = ("in", paren_depth, bracket_depth, len(brace_stack))
             last_bool_op = None
+        elif tok == "async":
+            nxt = tokens[i + 1] if i + 1 < close_brace else ""
+            nxt2 = tokens[i + 2] if i + 2 < close_brace else ""
+            if nxt == "{" or (nxt == "move" and nxt2 == "{"):
+                pending_ctrls.append(("async_block", paren_depth, bracket_depth, len(brace_stack)))
         elif tok in ("break", "continue"):
             if i + 1 < close_brace and tokens[i + 1].startswith("'"):
                 cog += 1
-        elif tok == "|" and paren_depth == 0 and prev_tok in _CLOSURE_PREV:
+        elif tok == "|" and prev_tok in _CLOSURE_PREV:
             end_bar = i + 1
             while end_bar < close_brace and tokens[end_bar] not in ("|", ";", "{", "}"):
                 end_bar += 1
             if end_bar < close_brace and tokens[end_bar] == "|":
-                k = end_bar + 1
-                if k < close_brace and tokens[k] == "->":
-                    while k < close_brace and tokens[k] not in ("{", ";", ","):
-                        k += 1
-                if k < close_brace and tokens[k] == "{":
-                    pending_ctrl = "closure"
-                i = end_bar
+                c_open = _closure_block_open(tokens, end_bar + 1, close_brace)
+                if c_open is not None:
+                    pending_ctrls.append(("closure", paren_depth, bracket_depth, len(brace_stack)))
+                    i = c_open - 1
+                else:
+                    i = end_bar
 
         prev_tok = tok
         i += 1
@@ -244,40 +347,45 @@ def _scan_item_range(
     results: list[tuple[str, int, int]],
 ) -> None:
     i = start
+    prev_tok = ""
     while i < end:
         tok = tokens[i]
-        if tok == "impl":
-            j = i + 1
-            while j < end and tokens[j] != "{":
-                j += 1
-            if j < end:
-                close_b = _find_matching_token(tokens, j, "{", "}")
-                hdr = _clean_impl_header(tokens[i + 1 : j])
+        if tok == "impl" and prev_tok in _IMPL_ITEM_PREV:
+            body_open = _find_item_block_open(tokens, i, end)
+            if body_open is not None:
+                close_b = _find_matching_token(tokens, body_open, "{", "}")
+                hdr = _clean_impl_header(tokens[i + 1 : body_open])
                 sub = f"{prefix}::{hdr}" if prefix and hdr else (hdr or prefix)
-                _scan_item_range(tokens, j + 1, close_b, rel, sub, results)
+                _scan_item_range(tokens, body_open + 1, close_b, rel, sub, results)
                 i = close_b + 1
+                prev_tok = "}"
                 continue
-        elif tok == "trait":
-            j = i + 1
-            name = tokens[j] if j < end and re.match(r"^[A-Za-z_]", tokens[j]) else ""
-            while j < end and tokens[j] != "{":
-                j += 1
-            if j < end:
-                close_b = _find_matching_token(tokens, j, "{", "}")
+        elif tok == "trait" and prev_tok in _IMPL_ITEM_PREV:
+            name = tokens[i + 1] if i + 1 < end and re.match(r"^[A-Za-z_]", tokens[i + 1]) else ""
+            body_open = _find_item_block_open(tokens, i, end)
+            if body_open is not None:
+                close_b = _find_matching_token(tokens, body_open, "{", "}")
                 sub = f"{prefix}::{name}" if prefix and name else (name or prefix)
-                _scan_item_range(tokens, j + 1, close_b, rel, sub, results)
+                _scan_item_range(tokens, body_open + 1, close_b, rel, sub, results)
                 i = close_b + 1
+                prev_tok = "}"
                 continue
         elif tok == "fn" and i + 1 < end and re.match(r"^[A-Za-z_]", tokens[i + 1]):
-            body_open = _find_fn_body_open(tokens, i)
-            if body_open is not None and body_open < end:
-                body_close = _find_matching_token(tokens, body_open, "{", "}")
+            kind, pos_tok = _find_fn_body_or_semi(tokens, i, end)
+            if kind == "{":
+                body_close = _find_matching_token(tokens, pos_tok, "{", "}")
                 name = tokens[i + 1]
                 qual = f"{prefix}::{name}" if prefix else name
-                cog, nest = _score_fn_body(tokens, body_open, body_close, rel, qual, results)
+                cog, nest = _score_fn_body(tokens, pos_tok, body_close, rel, qual, results)
                 results.append((qual, cog, nest))
                 i = body_close + 1
+                prev_tok = "}"
                 continue
+            if kind == ";":
+                i = pos_tok + 1
+                prev_tok = ";"
+                continue
+        prev_tok = tok
         i += 1
 
 
@@ -308,29 +416,7 @@ def evaluate_rust_metrics(
     rust_metrics: dict[str, Any],
     baseline: dict[str, Any],
 ) -> list[str]:
-    failures: list[str] = []
-    mg = rust_metrics["module_graph"]
-    mg_cap = baseline.get("module_graph")
-    if isinstance(mg_cap, dict):
-        for key in (
-            "top_max_scc_size",
-            "top_scc_count",
-            "web_scc_count",
-            "web_views_to_state_or_handlers",
-        ):
-            cap = mg_cap.get(key)
-            actual = mg.get(key, 0)
-            if cap is not None and actual > cap:
-                extra = ""
-                if key == "web_views_to_state_or_handlers" and mg.get("web_views_bad_edges"):
-                    extra = f" ({', '.join(mg['web_views_bad_edges'][:4])})"
-                elif key == "web_scc_count" and mg.get("web_sccs"):
-                    extra = f" ({mg['web_sccs'][0][:5]})"
-                failures.append(f"DAG {key}: {actual} > baseline {cap}{extra}")
-        for leaf in mg_cap.get("pure_leaves", []):
-            outs = mg["top_outgoing"].get(leaf, [])
-            if outs:
-                failures.append(f"DAG pure_leaf `{leaf}` gained outgoing deps: {', '.join(outs)}")
+    failures = evaluate_module_graph(rust_metrics["module_graph"], baseline)
 
     fn_ceilings = baseline.get("function_ceilings")
     if isinstance(fn_ceilings, dict):
@@ -367,38 +453,12 @@ def update_rust_baseline(
     had_existing_baseline: bool,
     allow_increase: bool,
 ) -> tuple[dict[str, Any], list[str]]:
-    blocked: list[str] = []
-    mg = rust_metrics["module_graph"]
-    old_mg = old.get("module_graph")
-    has_old_mg = had_existing_baseline and isinstance(old_mg, dict)
-
-    pure_leaves = list(old_mg.get("pure_leaves", DEFAULT_PURE_LEAVES)) if has_old_mg else list(DEFAULT_PURE_LEAVES)
-    new_leaves: list[str] = []
-    for leaf in pure_leaves:
-        outs = mg["top_outgoing"].get(leaf, [])
-        if outs:
-            if allow_increase:
-                continue
-            blocked.append(f"module_graph.pure_leaves `{leaf}` gained deps: {', '.join(outs)}")
-            new_leaves.append(leaf)
-        else:
-            new_leaves.append(leaf)
-
-    new_mg: dict[str, Any] = {}
-    for key in (
-        "top_max_scc_size",
-        "top_scc_count",
-        "web_scc_count",
-        "web_views_to_state_or_handlers",
-    ):
-        actual = mg.get(key, 0)
-        prev = old_mg.get(key) if has_old_mg else None
-        if prev is not None and actual > prev and not allow_increase:
-            blocked.append(f"module_graph.{key}: {actual} > previous cap {prev}")
-            new_mg[key] = prev
-        else:
-            new_mg[key] = actual
-    new_mg["pure_leaves"] = new_leaves
+    new_mg, blocked = update_module_graph_baseline(
+        rust_metrics["module_graph"],
+        old,
+        had_existing_baseline=had_existing_baseline,
+        allow_increase=allow_increase,
+    )
 
     old_fc = old.get("function_ceilings")
     has_old_fc = had_existing_baseline and isinstance(old_fc, dict)
@@ -426,35 +486,16 @@ def update_rust_baseline(
             else:
                 new_gf_nest[key] = nest
 
-    return (
-        {
-            "module_graph": new_mg,
-            "function_ceilings": fn_ceilings,
-            "grandfathered_cognitive": new_gf_cog,
-            "grandfathered_nesting": new_gf_nest,
-        },
-        blocked,
-    )
+    return {
+        "module_graph": new_mg,
+        "function_ceilings": fn_ceilings,
+        "grandfathered_cognitive": new_gf_cog,
+        "grandfathered_nesting": new_gf_nest,
+    }, blocked
 
 
 def print_rust_report(rust_metrics: dict[str, Any], baseline: dict[str, Any]) -> None:
-    mg = rust_metrics["module_graph"]
-    mg_cap = baseline.get("module_graph", {})
-    print("\nModule DAG & SCC health:")
-    for key in (
-        "top_max_scc_size",
-        "top_scc_count",
-        "web_scc_count",
-        "web_views_to_state_or_handlers",
-    ):
-        actual = mg.get(key, 0)
-        cap = mg_cap.get(key)
-        cap_s = str(cap) if cap is not None else "-"
-        mark = "OK" if (cap is None or actual <= cap) else "FAIL"
-        print(f"  [{mark:4s}] {key:32s} {actual:3d} / {cap_s}")
-    leaves = mg_cap.get("pure_leaves", DEFAULT_PURE_LEAVES)
-    leaf_status = [f"{lf}({len(mg['top_outgoing'].get(lf, []))})" for lf in leaves]
-    print(f"  Pure leaves (outgoing deps): {', '.join(leaf_status)}")
+    print_module_graph_report(rust_metrics["module_graph"], baseline)
 
     fns: dict[str, tuple[int, int]] = rust_metrics["functions"]
     fc = baseline.get("function_ceilings", DEFAULT_FUNCTION_CEILINGS)
