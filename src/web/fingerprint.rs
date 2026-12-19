@@ -23,7 +23,14 @@ fn hash_file_metadata(md: &fs::Metadata, hasher: &mut DefaultHasher) {
     }
 }
 
-fn hash_dir_metadata(dir: &Path, depth: usize, lean_only: bool, hasher: &mut DefaultHasher) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirFilter {
+    All,
+    LeanOnly,
+    TexOnly,
+}
+
+fn hash_dir_metadata(dir: &Path, depth: usize, filter: DirFilter, hasher: &mut DefaultHasher) {
     if depth > MAX_FINGERPRINT_DEPTH {
         return;
     }
@@ -61,22 +68,32 @@ fn hash_dir_metadata(dir: &Path, depth: usize, lean_only: bool, hasher: &mut Def
         if let Ok(md) = fs::symlink_metadata(&p) {
             let ft = md.file_type();
             if ft.is_dir() {
-                if !lean_only {
+                if filter == DirFilter::All {
                     name.hash(hasher);
                 }
-                hash_dir_metadata(&p, depth + 1, lean_only, hasher);
-            } else if !lean_only
-                || p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
-                || matches!(name, "lakefile.toml" | "lakefile.lean")
-            {
-                if lean_only {
-                    p.hash(hasher);
-                } else {
-                    name.hash(hasher);
+                hash_dir_metadata(&p, depth + 1, filter, hasher);
+            } else {
+                let keep = match filter {
+                    DirFilter::All => true,
+                    DirFilter::LeanOnly => {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+                            || matches!(name, "lakefile.toml" | "lakefile.lean")
+                    }
+                    DirFilter::TexOnly => p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("tex")),
+                };
+                if keep {
+                    if filter == DirFilter::All {
+                        name.hash(hasher);
+                    } else {
+                        p.hash(hasher);
+                    }
+                    hash_file_metadata(&md, hasher);
                 }
-                hash_file_metadata(&md, hasher);
             }
         }
     }
@@ -101,6 +118,12 @@ pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
             hash_file_metadata(&md, &mut hasher);
         }
     }
+    if let Some(user_drv) = crate::drivers::user_drivers_path()
+        && let Ok(md) = fs::symlink_metadata(&user_drv)
+    {
+        "user-drivers:".hash(&mut hasher);
+        hash_file_metadata(&md, &mut hasher);
+    }
     for sub in [
         "threads",
         "formal",
@@ -110,15 +133,21 @@ pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
         ".evidence",
         ".ledger/runs",
     ] {
-        hash_dir_metadata(&root.join(sub), 0, false, &mut hasher);
+        hash_dir_metadata(&root.join(sub), 0, DirFilter::All, &mut hasher);
     }
+    hash_dir_metadata(
+        &root.join("library/tex"),
+        0,
+        DirFilter::TexOnly,
+        &mut hasher,
+    );
     // Track custom Lean source roots configured in root, `formal/`, or thread `lakefile.*`
     // (including local `[[require]]` packages and default-root Lean libraries).
     let (scan_root_lean, extra_lean_dirs) = crate::lean::extra_lean_fingerprint_roots(root);
     for dir in &extra_lean_dirs {
         "lean-root:".hash(&mut hasher);
         dir.hash(&mut hasher);
-        hash_dir_metadata(dir, 0, false, &mut hasher);
+        hash_dir_metadata(dir, 0, DirFilter::All, &mut hasher);
     }
     if scan_root_lean && let Ok(entries) = fs::read_dir(root) {
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
@@ -142,7 +171,7 @@ pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
             }
             if let Ok(md) = fs::symlink_metadata(&p) {
                 if md.file_type().is_dir() {
-                    hash_dir_metadata(&p, 1, true, &mut hasher);
+                    hash_dir_metadata(&p, 1, DirFilter::LeanOnly, &mut hasher);
                 } else if p
                     .extension()
                     .and_then(|e| e.to_str())
@@ -155,8 +184,8 @@ pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
             }
         }
     }
-    // Shallow-hash top-level `library/blobs/` entries so terminal `autocrank source fetch`
-    // flips `/api/version` and clears missing-PDF badges automatically.
+    // Hash top-level `library/blobs/` entries plus `.tex` files inside unpacked subdirs
+    // so terminal `autocrank source fetch` or `.tex` edits invalidate cached details.
     let blobs_dir = root.join("library").join("blobs");
     if let Ok(entries) = fs::read_dir(&blobs_dir) {
         let mut blob_paths: Vec<PathBuf> =
@@ -169,6 +198,9 @@ pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
             }
             if let Ok(md) = fs::symlink_metadata(&p) {
                 hash_file_metadata(&md, &mut hasher);
+                if md.file_type().is_dir() {
+                    hash_dir_metadata(&p, 1, DirFilter::TexOnly, &mut hasher);
+                }
             }
         }
     }

@@ -275,10 +275,12 @@
   window.renderWorkbenchMath = function (centerEl, rightEl, railEl, opts) {
     var preserve = !!(opts && opts.preserveScroll);
     if (centerEl) {
+      var cHead = centerEl.querySelector(".center-head");
+      if (cHead) window.renderAutocrankMath(cHead);
+      var deadStrip = centerEl.querySelector(".dead-revisit-strip");
+      if (deadStrip) window.renderAutocrankMath(deadStrip);
       var pvCol = centerEl.querySelector(".ws-preview-col");
       if (pvCol) {
-        var hdr = pvCol.querySelector(".ws-head, .wb-head, .card-head");
-        if (hdr) window.renderAutocrankMath(hdr);
         var blocks = pvCol.querySelectorAll(".prose > *, .ws-sec-head, .ws-meta-strip");
         if (blocks.length > 10) {
           window.renderAutocrankMathLazy(pvCol, blocks, { atTop: !preserve, eagerCount: 10, eagerMargin: 450, rootMargin: "400px 0px" });

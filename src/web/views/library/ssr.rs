@@ -224,6 +224,94 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
 /// Render readable, semantically valid SSR initial content inside `#lib-workspace` (preserving
 /// `<h1>`, scan-flag notes, reverse links, receipt attribution, and transcript preview before JS
 /// hydrates the interactive 3-tab Open-Desk workbench).
+fn truncate_ssr_html_top_level(html: &str, max_bytes: usize) -> &str {
+    if html.len() <= max_bytes {
+        return html;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let b = html.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let mut last_cut = 0;
+    while i < end {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            let Some(rel) = html[i + 4..].find("-->") else {
+                break;
+            };
+            i += 4 + rel + 3;
+            continue;
+        }
+        let Some(rel_gt) = html[i..].find('>') else {
+            break;
+        };
+        let tag_end = i + rel_gt + 1;
+        if tag_end > end {
+            break;
+        }
+        let inner = html[i + 1..i + rel_gt].trim();
+        let is_close = inner.starts_with('/');
+        let self_close = inner.ends_with('/');
+        let name_src = if is_close { &inner[1..] } else { inner };
+        let tag_name = name_src
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_void = matches!(
+            tag_name.as_str(),
+            "area"
+                | "base"
+                | "br"
+                | "col"
+                | "embed"
+                | "hr"
+                | "img"
+                | "input"
+                | "link"
+                | "meta"
+                | "param"
+                | "source"
+                | "track"
+                | "wbr"
+        );
+        if is_close {
+            depth = depth.saturating_sub(1);
+            if depth == 0
+                && matches!(
+                    tag_name.as_str(),
+                    "p" | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "ul"
+                        | "ol"
+                        | "blockquote"
+                        | "pre"
+                        | "table"
+                        | "div"
+                )
+            {
+                last_cut = tag_end;
+            }
+        } else if !self_close && !is_void && !tag_name.is_empty() && !tag_name.starts_with('!') {
+            depth += 1;
+        } else if depth == 0 && tag_name == "hr" {
+            last_cut = tag_end;
+        }
+        i = tag_end;
+    }
+    &html[..last_cut]
+}
+
 fn render_ssr_initial_content(
     ws: &Workspace,
     boot: &LibraryBootPayload,
@@ -265,22 +353,9 @@ fn render_ssr_initial_content(
             .and_then(|d| d.transcript_html.as_deref())
             .map(|html| {
                 // Full transcript_html is already embedded in `autocrank-library-data`; cap the
-                // throwaway SSR fallback so large transcripts do not double HTML size/parse cost.
-                let preview = if html.len() <= 8192 {
-                    html
-                } else {
-                    let mut end = 8192;
-                    while end > 0 && !html.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    let prefix = &html[..end];
-                    let cut = ["</p>", "</h1>", "</h2>", "</h3>", "</h4>", "</ul>", "</ol>", "</blockquote>", "</pre>"]
-                        .iter()
-                        .filter_map(|tag| prefix.rfind(tag).map(|i| i + tag.len()))
-                        .max()
-                        .unwrap_or(0);
-                    if cut > 0 { &html[..cut] } else { "" }
-                };
+                // throwaway SSR fallback at a top-level closing block boundary so large
+                // transcripts neither double HTML parse cost nor emit unclosed containers.
+                let preview = truncate_ssr_html_top_level(html, 8192);
                 format!(
                     r#"<section class="lib-ssr-transcript"><div class="lib-transcript-body prose">{preview}</div></section>"#
                 )
@@ -525,4 +600,19 @@ pub(super) fn render_library_html(
         chrome,
         &body_inner,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_ssr_html_top_level;
+
+    #[test]
+    fn ssr_html_truncation_respects_nesting_and_void_tags() {
+        let html = "<p>Intro<br>line</p><hr><blockquote><p>Inside one</p><p>Inside two that overflows</p></blockquote>";
+        let cut = truncate_ssr_html_top_level(html, 60);
+        assert_eq!(cut, "<p>Intro<br>line</p><hr>");
+
+        let list = "<p>Start</p><ul><li><p>Item 1</p></li><li><p>Item 2 overflow</p></li></ul>";
+        assert_eq!(truncate_ssr_html_top_level(list, 48), "<p>Start</p>");
+    }
 }

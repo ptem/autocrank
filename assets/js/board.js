@@ -639,6 +639,7 @@
         }
       }
       inspTitle.textContent = info.title;
+      if (typeof window.renderAutocrankMath === "function") window.renderAutocrankMath(inspTitle);
       inspTitle.setAttribute("title", info.title);
       inspRef.textContent = (info.kind === "card" || info.kind === "dead_end") ? (info.thread + "/" + info.slug + " \u00b7 " + info.hash) : info.slug;
       if (info.kind === "dead_end") {
@@ -745,7 +746,6 @@
       getSwarmApi: function () { return swarmApi; },
       getPinnedId: function () { return pinnedId; },
       setPinnedId: function (id) { pinnedId = id; },
-      getHoveredId: function () { return hoveredId; },
       getFocusId: function () { return pinnedId || hoveredId; },
       getRunningRefs: function () { return runningRefs; },
       getRunningDetails: function () { return runningDetails; },

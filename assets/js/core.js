@@ -39,15 +39,18 @@ function renderAutocrankMath(root, extraMacros) {
   var scopeMacros = isScope ? readScopeMacros(target) : null;
   var macros = scopeMacros ? Object.assign({}, scopeMacros, extraMacros || {}) : (extraMacros ? Object.assign({}, window.AUTOCRANK_MACROS || {}, extraMacros) : (window.AUTOCRANK_MACROS || {}));
   var skippedDetails = [];
-  if (target.tagName !== "DETAILS" && target.querySelectorAll) {
+  if (target.querySelectorAll) {
     target.querySelectorAll("details:not([open])").forEach(function (d) {
-      if (!d.classList.contains("ac-math-skip")) { d.classList.add("ac-math-skip"); skippedDetails.push(d); }
+      if (d === target) return;
+      for (var c = d.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.tagName !== "SUMMARY" && !c.classList.contains("ac-math-skip")) { c.classList.add("ac-math-skip"); skippedDetails.push(c); }
+      }
     });
   }
   try {
     window.renderMathInElement(target, {
       delimiters: txt.indexOf("\\begin{") === -1 ? KATEX_DELIMS_FAST : KATEX_DELIMS_FULL,
-      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? ["ac-math-skip"] : ["ac-math-skip", "katex-macro-scope"]),
+      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? ["ac-math-skip", "katex"] : ["ac-math-skip", "katex", "katex-macro-scope"]),
       macros: macros, throwOnError: false, errorColor: "var(--muted)"
     });
   } catch (_) {}
@@ -486,10 +489,7 @@ document.addEventListener("submit", function (e) {
     return;
   }
   if (form.classList && form.classList.contains("unlink-form") && form.dataset.confirmed !== "1") {
-    ["left", "right"].forEach(function (s) {
-    document.documentElement.removeAttribute("data-boot-hide-" + s);
-  });
-  var dlg = document.getElementById("unlink-dialog");
+    var dlg = document.getElementById("unlink-dialog");
     if (dlg && typeof dlg.showModal === "function") {
       e.preventDefault();
       pendingUnlinkForm = form;

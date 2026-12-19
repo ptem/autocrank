@@ -186,6 +186,10 @@
     }
     var notBody = host.querySelector(".lib-not-body");
     if (notBody) renderMath(notBody);
+    host.querySelectorAll(".lib-paper-title, .lib-rail-paper-title, .lib-outline-item, .lib-center-paper-title").forEach(function (el) {
+      var t = el.textContent || "";
+      if (t.indexOf("$") !== -1 || t.indexOf("\\") !== -1) renderMath(el);
+    });
     var atTop = !preserveScroll;
     var exScroll = host.querySelector("#lib-reader-scroll, #lib-verify-scroll");
     var exRows = host.querySelectorAll(".lib-ex-row");

@@ -142,7 +142,7 @@
       + '<div class="lib-center-top-left">'
       + (st.railCollapsed ? '<button type="button" class="ctrl-xs" data-act="toggle-rail" title="Show queue ([)">&#187; Queue ' + qPapers.length + "</button>" : "")
       + '<strong class="mono">' + esc(curPaper._ref || curPaper.id) + '</strong>'
-      + '<span class="muted truncate">' + esc(curPaper.title || curPaper.citation) + "</span></div>"
+      + '<span class="muted truncate lib-center-paper-title">' + esc(curPaper.title || curPaper.citation) + "</span></div>"
       + '<div class="lib-center-top-right">'
       + '<button type="button" class="lib-txt-link" data-open-reader="' + esc(curPaper.id) + '" data-slug="' + esc(curEx ? curEx.slug : "") + '" data-pg="' + (st.verifyViewPage || (curEx && curEx.page_start) || "") + '">Excerpts</button>'
       + "</div></div>"

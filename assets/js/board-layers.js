@@ -298,6 +298,10 @@ window.__autocrankBoardLayers = function (ctx) {
         var stackLink = stackEl.querySelector("a.cb-open-link");
         if (stackLink) stackLink.setAttribute("href", stackHref);
         nodesWrap.appendChild(stackEl);
+        if (typeof window.renderAutocrankMath === "function") {
+          var stTitle = stackEl.querySelector(".cb-card-title");
+          if (stTitle) window.renderAutocrankMath(stTitle);
+        }
         ctx.bindNodeInteractions(stackEl);
 
         // Deduplicated stack edges
@@ -712,15 +716,19 @@ window.__autocrankBoardLayers = function (ctx) {
     renderDeadEnds();
   }
 
+  if (typeof window.renderAutocrankMath === "function") {
+    stage.querySelectorAll(".cb-node .cb-card-title").forEach(function (el) {
+      var t = el.textContent || "";
+      if (t.indexOf("$") !== -1 || t.indexOf("\\") !== -1) window.renderAutocrankMath(el);
+    });
+  }
   if (hasAnyMultiSource) {
     layoutSourceStacks();
   }
 
   return {
     SRC_ITEM_H: SRC_ITEM_H,
-    hasAnyMultiSource: hasAnyMultiSource,
     getCones: getCones,
-    layoutSourceStacks: layoutSourceStacks,
     updateScrollGroupEdges: updateScrollGroupEdges,
     getActiveStackForChild: function (id) { return activeStackForChild[id] || null; },
     getScrollGroupMeta: function (sid) { return scrollGroupMeta[sid] || null; },

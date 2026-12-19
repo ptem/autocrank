@@ -634,6 +634,7 @@
           var sc2 = L.byId("lib-source-col");
           if (sc2 && curP2) {
             sc2.innerHTML = L.renderSourceDocumentPane(curP2, pg, { isVerify: true, verifyEx: curE2 });
+            L.renderPaneMathLazy(sc2, false);
             L.mountVerifyWitness();
           }
           document.querySelectorAll("details.lib-tex-compare[data-substantive]").forEach(function (d) { d.open = false; });
