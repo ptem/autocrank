@@ -8,7 +8,7 @@ pub use snapshot::{
 };
 
 use crate::markdown::rewrite_html_links;
-use crate::web::state::{AccessMode, PageChrome};
+use crate::web::types::{AccessMode, PageChrome};
 use crate::workspace::{ThreadData, Workspace};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -177,7 +177,7 @@ fn rewrite_source_detail_links(
     out.conventions_by_paper_href = if out.conventions_by_paper_href.contains("?source=") {
         format!(
             "{pref}t/{active_thread}/ledger/index.html?source={}",
-            crate::web::state::percent_encode_query(&out.source_id)
+            crate::web::types::percent_encode_query(&out.source_id)
         )
     } else {
         format!("{pref}t/{active_thread}/ledger/index.html")

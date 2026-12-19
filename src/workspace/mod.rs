@@ -155,12 +155,6 @@ pub(crate) fn write_new_file_exclusive(path: &Path, bytes: &[u8]) -> Result<()> 
     Ok(())
 }
 
-/// Validate that a Git ref passed to `git show` is strictly `"HEAD"` or a 7..=64 char ASCII hex OID,
-/// preventing Git option injection (e.g. `--output=...`) from untrusted `.evidence/` JSON fields.
-pub(crate) fn is_safe_git_oid_or_head(s: &str) -> bool {
-    s == "HEAD" || ((7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
 /// Read a workspace-relative file at a validated Git revision (`HEAD` or hex OID) using
 /// `--end-of-options` and `./`-prefixed paths so subdirectory workspaces inside monorepos work.
 pub(crate) fn git_show_workspace_file(
@@ -168,7 +162,7 @@ pub(crate) fn git_show_workspace_file(
     git_ref: &str,
     rel_path: &str,
 ) -> Option<Vec<u8>> {
-    if !is_safe_git_oid_or_head(git_ref) || rel_path.contains('\0') {
+    if !crate::git::is_safe_git_oid_or_head(git_ref) || rel_path.contains('\0') {
         return None;
     }
     let rel_clean = rel_path.trim_start_matches("./");
@@ -3762,18 +3756,6 @@ Actual notes section.
             let resolved = safe_join(&ws, "in_ws_link/ok.txt").unwrap();
             assert!(resolved.ends_with("sub/ok.txt"));
         }
-
-        // Git ref validation blocks option injection while accepting HEAD and 7..=64 hex OIDs.
-        assert!(is_safe_git_oid_or_head("HEAD"));
-        assert!(is_safe_git_oid_or_head("deadbee"));
-        assert!(is_safe_git_oid_or_head(
-            "0123456789abcdef0123456789abcdef01234567"
-        ));
-        assert!(!is_safe_git_oid_or_head("--output=/tmp/pwn"));
-        assert!(!is_safe_git_oid_or_head("-p"));
-        assert!(!is_safe_git_oid_or_head("HEAD~1"));
-        assert!(!is_safe_git_oid_or_head("abc123")); // < 7 chars
-        assert!(!is_safe_git_oid_or_head(""));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! boundaries) share one route contract. Pass `None` for `thread` in static-export mode so
 //! exported `file://` bundles omit `?t=...` query strings.
 
-use crate::web::state::percent_encode_query;
+use crate::web::types::percent_encode_query;
 
 pub(crate) fn card_url(thread: &str, card: &str) -> String {
     format!("/t/{thread}/c/{card}")

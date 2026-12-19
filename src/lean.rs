@@ -735,7 +735,7 @@ pub fn resolve_git_lean_closure(
     spec: &CheckSpec,
     git_ref: &str,
 ) -> Option<(String, BTreeMap<String, String>)> {
-    if !crate::workspace::is_safe_git_oid_or_head(git_ref) {
+    if !crate::git::is_safe_git_oid_or_head(git_ref) {
         return None;
     }
     let main_rel = normalize_rel_str(&Path::new("threads").join(thread_slug).join(&spec.path))?;

@@ -3,7 +3,7 @@ use super::ui::badge_class;
 use crate::markdown::{escape_html, render_markdown_for_card};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, EpistemicState, ThreadStatus};
-use crate::web::state::json_for_script;
+use crate::web::types::json_for_script;
 use crate::workspace::Workspace;
 
 fn render_katex_macros_script(ws: &Workspace, thread: &str) -> String {

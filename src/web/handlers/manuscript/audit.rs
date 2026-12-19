@@ -13,9 +13,10 @@ use crate::merkle::evaluate_workspace;
 use crate::model::EffortLevel;
 use crate::web::http::{form_error_response, load_ws_api, load_ws_cached_api, verify_mutation};
 use crate::web::state::{
-    AppState, append_job_line, next_job_id, percent_encode_query, register_cancellable_job,
-    spawn_job_stream_pump, try_claim_active_job,
+    AppState, append_job_line, next_job_id, register_cancellable_job, spawn_job_stream_pump,
+    try_claim_active_job,
 };
+use crate::web::types::percent_encode_query;
 use crate::workspace::Workspace;
 use axum::{
     Form, Json,

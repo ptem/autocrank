@@ -10,7 +10,8 @@ use crate::web::http::{
     require_default_thread_or_redirect, save_err_response, save_ok_response, verify_mutation,
     wants_json,
 };
-use crate::web::state::{AppState, percent_encode_query};
+use crate::web::state::AppState;
+use crate::web::types::percent_encode_query;
 use crate::web::views::{self, LibraryViewOpts};
 use crate::workspace::{find_active_audit_cards, is_valid_slug};
 use axum::{
@@ -798,5 +799,3 @@ pub async fn library_verify_all_excerpts_handler(
         }
     }
 }
-
-pub use super::library_erratum::{excerpt_preview_drawer_handler, source_preview_drawer_handler};

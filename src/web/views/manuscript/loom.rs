@@ -9,7 +9,7 @@ use crate::manuscript::{
     heading_kind_label,
 };
 use crate::markdown::escape_html;
-use crate::web::state::AccessMode;
+use crate::web::types::AccessMode;
 use crate::workspace::Workspace;
 use std::collections::BTreeMap;
 

@@ -1,5 +1,5 @@
-use super::super::ActiveJobView;
 use super::super::job_stream;
+use super::super::job_stream::ActiveJobView;
 use super::super::ui::{card_kind_code, render_driver_options, render_status_chip};
 use super::ClaimPaneCtx;
 use super::lean::LeanPaneRender;

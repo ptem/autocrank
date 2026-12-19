@@ -7,7 +7,7 @@ use crate::ledger::{
 };
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
-use crate::web::state::{escape_json_for_script, json_for_script};
+use crate::web::types::{escape_json_for_script, json_for_script};
 use crate::workspace::{ThreadData, Workspace};
 use chrono::Utc;
 use std::collections::BTreeMap;

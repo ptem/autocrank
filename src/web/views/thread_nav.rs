@@ -1,6 +1,6 @@
-use super::shell::AccessMode;
 use crate::markdown::escape_html;
 use crate::model::ThreadStatus;
+use crate::web::types::AccessMode;
 use crate::workspace::{ThreadData, Workspace};
 
 pub(super) fn render_new_thread_popover(
@@ -109,48 +109,4 @@ pub(super) fn render_grouped_thread_options(ws: &Workspace, active_slug: &str) -
         }
     }
     out
-}
-
-pub(super) fn render_board_lanes_and_edges(
-    layout: &crate::graph::DagLayout,
-    shift_x: f64,
-    shift_y: f64,
-    mode: AccessMode,
-) -> (String, String) {
-    let mut lanes_html = String::new();
-    for lane in &layout.lanes {
-        lanes_html.push_str(&super::project_map::render_workspace_lane_html(
-            lane, shift_x, shift_y, mode,
-        ));
-    }
-
-    let mut edges_svg = String::new();
-    for e in &layout.edges {
-        let mut cls = format!("cb-edge {}", e.severity.css_class());
-        if e.is_cross_thread {
-            cls.push_str(" edge-cross");
-        }
-        if e.is_cycle {
-            cls.push_str(" edge-cycle");
-        }
-        if e.is_source {
-            cls.push_str(" edge-source");
-        }
-        if e.is_suspect_source {
-            cls.push_str(" edge-suspect-source");
-        }
-        let marker = match e.severity {
-            crate::graph::EdgeSeverity::Blocker => "url(#cb-arr-blocker)",
-            crate::graph::EdgeSeverity::Clean => "url(#cb-arr-clean)",
-            crate::graph::EdgeSeverity::Warn => "url(#cb-arr-warn)",
-            crate::graph::EdgeSeverity::Muted => "url(#cb-arr-muted)",
-        };
-        edges_svg.push_str(&format!(
-            r#"<path class="{cls}" data-from="{from}" data-to="{to}" d="{d}" marker-end="{marker}" />"#,
-            from = escape_html(&e.from),
-            to = escape_html(&e.to),
-            d = e.path_d,
-        ));
-    }
-    (lanes_html, edges_svg)
 }

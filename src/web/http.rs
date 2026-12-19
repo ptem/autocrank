@@ -1,4 +1,5 @@
-use crate::web::state::{AccessMode, AppState, CachedWorkspace, percent_encode_query};
+use crate::web::state::{AppState, CachedWorkspace};
+use crate::web::types::{AccessMode, etag_matches, percent_encode_query};
 use crate::workspace::Workspace;
 use anyhow::Result;
 use axum::{
@@ -379,17 +380,6 @@ pub(crate) fn require_default_thread_or_redirect(
         .values()
         .next()
         .ok_or_else(|| Redirect::to("/").into_response())
-}
-
-pub(crate) fn etag_matches(if_none_match: &str, etag: &str) -> bool {
-    fn norm(s: &str) -> &str {
-        let t = s.trim();
-        t.strip_prefix("W/").unwrap_or(t)
-    }
-    let target = norm(etag);
-    if_none_match
-        .split(',')
-        .any(|part| part.trim() == "*" || norm(part) == target)
 }
 
 pub(crate) fn is_partial_request(headers: &HeaderMap) -> bool {

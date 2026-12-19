@@ -1,6 +1,8 @@
 mod library;
+mod manuscript_format;
 
 pub use library::*;
+pub use manuscript_format::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -68,7 +70,7 @@ pub struct ProjectConfig {
     pub theme: Option<String>,
     /// Optional project-wide paper formatting defaults (overrides user global defaults, overridden by paper.toml).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manuscript_format: Option<crate::manuscript::ManuscriptFormatConfig>,
+    pub manuscript_format: Option<ManuscriptFormatConfig>,
     /// Optional whole-manuscript Seam Audit char cap (`0` = unlimited; default 700,000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manuscript_char_cap: Option<usize>,
@@ -1997,6 +1999,50 @@ impl DerivedClaimState {
     pub fn inherited_caveat_count(&self) -> usize {
         self.taint_count(TaintCategory::Caveat, false)
     }
+}
+
+/// Split an already-normalized (`\n`, BOM-stripped) file with `+++` or `---` frontmatter into
+/// `(frontmatter_str, body_str, body_line_offset)` where `body_line_offset` is the exact count of
+/// preceding newlines so 1-based line numbers inside `body_str` map to 1-based file line numbers.
+/// Returns `Ok(None)` when no valid opening delimiter is present, or `Err(delim)` when unterminated.
+pub(crate) fn strip_frontmatter_block(
+    norm: &str,
+) -> std::result::Result<Option<(&str, &str, usize)>, &'static str> {
+    let mut lines = norm.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    let delim = match first.trim() {
+        "+++" => "+++",
+        "---" => "---",
+        _ => return Ok(None),
+    };
+
+    let fm_start = first.len();
+    let mut consumed = first.len();
+    let mut fm_end = fm_start;
+    let mut closed = false;
+    for line in lines {
+        if line.trim() == delim {
+            fm_end = consumed;
+            consumed += line.len();
+            closed = true;
+            break;
+        }
+        consumed += line.len();
+    }
+    if !closed {
+        return Err(delim);
+    }
+    let line_offset = norm.as_bytes()[..consumed]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    Ok(Some((
+        &norm[fm_start..fm_end],
+        &norm[consumed..],
+        line_offset,
+    )))
 }
 
 #[cfg(test)]

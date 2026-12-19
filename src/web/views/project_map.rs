@@ -851,7 +851,7 @@ pub fn render_project_map_page(
         })
         .collect();
 
-    let map_payload = crate::web::state::json_for_script(&serde_json::json!({
+    let map_payload = crate::web::types::json_for_script(&serde_json::json!({
         "selected": selected_slug,
         "edges": edges_json,
         "stageW": stage_w,

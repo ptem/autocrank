@@ -1,3 +1,4 @@
+use crate::library::pdftoppm_available;
 use crate::web::http::{load_ws_api, serve_pdf_file};
 use crate::web::state::AppState;
 use crate::workspace::is_valid_slug;
@@ -7,73 +8,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Deserialize, Default)]
 pub struct PdfPageQuery {
     dpi: Option<u32>,
-}
-
-/// Cached probe for `pdftoppm` on `PATH` so the UI knows whether server-rendered page PNGs are available.
-pub fn pdftoppm_available() -> bool {
-    static HAS_PDFTOPPM: OnceLock<bool> = OnceLock::new();
-    *HAS_PDFTOPPM.get_or_init(|| {
-        std::process::Command::new("pdftoppm")
-            .arg("-v")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok()
-    })
-}
-
-/// Cached page count lookup via `pdfinfo` (runs at most once per `(path, size, mtime)`).
-pub fn cached_pdf_page_count(path: &Path) -> Option<u32> {
-    type CacheKey = (PathBuf, u64, u64, u32);
-    static PAGE_CACHE: OnceLock<Mutex<HashMap<CacheKey, Option<u32>>>> = OnceLock::new();
-
-    let md = std::fs::metadata(path).ok()?;
-    let (secs, nanos) = md
-        .modified()
-        .ok()
-        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
-        .unwrap_or((0, 0));
-    let key = (path.to_path_buf(), md.len(), secs, nanos);
-    let cache = PAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(&key)
-    {
-        return *cached;
-    }
-
-    let pages = std::process::Command::new("pdfinfo")
-        .arg(path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let txt = String::from_utf8_lossy(&o.stdout);
-            for line in txt.lines() {
-                if let Some(rest) = line.strip_prefix("Pages:")
-                    && let Ok(n) = rest.trim().parse::<u32>()
-                    && n > 0
-                {
-                    return Some(n);
-                }
-            }
-            None
-        });
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 512 {
-            guard.clear();
-        }
-        guard.insert(key, pages);
-    }
-    pages
 }
 
 pub async fn library_pdf_handler(

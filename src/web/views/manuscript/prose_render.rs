@@ -1,7 +1,7 @@
 use crate::bibtex::extract_bibtex_cite_keys;
 use crate::manuscript::{CardRenderMode, ManuscriptInspection};
 use crate::markdown::{escape_html, render_markdown_with_math};
-use crate::web::state::AccessMode;
+use crate::web::types::AccessMode;
 use crate::workspace::Workspace;
 use std::collections::BTreeMap;
 

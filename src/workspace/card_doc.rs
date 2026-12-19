@@ -4,48 +4,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::fs;
 use std::path::Path;
 
-/// Split an already-normalized (`\n`, BOM-stripped) file with `+++` or `---` frontmatter into
-/// `(frontmatter_str, body_str, body_line_offset)` where `body_line_offset` is the exact count of
-/// preceding newlines so 1-based line numbers inside `body_str` map to 1-based file line numbers.
-/// Returns `Ok(None)` when no valid opening delimiter is present, or `Err` when unterminated.
-pub(crate) fn strip_frontmatter_block(norm: &str) -> Result<Option<(&str, &str, usize)>> {
-    let mut lines = norm.split_inclusive('\n');
-    let Some(first) = lines.next() else {
-        return Ok(None);
-    };
-    let delim = match first.trim() {
-        "+++" => "+++",
-        "---" => "---",
-        _ => return Ok(None),
-    };
-
-    let fm_start = first.len();
-    let mut consumed = first.len();
-    let mut fm_end = fm_start;
-    let mut closed = false;
-    for line in lines {
-        if line.trim() == delim {
-            fm_end = consumed;
-            consumed += line.len();
-            closed = true;
-            break;
-        }
-        consumed += line.len();
-    }
-    if !closed {
-        bail!("unterminated frontmatter block (missing closing `{delim}`)");
-    }
-    let line_offset = norm.as_bytes()[..consumed]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count();
-    Ok(Some((
-        &norm[fm_start..fm_end],
-        &norm[consumed..],
-        line_offset,
-    )))
-}
-
 /// Normalize BOM/CRLF and split a `+++` or `---` TOML frontmatter header from its Markdown body.
 pub(crate) fn split_toml_frontmatter_raw(raw: &str, kind_label: &str) -> Result<(String, String)> {
     let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -53,7 +11,9 @@ pub(crate) fn split_toml_frontmatter_raw(raw: &str, kind_label: &str) -> Result<
     if norm.is_empty() {
         bail!("empty {kind_label} file (missing TOML frontmatter)");
     }
-    let Some((fm_str, body_str, _)) = strip_frontmatter_block(&norm)? else {
+    let Some((fm_str, body_str, _)) = crate::model::strip_frontmatter_block(&norm)
+        .map_err(|delim| anyhow!("unterminated frontmatter block (missing closing `{delim}`)"))?
+    else {
         bail!("missing TOML frontmatter in {kind_label} (expected opening `+++` or `---`)");
     };
     Ok((fm_str.to_string(), body_str.to_string()))

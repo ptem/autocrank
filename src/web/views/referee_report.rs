@@ -4,7 +4,7 @@ use crate::model::{
     CardKind, DerivedClaimState, EvidenceFile, RefereeHistoryEntry, RefereeRecord, RefereeVerdict,
     SubcheckStatus,
 };
-use crate::web::state::json_for_script;
+use crate::web::types::json_for_script;
 use crate::workspace::ThreadData;
 use serde::Serialize;
 

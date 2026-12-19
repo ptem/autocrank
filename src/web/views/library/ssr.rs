@@ -1,7 +1,7 @@
 use super::LibraryViewOpts;
 use super::snapshot::{LibraryBootPayload, SourceDetailPayload};
 use crate::markdown::escape_html;
-use crate::web::state::{AccessMode, PageChrome, json_for_script};
+use crate::web::types::{AccessMode, PageChrome, json_for_script};
 use crate::web::views::shell::page_shell;
 use crate::web::views::source_flags::{
     render_excerpt_erratum_banner, render_source_scan_flags_inline,
@@ -442,8 +442,8 @@ fn render_ssr_initial_content(
             } else {
                 let prompt_url = format!(
                     "/library/{}/e/{}/context-prompt",
-                    crate::web::state::percent_encode_query(sid),
-                    crate::web::state::percent_encode_query(ex_slug),
+                    crate::web::types::percent_encode_query(sid),
+                    crate::web::types::percent_encode_query(ex_slug),
                 );
                 format!(
                     r#" <button type="button" class="ctrl-sm" data-copy-prompt-url="{}" data-copy-prompt-label="Copied excerpt">Copy excerpt</button>"#,

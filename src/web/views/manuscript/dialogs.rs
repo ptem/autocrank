@@ -3,7 +3,7 @@ use crate::manuscript::{
     ResolvedManuscriptFormat, ThmNumbering,
 };
 use crate::markdown::escape_html;
-use crate::web::state::AccessMode;
+use crate::web::types::AccessMode;
 
 use crate::workspace::Workspace;
 

@@ -5,7 +5,7 @@ use crate::manuscript::{
 };
 use crate::markdown::escape_html;
 use crate::model::EffortLevel;
-use crate::web::state::AccessMode;
+use crate::web::types::AccessMode;
 use crate::web::views::ui::render_driver_options;
 
 pub(super) fn summarize_gates_issues(

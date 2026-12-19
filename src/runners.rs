@@ -4,7 +4,7 @@ use crate::lean::{
 };
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::*;
-use crate::subprocess::{RunOutcome, run_command_bounded};
+use crate::subprocess::{DEFAULT_COMPILE_PDF_TIMEOUT, RunOutcome, run_command_bounded};
 use crate::workspace::{Workspace, git_head_if_card_cone_clean, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
@@ -16,8 +16,6 @@ use tokio::sync::watch;
 
 /// Generous default upper bound for interactive/web bound checks (accommodating real Mathlib builds).
 pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
-/// Default per-pass upper bound for `pdflatex` / `typst compile`.
-pub const DEFAULT_COMPILE_PDF_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Default)]
 pub struct BoundCheckOptions {

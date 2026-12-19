@@ -187,7 +187,7 @@ fn render_board_toolbar_and_hud(
 pub struct GraphLiveControls<'a> {
     pub drivers: &'a DriversFile,
     pub active_referees: &'a BTreeMap<String, String>,
-    pub active_details: &'a BTreeMap<String, crate::web::state::ActiveJobInfo>,
+    pub active_details: &'a BTreeMap<String, crate::web::types::ActiveJobInfo>,
     pub swarm_snapshot: Option<&'a crate::swarm::SwarmRunSnapshot>,
 }
 
@@ -274,8 +274,7 @@ pub fn render_graph_page_with_opts(
     let stage_w = (all_max_x - all_min_x + 144.0).max(800.0);
     let stage_h = (all_max_y - all_min_y + 184.0).max(460.0);
 
-    let (lanes_html, edges_svg) =
-        super::thread_nav::render_board_lanes_and_edges(&layout, shift_x, shift_y, mode);
+    let (lanes_html, edges_svg) = render_board_lanes_and_edges(&layout, shift_x, shift_y, mode);
     let collect_open_lists = live_ctx.is_some() && !cli_dev_drivers.is_empty();
     let BoardNodesRender {
         nodes_html,
@@ -382,7 +381,7 @@ pub fn render_graph_page_with_opts(
             "maxY": stage_h - 92.0,
         }
     });
-    let payload_json = crate::web::state::json_for_script(&payload);
+    let payload_json = crate::web::types::json_for_script(&payload);
 
     frontier_claims.sort_by(|(a, _), (b, _)| {
         a.frontier_rank
@@ -510,4 +509,48 @@ pub fn render_graph_page_with_opts(
     );
 
     page_shell(ws, active_thread, "graph", &title, chrome, &body_inner)
+}
+
+fn render_board_lanes_and_edges(
+    layout: &crate::graph::DagLayout,
+    shift_x: f64,
+    shift_y: f64,
+    mode: AccessMode,
+) -> (String, String) {
+    let mut lanes_html = String::new();
+    for lane in &layout.lanes {
+        lanes_html.push_str(&super::project_map::render_workspace_lane_html(
+            lane, shift_x, shift_y, mode,
+        ));
+    }
+
+    let mut edges_svg = String::new();
+    for e in &layout.edges {
+        let mut cls = format!("cb-edge {}", e.severity.css_class());
+        if e.is_cross_thread {
+            cls.push_str(" edge-cross");
+        }
+        if e.is_cycle {
+            cls.push_str(" edge-cycle");
+        }
+        if e.is_source {
+            cls.push_str(" edge-source");
+        }
+        if e.is_suspect_source {
+            cls.push_str(" edge-suspect-source");
+        }
+        let marker = match e.severity {
+            crate::graph::EdgeSeverity::Blocker => "url(#cb-arr-blocker)",
+            crate::graph::EdgeSeverity::Clean => "url(#cb-arr-clean)",
+            crate::graph::EdgeSeverity::Warn => "url(#cb-arr-warn)",
+            crate::graph::EdgeSeverity::Muted => "url(#cb-arr-muted)",
+        };
+        edges_svg.push_str(&format!(
+            r#"<path class="{cls}" data-from="{from}" data-to="{to}" d="{d}" marker-end="{marker}" />"#,
+            from = escape_html(&e.from),
+            to = escape_html(&e.to),
+            d = e.path_d,
+        ));
+    }
+    (lanes_html, edges_svg)
 }

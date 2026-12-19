@@ -15,10 +15,10 @@ use crate::web::http::{
     form_error_response, load_ws, require_thread, verify_mutation, wb_redirect,
 };
 use crate::web::state::{
-    ActiveJobInfo, AppState, append_job_line, next_job_id, percent_encode_query,
-    register_cancellable_job, register_job, snapshot_active_referee_details, spawn_job_stream_pump,
-    try_claim_active_job,
+    AppState, append_job_line, next_job_id, register_cancellable_job, register_job,
+    snapshot_active_referee_details, spawn_job_stream_pump, try_claim_active_job,
 };
+use crate::web::types::{ActiveJobInfo, percent_encode_query};
 use crate::workspace::{Workspace, is_valid_slug, split_frontmatter};
 use axum::{
     Form,

@@ -27,7 +27,8 @@ use crate::web::http::{
     form_error_response, load_ws_api, load_ws_cached, load_ws_cached_api, serve_pdf_file,
     verify_mutation, wants_json,
 };
-use crate::web::state::{AppState, percent_encode_query};
+use crate::web::state::AppState;
+use crate::web::types::percent_encode_query;
 use crate::web::views::manuscript::{
     ManuscriptViewOpts, build_manuscript_partial, render_manuscript_diff_fragment,
     render_manuscript_page,

@@ -1226,7 +1226,7 @@ pub fn lint_katex_markdown(input: &str) -> Vec<KatexLintWarning> {
 /// warnings with accurate 1-based file line numbers (skipping the frontmatter block).
 pub fn lint_card_markdown_file(raw: &str) -> Vec<KatexLintWarning> {
     let norm = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    let (body, line_offset) = match crate::workspace::strip_frontmatter_block(&norm) {
+    let (body, line_offset) = match crate::model::strip_frontmatter_block(&norm) {
         Ok(Some((_, body_str, offset))) => (body_str, offset),
         _ => (norm.as_str(), 0),
     };

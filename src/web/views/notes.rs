@@ -345,7 +345,7 @@ pub fn render_notes_workbench(
         .map(|jid| {
             let stream_url = escape_html(&format!(
                 "/api/jobs/{}/stream",
-                crate::web::state::percent_encode_query(jid)
+                crate::web::types::percent_encode_query(jid)
             ));
             format!(
                 r#"<div class="rail-block">

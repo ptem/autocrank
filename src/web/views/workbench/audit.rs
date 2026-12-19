@@ -514,7 +514,7 @@ pub(super) fn render_referee_and_signoff_section(
             ctx.ws_eval,
             ctx.cid_raw,
         ) {
-            let json = crate::web::state::json_for_script(&payload);
+            let json = crate::web::types::json_for_script(&payload);
             ref_html.push_str(&format!(
                 r#"<script type="application/json" id="wb-ref-report-data">{json}</script>{}"#,
                 super::super::referee_report::render_referee_report_modal_shell("wb-ref-report"),

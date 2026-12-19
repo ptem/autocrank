@@ -1,12 +1,46 @@
 use super::ui::{card_kind_code, render_priority_badge, render_status_chip};
-use crate::frontier::compute_next_frontier;
+use crate::frontier::{FrontierItem, compute_next_frontier};
 use crate::markdown::escape_html;
-use crate::merkle::WorkspaceEvaluation;
+use crate::merkle::{CardKey, WorkspaceEvaluation};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-pub use crate::web::state::{AccessMode, PageChrome};
+pub use crate::web::types::{AccessMode, PageChrome};
+
+pub(crate) type StaticRailRow = (String, String, String);
+
+/// Shared left-rail render cache reused across multi-card renders (e.g. `autocrank export`)
+/// so direct-use counts, per-thread frontiers, and static left-rail rows are built once.
+pub(crate) struct LeftRailRenderCache {
+    pub(crate) direct_uses: BTreeMap<CardKey, usize>,
+    frontier_by_thread: RefCell<BTreeMap<String, Vec<FrontierItem>>>,
+    /// Pre-rendered static-export left-rail card HTML split around the `" active"` class insertion point.
+    pub(crate) static_rail_rows: RefCell<BTreeMap<String, Vec<StaticRailRow>>>,
+}
+
+impl LeftRailRenderCache {
+    pub(crate) fn new(ws: &Workspace) -> Self {
+        Self {
+            direct_uses: crate::graph::precompute_direct_uses(ws),
+            frontier_by_thread: RefCell::new(BTreeMap::new()),
+            static_rail_rows: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn frontier_for(
+        &self,
+        ws: &Workspace,
+        ws_eval: &WorkspaceEvaluation,
+        thread_slug: &str,
+    ) -> Vec<FrontierItem> {
+        let mut map = self.frontier_by_thread.borrow_mut();
+        map.entry(thread_slug.to_string())
+            .or_insert_with(|| compute_next_frontier(ws, ws_eval, Some(thread_slug)))
+            .clone()
+    }
+}
 
 pub(super) fn thread_katex_macros(ws: &Workspace, thread_slug: &str) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
@@ -88,7 +122,7 @@ fn render_swarm_strip(
     mode: AccessMode,
     active_tab: &str,
     slug_esc: &str,
-    summary: Option<&crate::web::state::SwarmStripSummary>,
+    summary: Option<&crate::web::types::SwarmStripSummary>,
 ) -> String {
     if mode.is_read_only() {
         return String::new();
@@ -266,7 +300,7 @@ pub fn page_shell(
         !mode.is_static_export() && active_tab != "sync" && active_tab != "settings";
     let settings_js_url =
         (!mode.is_read_only()).then(|| crate::web::assets::app_js_url("settings.js", mode));
-    let shell_cfg_json = crate::web::state::json_for_script(&serde_json::json!({
+    let shell_cfg_json = crate::web::types::json_for_script(&serde_json::json!({
         "macros": katex_macros_map(ws, active_thread, active_tab),
         "csrf": csrf_token,
         "liveSync": live_sync_enabled,
@@ -704,7 +738,7 @@ pub(super) struct LeftRailReq<'a> {
     pub show_inactive: bool,
     pub mode: AccessMode,
     pub csrf_token: &'a str,
-    pub render_cache: Option<&'a super::workbench::WorkbenchRenderCache>,
+    pub render_cache: Option<&'a LeftRailRenderCache>,
 }
 
 pub(super) fn render_left_rail(req: LeftRailReq<'_>) -> String {
@@ -883,7 +917,7 @@ pub(super) fn render_left_rail(req: LeftRailReq<'_>) -> String {
             r#"<a href="/t/{slug}/notes?file={fq}" class="rail-item{act_cls}">
   <div class="rail-item-title">{f}</div>
 </a>"#,
-            fq = crate::web::state::percent_encode_query(&n.slug),
+            fq = crate::web::types::percent_encode_query(&n.slug),
             f = escape_html(&n.slug),
         ));
     }

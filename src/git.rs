@@ -230,6 +230,13 @@ pub(crate) struct GitBatchReader {
     failed: bool,
 }
 
+/// Validate that a Git ref passed to `git show` / `git cat-file` is strictly `"HEAD"` or a
+/// 7..=64 char ASCII hex OID, preventing Git option injection (e.g. `--output=...`) from
+/// untrusted `.evidence/` JSON fields.
+pub(crate) fn is_safe_git_oid_or_head(s: &str) -> bool {
+    s == "HEAD" || ((7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl GitBatchReader {
     pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -242,7 +249,7 @@ impl GitBatchReader {
 
     /// Read a workspace-relative blob (`<git_ref>:./<rel_path>`), supporting monorepo subdirs.
     pub(crate) fn read_workspace_blob(&mut self, git_ref: &str, rel_path: &str) -> Option<&[u8]> {
-        if !crate::workspace::is_safe_git_oid_or_head(git_ref)
+        if !is_safe_git_oid_or_head(git_ref)
             || rel_path.contains('\0')
             || rel_path.contains('\n')
             || rel_path.contains('\r')
@@ -532,5 +539,17 @@ mod tests {
             reader.read_workspace_blob(&oid, "nested.txt"),
             Some(b"nested-body\n".as_slice())
         );
+
+        // Git ref validation blocks option injection while accepting HEAD and 7..=64 hex OIDs.
+        assert!(is_safe_git_oid_or_head("HEAD"));
+        assert!(is_safe_git_oid_or_head("deadbee"));
+        assert!(is_safe_git_oid_or_head(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(!is_safe_git_oid_or_head("--output=/tmp/pwn"));
+        assert!(!is_safe_git_oid_or_head("-p"));
+        assert!(!is_safe_git_oid_or_head("HEAD~1"));
+        assert!(!is_safe_git_oid_or_head("abc123")); // < 7 chars
+        assert!(!is_safe_git_oid_or_head(""));
     }
 }

@@ -1,5 +1,5 @@
 use crate::markdown::escape_html;
-use crate::web::state::{AccessMode, percent_encode_query};
+use crate::web::types::{AccessMode, percent_encode_query};
 
 /// View parameters for a live job stream bar attached to a Workbench card.
 #[derive(Debug, Clone, Copy)]

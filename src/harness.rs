@@ -1017,14 +1017,14 @@ fn collect_katex_post_warnings(ws_root: &Path, edited_rel: &Path, rel_str: &str)
         if let Ok(raw) = fs::read_to_string(&abs_path)
             && let Ok(conv) = toml::from_str::<crate::model::ConventionsFile>(&raw)
         {
-            for w in crate::markdown::lint_katex_conventions(&conv) {
+            for w in crate::katex_lint::lint_katex_conventions(&conv) {
                 warnings.push(format!("{rel_str}: {w}"));
             }
         }
     } else if is_card_path(edited_rel)
         && let Ok(raw) = fs::read_to_string(&abs_path)
     {
-        for w in crate::markdown::lint_card_markdown_file(&raw) {
+        for w in crate::katex_lint::lint_card_markdown_file(&raw) {
             warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
         }
     }
@@ -1207,7 +1207,7 @@ fn collect_post_edit_feedback(ws_root: &Path, edited_rel: &Path) -> (Vec<String>
                     "{rel_str}: unresolved Git conflict markers (`<<<<<<<`)"
                 ));
             }
-            for w in crate::markdown::lint_katex_markdown(&raw) {
+            for w in crate::katex_lint::lint_katex_markdown(&raw) {
                 warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
             }
         }

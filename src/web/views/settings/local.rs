@@ -561,7 +561,7 @@ fn render_seam_cap_row(
         ws.config
             .manuscript_char_cap
             .map(|n| (n > 0).then_some(n))
-            .unwrap_or(Some(crate::manuscript::DEFAULT_MANUSCRIPT_CHAR_CAP))
+            .unwrap_or(Some(crate::settings::DEFAULT_MANUSCRIPT_CHAR_CAP))
     };
     let cap_inh_lbl = if is_repo {
         format!(

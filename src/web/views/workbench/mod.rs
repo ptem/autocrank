@@ -4,49 +4,30 @@ mod checks;
 mod lean;
 mod premises;
 
-use super::shell::{AccessMode, LeftRailReq, PageChrome, page_shell, render_left_rail};
+use super::job_stream::ActiveJobView;
+use super::shell::{
+    AccessMode, LeftRailRenderCache, LeftRailReq, PageChrome, page_shell, render_left_rail,
+};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
-use crate::frontier::{FrontierItem, compute_next_frontier};
 use crate::markdown::escape_html;
-use crate::merkle::{CardKey, ThreadEvaluation, WorkspaceEvaluation};
+use crate::merkle::{ThreadEvaluation, WorkspaceEvaluation};
 use crate::model::*;
 use crate::settings::EffectiveSettings;
 use crate::workspace::{ThreadData, Workspace};
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-
-pub(crate) type StaticRailRow = (String, String, String);
 
 /// Shared per-workspace render cache reused across multi-card renders (e.g. `autocrank export`)
 /// so direct-use counts, per-thread frontiers, static left-rail rows, and Lean indices are built once.
 pub struct WorkbenchRenderCache {
-    pub(crate) direct_uses: BTreeMap<CardKey, usize>,
+    pub(crate) rail: LeftRailRenderCache,
     pub(crate) lean: lean::WorkbenchLeanCache,
-    frontier_by_thread: RefCell<BTreeMap<String, Vec<FrontierItem>>>,
-    /// Pre-rendered static-export left-rail card HTML split around the `" active"` class insertion point.
-    pub(crate) static_rail_rows: RefCell<BTreeMap<String, Vec<StaticRailRow>>>,
 }
 
 impl WorkbenchRenderCache {
     pub fn new(ws: &Workspace) -> Self {
         Self {
-            direct_uses: crate::graph::precompute_direct_uses(ws),
+            rail: LeftRailRenderCache::new(ws),
             lean: lean::WorkbenchLeanCache::default(),
-            frontier_by_thread: RefCell::new(BTreeMap::new()),
-            static_rail_rows: RefCell::new(BTreeMap::new()),
         }
-    }
-
-    pub(crate) fn frontier_for(
-        &self,
-        ws: &Workspace,
-        ws_eval: &WorkspaceEvaluation,
-        thread_slug: &str,
-    ) -> Vec<FrontierItem> {
-        let mut map = self.frontier_by_thread.borrow_mut();
-        map.entry(thread_slug.to_string())
-            .or_insert_with(|| compute_next_frontier(ws, ws_eval, Some(thread_slug)))
-            .clone()
     }
 }
 
@@ -235,7 +216,7 @@ pub(crate) struct ClaimPaneRenderReq<'a> {
     pub cid_raw: &'a str,
     pub flash: Option<&'a str>,
     pub err_flash: Option<&'a str>,
-    pub active_job: Option<super::ActiveJobView<'a>>,
+    pub active_job: Option<ActiveJobView<'a>>,
     pub mode: AccessMode,
     pub csrf_token: &'a str,
     pub auto_fidelity_label: Option<Option<String>>,
@@ -272,8 +253,8 @@ pub(crate) fn render_claim_panes_req(req: ClaimPaneRenderReq<'_>) -> ClaimPanes 
             ctx.st.state,
             EpistemicState::RefereeGap | EpistemicState::RefereeAbstain | EpistemicState::Falsified
         );
-    let slug_pct = crate::web::state::percent_encode_query(&td.slug);
-    let cid_pct = crate::web::state::percent_encode_query(cid_raw);
+    let slug_pct = crate::web::types::percent_encode_query(&td.slug);
+    let cid_pct = crate::web::types::percent_encode_query(cid_raw);
     let ctx_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/context-prompt"));
     let ref_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/referee-prompt"));
     let fid_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/fidelity-prompt"));
@@ -438,7 +419,7 @@ pub(crate) struct ClaimWorkbenchRenderReq<'a> {
     pub show_inactive: bool,
     pub flash: Option<&'a str>,
     pub err_flash: Option<&'a str>,
-    pub active_job: Option<super::ActiveJobView<'a>>,
+    pub active_job: Option<ActiveJobView<'a>>,
     pub chrome: PageChrome<'a>,
     pub auto_fidelity_label: Option<Option<String>>,
     pub render_cache: Option<&'a WorkbenchRenderCache>,
@@ -460,7 +441,7 @@ pub fn render_claim_workbench(
     show_inactive: bool,
     flash: Option<&str>,
     err_flash: Option<&str>,
-    active_job: Option<super::ActiveJobView<'_>>,
+    active_job: Option<ActiveJobView<'_>>,
     chrome: PageChrome<'_>,
 ) -> String {
     render_claim_workbench_req(ClaimWorkbenchRenderReq {
@@ -508,7 +489,7 @@ pub(crate) fn render_claim_workbench_req(req: ClaimWorkbenchRenderReq<'_>) -> St
         show_inactive,
         mode,
         csrf_token,
-        render_cache,
+        render_cache: render_cache.map(|c| &c.rail),
     });
 
     let Some(cid_raw) = claim_id.filter(|id| td.claims.contains_key(*id)) else {

@@ -15,7 +15,7 @@ pub struct SyncConflictView {
     pub theirs_text: Option<String>,
 }
 
-pub use crate::web::state::SyncWebReport;
+pub use crate::web::types::SyncWebReport;
 
 pub(super) fn render_inline_code(s: &str) -> String {
     let parts: Vec<&str> = s.split('`').collect();

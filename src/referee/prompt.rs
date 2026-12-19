@@ -86,7 +86,7 @@ fn render_check_modified_section(
         .into_iter()
         .flatten()
     {
-        if crate::workspace::is_safe_git_oid_or_head(r) && !candidate_refs.contains(&r) {
+        if crate::git::is_safe_git_oid_or_head(r) && !candidate_refs.contains(&r) {
             candidate_refs.push(r);
         }
     }

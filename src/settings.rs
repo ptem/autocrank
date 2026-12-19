@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SYNC_AUTO_CHECK_SECS: u64 = 60;
+pub const DEFAULT_MANUSCRIPT_CHAR_CAP: usize = 700_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -805,7 +806,7 @@ pub fn resolve_effective_settings(
         .manuscript_char_cap
         .or(global.manuscript_char_cap)
         .or(project.manuscript_char_cap)
-        .unwrap_or(crate::manuscript::DEFAULT_MANUSCRIPT_CHAR_CAP);
+        .unwrap_or(DEFAULT_MANUSCRIPT_CHAR_CAP);
     let manuscript_char_cap = (raw_cap > 0).then_some(raw_cap);
 
     EffectiveSettings {
@@ -1481,7 +1482,7 @@ mod tests {
         );
         assert_eq!(
             eff_def.manuscript_char_cap,
-            Some(crate::manuscript::DEFAULT_MANUSCRIPT_CHAR_CAP)
+            Some(DEFAULT_MANUSCRIPT_CHAR_CAP)
         );
 
         let proj = ProjectConfig {

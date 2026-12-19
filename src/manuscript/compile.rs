@@ -1,7 +1,6 @@
 use super::bib::export_manuscript_bib;
 use super::model::{ManuscriptEngine, load_paper_manifest, manuscript_dir};
-use crate::runners::DEFAULT_COMPILE_PDF_TIMEOUT;
-use crate::subprocess::{RunOutcome, run_command_bounded};
+use crate::subprocess::{DEFAULT_COMPILE_PDF_TIMEOUT, RunOutcome, run_command_bounded};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsStr;

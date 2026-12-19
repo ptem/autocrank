@@ -4,7 +4,7 @@ use crate::manuscript::{
     ManuscriptInspection, SlotAuditEval, SlotFidelityState, SlotProofState,
 };
 use crate::markdown::escape_html;
-use crate::web::state::{AccessMode, json_for_script};
+use crate::web::types::{AccessMode, json_for_script};
 
 /// Render the editable Title / Authors / Abstract header at the top of the Paper canvas.
 pub(super) fn render_paper_header_block(

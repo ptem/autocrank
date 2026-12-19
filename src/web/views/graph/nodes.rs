@@ -81,7 +81,7 @@ pub(super) fn render_board_nodes_and_meta<'a>(
     is_workspace: bool,
     mode: AccessMode,
     active_refs: Option<&BTreeMap<String, String>>,
-    active_details: Option<&BTreeMap<String, crate::web::state::ActiveJobInfo>>,
+    active_details: Option<&BTreeMap<String, crate::web::types::ActiveJobInfo>>,
     show_full_slugs: bool,
     collect_open_lists: bool,
 ) -> BoardNodesRender<'a> {
@@ -136,7 +136,7 @@ pub(super) fn render_board_nodes_and_meta<'a>(
             format!(
                 "{}?t={}",
                 n.href,
-                crate::web::state::percent_encode_query(&active_thread.slug)
+                crate::web::types::percent_encode_query(&active_thread.slug)
             )
         } else {
             n.href.clone()

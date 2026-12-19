@@ -16,7 +16,7 @@ use crate::manuscript::{
 };
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
-use crate::web::state::{PageChrome, json_for_script};
+use crate::web::types::{PageChrome, json_for_script};
 use crate::web::views::referee_report::render_referee_report_modal_shell;
 use crate::web::views::shell::page_shell;
 use crate::workspace::{ThreadData, Workspace};
@@ -67,7 +67,7 @@ pub fn render_manuscript_prose_preview_for_slug(
 ) -> String {
     if let Ok(insp) = inspect_manuscript(ws, ws_eval, slug) {
         let rmap =
-            prose_render::CanvasRefMap::build(ws, &insp, crate::web::state::AccessMode::LocalEdit);
+            prose_render::CanvasRefMap::build(ws, &insp, crate::web::types::AccessMode::LocalEdit);
         return prose_render::render_tex_prose_preview_with_refs(input, Some(&rmap));
     }
     prose_render::render_tex_prose_preview(input)
@@ -88,7 +88,7 @@ struct ManuscriptRenderInputs<'a> {
     insp: &'a ManuscriptInspection,
     stash: &'a ProseStashFile,
     opts: &'a ManuscriptViewOpts<'a>,
-    mode: crate::web::state::AccessMode,
+    mode: crate::web::types::AccessMode,
     csrf_token: &'a str,
 }
 
@@ -161,7 +161,7 @@ pub fn build_manuscript_partial(
     drivers: &DriversFile,
     slug: &str,
     opts: ManuscriptViewOpts<'_>,
-    mode: crate::web::state::AccessMode,
+    mode: crate::web::types::AccessMode,
     csrf_token: &str,
 ) -> anyhow::Result<ManuscriptPartialPayload> {
     let summaries = list_manuscripts(&ws.root)?;

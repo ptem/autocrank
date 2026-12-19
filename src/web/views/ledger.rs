@@ -241,7 +241,7 @@ fn build_ledger_items_and_sources(
         } else if abs.starts_with("/library") {
             format!(
                 "{abs}?t={}",
-                crate::web::state::percent_encode_query(&td.slug)
+                crate::web::types::percent_encode_query(&td.slug)
             )
         } else {
             abs
@@ -731,7 +731,7 @@ pub fn render_ledger_page(
         sources,
         items,
     };
-    let payload_json = crate::web::state::json_for_script(&payload);
+    let payload_json = crate::web::types::json_for_script(&payload);
 
     let body_inner = format!(
         r##"<div class="shell-3col conv-shell" id="conv-shell">

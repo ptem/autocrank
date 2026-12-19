@@ -107,8 +107,6 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_MANUSCRIPT_CHAR_CAP: usize = 700_000;
-
 /// System prompt for standalone blind manuscript audits (replaces `REFEREE_SYSTEM_PROMPT`
 /// so manuscript reviewers emit `autocrank-manuscript-verdict`, never card `autocrank-verdict`).
 pub const MANUSCRIPT_SYSTEM_PROMPT: &str = "You are an independent, adversarial mathematics manuscript referee. Audit the standalone manuscript strictly from what is written; do not assume missing definitions, omitted hypotheses, or unverified citations. Emit a single ```autocrank-manuscript-verdict``` fenced block with VERDICT: PASS | NEEDS_REVISION | FAIL, MUST_FIX, IGNORABLE, and SUMMARY.";
@@ -213,7 +211,7 @@ pub fn manuscript_char_budget_for_workspace(ws: Option<&Workspace>) -> Option<us
     if let Some(ws) = ws {
         return crate::settings::load_effective_settings(ws).manuscript_char_cap;
     }
-    Some(DEFAULT_MANUSCRIPT_CHAR_CAP)
+    Some(crate::settings::DEFAULT_MANUSCRIPT_CHAR_CAP)
 }
 
 /// Build the standalone whole-manuscript seam verification prompt.

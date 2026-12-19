@@ -11,7 +11,7 @@ use crate::model::{
     CardKind, CheckKind, CheckReceipt, ClaimDoc, DerivedClaimState, Lifecycle,
     format_check_output_tails,
 };
-use crate::web::state::json_for_script;
+use crate::web::types::json_for_script;
 use crate::workspace::{ThreadData, Workspace, split_body_sections_for_kind};
 
 fn render_proof_file_block(td: &ThreadData, pf: &str) -> String {

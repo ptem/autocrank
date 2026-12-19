@@ -6,9 +6,9 @@ use crate::web::http::{
     save_ok_response, serve_pdf_file, verify_mutation,
 };
 use crate::web::state::{
-    AppState, append_job_line, next_job_id, percent_encode_query, register_job,
-    try_claim_active_job,
+    AppState, append_job_line, next_job_id, register_job, try_claim_active_job,
 };
+use crate::web::types::percent_encode_query;
 use crate::web::views;
 use crate::workspace::{Workspace, create_note, is_valid_slug, safe_join};
 use axum::{

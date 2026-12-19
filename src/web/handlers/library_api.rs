@@ -3,10 +3,9 @@ use crate::library::{
     SearchOptions, SearchTier, clear_source_scan_flags, hydrate_arxiv_source, hydrate_url_pdf,
     search_library_in_data_with_options,
 };
-use crate::web::http::{
-    etag_matches, json_error, load_ws_api, load_ws_cached_api, verify_mutation,
-};
+use crate::web::http::{json_error, load_ws_api, load_ws_cached_api, verify_mutation};
 use crate::web::state::AppState;
+use crate::web::types::etag_matches;
 use crate::workspace::is_valid_slug;
 use axum::{
     extract::{Path as AxPath, Query, State},

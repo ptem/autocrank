@@ -3,6 +3,7 @@ mod fingerprint;
 mod handlers;
 pub(crate) mod http;
 pub mod state;
+pub mod types;
 pub(crate) mod urls;
 pub mod views;
 
@@ -24,9 +25,9 @@ use axum::{
     routing::{MethodRouter, get, post},
 };
 use http::validate_host_header;
-use state::AccessMode;
 use std::path::PathBuf;
 use std::sync::Arc;
+use types::AccessMode;
 
 async fn security_headers_middleware(
     State(state): State<Arc<AppState>>,
@@ -530,8 +531,8 @@ fn local_edit_route_specs() -> Vec<(&'static str, Method)> {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     use handlers::{
-        jobs, ledger, library, library_api, library_pdf, manuscript, notes, routes, threads,
-        workbench,
+        jobs, ledger, library, library_api, library_erratum, library_pdf, manuscript, notes,
+        routes, threads, workbench,
     };
 
     let read_routes = Router::new()
@@ -610,7 +611,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/library/{source}/preview-drawer",
-            get(library::source_preview_drawer_handler),
+            get(library_erratum::source_preview_drawer_handler),
         )
         .route(
             "/library/{source}/e/{excerpt}",
@@ -618,7 +619,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/library/{source}/e/{excerpt}/preview-drawer",
-            get(library::excerpt_preview_drawer_handler),
+            get(library_erratum::excerpt_preview_drawer_handler),
         )
         .route(
             "/library/{source}/e/{excerpt}/context-prompt",

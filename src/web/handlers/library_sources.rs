@@ -6,7 +6,8 @@ use crate::library::{
 };
 use crate::model::SourceKind;
 use crate::web::http::{json_error, verify_mutation, wants_json};
-use crate::web::state::{AppState, percent_encode_query};
+use crate::web::state::AppState;
+use crate::web::types::percent_encode_query;
 use crate::workspace::{is_valid_slug, safe_join};
 use axum::{
     Form,

@@ -57,7 +57,7 @@ pub async fn stats_page_handler(
             audit_report.as_ref(),
             scope_thread_only,
             detailed_view,
-            crate::web::state::PageChrome::local_edit(&csrf, sync_ind)
+            crate::web::types::PageChrome::local_edit(&csrf, sync_ind)
                 .with_swarm_strip(swarm_strip),
         )
     })

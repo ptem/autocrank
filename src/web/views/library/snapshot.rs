@@ -4,10 +4,11 @@ use super::meta::{
     unwrap_tex_env_for_display,
 };
 use crate::library::{
-    EffectiveExcerptStatus, IndexedTexEnvs, MAX_TRANSCRIPT_BYTES, TexDiffLine, clean_tex_env_inner,
-    compute_tex_diff_lines, excerpt_body_hash, excerpt_canonical_url, is_formatting_only_tex_diff,
-    list_source_tex_envs_for_source, parse_scan_flag, parse_source_ref,
-    parse_transcript_page_coverage, resolve_excerpt_context_ref, resolve_local_pdf_blob,
+    EffectiveExcerptStatus, IndexedTexEnvs, MAX_TRANSCRIPT_BYTES, TexDiffLine,
+    cached_pdf_page_count, clean_tex_env_inner, compute_tex_diff_lines, excerpt_body_hash,
+    excerpt_canonical_url, is_formatting_only_tex_diff, list_source_tex_envs_for_source,
+    parse_scan_flag, parse_source_ref, parse_transcript_page_coverage, pdftoppm_available,
+    resolve_excerpt_context_ref, resolve_local_pdf_blob,
 };
 use crate::manuscript::WorkspaceManuscriptCitations;
 use crate::markdown::{render_markdown_in_workspace, rewrite_html_links};
@@ -15,8 +16,7 @@ use crate::merkle::{WorkspaceEvaluation, evaluate_workspace};
 use crate::model::{
     BadgeTone, CardKind, ExcerptVerifyMethod, LibrarySource, Lifecycle, SourceProvenance,
 };
-use crate::web::handlers::library_pdf::{cached_pdf_page_count, pdftoppm_available};
-use crate::web::state::AccessMode;
+use crate::web::types::AccessMode;
 use crate::web::urls;
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use serde::Serialize;
@@ -903,7 +903,7 @@ pub fn build_source_detail(
             format!(
                 "{pref}t/{}/ledger/index.html?source={}",
                 active_thread.slug,
-                crate::web::state::percent_encode_query(sid)
+                crate::web::types::percent_encode_query(sid)
             )
         } else {
             format!("{pref}t/{}/ledger/index.html", active_thread.slug)

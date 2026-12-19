@@ -5,7 +5,7 @@ use crate::manuscript::{
     make_proof_sketch,
 };
 use crate::markdown::escape_html;
-use crate::web::state::AccessMode;
+use crate::web::types::AccessMode;
 use std::collections::BTreeMap;
 
 pub(super) const DRAG_GRIP_SVG: &str = r#"<svg class="ms-grip-svg" width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1.15"/><circle cx="7" cy="3" r="1.15"/><circle cx="3" cy="7" r="1.15"/><circle cx="7" cy="7" r="1.15"/><circle cx="3" cy="11" r="1.15"/><circle cx="7" cy="11" r="1.15"/></svg>"#;

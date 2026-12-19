@@ -1,4 +1,4 @@
-use crate::web::state::AccessMode;
+use crate::web::types::AccessMode;
 use axum::{
     extract::{Path as AxPath, Query},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -367,7 +367,7 @@ pub(super) async fn serve_app_css(
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|inm| super::http::etag_matches(inm, &etag))
+        .is_some_and(|inm| super::types::etag_matches(inm, &etag))
     {
         return (StatusCode::NOT_MODIFIED, hdrs).into_response();
     }
@@ -402,7 +402,7 @@ pub(super) async fn serve_app_js(
         if headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|inm| super::http::etag_matches(inm, &etag))
+            .is_some_and(|inm| super::types::etag_matches(inm, &etag))
         {
             return (StatusCode::NOT_MODIFIED, hdrs).into_response();
         }

@@ -451,7 +451,7 @@ fn render_settings_shell_inner(
             }
         }),
     };
-    let meta_json = crate::web::state::json_for_script(&serde_json::json!({
+    let meta_json = crate::web::types::json_for_script(&serde_json::json!({
         "mode": if is_overlay { "overlay" } else { "page" },
         "thread": td.slug,
         "section": sec,

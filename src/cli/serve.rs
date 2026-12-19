@@ -1,5 +1,5 @@
 use crate::cli::resolve_root;
-use crate::web::state::AccessMode;
+use crate::web::types::AccessMode;
 use crate::web::{serve_on_listener, validate_serve_bind_policy};
 use crate::workspace::{Workspace, atomic_write_bytes, find_executable};
 use anyhow::{Context, Result, anyhow, bail};

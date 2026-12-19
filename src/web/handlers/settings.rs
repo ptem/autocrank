@@ -11,7 +11,8 @@ use crate::web::http::{
     load_ws, load_ws_api, require_default_thread, require_default_thread_or_redirect,
     require_thread, save_err_response, verify_mutation, verify_mutation_json, wants_json,
 };
-use crate::web::state::{AppState, percent_encode_query};
+use crate::web::state::AppState;
+use crate::web::types::percent_encode_query;
 use crate::web::views;
 use crate::workspace::Workspace;
 use axum::{

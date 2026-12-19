@@ -8,6 +8,8 @@ use tokio::task::AbortHandle;
 
 /// Grace window after a direct child exits before killing surviving pipe-holding grandchildren.
 pub(crate) const POST_EXIT_PIPE_GRACE: Duration = Duration::from_secs(2);
+/// Default per-pass upper bound for `pdflatex` / `typst compile`.
+pub const DEFAULT_COMPILE_PDF_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Configure a headless child `Command` so it runs in its own Unix process group and is killed
 /// if its future is dropped (do NOT use on mutating `git` commands).

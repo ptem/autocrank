@@ -277,7 +277,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     // 4. Write root index.html redirecting to the first thread
     let target_raw = format!("t/{first_slug}/index.html");
     let target = escape_html(&target_raw);
-    let target_js = crate::web::state::json_for_script(&target_raw);
+    let target_js = crate::web::types::json_for_script(&target_raw);
     let root_html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">

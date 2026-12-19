@@ -2,7 +2,7 @@ use crate::manuscript::{
     CardSlotInspection, CardSyncState, DiffHunk, DiffLineKind, ManuscriptInspection,
 };
 use crate::markdown::escape_html;
-use crate::web::state::{AccessMode, json_for_script};
+use crate::web::types::{AccessMode, json_for_script};
 use std::collections::BTreeMap;
 
 pub(super) fn render_diff_fragment(

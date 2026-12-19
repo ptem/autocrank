@@ -12,9 +12,9 @@ use crate::web::http::{
     require_thread, save_err_response, save_ok_response, verify_mutation, wb_redirect,
 };
 use crate::web::state::{
-    AppState, is_job_cancellable, is_job_running, percent_encode_query,
-    snapshot_active_referee_details,
+    AppState, is_job_cancellable, is_job_running, snapshot_active_referee_details,
 };
+use crate::web::types::percent_encode_query;
 use crate::web::{urls, views};
 use crate::workspace::{
     CardLinkField, DeadEndCardSpec, Workspace, create_card_with_seed, create_dead_end_card,
