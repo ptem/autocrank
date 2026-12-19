@@ -6,7 +6,7 @@ use super::shell::thread_katex_macros;
 use super::ui::{card_kind_code, render_status_chip};
 use crate::library::parse_source_ref;
 use crate::markdown::{escape_html, render_markdown_for_card, render_markdown_with_math};
-use crate::merkle::{WorkspaceEvaluation, is_check_receipt_current_for_state};
+use crate::merkle::{WorkspaceEvaluation, is_check_receipt_current_cached};
 use crate::model::{
     CardKind, CheckKind, CheckReceipt, ClaimDoc, DerivedClaimState, Lifecycle,
     format_check_output_tails,
@@ -164,7 +164,7 @@ fn render_checks_block(
         };
         let (tone, badge) = match rec {
             None => ("mute", "Unrun".to_string()),
-            Some(r) if !is_check_receipt_current_for_state(td, ch, r, st) => (
+            Some(r) if !is_check_receipt_current_cached(td, ch, r, st) => (
                 "warn",
                 format!("Stale ({})", if r.passed { "pass" } else { "fail" }),
             ),

@@ -569,17 +569,16 @@
     var activeId = pinnedId || hoveredId;
     if (activeId && DATA.nodes[activeId]) {
       var info = DATA.nodes[activeId];
+      var cones = layers ? layers.getCones(activeId) : { upstream: info.upstream || [], downstream: info.downstream || [] };
       var upSet = Object.create(null);
       var downSet = Object.create(null);
       var directSet = Object.create(null);
-      (info.upstream || []).forEach(function (x) {
+      cones.upstream.forEach(function (x) {
         upSet[x] = true;
         var stId = layers ? layers.getActiveStackForChild(x) : null;
         if (stId) upSet[stId] = true;
       });
-      (info.downstream || []).forEach(function (x) {
-        downSet[x] = true;
-      });
+      cones.downstream.forEach(function (x) { downSet[x] = true; });
       edgeEls.forEach(function (el) {
         var f = el.getAttribute("data-from");
         var t = el.getAttribute("data-to");
@@ -653,7 +652,7 @@
           ? ("Revisit when: " + info.revisitWhen)
           : "Pruned approach \u00b7 excluded from Frontier & Referee";
       } else {
-        inspCounts.textContent = "Upstream: " + (info.upstream ? info.upstream.length : 0) + " \u00b7 Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
+        inspCounts.textContent = "Upstream: " + cones.upstream.length + " \u00b7 Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
         if (info.blockers && info.blockers.length > 0) {
           inspBlockers.className = "cb-insp-blockers cb-insp-err";
           var firstB = info.blockers[0] || "";

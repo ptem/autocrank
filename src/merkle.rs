@@ -1,10 +1,13 @@
 mod restamp;
+mod taint_acc;
 pub use restamp::restamp_legacy_receipts;
+use taint_acc::CardTaintAcc;
 
 use crate::library::{EffectiveExcerptStatus, parse_source_ref, resolve_excerpt_context_ref};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -100,9 +103,19 @@ impl std::fmt::Display for CardKey {
 /// Snapshot of on-disk SHA-256 hashes (including transitive local Lean import closures for
 /// `formal_proof` checks) for every check script declared on a card.
 pub fn current_check_file_hashes(thread: &ThreadData, doc: &ClaimDoc) -> BTreeMap<String, String> {
+    let mut cache = crate::lean::LeanEvalCache::default();
+    current_check_file_hashes_cached(thread, doc, &mut cache)
+}
+
+fn current_check_file_hashes_cached(
+    thread: &ThreadData,
+    doc: &ClaimDoc,
+    lean_cache: &mut crate::lean::LeanEvalCache,
+) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for ch in &doc.frontmatter.checks {
-        let h = crate::lean::compute_check_file_hash(&thread.ws_root, &thread.dir, ch)
+        let h = lean_cache
+            .compute_check_file_hash(&thread.ws_root, &thread.dir, ch)
             .unwrap_or_else(|| "MISSING_FILE".to_string());
         out.insert(ch.id.clone(), h);
     }
@@ -236,15 +249,22 @@ struct CachedProofResolution {
     error_message: Option<String>,
 }
 
+#[derive(Default)]
+struct ProofHashCache {
+    entries: BTreeMap<(String, String), CachedProofResolution>,
+    files: crate::proof_file::ProofFileCache,
+}
+
 fn resolve_proof_file_cached<'a>(
-    cache: &'a mut BTreeMap<(String, String), CachedProofResolution>,
+    cache: &'a mut ProofHashCache,
     thread_slug: &str,
     thread_dir: &Path,
     pf: &str,
 ) -> &'a CachedProofResolution {
     let cache_key = (thread_slug.to_string(), pf.to_string());
-    cache.entry(cache_key).or_insert_with(|| {
-        match crate::proof_file::resolve_proof_file(thread_dir, pf) {
+    let files = &mut cache.files;
+    cache.entries.entry(cache_key).or_insert_with(|| {
+        match files.resolve_proof_file(thread_dir, pf) {
             Ok(resolved) => CachedProofResolution {
                 merkle_token: resolved.merkle_hash_token(),
                 error_message: None,
@@ -277,7 +297,7 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
     let mut hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut legacy_dep_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut legacy_excerpt_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
-    let mut proof_cache: BTreeMap<(String, String), CachedProofResolution> = BTreeMap::new();
+    let mut proof_cache = ProofHashCache::default();
     let cycles = find_cycle_nodes(ws);
 
     let canon_opts = HashOptions {
@@ -339,7 +359,8 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
         legacy_dep_hashes: &legacy_dep_hashes,
         legacy_excerpt_hashes: &legacy_excerpt_hashes,
         cycles: &cycles,
-        proof_cache: &proof_cache,
+        proof_cache: &proof_cache.entries,
+        lean_cache: RefCell::new(crate::lean::LeanEvalCache::default()),
     };
     let mut all_states: BTreeMap<CardKey, DerivedClaimState> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
@@ -395,7 +416,7 @@ fn compute_hash(
     opts: HashOptions,
     hashes: &mut BTreeMap<CardKey, String>,
     cycles: &BTreeSet<CardKey>,
-    proof_cache: &mut BTreeMap<(String, String), CachedProofResolution>,
+    proof_cache: &mut ProofHashCache,
 ) -> String {
     if cycles.contains(key) {
         return "CYCLE".to_string();
@@ -715,21 +736,27 @@ pub fn is_check_receipt_current_for_state(
     cur_file.as_deref() == Some(rec.file_hash.as_str())
 }
 
-fn push_taint_entry(entries: &mut Vec<TaintEntry>, entry: TaintEntry) {
-    if let Some(existing) = entries
-        .iter_mut()
-        .find(|e| e.category == entry.category && e.message == entry.message)
-    {
-        if entry.direct && !existing.direct {
-            existing.direct = true;
-            existing.origin = None;
-        }
-        if existing.excerpt_ref.is_none() && entry.excerpt_ref.is_some() {
-            existing.excerpt_ref = entry.excerpt_ref;
-        }
-        return;
+/// Fast check-receipt currency lookup reusing `st.current_check_file_hashes` from `evaluate_workspace`
+/// (zero disk I/O), falling back to `is_check_receipt_current_for_state` when unset.
+pub fn is_check_receipt_current_cached(
+    thread: &ThreadData,
+    spec: &CheckSpec,
+    rec: &CheckReceipt,
+    st: &DerivedClaimState,
+) -> bool {
+    if !st.matches_receipt_hash(&rec.claim_hash) {
+        return false;
     }
-    entries.push(entry);
+    if !is_check_receipt_valid_for_spec(spec, rec) {
+        return false;
+    }
+    if let Some(ref cur_hashes) = st.current_check_file_hashes
+        && let Some(h) = cur_hashes.get(&spec.id)
+    {
+        return h != "MISSING_FILE" && h.as_str() == rec.file_hash.as_str();
+    }
+    let cur_file = crate::lean::compute_check_file_hash(&thread.ws_root, &thread.dir, spec);
+    cur_file.as_deref() == Some(rec.file_hash.as_str())
 }
 
 fn collect_excerpt_taints(
@@ -738,8 +765,7 @@ fn collect_excerpt_taints(
     ex_slug: &str,
     d: &ExcerptDoc,
     seen_ctx: &mut BTreeSet<(String, String)>,
-    taint_entries: &mut Vec<TaintEntry>,
-    diagnostics: &mut Vec<String>,
+    acc: &mut CardTaintAcc,
 ) {
     if d.frontmatter.suspect || d.frontmatter.has_erratum() {
         let message = if d.frontmatter.suspect {
@@ -747,100 +773,82 @@ fn collect_excerpt_taints(
         } else {
             crate::library::format_erratum_taint_message(sid, ex_slug, &d.frontmatter)
         };
-        push_taint_entry(
-            taint_entries,
-            TaintEntry {
-                category: TaintCategory::SuspectSource,
-                kind: TaintKind::SuspectSource,
-                message,
-                direct: true,
-                origin: None,
-                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-            },
-        );
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::SuspectSource,
+            kind: TaintKind::SuspectSource,
+            message,
+            direct: true,
+            origin: None,
+            excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+        });
     }
 
     match ws.library.effective_excerpt_status(sid, ex_slug) {
         EffectiveExcerptStatus::UnreadableReceipt => {
-            diagnostics.push(format!(
+            acc.diagnostics.push(format!(
                 "library excerpt `{sid}#{ex_slug}` has unreadable verification receipt"
             ));
-            push_taint_entry(
-                taint_entries,
-                TaintEntry {
-                    category: TaintCategory::HumanSignoff,
-                    kind: TaintKind::InvalidExcerptReceipt,
-                    message: format!("unreadable receipt: {sid}#{ex_slug}"),
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::HumanSignoff,
+                kind: TaintKind::InvalidExcerptReceipt,
+                message: format!("unreadable receipt: {sid}#{ex_slug}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            });
         }
         EffectiveExcerptStatus::ModifiedAfterVerify => {
-            diagnostics.push(format!(
+            acc.diagnostics.push(format!(
                 "library excerpt `{sid}#{ex_slug}` modified after verification"
             ));
-            push_taint_entry(
-                taint_entries,
-                TaintEntry {
-                    category: TaintCategory::HumanSignoff,
-                    kind: TaintKind::ModifiedExcerpt,
-                    message: format!("modified after verify: {sid}#{ex_slug}"),
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::HumanSignoff,
+                kind: TaintKind::ModifiedExcerpt,
+                message: format!("modified after verify: {sid}#{ex_slug}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            });
         }
         EffectiveExcerptStatus::MissingReceipt => {
-            diagnostics.push(format!(
+            acc.diagnostics.push(format!(
                 "library excerpt `{sid}#{ex_slug}` is marked verified without a receipt in `.evidence/_excerpts/` (re-verify or run `autocrank migrate-hashes` in an interactive terminal)"
             ));
-            push_taint_entry(
-                taint_entries,
-                TaintEntry {
-                    category: TaintCategory::HumanSignoff,
-                    kind: TaintKind::MissingExcerptReceipt,
-                    message: format!("missing receipt: {sid}#{ex_slug}"),
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::HumanSignoff,
+                kind: TaintKind::MissingExcerptReceipt,
+                message: format!("missing receipt: {sid}#{ex_slug}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            });
         }
         EffectiveExcerptStatus::Draft | EffectiveExcerptStatus::OcrUnverified => {
-            push_taint_entry(
-                taint_entries,
-                TaintEntry {
-                    category: TaintCategory::HumanSignoff,
-                    kind: TaintKind::UnverifiedExcerpt,
-                    message: format!("{} excerpt: {sid}#{ex_slug}", d.frontmatter.status.label()),
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::HumanSignoff,
+                kind: TaintKind::UnverifiedExcerpt,
+                message: format!("{} excerpt: {sid}#{ex_slug}", d.frontmatter.status.label()),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            });
         }
         EffectiveExcerptStatus::Verified | EffectiveExcerptStatus::Missing => {}
     }
 
     for cid in &d.frontmatter.conventions {
         if !ws.conventions.symbols.contains_key(cid) {
-            diagnostics.push(format!(
+            acc.diagnostics.push(format!(
                 "excerpt `{sid}#{ex_slug}` references undefined shared convention `{cid}`"
             ));
-            push_taint_entry(
-                taint_entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::BrokenReference,
-                    message: format!("undefined convention: {cid} (on {sid}#{ex_slug})"),
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::BrokenReference,
+                message: format!("undefined convention: {cid} (on {sid}#{ex_slug})"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            });
         }
     }
 
@@ -853,34 +861,28 @@ fn collect_excerpt_taints(
             if let Some(lsrc) = ws.library.index.sources.get(csid)
                 && lsrc.provenance.is_caveat_source()
             {
-                push_taint_entry(
-                    taint_entries,
-                    TaintEntry {
-                        category: TaintCategory::Caveat,
-                        kind: TaintKind::SourceCaveat,
-                        message: format!("{} source: {csid}", lsrc.provenance.label()),
-                        direct: true,
-                        origin: None,
-                        excerpt_ref: None,
-                    },
-                );
-            }
-            collect_excerpt_taints(ws, csid, cex, c_doc, seen_ctx, taint_entries, diagnostics);
-        } else {
-            diagnostics.push(format!(
-                "missing context excerpt `{csid}#{cex}` referenced by `{sid}#{ex_slug}`"
-            ));
-            push_taint_entry(
-                taint_entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::BrokenReference,
-                    message: format!("missing excerpt: {csid}#{cex}"),
+                acc.push_taint(TaintEntry {
+                    category: TaintCategory::Caveat,
+                    kind: TaintKind::SourceCaveat,
+                    message: format!("{} source: {csid}", lsrc.provenance.label()),
                     direct: true,
                     origin: None,
-                    excerpt_ref: Some((csid.to_string(), cex.to_string())),
-                },
-            );
+                    excerpt_ref: None,
+                });
+            }
+            collect_excerpt_taints(ws, csid, cex, c_doc, seen_ctx, acc);
+        } else {
+            acc.diagnostics.push(format!(
+                "missing context excerpt `{csid}#{cex}` referenced by `{sid}#{ex_slug}`"
+            ));
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::BrokenReference,
+                message: format!("missing excerpt: {csid}#{cex}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((csid.to_string(), cex.to_string())),
+            });
         }
     }
 }
@@ -959,12 +961,7 @@ struct DeriveContext<'a> {
     legacy_excerpt_hashes: &'a BTreeMap<CardKey, String>,
     cycles: &'a BTreeSet<CardKey>,
     proof_cache: &'a BTreeMap<(String, String), CachedProofResolution>,
-}
-
-#[derive(Default)]
-struct CardTaintAcc {
-    entries: Vec<TaintEntry>,
-    diagnostics: Vec<String>,
+    lean_cache: RefCell<crate::lean::LeanEvalCache>,
 }
 
 struct CardEvidenceSummary {
@@ -981,21 +978,19 @@ struct CardEvidenceSummary {
     human_stale: bool,
     referee_gap_waived: bool,
     check_modified_since_referee: bool,
+    current_check_file_hashes: BTreeMap<String, String>,
 }
 
 fn push_direct_structural_ref_error(acc: &mut CardTaintAcc, msg: String) {
     acc.diagnostics.push(msg.clone());
-    push_taint_entry(
-        &mut acc.entries,
-        TaintEntry {
-            category: TaintCategory::Structural,
-            kind: TaintKind::BrokenReference,
-            message: msg,
-            direct: true,
-            origin: None,
-            excerpt_ref: None,
-        },
-    );
+    acc.push_taint(TaintEntry {
+        category: TaintCategory::Structural,
+        kind: TaintKind::BrokenReference,
+        message: msg,
+        direct: true,
+        origin: None,
+        excerpt_ref: None,
+    });
 }
 
 /// Phase 1 of `derive_card`: validate locks, corrupt evidence, proof_file, conventions,
@@ -1013,17 +1008,14 @@ fn validate_card_references(
         acc.diagnostics.push(
             "statement lock broken: statement changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
         );
-        push_taint_entry(
-            &mut acc.entries,
-            TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::StatementLockBroken,
-                message: "statement lock broken".into(),
-                direct: true,
-                origin: None,
-                excerpt_ref: None,
-            },
-        );
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::StatementLockBroken,
+            message: "statement lock broken".into(),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        });
     }
 
     if let Some(ev_err) = thread.invalid_evidence.get(&key.card) {
@@ -1031,17 +1023,14 @@ fn validate_card_references(
             "corrupt evidence receipt `.evidence/{}/{}.json`: {ev_err}",
             key.thread, key.card
         ));
-        push_taint_entry(
-            &mut acc.entries,
-            TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::CorruptEvidence,
-                message: format!("corrupt evidence receipt: {ev_err}"),
-                direct: true,
-                origin: None,
-                excerpt_ref: None,
-            },
-        );
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::CorruptEvidence,
+            message: format!("corrupt evidence receipt: {ev_err}"),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        });
     }
 
     if let Some(ref pf) = claim.frontmatter.proof_file {
@@ -1053,34 +1042,28 @@ fn validate_card_references(
         };
         if let Some(msg) = proof_err {
             acc.diagnostics.push(msg.clone());
-            push_taint_entry(
-                &mut acc.entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::BrokenProofFile,
-                    message: msg,
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: None,
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::BrokenProofFile,
+                message: msg,
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            });
         }
     }
     for cid in &claim.frontmatter.conventions {
         if ws.resolve_convention(&key.thread, cid).is_none() {
             acc.diagnostics
                 .push(format!("undefined convention `{cid}`"));
-            push_taint_entry(
-                &mut acc.entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::BrokenReference,
-                    message: format!("undefined convention: {cid}"),
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: None,
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::BrokenReference,
+                message: format!("undefined convention: {cid}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            });
         }
     }
     for raw_ref in &claim.frontmatter.sources {
@@ -1094,17 +1077,14 @@ fn validate_card_references(
                 None => {
                     acc.diagnostics
                         .push(format!("missing library excerpt `{sid}#{ex_slug}`"));
-                    push_taint_entry(
-                        &mut acc.entries,
-                        TaintEntry {
-                            category: TaintCategory::Structural,
-                            kind: TaintKind::BrokenReference,
-                            message: format!("missing excerpt: {sid}#{ex_slug}"),
-                            direct: true,
-                            origin: None,
-                            excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-                        },
-                    );
+                    acc.push_taint(TaintEntry {
+                        category: TaintCategory::Structural,
+                        kind: TaintKind::BrokenReference,
+                        message: format!("missing excerpt: {sid}#{ex_slug}"),
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+                    });
                 }
                 Some(d) => {
                     let mut seen_ctx = BTreeSet::new();
@@ -1115,15 +1095,7 @@ fn validate_card_references(
                         }
                     }
                     seen_ctx.insert((sid.to_string(), ex_slug.to_string()));
-                    collect_excerpt_taints(
-                        ws,
-                        sid,
-                        ex_slug,
-                        d,
-                        &mut seen_ctx,
-                        &mut acc.entries,
-                        &mut acc.diagnostics,
-                    );
+                    collect_excerpt_taints(ws, sid, ex_slug, d, &mut seen_ctx, acc);
                 }
             }
         }
@@ -1142,17 +1114,14 @@ fn validate_card_references(
                     && !(src.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
                 {
                     let (cat, tk) = source_taint_cat(src.provenance);
-                    push_taint_entry(
-                        &mut acc.entries,
-                        TaintEntry {
-                            category: cat,
-                            kind: tk,
-                            message: format!("{} source: {sid}", src.provenance.label()),
-                            direct: true,
-                            origin: None,
-                            excerpt_ref: None,
-                        },
-                    );
+                    acc.push_taint(TaintEntry {
+                        category: cat,
+                        kind: tk,
+                        message: format!("{} source: {sid}", src.provenance.label()),
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    });
                 }
                 if let Some(ref sp) = src.path {
                     match safe_join(&thread.dir, sp) {
@@ -1176,32 +1145,26 @@ fn validate_card_references(
                     && !(lsrc.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
                 {
                     let (cat, tk) = source_taint_cat(lsrc.provenance);
-                    push_taint_entry(
-                        &mut acc.entries,
-                        TaintEntry {
-                            category: cat,
-                            kind: tk,
-                            message: format!("{} source: {sid}", lsrc.provenance.label()),
-                            direct: true,
-                            origin: None,
-                            excerpt_ref: None,
-                        },
-                    );
+                    acc.push_taint(TaintEntry {
+                        category: cat,
+                        kind: tk,
+                        message: format!("{} source: {sid}", lsrc.provenance.label()),
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    });
                 }
             }
             None => {
                 acc.diagnostics.push(format!("undefined source `{sid}`"));
-                push_taint_entry(
-                    &mut acc.entries,
-                    TaintEntry {
-                        category: TaintCategory::Structural,
-                        kind: TaintKind::BrokenReference,
-                        message: format!("missing source: {sid}"),
-                        direct: true,
-                        origin: None,
-                        excerpt_ref: None,
-                    },
-                );
+                acc.push_taint(TaintEntry {
+                    category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenReference,
+                    message: format!("missing source: {sid}"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: None,
+                });
             }
         }
     }
@@ -1273,23 +1236,23 @@ fn propagate_upstream_taints(
         if !exists {
             acc.diagnostics
                 .push(format!("missing upstream card `{dep_disp}`"));
-            push_taint_entry(
-                &mut acc.entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::BrokenReference,
-                    message: format!("missing upstream: {dep_disp}"),
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: None,
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::BrokenReference,
+                message: format!("missing upstream: {dep_disp}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            });
             continue;
         }
         if kind == CardKind::DeadEnd {
             continue;
         }
-        let up = derive_card(ctx, &dk, visiting, states);
+        derive_card(ctx, &dk, visiting, states);
+        let Some(up) = states.get(&dk) else {
+            continue;
+        };
         let up_clean_role = matches!(
             up.state,
             EpistemicState::RefereedPass
@@ -1301,87 +1264,73 @@ fn propagate_upstream_taints(
         if up.state == EpistemicState::DeadEnd {
             acc.diagnostics
                 .push(format!("depends on DEAD card `{dep_disp}`"));
-            push_taint_entry(
-                &mut acc.entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::DeadDep,
-                    message: format!("depends on DEAD card: {dep_disp}"),
-                    direct: true,
-                    origin: Some(dk.to_string()),
-                    excerpt_ref: None,
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::DeadDep,
+                message: format!("depends on DEAD card: {dep_disp}"),
+                direct: true,
+                origin: Some(dk.to_string()),
+                excerpt_ref: None,
+            });
             continue;
         }
         if claim.frontmatter.lifecycle == Lifecycle::Active
             && let Some(dep_doc) = ctx.ws.card(dep_t, dep_c)
             && dep_doc.frontmatter.lifecycle != Lifecycle::Active
         {
-            push_taint_entry(
-                &mut acc.entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::UpstreamStatus,
-                    message: format!("upstream {dep_disp} ({})", dep_doc.frontmatter.lifecycle),
-                    direct: false,
-                    origin: Some(dk.to_string()),
-                    excerpt_ref: None,
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::UpstreamStatus,
+                message: format!("upstream {dep_disp} ({})", dep_doc.frontmatter.lifecycle),
+                direct: false,
+                origin: Some(dk.to_string()),
+                excerpt_ref: None,
+            });
         } else if !up_clean_role {
-            push_taint_entry(
-                &mut acc.entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::UpstreamStatus,
-                    message: format!("upstream {dep_disp} ({})", up.label.to_lowercase()),
-                    direct: false,
-                    origin: Some(dk.to_string()),
-                    excerpt_ref: None,
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::UpstreamStatus,
+                message: format!("upstream {dep_disp} ({})", up.label.to_lowercase()),
+                direct: false,
+                origin: Some(dk.to_string()),
+                excerpt_ref: None,
+            });
         } else if up.has_failed_check {
-            push_taint_entry(
-                &mut acc.entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::UpstreamStatus,
-                    message: format!("upstream {dep_disp} (check failed)"),
-                    direct: false,
-                    origin: Some(dk.to_string()),
-                    excerpt_ref: None,
-                },
-            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::UpstreamStatus,
+                message: format!("upstream {dep_disp} (check failed)"),
+                direct: false,
+                origin: Some(dk.to_string()),
+                excerpt_ref: None,
+            });
         }
         for ut in &up.taint_entries {
-            let normalized = if dep_t != key.thread && ut.kind == TaintKind::UpstreamStatus {
-                let tail = ut
-                    .message
-                    .find(" (")
-                    .map(|idx| &ut.message[idx..])
-                    .unwrap_or("");
-                let disp = if let Some(ref orig) = ut.origin {
-                    let (ot, oc) = parse_card_ref(dep_t, orig);
-                    CardKey::new(ot, oc).display_for(&key.thread)
+            let msg_cow: std::borrow::Cow<'_, str> =
+                if dep_t != key.thread && ut.kind == TaintKind::UpstreamStatus {
+                    let tail = ut.message.find(" (").map_or("", |i| &ut.message[i..]);
+                    let disp = ut.origin.as_deref().map_or_else(
+                        || dk.display_for(&key.thread),
+                        |orig| {
+                            let (ot, oc) = parse_card_ref(dep_t, orig);
+                            CardKey::new(ot, oc).display_for(&key.thread)
+                        },
+                    );
+                    std::borrow::Cow::Owned(format!("upstream {disp}{tail}"))
                 } else {
-                    dk.display_for(&key.thread)
+                    std::borrow::Cow::Borrowed(ut.message.as_str())
                 };
-                format!("upstream {disp}{tail}")
-            } else {
-                ut.message.clone()
-            };
-            push_taint_entry(
-                &mut acc.entries,
-                TaintEntry {
-                    category: ut.category,
-                    kind: ut.kind,
-                    message: normalized,
-                    direct: false,
-                    origin: ut.origin.clone().or_else(|| Some(dk.to_string())),
-                    excerpt_ref: ut.excerpt_ref.clone(),
-                },
-            );
+            if acc.merge_inherited_if_present(ut.category, &msg_cow, &ut.excerpt_ref) {
+                continue;
+            }
+            acc.push_taint(TaintEntry {
+                category: ut.category,
+                kind: ut.kind,
+                message: msg_cow.into_owned(),
+                direct: false,
+                origin: ut.origin.clone().or_else(|| Some(dk.to_string())),
+                excerpt_ref: ut.excerpt_ref.clone(),
+            });
         }
     }
 }
@@ -1394,6 +1343,7 @@ fn evaluate_card_evidence(
     ev: Option<&EvidenceFile>,
     merkle_hash: &str,
     legacy_merkle_hashes: &[&str],
+    lean_cache: &mut crate::lean::LeanEvalCache,
     acc: &mut CardTaintAcc,
 ) -> CardEvidenceSummary {
     let kind = claim.frontmatter.kind;
@@ -1408,7 +1358,7 @@ fn evaluate_card_evidence(
     let mut has_any_passed_check = false;
     let mut has_failed_check = false;
 
-    let cur_check_hashes = current_check_file_hashes(thread, claim);
+    let cur_check_hashes = current_check_file_hashes_cached(thread, claim, lean_cache);
     let mut seen_check_ids: BTreeSet<&str> = BTreeSet::new();
     let mut duplicate_check_ids: BTreeSet<&str> = BTreeSet::new();
     for ch in &claim.frontmatter.checks {
@@ -1419,17 +1369,14 @@ fn evaluate_card_evidence(
     for dup_id in &duplicate_check_ids {
         acc.diagnostics
             .push(format!("duplicate check id `{dup_id}`"));
-        push_taint_entry(
-            &mut acc.entries,
-            TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::DuplicateCheckId,
-                message: format!("duplicate check id `{dup_id}`"),
-                direct: true,
-                origin: None,
-                excerpt_ref: None,
-            },
-        );
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::DuplicateCheckId,
+            message: format!("duplicate check id `{dup_id}`"),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        });
     }
     if let Some(ev) = ev {
         for ch in &claim.frontmatter.checks {
@@ -1493,30 +1440,24 @@ fn evaluate_card_evidence(
         && !has_passed_formal
         && (human_current || (referee_current && referee_verdict == Some(RefereeVerdict::Pass)))
     {
-        push_taint_entry(
-            &mut acc.entries,
-            TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::MissingFormalCheck,
-                message: "formal thread missing passing formal_proof check".into(),
-                direct: true,
-                origin: None,
-                excerpt_ref: None,
-            },
-        );
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::MissingFormalCheck,
+            message: "formal thread missing passing formal_proof check".into(),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        });
     }
     if kind == CardKind::Claim && has_passed_formal && check_modified_since_referee {
-        push_taint_entry(
-            &mut acc.entries,
-            TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::FormalCheckModified,
-                message: "formal check added or modified since last referee pass".into(),
-                direct: true,
-                origin: None,
-                excerpt_ref: None,
-            },
-        );
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::FormalCheckModified,
+            message: "formal check added or modified since last referee pass".into(),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        });
     }
     let referee_gap_waived = kind == CardKind::Claim
         && human_current
@@ -1534,17 +1475,14 @@ fn evaluate_card_evidence(
         && referee_verdict == Some(RefereeVerdict::Gap)
         && !referee_gap_waived
     {
-        push_taint_entry(
-            &mut acc.entries,
-            TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::OpenRefereeGap,
-                message: "open referee gap on current hash".into(),
-                direct: true,
-                origin: None,
-                excerpt_ref: None,
-            },
-        );
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::OpenRefereeGap,
+            message: "open referee gap on current hash".into(),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        });
     }
     if kind == CardKind::Claim
         && human_current
@@ -1552,17 +1490,14 @@ fn evaluate_card_evidence(
         && referee_verdict == Some(RefereeVerdict::Abstain)
         && human.is_some_and(|h| h.note.trim().is_empty())
     {
-        push_taint_entry(
-            &mut acc.entries,
-            TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::AbstainSignoffNoteRequired,
-                message: "referee abstained (sign-off note required)".into(),
-                direct: true,
-                origin: None,
-                excerpt_ref: None,
-            },
-        );
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::AbstainSignoffNoteRequired,
+            message: "referee abstained (sign-off note required)".into(),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        });
     }
 
     CardEvidenceSummary {
@@ -1579,6 +1514,7 @@ fn evaluate_card_evidence(
         human_stale,
         referee_gap_waived,
         check_modified_since_referee,
+        current_check_file_hashes: cur_check_hashes,
     }
 }
 
@@ -1749,9 +1685,9 @@ fn derive_card(
     key: &CardKey,
     visiting: &mut BTreeSet<CardKey>,
     states: &mut BTreeMap<CardKey, DerivedClaimState>,
-) -> DerivedClaimState {
-    if let Some(st) = states.get(key) {
-        return st.clone();
+) {
+    if states.contains_key(key) {
+        return;
     }
 
     let thread = &ctx.ws.threads[&key.thread];
@@ -1818,9 +1754,10 @@ fn derive_card(
             statement_locked,
             statement_lock_broken,
             check_modified_since_referee: false,
+            current_check_file_hashes: None,
         };
-        states.insert(key.clone(), st.clone());
-        return st;
+        states.insert(key.clone(), st);
+        return;
     }
 
     let mut acc = CardTaintAcc::default();
@@ -1831,8 +1768,15 @@ fn derive_card(
         .into_iter()
         .chain(extra_legacy_hashes.iter().map(String::as_str))
         .collect();
-    let ev_summary =
-        evaluate_card_evidence(thread, claim, ev, &merkle_hash, &legacy_refs, &mut acc);
+    let ev_summary = evaluate_card_evidence(
+        thread,
+        claim,
+        ev,
+        &merkle_hash,
+        &legacy_refs,
+        &mut ctx.lean_cache.borrow_mut(),
+        &mut acc,
+    );
     let (state, label, tone, is_clean_green) = classify_epistemic_state(
         kind,
         &ev_summary,
@@ -1871,9 +1815,9 @@ fn derive_card(
         statement_locked,
         statement_lock_broken,
         check_modified_since_referee: ev_summary.check_modified_since_referee,
+        current_check_file_hashes: Some(ev_summary.current_check_file_hashes),
     };
-    states.insert(key.clone(), st.clone());
-    st
+    states.insert(key.clone(), st);
 }
 
 #[cfg(test)]

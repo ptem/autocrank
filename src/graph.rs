@@ -1,3 +1,4 @@
+mod cones;
 mod workspace_lanes;
 pub use workspace_lanes::WorkspaceViewOpts;
 
@@ -7,7 +8,7 @@ use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
 use crate::model::*;
 use crate::workspace::Workspace;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const CARD_W: f64 = 248.0;
 pub const CARD_H: f64 = 92.0;
@@ -350,7 +351,7 @@ pub fn count_direct_card_uses(ws: &Workspace, target_thread: &str, target_card: 
     direct_card_uses(ws, target_thread, target_card).len()
 }
 
-fn precompute_direct_uses(ws: &Workspace) -> BTreeMap<CardKey, usize> {
+pub(crate) fn precompute_direct_uses(ws: &Workspace) -> BTreeMap<CardKey, usize> {
     let mut counts: BTreeMap<CardKey, usize> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for doc in td.claims.values() {
@@ -387,7 +388,7 @@ pub fn card_slot_telemetry(
     if let Some(e) = ev {
         for ck in &doc.frontmatter.checks {
             if let Some(rec) = e.checks.get(&ck.id)
-                && crate::merkle::is_check_receipt_current_for_state(td, ck, rec, st)
+                && crate::merkle::is_check_receipt_current_cached(td, ck, rec, st)
             {
                 if rec.passed {
                     checks_passing += 1;
@@ -623,10 +624,8 @@ pub struct DagLayout {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
     pub lanes: Vec<ThreadLane>,
-    /// Transitive upstream ancestors (`node_id -> [ancestor_id, ...]`)
-    pub upstream: BTreeMap<String, Vec<String>>,
-    /// Transitive downstream blast radius (`node_id -> [descendant_id, ...]`)
-    pub downstream: BTreeMap<String, Vec<String>>,
+    /// Transitive downstream card blast-radius count per node ID (`card:*` descendants only).
+    pub blast_cards: BTreeMap<String, usize>,
     pub card_count: usize,
     pub source_count: usize,
     pub suspect_source_count: usize,
@@ -704,10 +703,20 @@ fn bezier_path(from: &GraphNode, to: &GraphNode, is_cycle: bool) -> String {
 /// Canonical list of active blocker messages for a card, shared by Crank Board,
 /// Workbench left rail, and Workbench header so blocker counts never diverge.
 pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<String> {
+    card_blockers_bounded(st, ev, usize::MAX).0
+}
+
+/// Returns `(up to max_items blocker messages, exact total blocker count)` in O(K) without
+/// allocating strings beyond `max_items`.
+pub fn card_blockers_bounded(
+    st: &DerivedClaimState,
+    ev: Option<&EvidenceFile>,
+    max_items: usize,
+) -> (Vec<String>, usize) {
     let ref_rec = ev.and_then(|e| e.referee.as_ref());
-    let mut blockers = Vec::new();
+    let mut fixed: Vec<String> = Vec::new();
     if st.statement_lock_broken {
-        blockers.push("Statement lock broken".into());
+        fixed.push("Statement lock broken".into());
     }
     if st.state == EpistemicState::Falsified {
         if st.referee_current
@@ -715,15 +724,15 @@ pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<S
             && r.verdict == RefereeVerdict::Fail
             && let Some(lead) = r.lead_finding(140)
         {
-            blockers.push(format!("Referee FAIL: {lead}"));
+            fixed.push(format!("Referee FAIL: {lead}"));
         } else {
-            blockers.push("Falsified (failed check or FAIL verdict)".into());
+            fixed.push("Falsified (failed check or FAIL verdict)".into());
         }
     } else if st.has_failed_check {
-        blockers.push("Bound check failed".into());
+        fixed.push("Bound check failed".into());
     }
     if st.state == EpistemicState::Cycle {
-        blockers.push("Circular dependency".into());
+        fixed.push("Circular dependency".into());
     }
     if st.state == EpistemicState::RefereeGap {
         match ref_rec {
@@ -732,16 +741,16 @@ pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<S
                     .lead_finding(140)
                     .map(|l| format!("Pre-check blocked: {l}"))
                     .unwrap_or_else(|| "Pre-check blocked".into());
-                blockers.push(msg);
+                fixed.push(msg);
             }
             Some(r) => {
                 let msg = r
                     .lead_finding(140)
                     .map(|l| format!("Referee gap: {l}"))
                     .unwrap_or_else(|| "Open blind-referee gap".into());
-                blockers.push(msg);
+                fixed.push(msg);
             }
-            None => blockers.push("Open blind-referee gap".into()),
+            None => fixed.push("Open blind-referee gap".into()),
         }
     }
     if st.state == EpistemicState::RefereeAbstain {
@@ -749,13 +758,19 @@ pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<S
             .and_then(|r| r.lead_finding(140))
             .map(|l| format!("Referee ABSTAIN: {l}"))
             .unwrap_or_else(|| "Referee abstained (human review needed)".into());
-        blockers.push(msg);
+        fixed.push(msg);
     }
     if st.check_modified_since_referee {
-        blockers.push("Check script modified since last referee pass".into());
+        fixed.push("Check script modified since last referee pass".into());
     }
     // Only Structural and SuspectSource taints count as red blockers; passive HumanSignoff
     // (draft/ocr excerpts, scanned PDF) and Caveats are surfaced cleanly via Sign-off.
+    let mut seen: HashSet<&str> = HashSet::with_capacity(fixed.len() + st.taint_entries.len());
+    for s in &fixed {
+        seen.insert(s.as_str());
+    }
+    let mut total = fixed.len();
+    let mut extra: Vec<&str> = Vec::new();
     for te in &st.taint_entries {
         let already_summarized = matches!(te.kind, TaintKind::StatementLockBroken)
             || (te.kind == TaintKind::DependencyCycle && st.state == EpistemicState::Cycle)
@@ -767,12 +782,23 @@ pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<S
             te.category,
             TaintCategory::Structural | TaintCategory::SuspectSource
         ) && !already_summarized
-            && !blockers.contains(&te.message)
+            && seen.insert(te.message.as_str())
         {
-            blockers.push(te.message.clone());
+            total += 1;
+            if fixed.len() + extra.len() < max_items {
+                extra.push(te.message.as_str());
+            }
         }
     }
-    blockers
+    let mut blockers = if max_items == 0 {
+        Vec::new()
+    } else {
+        fixed.truncate(max_items);
+        fixed.extend(extra.into_iter().map(str::to_string));
+        fixed
+    };
+    blockers.truncate(max_items);
+    (blockers, total)
 }
 
 struct CardGeometry {
@@ -891,22 +917,14 @@ fn assign_layers_and_positions(
     let mut placed: BTreeSet<CardKey> = BTreeSet::new();
     let mut back_edges: BTreeSet<(CardKey, CardKey)> = BTreeSet::new();
 
+    let mut ready: BTreeSet<CardKey> = indeg
+        .iter()
+        .filter(|&(_, &d)| d == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
     while topo.len() < all_cards.len() {
-        let ready: Vec<CardKey> = indeg
-            .iter()
-            .filter(|(k, d)| **d == 0 && !placed.contains(*k))
-            .map(|(k, _)| k.clone())
-            .collect();
-        if let Some(next_key) = ready.into_iter().next() {
-            placed.insert(next_key.clone());
-            topo.push(next_key.clone());
-            for v in &succs[&next_key] {
-                if let Some(d) = indeg.get_mut(v)
-                    && *d > 0
-                {
-                    *d -= 1;
-                }
-            }
+        let next_key = if let Some(k) = ready.pop_first() {
+            k
         } else {
             let Some(break_key) = all_cards.iter().find(|k| !placed.contains(*k)).cloned() else {
                 break;
@@ -916,13 +934,17 @@ fn assign_layers_and_positions(
                     back_edges.insert((u.clone(), break_key.clone()));
                 }
             }
-            placed.insert(break_key.clone());
-            topo.push(break_key.clone());
-            for v in &succs[&break_key] {
-                if let Some(d) = indeg.get_mut(v)
-                    && *d > 0
-                {
-                    *d -= 1;
+            break_key
+        };
+        placed.insert(next_key.clone());
+        topo.push(next_key.clone());
+        for v in &succs[&next_key] {
+            if let Some(d) = indeg.get_mut(v)
+                && *d > 0
+            {
+                *d -= 1;
+                if *d == 0 && !placed.contains(v) {
+                    ready.insert(v.clone());
                 }
             }
         }
@@ -1048,8 +1070,8 @@ fn build_card_nodes(
                     | EpistemicState::RefereeAbstain
                     | EpistemicState::Falsified
             );
-        let blockers = card_blockers(st, td.evidence.get(&k.card));
-        if !blockers.is_empty() && !external_cards.contains(k) {
+        let (blockers, card_blocker_ct) = card_blockers_bounded(st, td.evidence.get(&k.card), 3);
+        if card_blocker_ct > 0 && !external_cards.contains(k) {
             blocker_count += 1;
         }
 
@@ -1078,7 +1100,7 @@ fn build_card_nodes(
             st,
             td.evidence.get(&k.card),
             direct_uses,
-            blockers.len(),
+            card_blocker_ct,
         );
         node_index.insert(id.clone(), nodes.len());
         nodes.push(GraphNode {
@@ -1566,11 +1588,10 @@ fn append_source_nodes(
 struct EdgesAndConesOutput {
     edges: Vec<GraphEdge>,
     card_edge_count: usize,
-    upstream: BTreeMap<String, Vec<String>>,
-    downstream: BTreeMap<String, Vec<String>>,
+    blast_cards: BTreeMap<String, usize>,
 }
 
-/// Phase 8: build SVG edges and cycle-safe transitive upstream/downstream node cone maps.
+/// Phase 8: build SVG edges and cycle-safe dense-bitset downstream card blast-radius counts.
 fn build_edges_and_cones(
     ws_eval: &WorkspaceEvaluation,
     nodes: &[GraphNode],
@@ -1579,17 +1600,15 @@ fn build_edges_and_cones(
     back_edges: &BTreeSet<(CardKey, CardKey)>,
     source_edges: Vec<RawSourceEdge>,
 ) -> EdgesAndConesOutput {
-    let mut edges: Vec<GraphEdge> = Vec::new();
-    let mut fwd_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut rev_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let n = nodes.len();
+    let mut edges: Vec<GraphEdge> = Vec::with_capacity(raw_card_edges.len() + source_edges.len());
+    let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
 
     for (u, v) in raw_card_edges {
         let uid = card_node_id(&u.thread, &u.card);
         let vid = card_node_id(&v.thread, &v.card);
-        let Some(&ui) = node_index.get(&uid) else {
-            continue;
-        };
-        let Some(&vi) = node_index.get(&vid) else {
+        let (Some(&ui), Some(&vi)) = (node_index.get(&uid), node_index.get(&vid)) else {
             continue;
         };
         let is_cycle = back_edges.contains(&(u.clone(), v.clone()))
@@ -1605,8 +1624,8 @@ fn build_edges_and_cones(
         };
         let path_d = bezier_path(&nodes[ui], &nodes[vi], is_cycle);
         edges.push(GraphEdge {
-            from: uid.clone(),
-            to: vid.clone(),
+            from: uid,
+            to: vid,
             severity: sev,
             is_cross_thread: u.thread != v.thread,
             is_cycle,
@@ -1614,8 +1633,8 @@ fn build_edges_and_cones(
             is_suspect_source: false,
             path_d,
         });
-        fwd_all.entry(uid.clone()).or_default().push(vid.clone());
-        rev_all.entry(vid).or_default().push(uid);
+        fwd[ui].push(vi);
+        indeg[vi] += 1;
     }
 
     let card_edge_count = edges.len();
@@ -1623,16 +1642,13 @@ fn build_edges_and_cones(
     for raw in source_edges {
         let src_nid = raw.from_node_id;
         let vid = card_node_id(&raw.to_card.thread, &raw.to_card.card);
-        let Some(&ui) = node_index.get(&src_nid) else {
-            continue;
-        };
-        let Some(&vi) = node_index.get(&vid) else {
+        let (Some(&ui), Some(&vi)) = (node_index.get(&src_nid), node_index.get(&vid)) else {
             continue;
         };
         let path_d = bezier_path(&nodes[ui], &nodes[vi], false);
         edges.push(GraphEdge {
-            from: src_nid.clone(),
-            to: vid.clone(),
+            from: src_nid,
+            to: vid,
             severity: raw.severity,
             is_cross_thread: false,
             is_cycle: false,
@@ -1640,44 +1656,15 @@ fn build_edges_and_cones(
             is_suspect_source: raw.is_suspect_source,
             path_d,
         });
-        fwd_all
-            .entry(src_nid.clone())
-            .or_default()
-            .push(vid.clone());
-        rev_all.entry(vid).or_default().push(src_nid);
+        fwd[ui].push(vi);
+        indeg[vi] += 1;
     }
 
-    let bfs = |start: &str, adj: &BTreeMap<String, Vec<String>>| -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let mut q = VecDeque::new();
-        seen.insert(start.to_string());
-        q.push_back(start.to_string());
-        let mut out = Vec::new();
-        while let Some(cur) = q.pop_front() {
-            if let Some(nbrs) = adj.get(&cur) {
-                for n in nbrs {
-                    if seen.insert(n.clone()) {
-                        out.push(n.clone());
-                        q.push_back(n.clone());
-                    }
-                }
-            }
-        }
-        out
-    };
-
-    let mut upstream = BTreeMap::new();
-    let mut downstream = BTreeMap::new();
-    for n in nodes {
-        upstream.insert(n.id.clone(), bfs(&n.id, &rev_all));
-        downstream.insert(n.id.clone(), bfs(&n.id, &fwd_all));
-    }
-
+    let blast_cards = cones::compute_blast_cards(nodes, &fwd, indeg);
     EdgesAndConesOutput {
         edges,
         card_edge_count,
-        upstream,
-        downstream,
+        blast_cards,
     }
 }
 
@@ -1742,8 +1729,7 @@ pub fn build_dag_layout_with_opts(
     let EdgesAndConesOutput {
         edges,
         card_edge_count,
-        upstream,
-        downstream,
+        blast_cards,
     } = build_edges_and_cones(
         ws_eval,
         &nodes,
@@ -1790,8 +1776,7 @@ pub fn build_dag_layout_with_opts(
         nodes,
         edges,
         lanes: geom.lanes,
-        upstream,
-        downstream,
+        blast_cards,
         min_x,
         min_y,
         max_x,
@@ -1820,68 +1805,56 @@ fn barycenter_order(
         }
         r
     };
+    let sort_layer = |vec: &mut Vec<CardKey>,
+                      adj: &BTreeMap<CardKey, BTreeSet<CardKey>>,
+                      ranks: &BTreeMap<CardKey, f64>,
+                      is_forward: bool| {
+        let mut scored: Vec<(f64, CardKey)> = vec
+            .drain(..)
+            .enumerate()
+            .map(|(i, k)| {
+                let mut sum = 0.0f64;
+                let mut cnt = 0usize;
+                if let Some(nbrs) = adj.get(&k) {
+                    for nbr in nbrs {
+                        let is_back = if is_forward {
+                            back_edges.contains(&(nbr.clone(), k.clone()))
+                        } else {
+                            back_edges.contains(&(k.clone(), nbr.clone()))
+                        };
+                        if !is_back && let Some(&rk) = ranks.get(nbr) {
+                            sum += rk;
+                            cnt += 1;
+                        }
+                    }
+                }
+                let score = if cnt == 0 {
+                    i as f64
+                } else {
+                    sum / (cnt as f64)
+                };
+                (score, k)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        vec.extend(scored.into_iter().map(|(_, k)| k));
+    };
 
     for _ in 0..passes {
-        // Forward sweep (order layer by average rank of predecessors)
         let ranks = build_ranks(cols);
         for &l in layer_keys.iter().skip(1) {
             if let Some(vec) = cols.get_mut(&l) {
-                let cur_idx: BTreeMap<CardKey, f64> = vec
-                    .iter()
-                    .enumerate()
-                    .map(|(i, k)| (k.clone(), i as f64))
-                    .collect();
-                vec.sort_by(|a, b| {
-                    let score = |k: &CardKey| -> f64 {
-                        let vals: Vec<f64> = preds
-                            .get(k)
-                            .into_iter()
-                            .flatten()
-                            .filter(|u| !back_edges.contains(&((*u).clone(), k.clone())))
-                            .filter_map(|u| ranks.get(u).copied())
-                            .collect();
-                        if vals.is_empty() {
-                            cur_idx[k]
-                        } else {
-                            vals.iter().sum::<f64>() / (vals.len() as f64)
-                        }
-                    };
-                    score(a)
-                        .partial_cmp(&score(b))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.cmp(b))
-                });
+                sort_layer(vec, preds, &ranks, true);
             }
         }
-        // Backward sweep (order layer by average rank of successors)
         let ranks = build_ranks(cols);
         for &l in layer_keys.iter().rev().skip(1) {
             if let Some(vec) = cols.get_mut(&l) {
-                let cur_idx: BTreeMap<CardKey, f64> = vec
-                    .iter()
-                    .enumerate()
-                    .map(|(i, k)| (k.clone(), i as f64))
-                    .collect();
-                vec.sort_by(|a, b| {
-                    let score = |k: &CardKey| -> f64 {
-                        let vals: Vec<f64> = succs
-                            .get(k)
-                            .into_iter()
-                            .flatten()
-                            .filter(|v| !back_edges.contains(&(k.clone(), (*v).clone())))
-                            .filter_map(|v| ranks.get(v).copied())
-                            .collect();
-                        if vals.is_empty() {
-                            cur_idx[k]
-                        } else {
-                            vals.iter().sum::<f64>() / (vals.len() as f64)
-                        }
-                    };
-                    score(a)
-                        .partial_cmp(&score(b))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.cmp(b))
-                });
+                sort_layer(vec, succs, &ranks, false);
             }
         }
     }
@@ -1953,9 +1926,13 @@ mod tests {
         );
 
         // Blast radius of def-a includes BOTH lem-b and cross-thread thm-c!
-        let br = &layout1.downstream["card:t1/def-a"];
-        assert!(br.contains(&"card:t1/lem-b".to_string()));
-        assert!(br.contains(&"card:t2/thm-c".to_string()));
+        assert_eq!(layout1.blast_cards["card:t1/def-a"], 2);
+        assert!(
+            layout1
+                .edges
+                .iter()
+                .any(|e| e.from == "card:t1/def-a" && e.to == "card:t1/lem-b")
+        );
 
         // Cross-thread edge is flagged as cross-thread
         assert!(
@@ -2075,6 +2052,7 @@ mod tests {
                 statement_locked: false,
                 statement_lock_broken: false,
                 check_modified_since_referee: false,
+                current_check_file_hashes: None,
             }
         };
 
@@ -2685,6 +2663,7 @@ mod tests {
             statement_locked: false,
             statement_lock_broken: false,
             check_modified_since_referee: false,
+            current_check_file_hashes: None,
         };
 
         // 1. Formal claim with modified check since referee: deduplicates FormalCheckModified taint.

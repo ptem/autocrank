@@ -4,13 +4,51 @@ mod checks;
 mod lean;
 mod premises;
 
-use super::shell::{AccessMode, PageChrome, page_shell, render_left_rail};
+use super::shell::{AccessMode, LeftRailReq, PageChrome, page_shell, render_left_rail};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
+use crate::frontier::{FrontierItem, compute_next_frontier};
 use crate::markdown::escape_html;
-use crate::merkle::{ThreadEvaluation, WorkspaceEvaluation};
+use crate::merkle::{CardKey, ThreadEvaluation, WorkspaceEvaluation};
 use crate::model::*;
 use crate::settings::EffectiveSettings;
 use crate::workspace::{ThreadData, Workspace};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+pub(crate) type StaticRailRow = (String, String, String);
+
+/// Shared per-workspace render cache reused across multi-card renders (e.g. `autocrank export`)
+/// so direct-use counts, per-thread frontiers, static left-rail rows, and Lean indices are built once.
+pub struct WorkbenchRenderCache {
+    pub(crate) direct_uses: BTreeMap<CardKey, usize>,
+    pub(crate) lean: lean::WorkbenchLeanCache,
+    frontier_by_thread: RefCell<BTreeMap<String, Vec<FrontierItem>>>,
+    /// Pre-rendered static-export left-rail card HTML split around the `" active"` class insertion point.
+    pub(crate) static_rail_rows: RefCell<BTreeMap<String, Vec<StaticRailRow>>>,
+}
+
+impl WorkbenchRenderCache {
+    pub fn new(ws: &Workspace) -> Self {
+        Self {
+            direct_uses: crate::graph::precompute_direct_uses(ws),
+            lean: lean::WorkbenchLeanCache::default(),
+            frontier_by_thread: RefCell::new(BTreeMap::new()),
+            static_rail_rows: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn frontier_for(
+        &self,
+        ws: &Workspace,
+        ws_eval: &WorkspaceEvaluation,
+        thread_slug: &str,
+    ) -> Vec<FrontierItem> {
+        let mut map = self.frontier_by_thread.borrow_mut();
+        map.entry(thread_slug.to_string())
+            .or_insert_with(|| compute_next_frontier(ws, ws_eval, Some(thread_slug)))
+            .clone()
+    }
+}
 
 #[derive(serde::Serialize)]
 pub struct ClaimPanes {
@@ -39,6 +77,7 @@ pub(super) struct ClaimPaneCtx<'a> {
     pub(super) effective_ref_driver: Option<String>,
     pub(super) runnable: Vec<(&'a str, &'a DriverConfig)>,
     pub(super) auto_fidelity_label: Option<Option<String>>,
+    pub(super) render_cache: Option<&'a WorkbenchRenderCache>,
 }
 
 impl<'a> ClaimPaneCtx<'a> {
@@ -87,11 +126,17 @@ impl<'a> ClaimPaneCtx<'a> {
             effective_ref_driver,
             runnable,
             auto_fidelity_label: None,
+            render_cache: None,
         }
     }
 
     fn with_auto_fidelity_label(mut self, label: Option<Option<String>>) -> Self {
         self.auto_fidelity_label = label;
+        self
+    }
+
+    fn with_render_cache(mut self, cache: Option<&'a WorkbenchRenderCache>) -> Self {
+        self.render_cache = cache;
         self
     }
 
@@ -194,6 +239,7 @@ pub(crate) struct ClaimPaneRenderReq<'a> {
     pub mode: AccessMode,
     pub csrf_token: &'a str,
     pub auto_fidelity_label: Option<Option<String>>,
+    pub render_cache: Option<&'a WorkbenchRenderCache>,
 }
 
 /// Renders only the inner HTML for `#wb-center` and `#wb-right` so full SSR and
@@ -211,9 +257,11 @@ pub(crate) fn render_claim_panes_req(req: ClaimPaneRenderReq<'_>) -> ClaimPanes 
         mode,
         csrf_token,
         auto_fidelity_label,
+        render_cache,
     } = req;
     let ctx = ClaimPaneCtx::new(ws, td, ws_eval, drivers, cid_raw, mode, csrf_token)
-        .with_auto_fidelity_label(auto_fidelity_label);
+        .with_auto_fidelity_label(auto_fidelity_label)
+        .with_render_cache(render_cache);
     let lean = lean::render_lean_column(&ctx);
     let center_html = center::render_center_pane(&ctx, flash, err_flash, active_job, &lean);
 
@@ -393,9 +441,11 @@ pub(crate) struct ClaimWorkbenchRenderReq<'a> {
     pub active_job: Option<super::ActiveJobView<'a>>,
     pub chrome: PageChrome<'a>,
     pub auto_fidelity_label: Option<Option<String>>,
+    pub render_cache: Option<&'a WorkbenchRenderCache>,
 }
 
 /// Full 16:9 three-column card workbench (direct actions in right rail, workspace-wide Merkle DAG).
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "workbench SSR page renderer accepting explicit workspace, thread, filter, flash, and chrome context"
@@ -426,6 +476,7 @@ pub fn render_claim_workbench(
         active_job,
         chrome,
         auto_fidelity_label: None,
+        render_cache: None,
     })
 }
 
@@ -443,20 +494,22 @@ pub(crate) fn render_claim_workbench_req(req: ClaimWorkbenchRenderReq<'_>) -> St
         active_job,
         chrome,
         auto_fidelity_label,
+        render_cache,
     } = req;
     let mode = chrome.mode;
     let csrf_token = chrome.csrf_token;
-    let left_rail = render_left_rail(
+    let left_rail = render_left_rail(LeftRailReq {
         ws,
         td,
         ws_eval,
-        claim_id,
-        None,
+        active_claim: claim_id,
+        active_note: None,
         filter,
         show_inactive,
         mode,
         csrf_token,
-    );
+        render_cache,
+    });
 
     let Some(cid_raw) = claim_id.filter(|id| td.claims.contains_key(*id)) else {
         let slug = escape_html(&td.slug);
@@ -518,6 +571,7 @@ pub(crate) fn render_claim_workbench_req(req: ClaimWorkbenchRenderReq<'_>) -> St
         mode,
         csrf_token,
         auto_fidelity_label,
+        render_cache,
     });
     let slug_esc = escape_html(&td.slug);
     let filter_esc = escape_html(filter);

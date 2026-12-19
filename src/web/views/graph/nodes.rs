@@ -2,10 +2,10 @@ use super::super::shell::AccessMode;
 use super::super::ui::{
     badge_class, card_kind_code, render_live_chip, render_priority_badge, render_status_chip,
 };
-use crate::frontier::{check_card_cookable, compute_open_upstream_deps};
+use crate::frontier::{check_card_cookable, compute_open_upstream_previews};
 use crate::graph::GraphScope;
 use crate::markdown::escape_html;
-use crate::merkle::WorkspaceEvaluation;
+use crate::merkle::{CardKey, WorkspaceEvaluation};
 use crate::model::{CardKind, CardPriority, CheckKind};
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
@@ -19,7 +19,6 @@ pub(super) struct BoardNodeMeta<'a> {
     can_referee: bool,
     can_cook: bool,
     is_non_frontier: bool,
-    open_upstream_deps: Vec<String>,
     has_formal_proof: bool,
     thread: &'a str,
     slug: &'a str,
@@ -58,8 +57,6 @@ pub(super) struct BoardNodeMeta<'a> {
     direct_signoff: usize,
     inherited_signoff: usize,
     blockers: &'a [String],
-    upstream: Vec<String>,
-    downstream: Vec<String>,
     blast_cards: usize,
     referee_report_count: usize,
 }
@@ -68,7 +65,7 @@ pub(super) struct BoardNodesRender<'a> {
     pub(super) nodes_html: String,
     pub(super) meta_map: BTreeMap<String, serde_json::Value>,
     pub(super) frontier_claims: Vec<(&'a crate::graph::GraphNode, bool)>,
-    pub(super) non_frontier_claims: Vec<(&'a crate::graph::GraphNode, Vec<String>, bool)>,
+    pub(super) non_frontier_claims: Vec<(&'a crate::graph::GraphNode, Vec<String>, usize, bool)>,
 }
 
 #[expect(
@@ -80,35 +77,41 @@ pub(super) fn render_board_nodes_and_meta<'a>(
     active_thread: &ThreadData,
     ws_eval: &WorkspaceEvaluation,
     layout: &'a crate::graph::DagLayout,
-    shift_x: f64,
-    shift_y: f64,
+    shift: (f64, f64),
     is_workspace: bool,
     mode: AccessMode,
     active_refs: Option<&BTreeMap<String, String>>,
     active_details: Option<&BTreeMap<String, crate::web::state::ActiveJobInfo>>,
     show_full_slugs: bool,
+    collect_open_lists: bool,
 ) -> BoardNodesRender<'a> {
+    let (shift_x, shift_y) = shift;
     let mut nodes_html = String::new();
     let mut meta_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut frontier_claims: Vec<(&crate::graph::GraphNode, bool)> = Vec::new();
-    let mut non_frontier_claims: Vec<(&crate::graph::GraphNode, Vec<String>, bool)> = Vec::new();
+    let mut non_frontier_claims: Vec<(&crate::graph::GraphNode, Vec<String>, usize, bool)> =
+        Vec::new();
+    let open_up_previews = if !mode.is_read_only() {
+        compute_open_upstream_previews(ws, ws_eval, if collect_open_lists { 3 } else { 0 })
+    } else {
+        BTreeMap::new()
+    };
 
     for n in &layout.nodes {
-        let up = layout.upstream.get(&n.id).cloned().unwrap_or_default();
-        let down = layout.downstream.get(&n.id).cloned().unwrap_or_default();
-        let down_cards = down.iter().filter(|id| id.starts_with("card:")).count();
+        let down_cards = layout.blast_cards.get(&n.id).copied().unwrap_or(0);
         let card_key = format!("{}/{}", n.thread, n.slug);
         let can_referee = n.node_kind == "card" && n.card_kind == Some(CardKind::Claim);
         let in_cook_scope = is_workspace || !n.is_external;
-        let can_cook = n.node_kind == "card"
+        let can_cook = !mode.is_read_only()
+            && n.node_kind == "card"
             && in_cook_scope
             && check_card_cookable(ws, ws_eval, &n.thread, &n.slug).is_ok();
-        let open_up = if can_cook {
-            compute_open_upstream_deps(ws, ws_eval, &n.thread, &n.slug)
+        let open_entry = if can_cook {
+            open_up_previews.get(&CardKey::new(&n.thread, &n.slug))
         } else {
-            Vec::new()
+            None
         };
-        let is_non_frontier = can_cook && !open_up.is_empty();
+        let is_non_frontier = can_cook && open_entry.is_some();
         let has_formal_proof = n.node_kind == "card"
             && ws.card(&n.thread, &n.slug).is_some_and(|d| {
                 d.frontmatter
@@ -117,8 +120,8 @@ pub(super) fn render_board_nodes_and_meta<'a>(
                     .any(|c| c.kind == CheckKind::FormalProof)
             });
         if can_cook {
-            if is_non_frontier {
-                non_frontier_claims.push((n, open_up.clone(), has_formal_proof));
+            if let Some((preview, total)) = open_entry {
+                non_frontier_claims.push((n, preview.clone(), *total, has_formal_proof));
             } else {
                 frontier_claims.push((n, has_formal_proof));
             }
@@ -158,7 +161,6 @@ pub(super) fn render_board_nodes_and_meta<'a>(
             can_referee,
             can_cook,
             is_non_frontier,
-            open_upstream_deps: open_up,
             has_formal_proof,
             thread: &n.thread,
             slug: &n.slug,
@@ -197,8 +199,6 @@ pub(super) fn render_board_nodes_and_meta<'a>(
             direct_signoff: n.direct_signoff_count,
             inherited_signoff: n.inherited_signoff_count,
             blockers: &n.blockers,
-            upstream: up,
-            downstream: down,
             blast_cards: down_cards,
             referee_report_count,
         };
@@ -429,7 +429,6 @@ pub(super) fn collect_board_dead_ends(
                     "canReferee": false,
                     "canCook": false,
                     "isNonFrontier": false,
-                    "openUpstreamDeps": [],
                     "hasFormalProof": false,
                     "thread": dt_slug,
                     "slug": dc_id,

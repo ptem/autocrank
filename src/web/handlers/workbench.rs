@@ -92,6 +92,7 @@ pub async fn thread_workbench_handler(
             mode: state.mode,
             csrf_token: &state.csrf_token,
             auto_fidelity_label: auto_fid,
+            render_cache: None,
         });
         return Ok(json_partial_vary(panes));
     }
@@ -110,6 +111,7 @@ pub async fn thread_workbench_handler(
         active_job: None,
         chrome,
         auto_fidelity_label: auto_fid,
+        render_cache: None,
     });
     Ok(html_partial_vary(html))
 }
@@ -319,6 +321,7 @@ pub async fn workbench_handler(
             mode: state.mode,
             csrf_token: &state.csrf_token,
             auto_fidelity_label: auto_fid,
+            render_cache: None,
         });
         return Ok(json_partial_vary(panes));
     }
@@ -341,6 +344,7 @@ pub async fn workbench_handler(
         active_job,
         chrome,
         auto_fidelity_label: auto_fid,
+        render_cache: None,
     });
     Ok(html_partial_vary(html))
 }

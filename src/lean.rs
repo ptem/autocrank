@@ -1,3 +1,6 @@
+mod eval_cache;
+pub use eval_cache::LeanEvalCache;
+
 use crate::merkle::{CardKey, parse_card_ref, sha256_file};
 use crate::model::{CardKind, CheckKind, CheckSpec, ClaimDoc, Lifecycle};
 use crate::workspace::{ThreadData, Workspace, git_show_workspace_file, safe_join};
@@ -366,114 +369,7 @@ pub fn strip_lean_comments(src: &str) -> String {
 /// (handling multiline `public`/`private`/`meta`/`import`/`all` and multi-module same-line
 /// imports), stopping at the first non-header declaration or command.
 pub fn parse_lean_imports(src: &str) -> Vec<String> {
-    let cleaned = strip_lean_comments(src);
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    // Tokenize with 0-based line indices so multiline `public\nimport\n  MyProj.Secret` parses
-    // cleanly while same-line `import A B` remains supported and never swallows a following
-    // declaration line like `theorem foo`.
-    let mut tokens: Vec<(usize, &str)> = Vec::new();
-    for (line_idx, line) in cleaned.lines().enumerate() {
-        for tok in line.split_whitespace() {
-            tokens.push((line_idx, tok));
-        }
-    }
-
-    let is_header_or_decl_kw = |t: &str| {
-        matches!(
-            t,
-            "prelude"
-                | "module"
-                | "public"
-                | "private"
-                | "meta"
-                | "import"
-                | "namespace"
-                | "section"
-                | "mutual"
-                | "open"
-                | "set_option"
-                | "universe"
-                | "variable"
-                | "theorem"
-                | "lemma"
-                | "def"
-                | "abbrev"
-                | "structure"
-                | "class"
-                | "inductive"
-                | "instance"
-                | "axiom"
-                | "opaque"
-                | "noncomputable"
-                | "protected"
-                | "macro"
-                | "syntax"
-                | "elab"
-                | "notation"
-        )
-    };
-
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = tokens[idx].1.trim_end_matches(';');
-        if matches!(tok, "prelude" | "module") {
-            idx += 1;
-            continue;
-        }
-        // Optional Lean 4.22+ module import modifiers before `import` (may span lines)
-        let mod_start = idx;
-        while idx < tokens.len()
-            && matches!(
-                tokens[idx].1.trim_end_matches(';'),
-                "public" | "private" | "meta"
-            )
-        {
-            idx += 1;
-        }
-        if idx < tokens.len() && tokens[idx].1 == "import" {
-            idx += 1;
-            if idx < tokens.len() && tokens[idx].1 == "all" {
-                idx += 1;
-            }
-            if idx >= tokens.len() {
-                break;
-            }
-            let (first_line, first_raw) = tokens[idx];
-            let first_mod = first_raw.trim_end_matches(';');
-            if is_valid_lean_decl_name(first_mod) && !is_header_or_decl_kw(first_mod) {
-                if seen.insert(first_mod.to_string()) {
-                    out.push(first_mod.to_string());
-                }
-                idx += 1;
-                if !first_raw.ends_with(';') {
-                    // Consume any additional space-separated module names on the SAME line.
-                    while idx < tokens.len() && tokens[idx].0 == first_line {
-                        let raw_next = tokens[idx].1;
-                        let cand = raw_next.trim_end_matches(';');
-                        if is_header_or_decl_kw(cand) || !is_valid_lean_decl_name(cand) {
-                            break;
-                        }
-                        if seen.insert(cand.to_string()) {
-                            out.push(cand.to_string());
-                        }
-                        idx += 1;
-                        if raw_next.ends_with(';') {
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-            break;
-        }
-        // Not an `import` (e.g., `public theorem ...` after header); header ends here.
-        let _ = mod_start;
-        break;
-    }
-
-    out
+    eval_cache::parse_lean_imports_fast(src)
 }
 
 /// Resolve the Lake project working directory for a `.lean` check (matching `runners.rs`),
@@ -1137,8 +1033,13 @@ fn parse_decl_ident(rest: &str) -> Option<&str> {
 /// Extract top-level / namespaced Lean 4 declarations with accurate FQNs and 1-based line numbers.
 /// Correctly tracks unified `namespace` / `section` / `mutual` / `end` scopes, multi-line `@[...]`
 /// attributes, visibility/noncomputable modifiers, `_root_.` prefixes, and Unicode identifiers.
+#[cfg(test)]
 pub fn extract_lean_declarations(src: &str) -> Vec<LeanDeclLocation> {
     let cleaned = strip_lean_comments(src);
+    extract_lean_declarations_from_cleaned(&cleaned)
+}
+
+fn extract_lean_declarations_from_cleaned(cleaned: &str) -> Vec<LeanDeclLocation> {
     let mut stack: Vec<LeanScope> = Vec::new();
     let mut attr_depth = 0usize;
     let mut out = Vec::new();
@@ -1357,32 +1258,42 @@ fn card_declared_lean_symbols(
 }
 
 #[derive(Default)]
-struct LeanAdvisoryCache {
+pub struct LeanAdvisoryCache {
     raw_files: BTreeMap<PathBuf, Option<String>>,
+    cleaned_files: BTreeMap<PathBuf, Option<String>>,
     decls: BTreeMap<PathBuf, Vec<LeanDeclLocation>>,
     closures: BTreeMap<(PathBuf, Option<String>), LeanImportClosure>,
+    eval_cache: LeanEvalCache,
 }
 
 impl LeanAdvisoryCache {
-    fn raw_text(&mut self, abs: &Path) -> Option<&str> {
+    pub fn raw_text(&mut self, abs: &Path) -> Option<&str> {
         self.raw_files
             .entry(abs.to_path_buf())
             .or_insert_with(|| fs::read_to_string(abs).ok())
             .as_deref()
     }
 
-    fn decls_for(&mut self, abs: &Path) -> &[LeanDeclLocation] {
+    fn cleaned_text(&mut self, abs: &Path) -> Option<&str> {
+        if !self.cleaned_files.contains_key(abs) {
+            let cleaned = self.raw_text(abs).map(strip_lean_comments);
+            self.cleaned_files.insert(abs.to_path_buf(), cleaned);
+        }
+        self.cleaned_files.get(abs).and_then(|o| o.as_deref())
+    }
+
+    pub fn decls_for(&mut self, abs: &Path) -> &[LeanDeclLocation] {
         if !self.decls.contains_key(abs) {
             let parsed = self
-                .raw_text(abs)
-                .map(extract_lean_declarations)
+                .cleaned_text(abs)
+                .map(extract_lean_declarations_from_cleaned)
                 .unwrap_or_default();
             self.decls.insert(abs.to_path_buf(), parsed);
         }
         &self.decls[abs]
     }
 
-    fn closure_for(
+    pub fn closure_for(
         &mut self,
         ws_root: &Path,
         thread_dir: &Path,
@@ -1390,18 +1301,17 @@ impl LeanAdvisoryCache {
         module: Option<&str>,
     ) -> &LeanImportClosure {
         let key = (abs.to_path_buf(), module.map(str::to_string));
-        self.closures
-            .entry(key)
-            .or_insert_with(|| resolve_local_lean_imports(ws_root, thread_dir, abs, module))
+        let eval_cache = &mut self.eval_cache;
+        self.closures.entry(key).or_insert_with(|| {
+            eval_cache.resolve_local_lean_imports(ws_root, thread_dir, abs, module)
+        })
     }
 }
 
 impl LeanDeclIndex {
-    /// Build a workspace-wide declaration ownership index from active cards' `formal_proof` check
-    /// `target`s and explicit `frontmatter.lean_decls` (covering `Definition` cards & helper lemmas).
-    pub fn build(ws: &Workspace) -> Self {
+    /// Build a `LeanDeclIndex` while sharing `cache` for subsequent advisory/export lookups.
+    pub fn build_with_cache(ws: &Workspace, cache: &mut LeanAdvisoryCache) -> Self {
         let mut idx = Self::default();
-        let mut cache = LeanAdvisoryCache::default();
 
         for (t_slug, td) in &ws.threads {
             for (c_id, doc) in &td.claims {
@@ -1553,17 +1463,6 @@ pub fn card_bound_lean_files(
     out
 }
 
-/// Collect non-blocking Lean dependency & ownership advisories for a single card.
-pub fn collect_card_lean_advisories(
-    ws: &Workspace,
-    index: &LeanDeclIndex,
-    thread_slug: &str,
-    card_id: &str,
-) -> Vec<LeanAdvisory> {
-    let mut cache = LeanAdvisoryCache::default();
-    collect_card_lean_advisories_cached(ws, index, thread_slug, card_id, &mut cache)
-}
-
 fn collect_card_lean_advisories_cached(
     ws: &Workspace,
     index: &LeanDeclIndex,
@@ -1656,8 +1555,7 @@ fn collect_card_lean_advisories_cached(
     let mut own_rels: BTreeSet<String> = BTreeSet::new();
     let mut imported_rels: BTreeSet<String> = BTreeSet::new();
     let mut closure_rels: BTreeSet<String> = BTreeSet::new();
-    let mut body_tokens: BTreeSet<String> = BTreeSet::new();
-    let mut own_file_scoped_tokens: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut bound_existing: Vec<(&Path, Option<String>)> = Vec::new();
     let mut any_truncated = false;
     for (_rel, abs, mod_opt) in &bound_files {
         if !abs.is_file() {
@@ -1678,8 +1576,46 @@ fn collect_card_lean_advisories_cached(
                 closure_rels.insert(imp_rel.clone());
             }
         }
-        if let Some(raw) = cache.raw_text(abs).map(str::to_string) {
-            let cleaned = strip_lean_comments(&raw);
+        bound_existing.push((abs.as_path(), ws_rel_opt));
+    }
+    if any_truncated {
+        push_adv(
+            "import_scan_truncated",
+            format!(
+                "Local Lean import closure exceeded {MAX_LEAN_LOCAL_IMPORTS} files; advisory scan was truncated"
+            ),
+        );
+    }
+
+    let has_foreign_in_scope = closure_rels.iter().any(|rel| {
+        index.by_file.get(rel).is_some_and(|owners| {
+            owners
+                .iter()
+                .any(|(_, o)| !(o.thread == thread_slug && o.card_id == card_id))
+        })
+    });
+    let has_upstream_lean_def = doc.frontmatter.deps.iter().any(|raw_dep| {
+        let (dt, dc) = parse_card_ref(thread_slug, raw_dep);
+        ws.card(dt, dc).is_some_and(|dep_doc| {
+            dep_doc.frontmatter.kind == CardKind::Definition
+                && dep_doc.frontmatter.lifecycle == Lifecycle::Active
+                && (!dep_doc.frontmatter.lean_decls.is_empty()
+                    || dep_doc.frontmatter.lean_file.is_some()
+                    || dep_doc
+                        .frontmatter
+                        .checks
+                        .iter()
+                        .any(|c| c.kind == CheckKind::FormalProof))
+        })
+    });
+    if !has_foreign_in_scope && !has_upstream_lean_def {
+        return out;
+    }
+
+    let mut body_tokens: BTreeSet<String> = BTreeSet::new();
+    let mut own_file_scoped_tokens: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (abs, ws_rel_opt) in bound_existing {
+        if let Some(cleaned) = cache.cleaned_text(abs).map(str::to_string) {
             body_tokens.extend(collect_lean_ident_tokens(&cleaned));
 
             // For same-file sibling checks, collect tokens strictly from this card's own
@@ -1715,16 +1651,12 @@ fn collect_card_lean_advisories_cached(
             }
         }
     }
-    if any_truncated {
-        push_adv(
-            "import_scan_truncated",
-            format!(
-                "Local Lean import closure exceeded {MAX_LEAN_LOCAL_IMPORTS} files; advisory scan was truncated"
-            ),
-        );
-    }
 
-    let upstream_cone = transitive_upstream_keys(ws, thread_slug, card_id);
+    let upstream_cone = if has_foreign_in_scope {
+        transitive_upstream_keys(ws, thread_slug, card_id)
+    } else {
+        BTreeSet::new()
+    };
 
     // 3. Referenced declaration owned by another card (strictly within our file or local import
     // closure) that is missing from our transitive upstream `deps`.
@@ -1809,10 +1741,21 @@ fn collect_card_lean_advisories_cached(
     out
 }
 
+/// Collect non-blocking Lean dependency & ownership advisories for a single card, reusing `cache`.
+pub fn collect_card_lean_advisories_with_cache(
+    ws: &Workspace,
+    index: &LeanDeclIndex,
+    thread_slug: &str,
+    card_id: &str,
+    cache: &mut LeanAdvisoryCache,
+) -> Vec<LeanAdvisory> {
+    collect_card_lean_advisories_cached(ws, index, thread_slug, card_id, cache)
+}
+
 /// Collect all non-blocking Lean advisories across the workspace (deterministic card order).
 pub fn collect_workspace_lean_advisories(ws: &Workspace) -> Vec<LeanAdvisory> {
-    let index = LeanDeclIndex::build(ws);
     let mut cache = LeanAdvisoryCache::default();
+    let index = LeanDeclIndex::build_with_cache(ws, &mut cache);
     let mut out = Vec::new();
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {

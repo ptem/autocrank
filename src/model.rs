@@ -1659,7 +1659,7 @@ pub enum EpistemicState {
 }
 
 /// Ownership and frontier-blocking semantics of a taint attached to a card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaintCategory {
     /// Agent-actionable structural or proof defect (blocks frontier & enters Frontier).
@@ -1759,13 +1759,10 @@ pub enum BadgeTone {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DerivedClaimState {
     pub merkle_hash: String,
-    /// Backward-compatible legacy Merkle hash (old excerpt status or thread-qualified `DEP:` format),
-    /// populated only when it differs from `merkle_hash`.
+    /// Backward-compatible legacy Merkle hash (populated only when differing from `merkle_hash`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_merkle_hash: Option<String>,
-    /// Additional backward-compatible legacy Merkle hashes when multiple legacy formats differ from
-    /// both `merkle_hash` and `legacy_merkle_hash` (e.g. a card with both unverified excerpts and
-    /// cross-thread dependencies).
+    /// Additional legacy Merkle hashes when multiple legacy formats differ.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_legacy_hashes: Vec<String>,
     pub short_hash: String,
@@ -1794,6 +1791,9 @@ pub struct DerivedClaimState {
     pub statement_locked: bool,
     pub statement_lock_broken: bool,
     pub check_modified_since_referee: bool,
+    /// Precomputed `check_id -> file_hash` (including Lean closure) from `evaluate_workspace`.
+    #[serde(skip)]
+    pub current_check_file_hashes: Option<BTreeMap<String, String>>,
 }
 
 impl DerivedClaimState {

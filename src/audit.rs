@@ -2844,6 +2844,7 @@ mod tests {
             statement_locked: false,
             statement_lock_broken: false,
             check_modified_since_referee: false,
+            current_check_file_hashes: None,
         };
 
         // 1a. Lock(None -> S0) then Referee(S1) captures S0 -> S1

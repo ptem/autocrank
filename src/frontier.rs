@@ -220,45 +220,56 @@ pub fn compute_next_frontier(
     compute_next_frontier_for(ws, eval, thread_filter, None)
 }
 
-/// Compute effective priority (`High` inherits upward from active `Claim` dependents; `Low` stays
-/// direct) for a single card given a prebuilt reverse adjacency map and optional cone filter.
-fn effective_priority_with_rev(
-    ws: &Workspace,
-    rev_adj: &BTreeMap<CardKey, Vec<CardKey>>,
-    cone: Option<&BTreeSet<CardKey>>,
-    key: &CardKey,
-    own: crate::model::CardPriority,
-) -> crate::model::CardPriority {
-    if own == crate::model::CardPriority::High {
-        return crate::model::CardPriority::High;
-    }
-    let ds = collect_downstream_cards(rev_adj, [key.clone()]);
-    let inherited_high = ds.iter().any(|dk| {
-        if let Some(c) = cone
-            && !c.contains(dk)
-        {
-            return false;
-        }
-        ws.card(&dk.thread, &dk.card).is_some_and(|d| {
-            d.frontmatter.lifecycle == Lifecycle::Active
-                && d.frontmatter.kind == CardKind::Claim
-                && d.frontmatter.priority == crate::model::CardPriority::High
-        })
-    });
-    if inherited_high {
-        crate::model::CardPriority::High
-    } else {
-        own
-    }
-}
-
 /// Workspace-wide effective priority map for every active non-`DeadEnd` card (`High` inherits
 /// upward across threads from active downstream `Claim` dependents; `Low` stays direct).
 pub fn compute_effective_priorities(
     ws: &Workspace,
     cone: Option<&BTreeSet<CardKey>>,
 ) -> BTreeMap<CardKey, crate::model::CardPriority> {
-    let rev_adj = build_reverse_adjacency(ws);
+    let mut inherited_high: BTreeSet<CardKey> = BTreeSet::new();
+    let mut queue: VecDeque<CardKey> = VecDeque::new();
+
+    for (t_slug, td) in &ws.threads {
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind != CardKind::Claim
+                || doc.frontmatter.priority != crate::model::CardPriority::High
+            {
+                continue;
+            }
+            let key = CardKey::new(t_slug, c_id);
+            if cone.is_some_and(|c| !c.contains(&key)) {
+                continue;
+            }
+            if inherited_high.insert(key.clone()) {
+                queue.push_back(key);
+            }
+        }
+    }
+
+    // Walk backward along `deps` from active `High`-priority claims (matching the transpose of
+    // `build_reverse_adjacency`, which only includes edges from active non-`DeadEnd` dependents).
+    while let Some(cur) = queue.pop_front() {
+        let Some(doc) = ws.card(&cur.thread, &cur.card) else {
+            continue;
+        };
+        for raw_dep in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(&cur.thread, raw_dep);
+            let Some(dep_doc) = ws.card(dt, dc) else {
+                continue;
+            };
+            if dep_doc.frontmatter.lifecycle != Lifecycle::Active
+                || dep_doc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            let dk = CardKey::new(dt, dc);
+            if inherited_high.insert(dk.clone()) {
+                queue.push_back(dk);
+            }
+        }
+    }
+
     let mut out = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for (c_id, doc) in &td.claims {
@@ -268,8 +279,11 @@ pub fn compute_effective_priorities(
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
-            let eff =
-                effective_priority_with_rev(ws, &rev_adj, cone, &key, doc.frontmatter.priority);
+            let eff = if inherited_high.contains(&key) {
+                crate::model::CardPriority::High
+            } else {
+                doc.frontmatter.priority
+            };
             out.insert(key, eff);
         }
     }
@@ -745,111 +759,11 @@ pub fn check_card_cookable(
     Ok(())
 }
 
-/// Workspace-wide, card-only transitive ancestor map derived directly from raw `doc.frontmatter.deps`
-/// across ALL cards regardless of `lifecycle` (matching `compute_hash` so an inactive intermediate
-/// card cannot bypass same-wave ancestor/descendant rejection).
-/// Keys and values are canonical `"thread/card"` strings.
-pub fn compute_card_ancestors(ws: &Workspace) -> BTreeMap<String, Vec<String>> {
-    let mut out = BTreeMap::new();
-    for (t_slug, td) in &ws.threads {
-        for c_id in td.claims.keys() {
-            let start = CardKey::new(t_slug, c_id);
-            let mut visited: BTreeSet<CardKey> = BTreeSet::new();
-            let mut stack: Vec<CardKey> = vec![start.clone()];
-            visited.insert(start.clone());
-            let mut ancs: BTreeSet<String> = BTreeSet::new();
-            while let Some(cur) = stack.pop() {
-                let Some(doc) = ws.card(&cur.thread, &cur.card) else {
-                    continue;
-                };
-                for raw in &doc.frontmatter.deps {
-                    let (dt, dc) = parse_card_ref(&cur.thread, raw);
-                    let dk = CardKey::new(dt, dc);
-                    if ws.card(dt, dc).is_some() && visited.insert(dk.clone()) {
-                        ancs.insert(dk.to_string());
-                        stack.push(dk);
-                    }
-                }
-            }
-            out.insert(start.to_string(), ancs.into_iter().collect());
-        }
-    }
-    out
-}
-
-fn is_card_directly_unsettled(st: &DerivedClaimState) -> bool {
-    !matches!(
-        st.state,
-        EpistemicState::RefereedPass
-            | EpistemicState::FormalProved
-            | EpistemicState::HumanVerified
-            | EpistemicState::Definition
-            | EpistemicState::Example
-    ) || st.statement_lock_broken
-        || st.has_failed_check
-        || st.taint_entries.iter().any(|t| {
-            t.direct
-                && matches!(
-                    t.category,
-                    TaintCategory::Structural | TaintCategory::SuspectSource
-                )
-        })
-}
-
-/// Compute the sorted display names of unsettled upstream ancestor cards (relative to `thread`)
-/// that keep `thread/card` from turning clean green even if its own checks and blind referee pass.
-pub fn compute_open_upstream_deps(
-    ws: &Workspace,
-    eval: &WorkspaceEvaluation,
-    thread: &str,
-    card: &str,
-) -> Vec<String> {
-    let start = CardKey::new(thread, card);
-    let mut visited: BTreeSet<CardKey> = BTreeSet::new();
-    visited.insert(start.clone());
-    let mut stack: Vec<CardKey> = vec![start];
-    let mut blockers: BTreeSet<String> = BTreeSet::new();
-
-    while let Some(cur) = stack.pop() {
-        let Some(doc) = ws.card(&cur.thread, &cur.card) else {
-            continue;
-        };
-        for raw in &doc.frontmatter.deps {
-            let (dt, dc) = parse_card_ref(&cur.thread, raw);
-            let dk = CardKey::new(dt, dc);
-            if !visited.insert(dk.clone()) {
-                continue;
-            }
-            match eval.card(dt, dc) {
-                Some(up_st) => {
-                    let is_inactive = ws
-                        .card(dt, dc)
-                        .is_some_and(|d| d.frontmatter.lifecycle != Lifecycle::Active);
-                    if is_inactive || is_card_directly_unsettled(up_st) {
-                        blockers.insert(dk.display_for(thread));
-                    }
-                    stack.push(dk);
-                }
-                None => {
-                    blockers.insert(dk.display_for(thread));
-                }
-            }
-        }
-    }
-
-    if blockers.is_empty()
-        && let Some(st) = eval.card(thread, card)
-        && st.has_upstream_structural_taint()
-        && let Some(doc) = ws.card(thread, card)
-    {
-        for raw in &doc.frontmatter.deps {
-            let (dt, dc) = parse_card_ref(thread, raw);
-            blockers.insert(CardKey::new(dt, dc).display_for(thread));
-        }
-    }
-
-    blockers.into_iter().collect()
-}
+mod cones;
+pub use cones::{
+    compute_card_ancestors, compute_card_direct_deps, compute_open_upstream_deps,
+    compute_open_upstream_previews,
+};
 
 /// Root card awaiting human sign-off (direct draft/OCR/tampered excerpts, scanned PDF source,
 /// or a cited `SRC` excerpt flagged `suspect`).

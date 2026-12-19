@@ -11,7 +11,7 @@ pub use signoff::{SignoffModalScope, render_signoff_modal_fragment};
 
 use super::shell::{AccessMode, PageChrome, page_shell};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
-use crate::frontier::compute_card_ancestors;
+use crate::frontier::compute_card_direct_deps;
 use crate::graph::GraphScope;
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
@@ -276,6 +276,7 @@ pub fn render_graph_page_with_opts(
 
     let (lanes_html, edges_svg) =
         super::thread_nav::render_board_lanes_and_edges(&layout, shift_x, shift_y, mode);
+    let collect_open_lists = live_ctx.is_some() && !cli_dev_drivers.is_empty();
     let BoardNodesRender {
         nodes_html,
         mut meta_map,
@@ -286,15 +287,19 @@ pub fn render_graph_page_with_opts(
         active_thread,
         ws_eval,
         &layout,
-        shift_x,
-        shift_y,
+        (shift_x, shift_y),
         is_workspace,
         mode,
         active_refs,
         active_details,
         show_full_slugs,
+        collect_open_lists,
     );
-    let card_ancestors = compute_card_ancestors(ws);
+    let card_deps = if mode.is_read_only() {
+        BTreeMap::new()
+    } else {
+        compute_card_direct_deps(ws)
+    };
     let dead_ends_json = nodes::collect_board_dead_ends(ws, ws_eval, scope, mode, &mut meta_map);
 
     let empty_refs: BTreeMap<String, String> = BTreeMap::new();
@@ -321,6 +326,11 @@ pub fn render_graph_page_with_opts(
     } else {
         format!("/t/{slug_esc}/signoff-modal")
     };
+    let graph_edges_json: Vec<[&str; 2]> = layout
+        .edges
+        .iter()
+        .map(|e| [e.from.as_str(), e.to.as_str()])
+        .collect();
     let source_edges_json: Vec<serde_json::Value> = layout
         .edges
         .iter()
@@ -338,6 +348,7 @@ pub fn render_graph_page_with_opts(
     let payload = serde_json::json!({
         "nodes": meta_map,
         "deadEnds": dead_ends_json,
+        "graphEdges": graph_edges_json,
         "sourceEdges": source_edges_json,
         "shiftX": shift_x,
         "shiftY": shift_y,
@@ -347,7 +358,7 @@ pub fn render_graph_page_with_opts(
         "hasCliDevDriver": !cli_dev_drivers.is_empty(),
         "isWorkspace": is_workspace,
         "activeThread": active_thread.slug,
-        "cardAncestors": card_ancestors,
+        "cardDeps": card_deps,
         "frontierCount": frontier_claims.len(),
         "nonFrontierCount": non_frontier_claims.len(),
         "showFullModelSlugs": show_full_slugs,
@@ -385,7 +396,7 @@ pub fn render_graph_page_with_opts(
             .then_with(|| a.thread.cmp(&b.thread))
             .then_with(|| a.slug.cmp(&b.slug))
     });
-    non_frontier_claims.sort_by(|(a, _, _), (b, _, _)| {
+    non_frontier_claims.sort_by(|(a, _, _, _), (b, _, _, _)| {
         a.effective_priority
             .rank()
             .cmp(&b.effective_priority.rank())

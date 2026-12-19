@@ -76,6 +76,52 @@ window.__autocrankBoardLayers = function (ctx) {
     });
   }
 
+  var fwdAdj = null;
+  var revAdj = null;
+  var coneCache = Object.create(null);
+
+  function ensureGraphAdj() {
+    if (fwdAdj) return;
+    fwdAdj = Object.create(null);
+    revAdj = Object.create(null);
+    var edges = DATA.graphEdges || [];
+    for (var i = 0; i < edges.length; i++) {
+      var u = edges[i][0], v = edges[i][1];
+      if (!fwdAdj[u]) fwdAdj[u] = [];
+      fwdAdj[u].push(v);
+      if (!revAdj[v]) revAdj[v] = [];
+      revAdj[v].push(u);
+    }
+  }
+
+  function bfsCone(start, adj) {
+    var seen = Object.create(null);
+    seen[start] = true;
+    var q = [start], out = [];
+    for (var head = 0; head < q.length; head++) {
+      var nbrs = adj[q[head]];
+      if (!nbrs) continue;
+      for (var i = 0; i < nbrs.length; i++) {
+        var n = nbrs[i];
+        if (!seen[n]) { seen[n] = true; out.push(n); q.push(n); }
+      }
+    }
+    return out;
+  }
+
+  function getCones(id) {
+    var inf = DATA.nodes[id];
+    if (!inf) return { upstream: [], downstream: [] };
+    if (Array.isArray(inf.upstream) && Array.isArray(inf.downstream)) {
+      return { upstream: inf.upstream, downstream: inf.downstream };
+    }
+    if (coneCache[id]) return coneCache[id];
+    ensureGraphAdj();
+    var res = { upstream: bfsCone(id, revAdj), downstream: bfsCone(id, fwdAdj) };
+    coneCache[id] = res;
+    return res;
+  }
+
   function summarizeSourceGroup(g) {
     var total = g.items.length;
     var ver = 0, susp = 0, todo = 0;
@@ -87,7 +133,7 @@ window.__autocrankBoardLayers = function (ctx) {
       if (inf.isSuspect || inf.statusTone === "err") susp++;
       else if (inf.statusTone === "ok") ver++;
       else todo++;
-      (inf.downstream || []).forEach(function (d) { downMap[d] = true; });
+      getCones(id).downstream.forEach(function (d) { downMap[d] = true; });
       if (inf.statusTone !== "ok") directSignoff++;
     });
     (DATA.sourceEdges || []).forEach(function (se) {
@@ -673,6 +719,7 @@ window.__autocrankBoardLayers = function (ctx) {
   return {
     SRC_ITEM_H: SRC_ITEM_H,
     hasAnyMultiSource: hasAnyMultiSource,
+    getCones: getCones,
     layoutSourceStacks: layoutSourceStacks,
     updateScrollGroupEdges: updateScrollGroupEdges,
     getActiveStackForChild: function (id) { return activeStackForChild[id] || null; },

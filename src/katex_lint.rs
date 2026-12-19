@@ -175,11 +175,13 @@ fn find_auto_render_close(
     None
 }
 
-fn line_number_at(src: &str, byte_idx: usize) -> usize {
-    1 + src.as_bytes()[..byte_idx.min(src.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
+fn advance_line_cursor(bytes: &[u8], cursor: &mut usize, line: &mut usize, pos: usize) -> usize {
+    let end = pos.min(bytes.len());
+    if end > *cursor {
+        *line += bytes[*cursor..end].iter().filter(|&&b| b == b'\n').count();
+        *cursor = end;
+    }
+    *line
 }
 
 fn looks_like_unclosed_tex_after_dollar(tail: &str) -> bool {
@@ -259,6 +261,17 @@ pub(crate) fn scan_markdown_math_spans(
     let mut i = 0usize;
     let mut fence: Option<(u8, usize)> = None;
     let mut warnings = unclosed_warnings;
+    let mut line_cursor = 0usize;
+    let mut cur_line = 1usize;
+    let mut push_unclosed = |pos: usize, msg: &str| {
+        if let Some(ref mut w) = warnings {
+            w.push(KatexLintWarning {
+                line: advance_line_cursor(bytes, &mut line_cursor, &mut cur_line, pos),
+                code: "unclosed_math_delimiter",
+                message: msg.into(),
+            });
+        }
+    };
 
     while i < n {
         if let Some(next_i) = advance_code_or_fence(src, i, &mut fence) {
@@ -266,73 +279,43 @@ pub(crate) fn scan_markdown_math_spans(
             continue;
         }
 
-        // Display math `$$...$$` (never fall through to single `$` if unclosed!)
-        if src[i..].starts_with("$$") && !is_escaped_backslash_parity(bytes, i) {
-            if let Some(close_pos) = find_auto_render_close(src, i + 2, "$$", false) {
+        // Display/inline two-byte delimiters (`$$`, `\[`, `\(`)
+        let delim2 = [
+            (
+                "$$",
+                "$$",
+                MathDelimiterKind::DoubleDollar,
+                "Unclosed display math delimiter `$$`",
+            ),
+            (
+                "\\[",
+                "\\]",
+                MathDelimiterKind::Bracket,
+                "Unclosed display math delimiter `\\[`",
+            ),
+            (
+                "\\(",
+                "\\)",
+                MathDelimiterKind::Paren,
+                "Unclosed inline math delimiter `\\(`",
+            ),
+        ]
+        .into_iter()
+        .find(|(open, _, _, _)| src[i..].starts_with(open));
+        if let Some((_, close, kind, err_msg)) = delim2
+            && !is_escaped_backslash_parity(bytes, i)
+        {
+            if let Some(close_pos) = find_auto_render_close(src, i + 2, close, false) {
                 spans.push(ScannedMathSpan {
                     start: i,
                     end: close_pos + 2,
                     inner_start: i + 2,
                     inner_end: close_pos,
-                    kind: MathDelimiterKind::DoubleDollar,
+                    kind,
                 });
                 i = close_pos + 2;
             } else {
-                if let Some(ref mut w) = warnings {
-                    w.push(KatexLintWarning {
-                        line: line_number_at(src, i),
-                        code: "unclosed_math_delimiter",
-                        message: "Unclosed display math delimiter `$$`".into(),
-                    });
-                }
-                i += 2;
-            }
-            continue;
-        }
-
-        // Display math `\[...\]`
-        if src[i..].starts_with("\\[") && !is_escaped_backslash_parity(bytes, i) {
-            if let Some(close_pos) = find_auto_render_close(src, i + 2, "\\]", false) {
-                spans.push(ScannedMathSpan {
-                    start: i,
-                    end: close_pos + 2,
-                    inner_start: i + 2,
-                    inner_end: close_pos,
-                    kind: MathDelimiterKind::Bracket,
-                });
-                i = close_pos + 2;
-            } else {
-                if let Some(ref mut w) = warnings {
-                    w.push(KatexLintWarning {
-                        line: line_number_at(src, i),
-                        code: "unclosed_math_delimiter",
-                        message: "Unclosed display math delimiter `\\[`".into(),
-                    });
-                }
-                i += 2;
-            }
-            continue;
-        }
-
-        // Inline math `\(...\)`
-        if src[i..].starts_with("\\(") && !is_escaped_backslash_parity(bytes, i) {
-            if let Some(close_pos) = find_auto_render_close(src, i + 2, "\\)", false) {
-                spans.push(ScannedMathSpan {
-                    start: i,
-                    end: close_pos + 2,
-                    inner_start: i + 2,
-                    inner_end: close_pos,
-                    kind: MathDelimiterKind::Paren,
-                });
-                i = close_pos + 2;
-            } else {
-                if let Some(ref mut w) = warnings {
-                    w.push(KatexLintWarning {
-                        line: line_number_at(src, i),
-                        code: "unclosed_math_delimiter",
-                        message: "Unclosed inline math delimiter `\\(`".into(),
-                    });
-                }
+                push_unclosed(i, err_msg);
                 i += 2;
             }
             continue;
@@ -352,14 +335,8 @@ pub(crate) fn scan_markdown_math_spans(
                     });
                     i = close_pos + 1;
                     continue;
-                } else if let Some(ref mut w) = warnings
-                    && looks_like_unclosed_tex_after_dollar(&src[i + 1..])
-                {
-                    w.push(KatexLintWarning {
-                        line: line_number_at(src, i),
-                        code: "unclosed_math_delimiter",
-                        message: "Possible unclosed inline math delimiter `$`".into(),
-                    });
+                } else if looks_like_unclosed_tex_after_dollar(&src[i + 1..]) {
+                    push_unclosed(i, "Possible unclosed inline math delimiter `$`");
                 }
             }
         }
@@ -611,6 +588,7 @@ struct MathLintState<'a> {
     frames: Vec<ScriptFrame>,
     left_stack: Vec<(usize, usize)>,
     env_stack: Vec<(String, usize)>,
+    newline_offsets: Option<Vec<usize>>,
 }
 
 impl<'a> MathLintState<'a> {
@@ -630,15 +608,21 @@ impl<'a> MathLintState<'a> {
             frames: vec![ScriptFrame::default()],
             left_stack: Vec::new(),
             env_stack: Vec::new(),
+            newline_offsets: None,
         }
     }
 
-    fn line_at(&self, offset: usize) -> usize {
-        self.base_line
-            + self.bytes[..offset.min(self.bytes.len())]
+    fn line_at(&mut self, offset: usize) -> usize {
+        let end = offset.min(self.bytes.len());
+        let bytes = self.bytes;
+        let nls = self.newline_offsets.get_or_insert_with(|| {
+            bytes
                 .iter()
-                .filter(|&&b| b == b'\n')
-                .count()
+                .enumerate()
+                .filter_map(|(idx, &b)| (b == b'\n').then_some(idx))
+                .collect()
+        });
+        self.base_line + nls.partition_point(|&nl| nl < end)
     }
 
     fn reset_top_frame(&mut self) {
@@ -648,8 +632,9 @@ impl<'a> MathLintState<'a> {
     }
 
     fn push_warn(&mut self, offset: usize, code: &'static str, message: impl Into<String>) {
+        let line = self.line_at(offset);
         self.warnings.push(KatexLintWarning {
-            line: self.line_at(offset),
+            line,
             code,
             message: message.into(),
         });
@@ -1217,11 +1202,18 @@ fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
 /// Deterministically lint all KaTeX math spans inside a Markdown document (cards, notes, conventions).
 /// Uses the exact same code-fence, inline-code, and `auto-render` delimiter scanner as HTML rendering.
 pub fn lint_katex_markdown(input: &str) -> Vec<KatexLintWarning> {
-    let norm = input.replace("\r\n", "\n");
+    let norm: std::borrow::Cow<'_, str> = if input.contains("\r\n") {
+        std::borrow::Cow::Owned(input.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
     let mut warnings = Vec::new();
     let spans = scan_markdown_math_spans(&norm, Some(&mut warnings));
+    let bytes = norm.as_bytes();
+    let mut line_cursor = 0usize;
+    let mut cur_line = 1usize;
     for sp in spans {
-        let base_line = line_number_at(&norm, sp.inner_start);
+        let base_line = advance_line_cursor(bytes, &mut line_cursor, &mut cur_line, sp.inner_start);
         let inner = &norm[sp.inner_start..sp.inner_end];
         let mut span_warnings = lint_katex_math_expr(inner, sp.kind.is_display(), base_line);
         warnings.append(&mut span_warnings);

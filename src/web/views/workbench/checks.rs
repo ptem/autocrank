@@ -2,7 +2,7 @@ use super::super::ui::render_driver_options;
 use super::ClaimPaneCtx;
 use super::lean::LeanPaneRender;
 use crate::markdown::escape_html;
-use crate::merkle::is_check_receipt_current_for_state;
+use crate::merkle::is_check_receipt_current_cached;
 use crate::model::*;
 
 pub(super) fn render_prior_check_failures(
@@ -112,7 +112,7 @@ pub(super) fn render_bound_checks_section(ctx: &ClaimPaneCtx<'_>, lean: &LeanPan
         };
         let (st_cls, st_txt) = match rec {
             None => ("muted", "Unrun".to_string()),
-            Some(r) if !is_check_receipt_current_for_state(ctx.td, ch, r, ctx.st) => (
+            Some(r) if !is_check_receipt_current_cached(ctx.td, ch, r, ctx.st) => (
                 "warning",
                 if ctx.doc.frontmatter.kind == CardKind::DeadEnd
                     && ch.kind == CheckKind::Falsification
@@ -199,7 +199,7 @@ pub(super) fn render_bound_checks_section(ctx: &ClaimPaneCtx<'_>, lean: &LeanPan
                         .to_string(),
                 };
                 let capture_html = if show_capture {
-                    let stmt_tag = if is_check_receipt_current_for_state(ctx.td, ch, r, ctx.st) {
+                    let stmt_tag = if is_check_receipt_current_cached(ctx.td, ch, r, ctx.st) {
                         "current stmt"
                     } else {
                         "prior/stale check"
@@ -234,7 +234,7 @@ pub(super) fn render_bound_checks_section(ctx: &ClaimPaneCtx<'_>, lean: &LeanPan
         };
         let changed_imports_note = if ch.kind == CheckKind::FormalProof
             && let Some(r) = rec
-            && !is_check_receipt_current_for_state(ctx.td, ch, r, ctx.st)
+            && !is_check_receipt_current_cached(ctx.td, ch, r, ctx.st)
             && ctx.st.matches_receipt_hash(&r.claim_hash)
             && let Ok(p) = crate::workspace::safe_join(&ctx.td.dir, &ch.path)
             && p.is_file()

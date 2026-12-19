@@ -205,21 +205,42 @@ window.__autocrankSwarmPreflight = function (ctx) {
   }
 
   function findAncestorDescendantConflict(selectedList) {
+    if (selectedList.length < 2) return null;
+    var selectedSet = Object.create(null);
+    for (var s = 0; s < selectedList.length; s++) selectedSet[selectedList[s]] = true;
+    var depsMap = DATA.cardDeps || null;
     var ancMap = DATA.cardAncestors || {};
     for (var i = 0; i < selectedList.length; i++) {
       var desc = selectedList[i];
-      var ancs = ancMap[desc] || [];
-      for (var j = 0; j < selectedList.length; j++) {
-        if (i === j) continue;
-        var anc = selectedList[j];
-        if (ancs.indexOf(anc) !== -1) {
-          var dp = desc.split("/");
-          var ap = anc.split("/");
-          var sameThread = dp[0] === ap[0];
-          var descDisp = sameThread ? dp.slice(1).join("/") : desc;
-          var ancDisp = sameThread ? ap.slice(1).join("/") : anc;
-          return "`" + descDisp + "` depends on `" + ancDisp + "`: cannot run both in one wave (landing `" + ancDisp + "` immediately stales `" + descDisp + "` receipts).";
+      var hitAnc = null;
+      if (depsMap) {
+        var seen = Object.create(null);
+        seen[desc] = true;
+        var q = [desc];
+        for (var head = 0; head < q.length && !hitAnc; head++) {
+          var ds = depsMap[q[head]];
+          if (!ds) continue;
+          for (var k = 0; k < ds.length; k++) {
+            var nxt = ds[k];
+            if (seen[nxt]) continue;
+            seen[nxt] = true;
+            if (selectedSet[nxt]) { hitAnc = nxt; break; }
+            q.push(nxt);
+          }
         }
+      } else {
+        var ancs = ancMap[desc] || [];
+        for (var j = 0; j < selectedList.length; j++) {
+          if (i !== j && ancs.indexOf(selectedList[j]) !== -1) { hitAnc = selectedList[j]; break; }
+        }
+      }
+      if (hitAnc) {
+        var dp = desc.split("/");
+        var ap = hitAnc.split("/");
+        var sameThread = dp[0] === ap[0];
+        var descDisp = sameThread ? dp.slice(1).join("/") : desc;
+        var ancDisp = sameThread ? ap.slice(1).join("/") : hitAnc;
+        return "`" + descDisp + "` depends on `" + ancDisp + "`: cannot run both in one wave (landing `" + ancDisp + "` immediately stales `" + descDisp + "` receipts).";
       }
     }
     return null;

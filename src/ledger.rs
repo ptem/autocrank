@@ -531,7 +531,7 @@ impl WorkspaceProgressStats {
                             .and_then(|e| e.checks.get(&ch.id))
                             .is_some_and(|rec| {
                                 rec.passed
-                                    && crate::merkle::is_check_receipt_current_for_state(
+                                    && crate::merkle::is_check_receipt_current_cached(
                                         td, ch, rec, st,
                                     )
                             });

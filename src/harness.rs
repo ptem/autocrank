@@ -1192,6 +1192,31 @@ fn collect_post_edit_feedback(ws_root: &Path, edited_rel: &Path) -> (Vec<String>
     }
 
     let rel_str = edited_rel.to_string_lossy().replace('\\', "/");
+    if rel_str.starts_with("threads/")
+        && rel_str.contains("/notes/")
+        && edited_rel
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        let mut errs = Vec::new();
+        let mut warnings = Vec::new();
+        let abs_path = ws_root.join(edited_rel);
+        if abs_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&abs_path)
+        {
+            if crate::merge::has_conflict_markers(&raw) {
+                errs.push(format!(
+                    "{rel_str}: unresolved Git conflict markers (`<<<<<<<`)"
+                ));
+            }
+            for w in crate::markdown::lint_katex_markdown(&raw) {
+                warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
+            }
+        }
+        return (errs, warnings);
+    }
+
     let mut warnings = collect_katex_post_warnings(ws_root, edited_rel, &rel_str);
     let mut errs: Vec<String> = crate::merge::scan_workspace_conflict_markers(ws_root)
         .into_iter()

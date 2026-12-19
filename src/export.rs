@@ -4,9 +4,9 @@ use crate::markdown::{escape_html, note_file_slug, rewrite_html_links};
 use crate::merkle::evaluate_workspace;
 use crate::web::assets;
 use crate::web::views::{
-    LibraryExportCatalog, LibraryViewOpts, ManuscriptViewOpts, PageChrome, render_claim_workbench,
-    render_graph_page, render_ledger_page, render_library_page_with_catalog,
-    render_manuscript_page, render_notes_workbench,
+    ClaimWorkbenchRenderReq, LibraryExportCatalog, LibraryViewOpts, ManuscriptViewOpts, PageChrome,
+    WorkbenchRenderCache, render_claim_workbench_req, render_graph_page, render_ledger_page,
+    render_library_page_with_catalog, render_manuscript_page, render_notes_workbench,
 };
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Result, bail};
@@ -39,38 +39,43 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
 
     // 2. Render every thread (workbench index, every card, routes, ledger, notes)
     let ws_eval = evaluate_workspace(&ws);
+    let wb_cache = WorkbenchRenderCache::new(&ws);
     for (slug, td) in &ws.threads {
         let first_claim = td.default_card_id();
 
-        let index_html = render_claim_workbench(
-            &ws,
+        let index_html = render_claim_workbench_req(ClaimWorkbenchRenderReq {
+            ws: &ws,
             td,
-            &ws_eval,
-            &drivers,
-            first_claim,
-            "all",
-            false,
-            None,
-            None,
-            None,
-            chrome.clone(),
-        );
+            ws_eval: &ws_eval,
+            drivers: &drivers,
+            claim_id: first_claim,
+            filter: "all",
+            show_inactive: false,
+            flash: None,
+            err_flash: None,
+            active_job: None,
+            chrome: chrome.clone(),
+            auto_fidelity_label: None,
+            render_cache: Some(&wb_cache),
+        });
         write_page(out_dir, &format!("t/{slug}"), &index_html, &mut stats)?;
 
         for cid in td.claims.keys() {
-            let html = render_claim_workbench(
-                &ws,
+            let html = render_claim_workbench_req(ClaimWorkbenchRenderReq {
+                ws: &ws,
                 td,
-                &ws_eval,
-                &drivers,
-                Some(cid.as_str()),
-                "all",
-                false,
-                None,
-                None,
-                None,
-                chrome.clone(),
-            );
+                ws_eval: &ws_eval,
+                drivers: &drivers,
+                claim_id: Some(cid.as_str()),
+                filter: "all",
+                show_inactive: false,
+                flash: None,
+                err_flash: None,
+                active_job: None,
+                chrome: chrome.clone(),
+                auto_fidelity_label: None,
+                render_cache: Some(&wb_cache),
+            });
             write_page(out_dir, &format!("t/{slug}/c/{cid}"), &html, &mut stats)?;
         }
 

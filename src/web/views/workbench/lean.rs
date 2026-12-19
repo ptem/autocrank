@@ -1,8 +1,26 @@
 use super::ClaimPaneCtx;
 use crate::markdown::escape_html;
-use crate::merkle::is_check_receipt_current_for_state;
+use crate::merkle::is_check_receipt_current_cached;
 use crate::model::*;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Reusable Lean declaration index and file/closure cache shared across multi-card renders
+/// (e.g. `autocrank export`) so `LeanDeclIndex::build` and `.lean` file reads run once instead of
+/// once per card.
+#[derive(Default)]
+pub struct WorkbenchLeanCache {
+    decl_index: OnceCell<crate::lean::LeanDeclIndex>,
+    advisory_cache: RefCell<crate::lean::LeanAdvisoryCache>,
+}
+
+impl WorkbenchLeanCache {
+    fn decl_index(&self, ws: &crate::workspace::Workspace) -> &crate::lean::LeanDeclIndex {
+        self.decl_index.get_or_init(|| {
+            crate::lean::LeanDeclIndex::build_with_cache(ws, &mut self.advisory_cache.borrow_mut())
+        })
+    }
+}
 
 pub(super) struct LeanPaneRender {
     pub(super) html: String,
@@ -12,15 +30,11 @@ pub(super) struct LeanPaneRender {
 }
 
 fn render_lean_imports_bar(
-    ctx: &ClaimPaneCtx<'_>,
     decl_index: &crate::lean::LeanDeclIndex,
     advisories: &[crate::lean::LeanAdvisory],
     idx: usize,
-    abs_path: &std::path::Path,
-    mod_opt: Option<&str>,
+    closure: &crate::lean::LeanImportClosure,
 ) -> String {
-    let closure =
-        crate::lean::resolve_local_lean_imports(&ctx.ws.root, &ctx.td.dir, abs_path, mod_opt);
     let show_advisories = idx == 0 && !advisories.is_empty();
     if closure.imports.is_empty() && !show_advisories {
         return String::new();
@@ -93,9 +107,22 @@ pub(super) fn render_lean_column(ctx: &ClaimPaneCtx<'_>) -> LeanPaneRender {
     }
 
     const MAX_LEAN_VIEW_BYTES: usize = 256 * 1024;
-    let decl_index = crate::lean::LeanDeclIndex::build(ctx.ws);
-    let advisories =
-        crate::lean::collect_card_lean_advisories(ctx.ws, &decl_index, &ctx.td.slug, ctx.cid_raw);
+    let local_cache;
+    let lc = match ctx.render_cache {
+        Some(rc) => &rc.lean,
+        None => {
+            local_cache = WorkbenchLeanCache::default();
+            &local_cache
+        }
+    };
+    let decl_index = lc.decl_index(ctx.ws);
+    let advisories = crate::lean::collect_card_lean_advisories_with_cache(
+        ctx.ws,
+        decl_index,
+        &ctx.td.slug,
+        ctx.cid_raw,
+        &mut lc.advisory_cache.borrow_mut(),
+    );
     let mut file_opts = String::new();
     let mut panels_html = String::new();
     let mut any_target_line = false;
@@ -108,11 +135,15 @@ pub(super) fn render_lean_column(ctx: &ClaimPaneCtx<'_>) -> LeanPaneRender {
             p = escape_html(rel_path)
         ));
 
-        let raw_opt = std::fs::read_to_string(abs_path).ok();
-        let decls = raw_opt
-            .as_deref()
-            .map(crate::lean::extract_lean_declarations)
-            .unwrap_or_default();
+        let (raw_opt, decls, closure) = {
+            let mut adv_cache = lc.advisory_cache.borrow_mut();
+            let raw_opt = adv_cache.raw_text(abs_path).map(str::to_string);
+            let decls = adv_cache.decls_for(abs_path).to_vec();
+            let closure = adv_cache
+                .closure_for(&ctx.ws.root, &ctx.td.dir, abs_path, mod_opt.as_deref())
+                .clone();
+            (raw_opt, decls, closure)
+        };
 
         let mut file_targets: Vec<(String, Option<usize>)> = Vec::new();
         let mut seen_t: BTreeSet<String> = BTreeSet::new();
@@ -172,7 +203,7 @@ pub(super) fn render_lean_column(ctx: &ClaimPaneCtx<'_>) -> LeanPaneRender {
             let rec = ctx.ev.and_then(|e| e.checks.get(&ch.id));
             let (cls, lbl) = match rec {
                 None => ("muted", "Unrun"),
-                Some(r) if !is_check_receipt_current_for_state(ctx.td, ch, r, ctx.st) => (
+                Some(r) if !is_check_receipt_current_cached(ctx.td, ch, r, ctx.st) => (
                     "warning",
                     if r.passed {
                         "Stale (pass)"
@@ -212,14 +243,7 @@ pub(super) fn render_lean_column(ctx: &ClaimPaneCtx<'_>) -> LeanPaneRender {
             )
         };
 
-        let imports_bar = render_lean_imports_bar(
-            ctx,
-            &decl_index,
-            &advisories,
-            idx,
-            abs_path,
-            mod_opt.as_deref(),
-        );
+        let imports_bar = render_lean_imports_bar(decl_index, &advisories, idx, &closure);
 
         let code_html = match raw_opt {
             None => format!(

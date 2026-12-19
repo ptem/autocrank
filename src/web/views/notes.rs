@@ -1,4 +1,4 @@
-use super::shell::{AccessMode, PageChrome, page_shell, render_left_rail};
+use super::shell::{AccessMode, LeftRailReq, PageChrome, page_shell, render_left_rail};
 use crate::drivers::{DriversFile, runnable_drivers};
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_for_path,
@@ -312,17 +312,18 @@ pub fn render_notes_workbench(
         .and_then(|f| td.notes.iter().find(|n| n.slug == f))
         .or_else(|| td.notes.first());
     let active_slug = active_note.map(|n| n.slug.as_str());
-    let left_rail = render_left_rail(
+    let left_rail = render_left_rail(LeftRailReq {
         ws,
         td,
         ws_eval,
-        None,
-        active_slug,
-        "all",
-        false,
+        active_claim: None,
+        active_note: active_slug,
+        filter: "all",
+        show_inactive: false,
         mode,
         csrf_token,
-    );
+        render_cache: None,
+    });
     let slug = escape_html(&td.slug);
 
     let mut flash_html = String::new();

@@ -500,75 +500,78 @@ pub fn page_shell(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal left-rail card list renderer"
+    reason = "internal left-rail card row split renderer"
 )]
-fn render_left_rail_claim_items(
-    ws: &Workspace,
+fn render_left_rail_claim_rows(
     td: &ThreadData,
     eval: &crate::merkle::ThreadEvaluation,
     ordered_ids: &[(String, Option<usize>)],
     frontier_rank_map: &BTreeMap<String, usize>,
     frontier_prio_map: &BTreeMap<String, CardPriority>,
-    active_claim: Option<&str>,
+    direct_uses_map: &BTreeMap<crate::merkle::CardKey, usize>,
     slug: &str,
     filter: &str,
     inact_q: &str,
     mode: AccessMode,
-) -> String {
-    let mut claim_items = String::new();
-    for (id, explicit_rank) in ordered_ids {
-        let Some(doc) = td.claims.get(id) else {
-            continue;
-        };
-        let st = &eval.states[id];
-        let is_act = active_claim == Some(id.as_str());
-        let act_cls = if is_act { " active" } else { "" };
-        let claim_href = if mode.is_static_export() {
-            format!("/t/{slug}/c/{cid}", cid = escape_html(id))
-        } else {
-            format!(
-                "/t/{slug}/c/{cid}?filter={f}{inact_q}",
-                cid = escape_html(id),
-                f = escape_html(filter)
-            )
-        };
-        let frontier_rank = explicit_rank.or_else(|| frontier_rank_map.get(id).copied());
-        let rank_tag = frontier_rank
-            .map(|r| format!(r#"<span class="rail-frontier-rank">#{r}</span>"#))
-            .unwrap_or_default();
-        let kind_lbl = card_kind_code(doc.frontmatter.kind);
-        let eff_prio = frontier_prio_map
-            .get(id)
-            .copied()
-            .unwrap_or(doc.frontmatter.priority);
-        let prio_tag =
-            render_priority_badge(doc.frontmatter.priority, eff_prio, "Low frontier priority");
-        let lock_tag = if st.statement_lock_broken {
-            r#"<span class="c-lock is-err" title="Statement lock broken" aria-label="Statement lock broken">&#x1F513;</span>"#
-        } else if st.statement_locked {
-            r#"<span class="c-lock" title="Statement locked" aria-label="Statement locked">&#x1F512;</span>"#
-        } else {
-            ""
-        };
-        let glyph = crate::graph::card_status_glyph(st);
-        let blocker_ct = crate::graph::card_blockers(st, td.evidence.get(id)).len();
-        let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, id);
-        let (foot_left, foot_right, foot_left_err, foot_right_tone) =
-            crate::graph::card_slot_telemetry(
-                td,
-                doc,
-                st,
-                td.evidence.get(id),
-                direct_uses,
-                blocker_ct,
+) -> Vec<(String, String, String)> {
+    ordered_ids
+        .iter()
+        .filter_map(|(id, explicit_rank)| {
+            let doc = td.claims.get(id)?;
+            let st = &eval.states[id];
+            let claim_href = if mode.is_static_export() {
+                format!("/t/{slug}/c/{cid}", cid = escape_html(id))
+            } else {
+                format!(
+                    "/t/{slug}/c/{cid}?filter={f}{inact_q}",
+                    cid = escape_html(id),
+                    f = escape_html(filter)
+                )
+            };
+            let rank_tag = explicit_rank
+                .or_else(|| frontier_rank_map.get(id).copied())
+                .map(|r| format!(r#"<span class="rail-frontier-rank">#{r}</span>"#))
+                .unwrap_or_default();
+            let kind_lbl = card_kind_code(doc.frontmatter.kind);
+            let eff_prio = frontier_prio_map
+                .get(id)
+                .copied()
+                .unwrap_or(doc.frontmatter.priority);
+            let prio_tag =
+                render_priority_badge(doc.frontmatter.priority, eff_prio, "Low frontier priority");
+            let lock_tag = if st.statement_lock_broken {
+                r#"<span class="c-lock is-err" title="Statement lock broken" aria-label="Statement lock broken">&#x1F513;</span>"#
+            } else if st.statement_locked {
+                r#"<span class="c-lock" title="Statement locked" aria-label="Statement locked">&#x1F512;</span>"#
+            } else {
+                ""
+            };
+            let glyph = crate::graph::card_status_glyph(st);
+            let blocker_ct = crate::graph::card_blockers_bounded(st, td.evidence.get(id), 0).1;
+            let direct_uses = direct_uses_map
+                .get(&crate::merkle::CardKey::new(&td.slug, id))
+                .copied()
+                .unwrap_or(0);
+            let (foot_left, foot_right, foot_left_err, foot_right_tone) =
+                crate::graph::card_slot_telemetry(
+                    td,
+                    doc,
+                    st,
+                    td.evidence.get(id),
+                    direct_uses,
+                    blocker_ct,
+                );
+            let status_html =
+                render_status_chip(glyph.tone, glyph.quiet_code, glyph.human_verified);
+            let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
+            let fl_cls = if foot_left_err { "t-err" } else { "t-sub" };
+            let fl_err_flag = if foot_left_err { "1" } else { "0" };
+            let prefix = format!(
+                r#"<a href="{claim_href}" class="scard ws-card st-{st_tone}"#,
+                st_tone = glyph.tone
             );
-        let status_html = render_status_chip(glyph.tone, glyph.quiet_code, glyph.human_verified);
-        let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
-        let fl_cls = if foot_left_err { "t-err" } else { "t-sub" };
-        let fl_err_flag = if foot_left_err { "1" } else { "0" };
-
-        claim_items.push_str(&format!(
-            r#"<a href="{claim_href}" class="scard ws-card st-{st_tone}{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{fl_esc}" data-foot-left-err="{fl_err_flag}" data-foot-right="{fr_esc}" data-foot-right-tone="{fr_tone}" title="{title_esc} — {state_lbl}">
+            let suffix = format!(
+                r#"" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{fl_esc}" data-foot-left-err="{fl_err_flag}" data-foot-right="{fr_esc}" data-foot-right-tone="{fr_tone}" title="{title_esc} — {state_lbl}">
   <div class="top-sweep" aria-hidden="true"></div>
   <div class="slot-top">
     <span class="slot-top-left"><span class="c-kind">{kind_lbl}</span>{rank_tag}{prio_tag}{lock_tag}</span>
@@ -580,20 +583,36 @@ fn render_left_rail_claim_items(
     <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
   </div>
 </a>"#,
-            st_tone = glyph.tone,
-            fl_esc = escape_html(&foot_left),
-            fr_esc = escape_html(&foot_right),
-            fr_tone = foot_right_tone,
-            title_esc = escape_html(&doc.frontmatter.title),
-            state_lbl = escape_html(&st.label),
-        ));
+                st_tone = glyph.tone,
+                fl_esc = escape_html(&foot_left),
+                fr_esc = escape_html(&foot_right),
+                fr_tone = foot_right_tone,
+                title_esc = escape_html(&doc.frontmatter.title),
+                state_lbl = escape_html(&st.label),
+            );
+            Some((id.clone(), prefix, suffix))
+        })
+        .collect()
+}
+
+fn assemble_left_rail_claim_rows(
+    rows: &[(String, String, String)],
+    active_claim: Option<&str>,
+) -> String {
+    if rows.is_empty() {
+        return r#"<div class="small muted" style="padding:6px 4px">No matching cards.</div>"#
+            .into();
     }
-    if claim_items.is_empty() {
-        claim_items.push_str(
-            r#"<div class="small muted" style="padding:6px 4px">No matching cards.</div>"#,
-        );
+    let cap: usize = rows.iter().map(|(_, p, s)| p.len() + s.len() + 8).sum();
+    let mut buf = String::with_capacity(cap);
+    for (id, prefix, suffix) in rows {
+        buf.push_str(prefix);
+        if active_claim == Some(id.as_str()) {
+            buf.push_str(" active");
+        }
+        buf.push_str(suffix);
     }
-    claim_items
+    buf
 }
 
 #[expect(
@@ -687,25 +706,39 @@ fn render_left_rail_dead_section(
 }
 
 /// Shared left rail: filterable claims list + notes/scratch list, always visible in 16:9 Workbench.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared left-rail SSR renderer accepting workspace, thread, filter, and mode parameters"
-)]
-pub(super) fn render_left_rail(
-    ws: &Workspace,
-    td: &ThreadData,
-    ws_eval: &WorkspaceEvaluation,
-    active_claim: Option<&str>,
-    active_note: Option<&str>,
-    filter: &str,
-    show_inactive: bool,
-    mode: AccessMode,
-    csrf_token: &str,
-) -> String {
+pub(super) struct LeftRailReq<'a> {
+    pub ws: &'a Workspace,
+    pub td: &'a ThreadData,
+    pub ws_eval: &'a WorkspaceEvaluation,
+    pub active_claim: Option<&'a str>,
+    pub active_note: Option<&'a str>,
+    pub filter: &'a str,
+    pub show_inactive: bool,
+    pub mode: AccessMode,
+    pub csrf_token: &'a str,
+    pub render_cache: Option<&'a super::workbench::WorkbenchRenderCache>,
+}
+
+pub(super) fn render_left_rail(req: LeftRailReq<'_>) -> String {
+    let LeftRailReq {
+        ws,
+        td,
+        ws_eval,
+        active_claim,
+        active_note,
+        filter,
+        show_inactive,
+        mode,
+        csrf_token,
+        render_cache,
+    } = req;
     let eval = &ws_eval.threads[&td.slug];
     let slug = escape_html(&td.slug);
     let inact_q = if show_inactive { "&inactive=1" } else { "" };
-    let frontier_items = compute_next_frontier(ws, ws_eval, Some(&td.slug));
+    let frontier_items = match render_cache {
+        Some(rc) => rc.frontier_for(ws, ws_eval, &td.slug),
+        None => compute_next_frontier(ws, ws_eval, Some(&td.slug)),
+    };
 
     let ordered_ids: Vec<(String, Option<usize>)> = if filter == "frontier" {
         frontier_items
@@ -779,19 +812,50 @@ pub(super) fn render_left_rail(
         .map(|item| (item.card.clone(), item.priority))
         .collect();
 
-    let claim_items = render_left_rail_claim_items(
-        ws,
-        td,
-        eval,
-        &ordered_ids,
-        &frontier_rank_map,
-        &frontier_prio_map,
-        active_claim,
-        &slug,
-        filter,
-        inact_q,
-        mode,
-    );
+    let local_direct_uses;
+    let direct_uses_map = match render_cache {
+        Some(rc) => &rc.direct_uses,
+        None => {
+            local_direct_uses = crate::graph::precompute_direct_uses(ws);
+            &local_direct_uses
+        }
+    };
+    let claim_items = if let Some(rc) = render_cache
+        && mode.is_static_export()
+        && filter == "all"
+        && !show_inactive
+    {
+        let mut cache_map = rc.static_rail_rows.borrow_mut();
+        let rows = cache_map.entry(td.slug.clone()).or_insert_with(|| {
+            render_left_rail_claim_rows(
+                td,
+                eval,
+                &ordered_ids,
+                &frontier_rank_map,
+                &frontier_prio_map,
+                direct_uses_map,
+                &slug,
+                filter,
+                inact_q,
+                mode,
+            )
+        });
+        assemble_left_rail_claim_rows(rows, active_claim)
+    } else {
+        let rows = render_left_rail_claim_rows(
+            td,
+            eval,
+            &ordered_ids,
+            &frontier_rank_map,
+            &frontier_prio_map,
+            direct_uses_map,
+            &slug,
+            filter,
+            inact_q,
+            mode,
+        );
+        assemble_left_rail_claim_rows(&rows, active_claim)
+    };
 
     let new_claim_form = if mode.is_read_only() {
         String::new()

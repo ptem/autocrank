@@ -6,7 +6,7 @@ use crate::model::CardPriority;
 
 pub(super) fn render_board_swarm_modal(
     frontier_claims: &[(&crate::graph::GraphNode, bool)],
-    non_frontier_claims: &[(&crate::graph::GraphNode, Vec<String>, bool)],
+    non_frontier_claims: &[(&crate::graph::GraphNode, Vec<String>, usize, bool)],
     cli_dev_drivers: &[(&str, &DriverConfig)],
     runnable: &[(&str, &DriverConfig)],
     eff_settings: Option<&crate::settings::EffectiveSettings>,
@@ -57,7 +57,7 @@ pub(super) fn render_board_swarm_modal(
     };
 
     let mut nonfrontier_checklist_html = String::new();
-    for (nfc, open_up, has_fp) in non_frontier_claims {
+    for (nfc, open_up, open_total, has_fp) in non_frontier_claims {
         let ck = format!("{}/{}", nfc.thread, nfc.slug);
         let fp_flag = if *has_fp { "1" } else { "0" };
         let prio_str = nfc.effective_priority.label();
@@ -74,8 +74,14 @@ pub(super) fn render_board_swarm_modal(
         let up_note = if open_up.is_empty() {
             String::new()
         } else {
+            let extra = open_total.saturating_sub(open_up.len());
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
             format!(
-                " &middot; open upstream: {}",
+                " &middot; open upstream: {}{suffix}",
                 escape_html(&open_up.join(", "))
             )
         };

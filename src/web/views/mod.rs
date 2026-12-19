@@ -41,7 +41,10 @@ pub use settings::{
 pub use shell::{PageChrome, render_empty_workspace_page};
 pub use stats::render_stats_page;
 pub use sync::{SyncConflictView, SyncWebReport, render_sync_page};
+pub use workbench::render_claim_diff_fragment;
+#[cfg(test)]
+pub use workbench::render_claim_workbench;
 pub(crate) use workbench::{
-    ClaimPaneRenderReq, ClaimWorkbenchRenderReq, render_claim_panes_req, render_claim_workbench_req,
+    ClaimPaneRenderReq, ClaimWorkbenchRenderReq, WorkbenchRenderCache, render_claim_panes_req,
+    render_claim_workbench_req,
 };
-pub use workbench::{render_claim_diff_fragment, render_claim_workbench};

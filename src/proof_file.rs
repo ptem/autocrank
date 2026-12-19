@@ -1,9 +1,10 @@
+mod cache;
 use crate::merkle::{canonicalize_text, sha256_bytes};
 use crate::workspace::safe_join;
+pub use cache::ProofFileCache;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::{fmt, fs};
 
 /// Parsed `proof_file` reference, separating physical thread-relative path from an optional `#label` fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,8 +14,7 @@ pub struct ProofFileRef {
     pub fragment: Option<String>,
 }
 
-/// Typed resolution error for `proof_file` so Merkle hashing and diagnostics can distinguish
-/// missing files from missing/ambiguous labels or unsupported fragment formats.
+/// Typed resolution error for `proof_file`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProofFileError {
     InvalidPath(String),
