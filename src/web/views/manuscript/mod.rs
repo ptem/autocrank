@@ -314,14 +314,8 @@ pub fn render_manuscript_page(
 {report_modal_html}
 <script type="application/json" id="autocrank-manuscript-config">{boot_cfg}</script>
 <script src="/assets/js/referee-modal.js" defer></script>
-<script src="/assets/js/manuscript-dnd.js" defer></script>
-<script src="/assets/js/manuscript-tex.js" defer></script>
-<script src="/assets/js/manuscript-loom.js" defer></script>
-<script src="/assets/js/manuscript-pdf.js" defer></script>
-<script src="/assets/js/manuscript-prose.js" defer></script>
+<script src="/assets/js/manuscript-editor.js" defer></script>
 <script src="/assets/js/manuscript.js" defer></script>
-<script src="/assets/js/manuscript-slots.js" defer></script>
-<script src="/assets/js/manuscript-assist.js" defer></script>
 <script src="/assets/js/manuscript-audit.js" defer></script>"##,
         slug_esc = escape_html(slug),
     );

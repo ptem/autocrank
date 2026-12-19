@@ -1135,16 +1135,12 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-2\" aria-pressed=\"false\">Claim 1</button>"));
     assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-1\" aria-pressed=\"false\">Theorem 1</button>"));
     let board_js = crate::web::assets::app_js("board.js").unwrap();
-    let board_layers_js = crate::web::assets::app_js("board-layers.js").unwrap();
     assert!(board.contains(r#"id="cb-board-data""#));
-    assert!(board.contains(r#"src="/assets/js/board-layers.js?v="#));
-    assert!(board.contains(r#"src="/assets/js/board-overlays.js?v="#));
     assert!(board.contains(r#"src="/assets/js/board.js?v="#));
-    assert!(board.contains(r#"src="/assets/js/board-swarm-preflight.js?v="#));
     assert!(board.contains(r#"src="/assets/js/board-swarm.js?v="#));
     assert!(board.contains("data-static-chip=\""));
     assert!(
-        board_layers_js
+        board_js
             .contains("button type=\"button\" class=\"cb-src-group-bar\" aria-expanded=\"true\"")
     );
     assert!(board_js.contains("setInterval(tickLiveElapsed, 1000)"));

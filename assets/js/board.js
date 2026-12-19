@@ -718,9 +718,1472 @@
     if (layers) layers.syncDeadSkirtDimming();
   }
 
+  // ---- Board overlays (preview drawer, sign-off modal, referee log modal) ----
+  function createBoardOverlays(ctx) {
+    var DATA = ctx.DATA;
+    var inspLegend = ctx.inspLegend;
+    var inspDetail = ctx.inspDetail;
+    var inspDriver = ctx.inspDriver;
+    var inspRefBtn = ctx.inspRefBtn;
+    var inspCopyPrompt = ctx.inspCopyPrompt;
+    var inspRefLive = ctx.inspRefLive;
+    var inspSignoffBtn = ctx.inspSignoffBtn;
+    var signoffBtn = ctx.signoffBtn;
+    var previewBtn = ctx.previewBtn;
+    var previewDrawer = ctx.previewDrawer;
+    var drawerSash = ctx.drawerSash;
+    var signoffModal = ctx.signoffModal;
+    var modalTitle = ctx.modalTitle;
+    var modalBody = ctx.modalBody;
+    var modalClose = ctx.modalClose;
+    var refLogModal = ctx.refLogModal;
+    var refLogTitle = ctx.refLogTitle;
+    var refLogStatus = ctx.refLogStatus;
+    var refLogOpen = ctx.refLogOpen;
+    var refLogClose = ctx.refLogClose;
+    var refLogPre = ctx.refLogPre;
+    var refLogCancel = document.getElementById("cb-ref-log-cancel");
+    var inspRefReportsBtn = document.getElementById("cb-insp-ref-reports");
+    var inspErrEl = document.getElementById("cb-insp-err");
+    var inspErrMsg = document.getElementById("cb-insp-err-msg");
+    var inspErrClose = document.getElementById("cb-insp-err-close");
+    var inspErrNodeId = null;
+    var refReportModal = document.getElementById("cb-ref-report-modal");
+    var refReportSeq = 0;
+
+    function setInspError(msg, nodeId) {
+      if (!inspErrEl || !inspErrMsg) return;
+      inspErrMsg.textContent = String(msg || "Request failed.");
+      inspErrNodeId = nodeId || null;
+      inspErrEl.hidden = false;
+    }
+    function clearInspError() {
+      if (!inspErrEl || !inspErrMsg) return;
+      inspErrMsg.textContent = "";
+      inspErrNodeId = null;
+      inspErrEl.hidden = true;
+    }
+    if (inspErrClose) {
+      inspErrClose.addEventListener("click", clearInspError);
+    }
+    function setModalRowError(row, msg) {
+      if (!row) return;
+      var el = row.querySelector(".cb-modal-row-err");
+      if (!msg) {
+        if (el) el.remove();
+        return;
+      }
+      if (!el) {
+        el = document.createElement("div");
+        el.className = "cb-modal-row-err small t-err";
+        el.setAttribute("role", "alert");
+        row.appendChild(el);
+      }
+      el.textContent = String(msg);
+    }
+
+    var previewOpen = false;
+    var previewH = 220;
+    try {
+      var savedPh = parseInt(localStorage.getItem("autocrank_board_preview_h") || "", 10);
+      if (!isNaN(savedPh) && savedPh >= 120 && savedPh <= 460) previewH = savedPh;
+    } catch (e) {}
+    var previewCache = Object.create(null);
+    var previewLoadedId = null;
+
+    var footerTabsEl = document.getElementById("cb-footer-tabs");
+    var tabPreviewBtn = document.getElementById("cb-tab-preview");
+    var tabLogsBtn = document.getElementById("cb-tab-logs");
+    var tabLogsDot = document.getElementById("cb-tab-logs-dot");
+    var tabLogsCount = document.getElementById("cb-tab-logs-count");
+    var swarmBarMeta = document.getElementById("cb-swarm-bar-meta");
+    var bottomTab = "preview";
+
+    var signoffSeq = 0;
+    var signoffAbort = null;
+    var refLogEs = null;
+    var refLogJobId = null;
+
+    // ---- Inline Expandable KaTeX Preview Drawer ----
+    function previewUrlForNode(id, info) {
+      if (!info) return null;
+      var libTq = DATA.activeThread ? ("?t=" + encodeURIComponent(DATA.activeThread)) : "";
+      if (info.kind === "card" || info.kind === "dead_end") {
+        return "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/preview-drawer";
+      }
+      if (info.kind === "source" && info.sourceId && info.excerptSlug) {
+        return "/library/" + encodeURIComponent(info.sourceId) + "/e/" + encodeURIComponent(info.excerptSlug) + "/preview-drawer" + libTq;
+      }
+      if ((info.kind === "source" || info.kind === "stack") && (info.sourceId || info.slug)) {
+        return "/library/" + encodeURIComponent(info.sourceId || info.slug) + "/preview-drawer" + libTq;
+      }
+      return null;
+    }
+
+    function renderEmptyPreview() {
+      if (!previewDrawer) return;
+      previewLoadedId = null;
+      previewDrawer.innerHTML =
+        '<div class="cb-preview-math-col small muted">Select a card, paper stack, or excerpt to preview its statement and proof here.</div>' +
+        '<div class="cb-preview-ctx-col"><div class="cb-prev-sec-lbl mono">ATTENTION &amp; CONTEXT</div><div class="small muted">No node selected.</div></div>';
+    }
+
+    function syncBottomDrawer() {
+      var swarmApi = ctx.getSwarmApi();
+      var swRun = swarmApi ? swarmApi.getRun() : null;
+      var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
+      var hasLogs = !!(swRun && swRun.cards && swRun.cards.length);
+      if (!hasLogs && bottomTab === "logs") bottomTab = "preview";
+      var showLogs = !!(previewOpen && bottomTab === "logs" && hasLogs && swDrawer);
+      var showPrev = !!(previewOpen && !showLogs);
+      if (previewDrawer) {
+        previewDrawer.hidden = !showPrev;
+        previewDrawer.classList.toggle("is-open", showPrev);
+        if (showPrev) previewDrawer.style.height = previewH + "px";
+      }
+      if (swDrawer) {
+        swDrawer.hidden = !showLogs;
+        swDrawer.classList.toggle("is-open", showLogs);
+        if (showLogs) swDrawer.style.height = previewH + "px";
+      }
+      if (swarmBarMeta) swarmBarMeta.hidden = !showLogs;
+      if (inspLegend && inspDetail) {
+        if (showLogs) {
+          inspLegend.hidden = true;
+          inspDetail.hidden = true;
+        } else {
+          var focusId = ctx.getFocusId();
+          var hasFocus = !!(focusId && DATA.nodes[focusId]);
+          inspLegend.hidden = hasFocus;
+          inspDetail.hidden = !hasFocus;
+        }
+      }
+      if (previewBtn) {
+        previewBtn.setAttribute("aria-expanded", previewOpen ? "true" : "false");
+        previewBtn.classList.toggle("is-on", previewOpen);
+      }
+      if (footerTabsEl) footerTabsEl.hidden = !hasLogs;
+      if (tabLogsCount) tabLogsCount.textContent = hasLogs ? String(swRun.cards.length) : "";
+      if (tabLogsDot && hasLogs) {
+        var tInfo = typeof window.autocrankClassifySwarm === "function" ? window.autocrankClassifySwarm(swRun) : null;
+        tabLogsDot.className = "cb-tab-dot tone-" + (tInfo ? tInfo.tone : "live");
+      }
+      if (tabPreviewBtn) {
+        var pAct = bottomTab !== "logs";
+        tabPreviewBtn.classList.toggle("active", pAct);
+        tabPreviewBtn.setAttribute("aria-selected", pAct ? "true" : "false");
+      }
+      if (tabLogsBtn) {
+        var lAct = bottomTab === "logs";
+        tabLogsBtn.classList.toggle("active", lAct);
+        tabLogsBtn.setAttribute("aria-selected", lAct ? "true" : "false");
+      }
+      if (swarmApi) {
+        swarmApi.setLogsOpen(showLogs);
+        if (!showLogs) swarmApi.closeStream();
+        if (typeof window.autocrankSyncSwarmIndicator === "function") {
+          window.autocrankSyncSwarmIndicator(swRun);
+        }
+      }
+    }
+
+    function loadPreviewForNode(id) {
+      if (!previewDrawer || !id || !DATA.nodes[id]) return;
+      var url = previewUrlForNode(id, DATA.nodes[id]);
+      if (!url) return;
+      if (previewLoadedId === id && previewCache[id] && !previewDrawer.querySelector(".pm-inline-drawer")) return;
+      if (previewCache[id]) {
+        previewLoadedId = id;
+        previewDrawer.innerHTML = previewCache[id];
+        if (typeof renderAutocrankMath === "function") renderAutocrankMath(previewDrawer);
+        return;
+      }
+      previewLoadedId = id;
+      previewDrawer.innerHTML = '<div class="cb-preview-math-col small muted">Loading preview&hellip;</div><div class="cb-preview-ctx-col"></div>';
+      fetch(url, { cache: "no-store" })
+        .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
+        .then(function (html) {
+          previewCache[id] = html;
+          if (previewLoadedId !== id || !previewOpen) return;
+          previewDrawer.innerHTML = html;
+          if (typeof renderAutocrankMath === "function") renderAutocrankMath(previewDrawer);
+        })
+        .catch(function () {
+          if (previewLoadedId !== id) return;
+          previewDrawer.innerHTML = '<div class="cb-preview-math-col small muted">Preview unavailable.</div><div class="cb-preview-ctx-col"></div>';
+        });
+    }
+
+    function setPreviewOpen(open) {
+      if (!previewDrawer || !previewBtn) return;
+      previewOpen = !!open;
+      var pinnedId = ctx.getPinnedId();
+      if (previewOpen && bottomTab === "preview") {
+        if (pinnedId) loadPreviewForNode(pinnedId);
+        else renderEmptyPreview();
+      }
+      syncBottomDrawer();
+      var swarmApi = ctx.getSwarmApi();
+      var swRun = swarmApi ? swarmApi.getRun() : null;
+      if (previewOpen && bottomTab === "logs" && swRun && swRun.cards && swRun.cards.length) {
+        var pick = swarmApi.pickDefaultCard(swRun);
+        if (pick) swarmApi.openLog(pick);
+        swarmApi.renderState(swRun);
+      }
+      if (!previewOpen) ctx.flushPendingBoardReload();
+    }
+
+    if (tabPreviewBtn) {
+      tabPreviewBtn.addEventListener("click", function () {
+        bottomTab = "preview";
+        setPreviewOpen(true);
+        var pinnedId = ctx.getPinnedId();
+        if (pinnedId) loadPreviewForNode(pinnedId);
+        else renderEmptyPreview();
+        ctx.flushPendingBoardReload();
+      });
+    }
+    if (tabLogsBtn) {
+      tabLogsBtn.addEventListener("click", function () {
+        var swarmApi = ctx.getSwarmApi();
+        if (!swarmApi) return;
+        swarmApi.openLogs(true);
+        var swRun = swarmApi.getRun();
+        if (swRun) swarmApi.renderState(swRun);
+      });
+    }
+
+    if (previewBtn) {
+      previewBtn.addEventListener("click", function () {
+        setPreviewOpen(!previewOpen);
+      });
+    }
+
+    if (previewDrawer) {
+      previewDrawer.addEventListener("click", function (ev) {
+        var jump = ev.target && ev.target.closest ? ev.target.closest("[data-cb-jump]") : null;
+        if (!jump) return;
+        ev.preventDefault();
+        var targetId = jump.getAttribute("data-cb-jump");
+        if (targetId) ctx.focusNode(targetId);
+      });
+    }
+
+    if (drawerSash && previewDrawer) {
+      var dDrag = false, dStartY = 0, dStartH = 0;
+      function activeBottomPane() {
+        var swarmApi = ctx.getSwarmApi();
+        var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
+        if (bottomTab === "logs" && swDrawer && !swDrawer.hidden) return swDrawer;
+        return previewDrawer;
+      }
+      var dPointerId = null;
+      function finishDrawerDrag() {
+        if (!dDrag) return;
+        dDrag = false;
+        if (dPointerId !== null && typeof drawerSash.releasePointerCapture === "function") {
+          try { drawerSash.releasePointerCapture(dPointerId); } catch (_) {}
+        }
+        dPointerId = null;
+        drawerSash.classList.remove("is-active");
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        if (previewH < 90) {
+          previewH = 220;
+          setPreviewOpen(false);
+        } else {
+          previewH = Math.max(120, previewH);
+          previewDrawer.style.height = previewH + "px";
+          var swarmApi = ctx.getSwarmApi();
+          var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
+          if (swDrawer) swDrawer.style.height = previewH + "px";
+          previewOpen = true;
+          syncBottomDrawer();
+          try { localStorage.setItem("autocrank_board_preview_h", String(previewH)); } catch (e) {}
+        }
+      }
+      drawerSash.addEventListener("pointerdown", function (ev) {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        dDrag = true;
+        dPointerId = ev.pointerId;
+        dStartY = ev.clientY;
+        var pane = activeBottomPane();
+        dStartH = previewOpen ? pane.getBoundingClientRect().height : 0;
+        if (typeof drawerSash.setPointerCapture === "function") {
+          try { drawerSash.setPointerCapture(ev.pointerId); } catch (_) {}
+        }
+        drawerSash.classList.add("is-active");
+        document.body.style.cursor = "row-resize";
+        document.body.style.userSelect = "none";
+        if (!previewOpen) {
+          setPreviewOpen(true);
+        }
+      });
+      drawerSash.addEventListener("pointermove", function (ev) {
+        if (!dDrag) return;
+        var maxH = Math.max(180, Math.min(620, window.innerHeight - 200));
+        var nextH = Math.max(60, Math.min(maxH, dStartH + (dStartY - ev.clientY)));
+        previewH = Math.round(nextH);
+        previewDrawer.style.height = previewH + "px";
+        var swarmApi = ctx.getSwarmApi();
+        var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
+        if (swDrawer) swDrawer.style.height = previewH + "px";
+      });
+      drawerSash.addEventListener("pointerup", finishDrawerDrag);
+      drawerSash.addEventListener("pointercancel", finishDrawerDrag);
+      drawerSash.addEventListener("dblclick", function () {
+        setPreviewOpen(!previewOpen);
+      });
+    }
+
+    // ---- Sign-off Queue Modal ----
+    function openSignoffModal(url, heading) {
+      if (!signoffModal || !modalBody) return;
+      var seq = ++signoffSeq;
+      if (signoffAbort) { try { signoffAbort.abort(); } catch (_) {} signoffAbort = null; }
+      var opts = { cache: "no-store" };
+      if (typeof AbortController === "function") {
+        signoffAbort = new AbortController();
+        opts.signal = signoffAbort.signal;
+      }
+      if (modalTitle) modalTitle.textContent = heading || "Human sign-off";
+      modalBody.innerHTML = '<div class="cb-modal-empty small muted">Loading sign-off items\u2026</div>';
+      if (typeof signoffModal.showModal === "function") signoffModal.showModal();
+      fetch(url, opts)
+        .then(function (r) {
+          return r.text().then(function (txt) {
+            if (!r.ok) {
+              var parsed = null;
+              try { parsed = JSON.parse(txt); } catch (_) {}
+              var msg = window.autocrankDom && window.autocrankDom.extractHttpError
+                ? window.autocrankDom.extractHttpError(r.status, parsed, txt)
+                : ((txt || "").trim() || ("HTTP " + r.status));
+              throw new Error(msg);
+            }
+            return txt;
+          });
+        })
+        .then(function (html) {
+          if (seq !== signoffSeq || !signoffModal.open) return;
+          modalBody.innerHTML = html;
+          if (typeof renderAutocrankMath === "function") renderAutocrankMath(modalBody);
+        })
+        .catch(function (err) {
+          if (seq !== signoffSeq || !signoffModal.open) return;
+          var box = document.createElement("div");
+          box.className = "cb-modal-empty small t-err";
+          box.setAttribute("role", "alert");
+          box.textContent = "Failed to load sign-off items: " + ((err && err.message) ? err.message : "network error");
+          modalBody.innerHTML = "";
+          modalBody.appendChild(box);
+        });
+    }
+
+    function closeSignoffModal() {
+      signoffSeq++;
+      if (signoffAbort) { try { signoffAbort.abort(); } catch (_) {} signoffAbort = null; }
+      if (signoffModal && signoffModal.open) signoffModal.close();
+    }
+
+    if (signoffModal) {
+      if (modalClose) modalClose.addEventListener("click", closeSignoffModal);
+      signoffModal.addEventListener("click", function (ev) {
+        if (ev.target === signoffModal) closeSignoffModal();
+      });
+      signoffModal.addEventListener("close", function () {
+        signoffSeq++;
+        if (signoffAbort) { try { signoffAbort.abort(); } catch (_) {} signoffAbort = null; }
+        ctx.flushPendingBoardReload();
+      });
+      if (modalBody) {
+        modalBody.addEventListener("click", function (ev) {
+          var vBtn = ev.target && ev.target.closest ? ev.target.closest("[data-cb-verify-url]") : null;
+          if (vBtn) {
+            ev.preventDefault();
+            var vUrl = vBtn.getAttribute("data-cb-verify-url");
+            var wasVerified = vBtn.getAttribute("data-cb-verified") === "1";
+            var origStatus = vBtn.getAttribute("data-cb-orig-status") || "draft";
+            var origLabel = vBtn.getAttribute("data-cb-orig-label") || origStatus;
+            var origBcls = vBtn.getAttribute("data-cb-orig-bcls") || "warning";
+            var targetStatus = wasVerified ? origStatus : "verified";
+            vBtn.disabled = true;
+            vBtn.textContent = wasVerified ? "Reverting\u2026" : "Verifying\u2026";
+            var row = vBtn.closest(".cb-modal-row");
+            setModalRowError(row, null);
+            window.autocrankDom.postForm(vUrl, { csrf: DATA.csrf, status: targetStatus }, { headers: { "Accept": "application/json" } })
+              .then(function (r) { if (!r.ok) throw new Error(r.error || ("HTTP " + r.status)); return r.data; })
+              .then(function () {
+                ctx.markBoardReloadPending();
+                vBtn.disabled = false;
+                if (wasVerified) {
+                  vBtn.setAttribute("data-cb-verified", "0");
+                  vBtn.classList.add("primary");
+                  vBtn.textContent = "Mark verified";
+                  vBtn.removeAttribute("title");
+                  if (row) {
+                    row.classList.remove("is-verified");
+                    var badge = row.querySelector(".cb-modal-status");
+                    if (badge) { badge.className = "badge " + origBcls + " cb-modal-status"; badge.textContent = origLabel; }
+                  }
+                } else {
+                  vBtn.setAttribute("data-cb-verified", "1");
+                  vBtn.classList.remove("primary");
+                  vBtn.textContent = "Verified \u2713";
+                  vBtn.setAttribute("title", "Click again to undo verification");
+                  if (row) {
+                    row.classList.add("is-verified");
+                    var badge = row.querySelector(".cb-modal-status");
+                    if (badge) { badge.className = "badge success cb-modal-status"; badge.textContent = "verified"; }
+                  }
+                }
+              })
+              .catch(function (err) {
+                vBtn.disabled = false;
+                vBtn.textContent = wasVerified ? "Retry undo" : "Retry verify";
+                setModalRowError(row, (err && err.message) ? err.message : "Verification request failed.");
+              });
+            return;
+          }
+          var cBtn = ev.target && ev.target.closest ? ev.target.closest("[data-cb-clear-suspect-url]") : null;
+          if (cBtn) {
+            ev.preventDefault();
+            var cUrl = cBtn.getAttribute("data-cb-clear-suspect-url");
+            var cRow = cBtn.closest(".cb-modal-row");
+            setModalRowError(cRow, null);
+            cBtn.disabled = true;
+            cBtn.textContent = "Clearing\u2026";
+            window.autocrankDom.postForm(cUrl, { csrf: DATA.csrf, suspect: "0" }, { headers: { "Accept": "application/json" } })
+              .then(function (r) { if (!r.ok) throw new Error(r.error || ("HTTP " + r.status)); return r.data; })
+              .then(function () {
+                ctx.markBoardReloadPending();
+                cBtn.textContent = "Cleared \u2713";
+                if (cRow) {
+                  cRow.classList.add("is-verified");
+                  var badge = cRow.querySelector(".cb-modal-status");
+                  if (badge) { badge.className = "badge muted cb-modal-status"; badge.textContent = "cleared"; }
+                }
+              })
+              .catch(function (err) {
+                cBtn.disabled = false;
+                cBtn.textContent = "Retry clear";
+                setModalRowError(cRow, (err && err.message) ? err.message : "Clear suspect request failed.");
+              });
+          }
+        });
+      }
+    }
+
+    // ---- Referee Launch & Live Log Modal ----
+    if (inspRefBtn && inspDriver) {
+      inspRefBtn.addEventListener("click", function () {
+        var activeId = ctx.getFocusId();
+        var info = activeId ? DATA.nodes[activeId] : null;
+        if (!info || !info.canReferee || !info.cardKey || !DATA.liveRef) return;
+        ctx.setPinnedId(activeId);
+        ctx.setStartingKey(info.cardKey);
+        ctx.syncInspActions(info);
+        clearInspError();
+        var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/run-referee";
+        window.autocrankDom.postForm(url, { csrf: DATA.csrf, driver: inspDriver.value }, { headers: { "X-Autocrank-Async": "1" } })
+          .then(function (r) {
+            if (!r.ok) throw new Error(r.error || ("HTTP " + r.status));
+            return r.data;
+          })
+          .then(function (res) {
+            ctx.setStartingKey(null);
+            if (res && res.key && res.job_id) {
+              ctx.getRunningRefs()[res.key] = res.job_id;
+            }
+            ctx.syncRefLights();
+            ctx.scheduleRefPoll();
+          })
+          .catch(function (err) {
+            ctx.setStartingKey(null);
+            ctx.syncRefLights();
+            setInspError("Run referee failed: " + ((err && err.message) ? err.message : "network error"), activeId);
+          });
+      });
+    }
+
+    function closeRefLogStream() {
+      if (refLogEs) {
+        try { refLogEs.close(); } catch (_) {}
+        refLogEs = null;
+      }
+    }
+
+    function openRefLogModal(info, jid) {
+      if (!refLogModal || !refLogPre || !jid) return;
+      var same = refLogModal.open && refLogJobId === jid && refLogEs;
+      refLogJobId = jid;
+      var det = (info && info.cardKey) ? ctx.getRunningDetails()[info.cardKey] : null;
+      if (refLogTitle) refLogTitle.textContent = "Referee log: " + ((info && info.title) || (info && info.cardKey) || jid);
+      if (refLogOpen && info && info.thread && info.slug) {
+        refLogOpen.setAttribute("href", "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug));
+      }
+      if (!refLogModal.open) {
+        refLogModal.showModal();
+      }
+      if (!same) {
+        closeRefLogStream();
+        refLogPre.textContent = "";
+        if (refLogCancel) {
+          refLogCancel.hidden = false;
+          refLogCancel.disabled = false;
+          refLogCancel.textContent = "Cancel";
+        }
+        if (refLogStatus) {
+          var prefix = (det && det.label) ? (det.label + " \u00b7 ") : "";
+          refLogStatus.textContent = prefix + "Running\u2026";
+        }
+        var refLogAppender = window.autocrankDom.createLogAppender(refLogPre, { stickToBottom: true });
+        refLogEs = new EventSource("/api/jobs/" + encodeURIComponent(jid) + "/stream");
+        refLogEs.onmessage = function (ev) {
+          refLogAppender.push(ev.data);
+          if (ev.data.indexOf("[done]") === 0) {
+            refLogAppender.flushNow();
+            if (refLogCancel) refLogCancel.hidden = true;
+            if (refLogStatus) {
+              refLogStatus.textContent = ev.data.indexOf("[done] cancelled") === 0 ? "Cancelled" : "Finished";
+            }
+            ctx.markBoardReloadPending();
+            closeRefLogStream();
+          } else if (ev.data.indexOf("[error]") === 0) {
+            refLogAppender.flushNow();
+            if (refLogCancel) refLogCancel.hidden = true;
+            if (refLogStatus) refLogStatus.textContent = "Failed";
+            ctx.markBoardReloadPending();
+            closeRefLogStream();
+          }
+        };
+        refLogEs.onerror = function () {
+          closeRefLogStream();
+          if (refLogCancel) refLogCancel.hidden = true;
+          if (refLogStatus && refLogStatus.textContent.indexOf("Running") !== -1) {
+            refLogStatus.textContent = "Stream closed";
+          }
+        };
+      }
+    }
+
+    if (refLogCancel) {
+      refLogCancel.addEventListener("click", function () {
+        if (!refLogJobId || refLogCancel.disabled) return;
+        var jid = refLogJobId;
+        refLogCancel.disabled = true;
+        refLogCancel.textContent = "Cancelling\u2026";
+        if (refLogStatus) refLogStatus.textContent = "Cancelling\u2026";
+        window.autocrankDom.postJson("/api/jobs/" + encodeURIComponent(jid) + "/cancel")
+          .then(function (res) {
+            if (!res.ok) {
+              refLogCancel.disabled = false;
+              refLogCancel.textContent = "Cancel";
+              if (refLogStatus) {
+                refLogStatus.textContent = (res.body && res.body.error) || ("Cancel failed (HTTP " + res.status + ")");
+              }
+            }
+          })
+          .catch(function () {
+            refLogCancel.disabled = false;
+            refLogCancel.textContent = "Cancel";
+            if (refLogStatus) refLogStatus.textContent = "Cancel request failed";
+          });
+      });
+    }
+
+    function closeRefLogModal() {
+      if (refLogModal && refLogModal.open) refLogModal.close();
+    }
+
+    if (refLogModal) {
+      if (refLogClose) refLogClose.addEventListener("click", closeRefLogModal);
+      refLogModal.addEventListener("click", function (ev) {
+        if (ev.target === refLogModal) closeRefLogModal();
+      });
+      refLogModal.addEventListener("close", function () {
+        closeRefLogStream();
+        refLogJobId = null;
+        ctx.flushPendingBoardReload();
+      });
+    }
+
+    if (inspRefLive) {
+      inspRefLive.addEventListener("click", function () {
+        var activeId = ctx.getFocusId();
+        var info = activeId ? DATA.nodes[activeId] : null;
+        var swKey = inspRefLive.getAttribute("data-swarm-key");
+        var swarmApi = ctx.getSwarmApi();
+        var swRun = swarmApi ? swarmApi.getRun() : null;
+        if (swKey && swRun && swRun.cards) {
+          var swCard = null;
+          for (var si = 0; si < swRun.cards.length; si++) {
+            if (swRun.cards[si].key === swKey) { swCard = swRun.cards[si]; break; }
+          }
+          if (swCard) {
+            if (activeId) ctx.setPinnedId(activeId);
+            swarmApi.openLogs(true, swCard);
+            swarmApi.renderState(swRun);
+            return;
+          }
+        }
+        var jid = inspRefLive.getAttribute("data-job-id") || (info && info.cardKey ? ctx.getRunningRefs()[info.cardKey] : null);
+        if (!jid) return;
+        if (activeId) ctx.setPinnedId(activeId);
+        openRefLogModal(info, jid);
+      });
+    }
+
+    if (inspCopyPrompt) {
+      inspCopyPrompt.addEventListener("click", function () {
+        var activeId = ctx.getFocusId();
+        var info = activeId ? DATA.nodes[activeId] : null;
+        if (!info || !info.canReferee) return;
+        var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/referee-prompt";
+        copyRefereePrompt(inspCopyPrompt, url);
+      });
+    }
+    if (inspSignoffBtn) {
+      inspSignoffBtn.addEventListener("click", function () {
+        var activeId = ctx.getFocusId();
+        var info = activeId ? DATA.nodes[activeId] : null;
+        if (!info || info.kind !== "card") return;
+        ctx.setPinnedId(activeId);
+        var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/signoff-modal";
+        openSignoffModal(url, "Human sign-off \u2014 " + info.title);
+      });
+    }
+    if (signoffBtn) {
+      signoffBtn.addEventListener("click", function () {
+        openSignoffModal(DATA.signoffScopeUrl, "Human sign-off queue");
+      });
+    }
+
+    function syncRefReportsBtn(info) {
+      var curId = ctx.getFocusId();
+      if (inspErrEl && !inspErrEl.hidden && inspErrNodeId && curId !== inspErrNodeId) {
+        clearInspError();
+      }
+      if (!inspRefReportsBtn) return;
+      var count = (info && info.kind === "card" && !DATA.staticExport) ? (info.refereeReportCount || 0) : 0;
+      inspRefReportsBtn.hidden = count <= 0;
+      if (count > 0) {
+        inspRefReportsBtn.textContent = count === 1 ? "Report" : ("Reports (" + count + ")");
+        inspRefReportsBtn.disabled = false;
+      }
+    }
+    if (inspRefReportsBtn) {
+      inspRefReportsBtn.addEventListener("click", function () {
+        var activeId = ctx.getFocusId();
+        var info = activeId ? DATA.nodes[activeId] : null;
+        if (!info || info.kind !== "card" || !refReportModal) return;
+        clearInspError();
+        ctx.setPinnedId(activeId);
+        var mySeq = ++refReportSeq;
+        var origLabel = inspRefReportsBtn.textContent;
+        inspRefReportsBtn.disabled = true;
+        inspRefReportsBtn.textContent = "Loading\u2026";
+        var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/referee-report";
+        window.autocrankDom.getJson(url, { cache: "no-store" })
+          .then(function (res) {
+            if (!res.ok) throw new Error((res.body && res.body.error) || ("HTTP " + res.status));
+            return res.body;
+          })
+          .then(function (data) {
+            if (mySeq !== refReportSeq) return;
+            inspRefReportsBtn.disabled = false;
+            inspRefReportsBtn.textContent = origLabel;
+            if (typeof window.autocrankOpenRefereeReportModal === "function") {
+              window.autocrankOpenRefereeReportModal(refReportModal, data, null);
+            }
+          })
+          .catch(function (err) {
+            if (mySeq !== refReportSeq) return;
+            inspRefReportsBtn.disabled = false;
+            inspRefReportsBtn.textContent = origLabel;
+            setInspError("Could not load referee reports: " + ((err && err.message) ? err.message : "network error"), activeId);
+          });
+      });
+    }
+
+    return {
+      getPreviewOpen: function () { return previewOpen; },
+      setPreviewOpenRaw: function (v) { previewOpen = !!v; previewLoadedId = null; },
+      setPreviewOpen: setPreviewOpen,
+      getBottomTab: function () { return bottomTab; },
+      setBottomTab: function (v) { bottomTab = v; },
+      syncBottomDrawer: syncBottomDrawer,
+      syncRefReportsBtn: syncRefReportsBtn,
+      loadPreviewForNode: loadPreviewForNode,
+      renderEmptyPreview: renderEmptyPreview,
+      isAnyModalOpen: function () {
+        return !!((signoffModal && signoffModal.open) || (refLogModal && refLogModal.open) || (refReportModal && refReportModal.open));
+      }
+    };
+  }
+
+  // ---- Board layers (source frames, stack edges, dead ends) ----
+  function createBoardLayers(ctx) {
+    var DATA = ctx.DATA;
+    var vp = ctx.vp;
+    var stage = ctx.stage;
+    var svgEl = ctx.svgEl;
+    var staticEdgesG = ctx.staticEdgesG;
+    var stackEdgesG = ctx.stackEdgesG;
+    var srcFramesEl = ctx.srcFramesEl;
+    var nodesWrap = ctx.nodesWrap;
+    var deadLayerEl = ctx.deadLayerEl;
+    var deadUnattachedEl = ctx.deadUnattachedEl;
+    var deadBtn = ctx.deadBtn;
+    var frontierBtn = ctx.frontierBtn;
+    var previewDrawer = ctx.previewDrawer;
+    var baseStageH = ctx.baseStageH;
+
+    var activeStackForChild = Object.create(null);
+    var expandedSources = Object.create(null);
+    var scrollGroupMeta = Object.create(null);
+    var groupScrollTop = Object.create(null);
+    var MAX_VISIBLE_EXCERPTS = 5;
+    var SRC_ITEM_H = 66;
+    var SRC_ITEM_GAP = 6;
+    var SRC_BODY_PAD = 6;
+    var SRC_BAR_H = 24;
+    var SRC_FRAME_W = 232;
+
+    var showDead = false;
+    var openDeadSkirtCardId = null;
+    var openUnattachedDead = false;
+
+    // ---- Collapsible Source Paper Stacks ----
+    var D = window.autocrankDom;
+    var escHtml = D.esc;
+    function chevSvg() {
+      return '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>';
+    }
+    function statusChipHtml(tone, code) {
+      var cls = tone === "err" ? "t-err" : (tone === "warn" ? "t-warn" : "t-mute");
+      return '<span class="st-chip ' + cls + '"><span class="st-dot ' + tone + '"></span>' + (code ? '<span>' + escHtml(code) + '</span>' : '') + '</span>';
+    }
+
+    // Collect source groups in vertical layout order
+    var sourceGroups = [];
+    var sourceGroupById = Object.create(null);
+    var sourceNodesOrdered = Object.keys(DATA.nodes)
+      .filter(function (id) { return DATA.nodes[id].kind === "source"; })
+      .sort(function (a, b) { return (DATA.nodes[a].y || 0) - (DATA.nodes[b].y || 0); });
+
+    sourceNodesOrdered.forEach(function (id) {
+      var info = DATA.nodes[id];
+      var sid = info.sourceId || info.slug;
+      var g = sourceGroupById[sid];
+      if (!g) {
+        g = {
+          sid: sid,
+          citation: info.sourceCitation || sid,
+          blob: info.sourceBlob || "SRC",
+          items: [],
+          firstX: info.x || 0,
+          firstY: info.y || 0
+        };
+        sourceGroupById[sid] = g;
+        sourceGroups.push(g);
+      }
+      g.items.push(id);
+    });
+
+    var hasAnyMultiSource = sourceGroups.some(function (g) { return g.items.length >= 2; });
+    if (hasAnyMultiSource) {
+      sourceGroups.forEach(function (g) {
+        if (g.items.length >= 2) {
+          var hasSuspect = g.items.some(function (id) { return !!DATA.nodes[id].isSuspect; });
+          expandedSources[g.sid] = !DATA.boardGroupSources || hasSuspect;
+        }
+      });
+    }
+
+    var fwdAdj = null;
+    var revAdj = null;
+    var coneCache = Object.create(null);
+
+    function ensureGraphAdj() {
+      if (fwdAdj) return;
+      fwdAdj = Object.create(null);
+      revAdj = Object.create(null);
+      var edges = DATA.graphEdges || [];
+      for (var i = 0; i < edges.length; i++) {
+        var u = edges[i][0], v = edges[i][1];
+        if (!fwdAdj[u]) fwdAdj[u] = [];
+        fwdAdj[u].push(v);
+        if (!revAdj[v]) revAdj[v] = [];
+        revAdj[v].push(u);
+      }
+    }
+
+    function bfsCone(start, adj) {
+      var seen = Object.create(null);
+      seen[start] = true;
+      var q = [start], out = [];
+      for (var head = 0; head < q.length; head++) {
+        var nbrs = adj[q[head]];
+        if (!nbrs) continue;
+        for (var i = 0; i < nbrs.length; i++) {
+          var n = nbrs[i];
+          if (!seen[n]) { seen[n] = true; out.push(n); q.push(n); }
+        }
+      }
+      return out;
+    }
+
+    function getCones(id) {
+      var inf = DATA.nodes[id];
+      if (!inf) return { upstream: [], downstream: [] };
+      if (Array.isArray(inf.upstream) && Array.isArray(inf.downstream)) {
+        return { upstream: inf.upstream, downstream: inf.downstream };
+      }
+      if (coneCache[id]) return coneCache[id];
+      ensureGraphAdj();
+      var res = { upstream: bfsCone(id, revAdj), downstream: bfsCone(id, fwdAdj) };
+      coneCache[id] = res;
+      return res;
+    }
+
+    function summarizeSourceGroup(g) {
+      var total = g.items.length;
+      var ver = 0, susp = 0, todo = 0;
+      var downMap = Object.create(null);
+      var citeCards = Object.create(null);
+      var directSignoff = 0;
+      g.items.forEach(function (id) {
+        var inf = DATA.nodes[id];
+        if (inf.isSuspect || inf.statusTone === "err") susp++;
+        else if (inf.statusTone === "ok") ver++;
+        else todo++;
+        getCones(id).downstream.forEach(function (d) { downMap[d] = true; });
+        if (inf.statusTone !== "ok") directSignoff++;
+      });
+      (DATA.sourceEdges || []).forEach(function (se) {
+        if (g.items.indexOf(se.from) !== -1) citeCards[se.to] = true;
+      });
+      var tone = "ok", code = "", stateLabel = "verified", badgeTone = "success";
+      if (susp > 0) { tone = "err"; code = susp + " SUSP"; stateLabel = susp + " suspect"; badgeTone = "error"; }
+      else if (todo > 0) { tone = "warn"; code = ver + "/" + total + " VER"; stateLabel = ver + "/" + total + " verified"; badgeTone = "warning"; }
+      var downList = Object.keys(downMap);
+      var blastCards = downList.filter(function (id) { return id.indexOf("card:") === 0; }).length;
+      return {
+        total: total, ver: ver, susp: susp, todo: todo,
+        tone: tone, code: code, stateLabel: stateLabel, badgeTone: badgeTone,
+        downstream: downList, blastCards: blastCards,
+        citeCount: Object.keys(citeCards).length,
+        directSignoff: directSignoff
+      };
+    }
+
+    function updateScrollGroupEdges(sid) {
+      var meta = scrollGroupMeta[sid];
+      if (!meta || !meta.scrollEl) return;
+      var sc = meta.scrollEl;
+      var st = sc.scrollTop;
+      groupScrollTop[sid] = st;
+      if (meta.frameEl) {
+        meta.frameEl.classList.toggle("has-scroll-top", st > 2);
+        meta.frameEl.classList.toggle("has-scroll-bottom", st + sc.clientHeight < sc.scrollHeight - 2);
+      }
+      var minY = meta.bodyTop + 6;
+      var maxY = meta.bodyBottom - 6;
+      var x1 = meta.frameX + meta.frameW;
+      // Batch all layout reads (offsetTop) BEFORE mutating SVG paths/classes to prevent O(E) forced reflows.
+      var computed = meta.edgePaths.map(function (entry) {
+        var childEl = meta.childEls[entry.from];
+        var itemTop = childEl ? childEl.offsetTop : (SRC_BODY_PAD + entry.idx * (SRC_ITEM_H + SRC_ITEM_GAP));
+        var rawY = meta.bodyTop + itemTop - st + SRC_ITEM_H * 0.5;
+        var clipped = rawY < meta.bodyTop + 2 || rawY > meta.bodyBottom - 2;
+        var y1 = Math.max(minY, Math.min(maxY, rawY));
+        var x2 = entry.toNode.x;
+        var y2 = entry.toNode.y + entry.toNode.h * 0.5;
+        var dx = Math.max(42, (x2 - x1) * 0.45);
+        var d = "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+                " C " + (x1 + dx).toFixed(1) + " " + y1.toFixed(1) + ", " +
+                (x2 - dx).toFixed(1) + " " + y2.toFixed(1) + ", " +
+                x2.toFixed(1) + " " + y2.toFixed(1);
+        return { path: entry.path, d: d, clipped: clipped };
+      });
+      for (var i = 0; i < computed.length; i++) {
+        computed[i].path.setAttribute("d", computed[i].d);
+        computed[i].path.classList.toggle("is-clipped-edge", computed[i].clipped);
+      }
+    }
+
+    function layoutSourceStacks() {
+      if (!hasAnyMultiSource || !nodesWrap || !srcFramesEl || !stackEdgesG) return;
+
+      // Hide static source edges once; dynamic <g id="cb-stack-edges"> renders all source stack wires
+      if (staticEdgesG) {
+        Array.from(staticEdgesG.querySelectorAll(".edge-source")).forEach(function (p) {
+          p.style.display = "none";
+        });
+      }
+      // Reparent any excerpt nodes currently inside scroll containers back to nodesWrap before rebuilding
+      Array.from(srcFramesEl.querySelectorAll(".cb-node.cb-source")).forEach(function (el) {
+        el.classList.remove("is-in-scroll");
+        nodesWrap.appendChild(el);
+      });
+      // Clear previous synthesized stack nodes, group frames, and stack edges
+      Array.from(nodesWrap.querySelectorAll(".cb-src-stack-collapsed")).forEach(function (el) {
+        el.remove();
+      });
+      srcFramesEl.innerHTML = "";
+      stackEdgesG.innerHTML = "";
+      activeStackForChild = Object.create(null);
+      scrollGroupMeta = Object.create(null);
+
+      var nodeById = ctx.getNodeById();
+      var baseX = sourceGroups.length ? sourceGroups[0].firstX : 72;
+      var curY = sourceGroups.length ? Math.min(sourceGroups[0].firstY, 92) : 92;
+      var geomById = Object.create(null);
+      var dynEdges = [];
+      var edgeSeen = Object.create(null);
+
+      sourceGroups.forEach(function (g) {
+        var sum = summarizeSourceGroup(g);
+        var hasMulti = g.items.length >= 2;
+        var expanded = !hasMulti || !!expandedSources[g.sid];
+
+        if (hasMulti && !expanded) {
+          var stackId = "stack:" + g.sid;
+          var rect = { x: baseX, y: curY, w: 224, h: 76 };
+          geomById[stackId] = rect;
+
+          // Hide individual excerpt nodes while folded & derive live/static-safe source href
+          var stackHref = "";
+          g.items.forEach(function (cid) {
+            activeStackForChild[cid] = stackId;
+            var childEl = nodeById[cid] || nodesWrap.querySelector('[data-id="' + CSS.escape(cid) + '"]');
+            if (childEl) {
+              if (!stackHref) {
+                var ca = childEl.querySelector("a.cb-open-link");
+                var rawH = ca ? (ca.getAttribute("href") || "") : "";
+                if (rawH) {
+                  stackHref = rawH.replace(/\/e\/[^/?]+\/index\.html$/, "/index.html").replace(/\/e\/[^/?]+(?=(\?|$))/, "");
+                }
+              }
+              childEl.classList.remove("is-in-scroll");
+              childEl.hidden = true;
+            }
+            if (ctx.getPinnedId() === cid) ctx.setPinnedId(stackId);
+          });
+          if (!stackHref) stackHref = "/library/" + encodeURIComponent(g.sid);
+
+          // Register stack metadata in DATA.nodes
+          DATA.nodes[stackId] = {
+            kind: "stack",
+            sourceId: g.sid,
+            sourceCitation: g.citation,
+            slug: g.sid,
+            title: g.citation,
+            state: sum.stateLabel,
+            tone: sum.badgeTone,
+            statusTone: sum.tone,
+            isSuspect: sum.susp > 0,
+            upstream: [],
+            downstream: sum.downstream,
+            blastCards: sum.blastCards,
+            blockers: sum.susp > 0 ? ["Contains suspect excerpt — unfold stack to inspect."] : [],
+            directSignoff: sum.directSignoff,
+            inheritedSignoff: 0,
+            href: stackHref,
+            x: rect.x, y: rect.y, w: rect.w, h: rect.h
+          };
+
+          var stackEl = document.createElement("div");
+          stackEl.className = "cb-node cb-source cb-src-stack-collapsed st-" + sum.tone + (sum.susp > 0 ? " is-suspect" : "");
+          stackEl.setAttribute("role", "group");
+          stackEl.setAttribute("data-id", stackId);
+          stackEl.setAttribute("data-role", "source");
+          stackEl.setAttribute("data-source-id", g.sid);
+          stackEl.style.left = rect.x.toFixed(1) + "px";
+          stackEl.style.top = rect.y.toFixed(1) + "px";
+          stackEl.style.width = rect.w.toFixed(1) + "px";
+          stackEl.style.height = rect.h.toFixed(1) + "px";
+          stackEl.innerHTML =
+            '<div class="slot-top">' +
+              '<span class="slot-top-left">' +
+                '<button type="button" class="cb-stack-chev" aria-expanded="false" data-toggle-stack="' + escHtml(g.sid) + '" title="Expand ' + sum.total + ' excerpts" aria-label="Expand excerpts">' + chevSvg() + '</button>' +
+                '<span class="c-kind is-src">SRC &middot; ' + escHtml(g.blob) + '</span>' +
+              '</span>' +
+              '<span class="slot-top-right">' +
+                '<span class="slot-status-wrap">' + statusChipHtml(sum.tone, sum.code) + '</span>' +
+                '<a class="cb-open-link" draggable="false" title="Open in Library" aria-label="Open source">&#8599;</a>' +
+              '</span>' +
+            '</div>' +
+            '<button type="button" class="cb-card-title slot-title-1" aria-pressed="false" style="padding-left:19px">' + escHtml(g.citation) + '</button>' +
+            '<div class="slot-foot" style="padding-left:19px">' +
+              '<span class="slot-foot-left mono t-sub">' + sum.total + ' excerpts &middot; click &rsaquo;</span>' +
+              '<span class="slot-foot-right mono t-sub">' + sum.citeCount + (sum.citeCount === 1 ? ' use' : ' uses') + '</span>' +
+            '</div>';
+          var stackLink = stackEl.querySelector("a.cb-open-link");
+          if (stackLink) stackLink.setAttribute("href", stackHref);
+          nodesWrap.appendChild(stackEl);
+          if (typeof window.renderAutocrankMath === "function") {
+            var stTitle = stackEl.querySelector(".cb-card-title");
+            if (stTitle) window.renderAutocrankMath(stTitle);
+          }
+          ctx.bindNodeInteractions(stackEl);
+
+          // Deduplicated stack edges
+          (DATA.sourceEdges || []).forEach(function (se) {
+            if (g.items.indexOf(se.from) === -1) return;
+            var key = stackId + "->" + se.to;
+            if (edgeSeen[key]) return;
+            edgeSeen[key] = true;
+            var sev = sum.tone === "err" ? "edge-blocker" : (sum.tone === "warn" ? "edge-warn" : (sum.tone === "ok" ? "edge-clean" : "edge-muted"));
+            dynEdges.push({ from: stackId, to: se.to, severity: sev, isSuspect: sum.susp > 0, groupSid: null });
+          });
+
+          curY += rect.h + 18;
+        } else if (hasMulti) {
+          // Expanded paper group frame (scrollable above MAX_VISIBLE_EXCERPTS with live-bending edges)
+          var frameTop = curY;
+          var naturalBodyH = g.items.length * SRC_ITEM_H + Math.max(0, g.items.length - 1) * SRC_ITEM_GAP + SRC_BODY_PAD * 2;
+          var maxBodyH = MAX_VISIBLE_EXCERPTS * SRC_ITEM_H + (MAX_VISIBLE_EXCERPTS - 1) * SRC_ITEM_GAP + SRC_BODY_PAD * 2;
+          var isScrollable = g.items.length > MAX_VISIBLE_EXCERPTS;
+          var bodyH = isScrollable ? maxBodyH : naturalBodyH;
+          var frameH = SRC_BAR_H + bodyH;
+
+          var frameEl = document.createElement("div");
+          frameEl.className = "cb-src-group-frame st-" + sum.tone + (sum.susp > 0 ? " has-suspect" : "") + (isScrollable ? " is-scrollable" : "");
+          frameEl.setAttribute("data-source-id", g.sid);
+          frameEl.style.left = baseX.toFixed(1) + "px";
+          frameEl.style.top = frameTop.toFixed(1) + "px";
+          frameEl.style.width = SRC_FRAME_W.toFixed(1) + "px";
+          frameEl.style.height = frameH.toFixed(1) + "px";
+          frameEl.innerHTML =
+            '<button type="button" class="cb-src-group-bar" aria-expanded="true" data-toggle-stack="' + escHtml(g.sid) + '" title="Collapse ' + escHtml(g.citation) + '">' +
+              '<span class="cb-src-group-bar-left">' +
+                '<span class="cb-stack-chev is-open">' + chevSvg() + '</span>' +
+                '<span class="cb-src-group-name">' + escHtml(g.citation) + '</span>' +
+              '</span>' +
+              statusChipHtml(sum.tone, sum.code) +
+            '</button>' +
+            '<div class="cb-src-group-scroll" style="height:' + bodyH.toFixed(1) + 'px"></div>';
+          var scrollEl = frameEl.querySelector(".cb-src-group-scroll");
+          var childEls = Object.create(null);
+          var idxById = Object.create(null);
+          var firstSuspectEl = null;
+
+          g.items.forEach(function (cid, idx) {
+            idxById[cid] = idx;
+            var childEl = nodeById[cid] || nodesWrap.querySelector('[data-id="' + CSS.escape(cid) + '"]');
+            if (childEl) {
+              childEl.hidden = false;
+              childEl.classList.add("is-in-scroll");
+              childEl.style.left = "";
+              childEl.style.top = "";
+              childEl.style.width = "";
+              childEl.style.height = "";
+              scrollEl.appendChild(childEl);
+              childEls[cid] = childEl;
+              if (!firstSuspectEl && childEl.classList.contains("is-suspect")) firstSuspectEl = childEl;
+            }
+            var estY = frameTop + SRC_BAR_H + SRC_BODY_PAD + idx * (SRC_ITEM_H + SRC_ITEM_GAP);
+            geomById[cid] = { x: baseX, y: estY, w: SRC_FRAME_W, h: SRC_ITEM_H };
+            if (DATA.nodes[cid]) {
+              DATA.nodes[cid].x = baseX;
+              DATA.nodes[cid].y = estY;
+              DATA.nodes[cid].w = SRC_FRAME_W;
+              DATA.nodes[cid].h = SRC_ITEM_H;
+            }
+          });
+
+          srcFramesEl.appendChild(frameEl);
+          if (typeof groupScrollTop[g.sid] === "number") {
+            scrollEl.scrollTop = groupScrollTop[g.sid];
+          } else if (firstSuspectEl && isScrollable) {
+            scrollEl.scrollTop = Math.max(0, firstSuspectEl.offsetTop - SRC_BODY_PAD);
+          }
+
+          var meta = {
+            sid: g.sid,
+            frameEl: frameEl,
+            scrollEl: scrollEl,
+            frameX: baseX,
+            frameY: frameTop,
+            frameW: SRC_FRAME_W,
+            frameH: frameH,
+            bodyTop: frameTop + SRC_BAR_H,
+            bodyBottom: frameTop + frameH,
+            childEls: childEls,
+            idxById: idxById,
+            edgePaths: []
+          };
+          scrollGroupMeta[g.sid] = meta;
+
+          var scrollRaf = 0;
+          scrollEl.addEventListener("scroll", function () {
+            if (scrollRaf) return;
+            scrollRaf = window.requestAnimationFrame(function () {
+              scrollRaf = 0;
+              updateScrollGroupEdges(g.sid);
+            });
+          }, { passive: true });
+
+          if (ctx.getPinnedId() === "stack:" + g.sid) ctx.setPinnedId(g.items[0] || null);
+
+          (DATA.sourceEdges || []).forEach(function (se) {
+            if (g.items.indexOf(se.from) === -1) return;
+            dynEdges.push({
+              from: se.from,
+              to: se.to,
+              severity: se.severity,
+              isSuspect: se.isSuspect,
+              groupSid: g.sid
+            });
+          });
+          curY = frameTop + frameH + 14;
+        } else {
+          // Single-excerpt source renders directly as a slip
+          var cid = g.items[0];
+          var childEl = nodeById[cid] || nodesWrap.querySelector('[data-id="' + CSS.escape(cid) + '"]');
+          var rect = { x: baseX, y: curY, w: 224, h: 68 };
+          geomById[cid] = rect;
+          if (childEl) {
+            childEl.classList.remove("is-in-scroll");
+            childEl.hidden = false;
+            childEl.style.left = rect.x.toFixed(1) + "px";
+            childEl.style.top = rect.y.toFixed(1) + "px";
+            childEl.style.width = rect.w.toFixed(1) + "px";
+            childEl.style.height = rect.h.toFixed(1) + "px";
+          }
+          if (DATA.nodes[cid]) {
+            DATA.nodes[cid].x = rect.x;
+            DATA.nodes[cid].y = rect.y;
+            DATA.nodes[cid].w = rect.w;
+            DATA.nodes[cid].h = rect.h;
+          }
+          (DATA.sourceEdges || []).forEach(function (se) {
+            if (se.from === cid) dynEdges.push({ from: se.from, to: se.to, severity: se.severity, isSuspect: se.isSuspect, groupSid: null });
+          });
+          curY += rect.h + 14;
+        }
+      });
+
+      // Render live SVG Bezier curves in stage coordinates
+      var svgNS = "http://www.w3.org/2000/svg";
+      dynEdges.forEach(function (se) {
+        var a = geomById[se.from];
+        var b = DATA.nodes[se.to];
+        if (!a || !b) return;
+        var x1 = a.x + a.w, y1 = a.y + a.h * 0.5;
+        var x2 = b.x, y2 = b.y + b.h * 0.5;
+        var dx = Math.max(42, (x2 - x1) * 0.45);
+        var d = "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+                " C " + (x1 + dx).toFixed(1) + " " + y1.toFixed(1) + ", " +
+                (x2 - dx).toFixed(1) + " " + y2.toFixed(1) + ", " +
+                x2.toFixed(1) + " " + y2.toFixed(1);
+        var p = document.createElementNS(svgNS, "path");
+        var cls = "cb-edge " + se.severity + " edge-source" + (se.isSuspect ? " edge-suspect-source" : "");
+        var marker = se.severity === "edge-blocker" ? "url(#cb-arr-blocker)"
+                   : (se.severity === "edge-clean" ? "url(#cb-arr-clean)"
+                   : (se.severity === "edge-warn" ? "url(#cb-arr-warn)" : "url(#cb-arr-muted)"));
+        p.setAttribute("class", cls);
+        p.setAttribute("data-from", se.from);
+        p.setAttribute("data-to", se.to);
+        p.setAttribute("d", d);
+        p.setAttribute("marker-end", marker);
+        stackEdgesG.appendChild(p);
+        if (se.groupSid && scrollGroupMeta[se.groupSid]) {
+          var gm = scrollGroupMeta[se.groupSid];
+          gm.edgePaths.push({ path: p, from: se.from, toNode: b, idx: gm.idxById[se.from] || 0 });
+        }
+      });
+
+      // Sync initial curved edge endpoints & top/bottom scroll shadow indicators
+      Object.keys(scrollGroupMeta).forEach(function (sid) {
+        updateScrollGroupEdges(sid);
+      });
+
+      // Expand stage height if unfolded stacks exceed base height and sync live allBounds
+      var nextH = Math.max(baseStageH, curY + 96);
+      stage.style.height = nextH.toFixed(1) + "px";
+      if (svgEl) {
+        var sw = parseFloat(svgEl.getAttribute("width")) || 800;
+        svgEl.setAttribute("height", nextH.toFixed(1));
+        svgEl.setAttribute("viewBox", "0 0 " + sw.toFixed(1) + " " + nextH.toFixed(1));
+      }
+      if (DATA.allBounds && DATA.cardBounds) {
+        var minSrcY = sourceGroups.length ? Math.min(sourceGroups[0].firstY, 92) : DATA.cardBounds.minY;
+        DATA.allBounds.minY = Math.min(DATA.cardBounds.minY, minSrcY);
+        DATA.allBounds.maxY = Math.max(DATA.cardBounds.maxY, curY + 24);
+      }
+
+      // Bind stack toggle buttons
+      stage.querySelectorAll("[data-toggle-stack]").forEach(function (btn) {
+        if (btn.getAttribute("data-stack-bound") === "1") return;
+        btn.setAttribute("data-stack-bound", "1");
+        btn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          ev.preventDefault();
+          var sid = btn.getAttribute("data-toggle-stack");
+          if (!sid) return;
+          expandedSources[sid] = !expandedSources[sid];
+          layoutSourceStacks();
+          ctx.renderHighlight();
+        });
+      });
+
+      ctx.refreshNodeAndEdgeIndex();
+    }
+
+    // ---- Dead Ends Flush Nest Layer ----
+    function clearDeadPeerHighlights() {
+      ctx.getNodeEls().forEach(function (el) {
+        el.classList.remove("is-dead-peer");
+      });
+    }
+
+    function highlightDeadPeers(deadItem) {
+      clearDeadPeerHighlights();
+      if (!deadItem) return;
+      var nodeById = ctx.getNodeById();
+      var peers = (deadItem.targets || []).concat(deadItem.deps || []);
+      peers.forEach(function (cid) {
+        if (nodeById[cid]) nodeById[cid].classList.add("is-dead-peer");
+      });
+    }
+
+    function selectDeadEnd(deadId) {
+      if (!deadId || !DATA.nodes[deadId]) return;
+      ctx.setPinnedId(deadId);
+      ctx.setHoveredId(null);
+      ctx.setFrontierOnly(false);
+      if (frontierBtn) {
+        frontierBtn.setAttribute("aria-pressed", "false");
+        frontierBtn.classList.remove("is-on");
+      }
+      ctx.renderHighlight();
+      if (!DATA.staticExport && previewDrawer) {
+        if (!ctx.isPreviewOpen()) ctx.setPreviewOpen(true);
+        else ctx.loadPreviewForNode(deadId);
+      }
+      renderDeadEnds();
+    }
+
+    function closeDeadPopovers() {
+      if (!openDeadSkirtCardId && !openUnattachedDead) return false;
+      openDeadSkirtCardId = null;
+      openUnattachedDead = false;
+      clearDeadPeerHighlights();
+      renderDeadEnds();
+      return true;
+    }
+
+    function renderDeadEnds() {
+      if (!deadLayerEl) return;
+      var list = DATA.deadEnds || [];
+      vp.setAttribute("data-show-dead", showDead ? "1" : "0");
+      if (deadBtn) {
+        deadBtn.setAttribute("aria-pressed", showDead ? "true" : "false");
+        deadBtn.classList.toggle("is-on", showDead);
+      }
+      if (!showDead || !list.length) {
+        deadLayerEl.innerHTML = "";
+        if (deadUnattachedEl) {
+          deadUnattachedEl.hidden = true;
+          deadUnattachedEl.innerHTML = "";
+        }
+        clearDeadPeerHighlights();
+        return;
+      }
+
+      // Group dead ends under attached live cards (targets as x, deps as down-right; deduplicated per card)
+      var byCard = Object.create(null);
+      var unattached = [];
+      list.forEach(function (d) {
+        var attachedAny = false;
+        var seenForThis = Object.create(null);
+        (d.targets || []).forEach(function (cid) {
+          if (!DATA.nodes[cid]) return;
+          attachedAny = true;
+          seenForThis[cid] = true;
+          if (!byCard[cid]) byCard[cid] = [];
+          byCard[cid].push({ dead: d, role: "\u00d7", roleLabel: "Failed attack targeting this card" });
+        });
+        (d.deps || []).forEach(function (cid) {
+          if (!DATA.nodes[cid]) return;
+          attachedAny = true;
+          if (seenForThis[cid]) return;
+          seenForThis[cid] = true;
+          if (!byCard[cid]) byCard[cid] = [];
+          byCard[cid].push({ dead: d, role: "\u2198", roleLabel: "Failed branch depending on this card" });
+        });
+        if (!attachedAny) {
+          unattached.push(d);
+        }
+      });
+
+      var pinnedId = ctx.getPinnedId();
+      function makeDeadRow(d, glyph, titleAttr, withHover) {
+        var onMap = {
+          click: function (ev) { ev.stopPropagation(); selectDeadEnd(d.id); }
+        };
+        if (withHover) {
+          onMap.mouseenter = function () { highlightDeadPeers(d); };
+          onMap.mouseleave = clearDeadPeerHighlights;
+        }
+        return D.el("button", {
+          type: "button",
+          className: "cb-dead-row" + (ctx.getPinnedId() === d.id ? " is-selected" : ""),
+          title: titleAttr,
+          on: onMap
+        }, [
+          D.el("span", { className: "mono t-mute cb-dead-row-glyph", text: glyph }),
+          D.el("span", { className: "cb-dead-row-title", text: d.title }),
+          d.hasCx ? D.el("span", { className: "mono t-mute dead-cx-tag", text: "cx" }) : null
+        ]);
+      }
+
+      deadLayerEl.innerHTML = "";
+      Object.keys(byCard).forEach(function (cid) {
+        var host = DATA.nodes[cid];
+        if (!host) return;
+        var entries = byCard[cid];
+        var isOpen = openDeadSkirtCardId === cid;
+        var anyCx = entries.some(function (e) { return !!e.dead.hasCx; });
+        var hasActiveDead = entries.some(function (e) { return e.dead.id === pinnedId; });
+
+        var skirt = D.el("div", {
+          className: "cb-dead-skirt" + (isOpen ? " is-open" : "") + (hasActiveDead ? " is-active" : ""),
+          "data-host-id": cid,
+          style: { left: host.x.toFixed(1) + "px", top: (host.y + host.h - 1).toFixed(1) + "px", width: host.w.toFixed(1) + "px" }
+        }, [
+          D.el("button", {
+            type: "button",
+            className: "cb-dead-skirt-btn",
+            "aria-expanded": isOpen ? "true" : "false",
+            on: {
+              click: function (ev) {
+                ev.stopPropagation();
+                openUnattachedDead = false;
+                openDeadSkirtCardId = isOpen ? null : cid;
+                clearDeadPeerHighlights();
+                renderDeadEnds();
+              }
+            }
+          }, [
+            D.el("span", { className: "cb-dead-skirt-left" }, [
+              D.el("span", { className: "c-kind is-dead", text: "DEAD" }),
+              D.el("span", { className: "mono t-sub", text: "\u00b7 " + entries.length + " pruned" }),
+              anyCx ? D.el("span", { className: "mono t-mute dead-cx-tag", text: "cx" }) : null
+            ]),
+            D.el("span", { className: "cb-dead-skirt-chev", text: isOpen ? "\u25be" : "\u25b8" })
+          ]),
+          isOpen ? D.el("div", { className: "cb-dead-pop" }, entries.map(function (item) {
+            return makeDeadRow(item.dead, item.role, item.dead.title + " \u2014 " + item.roleLabel, true);
+          })) : null
+        ]);
+
+        deadLayerEl.appendChild(skirt);
+      });
+
+      if (deadUnattachedEl) {
+        if (!unattached.length) {
+          deadUnattachedEl.hidden = true;
+          deadUnattachedEl.innerHTML = "";
+        } else {
+          deadUnattachedEl.hidden = false;
+          deadUnattachedEl.innerHTML = "";
+          if (openUnattachedDead) {
+            deadUnattachedEl.appendChild(D.el("div", { className: "cb-dead-unattached-pop" }, unattached.map(function (d) {
+              return makeDeadRow(d, "\u00d7", d.title, false);
+            })));
+          }
+          deadUnattachedEl.appendChild(D.el("button", {
+            type: "button",
+            className: "cb-hud-btn cb-dead-unattached-btn" + (openUnattachedDead ? " is-on" : ""),
+            "aria-expanded": openUnattachedDead ? "true" : "false",
+            html: '<span class="c-kind is-dead">DEAD</span><span>Thread dead ends (' + unattached.length + ')</span><span class="cb-dead-skirt-chev">' + (openUnattachedDead ? '\u25be' : '\u25b8') + '</span>',
+            on: {
+              click: function (ev) {
+                ev.stopPropagation();
+                openDeadSkirtCardId = null;
+                openUnattachedDead = !openUnattachedDead;
+                renderDeadEnds();
+              }
+            }
+          }));
+        }
+      }
+      syncDeadSkirtDimming();
+    }
+
+    function syncDeadSkirtDimming() {
+      if (!deadLayerEl) return;
+      var nodeById = ctx.getNodeById();
+      deadLayerEl.querySelectorAll(".cb-dead-skirt").forEach(function (sk) {
+        var hid = sk.getAttribute("data-host-id");
+        var hostEl = hid ? nodeById[hid] : null;
+        var dim = !!(hostEl && hostEl.classList.contains("is-dim")) && !sk.classList.contains("is-open") && !sk.classList.contains("is-active");
+        sk.classList.toggle("is-dim", dim);
+      });
+    }
+
+    function setShowDead(next) {
+      showDead = !!next;
+      if (!showDead) {
+        openDeadSkirtCardId = null;
+        openUnattachedDead = false;
+        var pinnedId = ctx.getPinnedId();
+        if (pinnedId && pinnedId.indexOf("dead:") === 0) {
+          ctx.setPinnedId(null);
+          if (ctx.isPreviewOpen()) ctx.renderEmptyPreview();
+          ctx.renderHighlight();
+        }
+      }
+      renderDeadEnds();
+    }
+
+    if (typeof window.renderAutocrankMath === "function") {
+      stage.querySelectorAll(".cb-node .cb-card-title").forEach(function (el) {
+        var t = el.textContent || "";
+        if (t.indexOf("$") !== -1 || t.indexOf("\\") !== -1) window.renderAutocrankMath(el);
+      });
+    }
+    if (hasAnyMultiSource) {
+      layoutSourceStacks();
+    }
+
+    return {
+      SRC_ITEM_H: SRC_ITEM_H,
+      getCones: getCones,
+      updateScrollGroupEdges: updateScrollGroupEdges,
+      getActiveStackForChild: function (id) { return activeStackForChild[id] || null; },
+      getScrollGroupMeta: function (sid) { return scrollGroupMeta[sid] || null; },
+      unfoldSourceForNode: function (id, info) {
+        if (info && info.kind === "source" && activeStackForChild[id] && info.sourceId) {
+          expandedSources[info.sourceId] = true;
+          layoutSourceStacks();
+        }
+      },
+      getShowDead: function () { return showDead; },
+      setShowDead: setShowDead,
+      renderDeadEnds: renderDeadEnds,
+      syncDeadSkirtDimming: syncDeadSkirtDimming,
+      closeDeadPopovers: closeDeadPopovers,
+      focusDeadEndAnchor: function (id, anchorCard) {
+        if (!showDead) showDead = true;
+        if (anchorCard && DATA.nodes[anchorCard]) {
+          openDeadSkirtCardId = anchorCard;
+          openUnattachedDead = false;
+        } else {
+          openDeadSkirtCardId = null;
+          openUnattachedDead = true;
+        }
+        selectDeadEnd(id);
+      }
+    };
+  }
+
   // Initialize board overlays (preview drawer, sign-off modal, referee log modal) & layers (stacks, dead ends)
-  if (typeof window.__autocrankBoardOverlays === "function") {
-    overlays = window.__autocrankBoardOverlays({
+  overlays = createBoardOverlays({
       DATA: DATA,
       inspLegend: inspLegend,
       inspDetail: inspDetail,
@@ -756,11 +2219,9 @@
       syncInspActions: syncInspActions,
       syncRefLights: syncRefLights,
       scheduleRefPoll: scheduleRefPoll
-    });
-  }
+  });
 
-  if (typeof window.__autocrankBoardLayers === "function") {
-    layers = window.__autocrankBoardLayers({
+  layers = createBoardLayers({
       DATA: DATA,
       vp: vp,
       stage: stage,
@@ -788,8 +2249,7 @@
       setPreviewOpen: function (open) { if (overlays) overlays.setPreviewOpen(open); },
       loadPreviewForNode: function (id) { if (overlays) overlays.loadPreviewForNode(id); },
       renderEmptyPreview: function () { if (overlays) overlays.renderEmptyPreview(); }
-    });
-  }
+  });
 
   // Pan on drag
   var dragging = false, startX = 0, startY = 0, origTx = 0, origTy = 0, moved = false;

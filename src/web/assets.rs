@@ -56,80 +56,28 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
         include_str!("../../assets/js/swarm-strip.js"),
     ),
     ("cook-pan.js", include_str!("../../assets/js/cook-pan.js")),
-    (
-        "board-layers.js",
-        include_str!("../../assets/js/board-layers.js"),
-    ),
-    (
-        "board-overlays.js",
-        include_str!("../../assets/js/board-overlays.js"),
-    ),
     ("board.js", include_str!("../../assets/js/board.js")),
     (
         "board-multithread.js",
         include_str!("../../assets/js/board-multithread.js"),
     ),
     (
-        "board-swarm-preflight.js",
-        include_str!("../../assets/js/board-swarm-preflight.js"),
-    ),
-    (
         "board-swarm.js",
         include_str!("../../assets/js/board-swarm.js"),
     ),
     ("ledger.js", include_str!("../../assets/js/ledger.js")),
-    (
-        "library-state.js",
-        include_str!("../../assets/js/library-state.js"),
-    ),
-    (
-        "library-sources.js",
-        include_str!("../../assets/js/library-sources.js"),
-    ),
+    ("library.js", include_str!("../../assets/js/library.js")),
     (
         "library-reader.js",
         include_str!("../../assets/js/library-reader.js"),
     ),
     (
-        "library-verify.js",
-        include_str!("../../assets/js/library-verify.js"),
-    ),
-    (
-        "library-modals.js",
-        include_str!("../../assets/js/library-modals.js"),
-    ),
-    ("library.js", include_str!("../../assets/js/library.js")),
-    (
-        "manuscript-dnd.js",
-        include_str!("../../assets/js/manuscript-dnd.js"),
-    ),
-    (
-        "manuscript-tex.js",
-        include_str!("../../assets/js/manuscript-tex.js"),
-    ),
-    (
-        "manuscript-loom.js",
-        include_str!("../../assets/js/manuscript-loom.js"),
-    ),
-    (
-        "manuscript-pdf.js",
-        include_str!("../../assets/js/manuscript-pdf.js"),
-    ),
-    (
-        "manuscript-prose.js",
-        include_str!("../../assets/js/manuscript-prose.js"),
+        "manuscript-editor.js",
+        include_str!("../../assets/js/manuscript-editor.js"),
     ),
     (
         "manuscript.js",
         include_str!("../../assets/js/manuscript.js"),
-    ),
-    (
-        "manuscript-slots.js",
-        include_str!("../../assets/js/manuscript-slots.js"),
-    ),
-    (
-        "manuscript-assist.js",
-        include_str!("../../assets/js/manuscript-assist.js"),
     ),
     (
         "manuscript-audit.js",

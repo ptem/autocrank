@@ -1658,10 +1658,7 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
     assert!(!exp_c1.contains(r#"/priority""#));
     let exp_graph = std::fs::read_to_string(exp_dir.path().join("t/t2/graph/index.html")).unwrap();
     let exp_board_js = std::fs::read_to_string(exp_dir.path().join("assets/js/board.js")).unwrap();
-    assert!(exp_graph.contains(r#"src="../../../assets/js/board-layers.js""#));
-    assert!(exp_graph.contains(r#"src="../../../assets/js/board-overlays.js""#));
     assert!(exp_graph.contains(r#"src="../../../assets/js/board.js""#));
-    assert!(!exp_graph.contains("board-swarm-preflight.js"));
     assert!(!exp_graph.contains("board-swarm.js"));
     assert!(!exp_graph.contains("swarm-strip.js"));
     assert!(

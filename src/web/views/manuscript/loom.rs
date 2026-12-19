@@ -26,9 +26,9 @@ pub(super) struct LoomRenderCtx<'a> {
     pub history: &'a ManuscriptHistorySummary,
 }
 
-/// Build the compact JSON graph consumed by `manuscript-loom.js` (brackets, Ghost Beats, Pins,
-/// dynamic cone fading), `manuscript-assist.js` (`\ref`/`\cite` autocomplete, `/ Jump` palette),
-/// and `manuscript-pdf.js` (Split PDF click-card jump anchors).
+/// Build the compact JSON graph consumed by `manuscript-editor.js` (brackets, Ghost Beats, Pins,
+/// dynamic cone fading), `manuscript-audit.js` (`\ref`/`\cite` autocomplete, `/ Jump` palette),
+/// and `manuscript.js` (Split PDF click-card jump anchors).
 pub(super) fn build_loom_graph_json(
     ws: &Workspace,
     insp: &ManuscriptInspection,
