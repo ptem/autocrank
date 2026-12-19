@@ -95,11 +95,22 @@ case "${1:-}" in
     ;;
   --release)
     maybe_enter_nix "$ROOT#qa" "$@"
+    echo "==> [release] ./scripts/bump-version.sh --check"
+    "$ROOT/scripts/bump-version.sh" --check
     run_core_ci
     run_symlinked_tests
     echo "==> [release] python3 ./scripts/visual-qa.py (full viewport/theme/Balmer/interactive matrix)"
     python3 ./scripts/visual-qa.py
     if command -v nix >/dev/null 2>&1 && [[ -f "$ROOT/flake.nix" ]]; then
+      untracked="$(git ls-files --others --exclude-standard)"
+      if [[ -n "$untracked" ]]; then
+        echo "FAIL: untracked files are invisible to git-based nix flake check:" >&2
+        while IFS= read -r f; do
+          echo "  $f" >&2
+        done <<< "$untracked"
+        echo "Stage intent-to-add (git add -N <files>) or commit them first." >&2
+        exit 1
+      fi
       echo "==> [release] nix flake check --all-systems"
       nix flake check --all-systems
     else
