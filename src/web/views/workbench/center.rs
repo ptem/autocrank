@@ -574,10 +574,18 @@ pub(super) fn render_center_pane(
         String::new()
     };
 
+    let board_back_href = if ctx.mode.is_static_export() {
+        format!("/t/{slug}/graph")
+    } else {
+        format!("/t/{slug}/graph?select={cid}")
+    };
     format!(
         r#"  <div class="center-head st-{hdr_tone}">
     <div class="center-head-row">
-      <h1>{title}</h1>
+      <div class="center-title-group">
+        <a class="center-board-back" href="{board_back_href}" title="Back to Crank Board">&larr; Board</a>
+        <h1>{title}</h1>
+      </div>
       {view_toggle}
     </div>
     <div class="center-meta-strip">

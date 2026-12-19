@@ -106,9 +106,14 @@ fn render_board_toolbar_and_hud(
         )
     };
     let datalist_opts = super::project_map::render_board_datalist_opts(layout, dead_ends_json);
+    let cards_toggle_btn = format!(
+        r#"<button type="button" id="cb-cards-toggle" class="ctrl-sm" aria-pressed="false" aria-controls="cb-cards-drawer" title="Toggle filterable Cards drawer (L)">Cards ({})</button>"#,
+        layout.card_count,
+    );
     let toolbar_html = format!(
         r#"  <div class="cb-toolbar">
     <div class="cb-toolbar-left">
+      {cards_toggle_btn}
       {ctx_title}
       <span class="small muted tabular cb-stats">&middot; {cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
     </div>
@@ -300,6 +305,7 @@ pub fn render_graph_page_with_opts(
         compute_card_direct_deps(ws)
     };
     let dead_ends_json = nodes::collect_board_dead_ends(ws, ws_eval, scope, mode, &mut meta_map);
+    let archived_cards_json = nodes::collect_board_archived_cards(ws, scope, ws_opts, mode);
 
     let empty_refs: BTreeMap<String, String> = BTreeMap::new();
     let initial_ref_details: BTreeMap<String, serde_json::Value> = active_details
@@ -347,6 +353,7 @@ pub fn render_graph_page_with_opts(
     let payload = serde_json::json!({
         "nodes": meta_map,
         "deadEnds": dead_ends_json,
+        "archivedCards": archived_cards_json,
         "graphEdges": graph_edges_json,
         "sourceEdges": source_edges_json,
         "shiftX": shift_x,
@@ -444,7 +451,7 @@ pub fn render_graph_page_with_opts(
     );
 
     let empty_hint = if layout.card_count == 0 {
-        r#"<div class="cb-empty">No active cards in this view yet. Add a card from the Workbench or CLI (<code>autocrank new-card</code>).</div>"#
+        r#"<div class="cb-empty">No active cards in this view yet. Add a card from Lab or CLI (<code>autocrank new-card</code>).</div>"#
     } else {
         ""
     };
@@ -497,6 +504,25 @@ pub fn render_graph_page_with_opts(
       <div id="cb-dead-layer" class="cb-dead-layer"></div>
     </div>
     <div id="cb-dead-unattached" class="cb-dead-unattached" hidden></div>
+    <aside id="cb-cards-drawer" class="cb-cards-drawer" aria-label="Filterable cards list" hidden>
+      <div class="cb-cards-head">
+        <span class="cb-cards-title">Cards</span>
+        <span id="cb-cards-count" class="mono small muted tabular"></span>
+        <button type="button" id="cb-cards-close" class="cb-cards-close" title="Close Cards drawer (Esc)" aria-label="Close Cards drawer">&times;</button>
+      </div>
+      <div class="cb-cards-filters" role="tablist" aria-label="Filter cards">
+        <button type="button" class="cb-cf-pill is-active" data-cb-cf="all" role="tab" aria-selected="true">All</button>
+        <button type="button" class="cb-cf-pill" data-cb-cf="frontier" role="tab" aria-selected="false">Frontier</button>
+        <button type="button" class="cb-cf-pill" data-cb-cf="todo" role="tab" aria-selected="false">Todo</button>
+        <button type="button" class="cb-cf-pill" data-cb-cf="clean" role="tab" aria-selected="false">Clean</button>
+        <button type="button" class="cb-cf-pill" data-cb-cf="signoff" role="tab" aria-selected="false">Sign-off</button>
+        <button type="button" class="cb-cf-pill" data-cb-cf="archived" role="tab" aria-selected="false">Archived</button>
+      </div>
+      <div class="cb-cards-search-wrap">
+        <input type="search" id="cb-cards-search" class="cb-cards-search" placeholder="Filter cards..." aria-label="Filter cards" />
+      </div>
+      <div id="cb-cards-list" class="cb-cards-list"></div>
+    </aside>
 {hud_html}
   </div>
 {footer_and_modals_html}

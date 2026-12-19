@@ -533,6 +533,24 @@ impl EdgeSeverity {
     }
 }
 
+/// Exact Workbench rail filter booleans for the Board Cards drawer.
+pub fn card_drawer_flags(st: &DerivedClaimState) -> (bool, bool, bool) {
+    let is_todo = matches!(
+        st.state,
+        EpistemicState::Untested
+            | EpistemicState::NeedsReferee
+            | EpistemicState::RefereeGap
+            | EpistemicState::RefereeAbstain
+            | EpistemicState::Stale
+            | EpistemicState::Falsified
+    );
+    let is_clean = st.is_clean_green;
+    let is_signoff = st.direct_human_signoff_count() > 0
+        || st.has_direct_suspect_taint()
+        || st.state == EpistemicState::RefereeAbstain;
+    (is_todo, is_clean, is_signoff)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphNode {
     pub id: String,
@@ -557,6 +575,9 @@ pub struct GraphNode {
     pub is_suspect: bool,
     /// True when this card still needs agent proof/referee work (not already refereed/clean).
     pub needs_proof_work: bool,
+    pub is_todo: bool,
+    pub is_clean: bool,
+    pub is_signoff: bool,
     pub frontier_rank: Option<usize>,
     pub frontier_action: Option<String>,
     pub raw_priority: CardPriority,
@@ -1092,6 +1113,7 @@ fn build_card_nodes(
         let signoff_rank = ranks.signoff_map.get(k).copied();
 
         let id = card_node_id(&k.thread, &k.card);
+        let (is_todo, is_clean, is_signoff) = card_drawer_flags(st);
         let glyph = card_status_glyph(st);
         let direct_uses = ranks.direct_uses.get(k).copied().unwrap_or(0);
         let (foot_left, foot_right, foot_left_err, foot_right_tone) = card_slot_telemetry(
@@ -1125,6 +1147,9 @@ fn build_card_nodes(
             has_unchanged_ref_block,
             is_suspect: false,
             needs_proof_work,
+            is_todo,
+            is_clean,
+            is_signoff,
             frontier_rank,
             frontier_action,
             raw_priority: doc.frontmatter.priority,
@@ -1535,6 +1560,9 @@ fn append_source_nodes(
             has_unchanged_ref_block: false,
             is_suspect: cls.is_suspect,
             needs_proof_work: false,
+            is_todo: false,
+            is_clean: false,
+            is_signoff: false,
             frontier_rank: None,
             frontier_action: None,
             raw_priority: CardPriority::Normal,

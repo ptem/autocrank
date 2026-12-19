@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 pub(super) struct BoardNodeMeta<'a> {
     kind: &'a str,
     card_kind: Option<&'static str>,
+    kind_code: Option<&'static str>,
     card_key: Option<&'a str>,
     can_referee: bool,
     can_cook: bool,
@@ -48,7 +49,11 @@ pub(super) struct BoardNodeMeta<'a> {
     check_modified: bool,
     unchanged_ref_blocked: bool,
     is_suspect: bool,
+    is_external: bool,
     needs_proof_work: bool,
+    is_todo: bool,
+    is_clean: bool,
+    is_signoff: bool,
     frontier_rank: Option<usize>,
     frontier_action: &'a Option<String>,
     raw_priority: &'static str,
@@ -153,6 +158,7 @@ pub(super) fn render_board_nodes_and_meta<'a>(
         let meta = BoardNodeMeta {
             kind: &n.node_kind,
             card_kind: n.card_kind.map(|k| k.label()),
+            kind_code: n.card_kind.map(card_kind_code),
             card_key: if n.node_kind == "card" {
                 Some(card_key.as_str())
             } else {
@@ -190,7 +196,11 @@ pub(super) fn render_board_nodes_and_meta<'a>(
             check_modified: n.check_modified_since_referee,
             unchanged_ref_blocked: n.has_unchanged_ref_block,
             is_suspect: n.is_suspect,
+            is_external: n.is_external,
             needs_proof_work: n.needs_proof_work,
+            is_todo: n.is_todo,
+            is_clean: n.is_clean,
+            is_signoff: n.is_signoff,
             frontier_rank: n.frontier_rank,
             frontier_action: &n.frontier_action,
             raw_priority: n.raw_priority.label(),
@@ -354,6 +364,62 @@ pub(super) fn render_board_nodes_and_meta<'a>(
         frontier_claims,
         non_frontier_claims,
     }
+}
+
+pub(super) fn collect_board_archived_cards(
+    ws: &Workspace,
+    scope: GraphScope<'_>,
+    ws_opts: &crate::graph::WorkspaceViewOpts,
+    mode: AccessMode,
+) -> Vec<serde_json::Value> {
+    let is_workspace = matches!(scope, GraphScope::Workspace);
+    let threads: Vec<(&str, &ThreadData)> = match scope {
+        GraphScope::Workspace => {
+            let tg = crate::workspace::compute_thread_graph(ws);
+            ws_opts
+                .visible_threads(ws, &tg)
+                .into_iter()
+                .filter_map(|slug| {
+                    ws.threads
+                        .get_key_value(&slug)
+                        .map(|(k, v)| (k.as_str(), v))
+                })
+                .collect()
+        }
+        GraphScope::Thread(slug) => ws
+            .threads
+            .get(slug)
+            .map(|td| vec![(slug, td)])
+            .unwrap_or_default(),
+    };
+    let mut out = Vec::new();
+    for (t_slug, td) in threads {
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle == crate::model::Lifecycle::Active {
+                continue;
+            }
+            let href = if mode.is_static_export() {
+                if is_workspace {
+                    format!("../t/{t_slug}/c/{c_id}/index.html")
+                } else {
+                    format!("../../../t/{t_slug}/c/{c_id}/index.html")
+                }
+            } else {
+                format!("/t/{t_slug}/c/{c_id}")
+            };
+            out.push(serde_json::json!({
+                "id": format!("archived:{t_slug}/{c_id}"),
+                "thread": t_slug,
+                "slug": c_id,
+                "title": doc.frontmatter.title,
+                "cardKind": doc.frontmatter.kind.label(),
+                "kindCode": card_kind_code(doc.frontmatter.kind),
+                "lifecycle": doc.frontmatter.lifecycle.to_string(),
+                "href": href,
+            }));
+        }
+    }
+    out
 }
 
 pub(super) fn collect_board_dead_ends(

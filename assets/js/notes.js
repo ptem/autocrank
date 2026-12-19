@@ -31,12 +31,18 @@
     activeScript: (meta.scripts && meta.scripts[0]) ? meta.scripts[0].rel : "",
     figMtimes: {},
     scriptsByRel: {},
+    scriptJob: null,
+    pendingNoteReload: false,
+    pendingNewFigure: false,
     stagedPlan: null,
     stagedPreview: null,
     statusEtag: null,
     pollTimer: null,
   };
-  (meta.figures || []).forEach(function (f) { state.figMtimes[f.rel] = f.mtime_ms || 0; });
+  function figStamp(f) {
+    return String(f && f.mtime_ms ? f.mtime_ms : 0) + ":" + String(f && f.size ? f.size : 0);
+  }
+  (meta.figures || []).forEach(function (f) { state.figMtimes[f.rel] = figStamp(f); });
   (meta.scripts || []).forEach(function (s) { state.scriptsByRel[s.rel] = s; });
   if (meta.staged_plan_json) {
     try { state.stagedPlan = JSON.parse(meta.staged_plan_json); } catch (_) {}
@@ -244,6 +250,8 @@
         if (cpBtn) cpBtn.setAttribute("data-copy-text", info.run_cmd);
         var codeEl = document.getElementById("lab-script-code");
         if (codeEl) codeEl.textContent = info.preview;
+        var runEl = document.getElementById("lab-script-run-btn");
+        if (runEl && !state.scriptJob) runEl.hidden = !info.runnable;
         document.querySelectorAll("[data-lab-select-script]").forEach(function (b) {
           b.classList.toggle("active", b.getAttribute("data-lab-select-script") === sRel);
         });
@@ -279,10 +287,13 @@
           revertFigBtn.disabled = false;
           if (!res.ok) return;
           var bust = Date.now();
-          state.figMtimes[rel] = bust;
+          if (res.body && (res.body.mtime_ms || res.body.size)) {
+            state.figMtimes[rel] = figStamp(res.body);
+          }
           var stage = document.getElementById("lab-fig-stage");
-          showFigureInBench(rel, stage ? stage.getAttribute("data-active-ext") : "", 2, bust);
-          refreshInlineFigure(rel, bust);
+          var ext = stage ? stage.getAttribute("data-active-ext") : "";
+          showFigureInBench(rel, ext, 2, bust);
+          refreshInlineFigure(rel, bust, ext === "html", true);
           ackVersion();
         })
         .catch(function () { revertFigBtn.disabled = false; });
@@ -299,10 +310,227 @@
     });
   }
 
-  function refreshInlineFigure(rel, bust) {
+  // ---------- Bounded Lab Script Run / Stop via SSE ----------
+  var scriptRunBtn = document.getElementById("lab-script-run-btn");
+  var scriptOut = document.getElementById("lab-script-out");
+  var scriptOutStatus = document.getElementById("lab-script-out-status");
+  var scriptOutLog = document.getElementById("lab-script-out-log");
+  var scriptOutCue = document.getElementById("lab-script-out-fig-cue");
+  var scriptOutClear = document.getElementById("lab-script-out-clear");
+  var MAX_SCRIPT_DOM_LINES = 600;
+
+  function setScriptButtonRunning(running) {
+    if (!scriptRunBtn) return;
+    if (running) {
+      scriptRunBtn.hidden = false;
+      scriptRunBtn.textContent = "\u25A0 Stop";
+      scriptRunBtn.classList.remove("primary");
+      scriptRunBtn.classList.add("btn-danger");
+      scriptRunBtn.disabled = false;
+    } else {
+      scriptRunBtn.textContent = "\u25B6 Run";
+      scriptRunBtn.classList.remove("btn-danger");
+      scriptRunBtn.classList.add("primary");
+      scriptRunBtn.disabled = false;
+      var curInfo = state.scriptsByRel[state.activeScript];
+      if (curInfo) scriptRunBtn.hidden = !curInfo.runnable;
+    }
+  }
+
+  function closeScriptStream() {
+    if (!state.scriptJob) return;
+    var es = state.scriptJob.es;
+    if (es) {
+      try { es.close(); } catch (_) {}
+      if (window.Autocrank.jobES === es) window.Autocrank.jobES = null;
+    }
+    state.scriptJob = null;
+    setScriptButtonRunning(false);
+  }
+
+  function appendScriptLogLine(line) {
+    if (!scriptOutLog) return;
+    if (!state.scriptJob) {
+      scriptOutLog.textContent += (scriptOutLog.textContent ? "\n" : "") + line;
+      scriptOutLog.scrollTop = scriptOutLog.scrollHeight;
+      return;
+    }
+    var arr = state.scriptJob.lines;
+    arr.push(line);
+    if (arr.length > MAX_SCRIPT_DOM_LINES) {
+      arr.splice(0, arr.length - MAX_SCRIPT_DOM_LINES);
+    }
+    scriptOutLog.textContent = arr.join("\n");
+    scriptOutLog.scrollTop = scriptOutLog.scrollHeight;
+  }
+
+  function showScriptFigureCue(label, reloadNeeded) {
+    if (!scriptOutCue || !scriptOut || scriptOut.hidden) return;
+    scriptOutCue.innerHTML = "";
+    var btn = dom.el("button", {
+      type: "button",
+      class: "lab-mini-btn",
+      text: label,
+      on: {
+        click: function () {
+          if (reloadNeeded) {
+            if (typeof window.reloadPreservingScroll === "function") {
+              window.reloadPreservingScroll();
+            } else {
+              location.reload();
+            }
+          } else {
+            activateBenchTab("figure");
+          }
+        }
+      }
+    });
+    scriptOutCue.appendChild(btn);
+    scriptOutCue.hidden = false;
+  }
+
+  if (scriptOutClear && scriptOut) {
+    scriptOutClear.addEventListener("click", function () {
+      if (state.scriptJob) return;
+      scriptOut.hidden = true;
+      var needsReload = state.pendingNoteReload || state.pendingNewFigure;
+      state.pendingNoteReload = false;
+      state.pendingNewFigure = false;
+      state.statusEtag = null;
+      if (needsReload && !window.Autocrank.dirty && !document.querySelector("dialog[open]")) {
+        if (typeof window.reloadPreservingScroll === "function") {
+          window.reloadPreservingScroll();
+        } else {
+          location.reload();
+        }
+        return;
+      }
+      pollLabStatus();
+    });
+  }
+
+  if (scriptRunBtn && !isReadOnly) {
+    scriptRunBtn.addEventListener("click", function () {
+      if (state.scriptJob) {
+        scriptRunBtn.disabled = true;
+        if (scriptOutStatus) scriptOutStatus.textContent = "Stopping...";
+        dom.postJson(state.scriptJob.cancelUrl, {})
+          .then(function (res) {
+            if (!res.ok && state.scriptJob) {
+              scriptRunBtn.disabled = false;
+              if (scriptOutStatus) {
+                scriptOutStatus.textContent = (res.body && res.body.error) || ("Stop failed (HTTP " + res.status + ")");
+                scriptOutStatus.className = "mono small t-err";
+              }
+            }
+          })
+          .catch(function () {
+            if (state.scriptJob) scriptRunBtn.disabled = false;
+          });
+        return;
+      }
+      if (!state.activeScript) return;
+      scriptRunBtn.disabled = true;
+      if (scriptOut) scriptOut.hidden = false;
+      if (scriptOutLog) scriptOutLog.textContent = "";
+      if (scriptOutCue) { scriptOutCue.innerHTML = ""; scriptOutCue.hidden = true; }
+      if (scriptOutStatus) {
+        scriptOutStatus.textContent = "Starting...";
+        scriptOutStatus.className = "mono small";
+      }
+      dom.postJson("/t/" + encThread + "/notes/scripts/run", { rel: state.activeScript })
+        .then(function (res) {
+          if (!res.ok || !res.body || !res.body.stream_url) {
+            var errMsg = (res.body && res.body.error) || ("Failed to start script (HTTP " + res.status + ")");
+            if (scriptOutStatus) {
+              scriptOutStatus.textContent = "Failed";
+              scriptOutStatus.className = "mono small t-err";
+            }
+            if (scriptOutLog) scriptOutLog.textContent = errMsg;
+            setScriptButtonRunning(false);
+            return;
+          }
+          var es = new EventSource(res.body.stream_url);
+          window.Autocrank.jobES = es;
+          state.scriptJob = {
+            jobId: res.body.job_id,
+            cancelUrl: res.body.cancel_url,
+            es: es,
+            lines: [],
+            done: false,
+          };
+          setScriptButtonRunning(true);
+          if (scriptOutStatus) {
+            scriptOutStatus.textContent = res.body.sandboxed ? "Running (bwrap)..." : "Running...";
+            scriptOutStatus.className = "mono small";
+          }
+          es.onmessage = function (ev) {
+            var line = String(ev.data || "");
+            appendScriptLogLine(line);
+            if (line.indexOf("[done]") === 0 || line.indexOf("[error]") === 0) {
+              var ok = line.indexOf("[done]") === 0;
+              if (state.scriptJob) state.scriptJob.done = true;
+              closeScriptStream();
+              if (scriptOutStatus) {
+                scriptOutStatus.textContent = line.replace(/^\[(done|error)\]\s*/, "");
+                scriptOutStatus.className = ok ? "mono small t-ok" : "mono small t-err";
+              }
+              ackVersion();
+              pollLabStatus();
+            }
+          };
+          es.onerror = function () {
+            if (state.scriptJob && !state.scriptJob.done) {
+              closeScriptStream();
+              if (scriptOutStatus) {
+                scriptOutStatus.textContent = "Stream disconnected";
+                scriptOutStatus.className = "mono small t-err";
+              }
+            }
+          };
+        })
+        .catch(function (err) {
+          if (scriptOutStatus) {
+            scriptOutStatus.textContent = "Request failed";
+            scriptOutStatus.className = "mono small t-err";
+          }
+          if (scriptOutLog) scriptOutLog.textContent = String(err || "Network error");
+          setScriptButtonRunning(false);
+        });
+    });
+  }
+  window.addEventListener("pagehide", closeScriptStream);
+
+  function refreshInlineFigure(rel, bust, isHtml, forceHtmlReload) {
     var figs = document.querySelectorAll('#note-preview-body .lab-inline-fig[data-fig-rel]');
     figs.forEach(function (fig) {
       if (fig.getAttribute("data-fig-rel") !== rel) return;
+      if (isHtml) {
+        var frame = fig.querySelector("iframe.lab-fig-frame");
+        if (!frame) return;
+        if (forceHtmlReload) {
+          frame.setAttribute("src", assetUrl(rel, bust));
+          var existing = fig.querySelector(".lab-inline-reload");
+          if (existing) existing.remove();
+          return;
+        }
+        var bar = fig.querySelector(".lab-inline-fig-bar");
+        if (bar && !bar.querySelector(".lab-inline-reload")) {
+          var btn = dom.el("button", {
+            type: "button",
+            class: "lab-mini-btn lab-inline-reload",
+            text: "Updated \u00B7 Reload",
+            on: {
+              click: function () {
+                frame.setAttribute("src", assetUrl(rel, Date.now()));
+                btn.remove();
+              }
+            }
+          });
+          bar.appendChild(btn);
+        }
+        return;
+      }
       var img = fig.querySelector("img.lab-inline-img");
       if (img) img.setAttribute("src", assetUrl(rel, bust));
     });
@@ -600,7 +828,8 @@
       actions.appendChild(dom.el("a", {
         class: "lab-mini-link",
         href: "/t/" + encThread + "/c/" + encodeURIComponent(primarySlug),
-        text: "Open card",
+        "data-card-modal": thread + "/" + primarySlug,
+        text: "Peek card",
       }));
       var refBtn = dom.el("button", {
         type: "button",
@@ -616,12 +845,18 @@
         }
       });
       actions.appendChild(refBtn);
+      actions.appendChild(dom.el("a", {
+        class: "lab-mini-link",
+        href: "/t/" + encThread + "/graph?select=" + encodeURIComponent(primarySlug),
+        text: "Show on Board",
+      }));
+    } else {
+      actions.appendChild(dom.el("a", {
+        class: "lab-mini-link",
+        href: "/t/" + encThread + "/graph",
+        text: "Board (G)",
+      }));
     }
-    actions.appendChild(dom.el("a", {
-      class: "lab-mini-link",
-      href: "/t/" + encThread + "/graph",
-      text: "Board (G)",
-    }));
     actions.appendChild(dom.el("button", {
       type: "button",
       class: "lab-mini-btn",
@@ -1030,13 +1265,19 @@
           state.stagedPreview = null;
           banner.hidden = true;
         }
-        // 2. Figure updates (auto-reload static .svg/.png; Reload bar for .html; reload cleanly if new figure appeared while clean)
+        // 2. Figure updates (auto-reload static .svg/.png; Reload bar for .html; non-destructive while script output is open)
         var newFigAdded = false;
-        (data.figures || []).forEach(function (f) {
+        var figUpdated = false;
+        var figsList = data.figures || [];
+        var scriptUiBusy = !!(state.scriptJob || (scriptOut && !scriptOut.hidden));
+        figsList.forEach(function (f) {
+          var stamp = figStamp(f);
           var prev = state.figMtimes[f.rel];
-          if (prev && f.mtime_ms && f.mtime_ms !== prev) {
-            state.figMtimes[f.rel] = f.mtime_ms;
+          if (prev !== undefined && stamp !== prev) {
+            state.figMtimes[f.rel] = stamp;
+            figUpdated = true;
             if (f.ext === "html") {
+              refreshInlineFigure(f.rel, f.mtime_ms || Date.now(), true);
               if (state.activeFig === f.rel) {
                 var staleBar = document.getElementById("lab-fig-stale-bar");
                 if (staleBar) staleBar.hidden = false;
@@ -1044,23 +1285,36 @@
                 if (revBtn) revBtn.hidden = false;
               }
             } else {
-              refreshInlineFigure(f.rel, f.mtime_ms);
+              refreshInlineFigure(f.rel, f.mtime_ms || Date.now(), false);
               if (state.activeFig === f.rel) {
                 var img = document.getElementById("lab-fig-img");
-                if (img) img.setAttribute("src", assetUrl(f.rel, f.mtime_ms));
+                if (img) img.setAttribute("src", assetUrl(f.rel, f.mtime_ms || Date.now()));
                 var revBtn2 = document.getElementById("lab-fig-revert-btn");
                 if (revBtn2) revBtn2.hidden = false;
               }
             }
           } else if (prev === undefined) {
-            state.figMtimes[f.rel] = f.mtime_ms || 0;
+            state.figMtimes[f.rel] = stamp;
             newFigAdded = true;
           }
         });
+        if (newFigAdded || figUpdated) {
+          var figTab = document.querySelector('[data-bench-tab="figure"]');
+          if (figTab && figsList.length > 0) {
+            figTab.textContent = "Figure (" + figsList.length + ")";
+          }
+          if (scriptUiBusy) {
+            if (newFigAdded) state.pendingNewFigure = true;
+            var needReloadCue = state.pendingNewFigure;
+            showScriptFigureCue(needReloadCue ? "New figure \u00B7 Reload" : "Figure updated \u00B7 View", needReloadCue);
+          }
+        }
         // 3. Note SHA conflict check: never overwrite state.noteSha without reloading editor buffer!
         if (data.note_sha256 && state.noteSha && data.note_sha256 !== state.noteSha) {
           if (window.Autocrank.dirty) {
             if (conflictBar) conflictBar.hidden = false;
+          } else if (scriptUiBusy) {
+            state.pendingNoteReload = true;
           } else if (typeof window.reloadPreservingScroll === "function") {
             window.reloadPreservingScroll();
           } else {
@@ -1068,7 +1322,7 @@
           }
           return;
         }
-        if (newFigAdded && !window.Autocrank.dirty && !document.querySelector("dialog[open]")) {
+        if (newFigAdded && !scriptUiBusy && !window.Autocrank.dirty && !document.querySelector("dialog[open]")) {
           if (typeof window.reloadPreservingScroll === "function") {
             window.reloadPreservingScroll();
           } else {

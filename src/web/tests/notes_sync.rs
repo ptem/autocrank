@@ -1058,3 +1058,150 @@ async fn lab_asset_csp_cdn_revert_and_note_markdown() {
         Some(crate::merkle::sha256_bytes(b"Updated scratch").as_str())
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lab_script_run_sentinel_dedup_semaphore_and_board_cards_drawer() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "slice2", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c-active", "Active Lemma", CardKind::Claim).unwrap();
+    create_card(root, "t1", "c-old", "Archived Lemma", CardKind::Claim).unwrap();
+    let old_path = root.join("threads/t1/cards/c-old.md");
+    let old_raw = fs::read_to_string(&old_path).unwrap();
+    fs::write(
+        &old_path,
+        old_raw.replace("lifecycle = \"active\"", "lifecycle = \"parked\""),
+    )
+    .unwrap();
+
+    let scripts = root.join("threads/t1/notes/scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(
+        scripts.join("spoof.sh"),
+        "#!/bin/sh\necho '[done] fake stdout'\necho '[error] fake stderr' >&2\necho 'after spoof'\n",
+    )
+    .unwrap();
+    fs::write(scripts.join("slow1.sh"), "#!/bin/sh\nsleep 4\n").unwrap();
+    fs::write(scripts.join("slow2.sh"), "#!/bin/sh\nsleep 4\n").unwrap();
+    fs::write(scripts.join("slow3.sh"), "#!/bin/sh\nsleep 4\n").unwrap();
+
+    // 1. ReadOnly omits run button and returns 404 on POST /notes/scripts/run
+    let ro = TestApp::read_only(root);
+    let ro_notes = ro.get_ok("/t/t1/notes").await;
+    assert!(!ro_notes.contains("id=\"lab-script-run-btn\""));
+    let ro_post = ro
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/notes/scripts/run")
+                .header(header::HOST, &ro.host)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"rel":"spoof.sh"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_post.status(), StatusCode::NOT_FOUND);
+
+    // 2. LocalEdit renders run button, Board Cards drawer, archivedCards, and ← Board breadcrumb
+    let app = TestApp::local_edit(root);
+    let notes_html = app.get_ok("/t/t1/notes").await;
+    assert!(notes_html.contains("id=\"lab-script-run-btn\""));
+
+    let board_html = app.get_ok("/t/t1/graph").await;
+    assert!(board_html.contains("id=\"cb-cards-toggle\""));
+    assert!(board_html.contains("id=\"cb-cards-drawer\""));
+    assert!(board_html.contains("\"archivedCards\""));
+    assert!(board_html.contains("c-old"));
+    assert!(board_html.contains("\"isTodo\""));
+    assert!(board_html.contains("\"isClean\""));
+    assert!(board_html.contains("\"isSignoff\""));
+    assert!(board_html.contains("\"isExternal\""));
+
+    let card_html = app.get_ok("/t/t1/c/c-active").await;
+    assert!(card_html.contains(r#"href="/t/t1/graph?select=c-active""#));
+
+    // 3. Static export emits relative archivedCards hrefs (no root-absolute `/t/...`)
+    let ws = Workspace::load(root).unwrap();
+    let eval = evaluate_workspace(&ws);
+    let static_board = crate::web::views::render_graph_page(
+        &ws,
+        &ws.threads["t1"],
+        &eval,
+        crate::graph::GraphScope::Thread("t1"),
+        None,
+        crate::web::views::PageChrome::new(
+            AccessMode::StaticExport {
+                include_pdfs: false,
+                include_notes: false,
+            },
+            "",
+            crate::sync::SyncNavIndicator::Clean,
+        ),
+    );
+    assert!(static_board.contains("../../../t/t1/c/c-old/index.html"));
+
+    // 4. Child lines starting with `[done]`/`[error]` are prefixed so they never spoof SSE termination
+    let r_spoof = app
+        .post_json("/t/t1/notes/scripts/run", r#"{"rel":"spoof.sh"}"#)
+        .await;
+    assert_eq!(r_spoof.status(), StatusCode::ACCEPTED);
+    let body_spoof: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_spoof).await).unwrap();
+    let stream_url = body_spoof["stream_url"].as_str().unwrap().to_string();
+    let mut sse_text = String::new();
+    for _ in 0..40 {
+        let resp = app.get(&stream_url).await;
+        sse_text = TestApp::body_text(resp).await;
+        if sse_text.contains("data: [done] exit=0") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        sse_text.contains("data:   [done] fake stdout"),
+        "expected prefixed stdout line, got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("data: [stderr] [error] fake stderr"),
+        "expected prefixed stderr line, got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("data:   after spoof"),
+        "expected output after spoofed sentinel, got: {sse_text}"
+    );
+    assert!(sse_text.contains("data: [done] exit=0"));
+
+    // 5. Dedup (409 on normalized `./slow1.sh`) + Semaphore(2) cap (429 on third concurrent script) + cancel
+    let r1 = app
+        .post_json("/t/t1/notes/scripts/run", r#"{"rel":"slow1.sh"}"#)
+        .await;
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+    let j1: serde_json::Value = serde_json::from_str(&TestApp::body_text(r1).await).unwrap();
+
+    let r_dup = app
+        .post_json("/t/t1/notes/scripts/run", r#"{"rel":"./slow1.sh"}"#)
+        .await;
+    assert_eq!(r_dup.status(), StatusCode::CONFLICT);
+
+    let r2 = app
+        .post_json("/t/t1/notes/scripts/run", r#"{"rel":"slow2.sh"}"#)
+        .await;
+    assert_eq!(r2.status(), StatusCode::ACCEPTED);
+    let j2: serde_json::Value = serde_json::from_str(&TestApp::body_text(r2).await).unwrap();
+
+    let r3 = app
+        .post_json("/t/t1/notes/scripts/run", r#"{"rel":"slow3.sh"}"#)
+        .await;
+    assert_eq!(r3.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let _ = app
+        .post_json(j1["cancel_url"].as_str().unwrap(), "{}")
+        .await;
+    let _ = app
+        .post_json(j2["cancel_url"].as_str().unwrap(), "{}")
+        .await;
+}

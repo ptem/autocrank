@@ -2255,7 +2255,7 @@
   var dragging = false, startX = 0, startY = 0, origTx = 0, origTy = 0, moved = false;
   vp.addEventListener("mousedown", function (ev) {
     if (ev.button !== 0) return;
-    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached"))) return;
+    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer"))) return;
     dragging = true; moved = false;
     startX = ev.clientX; startY = ev.clientY;
     origTx = tx; origTy = ty;
@@ -2274,7 +2274,7 @@
     vp.classList.remove("is-panning");
   });
   vp.addEventListener("click", function (ev) {
-    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached"))) return;
+    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer"))) return;
     if (!moved) {
       if (layers) layers.closeDeadPopovers();
       if (pinnedId || hoveredId) {
@@ -2286,11 +2286,11 @@
     }
   });
   vp.addEventListener("dblclick", function (ev) {
-    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached"))) return;
+    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer"))) return;
     fitBoard();
   });
   vp.addEventListener("wheel", function (ev) {
-    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-dead-unattached"))) return;
+    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer"))) return;
     var scrollBox = ev.target.closest && (ev.target.closest(".cb-src-group-scroll") || ev.target.closest(".cb-dead-pop"));
     if (scrollBox && scrollBox.scrollHeight > scrollBox.clientHeight + 1) return;
     ev.preventDefault();
@@ -2360,6 +2360,234 @@
     if (layers) layers.setShowDead(!layers.getShowDead());
   });
 
+  // Compact filterable Cards drawer (#cb-cards-drawer)
+  var cardsToggleBtn = document.getElementById("cb-cards-toggle");
+  var cardsDrawer = document.getElementById("cb-cards-drawer");
+  var cardsCloseBtn = document.getElementById("cb-cards-close");
+  var cardsSearchInp = document.getElementById("cb-cards-search");
+  var cardsListEl = document.getElementById("cb-cards-list");
+  var cardsCountEl = document.getElementById("cb-cards-count");
+  var cardsFilter = "all";
+  var cardsHighlightId = null;
+
+  function activeDrawerCards() {
+    var out = [];
+    Object.keys(DATA.nodes || {}).forEach(function (id) {
+      var info = DATA.nodes[id];
+      if (!info || info.kind !== "card") return;
+      if (!DATA.isWorkspace && info.isExternal) return;
+      out.push({ id: id, info: info });
+    });
+    return out;
+  }
+
+  function resolveCardEditHref(id, info) {
+    var el = nodeById[id];
+    var a = el && el.querySelector("a.cb-open-link");
+    return (a && a.getAttribute("href")) || (info && info.href) || "#";
+  }
+
+  function renderCardsDrawer() {
+    if (!cardsListEl) return;
+    var q = (cardsSearchInp ? cardsSearchInp.value : "").trim().toLowerCase();
+    cardsListEl.innerHTML = "";
+    var archived = Array.isArray(DATA.archivedCards) ? DATA.archivedCards : [];
+    var items = [];
+    if (cardsFilter === "archived") {
+      items = archived.filter(function (c) {
+        if (!q) return true;
+        return (c.title + " " + c.thread + "/" + c.slug + " " + c.lifecycle).toLowerCase().indexOf(q) !== -1;
+      });
+    } else {
+      items = activeDrawerCards().filter(function (entry) {
+        var n = entry.info;
+        if (cardsFilter === "frontier" && n.frontierRank == null) return false;
+        if (cardsFilter === "todo" && !n.isTodo) return false;
+        if (cardsFilter === "clean" && !n.isClean) return false;
+        if (cardsFilter === "signoff" && !n.isSignoff) return false;
+        if (!q) return true;
+        return (n.title + " " + n.thread + "/" + n.slug + " " + (n.quietCode || "")).toLowerCase().indexOf(q) !== -1;
+      });
+      items.sort(function (a, b) {
+        if (cardsFilter === "frontier") {
+          var fa = a.info.frontierRank == null ? 1e9 : a.info.frontierRank;
+          var fb = b.info.frontierRank == null ? 1e9 : b.info.frontierRank;
+          if (fa !== fb) return fa - fb;
+        }
+        var ta = (a.info.thread + "/" + a.info.slug).toLowerCase();
+        var tb = (b.info.thread + "/" + b.info.slug).toLowerCase();
+        return ta < tb ? -1 : ta > tb ? 1 : 0;
+      });
+    }
+    if (cardsCountEl) cardsCountEl.textContent = String(items.length);
+    if (items.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "cb-cards-empty small muted";
+      empty.textContent = cardsFilter === "archived"
+        ? "No archived cards in this scope."
+        : "No cards match this filter.";
+      cardsListEl.appendChild(empty);
+      return;
+    }
+    var frag = document.createDocumentFragment();
+    items.forEach(function (it) {
+      if (cardsFilter === "archived") {
+        var row = document.createElement("div");
+        row.className = "cb-card-row is-archived" + (cardsHighlightId === it.id ? " is-selected" : "");
+        row.setAttribute("data-drawer-id", it.id);
+        var main = document.createElement(DATA.staticExport ? "a" : "button");
+        main.className = "cb-card-row-main";
+        if (DATA.staticExport) {
+          main.setAttribute("href", it.href);
+        } else {
+          main.type = "button";
+          main.addEventListener("click", function () {
+            cardsHighlightId = it.id;
+            renderCardsDrawer();
+            if (typeof window.Autocrank.openCardModal === "function") {
+              window.Autocrank.openCardModal(it.thread, it.slug);
+            } else {
+              window.location = it.href;
+            }
+          });
+        }
+        var top = document.createElement("span");
+        top.className = "cb-card-row-top";
+        var kindEl = document.createElement("span");
+        kindEl.className = "c-kind";
+        kindEl.textContent = it.kindCode || "CARD";
+        var lifeEl = document.createElement("span");
+        lifeEl.className = "mono small muted";
+        lifeEl.textContent = it.lifecycle;
+        top.appendChild(kindEl);
+        top.appendChild(lifeEl);
+        var titleEl = document.createElement("span");
+        titleEl.className = "cb-card-row-title";
+        titleEl.textContent = it.title;
+        var slugEl = document.createElement("span");
+        slugEl.className = "cb-card-row-slug mono";
+        slugEl.textContent = DATA.isWorkspace ? (it.thread + "/" + it.slug) : it.slug;
+        main.appendChild(top);
+        main.appendChild(titleEl);
+        main.appendChild(slugEl);
+        row.appendChild(main);
+        var editA = document.createElement("a");
+        editA.className = "cb-card-row-edit";
+        editA.href = it.href;
+        editA.title = "Open Card Editor";
+        editA.setAttribute("aria-label", "Open " + it.title + " in Card Editor");
+        editA.textContent = "\u2197";
+        row.appendChild(editA);
+        frag.appendChild(row);
+        return;
+      }
+      var id = it.id;
+      var n = it.info;
+      var rowEl = document.createElement("div");
+      rowEl.className = "cb-card-row st-" + (n.statusTone || "mute") + (pinnedId === id ? " is-selected" : "");
+      rowEl.setAttribute("data-drawer-id", id);
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cb-card-row-main";
+      btn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        if (overlays && !DATA.staticExport && !overlays.getPreviewOpen()) {
+          overlays.setPreviewOpen(true);
+        }
+        focusNode(id);
+        cardsListEl.querySelectorAll(".cb-card-row.is-selected").forEach(function (r) {
+          r.classList.remove("is-selected");
+        });
+        rowEl.classList.add("is-selected");
+      });
+      var topLine = document.createElement("span");
+      topLine.className = "cb-card-row-top";
+      var kSpan = document.createElement("span");
+      kSpan.className = "c-kind";
+      kSpan.textContent = n.kindCode || (n.cardKind === "definition" ? "DEF" : n.cardKind === "example" ? "EX" : n.cardKind === "dead_end" ? "DEAD" : "CLAIM");
+      topLine.appendChild(kSpan);
+      if (n.frontierRank != null) {
+        var fSpan = document.createElement("span");
+        fSpan.className = "mono small cb-card-row-rank";
+        fSpan.textContent = "#" + n.frontierRank;
+        topLine.appendChild(fSpan);
+      }
+      var stSpan = document.createElement("span");
+      stSpan.className = "mono small cb-card-row-st st-" + (n.statusTone || "mute");
+      stSpan.textContent = n.quietCode || n.headerCode || n.state || "";
+      topLine.appendChild(stSpan);
+      var tSpan = document.createElement("span");
+      tSpan.className = "cb-card-row-title";
+      tSpan.textContent = n.title;
+      var sSpan = document.createElement("span");
+      sSpan.className = "cb-card-row-slug mono";
+      sSpan.textContent = DATA.isWorkspace ? (n.thread + "/" + n.slug) : n.slug;
+      btn.appendChild(topLine);
+      btn.appendChild(tSpan);
+      btn.appendChild(sSpan);
+      rowEl.appendChild(btn);
+      var openLink = document.createElement("a");
+      openLink.className = "cb-card-row-edit";
+      openLink.href = resolveCardEditHref(id, n);
+      openLink.title = "Open Card Editor";
+      openLink.setAttribute("aria-label", "Open " + n.title + " in Card Editor");
+      openLink.textContent = "\u2197";
+      rowEl.appendChild(openLink);
+      frag.appendChild(rowEl);
+    });
+    cardsListEl.appendChild(frag);
+  }
+
+  function setCardsDrawerOpen(open, filterOverride) {
+    if (!cardsDrawer) return;
+    if (filterOverride) {
+      cardsFilter = filterOverride;
+      cardsDrawer.querySelectorAll("[data-cb-cf]").forEach(function (b) {
+        var active = b.getAttribute("data-cb-cf") === cardsFilter;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    cardsDrawer.hidden = !open;
+    if (cardsToggleBtn) {
+      cardsToggleBtn.setAttribute("aria-pressed", open ? "true" : "false");
+      cardsToggleBtn.classList.toggle("is-on", open);
+    }
+    if (open) renderCardsDrawer();
+  }
+
+  if (cardsToggleBtn && cardsDrawer) {
+    cardsToggleBtn.addEventListener("click", function () {
+      setCardsDrawerOpen(cardsDrawer.hidden);
+    });
+  }
+  if (cardsCloseBtn) {
+    cardsCloseBtn.addEventListener("click", function () {
+      setCardsDrawerOpen(false);
+    });
+  }
+  if (cardsDrawer) {
+    cardsDrawer.addEventListener("mousedown", function (ev) { ev.stopPropagation(); });
+    cardsDrawer.addEventListener("click", function (ev) { ev.stopPropagation(); });
+    cardsDrawer.addEventListener("dblclick", function (ev) { ev.stopPropagation(); });
+    cardsDrawer.querySelectorAll("[data-cb-cf]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        setCardsDrawerOpen(true, b.getAttribute("data-cb-cf") || "all");
+      });
+    });
+  }
+  if (cardsSearchInp) {
+    cardsSearchInp.addEventListener("input", renderCardsDrawer);
+    cardsSearchInp.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cardsSearchInp.blur();
+        setCardsDrawerOpen(false);
+      }
+    });
+  }
+
   function clearModifierPeeks() {
     vp.setAttribute("data-peek-sources", "0");
     if (frontierPeek) {
@@ -2403,7 +2631,10 @@
         window.location = dest;
       }
     } else if (ev.key === "Escape") {
-      if (layers && layers.closeDeadPopovers()) {
+      if (cardsDrawer && !cardsDrawer.hidden) {
+        setCardsDrawerOpen(false);
+        return;
+      } else if (layers && layers.closeDeadPopovers()) {
         return;
       } else if (isSwarmLogVisible()) {
         swarmApi.openLogs(false);
@@ -2418,6 +2649,7 @@
       }
     } else if (ev.key === "0") { fitBoard(); }
     else if (ev.key === "/") { if (findInput) { ev.preventDefault(); findInput.focus(); findInput.select(); } }
+    else if (ev.key === "l" || ev.key === "L") { if (cardsToggleBtn) cardsToggleBtn.click(); }
     else if (ev.key === "f" || ev.key === "F") { if (frontierBtn) frontierBtn.click(); }
     else if (ev.key === "v" || ev.key === "V") { if (signoffBtn) signoffBtn.click(); }
     else if (ev.key === "s" || ev.key === "S") { if (sourcesBtn) sourcesBtn.click(); }
@@ -2432,6 +2664,51 @@
     }
   });
   window.addEventListener("blur", clearModifierPeeks);
+
+  function resolveSelectParam(raw) {
+    var s = String(raw || "").trim();
+    if (!s) return null;
+    var t = DATA.activeThread || "";
+    var slug = s;
+    var slash = s.indexOf("/");
+    if (slash > 0 && slash < s.length - 1) {
+      t = s.slice(0, slash);
+      slug = s.slice(slash + 1);
+    }
+    if (t) {
+      var cardId = "card:" + t + "/" + slug;
+      if (DATA.nodes[cardId]) return { kind: "node", id: cardId };
+      var deadId = "dead:" + t + "/" + slug;
+      if (DATA.nodes[deadId]) return { kind: "node", id: deadId };
+    }
+    var matchedNodes = Object.keys(DATA.nodes || {}).filter(function (id) {
+      var n = DATA.nodes[id];
+      return n && (n.kind === "card" || n.kind === "dead_end") && n.slug === slug && (slash <= 0 || n.thread === t);
+    });
+    if (matchedNodes.length === 1) return { kind: "node", id: matchedNodes[0] };
+    var archived = Array.isArray(DATA.archivedCards) ? DATA.archivedCards : [];
+    for (var i = 0; i < archived.length; i++) {
+      var a = archived[i];
+      if (a.slug === slug && (!t || a.thread === t || slash <= 0)) {
+        return { kind: "archived", item: a };
+      }
+    }
+    return null;
+  }
+
+  var initialSelectTarget = null;
+  try {
+    var bootParams = new URLSearchParams(window.location.search);
+    var rawSelect = bootParams.get("select");
+    if (rawSelect) {
+      initialSelectTarget = resolveSelectParam(rawSelect);
+      bootParams.delete("select");
+      var nextQs = bootParams.toString();
+      var cleanUrl = window.location.pathname + (nextQs ? "?" + nextQs : "") + window.location.hash;
+      window.history.replaceState(window.history.state, "", cleanUrl);
+      if (typeof window.Autocrank.syncNavUrl === "function") window.Autocrank.syncNavUrl();
+    }
+  } catch (e) {}
 
   var restoredPreviewPref = null;
   try {
@@ -2451,7 +2728,7 @@
       if (st && st.pinnedId && DATA.nodes[st.pinnedId]) {
         pinnedId = st.pinnedId;
         renderHighlight();
-      } else if (st && st.frontierOnly && frontierBtn) {
+      } else if (st && st.frontierOnly && frontierBtn && !initialSelectTarget) {
         frontierOnly = true;
         frontierBtn.setAttribute("aria-pressed", "true");
         frontierBtn.classList.add("is-on");
@@ -2462,10 +2739,21 @@
       }
     }
   } catch (e) {}
-  if (overlays && (restoredPreviewPref === true || (restoredPreviewPref === null && DATA.boardPreviewDefaultOpen))) {
+  var openPreviewOnBoot = (initialSelectTarget && initialSelectTarget.kind === "node" && !DATA.staticExport)
+    || restoredPreviewPref === true
+    || (restoredPreviewPref === null && DATA.boardPreviewDefaultOpen);
+  if (overlays && openPreviewOnBoot) {
     overlays.setPreviewOpen(true);
   }
   fitBoard();
+  if (initialSelectTarget) {
+    if (initialSelectTarget.kind === "node") {
+      focusNode(initialSelectTarget.id);
+    } else if (initialSelectTarget.kind === "archived" && initialSelectTarget.item) {
+      cardsHighlightId = initialSelectTarget.item.id;
+      setCardsDrawerOpen(true, "archived");
+    }
+  }
   window.Autocrank.boardSaveRestore = saveRestoreState;
   window.Autocrank.board = {
     DATA: DATA,

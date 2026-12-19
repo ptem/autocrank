@@ -178,9 +178,12 @@ def _suite_b_notes_promotion(cdp: SimpleCDPClient, mut_url: str, failures: list[
                   const bar = document.getElementById('lab-receipt-bar');
                   const dlg = document.getElementById('lab-single-modal');
                   const link = bar ? bar.querySelector('a[href*="/c/promoted-scratch-lemma"]') : null;
+                  const boardLink = bar ? bar.querySelector('a[href*="/graph?select=promoted-scratch-lemma"]') : null;
                   return {
-                    done: !!(bar && !bar.hidden && dlg && !dlg.open && link),
+                    done: !!(bar && !bar.hidden && dlg && !dlg.open && link && boardLink),
                     href: link ? link.getAttribute('href') : '',
+                    hasModalAttr: !!(link && link.getAttribute('data-card-modal') === 'spectral-gap/promoted-scratch-lemma'),
+                    boardHref: boardLink ? boardLink.getAttribute('href') : '',
                     text: bar ? bar.textContent : '',
                   };
                 })()""",
@@ -190,11 +193,92 @@ def _suite_b_notes_promotion(cdp: SimpleCDPClient, mut_url: str, failures: list[
         time.sleep(0.1)
     wait_raf_settled(cdp, frames=2)
     errs = _check_errors(cdp, mut_url, "flow-b-notes-promote", failures)
-    if not sel_state.get("ok") or not receipt_state.get("done"):
+    if not sel_state.get("ok") or not receipt_state.get("done") or not receipt_state.get("hasModalAttr"):
         failures.append(f"flow-b-notes-promote: sel={sel_state!r} receipt={receipt_state!r}")
         print(f"[FAIL] flow-b-notes-promote               -> sel={sel_state!r} receipt={receipt_state!r}")
     elif not errs:
-        print(f"[PASS] flow-b-notes-promote               -> captured {sel_state['seedLen']} chars -> created {receipt_state['href']}")
+        print(f"[PASS] flow-b-notes-promote               -> captured {sel_state['seedLen']} chars -> Peek + Show on Board ok")
+
+    # Follow Show on Board (?select=) and verify Board Cards drawer filtering + Escape cascade
+    if receipt_state.get("boardHref"):
+        navigate_and_wait(cdp, f"{mut_url}{receipt_state['boardHref']}")
+        wait_raf_settled(cdp, frames=2)
+        board_res = eval_js(
+            cdp,
+            """(() => {
+                  const b = window.Autocrank && window.Autocrank.board;
+                  const selectFocus = b ? b.getFocusId() : null;
+                  const previewOpen = b ? b.getPreviewOpen() : false;
+                  const qsAfter = window.location.search;
+                  const toggle = document.getElementById('cb-cards-toggle');
+                  const drawer = document.getElementById('cb-cards-drawer');
+                  if (toggle) toggle.click();
+                  const openAll = !!(drawer && !drawer.hidden && drawer.querySelectorAll('.cb-card-row').length > 0);
+                  const fPill = drawer && drawer.querySelector('[data-cb-cf="frontier"]');
+                  if (fPill) fPill.click();
+                  const frontierCnt = drawer ? drawer.querySelectorAll('.cb-card-row').length : 0;
+                  const firstRow = drawer && drawer.querySelector('.cb-card-row-main');
+                  if (firstRow) firstRow.click();
+                  const pinnedAfterClick = b ? b.getFocusId() : null;
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                  const closedOnEsc = !!(drawer && drawer.hidden);
+                  const stillPinned = !!(b && b.getFocusId() === pinnedAfterClick);
+                  return { selectFocus, previewOpen, qsAfter, openAll, frontierCnt, pinnedAfterClick, closedOnEsc, stillPinned };
+                })()""",
+        ) or {}
+        b_errs = _check_errors(cdp, mut_url, "flow-b-board-cards-drawer", failures)
+        if (
+            board_res.get("selectFocus") != "card:spectral-gap/promoted-scratch-lemma"
+            or not board_res.get("previewOpen")
+            or "select=" in str(board_res.get("qsAfter", ""))
+            or not board_res.get("openAll")
+            or board_res.get("frontierCnt", 0) < 1
+            or not board_res.get("pinnedAfterClick")
+            or not board_res.get("closedOnEsc")
+            or not board_res.get("stillPinned")
+        ):
+            failures.append(f"flow-b-board-cards-drawer: {board_res!r}")
+            print(f"[FAIL] flow-b-board-cards-drawer          -> {board_res!r}")
+        elif not b_errs:
+            print("[PASS] flow-b-board-cards-drawer          -> ?select= focus+strip, Cards drawer filter+focus+Esc ok")
+
+    # Bounded Lab Script tab Run / Stop SSE streaming on showcase script
+    navigate_and_wait(cdp, f"{mut_url}/t/spectral-gap/notes?file=explore-twisted-cayley.md")
+    eval_js(
+        cdp,
+        """(() => {
+              document.querySelector('[data-bench-tab="script"]')?.click();
+              document.getElementById('lab-script-run-btn')?.click();
+            })()""",
+        return_by_value=False,
+    )
+    run_deadline = time.time() + 10.0
+    run_state: dict[str, Any] = {}
+    while time.time() < run_deadline:
+        run_state = eval_js(
+            cdp,
+            """(() => {
+                  const st = document.getElementById('lab-script-out-status');
+                  const log = document.getElementById('lab-script-out-log');
+                  const btn = document.getElementById('lab-script-run-btn');
+                  const stText = st ? st.textContent || '' : '';
+                  return {
+                    done: stText.includes('exit=0'),
+                    status: stText,
+                    logLen: log ? (log.textContent || '').length : 0,
+                    btnText: btn ? btn.textContent || '' : '',
+                  };
+                })()""",
+        ) or {}
+        if run_state.get("done"):
+            break
+        time.sleep(0.15)
+    r_errs = _check_errors(cdp, mut_url, "flow-b-lab-script-run", failures)
+    if not run_state.get("done") or run_state.get("logLen", 0) < 10:
+        failures.append(f"flow-b-lab-script-run: {run_state!r}")
+        print(f"[FAIL] flow-b-lab-script-run              -> {run_state!r}")
+    elif not r_errs:
+        print(f"[PASS] flow-b-lab-script-run              -> {run_state['status']} ({run_state['logLen']} chars streamed)")
 
 
 def _suite_d_settings_wcag_warning(cdp: SimpleCDPClient, mut_url: str, failures: list[str]) -> None:
