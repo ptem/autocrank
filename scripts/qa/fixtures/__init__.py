@@ -11,6 +11,7 @@ from qa.fixtures.hostile import seed_hostile_workspace
 from qa.fixtures.showcase_cards import seed_cards
 from qa.fixtures.showcase_checks import seed_check_scripts
 from qa.fixtures.showcase_evidence import seed_evidence_and_history
+from qa.fixtures.showcase_lab import seed_lab_fixtures
 from qa.fixtures.showcase_manuscript import seed_showcase_manuscript
 from qa.fixtures.showcase_secondary import seed_notes, seed_secondary_cards
 from qa.fixtures.showcase_sources import seed_conventions, seed_sources_and_excerpts
@@ -59,6 +60,7 @@ def seed_showcase(target: Path, ac_bin: Path, *, require_lean: bool = False) -> 
     seed_notes(target)
     run_count = seed_evidence_and_history(target, ac_bin, qm_initial, require_lean=require_lean)
     seed_showcase_manuscript(target, ac_bin)
+    seed_lab_fixtures(target, ac_bin)
 
     run_cmd([str(ac_bin), "--root", str(target), "check"])
     stats_out = run_cmd([str(ac_bin), "--root", str(target), "stats", "--json"])

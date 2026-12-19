@@ -1,0 +1,451 @@
+"""Rich Research Lab fixtures (trails, interactive offline HTML/SVG figures, scripts, staged plan)."""
+
+from __future__ import annotations
+
+import json
+import textwrap
+from pathlib import Path
+
+from qa.fixtures.common import run_cmd
+from qa.fixtures.showcase_lab_figures import (
+    ESCAPE_HEATMAP_SVG,
+    GAP_SCALING_SVG,
+    KLOOSTERMAN_SVG,
+    SL2_EXPLORER_HTML,
+    TV_CUTOFF_HTML,
+)
+
+
+def seed_lab_fixtures(target: Path, ac_bin: Path) -> None:
+    """Enrich all 3 showcase threads with Lab trails, offline figures, scripts, and a staged plan."""
+    _seed_spectral_gap_lab(target, ac_bin)
+    _seed_character_sums_lab(target)
+    _seed_random_walks_lab(target)
+
+
+def _seed_spectral_gap_lab(target: Path, ac_bin: Path) -> None:
+    notes_dir = target / "threads" / "spectral-gap" / "notes"
+    figs_dir = notes_dir / "figures"
+    scripts_dir = notes_dir / "scripts"
+    figs_dir.mkdir(parents=True, exist_ok=True)
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+
+    # Keep chars 0..80 clean prose for flow-b-notes-promote while adding rich Lab touchpoints below.
+    (notes_dir / "scratch.md").write_text(
+        textwrap.dedent("""\
+            # Working scratch: spectral-gap
+
+            - [?] Recompute exact Lanczos eigenvalues for $p = 5, 7, 11$ with Lubotzky generators to replace suspect SRC:draft-note-2025#prop-3.
+            - [?] Verify whether [[mixing-time-corollary]] needs [[character-sums/kloosterman-cancellation]] or only the $L^2$-to-TV reduction.
+            - [[diameter-bound]] is clean on Frontier (`#1`) once we fix the explicit constant in [[cheeger-inequality]].
+            - Avoid repeating DEAD:dead-naive-girth-trace when bounding $\\lambda_1(\\mathcal{L}_{G_p})$ from below; see [[flattening-lemma]] and SRC:bourgain-gamburd-2008#thm-3-4-flattening instead.
+
+            ↳ Spawned trail: [explore-twisted-cayley.md](explore-twisted-cayley.md)
+        """),
+        encoding="utf-8",
+    )
+
+    (notes_dir / "charter.md").write_text(
+        textwrap.dedent("""\
+            # Research Charter: Cayley Expansion in SL_2(F_p)
+
+            ## Goal
+            Establish an explicit uniform spectral gap $\\lambda_1(\\mathcal{L}_{G_p}) \\ge c_0 > 0$ for symmetric generating sets $S \\subset \\mathrm{SL}_2(\\mathbb{F}_p)$ without relying on unverified constants in SRC:draft-note-2025#prop-3.
+
+            ## Active Constraints
+            - Every quantitative small-prime claim must carry a runnable falsification check over $p \\in \\{3, 5, 7\\}$.
+            - Known obstructions already recorded on Board: [[dead-naive-girth-trace]], [[dead-abelian-fourier]], [[dead-direct-cheeger-cut]], [[dead-selberg-transfer]].
+        """),
+        encoding="utf-8",
+    )
+
+    (notes_dir / "triage-twisted-cayley.md").write_text(
+        textwrap.dedent("""\
+            # Triage Memo: Lubotzky Generator Sweep
+
+            - **A [New]** `lubotzky-girth-lower-bound`: Elementary logarithmic girth lower bound $g(G_p) \\ge c \\log p$ for the standard $\\pm 2$ matrices $A = \\begin{pmatrix}1 & 2\\\\0 & 1\\end{pmatrix}$, $B = \\begin{pmatrix}1 & 0\\\\2 & 1\\end{pmatrix}$ over $\\mathbb{F}_p$. Verified computationally for $p = 3, 5, 7, 11$.
+            - **C [Prior Art]** Exact $p = 3, 5, 7$ spectrum already recorded in [[small-prime-spectrum-example]] and SRC:bourgain-gamburd-2008#lem-3-1-girth.
+            - **F [Killed]** Naive trace-method bound from girth alone collapses as $1/(\\log p)^2$; already logged in [[dead-naive-girth-trace]].
+        """),
+        encoding="utf-8",
+    )
+
+    (notes_dir / "explore-twisted-cayley.md").write_text(
+        textwrap.dedent("""\
+            +++
+            title = "Lubotzky generator sweep & girth threshold"
+            status = "active"
+            hunch = "Measure where the naive girth bound separates from Bourgain-Gamburd flattening across p = 3..13."
+            +++
+
+            # Lubotzky generator sweep & girth threshold
+
+            Using [[cayley-laplacian-def]] on $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$ with $S = \\{A^{\\pm 1}, B^{\\pm 1}\\}$, we compare measured spectral gaps $\\lambda_1(\\mathcal{L}_{G_p})$ against the Ramanujan ceiling $1 - \\frac{\\sqrt{3}}{2} \\approx 0.1340$ and the pruned trace estimate in [[dead-naive-girth-trace]].
+
+            ![Interactive SL_2(F_p) eigenvalue explorer](figures/sl2_spectrum_explorer.html)
+
+            ## Quantitative scaling across primes
+
+            ![Spectral gap vs prime p across generator families](figures/gap_scaling.svg)
+
+            - [?] Does the lazy-walk factor $\\alpha = 1/2$ change the explicit constant needed in [[small-prime-constant]] when linking [[flattening-lemma]]?
+            - [?] Can we replace the suspect small-prime citation SRC:draft-note-2025#prop-3 with a direct BFS girth certificate matching SRC:bourgain-gamburd-2008#lem-3-1-girth?
+
+            ## Candidate girth lower bound
+
+            For every prime $p \\ge 5$, the subgroup generated by $A = \\begin{pmatrix}1 & 2\\\\0 & 1\\end{pmatrix}$ and $B = \\begin{pmatrix}1 & 0\\\\2 & 1\\end{pmatrix}$ is free inside $\\mathrm{SL}_2(\\mathbb{Z})$ by Sanov's ping-pong lemma. Any nontrivial reduced word of length $\\ell$ has matrix entries bounded by $3^\\ell$, so no relation modulo $p$ occurs while $3^\\ell < p$, giving
+            $$g(G_p) \\ge \\left\\lfloor \\frac{\\log p}{\\log 3} \\right\\rfloor + 1.$$
+
+            This aligns with [[quasirandom-multiplicity]] and feeds directly into [[flattening-lemma]] without invoking [[dead-selberg-transfer]].
+
+            ↳ On Board: [[small-prime-spectrum-example]]
+        """),
+        encoding="utf-8",
+    )
+
+    # Headerless Vim-created active trail (no +++ frontmatter; parsed from H1).
+    (notes_dir / "explore-girth-escape.md").write_text(
+        textwrap.dedent("""\
+            # Borel subgroup escape probability notes
+
+            Testing quantitative decay of $\\mu^{*t}(B)$ for maximal Borel subgroups $B \\subset \\mathrm{SL}_2(\\mathbb{F}_p)$ before tightening [[flattening-lemma]] via SRC:bourgain-gamburd-2008#prop-3-2-escape.
+
+            - [?] What is the sharpest uniform constant $C$ such that $\\mu^{*\\lceil C \\log p\\rceil}(B) \\le p^{-1/2}$ across $p = 5, 7, 11$?
+        """),
+        encoding="utf-8",
+    )
+
+    (notes_dir / "explore-small-primes.md").write_text(
+        textwrap.dedent("""\
+            +++
+            title = "Exact small-prime spectrum verification (p = 3, 5, 7)"
+            status = "succeeded"
+            +++
+
+            # Exact small-prime spectrum verification
+
+            Computed full adjacency spectra for $\\mathrm{SL}_2(\\mathbb{F}_3)$, $\\mathrm{SL}_2(\\mathbb{F}_5)$, and $\\mathrm{SL}_2(\\mathbb{F}_7)$ and checked discrete Cheeger bounds against [[cheeger-inequality]].
+
+            ↳ On Board: [[small-prime-spectrum-example]]
+        """),
+        encoding="utf-8",
+    )
+
+    (notes_dir / "explore-abelian-characters.md").write_text(
+        textwrap.dedent("""\
+            +++
+            title = "Abelian Fourier attempt on SL_2(F_p)"
+            status = "pruned"
+            +++
+
+            # Abelian Fourier attempt
+
+            Pruned: $\\mathrm{SL}_2(\\mathbb{F}_p)$ is perfect for $p \\ge 5$, so 1-dimensional characters collapse to the trivial representation. Recorded permanently on Board as [[dead-abelian-fourier]].
+        """),
+        encoding="utf-8",
+    )
+
+    # Offline zero-CDN HTML & SVG figures (plus 1 unreferenced thread figure for Side Bench drawer).
+    (figs_dir / "sl2_spectrum_explorer.html").write_text(SL2_EXPLORER_HTML, encoding="utf-8")
+    (figs_dir / "gap_scaling.svg").write_text(GAP_SCALING_SVG, encoding="utf-8")
+    (figs_dir / "escape_heatmap.svg").write_text(ESCAPE_HEATMAP_SVG, encoding="utf-8")
+
+    # Runnable pure-stdlib exploratory Python scripts (zero notes/ imports, <= 20 KiB).
+    (scripts_dir / "sweep_sl2_gap.py").write_text(
+        textwrap.dedent("""\
+            #!/usr/bin/env python3
+            \"\"\"Power-iteration spectral gap sweep on Cay(SL_2(F_p), Lubotzky S_4).\"\"\"
+            from collections import deque
+
+            def mul(a, b, p):
+                return (
+                    (a[0]*b[0] + a[1]*b[2]) % p, (a[0]*b[1] + a[1]*b[3]) % p,
+                    (a[2]*b[0] + a[3]*b[2]) % p, (a[2]*b[1] + a[3]*b[3]) % p,
+                )
+
+            def build_cayley(p):
+                gens = [(1, 2 % p, 0, 1), (1, (-2) % p, 0, 1), (1, 0, 2 % p, 1), (1, 0, (-2) % p, 1)]
+                ident = (1, 0, 0, 1)
+                idx = {ident: 0}
+                order = [ident]
+                q = deque([ident])
+                adj = []
+                while q:
+                    g = q.popleft()
+                    nbrs = []
+                    for s in gens:
+                        h = mul(g, s, p)
+                        if h not in idx:
+                            idx[h] = len(order)
+                            order.append(h)
+                            q.append(h)
+                        nbrs.append(idx[h])
+                    adj.append(nbrs)
+                return adj
+
+            def spectral_gap(adj, steps=80):
+                n = len(adj)
+                v = [(i % 7) - 3.0 for i in range(n)]
+                for _ in range(steps):
+                    mean = sum(v) / n
+                    v = [x - mean for x in v]
+                    norm = sum(x * x for x in v) ** 0.5
+                    v = [x / norm for x in v]
+                    v = [0.5 * v[i] + 0.125 * sum(v[j] for j in adj[i]) for i in range(n)]
+                mean = sum(v) / n
+                v = [x - mean for x in v]
+                ray = sum(v[i] * (0.5 * v[i] + 0.125 * sum(v[j] for j in adj[i])) for i in range(n))
+                den = sum(x * x for x in v)
+                return 2.0 * (1.0 - ray / den)
+
+            if __name__ == "__main__":
+                ram = 1.0 - (3.0 ** 0.5) / 2.0
+                for p in (3, 5):
+                    adj = build_cayley(p)
+                    gap = spectral_gap(adj)
+                    print(f"p={p} |G|={len(adj)} lambda_1={gap:.4f} (Ramanujan={ram:.4f})")
+                    assert gap > ram, f"gap fell below Ramanujan bound at p={p}: {gap}"
+        """),
+        encoding="utf-8",
+    )
+
+    (scripts_dir / "girth_lower_bound.py").write_text(
+        textwrap.dedent("""\
+            #!/usr/bin/env python3
+            \"\"\"Exact BFS girth verification for Lubotzky generators in SL_2(F_p).\"\"\"
+            import math
+            from collections import deque
+
+            def mul(a, b, p):
+                return (
+                    (a[0]*b[0] + a[1]*b[2]) % p, (a[0]*b[1] + a[1]*b[3]) % p,
+                    (a[2]*b[0] + a[3]*b[2]) % p, (a[2]*b[1] + a[3]*b[3]) % p,
+                )
+
+            def measure_girth(p):
+                gens = [(1, 2 % p, 0, 1), (1, (-2) % p, 0, 1), (1, 0, 2 % p, 1), (1, 0, (-2) % p, 1)]
+                ident = (1, 0, 0, 1)
+                dist = {ident: 0}
+                parent = {ident: None}
+                q = deque([ident])
+                best = 10**9
+                while q:
+                    g = q.popleft()
+                    d = dist[g]
+                    if 2 * d + 1 >= best:
+                        break
+                    for s in gens:
+                        h = mul(g, s, p)
+                        if h not in dist:
+                            dist[h] = d + 1
+                            parent[h] = g
+                            q.append(h)
+                        elif parent[g] != h:
+                            best = min(best, d + dist[h] + 1)
+                return best
+
+            if __name__ == "__main__":
+                for p in (5, 7, 11):
+                    g = measure_girth(p)
+                    lb = int(math.floor(math.log(p) / math.log(3))) + 1
+                    print(f"p={p}: girth={g} >= floor(log_3 p)+1={lb}")
+                    assert g >= lb, f"girth bound failed at p={p}: {g} < {lb}"
+        """),
+        encoding="utf-8",
+    )
+
+    # Append unhashed Board -> Lab provenance link on `small-prime-spectrum-example.md`.
+    ex_card = target / "threads" / "spectral-gap" / "cards" / "small-prime-spectrum-example.md"
+    if ex_card.is_file():
+        raw = ex_card.read_text(encoding="utf-8")
+        if "Promoted from `notes/explore-small-primes.md`." not in raw:
+            sep = "\n\n" if "## Notes" in raw else "\n\n## Notes\n\n"
+            ex_card.write_text(
+                raw.rstrip() + f"{sep}Promoted from `notes/explore-small-primes.md`.\n",
+                encoding="utf-8",
+            )
+
+    # Stage a live batch CrystallizePlan on `explore-twisted-cayley.md` so the wide review
+    # modal banner (`Staged plan ready: 2 row(s) · Review · Dismiss`) is immediately interactive.
+    draft = {
+        "thread": "spectral-gap",
+        "trail_file": "explore-twisted-cayley.md",
+        "triage_ref": "notes/triage-twisted-cayley.md",
+        "rows": [
+            {
+                "action": "create_new",
+                "slug": "lubotzky-girth-lower-bound",
+                "title": "Logarithmic girth lower bound for Lubotzky generators",
+                "kind": "claim",
+                "statement": (
+                    "For every prime $p \\ge 5$, the Cayley graph $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$ "
+                    "with $S = \\{A^{\\pm 1}, B^{\\pm 1}\\}$ satisfies $g(G_p) \\ge \\lfloor \\log_3 p \\rfloor + 1$."
+                ),
+                "proof": (
+                    "By Sanov's ping-pong lemma, $\\langle A, B \\rangle \\subset \\mathrm{SL}_2(\\mathbb{Z})$ is free. "
+                    "Every reduced word of length $\\ell$ has matrix entries bounded in absolute value by $3^\\ell$, so no "
+                    "nontrivial relation modulo $p$ occurs while $3^\\ell < p$."
+                ),
+                "notes": "Graduated from the Lubotzky generator sweep; pairs with `bourgain-gamburd-2008#lem-3-1-girth`.",
+                "deps": ["cayley-laplacian-def"],
+                "sources": ["bourgain-gamburd-2008#lem-3-1-girth"],
+                "conventions": [],
+                "line_end": 26,
+            },
+            {
+                "action": "attach_check",
+                "target_slug": "lubotzky-girth-lower-bound",
+                "source_script": "girth_lower_bound.py",
+                "dest_name": "girth_lower_bound.py",
+                "check_id": "sanity-lubotzky-girth",
+                "kind": "sanity",
+                "description": "Exact BFS girth check on SL_2(F_p) for p = 5, 7, 11",
+            },
+        ],
+    }
+    draft_path = target / ".autocrank" / "tmp-stage-draft.json"
+    draft_path.parent.mkdir(parents=True, exist_ok=True)
+    draft_path.write_text(json.dumps(draft, indent=2), encoding="utf-8")
+    try:
+        run_cmd([str(ac_bin), "--root", str(target), "crystallize", "stage", str(draft_path)])
+    finally:
+        draft_path.unlink(missing_ok=True)
+
+
+def _seed_character_sums_lab(target: Path) -> None:
+    notes_dir = target / "threads" / "character-sums" / "notes"
+    figs_dir = notes_dir / "figures"
+    scripts_dir = notes_dir / "scripts"
+    figs_dir.mkdir(parents=True, exist_ok=True)
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+
+    (notes_dir / "scratch.md").write_text(
+        textwrap.dedent("""\
+            # Working scratch: character-sums
+
+            - [?] Confirm the explicit $2\\sqrt{p}$ normalization between [[weil-kloosterman-bound]] and [[kloosterman-cancellation]].
+            - Check stationary phase sanity table in [[stationary-phase-example]].
+
+            ↳ Spawned trail: [explore-kloosterman-phase.md](explore-kloosterman-phase.md)
+        """),
+        encoding="utf-8",
+    )
+    (notes_dir / "explore-kloosterman-phase.md").write_text(
+        textwrap.dedent("""\
+            +++
+            title = "Kloosterman angle distribution & Sato-Tate check"
+            status = "active"
+            +++
+
+            # Kloosterman angle distribution & Sato-Tate check
+
+            Sampling $K(a, 1; p) / (2\\sqrt{p})$ for $a \\in \\mathbb{F}_p^\\times$ against [[weil-kloosterman-bound]] and [[gauss-sum-def]].
+
+            ![Kloosterman sum distribution mod p](figures/kloosterman_cloud.svg)
+
+            - [?] Does twisting by a quadratic character shift the fourth-moment error term at $p = 101$?
+        """),
+        encoding="utf-8",
+    )
+    (figs_dir / "kloosterman_cloud.svg").write_text(KLOOSTERMAN_SVG, encoding="utf-8")
+    (scripts_dir / "kloosterman_moments.py").write_text(
+        textwrap.dedent("""\
+            #!/usr/bin/env python3
+            \"\"\"Compute normalized Kloosterman sum moments mod p.\"\"\"
+            import cmath, math
+
+            def kloosterman(a, b, p):
+                return sum(cmath.exp(2j * math.pi * ((a * x + b * pow(x, -1, p)) % p) / p) for x in range(1, p)).real
+
+            if __name__ == "__main__":
+                for p in (17, 31):
+                    vals = [kloosterman(a, 1, p) / (2.0 * math.sqrt(p)) for a in range(1, p)]
+                    assert max(abs(v) for v in vals) <= 1.0 + 1e-9
+                    m2 = sum(v * v for v in vals) / len(vals)
+                    print(f"p={p}: max|K|/2sqrt(p)={max(abs(v) for v in vals):.4f}, second_moment={m2:.4f}")
+        """),
+        encoding="utf-8",
+    )
+
+
+def _seed_random_walks_lab(target: Path) -> None:
+    notes_dir = target / "threads" / "random-walks" / "notes"
+    figs_dir = notes_dir / "figures"
+    scripts_dir = notes_dir / "scripts"
+    figs_dir.mkdir(parents=True, exist_ok=True)
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+
+    (notes_dir / "scratch.md").write_text(
+        textwrap.dedent("""\
+            # Working scratch: random-walks
+
+            - [?] Pin down the exact $O(\\sqrt{\\log p})$ cutoff window width for [[cutoff-window-conjecture]] using [[l2-to-l1-reduction]].
+            - Cross-thread anchor: [[spectral-gap/mixing-time-corollary]] and suspect SRC:draft-note-2025#prop-3.
+
+            ↳ Spawned trail: [explore-tv-cutoff.md](explore-tv-cutoff.md)
+        """),
+        encoding="utf-8",
+    )
+    (notes_dir / "explore-tv-cutoff.md").write_text(
+        textwrap.dedent("""\
+            +++
+            title = "Total-variation cutoff profile on SL_2(F_p)"
+            status = "active"
+            +++
+
+            # Total-variation cutoff profile on SL_2(F_p)
+
+            Visualizing the sharp transition of $d_{\\mathrm{TV}}(P^t(e, \\cdot), \\pi)$ from $1$ to $0$ around $t_0 \\approx 3 \\log_3 p$ in connection with [[cutoff-window-conjecture]] and [[return-probability-decay]].
+
+            ![Total-variation cutoff curve explorer](figures/tv_cutoff_curve.html)
+
+            - [?] Does [[hitting-time-diameter-bound]] improve once [[spectral-gap/diameter-bound]] is verified?
+        """),
+        encoding="utf-8",
+    )
+    (figs_dir / "tv_cutoff_curve.html").write_text(TV_CUTOFF_HTML, encoding="utf-8")
+    (scripts_dir / "tv_walk_sim.py").write_text(
+        textwrap.dedent("""\
+            #!/usr/bin/env python3
+            \"\"\"Exact lazy random walk TV distance on Cay(SL_2(F_3), S_4).\"\"\"
+            from collections import deque
+
+            def mul(a, b, p):
+                return (
+                    (a[0]*b[0] + a[1]*b[2]) % p, (a[0]*b[1] + a[1]*b[3]) % p,
+                    (a[2]*b[0] + a[3]*b[2]) % p, (a[2]*b[1] + a[3]*b[3]) % p,
+                )
+
+            def main(p=3, steps=12):
+                gens = [(1, 2 % p, 0, 1), (1, (-2) % p, 0, 1), (1, 0, 2 % p, 1), (1, 0, (-2) % p, 1)]
+                ident = (1, 0, 0, 1)
+                idx = {ident: 0}
+                q = deque([ident])
+                adj = []
+                while q:
+                    g = q.popleft()
+                    nbrs = []
+                    for s in gens:
+                        h = mul(g, s, p)
+                        if h not in idx:
+                            idx[h] = len(idx)
+                            q.append(h)
+                        nbrs.append(idx[h])
+                    adj.append(nbrs)
+                n = len(adj)
+                dist = [0.0] * n
+                dist[0] = 1.0
+                for t in range(steps + 1):
+                    tv = 0.5 * sum(abs(x - 1.0 / n) for x in dist)
+                    print(f"t={t:2d}  d_TV={tv:.4f}")
+                    nxt = [0.5 * dist[i] for i in range(n)]
+                    for i, prob in enumerate(dist):
+                        for j in adj[i]:
+                            nxt[j] += 0.125 * prob
+                    dist = nxt
+
+            if __name__ == "__main__":
+                main()
+        """),
+        encoding="utf-8",
+    )
