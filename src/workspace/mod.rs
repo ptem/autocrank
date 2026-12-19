@@ -1,4 +1,5 @@
 mod card_doc;
+mod card_edit;
 mod cone;
 mod context;
 mod extract;
@@ -10,6 +11,7 @@ mod threads;
 mod workspace_context;
 
 pub use card_doc::*;
+pub use card_edit::*;
 pub use cone::*;
 pub use context::*;
 pub use extract::*;
@@ -43,26 +45,6 @@ pub struct ThreadData {
     pub invalid_evidence: BTreeMap<String, String>,
     pub notes: Vec<NoteDoc>,
     pub parse_errors: Vec<String>,
-}
-
-impl ThreadData {
-    /// Preferred landing card for workbench/static index pages: first active non-dead-end card,
-    /// falling back to any active card, then any card.
-    pub fn default_card_id(&self) -> Option<&str> {
-        self.claims
-            .iter()
-            .find(|(_, d)| {
-                d.frontmatter.lifecycle == Lifecycle::Active
-                    && d.frontmatter.kind != CardKind::DeadEnd
-            })
-            .or_else(|| {
-                self.claims
-                    .iter()
-                    .find(|(_, d)| d.frontmatter.lifecycle == Lifecycle::Active)
-            })
-            .or_else(|| self.claims.iter().next())
-            .map(|(id, _)| id.as_str())
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

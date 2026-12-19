@@ -615,8 +615,9 @@ fn resolve_wikilink_html(
             } else {
                 ""
             };
+            let modal_ref = format!("{}/{}", escape_html(t_slug), escape_html(c_slug));
             return Some(format!(
-                r#"<a class="wikilink wikilink-card" href="{href}"{cross_attr} title="{tip}">{label}</a>"#,
+                r#"<a class="wikilink wikilink-card" href="{href}" data-card-modal="{modal_ref}"{cross_attr} title="{tip}">{label}</a>"#,
                 tip = escape_html(&tip),
                 label = escape_html(text),
             ));
@@ -638,8 +639,9 @@ fn resolve_wikilink_html(
         );
         let text = custom_label.unwrap_or(doc.frontmatter.title.as_str());
         let tip = format!("{active_thread}/{raw_target} — {}", doc.frontmatter.title);
+        let modal_ref = format!("{}/{}", escape_html(active_thread), escape_html(raw_target));
         return Some(format!(
-            r#"<a class="wikilink wikilink-card" href="{href}" title="{tip}">{label}</a>"#,
+            r#"<a class="wikilink wikilink-card" href="{href}" data-card-modal="{modal_ref}" title="{tip}">{label}</a>"#,
             tip = escape_html(&tip),
             label = escape_html(text),
         ));
@@ -665,8 +667,9 @@ fn resolve_wikilink_html(
                 } else {
                     ""
                 };
+                let modal_ref = format!("{}/{}", escape_html(dt), escape_html(dc));
                 return Some(format!(
-                    r#"<a class="wikilink wikilink-card" href="{href}"{cross_attr} title="{tip}">{label}</a>"#,
+                    r#"<a class="wikilink wikilink-card" href="{href}" data-card-modal="{modal_ref}"{cross_attr} title="{tip}">{label}</a>"#,
                     tip = escape_html(&tip),
                     label = escape_html(text),
                 ));

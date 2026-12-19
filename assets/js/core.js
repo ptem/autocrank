@@ -489,24 +489,6 @@ document.addEventListener("submit", function (e) {
     window.Autocrank.dirty = false;
     return;
   }
-  if (form.classList && form.classList.contains("unlink-form") && form.dataset.confirmed !== "1") {
-    var dlg = document.getElementById("unlink-dialog");
-    if (dlg && typeof dlg.showModal === "function") {
-      e.preventDefault();
-      pendingUnlinkForm = form;
-      var kind = form.getAttribute("data-unlink-kind") || "item";
-      var label = form.getAttribute("data-unlink-label") || "";
-      var titleEl = document.getElementById("unlink-dialog-title");
-      var bodyEl = document.getElementById("unlink-dialog-body");
-      if (titleEl) titleEl.textContent = "Unlink " + kind + "?";
-      if (bodyEl) {
-        bodyEl.textContent = "Remove \"" + label + "\" from this card? This edits the card frontmatter and updates its Merkle hash."
-          + (window.Autocrank.dirty ? " Unsaved editor edits on this page will also be discarded." : "");
-      }
-      dlg.showModal();
-      return;
-    }
-  }
   if (
     window.Autocrank.dirty
     && !form.hasAttribute("hx-post")
@@ -932,12 +914,6 @@ document.addEventListener("DOMContentLoaded", function () {
     var msRight = document.getElementById("ms-right");
     if (msHdr) renderAutocrankMath(msHdr);
     if (msRight) renderAutocrankMath(msRight);
-  } else if (document.getElementById("wb-center") && document.getElementById("wb-right")) {
-    window.Autocrank.renderWorkbenchMath(
-      document.getElementById("wb-center"),
-      document.getElementById("wb-right"),
-      document.querySelector(".shell-3col > .left-rail")
-    );
   } else if (!document.getElementById("lib-app") && !document.getElementById("conv-ledger-data") && !document.getElementById("cb-board-data")) {
     renderAutocrankMath(document.body);
   }
@@ -961,29 +937,138 @@ document.addEventListener("DOMContentLoaded", function () {
   ["left", "right"].forEach(function (s) {
     document.documentElement.removeAttribute("data-boot-hide-" + s);
   });
-  var dlg = document.getElementById("unlink-dialog");
-  if (dlg) {
-    var cancelBtn = document.getElementById("unlink-cancel");
-    var confirmBtn = document.getElementById("unlink-confirm");
-    if (cancelBtn) cancelBtn.addEventListener("click", function () { pendingUnlinkForm = null; dlg.close(); });
-    if (confirmBtn) confirmBtn.addEventListener("click", function () {
-      var f = pendingUnlinkForm;
-      pendingUnlinkForm = null;
-      dlg.close();
-      if (f) {
-        f.dataset.confirmed = "1";
-        if (typeof f.requestSubmit === "function") f.requestSubmit();
-        else {
-          window.Autocrank.dirty = false;
-          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-          f.submit();
+  window.Autocrank.initJobLiveStream = function (preEl, opts) {
+    var pre = preEl || document.getElementById("job-live-log") || document.getElementById("note-job-log");
+    if (!pre || typeof EventSource !== "function") return null;
+    var cfg = opts || {};
+    var streamUrl = cfg.streamUrl || pre.getAttribute("data-job-stream-url");
+    if (!streamUrl) return null;
+    var isNote = pre.id === "note-job-log";
+    var st = cfg.statusEl || document.getElementById(isNote ? "note-job-status" : "job-live-status");
+    var refBtn = cfg.refreshEl || document.getElementById(isNote ? "note-job-refresh" : "job-live-refresh");
+    var cancelBtn = cfg.cancelEl !== undefined ? cfg.cancelEl : (isNote ? null : document.getElementById("job-live-cancel"));
+    var autoRefresh = cfg.autoRefresh !== undefined ? !!cfg.autoRefresh : (pre.getAttribute("data-job-auto-refresh") === "1");
+    var redirectUrl = cfg.redirectUrl !== undefined ? cfg.redirectUrl : (pre.getAttribute("data-job-redirect-url") || "");
+    var clearPlaceholder = cfg.clearPlaceholder !== undefined ? !!cfg.clearPlaceholder : (pre.getAttribute("data-job-clear-placeholder") === "1");
+    if (cancelBtn && !cancelBtn.dataset.jobCancelBound) {
+      cancelBtn.dataset.jobCancelBound = "1";
+      cancelBtn.addEventListener("click", function () {
+        var cancelUrl = cancelBtn.getAttribute("data-job-cancel-url");
+        if (!cancelUrl || cancelBtn.disabled) return;
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "Cancelling...";
+        if (st) st.textContent = "Cancelling...";
+        fetch(cancelUrl, {
+          method: "POST",
+          headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" }
+        })
+          .then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (body) {
+              return { ok: r.ok, status: r.status, body: body };
+            });
+          })
+          .then(function (res) {
+            if (!res.ok) {
+              cancelBtn.disabled = false;
+              cancelBtn.textContent = "Cancel";
+              if (st) st.textContent = (res.body && res.body.error) || ("Cancel failed (HTTP " + res.status + ")");
+            }
+          })
+          .catch(function () {
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "Cancel";
+            if (st) st.textContent = "Cancel request failed";
+          });
+      });
+    }
+    var firstMsg = true;
+    var appender = window.Autocrank.dom.createLogAppender(pre, { clearOnFirst: clearPlaceholder });
+    var es = new EventSource(streamUrl);
+    if (!cfg.localOnly) window.Autocrank.jobES = es;
+    es.onmessage = function (e) {
+      firstMsg = false;
+      appender.push(e.data);
+      if (e.data.indexOf("[done]") === 0) {
+        appender.flushNow();
+        es.close();
+        if (cancelBtn) cancelBtn.hidden = true;
+        if (refBtn) refBtn.hidden = false;
+        var wasCancelled = e.data.indexOf("[done] cancelled") === 0;
+        var doneLabel = wasCancelled ? "Cancelled" : "Finished";
+        if (typeof cfg.onDone === "function") {
+          if (st) st.textContent = doneLabel;
+          cfg.onDone(e.data, wasCancelled);
+          return;
         }
+        if (autoRefresh && redirectUrl) {
+          if (window.Autocrank.dirty) {
+            if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
+          } else {
+            if (st) st.textContent = doneLabel + " \u2014 refreshing...";
+            window.Autocrank.jobRedirectTimer = setTimeout(function () {
+              window.Autocrank.jobRedirectTimer = null;
+              if (window.Autocrank.dirty) {
+                if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
+                return;
+              }
+              window.location = redirectUrl;
+            }, 800);
+          }
+        } else if (st) {
+          st.textContent = doneLabel;
+        }
+      } else if (e.data.indexOf("[error]") === 0) {
+        appender.flushNow();
+        if (cancelBtn) cancelBtn.hidden = true;
+        if (st) st.textContent = "Failed";
+        if (refBtn) refBtn.hidden = false;
+        es.close();
+        if (typeof cfg.onError === "function") cfg.onError(e.data);
+      }
+    };
+    es.onerror = function () {
+      appender.flushNow();
+      es.close();
+      if (cancelBtn) cancelBtn.hidden = true;
+      if (firstMsg && clearPlaceholder) pre.textContent = "Stream unavailable or expired.\n";
+      if (st && (st.textContent === "Running..." || st.textContent === "Running\u2026")) {
+        st.textContent = "Stream closed";
+      }
+      if (refBtn) refBtn.hidden = false;
+      if (typeof cfg.onError === "function") cfg.onError("[error] stream closed");
+    };
+    return es;
+  };
+
+  if (document.getElementById("job-live-log") || document.getElementById("note-job-log")) {
+    window.Autocrank.initJobLiveStream();
+  }
+
+  var staticPage = document.querySelector(".cm-static-page");
+  if (staticPage) {
+    staticPage.addEventListener("click", function (ev) {
+      var tab = ev.target && ev.target.closest && ev.target.closest("[data-cm-tab]");
+      if (tab) {
+        var name = tab.getAttribute("data-cm-tab");
+        staticPage.querySelectorAll("[data-cm-tab]").forEach(function (b) {
+          var on = b.getAttribute("data-cm-tab") === name;
+          b.classList.toggle("is-active", on);
+          b.setAttribute("aria-selected", on ? "true" : "false");
+        });
+        staticPage.querySelectorAll("[data-cm-panel]").forEach(function (p) {
+          p.hidden = p.getAttribute("data-cm-panel") !== name;
+        });
+        return;
+      }
+      var more = ev.target && ev.target.closest && ev.target.closest("[data-cm-more]");
+      if (more) {
+        var gid = more.getAttribute("data-cm-more");
+        staticPage.querySelectorAll('[data-cm-extra="' + gid + '"]').forEach(function (x) { x.hidden = false; });
+        more.remove();
       }
     });
-    dlg.addEventListener("click", function (ev) {
-      if (ev.target === dlg) { pendingUnlinkForm = null; dlg.close(); }
-    });
   }
+
   try {
     var rawSc = sessionStorage.getItem("autocrank_scroll");
     if (rawSc) {

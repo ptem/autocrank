@@ -23,23 +23,6 @@ pub(crate) fn card_url_with_query(
     )
 }
 
-pub(crate) fn with_wb_view_query(base: &str, filter: Option<&str>, inactive: bool) -> String {
-    let mut extra = Vec::new();
-    if let Some(f) = filter.filter(|s| !s.is_empty() && *s != "all")
-        && !base.contains("filter=")
-    {
-        extra.push(format!("filter={}", percent_encode_query(f)));
-    }
-    if inactive && !base.contains("inactive=") {
-        extra.push("inactive=1".to_string());
-    }
-    if extra.is_empty() {
-        return base.to_string();
-    }
-    let sep = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{sep}{}", extra.join("&"))
-}
-
 pub(crate) fn thread_board_url(thread: &str) -> String {
     format!("/t/{thread}/graph")
 }

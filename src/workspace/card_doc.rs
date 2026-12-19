@@ -84,6 +84,10 @@ impl FenceState {
         }
         self.active.is_some()
     }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.active.is_some()
+    }
 }
 
 /// Return true if `line` is a CommonMark top-level `## ` heading (at most 3 leading spaces).

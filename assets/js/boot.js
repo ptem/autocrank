@@ -68,9 +68,4 @@
     if (vw > 0 && vw <= 1200) root.style.setProperty("--rail-right-w", "304px");
     if (isHalf) root.setAttribute("data-boot-hide-left", "1");
   }
-
-  // Pre-paint Workbench auto layout (< 1720px opens in Preview without flashing Split).
-  if (root.getAttribute("data-editor-default") === "auto" && vw > 0 && vw < 1720) {
-    root.setAttribute("data-boot-wb-mode", "preview");
-  }
 })();

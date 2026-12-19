@@ -1378,7 +1378,8 @@
       if (st.fromCard && !st.staticExport) {
         var parts = st.fromCard.split("/");
         var href = "/t/" + encodeURIComponent(parts[0]) + "/c/" + encodeURIComponent(parts[1] || "");
-        fromHost.innerHTML = '<a class="lib-from-crumb" href="' + esc(href) + '">&larr; Back to ' + esc(st.fromCard) + "</a>";
+        var cardRef = parts[0] + "/" + (parts[1] || "");
+        fromHost.innerHTML = '<a class="lib-from-crumb" href="' + esc(href) + '" data-card-modal="' + esc(cardRef) + '">&larr; Back to ' + esc(st.fromCard) + "</a>";
       } else fromHost.innerHTML = "";
     }
 
@@ -2054,6 +2055,8 @@
     if (sClr) sClr.onclick = function () { L.state.searchQuery = ""; if (si) si.value = ""; L.state.searchOpen = false; L.renderSearchPopover(); };
 
     document.addEventListener("keydown", function (ev) {
+      var cmDlg = document.getElementById("card-modal");
+      if (cmDlg && cmDlg.open) return;
       var st = L.state;
       if (!st) return;
       var tag = (ev.target && ev.target.tagName || "").toLowerCase();

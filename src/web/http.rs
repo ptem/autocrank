@@ -15,9 +15,6 @@ use url::Url;
 pub struct FlashQuery {
     pub msg: Option<String>,
     pub err: Option<String>,
-    pub job: Option<String>,
-    pub filter: Option<String>,
-    pub inactive: Option<String>,
 }
 
 pub(crate) fn split_host_port(raw: &str) -> (&str, Option<&str>) {
@@ -188,6 +185,45 @@ pub(crate) fn wants_json(headers: &HeaderMap) -> bool {
         .is_some_and(|s| s.contains("application/json"))
 }
 
+pub(crate) fn wants_async_or_json(headers: &HeaderMap) -> bool {
+    wants_json(headers)
+        || headers
+            .get("x-autocrank-async")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "1")
+}
+
+pub(crate) fn card_action_ok(
+    _state: &AppState,
+    headers: &HeaderMap,
+    redirect_url: &str,
+    payload: serde_json::Value,
+) -> Response {
+    if wants_async_or_json(headers) {
+        axum::Json(payload).into_response()
+    } else {
+        Redirect::to(redirect_url).into_response()
+    }
+}
+
+pub(crate) fn card_action_err(
+    headers: &HeaderMap,
+    redirect_base: &str,
+    status: StatusCode,
+    msg: impl Into<String>,
+) -> Response {
+    let msg = msg.into();
+    if wants_async_or_json(headers) {
+        (
+            status,
+            axum::Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response()
+    } else {
+        form_error_response(headers, redirect_base, status, msg)
+    }
+}
+
 pub(crate) fn wants_html(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
@@ -310,58 +346,6 @@ pub(crate) fn require_thread<'a>(
         )
             .into_response()
     })
-}
-
-const ALLOWED_WB_FILTERS: &[&str] = &[
-    "all",
-    "frontier",
-    "attention",
-    "verified",
-    "signoff",
-    "stale",
-];
-
-pub(crate) fn extract_referer_wb_view(
-    allowed_hosts: &[String],
-    headers: &HeaderMap,
-) -> (Option<String>, bool) {
-    let Some(raw) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) else {
-        return (None, false);
-    };
-    if !url_host_port_allowed(allowed_hosts, raw) {
-        return (None, false);
-    }
-    let Ok(u) = Url::parse(raw) else {
-        return (None, false);
-    };
-    let mut filter = None;
-    let mut inactive = false;
-    for (k, v) in u.query_pairs() {
-        if k == "filter" && v != "all" && ALLOWED_WB_FILTERS.contains(&v.as_ref()) {
-            filter = Some(v.into_owned());
-        } else if k == "inactive" && !v.is_empty() && v != "0" {
-            inactive = true;
-        }
-    }
-    (filter, inactive)
-}
-
-pub(crate) fn append_wb_view_from_referer(
-    base_url: &str,
-    allowed_hosts: &[String],
-    headers: &HeaderMap,
-) -> String {
-    let (filter, inactive) = extract_referer_wb_view(allowed_hosts, headers);
-    crate::web::urls::with_wb_view_query(base_url, filter.as_deref(), inactive)
-}
-
-pub(crate) fn wb_redirect(state: &AppState, headers: &HeaderMap, base_url: &str) -> Response {
-    Redirect::to(&append_wb_view_from_referer(
-        base_url,
-        &state.allowed_hosts,
-        headers,
-    ))
-    .into_response()
 }
 
 pub(crate) fn require_default_thread(

@@ -4,10 +4,9 @@ use crate::markdown::{escape_html, note_file_slug, rewrite_html_links};
 use crate::merkle::evaluate_workspace;
 use crate::web::assets;
 use crate::web::views::{
-    ClaimWorkbenchRenderReq, LibraryExportCatalog, LibraryViewOpts, ManuscriptViewOpts,
-    NotesViewReq, PageChrome, WorkbenchRenderCache, render_claim_workbench_req, render_graph_page,
-    render_ledger_page, render_library_page_with_catalog, render_manuscript_page,
-    render_notes_workbench,
+    LibraryExportCatalog, LibraryViewOpts, ManuscriptViewOpts, NotesViewReq, PageChrome,
+    render_graph_page, render_ledger_page, render_library_page_with_catalog,
+    render_manuscript_page, render_notes_workbench, render_static_card_page,
 };
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Result, bail};
@@ -49,51 +48,21 @@ pub fn export_static_site_with_opts(
     // 1. Write bundled offline CSS/JS/brand/KaTeX fonts
     write_assets(out_dir, &mut stats)?;
 
-    // 2. Render every thread (workbench index, every card, routes, ledger, notes)
+    // 2. Render every thread (index redirect, every card, board, ledger, notes)
     let ws_eval = evaluate_workspace(&ws);
-    let wb_cache = WorkbenchRenderCache::new(&ws);
     for (slug, td) in &ws.threads {
-        let first_claim = td.default_card_id();
-
-        let index_html = render_claim_workbench_req(ClaimWorkbenchRenderReq {
-            ws: &ws,
-            td,
-            ws_eval: &ws_eval,
-            drivers: &drivers,
-            claim_id: first_claim,
-            filter: "all",
-            show_inactive: false,
-            flash: None,
-            err_flash: None,
-            active_job: None,
-            chrome: chrome.clone(),
-            auto_fidelity_label: None,
-            render_cache: Some(&wb_cache),
-        });
-        write_page_opts(
-            out_dir,
-            &format!("t/{slug}"),
-            &index_html,
-            !include_notes,
-            &mut stats,
-        )?;
+        let thread_index_html = render_static_redirect_page(
+            &format!("{} — autocrank", td.config.title),
+            "graph/index.html",
+            "../../assets/app.css",
+        );
+        let thread_index_dir = out_dir.join("t").join(slug);
+        fs::create_dir_all(&thread_index_dir)?;
+        fs::write(thread_index_dir.join("index.html"), thread_index_html)?;
+        stats.pages += 1;
 
         for cid in td.claims.keys() {
-            let html = render_claim_workbench_req(ClaimWorkbenchRenderReq {
-                ws: &ws,
-                td,
-                ws_eval: &ws_eval,
-                drivers: &drivers,
-                claim_id: Some(cid.as_str()),
-                filter: "all",
-                show_inactive: false,
-                flash: None,
-                err_flash: None,
-                active_job: None,
-                chrome: chrome.clone(),
-                auto_fidelity_label: None,
-                render_cache: Some(&wb_cache),
-            });
+            let html = render_static_card_page(&ws, td, &ws_eval, cid, chrome.clone());
             write_page_opts(
                 out_dir,
                 &format!("t/{slug}/c/{cid}"),
@@ -317,31 +286,40 @@ pub fn export_static_site_with_opts(
     });
     write_page(out_dir, "manuscript", &ms_index_html, &mut stats)?;
 
-    // 4. Write root index.html redirecting to the first thread
-    let target_raw = format!("t/{first_slug}/index.html");
-    let target = escape_html(&target_raw);
-    let target_js = crate::web::types::json_for_script(&target_raw);
-    let root_html = format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta http-equiv="refresh" content="0; url={target}" />
-  <title>{name} — autocrank</title>
-  <link rel="stylesheet" href="assets/app.css" />
-</head>
-<body style="padding:36px">
-  <p>Opening <a href="{target}">{name}</a>&hellip;</p>
-  <script>location.replace({target_js});</script>
-</body>
-</html>
-"#,
-        name = escape_html(&ws.config.name),
+    // 4. Write root index.html redirecting to the first thread's Board
+    let target_raw = format!("t/{first_slug}/graph/index.html");
+    let root_html = render_static_redirect_page(
+        &format!("{} — autocrank", ws.config.name),
+        &target_raw,
+        "assets/app.css",
     );
     fs::write(out_dir.join("index.html"), root_html)?;
     stats.pages += 1;
 
     Ok(stats)
+}
+
+fn render_static_redirect_page(title: &str, target_raw: &str, css_href: &str) -> String {
+    let target = escape_html(target_raw);
+    let target_js = crate::web::types::json_for_script(&target_raw);
+    let title_esc = escape_html(title);
+    let css_esc = escape_html(css_href);
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="refresh" content="0; url={target}" />
+  <title>{title_esc}</title>
+  <link rel="stylesheet" href="{css_esc}" />
+</head>
+<body style="padding:36px">
+  <p>Opening <a href="{target}">{title_esc}</a>&hellip;</p>
+  <script>location.replace({target_js});</script>
+</body>
+</html>
+"#
+    )
 }
 
 fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {

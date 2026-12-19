@@ -195,17 +195,17 @@ fn render_workbench_and_board_blocks(
     let r_editor = render_inline_row(
         Some("editor_default"),
         RowOverrideState::for_local(is_repo, repo_cfg.editor_default.is_some()),
-        "Default card view",
-        Some("Auto opens Preview below 1720px and Split on ultrawide monitors."),
+        "Default editor layout",
+        Some("Auto opens Preview below 1720px and Split on ultrawide monitors in Lab."),
         &ed_ctrl,
-        "default card view editor workbench auto preview split layout",
+        "default editor layout lab auto preview split",
         "",
     );
     let r_width = render_inline_row(
         Some("preview_width"),
         RowOverrideState::for_local(is_repo, repo_cfg.preview_width.is_some()),
         "Preview text width",
-        Some("Line measure for rendered mathematical prose in Workbench and Notes."),
+        Some("Line measure for rendered mathematical prose in Lab and Notes."),
         &pw_ctrl,
         "preview text width sizing measure 76ch 104ch standard wide full prose layout",
         "",
@@ -244,7 +244,7 @@ fn render_workbench_and_board_blocks(
 
     format!(
         r#"  <div class="settings-group-block" data-search-group="1">
-    <div class="settings-subhead">Workbench</div>
+    <div class="settings-subhead">Editor &amp; Lab</div>
     {r_editor}
     {r_width}
     {r_slugs}

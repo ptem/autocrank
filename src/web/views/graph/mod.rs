@@ -451,26 +451,19 @@ pub fn render_graph_page_with_opts(
     );
 
     let empty_hint = if layout.card_count == 0 {
-        r#"<div class="cb-empty">No active cards in this view yet. Add a card from Lab or CLI (<code>autocrank new-card</code>).</div>"#
+        r#"<div class="cb-empty">No active cards in this view yet. Add a card from Board's Cards drawer, Lab, or CLI (<code>autocrank new-card</code>).</div>"#
     } else {
         ""
     };
-    let mt_tag = if is_workspace {
-        "\n<script src=\"/assets/js/board-multithread.js\" defer></script>"
-    } else {
-        ""
-    };
-    let board_swarm_tag = if mode.is_read_only() {
-        ""
-    } else {
-        "\n<script src=\"/assets/js/board-swarm.js\" defer></script>"
-    };
+    let extra_scripts = render_board_extra_scripts(is_workspace, mode);
     let title = if is_workspace {
         format!("Active threads — {}", ws.config.name)
     } else {
         format!("Crank Board — {}", active_thread.slug)
     };
     let title_esc = escape_html(&title);
+    let new_card_drawer_html =
+        render_cards_drawer_new_card_box(ws, active_thread, is_workspace, mode);
     let body_inner = format!(
         r##"<main class="cb-shell">
   <h1 class="sr-only">{title_esc}</h1>
@@ -522,6 +515,7 @@ pub fn render_graph_page_with_opts(
         <input type="search" id="cb-cards-search" class="cb-cards-search" placeholder="Filter cards..." aria-label="Filter cards" />
       </div>
       <div id="cb-cards-list" class="cb-cards-list"></div>
+      {new_card_drawer_html}
     </aside>
 {hud_html}
   </div>
@@ -529,10 +523,69 @@ pub fn render_graph_page_with_opts(
 </main>
 <script type="application/json" id="cb-board-data">{payload_json}</script>
 <script src="/assets/js/referee-modal.js" defer></script>
-<script src="/assets/js/board.js" defer></script>{mt_tag}{board_swarm_tag}"##,
+<script src="/assets/js/board.js" defer></script>{extra_scripts}"##,
     );
 
     page_shell(ws, active_thread, "graph", &title, chrome, &body_inner)
+}
+
+fn render_board_extra_scripts(is_workspace: bool, mode: AccessMode) -> String {
+    let mut s = String::new();
+    if is_workspace {
+        s.push_str("\n<script src=\"/assets/js/board-multithread.js\" defer></script>");
+    }
+    if !mode.is_read_only() {
+        s.push_str("\n<script src=\"/assets/js/board-swarm.js\" defer></script>");
+    }
+    s
+}
+
+fn render_cards_drawer_new_card_box(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    is_workspace: bool,
+    mode: AccessMode,
+) -> String {
+    if mode.is_read_only() {
+        return String::new();
+    }
+    let thread_sel = if is_workspace {
+        let mut opts = String::new();
+        for t_slug in ws.threads.keys() {
+            let sel = if t_slug == &active_thread.slug {
+                " selected"
+            } else {
+                ""
+            };
+            opts.push_str(&format!(
+                r#"<option value="{t}"{sel}>{t}</option>"#,
+                t = escape_html(t_slug)
+            ));
+        }
+        format!(
+            r#"<select id="cb-new-card-thread" class="ctrl-xs" aria-label="Target thread">{opts}</select>"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<div class="cb-cards-new" id="cb-new-card-box">
+        <div class="cb-cards-new-row">
+          <select id="cb-new-card-kind" class="ctrl-xs" aria-label="New card kind">
+            <option value="claim">claim</option>
+            <option value="definition">definition</option>
+            <option value="example">example</option>
+            <option value="dead_end">dead_end</option>
+          </select>
+          {thread_sel}
+        </div>
+        <div class="cb-cards-new-row">
+          <input type="text" id="cb-new-card-title" class="cb-cards-search" placeholder="New card title..." aria-label="New card title" />
+          <button type="button" id="cb-new-card-submit" class="btn ctrl-xs primary">Add</button>
+        </div>
+        <div id="cb-new-card-err" class="small t-err" hidden></div>
+      </div>"#
+    )
 }
 
 fn render_board_lanes_and_edges(

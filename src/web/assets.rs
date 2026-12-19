@@ -42,14 +42,13 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
         "card-modal.js",
         include_str!("../../assets/js/card-modal.js"),
     ),
-    ("workbench.js", include_str!("../../assets/js/workbench.js")),
+    (
+        "card-modal-editor.js",
+        include_str!("../../assets/js/card-modal-editor.js"),
+    ),
     (
         "referee-modal.js",
         include_str!("../../assets/js/referee-modal.js"),
-    ),
-    (
-        "premise-peek.js",
-        include_str!("../../assets/js/premise-peek.js"),
     ),
     (
         "swarm-strip.js",
@@ -219,7 +218,7 @@ pub fn app_js_version(name: &str) -> Option<&'static str> {
 }
 
 pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, String, String) {
-    let needs_katex = !matches!(active_tab, "stats" | "settings" | "sync");
+    let needs_katex = !matches!(active_tab, "stats" | "settings");
     let katex_css = if needs_katex {
         "\n  <link rel=\"stylesheet\" href=\"/assets/katex.min.css\" />"
     } else {
@@ -239,12 +238,18 @@ pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, S
     } else if active_tab == "settings" {
         &[
             "card-modal.js",
+            "card-modal-editor.js",
             "swarm-strip.js",
             "cook-pan.js",
             "settings.js",
         ]
     } else {
-        &["card-modal.js", "swarm-strip.js", "cook-pan.js"]
+        &[
+            "card-modal.js",
+            "card-modal-editor.js",
+            "swarm-strip.js",
+            "cook-pan.js",
+        ]
     };
     let extra = names
         .iter()

@@ -465,7 +465,7 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
         .unwrap();
     assert_eq!(r_pdf_304.status(), StatusCode::NOT_MODIFIED);
 
-    // 3. Workbench normal HTML sets Vary + no-store; partial header returns JSON panes
+    // 3. Legacy card URL returns 307 redirect to Board; Card Studio modal fragment returns 200
     let r_wb_html = app
         .clone()
         .oneshot(
@@ -477,17 +477,29 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
         )
         .await
         .unwrap();
-    assert_eq!(r_wb_html.status(), StatusCode::OK);
+    assert_eq!(r_wb_html.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(
-        r_wb_html.headers().get(header::VARY).unwrap(),
-        "X-Autocrank-Partial"
-    );
-    assert_eq!(
-        r_wb_html.headers().get(header::CACHE_CONTROL).unwrap(),
-        "no-store"
-    );
-    let wb_html = String::from_utf8(
         r_wb_html
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/t/t1/graph?card=lem-b")
+    );
+
+    let r_modal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/lem-b/modal")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_modal.status(), StatusCode::OK);
+    let modal_html = String::from_utf8(
+        r_modal
             .into_body()
             .collect()
             .await
@@ -496,32 +508,8 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
             .to_vec(),
     )
     .unwrap();
-    assert!(wb_html.contains(r#"id="wb-center""#));
-    assert!(wb_html.contains(r#"id="wb-right""#));
-
-    let r_wb_part = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/c/lem-b")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("x-autocrank-partial", "1")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_wb_part.status(), StatusCode::OK);
-    assert_eq!(
-        r_wb_part.headers().get(header::VARY).unwrap(),
-        "X-Autocrank-Partial"
-    );
-    let wb_json: serde_json::Value =
-        serde_json::from_slice(&r_wb_part.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(wb_json["thread"], "t1");
-    assert_eq!(wb_json["card_id"], "lem-b");
-    assert!(wb_json["center_html"].as_str().unwrap().contains("Lemma B"));
-    assert!(wb_json["right_html"].as_str().unwrap().contains("lem-a"));
+    assert!(modal_html.contains("Lemma B"));
+    assert!(modal_html.contains("lem-a"));
 
     // 4. Library partial header returns LibraryWorkspaceSnapshot JSON with PDF & page metadata
     let r_lib_part = app
@@ -669,15 +657,17 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     let csrf = "test-csrf-token";
     let app = TestApp::local_edit_with_csrf(root, csrf);
 
-    // 1. Workbench Premises renders accurate status dot + label for suspect and modified excerpts.
-    let wb_html = app.get_ok("/t/t1/c/c1").await;
+    // 1. Card Studio Modal renders accurate status dot + suspect class for suspect and modified excerpts.
+    let wb_html = app.get_ok("/t/t1/c/c1/modal").await;
     assert!(
-        wb_html.contains(r#"<span class="rr-status-inline error"><span class="rr-dot error"></span>suspect</span>"#),
-        "expected error/suspect premise badge"
+        wb_html.contains("cm-chip-link is-suspect")
+            && wb_html
+                .contains(r#"<span class="st-dot err"></span><span>paper#suspect-lemma</span>"#),
+        "expected error/suspect source chip"
     );
     assert!(
-        wb_html.contains(r#"<span class="rr-status-inline warning"><span class="rr-dot warning"></span>modified</span>"#),
-        "expected warning/modified premise badge"
+        wb_html.contains(r#"<span class="st-dot warn"></span><span>paper#modified-prop</span>"#),
+        "expected warning/modified source chip"
     );
 
     // 2. POST /t/t1/api/preview-excerpt strips TOML frontmatter and returns bare HTML.
@@ -849,7 +839,7 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
         .unwrap()
         .to_string();
     assert!(
-        loc1.starts_with("/t/t2/c/") && loc1.ends_with("?msg=Created%20audit%20card"),
+        loc1.starts_with("/t/t2/graph?card=") && loc1.ends_with("&msg=Created%20audit%20card"),
         "unexpected audit redirect: {loc1}"
     );
 
@@ -869,7 +859,8 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
         .unwrap()
         .to_string();
     assert!(
-        loc2.starts_with("/t/t2/c/") && loc2.ends_with("?msg=Already%20audited%20by%20this%20card"),
+        loc2.starts_with("/t/t2/graph?card=")
+            && loc2.ends_with("&msg=Already%20audited%20by%20this%20card"),
         "unexpected duplicate audit redirect: {loc2}"
     );
 
@@ -1373,7 +1364,7 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
         .unwrap()
         .to_string();
     assert!(
-        loc.starts_with("/t/t2/c/ex-a"),
+        loc.starts_with("/t/t2/graph?card=ex-a"),
         "unexpected audit redirect: {loc}"
     );
     let created_card = std::fs::read_to_string(root.join("threads/t2/cards/ex-a.md")).unwrap();
@@ -1549,12 +1540,12 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
     assert!(dead_doc.statement_section.contains("Direct bound fails."));
     assert!(dead_notes.contains("Promoted from `notes/scratch.md`."));
 
-    // 5. Workbench priority UI + `POST /t/t1/c/c1/priority` (Claim only, hidden on Definition & read-only)
-    let c1_html = app.get_ok("/t/t1/c/c1").await;
-    assert!(c1_html.contains(r#"action="/t/t1/c/c1/priority""#));
-    let d1_html = app.get_ok("/t/t1/c/d1").await;
+    // 5. Card Studio priority UI + `POST /t/t1/c/c1/priority` (Claim only, hidden on Definition & read-only)
+    let c1_html = app.get_ok("/t/t1/c/c1/modal").await;
+    assert!(c1_html.contains(r#"id="cm-prop-priority""#));
+    let d1_html = app.get_ok("/t/t1/c/d1/modal").await;
     assert!(
-        !d1_html.contains(r#"/priority""#),
+        !d1_html.contains(r#"id="cm-prop-priority""#),
         "Definition cards must not show Frontier priority selector"
     );
 
@@ -1564,19 +1555,20 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
             .status(),
         StatusCode::SEE_OTHER
     );
-    let c1_hi_html = app.get_ok("/t/t1/c/c1").await;
-    assert!(c1_hi_html.contains("rail-prio is-high"));
-    assert!(c1_hi_html.contains(">HIGH</span>"));
+    let board_hi_html = app.get_ok("/t/t1/graph").await;
+    assert!(board_hi_html.contains("rail-prio is-high"));
+    assert!(board_hi_html.contains(">HIGH</span>"));
 
-    // 6. Read-only mode strips all add/edit dialogs and priority POST forms (with explicit 200 OK)
+    // 6. Read-only mode strips all add/edit dialogs and priority controls (with explicit 200 OK)
     let ro_lib = ro_app.get_ok("/library/hartshorne").await;
     assert!(!ro_lib.contains(r#"id="lib-add-dialog""#));
     assert!(!ro_lib.contains(r#"id="lib-edit-dialog""#));
     assert!(!ro_lib.contains("data-lib-add-open"));
     assert!(!ro_lib.contains("data-lib-edit-open"));
-    let ro_c1 = ro_app.get_ok("/t/t1/c/c1").await;
-    assert!(!ro_c1.contains(r#"/priority""#));
-    assert!(ro_c1.contains("rail-prio is-high"));
+    let ro_c1 = ro_app.get_ok("/t/t1/c/c1/modal").await;
+    assert!(!ro_c1.contains(r#"id="cm-prop-priority""#));
+    let ro_board = ro_app.get_ok("/t/t1/graph").await;
+    assert!(ro_board.contains("rail-prio is-high"));
 
     // 7. Regression checks: thread-preserving Library forms, inherited High priority, and single static export
     crate::workspace::create_thread(
@@ -1632,7 +1624,7 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
         "verify-all must preserve &t=t2: {vall_loc}"
     );
 
-    // Inherited High priority renders HIGH (not LOW) in Workbench left rail
+    // Inherited High priority renders HIGH (not LOW) on Board
     std::fs::write(
         root.join("threads/t2/cards/low-base.md"),
         "+++\ntitle = \"Low Base\"\npriority = \"low\"\n+++\n\n## Statement\n\nBase.\n\n## Proof\n\nTODO.\n",
@@ -1643,9 +1635,9 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
         "+++\ntitle = \"High Top\"\npriority = \"high\"\ndeps = [\"low-base\"]\n+++\n\n## Statement\n\nTop.\n\n## Proof\n\nTODO.\n",
     )
     .unwrap();
-    let t2_wb = app.get_ok("/t/t2/c/low-base").await;
+    let t2_board = app.get_ok("/t/t2/graph").await;
     assert!(
-        t2_wb.contains("Inherited high frontier priority") && !t2_wb.contains(">LOW</span>"),
+        t2_board.contains("Inherited high frontier priority") && !t2_board.contains(">LOW</span>"),
         "inherited-high frontier card must show HIGH rather than contradicting LOW"
     );
 
@@ -1990,8 +1982,8 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
     let app = TestApp::local_edit(root);
 
     // 1. Rendered pages expose global `htmx:responseError` handler and `expected_sha256` on notes & excerpts.
-    let wb_html = app.get_ok("/t/t1/c/c1").await;
-    assert!(wb_html.contains(&format!(
+    let board_html = app.get_ok("/t/t1/graph").await;
+    assert!(board_html.contains(&format!(
         r#"src="{}""#,
         crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
     )));
@@ -2290,10 +2282,10 @@ async fn source_scan_flags_render_and_escape_across_workbench_library_and_notes(
     )
     .unwrap();
 
-    let wb_c1 = app.get_ok("/t/t1/c/c1").await;
+    let wb_c1 = app.get_ok("/t/t1/c/c1/modal").await;
     assert!(wb_c1.contains("source-scan-note"));
     assert!(!wb_c1.contains("<script>alert(1)</script>"));
-    let wb_a1 = app.get_ok("/t/t1/c/a1").await;
+    let wb_a1 = app.get_ok("/t/t1/c/a1/modal").await;
     assert!(wb_a1.contains("source-scan-note"));
 
     let notes_html = app.get_ok("/t/t1/notes?f=paper.tex").await;

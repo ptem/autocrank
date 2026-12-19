@@ -95,12 +95,12 @@ async fn settings_routes_and_right_rail_tabs_work() {
             .and_then(|c| c.live.as_deref()),
         Some("#22d3ee")
     );
-    // Workbench renders custom hex style block safely
+    // Board shell renders custom hex style block safely
     let wb_custom = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/graph")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -236,12 +236,12 @@ async fn settings_routes_and_right_rail_tabs_work() {
     assert_eq!(r_sec.status(), StatusCode::SEE_OTHER);
     assert!(!root.join("drivers.toml").exists());
 
-    // 5. Claim workbench reflects local overrides (balmer + dark + preview) + tabbed right rail + Notation tab
+    // 5. Shell reflects local overrides (balmer + dark + preview) and Card Studio Modal renders conventions
     let r_c1 = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/graph")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -262,15 +262,36 @@ async fn settings_routes_and_right_rail_tabs_work() {
     assert!(c1_html.contains(r#"data-color-scheme="dark""#));
     assert!(c1_html.contains(r#"data-editor-default="preview""#));
     assert!(c1_html.contains(r#"data-preview-width="full""#));
-    assert!(c1_html.contains(r#"data-default-tab="audit""#));
-    assert!(c1_html.contains(r#"data-rr-panel="notation""#));
-    assert!(c1_html.contains("gamma_f"));
 
-    // 6. Definition card defaults right rail straight to Premises tab
+    let r_c1_modal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1/modal")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_c1_modal.status(), StatusCode::OK);
+    let c1_modal_html = String::from_utf8(
+        r_c1_modal
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(c1_modal_html.contains("gamma_f"));
+
+    // 6. Definition card renders in Card Studio Modal without referee controls
     let r_def = app
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/def1")
+                .uri("/t/t1/c/def1/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -288,8 +309,8 @@ async fn settings_routes_and_right_rail_tabs_work() {
             .to_vec(),
     )
     .unwrap();
-    assert!(def_html.contains(r#"data-default-tab="premises""#));
-    assert!(def_html.contains("Definition &middot; no proof required"));
+    assert!(def_html.contains("DEF"));
+    assert!(!def_html.contains("Run referee"));
 }
 #[tokio::test]
 async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
@@ -572,7 +593,7 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
     let r_ro_wb = app_ro
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/graph")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -942,8 +963,8 @@ async fn stats_script_json_escapes_html5_comment_and_workbench_handles_non_ascii
         "expected share/audit JSON script islands on /stats, found {found_json_scripts}"
     );
 
-    // Workbench must render multi-byte UTF-8 hashes cleanly without panicking on byte slice.
-    let wb_html = app.get_ok(&format!("/t/t1/c/{cid}")).await;
+    // Card Studio Modal must render multi-byte UTF-8 hashes cleanly without panicking on byte slice.
+    let wb_html = app.get_ok(&format!("/t/t1/c/{cid}/modal")).await;
     assert!(wb_html.contains("αβγδεζη"));
     assert!(wb_html.contains("λμνξοπρ"));
     assert!(wb_html.contains("φχψωαβγ"));
@@ -1093,8 +1114,8 @@ async fn dual_custom_theme_palettes_and_wcag_warnings_work() {
         Some("#00efff")
     );
 
-    // Workbench emits both light and dark custom theme blocks for `System` mode.
-    let wb = app.get_ok("/t/t1/c/c1").await;
+    // Board shell emits both light and dark custom theme blocks for `System` mode.
+    let wb = app.get_ok("/t/t1/graph").await;
     assert!(wb.contains(r#"data-theme="custom""#));
     assert!(wb.contains(r#"data-color-scheme="system""#));
     assert!(wb.contains("--live: #00efff;"));
@@ -1181,8 +1202,8 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
     assert!(!page_html.contains(r#"data-settings-trigger="1""#));
     assert!(page_html.contains(r#"<main class="settings-main""#));
 
-    // Workbench emits #settings-dialog and data-settings-trigger in LocalEdit
-    let wb_html = app.get_ok("/t/t1/c/c1").await;
+    // Board shell emits #settings-dialog and data-settings-trigger in LocalEdit
+    let wb_html = app.get_ok("/t/t1/graph").await;
     assert!(wb_html.contains(r#"id="settings-dialog""#));
     assert!(wb_html.contains(r#"data-settings-trigger="1""#));
 
@@ -1371,7 +1392,7 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
     let ro = TestApp::read_only(root);
     let r_ro_ov = ro.get("/settings/overlay?t=t1").await;
     assert_eq!(r_ro_ov.status(), StatusCode::NOT_FOUND);
-    let ro_wb = ro.get_ok("/t/t1/c/c1").await;
+    let ro_wb = ro.get_ok("/t/t1/graph").await;
     assert!(!ro_wb.contains(r#"id="settings-dialog""#));
     assert!(!ro_wb.contains("settings.js"));
 }

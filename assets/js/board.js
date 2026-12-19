@@ -78,9 +78,36 @@
         frontierOnly: frontierOnly,
         showSources: showSources,
         showDead: layers ? layers.getShowDead() : false,
-        previewOpen: overlays ? overlays.getPreviewOpen() : false
+        previewOpen: overlays ? overlays.getPreviewOpen() : false,
+        tx: tx,
+        ty: ty,
+        scale: scale
       }));
     } catch (e) {}
+  }
+
+  function openNodeTarget(id, ev) {
+    var info = DATA.nodes && DATA.nodes[id];
+    var isCardNode = !!(info && (info.kind === "card" || info.kind === "dead_end") && info.thread && info.slug);
+    var modified = !!(ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || (typeof ev.button === "number" && ev.button !== 0)));
+    if (isCardNode && !DATA.staticExport && !modified && typeof window.Autocrank.openCardModal === "function") {
+      if (ev) ev.preventDefault();
+      window.Autocrank.openCardModal(info.thread, info.slug);
+      return true;
+    }
+    var el = nodeById[id];
+    var openA = el && el.querySelector("a.cb-open-link");
+    var dest = (openA && openA.getAttribute("href")) || (info && info.href);
+    if (!dest) return false;
+    if (ev && (ev.metaKey || ev.ctrlKey)) {
+      ev.preventDefault();
+      window.open(dest, "_blank", "noopener");
+      return true;
+    }
+    if (ev) ev.preventDefault();
+    if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
+    window.location = dest;
+    return true;
   }
 
   function isSwarmLogVisible() {
@@ -161,24 +188,11 @@
       if (ev.target && ev.target.closest && ev.target.closest("[data-toggle-stack]")) return;
       ev.stopPropagation();
       if (ev.target && ev.target.closest && ev.target.closest("a.cb-open-link")) {
-        if (ev.shiftKey && !ev.metaKey && !ev.ctrlKey) {
-          ev.preventDefault();
-          var openHref = ev.target.closest("a.cb-open-link").getAttribute("href");
-          if (openHref) {
-            if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-            window.location = openHref;
-          }
-        } else if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.button === 0) {
-          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-        }
+        openNodeTarget(id, ev);
         return;
       }
       if (ev.metaKey || ev.ctrlKey) {
-        var metaLink = el.querySelector("a.cb-open-link");
-        if (metaLink && metaLink.getAttribute("href")) {
-          ev.preventDefault();
-          window.open(metaLink.getAttribute("href"), "_blank", "noopener");
-        }
+        openNodeTarget(id, ev);
         return;
       }
       if (ev.altKey) return;
@@ -201,11 +215,7 @@
       if (ev.target && ev.target.closest && ev.target.closest("[data-toggle-stack]")) return;
       if (ev.target && ev.target.closest && ev.target.closest("a.cb-open-link")) return;
       ev.stopPropagation();
-      var a = el.querySelector("a.cb-open-link");
-      if (a && a.getAttribute("href")) {
-        if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-        window.location = a.getAttribute("href");
-      }
+      openNodeTarget(id, ev);
     });
   }
 
@@ -1221,6 +1231,7 @@
       if (refLogTitle) refLogTitle.textContent = "Referee log: " + ((info && info.title) || (info && info.cardKey) || jid);
       if (refLogOpen && info && info.thread && info.slug) {
         refLogOpen.setAttribute("href", "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug));
+        if (!DATA.staticExport) refLogOpen.setAttribute("data-card-modal", info.thread + "/" + info.slug);
       }
       if (!refLogModal.open) {
         refLogModal.showModal();
@@ -2596,6 +2607,63 @@
       });
     });
   }
+  var newCardKind = document.getElementById("cb-new-card-kind");
+  var newCardThread = document.getElementById("cb-new-card-thread");
+  var newCardTitle = document.getElementById("cb-new-card-title");
+  var newCardSubmit = document.getElementById("cb-new-card-submit");
+  var newCardErr = document.getElementById("cb-new-card-err");
+  function submitBoardNewCard() {
+    if (!newCardTitle || !newCardSubmit || newCardSubmit.disabled) return;
+    var title = newCardTitle.value.trim();
+    if (!title) {
+      if (newCardErr) { newCardErr.textContent = "Enter a card title."; newCardErr.hidden = false; }
+      newCardTitle.focus();
+      return;
+    }
+    var targetThread = (newCardThread && newCardThread.value) || DATA.activeThread || "";
+    if (!targetThread) return;
+    newCardSubmit.disabled = true;
+    if (newCardErr) newCardErr.hidden = true;
+    var kindVal = newCardKind ? newCardKind.value : "claim";
+    var url = "/t/" + encodeURIComponent(targetThread) + "/cards/new";
+    window.Autocrank.dom.postForm(url, {
+      csrf: window.Autocrank.dom.csrf(),
+      kind: kindVal,
+      title: title
+    }, { headers: { "Accept": "application/json" } }).then(function (res) {
+      newCardSubmit.disabled = false;
+      if (res.ok && res.data && res.data.ok && res.data.card) {
+        newCardTitle.value = "";
+        setCardsDrawerOpen(false);
+        if (typeof window.Autocrank.ackWorkspaceVersion === "function") window.Autocrank.ackWorkspaceVersion();
+        if (typeof window.Autocrank.openCardModal === "function") {
+          window.Autocrank.openCardModal(res.data.thread || targetThread, res.data.card, { openEdit: true, hostNeedsRefresh: true });
+        }
+      } else if (newCardErr) {
+        newCardErr.textContent = (res.data && res.data.error) || res.error || "Could not create card.";
+        newCardErr.hidden = false;
+      }
+    });
+  }
+  if (newCardSubmit) newCardSubmit.addEventListener("click", submitBoardNewCard);
+  if (newCardTitle) {
+    newCardTitle.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); submitBoardNewCard(); }
+      else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); newCardTitle.blur(); }
+    });
+  }
+
+  ["cb-ref-log-modal", "cb-signoff-modal"].forEach(function (mid) {
+    var md = document.getElementById(mid);
+    if (!md) return;
+    md.addEventListener("click", function (ev) {
+      var trg = ev.target && ev.target.closest && ev.target.closest("[data-card-modal]");
+      if (trg && md.open && ev.button === 0 && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+        md.close();
+      }
+    }, true);
+  });
+
   if (cardsSearchInp) {
     cardsSearchInp.addEventListener("input", renderCardsDrawer);
     cardsSearchInp.addEventListener("keydown", function (ev) {
@@ -2642,14 +2710,7 @@
         overlays.setPreviewOpen(!overlays.getPreviewOpen());
       }
     } else if (ev.key === "Enter" && pinnedId && !(ev.target && /BUTTON|A/.test(ev.target.tagName))) {
-      var pinnedEl = nodeById[pinnedId];
-      var openA = pinnedEl && pinnedEl.querySelector("a.cb-open-link");
-      var dest = (openA && openA.getAttribute("href")) || (DATA.nodes[pinnedId] && DATA.nodes[pinnedId].href);
-      if (dest) {
-        ev.preventDefault();
-        if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-        window.location = dest;
-      }
+      openNodeTarget(pinnedId, ev);
     } else if (ev.key === "Escape") {
       if (cardsDrawer && !cardsDrawer.hidden) {
         setCardsDrawerOpen(false);
@@ -2717,12 +2778,29 @@
   }
 
   var initialSelectTarget = null;
+  var initialCardModalRef = null;
   try {
     var bootParams = new URLSearchParams(window.location.search);
     var rawSelect = bootParams.get("select");
+    var rawCard = bootParams.get("card");
+    var urlChanged = false;
     if (rawSelect) {
       initialSelectTarget = resolveSelectParam(rawSelect);
       bootParams.delete("select");
+      urlChanged = true;
+    }
+    if (rawCard) {
+      var rc = String(rawCard).trim();
+      if (rc) {
+        var sl = rc.indexOf("/");
+        var ct = (sl > 0 && sl < rc.length - 1) ? rc.slice(0, sl) : (DATA.activeThread || "");
+        var cs = (sl > 0 && sl < rc.length - 1) ? rc.slice(sl + 1) : rc;
+        if (ct && cs) initialCardModalRef = { thread: ct, slug: cs, resolved: resolveSelectParam(rc) };
+      }
+      bootParams.delete("card");
+      urlChanged = true;
+    }
+    if (urlChanged) {
       var nextQs = bootParams.toString();
       var cleanUrl = window.location.pathname + (nextQs ? "?" + nextQs : "") + window.location.hash;
       window.history.replaceState(window.history.state, "", cleanUrl);
@@ -2731,6 +2809,7 @@
   } catch (e) {}
 
   var restoredPreviewPref = null;
+  var restoredViewport = null;
   try {
     var rawRestore = sessionStorage.getItem(RESTORE_KEY);
     if (rawRestore) {
@@ -2748,7 +2827,7 @@
       if (st && st.pinnedId && DATA.nodes[st.pinnedId]) {
         pinnedId = st.pinnedId;
         renderHighlight();
-      } else if (st && st.frontierOnly && frontierBtn && !initialSelectTarget) {
+      } else if (st && st.frontierOnly && frontierBtn && !initialSelectTarget && !initialCardModalRef) {
         frontierOnly = true;
         frontierBtn.setAttribute("aria-pressed", "true");
         frontierBtn.classList.add("is-on");
@@ -2757,21 +2836,39 @@
       if (st && typeof st.previewOpen === "boolean") {
         restoredPreviewPref = st.previewOpen;
       }
+      if (st && typeof st.tx === "number" && typeof st.ty === "number" && typeof st.scale === "number" && st.scale > 0) {
+        restoredViewport = { tx: st.tx, ty: st.ty, scale: st.scale };
+      }
     }
   } catch (e) {}
-  var openPreviewOnBoot = (initialSelectTarget && initialSelectTarget.kind === "node" && !DATA.staticExport)
+  var openPreviewOnBoot = !initialCardModalRef && ((initialSelectTarget && initialSelectTarget.kind === "node" && !DATA.staticExport)
     || restoredPreviewPref === true
-    || (restoredPreviewPref === null && DATA.boardPreviewDefaultOpen);
+    || (restoredPreviewPref === null && DATA.boardPreviewDefaultOpen));
   if (overlays && openPreviewOnBoot) {
     overlays.setPreviewOpen(true);
   }
-  fitBoard();
+  if (restoredViewport && !initialSelectTarget && !initialCardModalRef) {
+    tx = restoredViewport.tx;
+    ty = restoredViewport.ty;
+    scale = restoredViewport.scale;
+    applyTransform();
+  } else {
+    fitBoard();
+  }
   if (initialSelectTarget) {
     if (initialSelectTarget.kind === "node") {
       focusNode(initialSelectTarget.id);
     } else if (initialSelectTarget.kind === "archived" && initialSelectTarget.item) {
       cardsHighlightId = initialSelectTarget.item.id;
       setCardsDrawerOpen(true, "archived");
+    }
+  }
+  if (initialCardModalRef && !DATA.staticExport) {
+    if (initialCardModalRef.resolved && initialCardModalRef.resolved.kind === "node") {
+      focusNode(initialCardModalRef.resolved.id);
+    }
+    if (typeof window.Autocrank.openCardModal === "function") {
+      window.Autocrank.openCardModal(initialCardModalRef.thread, initialCardModalRef.slug);
     }
   }
   window.Autocrank.boardSaveRestore = saveRestoreState;

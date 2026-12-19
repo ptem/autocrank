@@ -723,6 +723,7 @@ fn bezier_path(from: &GraphNode, to: &GraphNode, is_cycle: bool) -> String {
 /// Pure Rust, zero external JS layout dependencies; identical layout in live server & static exports.
 /// Canonical list of active blocker messages for a card, shared by Crank Board,
 /// Workbench left rail, and Workbench header so blocker counts never diverge.
+#[cfg(test)]
 pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<String> {
     card_blockers_bounded(st, ev, usize::MAX).0
 }

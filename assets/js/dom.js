@@ -119,7 +119,7 @@
         var data = null;
         try { data = JSON.parse(txt); } catch (_) {}
         var error = resp.ok ? null : extractHttpError(resp.status, data, txt);
-        return { ok: resp.ok, status: resp.status, data: data, text: txt, error: error };
+        return { ok: resp.ok, status: resp.status, data: data, text: txt, error: error, headers: resp.headers };
       });
     });
   }
@@ -270,37 +270,5 @@
     }, { root: obsRoot, rootMargin: rootMargin });
     for (var k = 0; k < pending.length; k++) obs.observe(pending[k]);
     if (scroller) scroller.__acMathObs = obs;
-  };
-
-  window.Autocrank.renderWorkbenchMath = function (centerEl, rightEl, railEl, opts) {
-    var preserve = !!(opts && opts.preserveScroll);
-    if (centerEl) {
-      var cHead = centerEl.querySelector(".center-head");
-      if (cHead) window.Autocrank.renderMath(cHead);
-      var deadStrip = centerEl.querySelector(".dead-revisit-strip");
-      if (deadStrip) window.Autocrank.renderMath(deadStrip);
-      var pvCol = centerEl.querySelector(".ws-preview-col");
-      if (pvCol) {
-        var blocks = pvCol.querySelectorAll(".prose > *, .ws-sec-head, .ws-meta-strip");
-        if (blocks.length > 10) {
-          window.Autocrank.renderMathLazy(pvCol, blocks, { atTop: !preserve, eagerCount: 10, eagerMargin: 450, rootMargin: "400px 0px" });
-        } else {
-          window.Autocrank.renderMath(pvCol);
-        }
-      } else {
-        window.Autocrank.renderMath(centerEl);
-      }
-    }
-    if (rightEl) {
-      var activePanel = rightEl.querySelector(".rr-panel.active") || rightEl;
-      activePanel.dataset.acMathDone = "1";
-      window.Autocrank.renderMath(activePanel);
-    }
-    if (railEl && railEl.querySelectorAll) {
-      railEl.querySelectorAll("a.scard, a.rail-item").forEach(function (el) {
-        var t = el.textContent || "";
-        if (t.indexOf("$") !== -1 || t.indexOf("\\") !== -1) window.Autocrank.renderMath(el);
-      });
-    }
   };
 })();

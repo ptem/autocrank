@@ -380,6 +380,7 @@ pub(crate) fn try_claim_active_job(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn is_job_running(state: &AppState, job_id: &str) -> bool {
     lock_jobs(state)
         .1

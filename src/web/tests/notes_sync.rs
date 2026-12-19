@@ -527,13 +527,17 @@ async fn merge_head_returns_303_on_post_409_on_api_and_jobs_have_unique_ids_caps
             append_job_line(&app.state, &cap_id, format!("line {i}"));
         }
         append_job_line(&app.state, &cap_id, "[done] ok".into());
-        // While running, Workbench renders `data-job-auto-refresh="1"` (even for fast <300ms jobs!).
-        let running_html = app.get_ok(&format!("/t/t1/c/c1?job={cap_id}")).await;
-        assert!(running_html.contains(r#"data-job-auto-refresh="1""#));
+        // While running, Lab manuscript view attaches the SSE job stream URL.
+        let running_html = app
+            .get_ok(&format!("/t/t1/notes?file=paper.tex&job={cap_id}"))
+            .await;
+        assert!(running_html.contains(&format!(
+            r#"data-job-stream-url="/api/jobs/{cap_id}/stream""#
+        )));
         assert!(!running_html.contains("Date.now() - openedAt >= 300"));
+        assert!(is_job_running(&app.state, &cap_id));
     }
-    // After JobFinishGuard drops: buffer is capped, terminal `[done]` is preserved, and revisiting
-    // the finished `?job=` URL renders `data-job-auto-refresh="0"` so it never reload-loops.
+    // After JobFinishGuard drops: buffer is capped, terminal `[done]` is preserved, and job is no longer running.
     {
         let guard = lock_jobs(&app.state);
         let rec = &guard.1[&cap_id];
@@ -541,8 +545,7 @@ async fn merge_head_returns_303_on_post_409_on_api_and_jobs_have_unique_ids_caps
         assert!(rec.lines.len() <= crate::web::state::MAX_JOB_LOG_LINES + 2);
         assert_eq!(rec.lines.last().map(String::as_str), Some("[done] ok"));
     }
-    let done_html = app.get_ok(&format!("/t/t1/c/c1?job={cap_id}")).await;
-    assert!(done_html.contains(r#"data-job-auto-refresh="0""#));
+    assert!(!is_job_running(&app.state, &cap_id));
 
     // 3. Invalid `{thread}` on `/t/{thread}/manuscript/verify` returns `400 Bad Request`.
     let bad_ms = app
@@ -1121,7 +1124,7 @@ async fn lab_script_run_sentinel_dedup_semaphore_and_board_cards_drawer() {
     assert!(board_html.contains("\"isSignoff\""));
     assert!(board_html.contains("\"isExternal\""));
 
-    let card_html = app.get_ok("/t/t1/c/c-active").await;
+    let card_html = app.get_ok("/t/t1/c/c-active/modal").await;
     assert!(card_html.contains(r#"href="/t/t1/graph?select=c-active""#));
 
     // 3. Static export emits relative archivedCards hrefs (no root-absolute `/t/...`)

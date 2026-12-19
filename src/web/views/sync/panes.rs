@@ -19,9 +19,9 @@ pub(super) fn render_changelog_card_entry(entry: &str) -> (String, String) {
         None => (trimmed, ""),
     };
     let left = if let Some(href) = sync_card_href(first) {
+        let first_e = escape_html(first);
         format!(
-            r#"<a href="{href}" class="sync-mono-link">{}</a>"#,
-            escape_html(first)
+            r#"<a href="{href}" data-card-modal="{first_e}" class="sync-mono-link">{first_e}</a>"#
         )
     } else {
         format!("<code>{}</code>", escape_html(first))
@@ -106,9 +106,9 @@ pub(super) fn sync_path_label(path: &str) -> (String, &'static str, Option<&'sta
                 .unwrap_or(parts[3]);
             let tc = format!("{}/{slug}", parts[1]);
             let html = if let Some(href) = sync_card_href(&tc) {
+                let tc_e = escape_html(&tc);
                 format!(
-                    r#"<a href="{href}" class="sync-mono-link">{}</a>"#,
-                    escape_html(&tc)
+                    r#"<a href="{href}" data-card-modal="{tc_e}" class="sync-mono-link">{tc_e}</a>"#
                 )
             } else {
                 format!("<code>{}</code>", escape_html(&tc))

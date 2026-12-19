@@ -207,6 +207,11 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(workbench::save_claim_handler),
         ),
         (
+            "/t/{thread}/c/{claim}/edit",
+            Method::POST,
+            post(workbench::edit_claim_handler),
+        ),
+        (
             "/t/{thread}/c/{claim}/lifecycle",
             Method::POST,
             post(workbench::set_claim_lifecycle_handler),
@@ -578,10 +583,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(threads::thread_inspector_drawer_handler),
         )
         .route(
-            "/t/{thread}/c/{claim}/premise-peek",
-            get(threads::premise_peek_handler),
-        )
-        .route(
             "/signoff-modal",
             get(workbench::workspace_signoff_modal_handler),
         )
@@ -632,6 +633,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/t/{thread}/notes/lab-status",
             get(notes::lab_status_handler),
+        )
+        .route(
+            "/t/{thread}/notes/touchpoints",
+            get(notes::lab_touchpoints_handler),
         )
         .route("/t/{thread}/notes/brief", get(notes::note_brief_handler))
         .route("/t/{thread}/routes", get(routes::routes_handler))

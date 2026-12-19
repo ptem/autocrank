@@ -203,6 +203,10 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/t/{thread}/conventions/delete" | "/t/{thread}/conventions/promote" => {
             (form, format!("csrf={csrf}&key=k"))
         }
+        "/t/{thread}/c/{claim}/edit" => (
+            json,
+            r#"{"expected_sha256":"x","mode":"note_only","notes":"note"}"#.into(),
+        ),
         "/t/{thread}/c/{claim}/lifecycle" => (form, format!("csrf={csrf}&lifecycle=active")),
         "/t/{thread}/c/{claim}/priority" => (form, format!("csrf={csrf}&priority=high")),
         "/t/{thread}/c/{claim}/kind" => (form, format!("csrf={csrf}&kind=claim")),
@@ -433,9 +437,26 @@ async fn cross_page_url_builders_resolve_cleanly_against_router() {
     );
 
     let app = TestApp::local_edit(root);
+    // Legacy card URLs return 307 redirects to Board with ?card= focus
+    for (legacy_uri, expected_loc) in [
+        (urls::card_url("t1", "c1"), "/t/t1/graph?card=c1"),
+        (
+            urls::card_url_with_query("t1", "c1", "msg", "Saved ok"),
+            "/t/t1/graph?card=c1&msg=Saved%20ok",
+        ),
+    ] {
+        let resp = app.get(&legacy_uri).await;
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            resp.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_loc),
+            "unexpected redirect for {legacy_uri}"
+        );
+    }
     for uri in [
-        urls::card_url("t1", "c1"),
-        urls::card_url_with_query("t1", "c1", "msg", "Saved ok"),
+        "/t/t1/c/c1/modal".to_string(),
         urls::thread_board_url("t1"),
         urls::thread_ledger_url("t1", None),
         note_uri,

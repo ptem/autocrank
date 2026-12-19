@@ -32,7 +32,7 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
     ));
     let app = build_router(Arc::clone(&st));
 
-    // 1. Workbench left-rail Frontier filter shows only unblocked frontier leaf with rank #1
+    // 1. Legacy `/t/t1?filter=frontier` returns 307 redirect to `/t/t1/graph`
     let r_fr = app
         .clone()
         .oneshot(
@@ -44,20 +44,13 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
         )
         .await
         .unwrap();
-    assert_eq!(r_fr.status(), StatusCode::OK);
-    let fr_html = String::from_utf8(
-        r_fr.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(fr_html.contains(r#"filter=frontier" class="active""#));
-    assert!(fr_html.contains(r#"<span class="rail-frontier-rank">#1</span>"#));
-    assert!(fr_html.contains("/t/t1/c/leaf?filter=frontier"));
-    assert!(!fr_html.contains("/t/t1/c/downstream?filter=frontier"));
+    assert_eq!(r_fr.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        r_fr.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/t/t1/graph")
+    );
 
     // 2. Active referee status API + Board indicator light + async trigger deduplication
     {
@@ -111,12 +104,12 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
     assert!(board_html.contains(r#""liveRef":true"#));
     assert!(board_html.contains("Click card to inspect"));
 
-    // Opening the Workbench for a card with an active referee auto-attaches the live log stream
+    // Opening Card Studio Modal for a card with an active referee auto-attaches the live log stream
     let r_wb_live = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/leaf")
+                .uri("/t/t1/c/leaf/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -134,7 +127,7 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
             .to_vec(),
     )
     .unwrap();
-    assert!(wb_live_html.contains(r#"id="job-live-log""#));
+    assert!(wb_live_html.contains(r#"id="cm-job-log""#));
     assert!(wb_live_html.contains("/api/jobs/ref-active-1/stream"));
 
     // Duplicate async POST while active returns existing job id without spawning a second run
@@ -824,11 +817,12 @@ async fn dead_end_cards_board_workbench_and_preview_render() {
     assert!(graph_html.contains("dead:t1/dead-global"));
     assert!(!graph_html.contains(r#"data-card-key="t1/dead-branch""#));
 
-    // 2. Workbench rendering of dead-branch shows CX WITNESS (not Stale/FAIL) and omits Statement fidelity check
-    let wb_dead_html = app.get_ok("/t/t1/c/dead-branch").await;
+    // 2. Card Studio Modal rendering of dead-branch shows CX WITNESS (not Stale/FAIL) and omits Statement fidelity check
+    let wb_dead_html = app.get_ok("/t/t1/c/dead-branch/modal").await;
     assert!(wb_dead_html.contains("CX WITNESS"));
     assert!(!wb_dead_html.contains("Statement fidelity check"));
-    assert!(wb_dead_html.contains("Revive as CLAIM"));
+    assert!(wb_dead_html.contains("Branched from"));
+    assert!(wb_dead_html.contains("Targets"));
 
     // 3. Preview drawer for DEAD card shows witness output and target jump chips
     let prev_html = app.get_ok("/t/t1/c/dead-branch/preview-drawer").await;
@@ -1147,28 +1141,26 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(board_js.contains("function syncNodeAriaPressed()"));
     assert!(board_js.contains("function ensureNodeInView(el)"));
 
-    let wb = app.get_ok("/t/t1/c/c1").await;
     let core_js = crate::web::assets::app_js("core.js").unwrap();
-    let wb_js = crate::web::assets::app_js("workbench.js").unwrap();
     let swarm_strip_js = crate::web::assets::app_js("swarm-strip.js").unwrap();
     let nav_js = crate::web::assets::app_js("nav.js").unwrap();
-    assert!(wb.contains("data-foot-left-err=\""));
-    assert!(wb.contains(r#"data-live-rail="1""#));
-    assert!(wb.contains(r#"src="/assets/js/workbench.js?v="#));
-    assert!(wb.contains(r#"src="/assets/js/swarm-strip.js?v="#));
+    let notes_js = crate::web::assets::app_js("notes.js").unwrap();
+    assert!(board.contains("data-foot-left-err=\""));
+    assert!(board.contains(r#"src="/assets/js/swarm-strip.js?v="#));
     assert!(core_js.contains("window.Autocrank.ensureLiveChip = function (sw, stageCode)"));
-    assert!(wb_js.contains("setInterval(tickRailElapsed, 1000)"));
-    assert!(nav_js.contains("applyResponsiveViewMode(true)"));
-    assert!(wb_js.contains("window.Autocrank.jobRedirectTimer"));
+    assert!(core_js.contains("window.Autocrank.jobRedirectTimer"));
+    assert!(core_js.contains("window.Autocrank.jobES = es;"));
+    assert!(
+        notes_js.contains("window.Autocrank.applyResponsiveViewMode = applyResponsiveViewMode;")
+    );
     assert!(nav_js.contains("window.Autocrank.ensureLiveSync"));
     assert!(nav_js.contains("function getJobLogEl()"));
     assert!(nav_js.contains("var lastPathSearch = location.pathname + location.search;"));
     assert!(swarm_strip_js.contains("var swarmPollGen = 0;"));
 
     let notes_job = app.get_ok("/t/t1/notes?file=paper.tex&job=j1").await;
-    assert!(notes_job.contains(r#"src="/assets/js/workbench.js?v="#));
+    assert!(notes_job.contains(r#"src="/assets/js/notes.js?v="#));
     assert!(notes_job.contains(r#"data-job-stream-url="/api/jobs/j1/stream""#));
-    assert!(wb_js.contains("window.Autocrank.jobES = es;"));
 }
 
 #[tokio::test]
@@ -1261,14 +1253,14 @@ async fn multi_thread_project_map_active_threads_lifecycle_and_premise_peek() {
     assert!(insp.contains("USED BY (2)"));
     assert!(insp.contains("Reopen"));
 
-    // 6. Workbench cross-thread premise peek (right rail `<details>` + inline `data-cross-thread="1"` + partial).
-    let wb_html = app.get_ok("/t/app/c/thm1").await;
-    assert!(wb_html.contains(r#"class="premise-peek-details""#));
-    assert!(wb_html.contains(r#"data-cross-thread="1""#));
-    assert!(wb_html.contains(r#"src="/assets/js/premise-peek.js?v="#));
-    let peek_html = app.get_ok("/t/base/c/lem1/premise-peek").await;
-    assert!(peek_html.contains(r#"data-peek-key="base/lem1""#));
-    assert!(peek_html.contains("Settled"));
+    // 6. Cross-thread wikilinks open Card Studio Modal and retired `/premise-peek` returns 404.
+    let modal_html = app.get_ok("/t/app/c/thm1/modal").await;
+    assert!(modal_html.contains(r#"data-card-modal="base/lem1""#));
+    assert!(modal_html.contains(r#"data-cross-thread="1""#));
+    assert_eq!(
+        app.get_status("/t/base/c/lem1/premise-peek").await,
+        StatusCode::NOT_FOUND
+    );
 
     // 7. Reopen `base` via web POST endpoint.
     let r_reopen = app

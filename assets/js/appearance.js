@@ -129,7 +129,6 @@
         if (
           ws
           && !ws.hasAttribute("data-readonly")
-          && !ws.hasAttribute("data-keep-editor")
           && curMode !== "diff"
           && curMode !== "lean"
           && typeof window.Autocrank.applyResponsiveViewMode === "function"

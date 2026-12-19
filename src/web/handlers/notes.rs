@@ -775,6 +775,37 @@ pub async fn lab_status_handler(
     Ok((hdrs, raw).into_response())
 }
 
+pub async fn lab_touchpoints_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    Query(q): Query<LabStatusQuery>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
+    }
+    let cw = crate::web::http::load_ws_cached_api(&state)?;
+    let td = require_thread(&cw.ws, &thread)?;
+    let file_name = q
+        .file
+        .as_deref()
+        .and_then(|f| sanitize_flat_note_name(f).ok())
+        .unwrap_or_else(|| "scratch.md".to_string());
+    let note_raw = td
+        .notes
+        .iter()
+        .find(|n| n.slug == file_name)
+        .map(|n| n.raw_text.as_str())
+        .unwrap_or("");
+    let (html, count) =
+        views::render_lab_touchpoints_fragment(&cw.ws, td, &cw.eval(), note_raw, true);
+    Ok(axum::Json(serde_json::json!({
+        "ok": true,
+        "count": count,
+        "html": html,
+    }))
+    .into_response())
+}
+
 fn collect_figure_mtimes(fig_dir: &Path) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     collect_figure_mtimes_rec(fig_dir, fig_dir, &mut out);

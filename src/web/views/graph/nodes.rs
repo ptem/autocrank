@@ -251,109 +251,18 @@ pub(super) fn render_board_nodes_and_meta<'a>(
                 fr_tone = escape_html(&n.foot_right_tone),
             ));
         } else {
-            let is_ref_running = active_refs.is_some_and(|m| m.contains_key(&card_key));
-            let live_det = active_details.and_then(|m| m.get(&card_key));
-            let st_tone = n.status_tone.as_str();
-            let active_tone = if is_ref_running { "live" } else { st_tone };
-            let mut ncls = format!("cb-node cb-card st-{active_tone}");
-            if n.is_external {
-                ncls.push_str(" is-external");
-            }
-            if n.frontier_rank.is_some() {
-                ncls.push_str(" is-frontier");
-            }
-            if n.signoff_rank.is_some() {
-                ncls.push_str(" is-signoff");
-            }
-            if n.statement_lock_broken {
-                ncls.push_str(" is-lock-broken");
-            }
-            if is_ref_running {
-                ncls.push_str(" is-ref-running");
-            }
-            let card_key_esc = escape_html(&card_key);
-            let kind_lbl = n.card_kind.map(card_kind_code).unwrap_or("CLAIM");
-            let thread_prefix = if n.is_external {
-                format!(
-                    r#"<span class="mono slot-sub truncate" style="flex:0 1 auto;min-width:0">{}/</span>"#,
-                    escape_html(&n.thread)
-                )
-            } else {
-                String::new()
-            };
-            let frontier_pill = n
-                .frontier_rank
-                .map(|r| format!(r#"<span class="c-rank">#{r}</span>"#))
-                .unwrap_or_default();
-            let prio_pill = if n.card_kind == Some(CardKind::Claim) {
-                let eff_display = if n.raw_priority == CardPriority::High
-                    || (n.effective_priority == CardPriority::High && n.needs_proof_work)
-                {
-                    CardPriority::High
-                } else if n.effective_priority == CardPriority::Low {
-                    CardPriority::Low
-                } else {
-                    CardPriority::Normal
-                };
-                render_priority_badge(n.raw_priority, eff_display, "Low frontier priority")
-            } else {
-                String::new()
-            };
-            let lock_icon = if n.statement_lock_broken {
-                r#"<span class="c-lock is-err" title="Statement lock broken">&#x1F513;</span>"#
-            } else if n.statement_locked {
-                r#"<span class="c-lock" title="Statement locked">&#x1F512;</span>"#
-            } else if n.is_external && n.thread_settled {
-                r#"<span class="c-lock" title="Settled foundation thread">&#x1F512;</span>"#
-            } else {
-                ""
-            };
-            let static_chip_html = render_status_chip(st_tone, &n.quiet_code, n.human_verified);
-            let (chip_html, static_chip_attr) = if is_ref_running {
-                let stage = live_det.map_or("REF", |d| d.stage_code.as_str());
-                (
-                    render_live_chip(stage),
-                    format!(r#" data-static-chip="{}""#, escape_html(&static_chip_html)),
-                )
-            } else {
-                (static_chip_html, String::new())
-            };
-            let (fl_text, fl_title, fl_cls, fr_text, fr_tone) = if is_ref_running {
-                let raw_m = live_det.map_or("referee", |d| d.model_raw.as_str());
-                let lbl = crate::settings::format_model_label(raw_m, show_full_slugs);
-                (lbl, raw_m.to_string(), "t-sub", "0s".to_string(), "t-live")
-            } else {
-                (
-                    n.foot_left.clone(),
-                    n.foot_left.clone(),
-                    if n.foot_left_err { "t-err" } else { "t-sub" },
-                    n.foot_right.clone(),
-                    n.foot_right_tone.as_str(),
-                )
-            };
-
-            nodes_html.push_str(&format!(
-                r#"<div class="{ncls}" role="group" data-id="{id_esc}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}"{static_chip_attr} data-foot-left="{s_fl}" data-foot-left-err="{s_fl_err}" data-foot-right="{s_fr}" data-foot-right-tone="{s_fr_tone}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
-  <div class="top-sweep" aria-hidden="true"></div>
-  <div class="slot-top">
-    <span class="slot-top-left">{thread_prefix}<span class="c-kind">{kind_lbl}</span>{frontier_pill}{prio_pill}{lock_icon}</span>
-    <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}" draggable="false" title="Open in Workbench" aria-label="Open card">&#8599;</a></span>
-  </div>
-  <button type="button" class="cb-card-title slot-title-2" aria-pressed="false">{title_esc}</button>
-  <div class="slot-foot">
-    <span class="slot-foot-left mono {fl_cls}" title="{fl_title_esc}">{fl_esc}</span>
-    <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
-  </div>
-</div>"#,
-                w = n.w,
-                h = n.h,
-                s_fl = escape_html(&n.foot_left),
-                s_fl_err = if n.foot_left_err { "1" } else { "0" },
-                s_fr = escape_html(&n.foot_right),
-                s_fr_tone = escape_html(&n.foot_right_tone),
-                fl_title_esc = escape_html(&fl_title),
-                fl_esc = escape_html(&fl_text),
-                fr_esc = escape_html(&fr_text),
+            nodes_html.push_str(&render_card_node_html(
+                n,
+                &card_key,
+                &id_esc,
+                &href_esc,
+                &title_esc,
+                nx,
+                ny,
+                mode,
+                active_refs,
+                active_details,
+                show_full_slugs,
             ));
         }
     }
@@ -364,6 +273,133 @@ pub(super) fn render_board_nodes_and_meta<'a>(
         frontier_claims,
         non_frontier_claims,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-card board node HTML renderer"
+)]
+fn render_card_node_html(
+    n: &crate::graph::GraphNode,
+    card_key: &str,
+    id_esc: &str,
+    href_esc: &str,
+    title_esc: &str,
+    nx: f64,
+    ny: f64,
+    mode: AccessMode,
+    active_refs: Option<&BTreeMap<String, String>>,
+    active_details: Option<&BTreeMap<String, crate::web::types::ActiveJobInfo>>,
+    show_full_slugs: bool,
+) -> String {
+    let is_ref_running = active_refs.is_some_and(|m| m.contains_key(card_key));
+    let live_det = active_details.and_then(|m| m.get(card_key));
+    let st_tone = n.status_tone.as_str();
+    let active_tone = if is_ref_running { "live" } else { st_tone };
+    let mut ncls = format!("cb-node cb-card st-{active_tone}");
+    if n.is_external {
+        ncls.push_str(" is-external");
+    }
+    if n.frontier_rank.is_some() {
+        ncls.push_str(" is-frontier");
+    }
+    if n.signoff_rank.is_some() {
+        ncls.push_str(" is-signoff");
+    }
+    if n.statement_lock_broken {
+        ncls.push_str(" is-lock-broken");
+    }
+    if is_ref_running {
+        ncls.push_str(" is-ref-running");
+    }
+    let card_key_esc = escape_html(card_key);
+    let kind_lbl = n.card_kind.map(card_kind_code).unwrap_or("CLAIM");
+    let thread_prefix = if n.is_external {
+        format!(
+            r#"<span class="mono slot-sub truncate" style="flex:0 1 auto;min-width:0">{}/</span>"#,
+            escape_html(&n.thread)
+        )
+    } else {
+        String::new()
+    };
+    let frontier_pill = n
+        .frontier_rank
+        .map(|r| format!(r#"<span class="c-rank">#{r}</span>"#))
+        .unwrap_or_default();
+    let prio_pill = if n.card_kind == Some(CardKind::Claim) {
+        let eff_display = if n.raw_priority == CardPriority::High
+            || (n.effective_priority == CardPriority::High && n.needs_proof_work)
+        {
+            CardPriority::High
+        } else if n.effective_priority == CardPriority::Low {
+            CardPriority::Low
+        } else {
+            CardPriority::Normal
+        };
+        render_priority_badge(n.raw_priority, eff_display, "Low frontier priority")
+    } else {
+        String::new()
+    };
+    let lock_icon = if n.statement_lock_broken {
+        r#"<span class="c-lock is-err" title="Statement lock broken">&#x1F513;</span>"#
+    } else if n.statement_locked {
+        r#"<span class="c-lock" title="Statement locked">&#x1F512;</span>"#
+    } else if n.is_external && n.thread_settled {
+        r#"<span class="c-lock" title="Settled foundation thread">&#x1F512;</span>"#
+    } else {
+        ""
+    };
+    let static_chip_html = render_status_chip(st_tone, &n.quiet_code, n.human_verified);
+    let (chip_html, static_chip_attr) = if is_ref_running {
+        let stage = live_det.map_or("REF", |d| d.stage_code.as_str());
+        (
+            render_live_chip(stage),
+            format!(r#" data-static-chip="{}""#, escape_html(&static_chip_html)),
+        )
+    } else {
+        (static_chip_html, String::new())
+    };
+    let (fl_text, fl_title, fl_cls, fr_text, fr_tone) = if is_ref_running {
+        let raw_m = live_det.map_or("referee", |d| d.model_raw.as_str());
+        let lbl = crate::settings::format_model_label(raw_m, show_full_slugs);
+        (lbl, raw_m.to_string(), "t-sub", "0s".to_string(), "t-live")
+    } else {
+        (
+            n.foot_left.clone(),
+            n.foot_left.clone(),
+            if n.foot_left_err { "t-err" } else { "t-sub" },
+            n.foot_right.clone(),
+            n.foot_right_tone.as_str(),
+        )
+    };
+    let open_modal_attr = if mode.is_static_export() {
+        String::new()
+    } else {
+        format!(r#" data-card-modal="{card_key_esc}""#)
+    };
+    format!(
+        r#"<div class="{ncls}" role="group" data-id="{id_esc}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}"{static_chip_attr} data-foot-left="{s_fl}" data-foot-left-err="{s_fl_err}" data-foot-right="{s_fr}" data-foot-right-tone="{s_fr_tone}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
+  <div class="top-sweep" aria-hidden="true"></div>
+  <div class="slot-top">
+    <span class="slot-top-left">{thread_prefix}<span class="c-kind">{kind_lbl}</span>{frontier_pill}{prio_pill}{lock_icon}</span>
+    <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}"{open_modal_attr} draggable="false" title="Open card" aria-label="Open card">&#8599;</a></span>
+  </div>
+  <button type="button" class="cb-card-title slot-title-2" aria-pressed="false">{title_esc}</button>
+  <div class="slot-foot">
+    <span class="slot-foot-left mono {fl_cls}" title="{fl_title_esc}">{fl_esc}</span>
+    <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
+  </div>
+</div>"#,
+        w = n.w,
+        h = n.h,
+        s_fl = escape_html(&n.foot_left),
+        s_fl_err = if n.foot_left_err { "1" } else { "0" },
+        s_fr = escape_html(&n.foot_right),
+        s_fr_tone = escape_html(&n.foot_right_tone),
+        fl_title_esc = escape_html(&fl_title),
+        fl_esc = escape_html(&fl_text),
+        fr_esc = escape_html(&fr_text),
+    )
 }
 
 pub(super) fn collect_board_archived_cards(

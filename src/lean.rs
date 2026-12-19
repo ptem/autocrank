@@ -1733,17 +1733,6 @@ fn collect_card_lean_advisories_cached(
     out
 }
 
-/// Collect non-blocking Lean dependency & ownership advisories for a single card, reusing `cache`.
-pub fn collect_card_lean_advisories_with_cache(
-    ws: &Workspace,
-    index: &LeanDeclIndex,
-    thread_slug: &str,
-    card_id: &str,
-    cache: &mut LeanAdvisoryCache,
-) -> Vec<LeanAdvisory> {
-    collect_card_lean_advisories_cached(ws, index, thread_slug, card_id, cache)
-}
-
 /// Collect all non-blocking Lean advisories across the workspace (deterministic card order).
 pub fn collect_workspace_lean_advisories(ws: &Workspace) -> Vec<LeanAdvisory> {
     let mut cache = LeanAdvisoryCache::default();

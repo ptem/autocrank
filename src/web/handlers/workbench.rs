@@ -1,34 +1,30 @@
-use crate::frontier::compute_next_frontier;
 use crate::markdown::escape_html;
-use crate::merkle::sha256_bytes;
 use crate::model::*;
 use crate::referee::{
     FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt, is_read_only_safe_git_ref,
 };
 use crate::web::http::{
-    FlashQuery, append_wb_view_from_referer, form_error_response, html_partial_vary,
-    is_partial_request, json_partial_vary, load_ws, load_ws_api, load_ws_cached,
-    load_ws_cached_api, merge_conflict_api_response, require_default_thread_or_redirect,
-    require_thread, save_err_response, save_ok_response, verify_mutation, wb_redirect,
+    FlashQuery, card_action_err, card_action_ok, form_error_response, json_error, load_ws,
+    load_ws_api, load_ws_cached, load_ws_cached_api, merge_conflict_api_response,
+    require_default_thread_or_redirect, require_thread, save_err_response, save_ok_response,
+    verify_mutation, verify_mutation_json, wants_async_or_json,
 };
-use crate::web::state::{
-    AppState, is_job_cancellable, is_job_running, snapshot_active_referee_details,
-};
+use crate::web::state::{AppState, snapshot_active_referee_details};
 use crate::web::types::percent_encode_query;
 use crate::web::{urls, views};
 use crate::workspace::{
-    CardLinkField, DeadEndCardSpec, Workspace, create_card_with_seed, create_dead_end_card,
-    is_valid_slug, lock_card_statement, set_card_kind, set_claim_lifecycle, set_claim_priority,
-    split_frontmatter, update_claim_link,
+    CardEditError, CardEditMode, CardLinkField, DeadEndCardSpec, StructuredCardEdit, Workspace,
+    create_card_with_seed, create_dead_end_card, edit_card_structured, is_valid_slug,
+    lock_card_statement, set_card_kind, set_claim_lifecycle, set_claim_priority, update_claim_link,
 };
 use axum::{
     Form,
     extract::{Path as AxPath, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
-use std::{fs, sync::Arc};
+use std::sync::Arc;
 
 pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
@@ -55,74 +51,41 @@ pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Respon
 
 #[derive(Deserialize, Default)]
 pub struct QueueQuery {
-    filter: Option<String>,
-    inactive: Option<String>,
     msg: Option<String>,
     err: Option<String>,
+}
+
+fn append_flash_query(base: &str, msg: Option<&str>, err: Option<&str>) -> String {
+    let mut extra = Vec::new();
+    if let Some(m) = msg.filter(|s| !s.is_empty()) {
+        extra.push(format!("msg={}", percent_encode_query(m)));
+    }
+    if let Some(e) = err.filter(|s| !s.is_empty()) {
+        extra.push(format!("err={}", percent_encode_query(e)));
+    }
+    if extra.is_empty() {
+        return base.to_string();
+    }
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}{}", extra.join("&"))
 }
 
 pub async fn thread_workbench_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
     Query(q): Query<QueueQuery>,
-    headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
-    let ws = &cw.ws;
-    let td = require_thread(ws, &thread)?;
-    let ws_eval = cw.eval();
-    let drivers = cw.drivers();
-    let filter = q.filter.as_deref().unwrap_or("all");
-    let frontier_first = if filter == "frontier" {
-        compute_next_frontier(ws, &ws_eval, Some(&thread))
-            .into_iter()
-            .next()
-            .map(|item| item.card)
-    } else {
-        None
-    };
-    let first_claim = frontier_first.as_deref().or_else(|| td.default_card_id());
-    let auto_fid = first_claim
-        .filter(|id| td.claims.contains_key(*id))
-        .map(|cid| cw.fidelity_auto_label(&thread, cid));
-
-    if is_partial_request(&headers)
-        && let Some(cid) = first_claim.filter(|id| td.claims.contains_key(*id))
-    {
-        let panes = views::render_claim_panes_req(views::ClaimPaneRenderReq {
-            ws,
-            td,
-            ws_eval: &ws_eval,
-            drivers: &drivers,
-            cid_raw: cid,
-            flash: None,
-            err_flash: None,
-            active_job: None,
-            mode: state.mode,
-            csrf_token: &state.csrf_token,
-            auto_fidelity_label: auto_fid,
-            render_cache: None,
-        });
-        return Ok(json_partial_vary(panes));
+    if !is_valid_slug(&thread) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-
-    let chrome = state.page_chrome().await;
-    let html = views::render_claim_workbench_req(views::ClaimWorkbenchRenderReq {
-        ws,
-        td,
-        ws_eval: &ws_eval,
-        drivers: &drivers,
-        claim_id: first_claim,
-        filter,
-        show_inactive: q.inactive.is_some(),
-        flash: q.msg.as_deref(),
-        err_flash: q.err.as_deref(),
-        active_job: None,
-        chrome,
-        auto_fidelity_label: auto_fid,
-        render_cache: None,
-    });
-    Ok(html_partial_vary(html))
+    let cw = load_ws_cached(&state)?;
+    let _td = require_thread(&cw.ws, &thread)?;
+    let dest = append_flash_query(
+        &format!("/t/{thread}/graph"),
+        q.msg.as_deref(),
+        q.err.as_deref(),
+    );
+    Ok(Redirect::temporary(&dest).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -296,75 +259,21 @@ pub async fn workbench_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, claim)): AxPath<(String, String)>,
     Query(q): Query<FlashQuery>,
-    headers: HeaderMap,
 ) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
+    }
     let cw = load_ws_cached(&state)?;
-    let ws = &cw.ws;
-    let td = require_thread(ws, &thread)?;
+    let td = require_thread(&cw.ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             return Err(Redirect::to("/sync").into_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let ws_eval = cw.eval();
-    let drivers = cw.drivers();
-    let auto_fid = Some(cw.fidelity_auto_label(&thread, &claim));
-    let active_job_id = if state.mode.is_read_only() {
-        None
-    } else {
-        q.job.clone().or_else(|| {
-            let key = format!("{thread}/{claim}");
-            let fid_key = format!("fidelity:{thread}/{claim}");
-            let active = state
-                .active_referees
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            active
-                .get(&key)
-                .or_else(|| active.get(&fid_key))
-                .map(|j| j.job_id.clone())
-        })
-    };
-    if is_partial_request(&headers) && active_job_id.is_none() {
-        let panes = views::render_claim_panes_req(views::ClaimPaneRenderReq {
-            ws,
-            td,
-            ws_eval: &ws_eval,
-            drivers: &drivers,
-            cid_raw: &claim,
-            flash: q.msg.as_deref(),
-            err_flash: q.err.as_deref(),
-            active_job: None,
-            mode: state.mode,
-            csrf_token: &state.csrf_token,
-            auto_fidelity_label: auto_fid,
-            render_cache: None,
-        });
-        return Ok(json_partial_vary(panes));
-    }
-    let active_job = active_job_id.as_deref().map(|jid| views::ActiveJobView {
-        id: jid,
-        auto_refresh: is_job_running(&state, jid),
-        cancellable: is_job_cancellable(&state, jid),
-    });
-    let chrome = state.page_chrome().await;
-    let html = views::render_claim_workbench_req(views::ClaimWorkbenchRenderReq {
-        ws,
-        td,
-        ws_eval: &ws_eval,
-        drivers: &drivers,
-        claim_id: Some(&claim),
-        filter: q.filter.as_deref().unwrap_or("all"),
-        show_inactive: q.inactive.is_some(),
-        flash: q.msg.as_deref(),
-        err_flash: q.err.as_deref(),
-        active_job,
-        chrome,
-        auto_fidelity_label: auto_fid,
-        render_cache: None,
-    });
-    Ok(html_partial_vary(html))
+    let base = format!("/t/{thread}/graph?card={}", percent_encode_query(&claim));
+    let dest = append_flash_query(&base, q.msg.as_deref(), q.err.as_deref());
+    Ok(Redirect::temporary(&dest).into_response())
 }
 
 fn render_card_prompt(
@@ -655,15 +564,21 @@ pub async fn lock_statement_handler(
     })?;
     match res {
         Ok(opt) => {
-            let msg = if opt.is_some() {
+            let locked = opt.is_some();
+            let msg = if locked {
                 "Statement locked"
             } else {
                 "Statement unlocked"
             };
             let url = urls::card_url_with_query(&thread, &claim, "msg", msg);
-            Ok(wb_redirect(&state, &headers, &url))
+            Ok(card_action_ok(
+                &state,
+                &headers,
+                &url,
+                serde_json::json!({ "ok": true, "locked": locked, "message": msg }),
+            ))
         }
-        Err(e) => Err(form_error_response(
+        Err(e) => Err(card_action_err(
             &headers,
             &urls::card_url(&thread, &claim),
             StatusCode::BAD_REQUEST,
@@ -692,7 +607,7 @@ pub async fn set_claim_lifecycle_handler(
     }
     let card_url = format!("/t/{thread}/c/{claim}");
     let Some(lc) = Lifecycle::parse(&form.lifecycle) else {
-        return form_error_response(
+        return card_action_err(
             &headers,
             &card_url,
             StatusCode::BAD_REQUEST,
@@ -706,13 +621,14 @@ pub async fn set_claim_lifecycle_handler(
             } else {
                 "&inactive=1"
             };
-            wb_redirect(
+            card_action_ok(
                 &state,
                 &headers,
                 &format!("/t/{thread}/c/{claim}?msg=Lifecycle%20updated{extra}"),
+                serde_json::json!({ "ok": true, "lifecycle": lc, "message": "Lifecycle updated" }),
             )
         }
-        Err(e) => form_error_response(&headers, &card_url, StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -734,27 +650,33 @@ pub async fn set_priority_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
+    let card_url = format!("/t/{thread}/c/{claim}");
     let Some(prio) = CardPriority::parse(&form.priority) else {
-        let err_enc = percent_encode_query(&format!("Invalid priority `{}`", form.priority.trim()));
-        return wb_redirect(
-            &state,
-            &headers,
-            &format!("/t/{thread}/c/{claim}?err={err_enc}"),
-        );
+        let msg = format!("Invalid priority `{}`", form.priority.trim());
+        if wants_async_or_json(&headers) {
+            return card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, msg);
+        }
+        let err_enc = percent_encode_query(&msg);
+        return Redirect::to(&format!("{card_url}?err={err_enc}")).into_response();
     };
     match set_claim_priority(&state.root, &thread, &claim, prio) {
-        Ok(()) => wb_redirect(
+        Ok(()) => card_action_ok(
             &state,
             &headers,
-            &format!("/t/{thread}/c/{claim}?msg=Priority%20updated"),
+            &format!("{card_url}?msg=Priority%20updated"),
+            serde_json::json!({ "ok": true, "priority": prio.label(), "message": "Priority updated" }),
         ),
         Err(e) => {
+            if wants_async_or_json(&headers) {
+                return card_action_err(
+                    &headers,
+                    &card_url,
+                    StatusCode::BAD_REQUEST,
+                    e.to_string(),
+                );
+            }
             let err_enc = percent_encode_query(&e.to_string());
-            wb_redirect(
-                &state,
-                &headers,
-                &format!("/t/{thread}/c/{claim}?err={err_enc}"),
-            )
+            Redirect::to(&format!("{card_url}?err={err_enc}")).into_response()
         }
     }
 }
@@ -779,13 +701,14 @@ pub async fn set_card_kind_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
+    let card_url = format!("/t/{thread}/c/{claim}");
     let Some(new_kind) = CardKind::parse(&form.kind) else {
-        let err_enc = percent_encode_query(&format!("Invalid card kind `{}`", form.kind.trim()));
-        return wb_redirect(
-            &state,
-            &headers,
-            &format!("/t/{thread}/c/{claim}?err={err_enc}"),
-        );
+        let msg = format!("Invalid card kind `{}`", form.kind.trim());
+        if wants_async_or_json(&headers) {
+            return card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, msg);
+        }
+        let err_enc = percent_encode_query(&msg);
+        return Redirect::to(&format!("{card_url}?err={err_enc}")).into_response();
     };
     let force = form
         .force
@@ -812,19 +735,24 @@ pub async fn set_card_kind_handler(
                 }
             }
             let msg_enc = percent_encode_query(&msg);
-            wb_redirect(
+            card_action_ok(
                 &state,
                 &headers,
-                &format!("/t/{thread}/c/{claim}?msg={msg_enc}"),
+                &format!("{card_url}?msg={msg_enc}"),
+                serde_json::json!({ "ok": true, "kind": out.new_kind.label(), "changed": out.changed, "message": msg }),
             )
         }
         Err(e) => {
+            if wants_async_or_json(&headers) {
+                return card_action_err(
+                    &headers,
+                    &card_url,
+                    StatusCode::BAD_REQUEST,
+                    e.to_string(),
+                );
+            }
             let err_enc = percent_encode_query(&e.to_string());
-            wb_redirect(
-                &state,
-                &headers,
-                &format!("/t/{thread}/c/{claim}?err={err_enc}"),
-            )
+            Redirect::to(&format!("{card_url}?err={err_enc}")).into_response()
         }
     }
 }
@@ -882,8 +810,21 @@ pub async fn new_claim_handler(
         seed,
         src_note,
     ) {
-        Ok((slug, _)) => wb_redirect(&state, &headers, &format!("/t/{thread}/c/{slug}")),
+        Ok((slug, _)) => card_action_ok(
+            &state,
+            &headers,
+            &format!("/t/{thread}/c/{slug}"),
+            serde_json::json!({ "ok": true, "thread": thread, "card": slug, "kind": kind.label() }),
+        ),
         Err(e) => {
+            if wants_async_or_json(&headers) {
+                return card_action_err(
+                    &headers,
+                    &thread_url,
+                    StatusCode::BAD_REQUEST,
+                    e.to_string(),
+                );
+            }
             if let Some(sn) = src_note {
                 let err_clipped: String = e.to_string().chars().take(280).collect();
                 let err_enc = percent_encode_query(&err_clipped);
@@ -988,12 +929,13 @@ pub async fn new_dead_end_handler(
             notes: None,
         },
     ) {
-        Ok((slug, _)) => wb_redirect(
+        Ok((slug, _)) => card_action_ok(
             &state,
             &headers,
             &format!("/t/{thread}/c/{slug}?msg=Dead%20end%20logged"),
+            serde_json::json!({ "ok": true, "thread": thread, "card": slug, "kind": "dead_end", "message": "Dead end logged" }),
         ),
-        Err(e) => form_error_response(&headers, &back_url, StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => card_action_err(&headers, &back_url, StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1002,6 +944,85 @@ pub struct SaveClaimForm {
     csrf: String,
     expected_sha256: String,
     raw_text: String,
+}
+
+fn card_edit_error_response(headers: &HeaderMap, err: CardEditError) -> Response {
+    match err {
+        CardEditError::Conflict { disk_raw } => {
+            let msg = "File changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.";
+            if wants_async_or_json(headers) {
+                (
+                    StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({
+                        "ok": false,
+                        "conflict": true,
+                        "disk_raw": disk_raw,
+                        "error": msg,
+                    })),
+                )
+                    .into_response()
+            } else {
+                (StatusCode::CONFLICT, msg).into_response()
+            }
+        }
+        CardEditError::StatementLocked(msg) => {
+            if wants_async_or_json(headers) {
+                (
+                    StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({
+                        "ok": false,
+                        "statement_locked": true,
+                        "error": msg,
+                    })),
+                )
+                    .into_response()
+            } else {
+                (StatusCode::CONFLICT, msg).into_response()
+            }
+        }
+        CardEditError::BadInput(msg) => save_err_response(headers, StatusCode::BAD_REQUEST, msg),
+        CardEditError::NotFound(msg) => save_err_response(headers, StatusCode::NOT_FOUND, msg),
+        CardEditError::Io(msg) => {
+            save_err_response(headers, StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
+    }
+}
+
+pub async fn edit_claim_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    axum::Json(payload): axum::Json<StructuredCardEdit>,
+) -> Response {
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
+    }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid thread or claim slug");
+    }
+    let _guard = state.evidence_lock.lock().await;
+    let root = state.root.clone();
+    let t_bg = thread.clone();
+    let c_bg = claim.clone();
+    let res =
+        tokio::task::spawn_blocking(move || edit_card_structured(&root, &t_bg, &c_bg, &payload))
+            .await;
+    let mut json_hdrs = headers.clone();
+    json_hdrs.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    match res {
+        Ok(Ok(out)) => axum::Json(serde_json::json!({
+            "ok": true,
+            "raw_sha256": out.raw_sha256,
+            "hash_changed": out.hash_changed,
+            "statement_changed": out.statement_changed,
+        }))
+        .into_response(),
+        Ok(Err(err)) => card_edit_error_response(&json_hdrs, err),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
+    }
 }
 
 pub async fn save_claim_handler(
@@ -1020,51 +1041,39 @@ pub async fn save_claim_handler(
             "Invalid thread or claim slug",
         );
     }
-    // Validate frontmatter BEFORE writing to disk!
-    if let Err(e) = split_frontmatter(&form.raw_text) {
-        return save_err_response(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            format!("Refusing to save invalid claim frontmatter: {e}"),
-        );
-    }
-    let path = state
-        .root
-        .join("threads")
-        .join(&thread)
-        .join("cards")
-        .join(format!("{claim}.md"));
-    if !path.is_file() {
-        return save_err_response(
-            &headers,
-            StatusCode::NOT_FOUND,
-            "Claim file not found (it may have been deleted or renamed).",
-        );
-    }
-    let existing = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-    };
-    let cur_sha = sha256_bytes(&existing);
-    if cur_sha != form.expected_sha256 {
-        return save_err_response(
-            &headers,
-            StatusCode::CONFLICT,
-            "File changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.",
-        );
-    }
     let normalized = form.raw_text.replace("\r\n", "\n");
-    if let Err(e) = crate::workspace::atomic_write_bytes(&path, normalized.as_bytes()) {
-        return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let edit = StructuredCardEdit {
+        expected_sha256: form.expected_sha256,
+        mode: CardEditMode::Raw,
+        title: None,
+        statement: None,
+        proof: None,
+        notes: None,
+        revisit_when: None,
+        deps: None,
+        targets: None,
+        sources: None,
+        conventions: None,
+        raw_text: Some(normalized),
+    };
+    let _guard = state.evidence_lock.lock().await;
+    let root = state.root.clone();
+    let t_bg = thread.clone();
+    let c_bg = claim.clone();
+    match tokio::task::spawn_blocking(move || edit_card_structured(&root, &t_bg, &c_bg, &edit))
+        .await
+    {
+        Ok(Ok(_)) => {
+            let dest = format!("/t/{thread}/c/{claim}?msg=Saved");
+            save_ok_response(&headers, &dest)
+        }
+        Ok(Err(err)) => card_edit_error_response(&headers, err),
+        Err(e) => save_err_response(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
     }
-    let dest = append_wb_view_from_referer(
-        &format!("/t/{thread}/c/{claim}?msg=Saved"),
-        &state.allowed_hosts,
-        &headers,
-    );
-    save_ok_response(&headers, &dest)
 }
 
 #[derive(Deserialize)]
@@ -1109,8 +1118,13 @@ pub async fn update_claim_links_handler(
     };
     let add = form.op != "remove";
     match update_claim_link(&state.root, &thread, &claim, field, value, add) {
-        Ok(_) => wb_redirect(&state, &headers, &format!("/t/{thread}/c/{claim}")),
-        Err(e) => form_error_response(
+        Ok(_) => card_action_ok(
+            &state,
+            &headers,
+            &format!("/t/{thread}/c/{claim}"),
+            serde_json::json!({ "ok": true, "field": field.as_str(), "value": value, "added": add }),
+        ),
+        Err(e) => card_action_err(
             &headers,
             &format!("/t/{thread}/c/{claim}"),
             StatusCode::BAD_REQUEST,

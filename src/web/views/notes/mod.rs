@@ -16,6 +16,7 @@ use crate::web::types::{LabStagedBanner, json_for_script, percent_encode_query};
 use crate::web::urls;
 use crate::workspace::{ThreadData, Workspace, extract_open_questions_from_markdown};
 use crystallize_modal::render_lab_modals;
+pub(crate) use side_bench::render_lab_touchpoints_fragment;
 use side_bench::{
     SideBenchCtx, collect_lab_assets, collect_lab_scripts, collect_lab_touchpoints,
     render_side_bench,
@@ -939,7 +940,6 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
 </div>
 {modals}
 <script type="application/json" id="lab-note-meta">{meta_json}</script>
-<script src="/assets/js/workbench.js" defer></script>
 <script src="/assets/js/notes.js" defer></script>"#,
         file_esc = escape_html(active_file),
         title_esc = escape_html(&title_str),

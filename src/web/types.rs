@@ -376,3 +376,17 @@ pub struct LabStagedBanner {
     pub plan_json: String,
     pub preview_json: Option<String>,
 }
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ActiveCardJob {
+    pub job_id: String,
+    pub label: String,
+    pub cancellable: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct CardModalActiveJobs {
+    pub referee: Option<ActiveCardJob>,
+    pub fidelity: Option<ActiveCardJob>,
+    pub checks: std::collections::BTreeMap<String, String>,
+}

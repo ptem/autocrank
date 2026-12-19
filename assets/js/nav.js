@@ -13,7 +13,7 @@ window.Autocrank.syncTopbarThread = function (target) {
     modeEl.textContent = selOpt.getAttribute("data-mode");
   }
   var brand = document.querySelector("header.topbar a.brand");
-  if (brand) brand.setAttribute("href", "/t/" + enc);
+  if (brand) brand.setAttribute("href", "/t/" + enc + "/graph");
   document.querySelectorAll("header.topbar nav.nav a").forEach(function (a) {
     var href = a.getAttribute("href") || "";
     if (/^\/t\/[^\/]+$/.test(href)) a.setAttribute("href", "/t/" + enc);
@@ -135,7 +135,7 @@ window.Autocrank.switchThread = function (sel) {
     if (activeTab === "graph") dest = pref + "t/" + enc + "/graph/index.html";
     else if (activeTab === "ledger") dest = pref + "t/" + enc + "/ledger/index.html";
     else if ((activeTab === "lab" || /\/notes(\/|$)/.test(p)) && document.querySelector('header.topbar nav.nav a[href*="/notes"]')) dest = pref + "t/" + enc + "/notes/index.html";
-    else dest = pref + "t/" + enc + "/index.html";
+    else dest = pref + "t/" + enc + "/graph/index.html";
   } else if (p === "/graph/map" || p === "/graph/map/") {
     dest = "/graph/map?thread=" + enc;
   } else if (activeTab === "graph" || p === "/graph" || /^\/t\/[^\/]+\/graph\/?$/.test(p)) {
@@ -145,7 +145,7 @@ window.Autocrank.switchThread = function (sel) {
   } else if (activeTab === "lab" || /^\/t\/[^\/]+\/notes\/?$/.test(p)) {
     dest = "/t/" + enc + "/notes";
   } else if (/^\/t\/[^\/]+\/routes\/?$/.test(p)) {
-    dest = "/t/" + enc + "/routes";
+    dest = "/t/" + enc + "/graph";
   } else if (activeTab === "manuscript" || /^\/manuscript(\/|$)/.test(p)) {
     var msp = new URLSearchParams(location.search || "");
     msp.set("t", next);
@@ -159,7 +159,7 @@ window.Autocrank.switchThread = function (sel) {
     sp.delete("err");
     dest = p + "?" + sp.toString() + (location.hash || "");
   } else {
-    dest = "/t/" + enc;
+    dest = "/t/" + enc + "/graph";
   }
 
   if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
@@ -289,9 +289,6 @@ document.addEventListener("DOMContentLoaded", function () {
 });
 
 (function () {
-  var navSeq = 0;
-  var navCtrl = null;
-
   function isStaticOrFile() {
     return !document.body
       || document.body.hasAttribute("data-static-export")
@@ -301,131 +298,12 @@ document.addEventListener("DOMContentLoaded", function () {
       || typeof window.history.pushState !== "function";
   }
 
-  function matchWorkbenchCard(url) {
-    var wbCenter = document.getElementById("wb-center");
-    var wbRight = document.getElementById("wb-right");
-    var shell = document.querySelector(".shell-3col[data-wb-thread]");
-    if (!wbCenter || !wbRight || !shell) return false;
-    if (url.searchParams.has("job")) return false;
-    var curFilter = shell.getAttribute("data-wb-filter") || "all";
-    var curInactive = shell.getAttribute("data-wb-inactive") === "1";
-    var nextFilter = url.searchParams.get("filter") || "all";
-    var nextInactive = url.searchParams.has("inactive") && url.searchParams.get("inactive") !== "0";
-    if (nextFilter !== curFilter || nextInactive !== curInactive) return false;
-    var curThread = shell.getAttribute("data-wb-thread") || "";
-    var m = url.pathname.match(/^\/t\/([^/]+)(?:\/c\/([^/]+))?$/);
-    if (!m) return false;
-    try {
-      return decodeURIComponent(m[1]) === curThread;
-    } catch (_) {
-      return m[1] === curThread;
-    }
-  }
-
   function isMountedLibraryUrl(url) {
     return !!(
       document.querySelector('[data-lib-root="1"]')
       && /^\/library(\/|$)/.test(url.pathname)
       && url.pathname.indexOf("/library/pdf/") !== 0
     );
-  }
-
-  function applyWorkbenchPartial(data, targetUrl, opts) {
-    var wbCenter = document.getElementById("wb-center");
-    var wbRight = document.getElementById("wb-right");
-    if (!wbCenter || !wbRight) {
-      if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-      location.assign(targetUrl);
-      return;
-    }
-    var preserveScroll = !!(opts && opts.preserveScroll);
-    var prevWs = document.getElementById("split-ws");
-    var prevViewMode = prevWs ? prevWs.getAttribute("data-view-mode") : null;
-    var prevP = preserveScroll ? document.querySelector(".ws-preview-col") : null;
-    var prevR = preserveScroll ? (document.querySelector(".rr-body") || document.querySelector(".right-rail")) : null;
-    var prevPreviewTop = prevP ? prevP.scrollTop : 0;
-    var prevRightTop = prevR ? prevR.scrollTop : 0;
-
-    wbCenter.innerHTML = data.center_html || "";
-    wbRight.innerHTML = data.right_html || "";
-    window.Autocrank.dirty = false;
-    window.Autocrank.pendingReload = false;
-    var wbSyncBanner = document.getElementById("sync-banner");
-    if (wbSyncBanner) wbSyncBanner.classList.remove("visible");
-    if (data.title) document.title = data.title;
-
-    if (window.htmx && typeof window.htmx.process === "function") {
-      window.htmx.process(wbCenter);
-      window.htmx.process(wbRight);
-    }
-    initRightRailTabs();
-    if (typeof window.Autocrank.renderWorkbenchMath === "function") {
-      window.Autocrank.renderWorkbenchMath(wbCenter, wbRight, null, { preserveScroll: !!(opts && opts.preserveScroll) });
-    } else {
-      renderAutocrankMath(wbCenter);
-      renderAutocrankMath(wbRight);
-    }
-
-    if (
-      window.Autocrank.manualMode
-      && prevViewMode
-      && prevViewMode !== "diff"
-      && document.querySelector('[data-mode-btn="' + prevViewMode + '"]')
-    ) {
-      setViewMode(prevViewMode, true);
-    } else {
-      window.Autocrank.manualMode = false;
-      applyResponsiveViewMode(true);
-    }
-
-    var key = (data.thread || "") + "/" + (data.card_id || "");
-    var rail = document.querySelector(".shell-3col > .left-rail");
-    if (rail) {
-      rail.querySelectorAll("a.scard.active, a.rail-item.active").forEach(function (el) {
-        el.classList.remove("active");
-      });
-      var activeCard = null;
-      rail.querySelectorAll("a.scard[data-card-key]").forEach(function (el) {
-        if (el.getAttribute("data-card-key") === key) activeCard = el;
-      });
-      if (activeCard) {
-        activeCard.classList.add("active");
-        var deadDetails = activeCard.closest ? activeCard.closest("details.wb-dead-details") : null;
-        if (deadDetails) deadDetails.open = true;
-        if (!preserveScroll) {
-          try { activeCard.scrollIntoView({ block: "nearest" }); } catch (_) {}
-        }
-      }
-      if (data.thread && data.card_id) {
-        var nextBase = "/t/" + encodeURIComponent(data.thread) + "/c/" + encodeURIComponent(data.card_id);
-        rail.querySelectorAll('a[data-wb-rail-filter="1"]').forEach(function (a) {
-          try {
-            var u = new URL(a.getAttribute("href") || "", location.origin);
-            a.setAttribute("href", nextBase + u.search);
-          } catch (_) {}
-        });
-      }
-    }
-
-    var nextP = document.querySelector(".ws-preview-col");
-    var nextR = document.querySelector(".rr-body") || document.querySelector(".right-rail");
-    if (nextP) nextP.scrollTop = preserveScroll ? prevPreviewTop : 0;
-    if (nextR) nextR.scrollTop = preserveScroll ? prevRightTop : 0;
-
-    if (opts && opts.push) {
-      history.pushState({ autocrankSoft: "wb" }, "", targetUrl);
-    }
-    lastPathSearch = location.pathname + location.search;
-    lastHref = location.href;
-    if (typeof window.Autocrank.ensureLiveSync === "function") {
-      window.Autocrank.ensureLiveSync();
-    }
-    if (opts && opts.hash) {
-      var anchor = document.getElementById(opts.hash.slice(1));
-      if (anchor) {
-        try { anchor.scrollIntoView({ block: "start" }); } catch (_) {}
-      }
-    }
   }
 
   var lastPathSearch = location.pathname + location.search;
@@ -438,80 +316,8 @@ document.addEventListener("DOMContentLoaded", function () {
     lastHref = location.href;
   });
 
-  function softNavigate(kind, urlObj, opts) {
-    var targetUrl = urlObj.pathname + urlObj.search + (urlObj.hash || "");
-    var seq = ++navSeq;
-    if (navCtrl) {
-      try { navCtrl.abort(); } catch (_) {}
-    }
-    navCtrl = typeof AbortController === "function" ? new AbortController() : null;
-    if (window.Autocrank.jobES) {
-      try { window.Autocrank.jobES.close(); } catch (_) {}
-      window.Autocrank.jobES = null;
-    }
-    if (window.Autocrank.jobRedirectTimer) {
-      clearTimeout(window.Autocrank.jobRedirectTimer);
-      window.Autocrank.jobRedirectTimer = null;
-    }
-
-    var didStartBusy = false;
-    if (typeof window.Autocrank.busyStart === "function") {
-      window.Autocrank.busyStart();
-      didStartBusy = true;
-    }
-    function endBusy() {
-      if (didStartBusy) {
-        didStartBusy = false;
-        if (typeof window.Autocrank.busyEnd === "function") window.Autocrank.busyEnd();
-      }
-    }
-
-    fetch(urlObj.pathname + urlObj.search, {
-      headers: { "X-Autocrank-Partial": "1", "Accept": "application/json" },
-      cache: "no-store",
-      signal: navCtrl ? navCtrl.signal : undefined
-    })
-      .then(function (resp) {
-        var ct = resp.headers.get("content-type") || "";
-        if (!resp.ok || ct.indexOf("application/json") === -1) {
-          throw new Error("non-partial response");
-        }
-        return resp.json();
-      })
-      .then(function (data) {
-        endBusy();
-        if (seq !== navSeq) return;
-        if (opts && opts.preserveScroll) {
-          var act = document.activeElement;
-          var libEditing = typeof window.Autocrank.isLibTreeEditing === "function" && window.Autocrank.isLibTreeEditing();
-          var activeEditing = !!(
-            act && (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT" || act.isContentEditable)
-          );
-          if (window.Autocrank.dirty || document.querySelector("dialog[open]") || activeEditing || libEditing) {
-            window.Autocrank.pendingReload = true;
-            return;
-          }
-        }
-        var merged = {
-          push: !!(opts && opts.push),
-          preserveScroll: !!(opts && opts.preserveScroll),
-          hash: urlObj.hash || ""
-        };
-        if (kind === "wb") applyWorkbenchPartial(data, targetUrl, merged);
-      })
-      .catch(function (err) {
-        endBusy();
-        if (err && err.name === "AbortError") return;
-        if (seq !== navSeq) return;
-        if (!(opts && opts.preserveScroll)) {
-          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-          location.assign(urlObj.href);
-        }
-      });
-  }
-
   // Listen on window in the bubble phase so document-level feature handlers
-  // (card-modal.js, premise-peek.js, etc.) run first and set defaultPrevented.
+  // (card-modal.js, etc.) run first and set defaultPrevented.
   window.addEventListener("click", function (ev) {
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
       return;
@@ -566,45 +372,29 @@ document.addEventListener("DOMContentLoaded", function () {
       window.Autocrank.dirty = false;
     }
 
-    var allowSoft = !isStaticOrFile() && !a.hasAttribute("data-no-soft-nav");
-    var kind = null;
-    if (allowSoft && matchWorkbenchCard(url)) kind = "wb";
-    if (!kind) {
-      if (
-        !isStaticOrFile()
-        && !isMountedLibraryUrl(url)
-        && /^\/library(\/|$)/.test(url.pathname)
-        && url.pathname.indexOf("/library/pdf/") !== 0
-        && !url.searchParams.has("t")
-      ) {
-        var tSel = document.querySelector('header.topbar select[aria-label="Select thread"]');
-        var libT = (tSel && tSel.value) ? tSel.value : "";
-        if (!libT) {
-          try { libT = sessionStorage.getItem("autocrank_last_thread") || ""; } catch (_) {}
-        }
-        if (libT) {
-          url.searchParams.set("t", libT);
-          ev.preventDefault();
-          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-          location.assign(url.pathname + url.search + (url.hash || ""));
-          return;
-        }
+    if (
+      !isStaticOrFile()
+      && !isMountedLibraryUrl(url)
+      && /^\/library(\/|$)/.test(url.pathname)
+      && url.pathname.indexOf("/library/pdf/") !== 0
+      && !url.searchParams.has("t")
+    ) {
+      var tSel = document.querySelector('header.topbar select[aria-label="Select thread"]');
+      var libT = (tSel && tSel.value) ? tSel.value : "";
+      if (!libT) {
+        try { libT = sessionStorage.getItem("autocrank_last_thread") || ""; } catch (_) {}
       }
-      if (!samePathSearch && typeof window.Autocrank.busyNav === "function") {
-        window.Autocrank.busyNav();
+      if (libT) {
+        url.searchParams.set("t", libT);
+        ev.preventDefault();
+        if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
+        location.assign(url.pathname + url.search + (url.hash || ""));
+        return;
       }
-      return;
     }
-
-    ev.preventDefault();
-    if (samePathSearch) {
-      if (url.hash) {
-        var el = document.getElementById(url.hash.slice(1));
-        if (el) { try { el.scrollIntoView({ block: "start" }); } catch (_) {} }
-      }
-      return;
+    if (!samePathSearch && typeof window.Autocrank.busyNav === "function") {
+      window.Autocrank.busyNav();
     }
-    softNavigate(kind, url, { push: true, preserveScroll: false });
   });
 
   window.addEventListener("popstate", function () {
@@ -625,13 +415,10 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     lastPathSearch = nextPathSearch;
     lastHref = location.href;
-    if (matchWorkbenchCard(url)) {
-      softNavigate("wb", url, { push: false, preserveScroll: false });
-    } else if (isMountedLibraryUrl(url)) {
+    if (isMountedLibraryUrl(url)) {
       return;
-    } else {
-      if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
-      location.reload();
     }
+    if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
+    location.reload();
   });
 })();

@@ -481,7 +481,7 @@ pub async fn library_audit_excerpt_handler(
                 "card": oc,
                 "already_exists": true,
                 "rewired": 0,
-                "url": format!("/t/{ot}/c/{oc}"),
+                "url": format!("/t/{ot}/graph?card={oc}"),
             }))
             .into_response();
         }
@@ -490,7 +490,7 @@ pub async fn library_audit_excerpt_handler(
         } else {
             "Already%20audited%20by%20this%20card"
         };
-        return Redirect::to(&format!("/t/{ot}/c/{oc}?msg={msg}")).into_response();
+        return Redirect::to(&format!("/t/{ot}/graph?card={oc}&msg={msg}")).into_response();
     }
     let ex_ref = format!("{source}#{excerpt}");
     match crate::workspace::create_card_from_excerpt(
@@ -510,7 +510,7 @@ pub async fn library_audit_excerpt_handler(
                     "card": out.slug,
                     "already_exists": false,
                     "rewired": out.rewired_citers.len(),
-                    "url": format!("/t/{target_thread}/c/{}", out.slug),
+                    "url": format!("/t/{target_thread}/graph?card={}", out.slug),
                 }))
                 .into_response();
             }
@@ -522,7 +522,11 @@ pub async fn library_audit_excerpt_handler(
             } else {
                 "Created%20audit%20card".to_string()
             };
-            Redirect::to(&format!("/t/{target_thread}/c/{}?msg={msg}", out.slug)).into_response()
+            Redirect::to(&format!(
+                "/t/{target_thread}/graph?card={}&msg={msg}",
+                out.slug
+            ))
+            .into_response()
         }
         Err(e) => {
             if json_mode {

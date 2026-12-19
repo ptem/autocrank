@@ -13,7 +13,8 @@ use crate::referee::{
 };
 use crate::runners::run_bound_check_with_lock;
 use crate::web::http::{
-    form_error_response, load_ws, require_thread, verify_mutation, wb_redirect,
+    card_action_err, card_action_ok, form_error_response, load_ws, require_thread, verify_mutation,
+    wants_async_or_json,
 };
 use crate::web::state::{
     AppState, append_job_line, next_job_id, register_cancellable_job, register_job,
@@ -181,11 +182,10 @@ pub async fn run_referee_handler(
             .to_string();
             return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
         }
-        return wb_redirect(
-            &state,
-            &headers,
-            &format!("/t/{thread}/c/{claim}?job={existing_job_id}"),
-        );
+        return axum::response::Redirect::to(&format!(
+            "/t/{thread}/c/{claim}?job={existing_job_id}"
+        ))
+        .into_response();
     }
 
     let job_id = new_job_id;
@@ -387,10 +387,16 @@ pub async fn run_referee_handler(
         .to_string();
         return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
     }
-    wb_redirect(
+    card_action_ok(
         &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?job={job_id}"),
+        serde_json::json!({
+            "ok": true,
+            "job_id": job_id,
+            "stream_url": format!("/api/jobs/{job_id}/stream"),
+            "already_running": false,
+        }),
     )
 }
 
@@ -421,16 +427,17 @@ pub async fn run_fidelity_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
+    let card_url = format!("/t/{thread}/c/{claim}");
     let (target, max_depth) =
         match parse_web_fidelity_target(Some(&form.mode), Some(&form.against), false) {
             Ok(v) => v,
             Err(msg) => {
+                if wants_async_or_json(&headers) {
+                    return card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, msg);
+                }
                 let encoded = percent_encode_query(&msg);
-                return wb_redirect(
-                    &state,
-                    &headers,
-                    &format!("/t/{thread}/c/{claim}?err={encoded}"),
-                );
+                return axum::response::Redirect::to(&format!("{card_url}?err={encoded}"))
+                    .into_response();
             }
         };
 
@@ -482,10 +489,16 @@ pub async fn run_fidelity_handler(
         }
     };
     if let Some(existing_job_id) = existing_job {
-        return wb_redirect(
+        return card_action_ok(
             &state,
             &headers,
             &format!("/t/{thread}/c/{claim}?job={existing_job_id}"),
+            serde_json::json!({
+                "ok": true,
+                "job_id": existing_job_id,
+                "stream_url": format!("/api/jobs/{existing_job_id}/stream"),
+                "already_running": true,
+            }),
         );
     }
 
@@ -620,10 +633,16 @@ pub async fn run_fidelity_handler(
         }
     });
 
-    wb_redirect(
+    card_action_ok(
         &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?job={job_id}"),
+        serde_json::json!({
+            "ok": true,
+            "job_id": job_id,
+            "stream_url": format!("/api/jobs/{job_id}/stream"),
+            "already_running": false,
+        }),
     )
 }
 
@@ -650,10 +669,16 @@ pub async fn run_check_handler(
     let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
         Ok(g) => g,
         Err(existing_job_id) => {
-            return wb_redirect(
+            return card_action_ok(
                 &state,
                 &headers,
                 &format!("/t/{thread}/c/{claim}?job={existing_job_id}"),
+                serde_json::json!({
+                    "ok": true,
+                    "job_id": existing_job_id,
+                    "stream_url": format!("/api/jobs/{existing_job_id}/stream"),
+                    "already_running": true,
+                }),
             );
         }
     };
@@ -742,10 +767,16 @@ pub async fn run_check_handler(
         }
     });
 
-    wb_redirect(
+    card_action_ok(
         &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?job={job_id}"),
+        serde_json::json!({
+            "ok": true,
+            "job_id": job_id,
+            "stream_url": format!("/api/jobs/{job_id}/stream"),
+            "already_running": false,
+        }),
     )
 }
 
@@ -777,7 +808,7 @@ pub async fn record_referee_handler(
     let (verdict, notes, proof_audit, check_audit, excerpt_coverage) =
         if form.verdict.eq_ignore_ascii_case("AUTO") {
             let p = parse_referee_output_detailed(&form.notes).map_err(|e| {
-                form_error_response(&headers, &card_url, StatusCode::BAD_REQUEST, e.to_string())
+                card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, e.to_string())
             })?;
             (
                 p.verdict,
@@ -788,7 +819,7 @@ pub async fn record_referee_handler(
             )
         } else {
             let Some(v) = RefereeVerdict::parse(&form.verdict) else {
-                return Err(form_error_response(
+                return Err(card_action_err(
                     &headers,
                     &card_url,
                     StatusCode::BAD_REQUEST,
@@ -797,7 +828,7 @@ pub async fn record_referee_handler(
             };
             let trimmed = form.notes.trim().to_string();
             if v == RefereeVerdict::Abstain && trimmed.is_empty() {
-                return Err(form_error_response(
+                return Err(card_action_err(
                     &headers,
                     &card_url,
                     StatusCode::BAD_REQUEST,
@@ -821,17 +852,18 @@ pub async fn record_referee_handler(
         },
     )
     .map_err(|e| {
-        form_error_response(
+        card_action_err(
             &headers,
             &card_url,
             StatusCode::INTERNAL_SERVER_ERROR,
             e.to_string(),
         )
     })?;
-    Ok(wb_redirect(
+    Ok(card_action_ok(
         &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded"),
+        serde_json::json!({ "ok": true, "verdict": verdict.to_string(), "message": "Referee verdict recorded" }),
     ))
 }
 
@@ -869,7 +901,7 @@ pub async fn verify_claim_handler(
     })
     .await
     .map_err(|e| {
-        form_error_response(
+        card_action_err(
             &headers,
             &card_url,
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -878,36 +910,43 @@ pub async fn verify_claim_handler(
     })?
     .map_err(|err| match err {
         crate::workspace::HumanSignoffError::NotFound(m) => {
-            (StatusCode::NOT_FOUND, m).into_response()
+            card_action_err(&headers, &card_url, StatusCode::NOT_FOUND, m)
         }
         crate::workspace::HumanSignoffError::Validation(m) => {
-            form_error_response(&headers, &card_url, StatusCode::BAD_REQUEST, m)
+            card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, m)
         }
         crate::workspace::HumanSignoffError::Conflict(m) => {
-            form_error_response(&headers, &card_url, StatusCode::CONFLICT, m)
+            card_action_err(&headers, &card_url, StatusCode::CONFLICT, m)
         }
-        crate::workspace::HumanSignoffError::Internal(e) => form_error_response(
+        crate::workspace::HumanSignoffError::Internal(e) => card_action_err(
             &headers,
             &card_url,
             StatusCode::INTERNAL_SERVER_ERROR,
             e.to_string(),
         ),
     })?;
-    let msg = if out.waived_gap {
-        "Human%20sign-off%20recorded%20(referee%20gap%20waived)"
+    let (msg_enc, msg_plain) = if out.waived_gap {
+        (
+            "Human%20sign-off%20recorded%20(referee%20gap%20waived)",
+            "Human sign-off recorded (referee gap waived)",
+        )
     } else {
-        "Human%20sign-off%20recorded"
+        ("Human%20sign-off%20recorded", "Human sign-off recorded")
     };
-    Ok(wb_redirect(
+    Ok(card_action_ok(
         &state,
         &headers,
-        &format!("/t/{thread}/c/{claim}?msg={msg}"),
+        &format!("/t/{thread}/c/{claim}?msg={msg_enc}"),
+        serde_json::json!({ "ok": true, "waived_gap": out.waived_gap, "message": msg_plain }),
     ))
 }
 
 #[derive(Deserialize)]
 pub struct PreviewForm {
     raw_text: String,
+    /// Optional JSON-encoded `Vec<String>` of staged `deps` for frontmatter-less Sections preview.
+    #[serde(default)]
+    deps: Option<String>,
 }
 
 pub async fn preview_claim_handler(
@@ -923,6 +962,20 @@ pub async fn preview_claim_handler(
         return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
     }
     let ws = crate::web::http::load_ws_api(&state).ok();
+    if let Some(ref deps_json) = form.deps {
+        let deps: Vec<String> = match serde_json::from_str(deps_json) {
+            Ok(d) => d,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, format!("invalid deps JSON: {e}"))
+                    .into_response();
+            }
+        };
+        let html = match ws.as_deref() {
+            Some(w) => render_markdown_with_deps(&form.raw_text, w, &thread, &deps),
+            None => render_markdown_with_math(&form.raw_text),
+        };
+        return Html(format!(r#"<div class="prose">{html}</div>"#)).into_response();
+    }
     match split_frontmatter(&form.raw_text) {
         Ok((fm, body)) => {
             let html = match ws.as_deref() {

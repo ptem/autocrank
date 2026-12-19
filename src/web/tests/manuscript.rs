@@ -1134,14 +1134,14 @@ async fn card_modal_endpoint_tooltips_and_fisheye_collapse_markup() {
     // 1. Card modal endpoint works in both LocalEdit and ReadOnly, and rejects bad slugs / missing cards.
     let modal_html = app.get_ok("/t/t2/c/cross-corollary/modal").await;
     assert!(modal_html.contains(r#"data-cm-card="t2/cross-corollary""#));
-    assert!(modal_html.contains("STATEMENT"));
-    assert!(modal_html.contains("PROOF"));
-    assert!(modal_html.contains("NOTES"));
-    assert!(modal_html.contains("UNHASHED"));
-    assert!(modal_html.contains("CHECKS &amp; LEAN (1)"));
+    assert!(modal_html.contains("Statement"));
+    assert!(modal_html.contains("Proof"));
+    assert!(modal_html.contains("Notes"));
+    assert!(modal_html.contains("Safe to edit anytime"));
+    assert!(modal_html.contains("Bound checks (1)"));
     assert!(modal_html.contains("sanity-1"));
     assert!(modal_html.contains(r#"data-card-modal="t1/base-lemma""#));
-    assert!(modal_html.contains(r#"href="/t/t2/c/cross-corollary""#));
+    assert!(modal_html.contains(r#"href="/t/t2/graph?select=cross-corollary""#));
     assert!(modal_html.contains(r#"data-cm-macros="1""#));
 
     let ro_modal = ro_app.get_ok("/t/t2/c/cross-corollary/modal").await;
@@ -1155,12 +1155,12 @@ async fn card_modal_endpoint_tooltips_and_fisheye_collapse_markup() {
 
     // 2. Shell mounts <dialog id="card-modal"> and card-modal.js in LocalEdit and ReadOnly,
     //    while StaticExport omits both so links fall back to direct navigation.
-    let wb_local = app.get_ok("/t/t1/c/base-lemma").await;
-    assert!(wb_local.contains(r#"id="card-modal""#));
-    assert!(wb_local.contains("card-modal.js"));
-    let wb_ro = ro_app.get_ok("/t/t1/c/base-lemma").await;
-    assert!(wb_ro.contains(r#"id="card-modal""#));
-    assert!(wb_ro.contains("card-modal.js"));
+    let board_local = app.get_ok("/t/t1/graph").await;
+    assert!(board_local.contains(r#"id="card-modal""#));
+    assert!(board_local.contains("card-modal.js"));
+    let board_ro = ro_app.get_ok("/t/t1/graph").await;
+    assert!(board_ro.contains(r#"id="card-modal""#));
+    assert!(board_ro.contains("card-modal.js"));
 
     // 3. Create manuscript, place card, verify tooltips, Fisheye collapse button, and modal trigger.
     let new_resp = app

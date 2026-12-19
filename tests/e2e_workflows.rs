@@ -789,11 +789,10 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
         (guard, addr)
     };
 
-    // 1. LocalEdit server on ephemeral port 0 serves workbench + board + ledger + library + vendored assets,
-    //    and redirects legacy /t/main/routes -> /t/main
+    // 1. LocalEdit server on ephemeral port 0 serves board + ledger + library + vendored assets,
+    //    and redirects legacy /t/main and /t/main/routes -> /t/main/graph
     let (_edit_guard, edit_addr) = spawn_server(false);
     for path in [
-        "/t/main",
         "/t/main/graph",
         "/t/main/ledger",
         "/library",
@@ -809,26 +808,30 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
             resp.lines().next().unwrap_or("")
         );
     }
-    let legacy_routes = http_request(
-        &edit_addr,
-        &format!("GET /t/main/routes HTTP/1.1\r\nHost: {edit_addr}\r\nConnection: close\r\n\r\n"),
-    );
-    assert!(
-        legacy_routes.starts_with("HTTP/1.1 303 See Other"),
-        "GET /t/main/routes should redirect:\n{}",
-        legacy_routes.lines().next().unwrap_or("")
-    );
+    for legacy_path in ["/t/main", "/t/main/routes"] {
+        let legacy = http_request(
+            &edit_addr,
+            &format!(
+                "GET {legacy_path} HTTP/1.1\r\nHost: {edit_addr}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(
+            legacy.starts_with("HTTP/1.1 307 Temporary Redirect"),
+            "GET {legacy_path} should redirect:\n{}",
+            legacy.lines().next().unwrap_or("")
+        );
+    }
 
     // 2. ReadOnly server on ephemeral port 0 serves pages without write forms and omits POST routes
     let (_ro_guard, ro_addr) = spawn_server(true);
     let ok_resp = http_request(
         &ro_addr,
-        &format!("GET /t/main HTTP/1.1\r\nHost: {ro_addr}\r\nConnection: close\r\n\r\n"),
+        &format!("GET /t/main/graph HTTP/1.1\r\nHost: {ro_addr}\r\nConnection: close\r\n\r\n"),
     );
     assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
     assert!(
         !ok_resp.contains("/cards/new") && !ok_resp.contains("name=\"csrf\""),
-        "read-only GET /t/main must omit write forms and CSRF tokens"
+        "read-only GET /t/main/graph must omit write forms and CSRF tokens"
     );
     let post_resp = http_request(
         &ro_addr,
@@ -3352,7 +3355,7 @@ fn e2e_serve_lifecycle_background_replace_restart_stop_upgrade_and_init_hints() 
     // Verify the detached server answers HTTP immediately.
     let resp = http_request(
         &addr,
-        &format!("GET /t/main HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        &format!("GET /t/main/graph HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
     );
     assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
 
@@ -3428,7 +3431,7 @@ fn e2e_serve_lifecycle_background_replace_restart_stop_upgrade_and_init_hints() 
     assert_ne!(pid2, pid3, "restart should start a new process");
     let resp3 = http_request(
         &addr,
-        &format!("GET /t/main HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        &format!("GET /t/main/graph HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
     );
     assert!(resp3.starts_with("HTTP/1.1 200 OK"));
 

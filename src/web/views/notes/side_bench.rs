@@ -756,3 +756,16 @@ fn render_touchpoints_panel(items: &[LabTouchpointItem], active: bool) -> String
         r#"<div class="lab-bench-panel" data-bench-panel="touchpoints"{hidden}>{sections}</div>"#
     )
 }
+
+pub(crate) fn render_lab_touchpoints_fragment(
+    ws: &Workspace,
+    td: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    note_raw: &str,
+    active: bool,
+) -> (String, usize) {
+    let items = collect_lab_touchpoints(ws, td, ws_eval, note_raw);
+    let count = items.len();
+    let html = render_touchpoints_panel(&items, active);
+    (html, count)
+}

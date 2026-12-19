@@ -382,7 +382,7 @@ pub fn render_thread_inspector_drawer(
         }
     }
     actions_html.push_str(&format!(
-        r#"<a href="/t/{slug_e}" class="btn">Workbench</a><a href="/t/{slug_e}/graph" class="btn primary">Open thread &rarr;</a>"#
+        r#"<a href="/t/{slug_e}/graph" class="btn primary">Open thread &rarr;</a>"#
     ));
 
     // Left column: research question + public interface list with inline export toggle

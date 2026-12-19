@@ -64,11 +64,11 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     }
 
-    // Render main-thm workbench and verify blockers + human titles + inline excerpt appear
+    // Render main-thm Card Studio Modal and verify blockers + premises + Library excerpt link appear
     let resp = app
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/main-thm")
+                .uri("/t/t1/c/main-thm/modal")
                 .header("host", "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -85,17 +85,12 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
             .to_vec(),
     )
     .unwrap();
-    assert!(html.contains("<h2>Blockers</h2>"));
+    assert!(html.contains("Blockers ("));
     assert!(html.contains(r#"href="/t/t1/c/base-lemma""#));
-    assert!(html.contains("Base Lemma"));
+    assert!(html.contains(r#"data-card-modal="t1/base-lemma""#));
     assert!(
         html.contains(r#"href="/library/book-1990/e/proposition-2?t=t1&amp;from=t1%2Fmain-thm""#)
     );
-    assert!(html.contains(
-        r#"href="/library/book-1990/e/proposition-2?t=t1&amp;tab=verify&amp;from=t1%2Fmain-thm""#
-    ));
-    assert!(html.contains("Read excerpt inline"));
-    assert!(html.contains("Open side-by-side PDF verifier"));
 
     // Verify nested parens in upstream blocker reason (`stale (edited)`) stay balanced
     let ws_stale = Workspace::load(dir.path()).unwrap();
@@ -126,19 +121,16 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
         .unwrap();
     let ws_stale = Workspace::load(dir.path()).unwrap();
     let ws_eval = evaluate_workspace(&ws_stale);
-    let html_stale = views::render_claim_workbench(
-        &ws_stale,
-        &ws_stale.threads["t1"],
-        &ws_eval,
-        &crate::drivers::DriversFile::default(),
-        Some("main-thm"),
-        "all",
-        false,
-        None,
-        None,
-        None,
-        PageChrome::local_edit("tok", crate::sync::SyncNavIndicator::Clean),
-    );
+    let html_stale = views::render_card_modal_fragment(&views::CardModalRenderReq {
+        ws: &ws_stale,
+        td: &ws_stale.threads["t1"],
+        ws_eval: &ws_eval,
+        card_id: "main-thm",
+        mode: AccessMode::LocalEdit,
+        drivers: None,
+        active_jobs: &crate::web::types::CardModalActiveJobs::default(),
+        auto_fidelity_label: None,
+    });
     assert!(
         html_stale.contains("(stale (edited))"),
         "expected balanced `(stale (edited))` in upstream blocker"
@@ -185,7 +177,7 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(&dead_loc)
+                .uri("/t/t1/c/direct-sieve/modal")
                 .header("host", "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -206,14 +198,14 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
     assert!(dead_html.contains("Direct sieve"));
     assert!(dead_html.contains("Parity barrier"));
     assert!(dead_html.contains("If parity is broken"));
-    assert!(dead_html.contains("Revive as CLAIM"));
-    assert!(dead_html.contains("Claim 1"));
+    assert!(dead_html.contains("Targets"));
+    assert!(dead_html.contains("c1"));
 
     let c1_resp = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/c/c1/modal")
                 .header("host", "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -231,9 +223,8 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
             .to_vec(),
     )
     .unwrap();
-    assert!(c1_html.contains("Pruned approaches"));
-    assert!(c1_html.contains("Direct sieve"));
     assert!(c1_html.contains("Dead ends (1)"));
+    assert!(c1_html.contains("direct-sieve"));
 
     let legacy_routes_resp = app
         .clone()
@@ -246,7 +237,7 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
         )
         .await
         .unwrap();
-    assert_eq!(legacy_routes_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(legacy_routes_resp.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(
         legacy_routes_resp
             .headers()
@@ -254,7 +245,7 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
             .unwrap()
             .to_str()
             .unwrap(),
-        "/t/t1"
+        "/t/t1/graph"
     );
 
     // 2. Trigger run-referee on placeholder claim c1 with a nonexistent driver:
@@ -486,19 +477,17 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
             model_family: None,
         },
     );
-    let html_none = views::render_claim_workbench(
-        &ws,
+    let active_jobs = crate::web::types::CardModalActiveJobs::default();
+    let html_none = views::render_card_modal_fragment(&views::CardModalRenderReq {
+        ws: &ws,
         td,
-        &ws_eval,
-        &empty_drivers,
-        Some("c1"),
-        "all",
-        false,
-        None,
-        None,
-        None,
-        PageChrome::local_edit("tok", crate::sync::SyncNavIndicator::Clean),
-    );
+        ws_eval: &ws_eval,
+        card_id: "c1",
+        mode: AccessMode::LocalEdit,
+        drivers: Some(&empty_drivers),
+        active_jobs: &active_jobs,
+        auto_fidelity_label: None,
+    });
     assert!(html_none.contains("Copy blind referee prompt"));
     assert!(html_none.contains("Copy card context"));
     assert!(html_none.contains("/t/t1/c/c1/context-prompt"));
@@ -506,40 +495,30 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
     assert!(!html_none.contains("missing-cli"));
 
     // Definition cards also render Copy card context (in LocalEdit and ReadOnly), omitted in StaticExport
-    let html_def = views::render_claim_workbench(
-        &ws,
+    let html_def = views::render_card_modal_fragment(&views::CardModalRenderReq {
+        ws: &ws,
         td,
-        &ws_eval,
-        &empty_drivers,
-        Some("d1"),
-        "all",
-        false,
-        None,
-        None,
-        None,
-        PageChrome::local_edit("tok", crate::sync::SyncNavIndicator::Clean),
-    );
+        ws_eval: &ws_eval,
+        card_id: "d1",
+        mode: AccessMode::LocalEdit,
+        drivers: Some(&empty_drivers),
+        active_jobs: &active_jobs,
+        auto_fidelity_label: None,
+    });
     assert!(html_def.contains("Copy card context"));
     assert!(html_def.contains("/t/t1/c/d1/context-prompt"));
     assert!(!html_def.contains("/t/t1/c/d1/referee-prompt"));
 
-    let html_ro_claim = views::render_claim_workbench(
-        &ws,
+    let html_ro_claim = views::render_card_modal_fragment(&views::CardModalRenderReq {
+        ws: &ws,
         td,
-        &ws_eval,
-        &empty_drivers,
-        Some("c1"),
-        "all",
-        false,
-        None,
-        None,
-        None,
-        PageChrome::new(
-            AccessMode::ReadOnly,
-            "",
-            crate::sync::SyncNavIndicator::Clean,
-        ),
-    );
+        ws_eval: &ws_eval,
+        card_id: "c1",
+        mode: AccessMode::ReadOnly,
+        drivers: Some(&empty_drivers),
+        active_jobs: &active_jobs,
+        auto_fidelity_label: None,
+    });
     assert!(html_ro_claim.contains("Copy card context"));
     assert!(html_ro_claim.contains("Copy blind referee prompt"));
     assert!(
@@ -548,19 +527,8 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
             .contains("method=\"post\"")
     );
 
-    let html_static = views::render_claim_workbench(
-        &ws,
-        td,
-        &ws_eval,
-        &empty_drivers,
-        Some("c1"),
-        "all",
-        false,
-        None,
-        None,
-        None,
-        PageChrome::static_export(false),
-    );
+    let html_static =
+        views::render_static_card_page(&ws, td, &ws_eval, "c1", PageChrome::static_export(false));
     assert!(!html_static.contains("Copy card context"));
     assert!(!html_static.contains("Copy blind referee prompt"));
 
@@ -573,19 +541,16 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
             model_family: None,
         },
     );
-    let html_some = views::render_claim_workbench(
-        &ws,
+    let html_some = views::render_card_modal_fragment(&views::CardModalRenderReq {
+        ws: &ws,
         td,
-        &ws_eval,
-        &empty_drivers,
-        Some("c1"),
-        "all",
-        false,
-        None,
-        None,
-        None,
-        PageChrome::local_edit("tok", crate::sync::SyncNavIndicator::Clean),
-    );
+        ws_eval: &ws_eval,
+        card_id: "c1",
+        mode: AccessMode::LocalEdit,
+        drivers: Some(&empty_drivers),
+        active_jobs: &active_jobs,
+        auto_fidelity_label: None,
+    });
     assert!(html_some.contains("name=\"driver\""));
     assert!(html_some.contains("local-sh (CLI)"));
     assert!(!html_some.contains("missing-cli"));
@@ -671,12 +636,12 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
     ));
     let app = build_router(st);
 
-    // 1. Math GAP on Workbench: shows actual lead finding, jump link, action cue, and de-emphasized CTA
+    // 1. Math GAP on Card Studio Modal: shows actual lead finding
     let r_math = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/math-gap")
+                .uri("/t/t1/c/math-gap/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -694,20 +659,15 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
             .to_vec(),
     )
     .unwrap();
-    assert!(
-        math_html.contains("<strong>Referee gap:</strong> (1) Descent modulo Delta_L is unproved.")
-    );
-    assert!(math_html.contains("jumpToRefereeReport()"));
-    assert!(math_html.contains("Expand <code>## Proof</code>"));
-    assert!(math_html.contains(r#"id="rr-referee-section""#));
-    assert!(!math_html.contains(r#"<button type="button" class="primary" data-copy-prompt-url="#));
+    assert!(math_html.contains("Referee GAP: (1) Descent modulo Delta_L is unproved."));
+    assert!(math_html.contains(r#"data-cm-tab="referee""#));
 
-    // 2. Deterministic pre-check GAP on Workbench: clearly distinguished from LLM critique
+    // 2. Deterministic pre-check GAP on Card Studio Modal: clearly distinguished from LLM critique
     let r_pre = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/precheck-gap")
+                .uri("/t/t1/c/precheck-gap/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -725,9 +685,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
             .to_vec(),
     )
     .unwrap();
-    assert!(pre_html.contains("<strong>Pre-check blocked:</strong> [HANDWAVE_PHRASE]"));
-    assert!(pre_html.contains("Fix the pre-check issue in this card"));
-    assert!(pre_html.contains("Pre-check blocked</span>"));
+    assert!(pre_html.contains("Pre-check: [HANDWAVE_PHRASE]"));
 
     // 3. Crank Board surfaces both specific findings and unchangedRefBlocked flag
     let r_board = app
@@ -806,7 +764,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/math-gap")
+                .uri("/t/t1/c/math-gap/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -825,8 +783,6 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
     )
     .unwrap();
     assert!(after_html.contains("Verified (human, gap waived)"));
-    assert!(after_html.contains("Verdict: GAP (waived)"));
-    assert!(after_html.contains("waived referee gap"));
     assert!(after_html.contains("Routine descent step verified by hand"));
 
     //    - FAIL referee verdict can never be waived via HTTP (400)
@@ -919,12 +875,12 @@ async fn wikilinks_render_across_workbench_notes_routes_and_live_preview() {
     ));
     let app = build_router(st);
 
-    // 1. Workbench card view
+    // 1. Card Studio Modal view
     let r_card = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/main-thm")
+                .uri("/t/t1/c/main-thm/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -978,7 +934,7 @@ async fn wikilinks_render_across_workbench_notes_routes_and_live_preview() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/dead-direct-route")
+                .uri("/t/t1/c/dead-direct-route/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -1091,7 +1047,7 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/c/c1/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -1112,8 +1068,6 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
     assert!(wb_html.contains("Pass #1: PASS"));
     assert!(wb_html.contains("Pass #2: GAP"));
     assert!(wb_html.contains("opus · effort=max"));
-    assert!(wb_html.contains("Get second opinion"));
-    assert!(wb_html.contains("Run second opinion"));
 
     let r_set = app
         .oneshot(
@@ -1219,12 +1173,12 @@ provenance = "abstract_only"
     ));
     let app = build_router(st);
 
-    // 1. Workbench card view on root-lem: separated panels + granular header breakdown, no "Tainted:"
+    // 1. Card Studio Modal on root-lem shows blockers without "Tainted:"
     let r_wb = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/root-lem?filter=signoff")
+                .uri("/t/t1/c/root-lem/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -1241,39 +1195,9 @@ provenance = "abstract_only"
             .to_vec(),
     )
     .unwrap();
-    assert!(wb_html.contains("1 sign-off · 1 source caveat"));
     assert!(!wb_html.contains("Tainted:"));
-    assert!(wb_html.contains("<h2>Human sign-off</h2>"));
-    assert!(wb_html.contains("<h2>Source caveats</h2>"));
-    assert!(wb_html.contains(">Sign-off</a>"));
-    // Direct-root Sign-off sidebar filter includes root-lem and excludes inherited-only down-lem.
-    assert!(wb_html.contains(r#"data-card-key="t1/root-lem""#));
-    assert!(!wb_html.contains(r#"data-card-key="t1/down-lem""#));
-
-    // Legacy ?filter=stale alias maps cleanly to the same direct-root Sign-off filter.
-    let r_legacy = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/c/root-lem?filter=stale")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let legacy_html = String::from_utf8(
-        r_legacy
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(legacy_html.contains(r#"data-card-key="t1/root-lem""#));
-    assert!(!legacy_html.contains(r#"data-card-key="t1/down-lem""#));
+    assert!(wb_html.contains("SRC?"));
+    assert!(wb_html.contains("Blockers ("));
 
     // 2. Board uses SRC? badge and updated legend, never TAINT
     let r_board = app
@@ -1393,7 +1317,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/c/c1/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -1429,7 +1353,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/c/c1/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -1480,7 +1404,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/c/c1/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -1571,12 +1495,12 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
     ));
     let app = build_router(Arc::clone(&state));
 
-    // 1. Workbench renders Referee ABSTAIN blocker, Sign-off tab includes c1, preview drawer shows ABSTAIN.
+    // 1. Card Studio Modal renders Referee ABSTAIN blocker, preview drawer shows ABSTAIN.
     let wb_html = String::from_utf8(
         app.clone()
             .oneshot(
                 Request::builder()
-                    .uri("/t/t1/c/c1?filter=signoff")
+                    .uri("/t/t1/c/c1/modal")
                     .header(header::HOST, "127.0.0.1:8765")
                     .body(Body::empty())
                     .unwrap(),
@@ -1593,7 +1517,6 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
     .unwrap();
     assert!(wb_html.contains("Referee ABSTAIN:"));
     assert!(wb_html.contains("External table not inlined."));
-    assert!(wb_html.contains("referee abstained on current hash"));
 
     let drawer_html = String::from_utf8(
         app.clone()
@@ -1694,7 +1617,7 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
     let unanch_html = String::from_utf8(
         app2.oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/c/c1/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -1781,18 +1704,29 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         loc_locked.contains("?err="),
         "expected ?err= redirect for locked card, got {loc_locked}"
     );
-    // Rendering the redirected URL shows the error alert banner
-    let locked_page = String::from_utf8(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri(loc_locked)
-                    .header(header::HOST, "127.0.0.1:8765")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
+    assert!(
+        loc_locked.contains("has%20a%20locked%20statement"),
+        "expected locked error in redirect query, got {loc_locked}"
+    );
+    // Async JSON request for locked card returns 400 with structured error message
+    let r_locked_json = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/kind")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::ACCEPT, "application/json")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=csrf-kind&kind=definition"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_locked_json.status(), StatusCode::BAD_REQUEST);
+    let locked_body = String::from_utf8(
+        r_locked_json
             .into_body()
             .collect()
             .await
@@ -1801,8 +1735,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
             .to_vec(),
     )
     .unwrap();
-    assert!(locked_page.contains(r#"<div class="alert error">"#));
-    assert!(locked_page.contains("has a locked statement"));
+    assert!(locked_body.contains("has a locked statement"));
 
     // 2. Unlock, then try downgrade without force -> refuses because substantive proof exists
     let ws1 = Workspace::load(root).unwrap();
@@ -1869,7 +1802,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         app.clone()
             .oneshot(
                 Request::builder()
-                    .uri("/t/t1/c/c1")
+                    .uri("/t/t1/c/c1/modal")
                     .header(header::HOST, "127.0.0.1:8765")
                     .body(Body::empty())
                     .unwrap(),
@@ -1892,10 +1825,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         !def_html.contains("dot-amber"),
         "downgraded Definition must not show stale referee amber dot"
     );
-    assert!(
-        def_html.contains("Prior claim referee record"),
-        "prior claim referee record should be kept quietly in collapsed details"
-    );
+    assert!(def_html.contains("DEF"));
 
     // 4. Ingest-to-Audit bridge: create source + excerpt + card via create_card_from_excerpt,
     //    verify Workbench Premises link, Library "Audited by" row, exclusion from + Link picker,
@@ -1928,12 +1858,12 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
     .unwrap();
     assert_eq!(created.slug, "audit-thm-1");
 
-    // Workbench shows Audited excerpt link and excludes it from + Link picker
+    // Card Studio Modal shows Audits excerpt link
     let audit_html = String::from_utf8(
         app.clone()
             .oneshot(
                 Request::builder()
-                    .uri("/t/t1/c/audit-thm-1")
+                    .uri("/t/t1/c/audit-thm-1/modal")
                     .header(header::HOST, "127.0.0.1:8765")
                     .body(Body::empty())
                     .unwrap(),
@@ -1948,12 +1878,8 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
             .to_vec(),
     )
     .unwrap();
-    assert!(audit_html.contains("Audited excerpt"));
+    assert!(audit_html.contains("Audits excerpt"));
     assert!(audit_html.contains(&format!(r#"href="/library/{sid}/e/{ex_slug}?t=t1""#)));
-    assert!(
-        !audit_html.contains(&format!(r#"value="{ex_ref}""#)),
-        "audited_excerpt must be filtered out of + Link premise/source picker"
-    );
 
     // Library excerpt view renders Audited by (1)
     let lib_html = String::from_utf8(
@@ -2090,12 +2016,12 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
         .unwrap();
     assert_eq!(r_bad_ref.status(), StatusCode::BAD_REQUEST);
 
-    // 2. ReadOnly Workbench shows collapsed Statement fidelity check & Last check, with zero POST forms
+    // 2. ReadOnly Card Studio Modal shows Statement fidelity check & Last check, with zero POST forms
     let ro_wb = String::from_utf8(
         ro_app
             .oneshot(
                 Request::builder()
-                    .uri("/t/t1/c/c1")
+                    .uri("/t/t1/c/c1/modal")
                     .header(header::HOST, "127.0.0.1:8765")
                     .body(Body::empty())
                     .unwrap(),
@@ -2114,10 +2040,9 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
     assert!(ro_wb.contains("Copy blind fidelity prompt"));
     assert!(ro_wb.contains("Exact match."));
     assert!(ro_wb.contains(r#"data-has-auto="1""#));
-    assert!(!ro_wb.contains("is-fid-unavailable"));
     assert!(!ro_wb.to_ascii_lowercase().contains("method=\"post\""));
 
-    // 2b. Plain card with no git history and no audited_excerpt dims fidelity controls and returns web-friendly error
+    // 2b. Plain card with no git history and no audited_excerpt disables fidelity controls and returns web-friendly error
     crate::workspace::create_card(root, "t1", "c2", "Plain claim", CardKind::Claim).unwrap();
     let live_state = Arc::new(AppState::new(
         canon.clone(),
@@ -2131,7 +2056,7 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/t/t1/c/c2")
+                    .uri("/t/t1/c/c2/modal")
                     .header(header::HOST, "127.0.0.1:8765")
                     .body(Body::empty())
                     .unwrap(),
@@ -2146,10 +2071,12 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
             .to_vec(),
     )
     .unwrap();
-    assert!(live_c2.contains("is-fid-unavailable"));
-    assert!(live_c2.contains("(no baseline)"));
+    assert!(live_c2.contains("Auto (no baseline yet)"));
     assert!(live_c2.contains(r#"data-has-auto="0""#));
-    assert!(live_c2.contains(r#"id="wb-fid-copy" type="button" class="btn-link" disabled"#));
+    assert!(
+        live_c2.contains(r#"id="cm-fid-copy""#)
+            && live_c2.contains("disabled>Copy blind fidelity prompt")
+    );
 
     let r_nobase = live_app
         .oneshot(
@@ -2230,36 +2157,31 @@ async fn workbench_check_failure_memory_empty_output_readonly_export_and_dead_en
         .unwrap()
     };
 
-    // 1. Clean card (unrun, zero failure history): zero history drawer and zero capture forms.
+    // 1. Clean card (unrun, zero failure history): zero history drawer.
     let csrf = "cx-csrf-token";
     let app = mk_router(AccessMode::LocalEdit, csrf);
-    let html_clean = fetch_html(app.clone(), "/t/t1/c/c1").await;
-    assert!(!html_clean.contains("rr-check-failure-history"));
-    assert!(!html_clean.contains("rr-cx-capture"));
+    let html_clean = fetch_html(app.clone(), "/t/t1/c/c1/modal").await;
+    assert!(!html_clean.contains("cm-check-failure-history"));
 
-    // 2. Failing check with EMPTY stdout/stderr still renders Output <details> + Log dead end form.
+    // 2. Failing check with EMPTY stdout/stderr still renders Output <details>.
     let ws1 = Workspace::load(root).unwrap();
     let r_empty = crate::runners::run_bound_check(&ws1, "t1", "c1", "cx")
         .await
         .unwrap();
     assert!(!r_empty.passed);
-    let html_fail = fetch_html(app.clone(), "/t/t1/c/c1").await;
+    let html_fail = fetch_html(app.clone(), "/t/t1/c/c1/modal").await;
     assert!(
         html_fail.contains("(no stdout/stderr captured)"),
         "empty failing check must still render Output details"
     );
-    assert!(
-        html_fail.contains("class=\"rr-cx-capture\""),
-        "empty failing check must still render Log dead end capture form"
-    );
     // Active failing check must NOT be duplicated inside Prior check failures!
     assert!(
-        !html_fail.contains("rr-check-failure-history"),
+        !html_fail.contains("cm-check-failure-history"),
         "currently displayed failing check must not duplicate in Prior check failures"
     );
 
     // 3. Record a second failure containing triple backticks, then pass the check:
-    // Prior check failures (2) renders collapsed with capture form in mutable mode.
+    // Prior check failures (2) renders collapsed.
     std::fs::write(
         root.join("threads/t1/checks/cx.sh"),
         "#!/bin/sh\nprintf '```\\n## Notes\\ncx $n=4$\\n```\\n' >&2\nexit 1\n",
@@ -2280,17 +2202,15 @@ async fn workbench_check_failure_memory_empty_output_readonly_export_and_dead_en
         .unwrap();
     assert!(r_pass.passed);
 
-    let html_pass = fetch_html(app.clone(), "/t/t1/c/c1").await;
-    assert!(html_pass.contains("id=\"rr-check-failure-history\""));
+    let html_pass = fetch_html(app.clone(), "/t/t1/c/c1/modal").await;
+    assert!(html_pass.contains("id=\"cm-check-failure-history\""));
     assert!(html_pass.contains("Prior check failures (2)"));
-    assert!(html_pass.contains("class=\"rr-cx-capture\""));
     assert!(html_pass.contains("cx $n=4$"));
 
     // 4. Read-only mode and StaticExport show Prior check failures with ZERO POST forms!
     let ro_app = mk_router(AccessMode::ReadOnly, "");
-    let html_ro = fetch_html(ro_app, "/t/t1/c/c1").await;
+    let html_ro = fetch_html(ro_app, "/t/t1/c/c1/modal").await;
     assert!(html_ro.contains("Prior check failures (2)"));
-    assert!(!html_ro.contains("rr-cx-capture"));
     assert!(!html_ro.contains("<form"));
 
     let export_dir = tmp.path().join("site");
@@ -2478,8 +2398,8 @@ async fn signed_by_attribution_renders_in_details_panels_only_and_handles_unset_
         }
     };
 
-    // 1. Workbench right rail shows `by Ada Lovelace`.
-    let wb_html = fetch("/t/t1/c/c1".into()).await;
+    // 1. Card Studio Modal shows `by Ada Lovelace`.
+    let wb_html = fetch("/t/t1/c/c1/modal".into()).await;
     assert!(wb_html.contains("by Ada Lovelace"));
 
     // 2. Board preview drawers show `by Ada Lovelace`, while Board page proper does NOT clutter card tiles!
@@ -2514,15 +2434,15 @@ async fn signed_by_attribution_renders_in_details_panels_only_and_handles_unset_
     let mut ev_anon = ev.clone();
     ev_anon.human_signoff.as_mut().unwrap().signed_by = None;
     ws.save_evidence("t1", "c1", &ev_anon).unwrap();
-    let wb_anon = fetch("/t/t1/c/c1".into()).await;
+    let wb_anon = fetch("/t/t1/c/c1/modal".into()).await;
     assert!(!wb_anon.contains("Ada Lovelace"));
     let signoff_start = wb_anon
-        .find("Human sign-off:")
+        .find("Signed for revision")
         .expect("sign-off line must still render when signed_by is unset");
     let signoff_tail = &wb_anon[signoff_start..];
     let signoff_line = &signoff_tail[..signoff_tail.find("</div>").unwrap_or(signoff_tail.len())];
     let signoff_prefix = signoff_line
-        .split(" (Checked line by line)")
+        .split("(Checked line by line)")
         .next()
         .unwrap_or(signoff_line);
     assert!(
@@ -2626,48 +2546,24 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
     };
 
     let app = mk_router(AccessMode::LocalEdit);
-    // 1. Non-Lean card has zero Lean button and zero .ws-lean-col.
-    let plain_html = fetch(app.clone(), "/t/t1/c/plain").await;
-    assert!(!plain_html.contains("data-mode-btn=\"lean\""));
-    assert!(!plain_html.contains("class=\"ws-lean-col\""));
+    // 1. Non-Lean card has zero Lean companion tab.
+    let plain_html = fetch(app.clone(), "/t/t1/c/plain/modal").await;
+    assert!(!plain_html.contains("data-cm-tab=\"lean\""));
+    assert!(!plain_html.contains("data-cm-panel=\"lean\""));
 
-    // 2. Formal Claim renders side-by-side Lean pane outside <form>, highlights target line,
-    // links imported owner card `t1/def1`, and shows Inspect Lean.
-    let c1_html = fetch(app.clone(), "/t/t1/c/c1").await;
-    assert!(c1_html.contains("data-mode-btn=\"lean\""));
-    assert!(c1_html.contains("id=\"split-ws\""));
-    assert!(c1_html.contains("class=\"ws-editor-col\""));
-    assert!(c1_html.contains("data-inline-save=\"1\""));
-    let editor_form_idx = c1_html
-        .find("action=\"/t/t1/c/c1/save\"")
-        .expect("card save form missing");
-    let editor_form_end = editor_form_idx
-        + c1_html[editor_form_idx..]
-            .find("</form>")
-            .expect("card save </form> missing");
-    let lean_col_idx = c1_html
-        .find("class=\"ws-lean-col\"")
-        .expect("Lean pane missing");
-    assert!(
-        lean_col_idx > editor_form_end,
-        "Lean pane must render outside the card save <form>"
-    );
-    assert!(c1_html.contains(&format!(
-        r#"src="{}""#,
-        crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
-    )));
-    assert!(c1_html.contains("class=\"lean-line is-target\" data-lean-line=\"3\""));
-    assert!(c1_html.contains("Jump to target"));
-    assert!(c1_html.contains("Inspect Lean"));
-    assert!(c1_html.contains("Local imports (1)"));
+    // 2. Formal Claim renders read-only Lean companion tab, highlights target decl, and links dep `def1`.
+    let c1_html = fetch(app.clone(), "/t/t1/c/c1/modal").await;
+    assert!(c1_html.contains("data-cm-tab=\"lean\""));
+    assert!(c1_html.contains("data-cm-panel=\"lean\""));
+    assert!(c1_html.contains("class=\"cm-lean-hl\""));
     assert!(c1_html.contains("href=\"/t/t1/c/def1\""));
 
-    // 3. Definition card with lean_file also renders the Lean pane.
-    let def_html = fetch(app.clone(), "/t/t1/c/def1").await;
-    assert!(def_html.contains("data-mode-btn=\"lean\""));
-    assert!(def_html.contains("class=\"lean-line is-target\" data-lean-line=\"2\""));
+    // 3. Definition card with lean_file also renders the Lean companion tab.
+    let def_html = fetch(app.clone(), "/t/t1/c/def1/modal").await;
+    assert!(def_html.contains("data-cm-tab=\"lean\""));
+    assert!(def_html.contains("class=\"cm-lean-hl\""));
 
-    // 4. Stale receipt after modifying imported Defs.lean surfaces Changed Lean import(s) in right rail.
+    // 4. Stale receipt after modifying imported Defs.lean surfaces Changed Lean import(s) in Audit panel.
     let ws0 = Workspace::load(root).unwrap();
     let eval0 = evaluate_workspace(&ws0);
     let st0 = eval0.card("t1", "c1").unwrap();
@@ -2699,24 +2595,24 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
         "namespace Demo\ndef GapDef (n : Nat) : Nat := n + 2\nend Demo\n",
     )
     .unwrap();
-    let stale_html = fetch(app.clone(), "/t/t1/c/c1").await;
+    let stale_html = fetch(app.clone(), "/t/t1/c/c1/modal").await;
     assert!(
         stale_html.contains("Changed Lean import(s):")
             && stale_html.contains("threads/t1/formal/Demo/Defs.lean"),
-        "expected changed import note in right rail"
+        "expected changed import note in Audit panel"
     );
 
-    // 5. ReadOnly mode and StaticExport BOTH render Lean pane with zero <form> tags and valid rewritten links!
-    let ro_html = fetch(mk_router(AccessMode::ReadOnly), "/t/t1/c/c1").await;
-    assert!(ro_html.contains("data-mode-btn=\"lean\""));
-    assert!(ro_html.contains("class=\"ws-lean-col\""));
+    // 5. ReadOnly mode and StaticExport BOTH render Lean companion tab with zero <form> tags and valid rewritten links!
+    let ro_html = fetch(mk_router(AccessMode::ReadOnly), "/t/t1/c/c1/modal").await;
+    assert!(ro_html.contains("data-cm-tab=\"lean\""));
+    assert!(ro_html.contains("data-cm-panel=\"lean\""));
     assert!(!ro_html.contains("<form"));
 
     let export_dir = tmp.path().join("site");
     crate::export::export_static_site(root, &export_dir, false).unwrap();
     let exp_html = std::fs::read_to_string(export_dir.join("t/t1/c/c1/index.html")).unwrap();
-    assert!(exp_html.contains("data-mode-btn=\"lean\""));
-    assert!(exp_html.contains("class=\"ws-lean-col\""));
+    assert!(exp_html.contains("data-cm-tab=\"lean\""));
+    assert!(exp_html.contains("data-cm-panel=\"lean\""));
     assert!(!exp_html.contains("<form"));
     assert!(exp_html.contains("href=\"../../../../t/t1/c/def1/index.html\""));
     assert!(export_dir.join("t/t1/c/def1/index.html").is_file());
@@ -2903,7 +2799,7 @@ async fn verify_enforces_override_notes_on_gap_modified_checks_formal_and_blocks
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/c/c1")
+                .uri("/t/t1/c/c1/modal")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
@@ -2914,7 +2810,7 @@ async fn verify_enforces_override_notes_on_gap_modified_checks_formal_and_blocks
     let wb_fail_bytes = wb_fail_resp.into_body().collect().await.unwrap().to_bytes();
     let wb_fail_html = String::from_utf8_lossy(&wb_fail_bytes);
     assert!(wb_fail_html.contains("Current referee verdict is FAIL"));
-    assert!(!wb_fail_html.contains("action=\"/t/t1/c/c1/verify\""));
+    assert!(!wb_fail_html.contains("data-cm-act=\"signoff\""));
 
     // 2. Current GAP verdict with waive_gap=false and empty note MUST be rejected (400),
     //    and non-empty note without waive_gap records `open referee gap on current hash`.
@@ -3023,13 +2919,13 @@ async fn polling_symlink_cycle_ignore_dirs_and_readonly_job_suppression() {
     let app = TestApp::local_edit(root);
     let ro = TestApp::read_only(root);
 
-    // 1. ReadOnly suppresses `?job=` on both Workbench and Notes so no broken SSE `EventSource` mounts.
-    let ro_wb = ro.get_ok("/t/t1/c/c1?job=evil-job-1").await;
+    // 1. ReadOnly suppresses `?job=` on both Card Studio Modal and Notes so no broken SSE `EventSource` mounts.
+    let ro_wb = ro.get_ok("/t/t1/c/c1/modal?job=evil-job-1").await;
     assert!(
         !ro_wb.contains(r#"id="job-live-log""#)
             && !ro_wb.contains("EventSource")
             && !ro_wb.contains("/api/jobs/"),
-        "ReadOnly workbench must ignore ?job="
+        "ReadOnly card modal must ignore ?job="
     );
     let ro_notes = ro.get_ok("/t/t1/notes?job=evil-job-1").await;
     assert!(
@@ -3327,10 +3223,10 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
             .contains("err=Thread%20title%20cannot%20be%20empty.")
     );
 
-    // 3. Single shared `#sync-banner` in page_shell on Workbench/Notes/Library/Ledger, `beforeunload`,
-    //    `data-inline-save="1"`, `data-no-dirty="1"` on quick-adds, and `hx-disabled-elt="this"`.
+    // 3. Single shared `#sync-banner` in page_shell on Board/Notes/Library/Ledger, `beforeunload`,
+    //    `data-no-dirty="1"` on quick-adds, and `hx-disabled-elt="this"`.
     for path in [
-        "/t/t1/c/c1",
+        "/t/t1/graph",
         "/t/t1/notes?file=draft.tex",
         "/library/p1/e/theorem-1",
         "/t/t1/ledger",
@@ -3352,10 +3248,6 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
         );
         assert!(html.contains("action=\"/threads/new\" class=\"form-stack\" data-no-dirty=\"1\""));
     }
-    let wb_html = app.get_ok("/t/t1/c/c1").await;
-    assert!(wb_html.contains("data-inline-save=\"1\""));
-    assert!(wb_html.contains("action=\"/t/t1/cards/new\" class=\"quick-add\" data-no-dirty=\"1\""));
-    assert!(wb_html.contains("action=\"/t/t1/notes/new\" class=\"quick-add\" data-no-dirty=\"1\""));
     let notes_html = app.get_ok("/t/t1/notes?file=draft.tex").await;
     assert!(notes_html.contains("hx-disabled-elt=\"this\""));
     assert!(notes_html.contains("data-compile-warn-dirty=\"1\""));
@@ -3394,8 +3286,8 @@ async fn job_cancel_endpoint_cancels_running_referee_and_enforces_states() {
 
     // Non-cancellable running job -> 400
     let non_cancel_guard = register_job(&app.state, "check-nc-1".to_string());
-    let wb_nc = app.get_ok("/t/t1/c/c1?job=check-nc-1").await;
-    assert!(!wb_nc.contains("id=\"job-live-cancel\""));
+    let modal_nc = app.get_ok("/t/t1/c/c1/modal").await;
+    assert!(!modal_nc.contains("data-job-cancel-url=\"/api/jobs/check-nc-1/cancel\""));
     let r_400 = app.post_json("/api/jobs/check-nc-1/cancel", "{}").await;
     assert_eq!(r_400.status(), StatusCode::BAD_REQUEST);
     drop(non_cancel_guard);
@@ -3424,13 +3316,13 @@ async fn job_cancel_endpoint_cancels_running_referee_and_enforces_states() {
         serde_json::from_str(&TestApp::body_text(start_resp).await).unwrap();
     let job_id = started["job_id"].as_str().unwrap().to_string();
 
-    // Workbench page for this card must expose the Cancel button bound to this job
-    let wb_live = app.get_ok("/t/t1/c/c1").await;
+    // Card Studio Modal for this card must expose the Cancel button bound to this job
+    let modal_live = app.get_ok("/t/t1/c/c1/modal").await;
     assert!(
-        wb_live.contains(&format!(
-            r#"id="job-live-cancel" class="btn-danger ctrl-sm" data-job-cancel-url="/api/jobs/{job_id}/cancel""#
+        modal_live.contains(&format!(
+            r#"id="cm-job-cancel" class="btn xs danger" data-job-cancel-url="/api/jobs/{job_id}/cancel""#
         )),
-        "live referee workbench view must render #job-live-cancel"
+        "live referee Card Studio Modal must render #cm-job-cancel"
     );
 
     // Cancel the running referee pass
@@ -3537,16 +3429,12 @@ async fn workbench_referee_report_renders_markdown_subchecks_and_modal_safely() 
     .unwrap();
 
     let app = TestApp::local_edit(root);
-    let html = app.get_ok("/t/t1/c/c1").await;
-    assert!(html.contains(r#"class="rr-verdict-notes md-rendered""#));
+    let html = app.get_ok("/t/t1/c/c1/modal").await;
     assert!(html.contains("<strong>Step 2 gap:</strong>"));
     assert!(html.contains("<li>Check boundary"));
     assert!(html.contains("PROOF <strong>FAIL</strong>"));
     assert!(html.contains("CHECK <strong>PASS</strong>"));
-    assert!(html.contains(r#"id="wb-ref-report-modal""#));
-    assert!(html.contains(r#"id="wb-ref-report-data""#));
-    assert!(html.contains(r#"data-ref-report-open="0""#));
-    assert!(html.contains(r#"data-ref-report-open="history""#));
+    assert!(html.contains("Legacy summary-only finding on prior revision."));
     assert!(!html.contains("<script>alert(1)</script>"));
 
     // Board renders Reports button, report modal, and refereeReportCount metadata.
@@ -3598,7 +3486,7 @@ async fn preview_uses_edited_deps_referer_preserves_filter_and_zero_thread_works
     assert!(pv_html.contains(r#"href="/t/t2/c/helper-lemma""#));
     assert!(pv_html.contains(r#"data-cross-thread="1""#));
 
-    // 2. Card save preserves same-origin Referer filter and inactive query params.
+    // 2. Card save via raw alias `/save` returns JSON ok + redirect.
     let orig = std::fs::read_to_string(root.join("threads/t1/cards/c1.md")).unwrap();
     let sha = crate::merkle::sha256_bytes(orig.as_bytes());
     let save_resp = app
@@ -3610,10 +3498,6 @@ async fn preview_uses_edited_deps_referer_preserves_filter_and_zero_thread_works
                 .uri("/t/t1/c/c1/save")
                 .header(header::HOST, &app.host)
                 .header(header::ORIGIN, format!("http://{}", app.host))
-                .header(
-                    header::REFERER,
-                    format!("http://{}/t/t1/c/c1?filter=frontier&inactive=1", app.host),
-                )
                 .header(header::ACCEPT, "application/json")
                 .header("x-autocrank-csrf", &app.state.csrf_token)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -3628,9 +3512,8 @@ async fn preview_uses_edited_deps_referer_preserves_filter_and_zero_thread_works
     assert_eq!(save_resp.status(), StatusCode::OK);
     let save_json: serde_json::Value =
         serde_json::from_str(&TestApp::body_text(save_resp).await).unwrap();
-    let redir = save_json["redirect"].as_str().unwrap();
-    assert!(redir.contains("filter=frontier"), "got {redir}");
-    assert!(redir.contains("inactive=1"), "got {redir}");
+    assert_eq!(save_json["ok"], true);
+    assert_eq!(save_json["redirect"].as_str(), Some("/t/t1/c/c1?msg=Saved"));
 
     // 3. Zero-thread workspace renders styled page on `/` and redirects secondary pages to `/`.
     let empty_dir = tempdir().unwrap();
@@ -3661,4 +3544,125 @@ async fn preview_uses_edited_deps_referer_preserves_filter_and_zero_thread_works
             Some("/")
         );
     }
+}
+
+#[tokio::test]
+async fn card_studio_structured_edit_conflict_lock_and_legacy_redirects() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "cm-edit", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Main Claim", CardKind::Claim).unwrap();
+    create_card(root, "t1", "d1", "Helper Def", CardKind::Definition).unwrap();
+    let app = TestApp::local_edit(root);
+
+    // 1. Legacy GET routes validate slug/existence (400/404) and 307 redirect to Board.
+    assert_eq!(
+        app.get_status("/t/bad%20slug").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(app.get_status("/t/missing").await, StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.get_status("/t/t1/c/missing").await,
+        StatusCode::NOT_FOUND
+    );
+    let r_t = app.get("/t/t1?msg=Hi").await;
+    assert_eq!(r_t.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        r_t.headers().get(header::LOCATION).unwrap(),
+        "/t/t1/graph?msg=Hi"
+    );
+    let r_c = app.get("/t/t1/c/c1?err=Oops").await;
+    assert_eq!(r_c.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        r_c.headers().get(header::LOCATION).unwrap(),
+        "/t/t1/graph?card=c1&err=Oops"
+    );
+    let r_r = app.get("/t/t1/routes").await;
+    assert_eq!(r_r.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(r_r.headers().get(header::LOCATION).unwrap(), "/t/t1/graph");
+
+    // 2. Sections mode saves title/statement/proof/deps and updates sha256; stale sha returns 409 + disk_raw.
+    let card_path = root.join("threads/t1/cards/c1.md");
+    let sha0 = crate::merkle::sha256_bytes(&fs::read(&card_path).unwrap());
+    let r_ok = app
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": sha0,
+                "mode": "sections",
+                "title": "Renamed Claim",
+                "statement": "Every $x$ works.",
+                "proof": "Follows from [[d1]].",
+                "notes": "Initial remark.",
+                "deps": ["d1"]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    let j_ok: serde_json::Value = serde_json::from_str(&TestApp::body_text(r_ok).await).unwrap();
+    assert_eq!(j_ok["ok"], true);
+    let sha1 = j_ok["raw_sha256"].as_str().unwrap().to_string();
+    assert_ne!(sha1, sha0);
+    assert_eq!(j_ok["hash_changed"], true);
+
+    let r_conflict = app
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": sha0,
+                "mode": "note_only",
+                "notes": "Stale attempt"
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_conflict.status(), StatusCode::CONFLICT);
+    let j_conf: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_conflict).await).unwrap();
+    assert!(
+        j_conf["disk_raw"]
+            .as_str()
+            .unwrap()
+            .contains("Renamed Claim")
+    );
+
+    // 3. NoteOnly preserves Merkle hash exactly while updating ## Notes.
+    let r_note = app
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": sha1,
+                "mode": "note_only",
+                "notes": "Updated unhashed remark."
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_note.status(), StatusCode::OK);
+    let j_note: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_note).await).unwrap();
+    assert_eq!(j_note["hash_changed"], false);
+    assert_eq!(j_note["statement_changed"], false);
+    let sha2 = j_note["raw_sha256"].as_str().unwrap().to_string();
+
+    // 4. Locking statement blocks statement edits in Sections mode (409) while still permitting proof edits.
+    let ws_lock = Workspace::load(root).unwrap();
+    crate::workspace::lock_card_statement(&ws_lock, "t1", "c1", false).unwrap();
+    let r_locked = app
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": sha2,
+                "mode": "sections",
+                "title": "Renamed Claim",
+                "statement": "Changed locked statement.",
+                "proof": "Follows from [[d1]].",
+                "notes": "Updated unhashed remark.",
+                "deps": ["d1"]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_locked.status(), StatusCode::CONFLICT);
 }

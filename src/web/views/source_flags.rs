@@ -62,9 +62,9 @@ pub(super) fn render_excerpt_erratum_banner(
                 && ws.card(t, c).is_some()
             {
                 let href = escape_html(&crate::web::urls::card_url(t, c));
+                let raw_e = escape_html(raw);
                 format!(
-                    r#" &middot; Superseded by <a class="chip-hairline" href="{href}">{}</a>"#,
-                    escape_html(raw)
+                    r#" &middot; Superseded by <a class="chip-hairline" href="{href}" data-card-modal="{raw_e}">{raw_e}</a>"#
                 )
             } else {
                 format!(

@@ -104,23 +104,43 @@
   }
 
   // ---------- View mode & half-screen 2-pane ceiling ----------
+  window.Autocrank.manualMode = false;
+
+  function setViewMode(mode, persist) {
+    var el = document.getElementById("split-ws");
+    if (!el) return;
+    el.setAttribute("data-view-mode", mode);
+    document.querySelectorAll("[data-mode-btn]").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-mode-btn") === mode);
+    });
+    if (persist !== false) {
+      window.Autocrank.manualMode = true;
+    }
+  }
+
+  function applyResponsiveViewMode(force) {
+    var ws = document.getElementById("split-ws");
+    if (!ws || ws.hasAttribute("data-readonly") || (!force && window.Autocrank.manualMode)) return;
+    var pref = document.documentElement.getAttribute("data-editor-default") || "auto";
+    if (pref === "preview" || pref === "split") {
+      setViewMode(pref, false);
+      return;
+    }
+    if (ws.hasAttribute("data-keep-editor")) {
+      setViewMode(window.innerWidth >= 1100 ? "split" : "edit", false);
+      return;
+    }
+    setViewMode(window.innerWidth >= 1720 ? "split" : "preview", false);
+  }
+  window.Autocrank.applyResponsiveViewMode = applyResponsiveViewMode;
+
   document.querySelectorAll("[data-mode-btn]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       var mode = btn.getAttribute("data-mode-btn");
       if (mode === "split" && window.innerWidth <= 1160) {
         setRightBenchHidden(true);
       }
-      if (mode && typeof window.setViewMode === "function") {
-        window.setViewMode(mode, true);
-      } else {
-        var ws = document.getElementById("split-ws");
-        if (ws && mode) {
-          ws.setAttribute("data-view-mode", mode);
-          document.querySelectorAll("[data-mode-btn]").forEach(function (b) {
-            b.classList.toggle("active", b.getAttribute("data-mode-btn") === mode);
-          });
-        }
-      }
+      if (mode) setViewMode(mode, true);
     });
   });
 
@@ -130,8 +150,7 @@
     var ws = document.getElementById("split-ws");
     if (!benchHidden && ws && ws.getAttribute("data-view-mode") === "split") {
       var targetMode = (document.activeElement === editor) ? "edit" : "preview";
-      if (typeof window.setViewMode === "function") window.setViewMode(targetMode, false);
-      else ws.setAttribute("data-view-mode", targetMode);
+      setViewMode(targetMode, false);
     }
   }
 
@@ -144,8 +163,12 @@
     });
   }
   document.addEventListener("DOMContentLoaded", function () {
+    applyResponsiveViewMode();
     enforceTwoPaneCeiling();
-    window.addEventListener("resize", enforceTwoPaneCeiling);
+    window.addEventListener("resize", function () {
+      applyResponsiveViewMode();
+      enforceTwoPaneCeiling();
+    });
   });
 
   // ---------- Side Bench tabs, figures, & scripts ----------
@@ -814,7 +837,7 @@
             dom.postForm("/t/" + encThread + "/c/" + encodeURIComponent(chk.card) + "/run-check", {
               csrf: dom.csrf(),
               check_id: chk.check_id,
-            }).then(function (r) {
+            }, { headers: { "X-Autocrank-Async": "1", "Accept": "application/json" } }).then(function (r) {
               runBtn.disabled = false;
               runBtn.textContent = r.ok ? "Check started" : "Check failed";
               ackVersion();
@@ -1333,8 +1356,39 @@
       .catch(function () {});
   }
 
+  function refreshLabTouchpoints() {
+    if (isStatic) return;
+    var url = "/t/" + encThread + "/notes/touchpoints?file=" + encodeURIComponent(activeFile);
+    fetch(url, { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (!data || !data.ok || typeof data.html !== "string") return;
+        var cur = document.querySelector('[data-bench-panel="touchpoints"]');
+        if (cur) {
+          var wasHidden = cur.hidden;
+          var tmp = document.createElement("div");
+          tmp.innerHTML = data.html;
+          var next = tmp.firstElementChild;
+          if (next) {
+            next.hidden = wasHidden;
+            cur.replaceWith(next);
+          }
+        }
+        var tabBtn = document.querySelector('[data-bench-tab="touchpoints"] .lab-tab-cnt');
+        if (tabBtn && typeof data.count === "number") {
+          tabBtn.textContent = String(data.count);
+        }
+      })
+      .catch(function () {});
+  }
+
+  document.addEventListener("autocrank:card-mutated", function () {
+    refreshLabTouchpoints();
+  });
+
   window.Autocrank.softRefreshLab = function () {
     pollLabStatus();
+    refreshLabTouchpoints();
     return true;
   };
 

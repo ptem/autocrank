@@ -464,7 +464,7 @@ pub(super) fn render_signoff_queue_modal(
       <span class="cb-modal-row-title">{reason_txt}</span>
     </div>
     <div class="cb-modal-row-actions">
-      <a href="/t/{t}/c/{c}" class="btn-link small">Inspect &amp; sign off</a>
+      <a href="/t/{t}/c/{c}" data-card-modal="{t}/{c}" class="btn-link small">Inspect &amp; sign off</a>
     </div>
   </div>
 </div>"#,
@@ -483,7 +483,7 @@ pub(super) fn render_signoff_queue_modal(
         out.push_str(&format!(
             r#"<div class="cb-modal-section">
   <div class="cb-modal-sec-head">
-    <a href="/t/{t}/c/{c}">{title}</a>
+    <a href="/t/{t}/c/{c}" data-card-modal="{t}/{c}">{title}</a>
     <span class="small muted tabular"><code>{t}/{c}</code> &middot; {blast_lbl}</span>
   </div>
   <div class="cb-modal-list">{rows_html}</div>

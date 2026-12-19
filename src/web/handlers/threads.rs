@@ -60,26 +60,7 @@ pub async fn thread_inspector_drawer_handler(
     Ok(Html(html).into_response())
 }
 
-/// Read-only inline cross-thread premise peek partial (`GET /t/{thread}/c/{claim}/premise-peek`).
-pub async fn premise_peek_handler(
-    State(state): State<Arc<AppState>>,
-    AxPath((thread, claim)): AxPath<(String, String)>,
-) -> Result<Response, Response> {
-    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
-        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
-    }
-    let cw = load_ws_cached_api(&state)?;
-    let ws = &cw.ws;
-    let td = require_thread(ws, &thread)?;
-    if !td.claims.contains_key(&claim) {
-        return Err((StatusCode::NOT_FOUND, "Card not found").into_response());
-    }
-    let ws_eval = cw.eval();
-    let html = views::render_premise_peek_fragment(ws, &ws_eval, &thread, &claim);
-    Ok(Html(html).into_response())
-}
-
-/// Read-only floating Card Modal fragment (`GET /t/{thread}/c/{claim}/modal`).
+/// Card Studio Modal fragment (`GET /t/{thread}/c/{claim}/modal`).
 pub async fn card_modal_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, claim)): AxPath<(String, String)>,
@@ -94,7 +75,54 @@ pub async fn card_modal_handler(
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
     let ws_eval = cw.eval();
-    let html = views::render_card_modal_fragment(ws, td, &ws_eval, &claim);
+    let drivers = if state.mode.is_read_only() {
+        None
+    } else {
+        crate::drivers::load_drivers(&state.root).ok()
+    };
+    let mut active_jobs = crate::web::types::CardModalActiveJobs::default();
+    if !state.mode.is_read_only() {
+        let ref_key = format!("{thread}/{claim}");
+        let fid_key = format!("fidelity:{thread}/{claim}");
+        let chk_prefix = format!("check:{thread}/{claim}/");
+        if let Ok(active_refs) = state.active_referees.lock() {
+            if let Some(info) = active_refs.get(&ref_key) {
+                active_jobs.referee = Some(crate::web::types::ActiveCardJob {
+                    cancellable: crate::web::state::is_job_cancellable(&state, &info.job_id),
+                    job_id: info.job_id.clone(),
+                    label: info.stage_code.clone(),
+                });
+            }
+            if let Some(info) = active_refs.get(&fid_key) {
+                active_jobs.fidelity = Some(crate::web::types::ActiveCardJob {
+                    cancellable: crate::web::state::is_job_cancellable(&state, &info.job_id),
+                    job_id: info.job_id.clone(),
+                    label: info.stage_code.clone(),
+                });
+            }
+        }
+        if let Some(doc) = td.claims.get(&claim)
+            && let Ok(active_map) = state.active_jobs.lock()
+        {
+            for ch in &doc.frontmatter.checks {
+                let k = format!("{chk_prefix}{}", ch.id);
+                if let Some(jid) = active_map.get(&k) {
+                    active_jobs.checks.insert(ch.id.clone(), jid.clone());
+                }
+            }
+        }
+    }
+    let auto_fid = cw.fidelity_auto_label(&thread, &claim);
+    let html = views::render_card_modal_fragment(&views::CardModalRenderReq {
+        ws,
+        td,
+        ws_eval: &ws_eval,
+        card_id: &claim,
+        mode: state.mode,
+        drivers: drivers.as_ref(),
+        active_jobs: &active_jobs,
+        auto_fidelity_label: auto_fid.as_deref(),
+    });
     Ok(Html(html).into_response())
 }
 

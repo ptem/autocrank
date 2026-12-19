@@ -67,8 +67,22 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         .body(Body::empty())
         .unwrap();
     let resp4 = ro_app.clone().oneshot(req4).await.unwrap();
-    assert_eq!(resp4.status(), StatusCode::OK);
-    let body = resp4.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(resp4.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp4
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/t/t1/graph")
+    );
+    let req4b = Request::builder()
+        .method("GET")
+        .uri("/t/t1/graph")
+        .body(Body::empty())
+        .unwrap();
+    let resp4b = ro_app.clone().oneshot(req4b).await.unwrap();
+    assert_eq!(resp4b.status(), StatusCode::OK);
+    let body = resp4b.into_body().collect().await.unwrap().to_bytes();
     let html = String::from_utf8(body.to_vec()).unwrap();
     assert!(html.contains("Claim 1"));
     assert!(!html.contains("/runs"));
@@ -280,13 +294,12 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
     .unwrap();
 
     let pages = [
-        "/t/t1",
         "/t/t1/graph",
         "/graph",
-        "/t/t1/c/c1",
-        "/t/t1/c/c-tex-uncompiled",
-        "/t/t1/c/c-lean-proof",
-        "/t/t1/c/dead-approach",
+        "/t/t1/c/c1/modal",
+        "/t/t1/c/c-tex-uncompiled/modal",
+        "/t/t1/c/c-lean-proof/modal",
+        "/t/t1/c/dead-approach/modal",
         "/t/t1/notes",
         "/t/t1/notes?file=draft.tex",
         "/t/t1/ledger",
@@ -332,10 +345,12 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         // 1b. Strict inline-script invariant: zero executable inline <script> elements on any
         // rendered page; every <script> must either load a local asset via src="..." with an
         // empty body or carry type="application/json" data.
-        assert!(
-            lower.contains(r#"<meta name="color-scheme""#),
-            "missing <meta name=\"color-scheme\"> on {uri}"
-        );
+        if !uri.ends_with("/modal") {
+            assert!(
+                lower.contains(r#"<meta name="color-scheme""#),
+                "missing <meta name=\"color-scheme\"> on {uri}"
+            );
+        }
         let mut s_pos = 0usize;
         while let Some(rel) = lower[s_pos..].find("<script") {
             let start = s_pos + rel;
@@ -379,20 +394,22 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
 
         // 2b. Landmark & navigation semantics: every full page has `<main>`, `<h1>`, and
         // `aria-current="page"` on the active topbar link, with decorative wordmark SVG hidden.
-        assert!(
-            html.contains("<main ") && html.contains("</main>"),
-            "missing <main> landmark on {uri}"
-        );
-        assert!(html.contains("<h1"), "missing <h1> heading on {uri}");
-        assert_eq!(
-            html.matches(r#"aria-current="page""#).count(),
-            1,
-            "expected exactly one aria-current=\"page\" active nav link on {uri}"
-        );
-        assert!(
-            html.contains(r#"<svg class="brand-logo" aria-hidden="true""#),
-            "brand wordmark SVG inside labeled <a> must be aria-hidden on {uri}"
-        );
+        if !uri.ends_with("/modal") {
+            assert!(
+                html.contains("<main ") && html.contains("</main>"),
+                "missing <main> landmark on {uri}"
+            );
+            assert!(html.contains("<h1"), "missing <h1> heading on {uri}");
+            assert_eq!(
+                html.matches(r#"aria-current="page""#).count(),
+                1,
+                "expected exactly one aria-current=\"page\" active nav link on {uri}"
+            );
+            assert!(
+                html.contains(r#"<svg class="brand-logo" aria-hidden="true""#),
+                "brand wordmark SVG inside labeled <a> must be aria-hidden on {uri}"
+            );
+        }
 
         // 3. Every internal <iframe src="/..."> or data-pdf-src="/..." must resolve to HTTP 200
         let mut rest = html.as_str();
@@ -560,9 +577,6 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
 
     // 1. Zero `<form method="post"` or `hx-post=` rendered on any read-only page or fragment
     for uri in [
-        "/t/t1",
-        "/t/t1/c/c1",
-        "/t/t1/c/dead-approach",
         "/t/t1/notes",
         "/t/t1/ledger",
         "/library",
@@ -575,12 +589,12 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/t/t1/c/c1/signoff-modal",
         "/t/t1/c/c1/preview-drawer",
         "/t/t1/c/c1/modal",
+        "/t/t1/c/dead-approach/modal",
         "/library/book-1990/preview-drawer",
         "/library/book-1990/e/theorem-1/preview-drawer",
         "/t/t1/c/c1/diff",
         "/graph/map",
         "/t/t1/inspector-drawer",
-        "/t/t1/c/c1/premise-peek",
         "/manuscript",
     ] {
         let resp = ro_app
@@ -976,8 +990,8 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
     );
     assert!(sync_html.contains("data-copy-cmd="));
 
-    // 3. ?job= with newline/quote payload is JSON-escaped in Workbench & Notes, and invalid
-    //    Library slugs fail closed with 400 Bad Request.
+    // 3. ?job= with newline/quote payload is escaped in Notes, legacy /t/t1/c/c1 strips ?job=
+    //    on redirect, and invalid Library slugs fail closed with 400 Bad Request.
     let state = Arc::new(AppState::new(
         root.to_path_buf(),
         AccessMode::LocalEdit,
@@ -985,7 +999,7 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
         vec!["127.0.0.1:8765".into()],
     ));
     let app = build_router(state);
-    let wb_resp = app
+    let legacy_job_resp = app
         .clone()
         .oneshot(
             Request::builder()
@@ -996,9 +1010,28 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
         )
         .await
         .unwrap();
-    assert_eq!(wb_resp.status(), StatusCode::OK);
-    let wb_html = String::from_utf8(
-        wb_resp
+    assert_eq!(legacy_job_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        legacy_job_resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/t/t1/graph?card=c1")
+    );
+    let notes_job_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/notes?file=scratch.md&job=bad%22%0Aalert(1)//")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes_job_resp.status(), StatusCode::OK);
+    let notes_job_html = String::from_utf8(
+        notes_job_resp
             .into_body()
             .collect()
             .await
@@ -1007,10 +1040,11 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
             .to_vec(),
     )
     .unwrap();
-    assert!(!wb_html.contains("\nalert(1)"));
-    assert!(!wb_html.contains("<script>"));
+    assert!(!notes_job_html.contains("\nalert(1)"));
+    assert!(!notes_job_html.contains("<script>"));
     assert!(
-        wb_html.contains(r#"data-job-stream-url="/api/jobs/bad%22%0Aalert%281%29%2F%2F/stream""#)
+        notes_job_html
+            .contains(r#"data-job-stream-url="/api/jobs/bad%22%0Aalert%281%29%2F%2F/stream""#)
     );
 
     let bad_lib = app
@@ -1040,7 +1074,7 @@ async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers
         .collect();
     assert_eq!(
         post_specs.len(),
-        86,
+        87,
         "update sample_post_payload when adding or removing LocalEdit POST routes"
     );
 
@@ -1282,9 +1316,9 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
     let app = TestApp::local_edit(root);
 
     // 1. KaTeX auto-render excludes raw diff views; Ctrl/Cmd+S targets `data-save-form="1"` only.
-    let wb_html = app.get_ok("/t/t1/c/c1").await;
+    let board_html = app.get_ok("/t/t1/graph").await;
     let core_js = crate::web::assets::app_js("core.js").unwrap();
-    assert!(wb_html.contains(&format!(
+    assert!(board_html.contains(&format!(
         r#"src="{}""#,
         crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
     )));
@@ -1292,12 +1326,9 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
         "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\", \"lib-tex-diff\"]"
     ));
     assert!(core_js.contains("form[data-save-form=\"1\"]"));
-    assert!(
-        wb_html.contains("action=\"/t/t1/c/c1/save\" class=\"ws-editor-col\" data-save-form=\"1\"")
-    );
-    // Right-rail mutation forms must NOT carry `data-save-form="1"`.
-    assert!(!wb_html.contains("action=\"/t/t1/c/c1/lock-statement\" data-save-form=\"1\""));
-    assert!(wb_html.contains("<div class=\"rr-pinned-stack\">"));
+    let modal_html = app.get_ok("/t/t1/c/c1/modal").await;
+    assert!(modal_html.contains("data-cm-card=\"t1/c1\""));
+    assert!(!modal_html.contains("action=\"/t/t1/c/c1/lock-statement\" data-save-form=\"1\""));
 
     // 2. Notes, Library, Ledger, and Settings save forms carry `data-save-form="1"`,
     //    while destructive reset/remove forms do not.
@@ -1494,12 +1525,8 @@ async fn hostile_fixture_html_escaping_json_ids_and_iframes_hold() {
 
     let app = TestApp::local_edit(root);
     let pages = [
-        "/t/t1/c/c1",
         "/t/t1/c/c1/modal",
-        "/t/t1/c/c1?job=foo%0Abar",
-        "/t/t1/c/c-tex",
         "/t/t1/c/c-tex/modal",
-        "/t/t1/c/c-lean",
         "/t/t1/c/c-lean/modal",
         "/t/t1/graph",
         "/t/t1/ledger",
@@ -1636,7 +1663,7 @@ async fn hostile_fixture_html_escaping_json_ids_and_iframes_hold() {
 
     // Verify ReadOnly and StaticExport fidelity rendering preserve tone (`t-err`) and stale marker.
     let ro_app = TestApp::read_only(root);
-    let ro_c1 = ro_app.get_ok("/t/t1/c/c1").await;
+    let ro_c1 = ro_app.get_ok("/t/t1/c/c1/modal").await;
     assert!(ro_c1.contains("class=\"small t-err\">(weaker, prior)"));
     assert!(ro_c1.contains("(from an earlier statement revision)"));
 

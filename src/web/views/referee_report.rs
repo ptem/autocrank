@@ -4,7 +4,6 @@ use crate::model::{
     CardKind, DerivedClaimState, EvidenceFile, RefereeHistoryEntry, RefereeRecord, RefereeVerdict,
     SubcheckStatus,
 };
-use crate::web::types::json_for_script;
 use crate::workspace::ThreadData;
 use serde::Serialize;
 
@@ -431,110 +430,4 @@ pub fn build_referee_report_payload(
         passes,
         history,
     })
-}
-
-/// Render historical referee notes on a non-claim card (Definition / Example / DeadEnd).
-pub(super) fn render_historical_referee_record(r: &RefereeRecord) -> String {
-    let notes_html = render_markdown_with_math(&r.notes);
-    format!(
-        r#"<details class="rr-subform">
-  <summary class="small muted">Prior claim referee record ({v}, historical)</summary>
-  <div class="rr-verdict-notes md-rendered">{notes_html}</div>
-</details>"#,
-        v = r.verdict,
-    )
-}
-
-/// Render the current claim's referee verdict(s) inside the right rail (Markdown + KaTeX,
-/// structured sub-checks, clamped preview, Expand & Copy actions) plus the JSON data island
-/// (with audit history) and `<dialog>` reader modal for full-width inspection.
-pub(super) fn render_claim_referee_reports(
-    td: &ThreadData,
-    ws_eval: &WorkspaceEvaluation,
-    cid_raw: &str,
-    governing: &RefereeRecord,
-    st: &DerivedClaimState,
-) -> String {
-    let Some(payload) = build_referee_report_payload(td, ws_eval, cid_raw) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    if st.referee_stale {
-        let short_ref_hash: String = governing.claim_hash.chars().take(7).collect();
-        out.push_str(&format!(
-            r#"<div class="rr-blocker-line">Outdated: bound to <code>{}</code>, current hash is <code>{}</code>.</div>"#,
-            escape_html(&short_ref_hash),
-            escape_html(&st.short_hash)
-        ));
-    }
-
-    let v_cls = payload.governing_tone;
-    let verdict_heading = &payload.governing_heading;
-    if payload.passes.len() > 1 {
-        out.push_str(&format!(
-            r#"<div class="rr-verdict-head">
-  <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>{verdict_heading}</span>
-  <span class="rr-verdict-tools">
-    <button type="button" class="rr-link-btn" data-ref-report-open="all">Expand all</button>
-    <button type="button" class="rr-link-btn" data-ref-report-copy="all">Copy</button>
-  </span>
-</div>
-<div class="small muted" style="margin:-2px 0 6px">Strictest verdict wins across passes</div>"#
-        ));
-        for (idx, pv) in payload.passes.iter().enumerate() {
-            let unanch = if pv.unanchored_quote {
-                r#" &middot; <span class="rr-status-inline warning" title="Referee finding lacked a verified line anchor and verbatim quote from the blind packet">unanchored quote</span>"#
-            } else {
-                ""
-            };
-            let sub_html = render_subchecks_html(&pv.subchecks);
-            out.push_str(&format!(
-                r#"<div class="rr-subform">
-  <div class="rr-verdict-head">
-    <span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>Pass #{n}: {v}</span>
-    <span class="rr-verdict-tools">
-      <button type="button" class="rr-link-btn" data-ref-report-open="{idx}">Expand</button>
-      <button type="button" class="rr-link-btn" data-ref-report-copy="{idx}">Copy</button>
-    </span>
-  </div>
-  <div class="small muted rr-verdict-meta">{meta}{unanch}</div>
-  {sub_html}
-  <div class="rr-verdict-notes md-rendered" data-ref-notes-clamp="1" data-ref-report-idx="{idx}">{notes}</div>
-</div>"#,
-                tone = pv.tone,
-                n = pv.index,
-                v = escape_html(&pv.verdict),
-                meta = escape_html(&pv.meta),
-                notes = pv.notes_html,
-            ));
-        }
-    } else if let Some(pv) = payload.passes.first() {
-        let unanch = if pv.unanchored_quote {
-            r#" &middot; <span class="rr-status-inline warning" title="Referee finding lacked a verified line anchor and verbatim quote from the blind packet">unanchored quote</span>"#
-        } else {
-            ""
-        };
-        let sub_html = render_subchecks_html(&pv.subchecks);
-        out.push_str(&format!(
-            r#"<div class="rr-verdict-head">
-  <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>{verdict_heading}</span>
-  <span class="rr-verdict-tools">
-    <button type="button" class="rr-link-btn" data-ref-report-open="0">Expand</button>
-    <button type="button" class="rr-link-btn" data-ref-report-copy="0">Copy</button>
-  </span>
-</div>
-<div class="small muted rr-verdict-meta">{meta}{unanch}</div>
-{sub_html}
-<div class="rr-verdict-notes md-rendered" data-ref-notes-clamp="1" data-ref-report-idx="0">{notes}</div>"#,
-            meta = escape_html(&pv.meta),
-            notes = pv.notes_html,
-        ));
-    }
-
-    let json = json_for_script(&payload);
-    out.push_str(&format!(
-        r#"<script type="application/json" id="wb-ref-report-data">{json}</script>{modal}"#,
-        modal = render_referee_report_modal_shell("wb-ref-report"),
-    ));
-    out
 }
