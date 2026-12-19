@@ -18,9 +18,9 @@ def run_settings_overlay_suite(
     mut_url: str,
     failures: list[str],
 ) -> None:
-    """Suite G: Floating Settings <dialog> over Workbench, Board, and Library (instant-apply, search, Esc, dirty preservation)."""
-    # 1. Open over dirty Workbench: preserves AUTOCRANK_DIRTY, applies theme/width live, persists across reload
-    navigate_and_wait(cdp, f"{mut_url}/t/spectral-gap/c/cheeger-inequality")
+    """Suite G: Floating Settings <dialog> over Board and Library (instant-apply, search, Esc, dirty preservation)."""
+    # 1. Open over dirty Board: preserves AUTOCRANK_DIRTY, applies theme/width live, persists across reload
+    navigate_and_wait(cdp, f"{mut_url}/t/spectral-gap/graph")
     eval_js(
         cdp,
         """(() => {

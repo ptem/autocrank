@@ -44,14 +44,14 @@ VIEWPORT_PRESETS: dict[str, tuple[str, int, int]] = {
 
 # Tuple: (name, path, after_js, ready_js, extra_wait_s)
 ALL_CHECKS: list[tuple[str, str, str | None, str | None, float]] = [
-    ("workbench", "/t/spectral-gap/c/mixing-time-corollary", None, None, 0.0),
-    ("workbench-abstain", "/t/spectral-gap/c/small-prime-constant", None, None, 0.0),
-    ("workbench-audited", "/t/spectral-gap/c/flattening-lemma", None, None, 0.0),
-    ("workbench-stale", "/t/spectral-gap/c/quasirandom-multiplicity", None, None, 0.0),
-    ("workbench-lean", "/t/spectral-gap/c/quasirandom-multiplicity", "document.querySelector('[data-mode-btn=\"lean\"]').click()", "document.getElementById('split-ws').getAttribute('data-view-mode') === 'lean'", 0.0),
-    ("workbench-frontier", "/t/spectral-gap?filter=frontier", None, None, 0.0),
-    ("workbench-dead-end", "/t/spectral-gap/c/dead-naive-girth-trace", None, None, 0.0),
-    ("workbench-flagged-source", "/t/random-walks/c/cutoff-window-conjecture", "document.querySelector('[data-rr-tab=\"premises\"]')?.click()", "document.querySelector('.source-scan-note') !== null", 0.0),
+    ("card-studio-read", "/t/spectral-gap/graph?card=mixing-time-corollary", None, "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/mixing-time-corollary\"]') !== null && document.querySelectorAll('#card-modal .katex').length >= 1", 0.0),
+    ("card-studio-edit", "/t/spectral-gap/graph?card=mixing-time-corollary", "(function go(){ var b = document.querySelector('#card-modal [data-cm-act=\"edit-card\"]'); if (b) b.click(); else setTimeout(go, 30); })()", "document.querySelector('#card-modal [data-cm-edit-form]') !== null && document.querySelector('#card-modal [data-cm-panel=\"preview\"]:not([hidden])') !== null && document.querySelectorAll('#cm-live-preview .katex').length >= 1", 0.0),
+    ("card-studio-referee", "/t/spectral-gap/graph?card=mixing-time-corollary", "(function go(){ var b = document.querySelector('#card-modal [data-cm-tab=\"referee\"]'); if (b) b.click(); else setTimeout(go, 30); })()", "document.querySelector('#card-modal [data-cm-panel=\"referee\"]:not([hidden])') !== null", 0.0),
+    ("card-studio-abstain", "/t/spectral-gap/graph?card=small-prime-constant", None, "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/small-prime-constant\"]') !== null", 0.0),
+    ("card-studio-audited", "/t/spectral-gap/graph?card=flattening-lemma", None, "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/flattening-lemma\"]') !== null", 0.0),
+    ("card-studio-lean", "/t/spectral-gap/graph?card=quasirandom-multiplicity", "(function go(){ var b = document.querySelector('#card-modal [data-cm-tab=\"lean\"]'); if (b) b.click(); else setTimeout(go, 30); })()", "document.querySelector('#card-modal [data-cm-panel=\"lean\"]:not([hidden])') !== null", 0.0),
+    ("card-studio-dead-end", "/t/spectral-gap/graph?card=dead-naive-girth-trace", None, "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/dead-naive-girth-trace\"]') !== null", 0.0),
+    ("card-studio-flagged-source", "/t/random-walks/graph?card=cutoff-window-conjecture", None, "document.querySelector('#card-modal[open] .source-scan-note') !== null", 0.0),
     ("graph", "/t/spectral-gap/graph", None, None, 0.0),
     ("graph-sources", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn').click(); document.getElementById('cb-zoom-fit').click()", "document.getElementById('cb-sources-btn').classList.contains('is-on')", 0.0),
     ("graph-sources-unfolded", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn').click(); document.querySelector('[data-toggle-stack]').click(); document.getElementById('cb-zoom-fit').click()", "document.querySelector('.cb-src-group-frame') !== null", 0.0),
@@ -83,7 +83,7 @@ ALL_CHECKS: list[tuple[str, str, str | None, str | None, float]] = [
     ("stats", "/stats?t=spectral-gap&scope=all", None, None, 0.0),
     ("stats-detailed", "/stats?t=spectral-gap&scope=all&detail=full", None, None, 0.0),
     ("settings", "/settings?t=spectral-gap&section=local", None, None, 0.0),
-    ("settings-overlay", "/t/spectral-gap/c/cheeger-inequality", "document.querySelector('[data-settings-trigger=\"1\"]').click()", "document.querySelector('#settings-dialog[open] [data-settings-root=\"1\"]') !== null", 0.0),
+    ("settings-overlay", "/t/spectral-gap/graph", "document.querySelector('[data-settings-trigger=\"1\"]').click()", "document.querySelector('#settings-dialog[open] [data-settings-root=\"1\"]') !== null", 0.0),
     ("settings-custom-hex", "/settings?t=spectral-gap&section=local", "const r = document.querySelector('input[name=\"theme\"][value=\"custom\"]'); if (r) r.checked = true; const p = document.getElementById('settings-custom-theme'); if (p) { p.style.display = ''; p.scrollIntoView({block:'center'}); }", "(() => { const el = document.getElementById('settings-custom-theme'); return !!el && getComputedStyle(el).display !== 'none'; })()", 0.0),
     ("settings-workspace", "/settings?t=spectral-gap&section=workspace", None, None, 0.0),
     ("settings-env", "/settings?t=spectral-gap&section=env", None, None, 0.0),
@@ -246,7 +246,7 @@ def run_visual_qa(args: argparse.Namespace) -> int:
             for theme in themes:
                 cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
                 for bname, bpath, bjs, bready in [
-                    ("balmer-workbench", "/t/spectral-gap/c/mixing-time-corollary", "document.documentElement.setAttribute('data-theme','balmer')", "document.documentElement.getAttribute('data-theme') === 'balmer'"),
+                    ("balmer-card-studio", "/t/spectral-gap/graph?card=mixing-time-corollary", "document.documentElement.setAttribute('data-theme','balmer')", "document.documentElement.getAttribute('data-theme') === 'balmer' && document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/mixing-time-corollary\"]') !== null"),
                     ("balmer-graph-sources", "/t/spectral-gap/graph", "document.documentElement.setAttribute('data-theme','balmer'); document.getElementById('cb-sources-btn').click(); document.getElementById('cb-zoom-fit').click()", "document.documentElement.getAttribute('data-theme') === 'balmer' && document.getElementById('cb-sources-btn').classList.contains('is-on')"),
                     ("balmer-library-sources", "/library", "localStorage.removeItem('autocrank_lib_sources_view'); document.documentElement.setAttribute('data-theme','balmer'); document.querySelector('[data-src-view=\"cards\"]')?.click()", "document.documentElement.getAttribute('data-theme') === 'balmer' && document.querySelectorAll('.lib-src-row').length >= 3"),
                 ]:

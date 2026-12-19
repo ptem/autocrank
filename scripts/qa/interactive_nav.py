@@ -119,8 +119,8 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
     elif not suite1_errs:
         print(f"[PASS] board-hud-stacks-drawer            -> 0 leaked edges, 0 camera jump, default-open full-width drawer, scrollable {gval['frameH']}px stack + live-bending arrows ok")
 
-    # 2. IDE drag-resizable sash + snap-collapse + double-click reset on Workbench
-    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
+    # 2. IDE drag-resizable sash + snap-collapse + double-click reset on Lab
+    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/notes?file=scratch.md")
     sash_box = eval_js(
         cdp,
         """(() => {
@@ -165,133 +165,139 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
             "restored": after_reset.get("restored", False),
             "wReset": after_reset.get("wReset", 0),
         }
-    suite2_errs = _check_errors(cdp, base_url, "workbench-sash-drag-collapse", failures)
+    suite2_errs = _check_errors(cdp, base_url, "lab-sash-drag-collapse", failures)
     if (
         not sash_res.get("ok")
         or sash_res.get("wGrow", 0) <= sash_res.get("w0", 999) + 30
         or not sash_res.get("collapsed")
         or not sash_res.get("restored")
     ):
-        failures.append(f"workbench-sash-drag-collapse: unexpected {sash_res!r}")
-        print(f"[FAIL] workbench-sash-drag-collapse       -> {sash_res!r}")
+        failures.append(f"lab-sash-drag-collapse: unexpected {sash_res!r}")
+        print(f"[FAIL] lab-sash-drag-collapse             -> {sash_res!r}")
     elif not suite2_errs:
-        print(f"[PASS] workbench-sash-drag-collapse       -> {sash_res['w0']}px -> {sash_res['wGrow']}px -> collapsed -> reset {sash_res['wReset']}px")
+        print(f"[PASS] lab-sash-drag-collapse             -> {sash_res['w0']}px -> {sash_res['wGrow']}px -> collapsed -> reset {sash_res['wReset']}px")
 
-    # 5. Zero-reload Workbench card switching
-    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
-    eval_js(
+    # 5. Card Studio Modal unified sash drag + in-modal DAG navigation + Back stack (0 page reloads)
+    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph?card=mixing-time-corollary")
+    cm_ready = wait_until(
+        cdp,
+        "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/mixing-time-corollary\"]') !== null",
+        timeout=5.0,
+    )
+    cm_sash = eval_js(
         cdp,
         """(() => {
-              window.__navToken = 'wb-alive-1';
-              setRailWidth('right', 368, false);
-              document.querySelector('.left-rail a.scard[data-card-key="spectral-gap/cheeger-inequality"]').click();
+              window.__cmNavToken = 'cm-alive-1';
+              localStorage.removeItem('autocrank_cm_right_w');
+              const right = document.querySelector('#card-modal .cm-right-col');
+              const sash = document.getElementById('cm-sash');
+              if (!right || !sash) return null;
+              const r = sash.getBoundingClientRect();
+              return { w0: Math.round(right.getBoundingClientRect().width), sx: r.left + r.width / 2, sy: r.top + 120 };
             })()""",
+    )
+    cm_w_grow = 0
+    if cm_sash:
+        sx, sy = cm_sash["sx"], cm_sash["sy"]
+        cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1})
+        cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": sx - 80, "y": sy, "buttons": 1})
+        cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": sx - 80, "y": sy, "button": "left", "buttons": 0, "clickCount": 1})
+        wait_raf_settled(cdp, frames=1)
+        cm_w_grow = eval_js(cdp, "Math.round(document.querySelector('#card-modal .cm-right-col')?.getBoundingClientRect().width || 0)") or 0
+    next_chip = eval_js(
+        cdp,
+        "document.querySelector('#card-modal .cm-right-col [data-card-modal]')?.getAttribute('data-card-modal') || ''",
+    ) or ""
+    eval_js(
+        cdp,
+        "document.querySelector('#card-modal .cm-right-col [data-card-modal]')?.click()",
         return_by_value=False,
     )
-    wb_w1 = wait_until(cdp, "location.pathname === '/t/spectral-gap/c/cheeger-inequality' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/cheeger-inequality'")
-    wb_nav1 = eval_js(
+    cm_w1 = bool(next_chip) and wait_until(
         cdp,
-        """({
-              token: window.__navToken,
-              path: location.pathname,
-              h1: document.querySelector('#wb-center h1')?.textContent || '',
-              katex: document.querySelectorAll('#wb-center .katex').length,
-              activeKey: document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key'),
-              rightW: Math.round(document.getElementById('wb-right')?.getBoundingClientRect().width || 0)
-            })""",
-    ) or {}
-    eval_js(cdp, "history.back()", return_by_value=False)
-    wb_w2 = wait_until(cdp, "location.pathname === '/t/spectral-gap/c/mixing-time-corollary' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/mixing-time-corollary'")
-    wb_back = eval_js(
+        f"document.querySelector('#card-modal [data-cm-card=\"{next_chip}\"]') !== null && !document.querySelector('#card-modal [data-cm-back]')?.hidden",
+        timeout=5.0,
+    )
+    eval_js(cdp, "document.querySelector('#card-modal [data-cm-back]')?.click()", return_by_value=False)
+    cm_w2 = wait_until(
         cdp,
-        """({
-              token: window.__navToken,
-              path: location.pathname,
-              activeKey: document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key'),
-              rightW: Math.round(document.getElementById('wb-right')?.getBoundingClientRect().width || 0)
-            })""",
+        "document.querySelector('#card-modal [data-cm-card=\"spectral-gap/mixing-time-corollary\"]') !== null && !!document.querySelector('#card-modal [data-cm-back]')?.hidden",
+        timeout=5.0,
+    )
+    cm_res = eval_js(
+        cdp,
+        """(() => ({
+              token: window.__cmNavToken,
+              katex: document.querySelectorAll('#card-modal .katex').length,
+              rightW: Math.round(document.querySelector('#card-modal .cm-right-col')?.getBoundingClientRect().width || 0),
+              savedW: localStorage.getItem('autocrank_cm_right_w') || '',
+              showBoardHidden: !!document.querySelector('#card-modal [data-cm-show-board]')?.hidden,
+              strippedQuery: !location.search.includes('card='),
+            }))()""",
     ) or {}
-    suite5_errs = _check_errors(cdp, base_url, "workbench-zero-reload-nav", failures)
+    eval_js(cdp, "localStorage.removeItem('autocrank_cm_right_w')", return_by_value=False)
+    suite5_errs = _check_errors(cdp, base_url, "card-studio-sash-and-dag-nav", failures)
     if (
-        not (wb_w1 and wb_w2)
-        or wb_nav1.get("token") != "wb-alive-1"
-        or wb_nav1.get("path") != "/t/spectral-gap/c/cheeger-inequality"
-        or wb_nav1.get("activeKey") != "spectral-gap/cheeger-inequality"
-        or wb_nav1.get("katex", 0) < 1
-        or abs(wb_nav1.get("rightW", 0) - 368) > 2
-        or wb_back.get("token") != "wb-alive-1"
-        or wb_back.get("path") != "/t/spectral-gap/c/mixing-time-corollary"
-        or wb_back.get("activeKey") != "spectral-gap/mixing-time-corollary"
-        or abs(wb_back.get("rightW", 0) - 368) > 2
+        not (cm_ready and cm_w1 and cm_w2 and cm_sash)
+        or cm_res.get("token") != "cm-alive-1"
+        or cm_w_grow <= cm_sash.get("w0", 999) + 30
+        or cm_res.get("katex", 0) < 1
+        or not cm_res.get("showBoardHidden")
+        or not cm_res.get("strippedQuery")
     ):
-        failures.append(f"workbench-zero-reload-nav: waits={(wb_w1, wb_w2)} nav1={wb_nav1!r} back={wb_back!r}")
-        print(f"[FAIL] workbench-zero-reload-nav          -> waits={(wb_w1, wb_w2)} nav1={wb_nav1!r} back={wb_back!r}")
+        failures.append(f"card-studio-sash-and-dag-nav: ready={cm_ready} waits={(cm_w1, cm_w2)} sash={cm_sash!r} grow={cm_w_grow} res={cm_res!r}")
+        print(f"[FAIL] card-studio-sash-and-dag-nav       -> ready={cm_ready} waits={(cm_w1, cm_w2)} grow={cm_w_grow} res={cm_res!r}")
     elif not suite5_errs:
-        print(f"[PASS] workbench-zero-reload-nav          -> 0 reloads, right rail {wb_nav1['rightW']}px preserved, popstate ok")
+        print(f"[PASS] card-studio-sash-and-dag-nav       -> 0 reloads, sash {cm_sash['w0']}px->{cm_w_grow}px, DAG->{next_chip}->Back ok")
 
-    # 6. Side-by-side Workbench Lean pane + soft-nav fallback to non-Lean card
-    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/quasirandom-multiplicity")
+    # 6. Card Studio Modal Lean companion tab + navigation to non-Lean card
+    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph?card=quasirandom-multiplicity")
+    lean_open = wait_until(
+        cdp,
+        "document.querySelector('#card-modal[open] [data-cm-tab=\"lean\"]') !== null",
+        timeout=5.0,
+    )
     lean_res = eval_js(
         cdp,
         """(() => {
-              window.__leanNavToken = 'lean-alive-1';
-              document.querySelector('.lean-inspect-btn').click();
-              const ws = document.getElementById('split-ws');
-              const prev = document.querySelector('.ws-preview-col');
-              const lean = document.querySelector('.ws-lean-col');
-              const ed = document.querySelector('.ws-editor-col');
-              const pr = prev ? prev.getBoundingClientRect() : null;
-              const lr = lean ? lean.getBoundingClientRect() : null;
+              document.querySelector('#card-modal [data-cm-tab="lean"]')?.click();
+              const lp = document.querySelector('#card-modal [data-cm-panel="lean"]');
+              const lr = lp ? lp.getBoundingClientRect() : null;
               return {
-                mode: ws?.getAttribute('data-view-mode') || '',
-                prevW: pr ? Math.round(pr.width) : 0,
+                leanShown: !!(lp && !lp.hidden),
                 leanW: lr ? Math.round(lr.width) : 0,
-                edHidden: !ed || getComputedStyle(ed).display === 'none',
-                targetLines: document.querySelectorAll('.ws-lean-col .lean-line.is-target').length,
-                katexErrsInLean: document.querySelectorAll('.ws-lean-col .katex-error, .ws-lean-col .katex').length,
+                targetLines: document.querySelectorAll('#card-modal [data-cm-panel="lean"] .cm-lean-hl').length,
+                katexErrsInLean: document.querySelectorAll('#card-modal [data-cm-panel="lean"] .katex-error, #card-modal [data-cm-panel="lean"] .katex').length,
               };
             })()""",
     ) or {}
-    eval_js(
+    eval_js(cdp, "window.Autocrank.openCardModal('spectral-gap/flattening-lemma')", return_by_value=False)
+    lean_w = wait_until(
         cdp,
-        "document.querySelector('.left-rail a.scard[data-card-key=\"spectral-gap/flattening-lemma\"]').click()",
-        return_by_value=False,
+        "document.querySelector('#card-modal [data-cm-card=\"spectral-gap/flattening-lemma\"]') !== null",
+        timeout=5.0,
     )
-    lean_w = wait_until(cdp, "location.pathname === '/t/spectral-gap/c/flattening-lemma' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/flattening-lemma'")
     lean_fallback = eval_js(
         cdp,
-        """(() => {
-              const ws = document.getElementById('split-ws');
-              const ed = document.querySelector('.ws-editor-col');
-              const prev = document.querySelector('.ws-preview-col');
-              return {
-                token: window.__leanNavToken,
-                mode: ws?.getAttribute('data-view-mode') || '',
-                hasLeanBtn: !!document.querySelector('[data-mode-btn="lean"]'),
-                edW: ed ? Math.round(ed.getBoundingClientRect().width) : 0,
-                prevW: prev ? Math.round(prev.getBoundingClientRect().width) : 0,
-              };
-            })()""",
+        """(() => ({
+              hasLeanBtn: !!document.querySelector('#card-modal [data-cm-tab="lean"]'),
+              auditVis: !!document.querySelector('#card-modal [data-cm-panel="audit"]:not([hidden])'),
+            }))()""",
     ) or {}
-    suite6_errs = _check_errors(cdp, base_url, "workbench-lean-pane", failures)
+    suite6_errs = _check_errors(cdp, base_url, "card-studio-lean-tab", failures)
     if (
-        not lean_w
-        or lean_res.get("mode") != "lean"
-        or lean_res.get("prevW", 0) < 200
+        not (lean_open and lean_w)
+        or not lean_res.get("leanShown")
         or lean_res.get("leanW", 0) < 200
-        or not lean_res.get("edHidden")
         or lean_res.get("targetLines", 0) < 1
         or lean_res.get("katexErrsInLean", 1) != 0
-        or lean_fallback.get("token") != "lean-alive-1"
-        or lean_fallback.get("mode") == "lean"
         or lean_fallback.get("hasLeanBtn")
-        or lean_fallback.get("edW", 0) < 200
-        or lean_fallback.get("prevW", 0) < 200
+        or not lean_fallback.get("auditVis")
     ):
-        failures.append(f"workbench-lean-pane: lean_w={lean_w} lean={lean_res!r} fallback={lean_fallback!r}")
-        print(f"[FAIL] workbench-lean-pane                -> lean_w={lean_w} lean={lean_res!r} fallback={lean_fallback!r}")
+        failures.append(f"card-studio-lean-tab: open={lean_open} lean_w={lean_w} lean={lean_res!r} fallback={lean_fallback!r}")
+        print(f"[FAIL] card-studio-lean-tab               -> lean={lean_res!r} fallback={lean_fallback!r}")
     elif not suite6_errs:
-        print(f"[PASS] workbench-lean-pane                -> side-by-side {lean_res['prevW']}px|{lean_res['leanW']}px, {lean_res['targetLines']} target line(s), soft-nav fallback={lean_fallback['mode']}")
+        print(f"[PASS] card-studio-lean-tab               -> Lean tab {lean_res['leanW']}px, {lean_res['targetLines']} highlighted line(s), non-Lean fallback ok")
 
     # 7. Saved Library split ratio, Library PDF reveal, live appearance API, and Settings trigger hook
     eval_js(cdp, "localStorage.setItem('autocrank_lib_split_pct', '42')", return_by_value=False)
@@ -310,7 +316,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
               return { splitPct, selT, jsBoot: document.documentElement.classList.contains('js-boot') };
             })()""",
     ) or {}
-    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
+    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/notes?file=scratch.md")
     coh_app = eval_js(
         cdp,
         """(() => {
@@ -329,9 +335,9 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
               });
               const styleText = document.getElementById('autocrank-custom-theme')?.textContent || '';
               const metaCs = document.querySelector('meta[name="color-scheme"]')?.getAttribute('content') || '';
-              setViewMode('diff', false);
+              document.querySelector('[data-mode-btn="edit"]')?.click();
               window.Autocrank.applyAppearance({ editor_default: 'preview' });
-              const stayedDiff = document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'diff';
+              const stayedMode = document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'preview';
               window.Autocrank.applyAppearance({
                 theme: origTheme, color_scheme: origScheme, preview_width: origWidth, editor_default: origEd, custom_theme: null
               });
@@ -347,7 +353,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
                 evFired,
                 hasCustomCss: styleText.includes('#2800ff') && styleText.includes('#00efff'),
                 metaCs,
-                stayedDiff,
+                stayedMode,
                 overlayOpened,
                 keptDirty,
                 restoredTheme: document.documentElement.getAttribute('data-theme') === origTheme
@@ -363,7 +369,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
         or not coh_app.get("evFired")
         or not coh_app.get("hasCustomCss")
         or coh_app.get("metaCs") != "light"
-        or not coh_app.get("stayedDiff")
+        or not coh_app.get("stayedMode")
         or not coh_app.get("overlayOpened")
         or not coh_app.get("keptDirty")
         or not coh_app.get("restoredTheme")

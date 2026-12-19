@@ -255,17 +255,17 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
               const dlg = document.getElementById('card-modal');
               return {
                 katex: dlg.querySelectorAll('.katex').length,
-                wbLink: !!dlg.querySelector('a[href="/t/spectral-gap/c/mixing-time-corollary"]'),
-                dagChips: dlg.querySelectorAll('.cm-meta-col [data-card-modal]').length,
+                boardLink: !!dlg.querySelector('a[href="/t/spectral-gap/graph?select=mixing-time-corollary"]'),
+                dagChips: dlg.querySelectorAll('.cm-right-col [data-card-modal]').length,
                 hasRefTab: !!dlg.querySelector('[data-cm-tab="referee"]'),
                 backHidden: !!dlg.querySelector('[data-cm-back]')?.hidden,
               };
             })()""",
     )
-    if not (modal_stats and modal_stats.get("wbLink") and modal_stats.get("katex", 0) >= 1 and modal_stats.get("backHidden")):
+    if not (modal_stats and modal_stats.get("boardLink") and modal_stats.get("katex", 0) >= 1 and modal_stats.get("backHidden")):
         problems.append(f"#card-modal initial content check failed: {modal_stats}")
 
-    # Switch to Referee report tab if present, then back to Card tab.
+    # Switch to Referee report tab if present, then back to Audit tab.
     if modal_stats and modal_stats.get("hasRefTab"):
         eval_js(cdp, "document.querySelector('#card-modal [data-cm-tab=\"referee\"]')?.click()", return_by_value=False)
         ref_shown = wait_until(
@@ -275,17 +275,17 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
         )
         if not ref_shown:
             problems.append("#card-modal Referee report tab did not reveal referee panel")
-        eval_js(cdp, "document.querySelector('#card-modal [data-cm-tab=\"card\"]')?.click()", return_by_value=False)
+        eval_js(cdp, "document.querySelector('#card-modal [data-cm-tab=\"audit\"]')?.click()", return_by_value=False)
 
     # In-modal DAG traversal: click first upstream/downstream card chip -> loads new card & shows Back button.
     if modal_stats and modal_stats.get("dagChips", 0) >= 1:
         next_ref = eval_js(
             cdp,
-            "document.querySelector('#card-modal .cm-meta-col [data-card-modal]')?.getAttribute('data-card-modal') || ''",
+            "document.querySelector('#card-modal .cm-right-col [data-card-modal]')?.getAttribute('data-card-modal') || ''",
         )
         eval_js(
             cdp,
-            "document.querySelector('#card-modal .cm-meta-col [data-card-modal]')?.click()",
+            "document.querySelector('#card-modal .cm-right-col [data-card-modal]')?.click()",
             return_by_value=False,
         )
         next_q = json.dumps(next_ref)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import subprocess
 from pathlib import Path
 
@@ -56,18 +55,22 @@ def run_export_and_a11y_suites(
     eval_js(cdp, "document.querySelector('#card-modal [data-cm-close]')?.click()", return_by_value=False)
     wait_until(cdp, "!document.getElementById('card-modal')?.open", timeout=2.0)
 
-    cdp.events.clear()
     eval_js(
         cdp,
-        "document.querySelector('.cb-node[data-role=\"card\"].is-selected a.cb-open-link').click()",
+        "document.querySelector('.cb-node[data-role=\"card\"].is-selected a.cb-open-link')?.click()",
         return_by_value=False,
     )
-    open_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
-    wait_raf_settled(cdp, frames=1)
+    corner_modal_open = wait_until(
+        cdp,
+        "document.getElementById('card-modal')?.open && !!document.querySelector('#card-modal [data-cm-card]')",
+        timeout=4.0,
+    )
     nav_path = eval_js(cdp, "window.location.pathname") or ""
+    eval_js(cdp, "document.querySelector('#card-modal [data-cm-close]')?.click()", return_by_value=False)
+    wait_until(cdp, "!document.getElementById('card-modal')?.open", timeout=2.0)
     suite7_errs = _check_errors(cdp, base_url, "board-select-and-open", failures)
     if (
-        not open_loaded
+        not corner_modal_open
         or not board_modal_open
         or board_modal_path != "/t/spectral-gap/graph"
         or not sel_res.get("ok")
@@ -75,16 +78,16 @@ def run_export_and_a11y_suites(
         or not sel_res.get("secondSel")
         or sel_res.get("pathAfter1") != "/t/spectral-gap/graph"
         or sel_res.get("pathAfter2") != "/t/spectral-gap/graph"
-        or not re.match(r"^/t/[^/]+/c/[^/]+$", nav_path)
+        or nav_path != "/t/spectral-gap/graph"
     ):
         failures.append(
-            f"board-select-and-open: loaded={open_loaded} modal={board_modal_open} modal_path={board_modal_path!r} sel={sel_res!r} nav={nav_path!r}"
+            f"board-select-and-open: corner_modal={corner_modal_open} modal={board_modal_open} modal_path={board_modal_path!r} sel={sel_res!r} nav={nav_path!r}"
         )
         print(
-            f"[FAIL] board-select-and-open              -> loaded={open_loaded} modal={board_modal_open} sel={sel_res!r} nav={nav_path!r}"
+            f"[FAIL] board-select-and-open              -> corner_modal={corner_modal_open} modal={board_modal_open} sel={sel_res!r} nav={nav_path!r}"
         )
     elif not suite7_errs:
-        print(f"[PASS] board-select-and-open              -> title selects, Open card opens modal, corner link opens {nav_path}")
+        print(f"[PASS] board-select-and-open              -> title selects, Open card & corner link open Card Studio modal on {nav_path}")
 
     # 8 & 8b. Static export Ledger and Board over file://
     if ws_dir is not None and ac_bin is not None:
@@ -236,25 +239,7 @@ def run_export_and_a11y_suites(
 
         check_library_static_export(cdp, export_dir, failures)
 
-    # 9. Narrow 760x900 responsive stacking, right-rail clamp, and keyboard :focus-visible outline
-    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
-    rr_res = eval_js(
-        cdp,
-        """(() => {
-              const stack = document.querySelector('.rr-pinned-stack');
-              if (stack) {
-                for (let i = 0; i < 6; i++) {
-                  const d = document.createElement('div');
-                  d.className = 'rr-block';
-                  d.style.minHeight = '90px';
-                  d.textContent = 'Synthetic pinned alert #' + i;
-                  stack.appendChild(d);
-                }
-              }
-              const body = document.querySelector('.rr-body');
-              return { rrBodyH: body ? Math.round(body.getBoundingClientRect().height) : 0 };
-            })()""",
-    ) or {}
+    # 9. Narrow 760x900 responsive stacking, static Card Studio page, and keyboard :focus-visible outline
     navigate_and_wait(cdp, f"{base_url}/settings?t=spectral-gap&section=local")
     eval_js(
         cdp,
@@ -283,18 +268,25 @@ def run_export_and_a11y_suites(
         "Emulation.setDeviceMetricsOverride",
         {"width": 760, "height": 900, "deviceScaleFactor": 1, "mobile": False},
     )
-    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/quasirandom-multiplicity")
+    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph?card=quasirandom-multiplicity")
+    narrow_cm_ready = wait_until(
+        cdp,
+        "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/quasirandom-multiplicity\"]') !== null",
+        timeout=5.0,
+    )
     narrow_lean = eval_js(
         cdp,
         """(() => {
-              document.querySelector('.lean-inspect-btn')?.click();
-              const prev = document.querySelector('.ws-preview-col')?.getBoundingClientRect();
-              const lean = document.querySelector('.ws-lean-col')?.getBoundingClientRect();
+              document.querySelector('#card-modal [data-cm-tab="lean"]')?.click();
+              const left = document.querySelector('#card-modal .cm-doc-col')?.getBoundingClientRect();
+              const right = document.querySelector('#card-modal .cm-right-col')?.getBoundingClientRect();
+              const leanVis = !!document.querySelector('#card-modal [data-cm-panel="lean"]:not([hidden])');
               return {
-                prevBottom: prev ? Math.round(prev.bottom) : 0,
-                prevW: prev ? Math.round(prev.width) : 0,
-                leanTop: lean ? Math.round(lean.top) : 0,
-                leanW: lean ? Math.round(lean.width) : 0,
+                leanVis,
+                leftW: left ? Math.round(left.width) : 0,
+                rightW: right ? Math.round(right.width) : 0,
+                rightTop: right ? Math.round(right.top) : 0,
+                leftBottom: left ? Math.round(left.bottom) : 0,
               };
             })()""",
     ) or {}
@@ -312,14 +304,14 @@ def run_export_and_a11y_suites(
     )
     suite9_errs = _check_errors(cdp, base_url, "narrow-responsive-and-a11y", failures)
     if (
-        rr_res.get("rrBodyH", 0) < 160
+        not narrow_cm_ready
         or focus_res.get("outlineStyle") == "none"
         or focus_res.get("outlineWidth", 0) < 1.0
-        or narrow_lean.get("leanW", 0) < 500
-        or narrow_lean.get("leanTop", 0) < narrow_lean.get("prevBottom", 1) - 2
+        or not narrow_lean.get("leanVis")
+        or narrow_lean.get("rightW", 0) < 300
         or narrow_board.get("vpH", 0) < 360
     ):
-        failures.append(f"narrow-responsive-and-a11y: rr={rr_res!r} focus={focus_res!r} lean={narrow_lean!r} board={narrow_board!r}")
-        print(f"[FAIL] narrow-responsive-and-a11y         -> rr={rr_res!r} focus={focus_res!r} lean={narrow_lean!r} board={narrow_board!r}")
+        failures.append(f"narrow-responsive-and-a11y: cm={narrow_cm_ready} focus={focus_res!r} lean={narrow_lean!r} board={narrow_board!r}")
+        print(f"[FAIL] narrow-responsive-and-a11y         -> cm={narrow_cm_ready} focus={focus_res!r} lean={narrow_lean!r} board={narrow_board!r}")
     elif not suite9_errs:
-        print(f"[PASS] narrow-responsive-and-a11y         -> rr-body={rr_res['rrBodyH']}px, focus outline={focus_res['outlineWidth']}px, 760px lean stacked ({narrow_lean['prevBottom']}->{narrow_lean['leanTop']}), board vp={narrow_board['vpH']}px")
+        print(f"[PASS] narrow-responsive-and-a11y         -> focus outline={focus_res['outlineWidth']}px, 760px Card Studio leanW={narrow_lean['rightW']}px, board vp={narrow_board['vpH']}px")

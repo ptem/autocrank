@@ -35,36 +35,74 @@ def _suite_a_local_edit_and_409(
     mut_ws: Path,
     failures: list[str],
 ) -> None:
-    """Suite A: LocalEdit fetch() save, 409 conflict draft preservation, and soft-nav dirty guard."""
+    """Suite A: Card Studio structured edit save, 409 conflict draft preservation, and Escape discard guard."""
     card_path = mut_ws / "threads" / "spectral-gap" / "cards" / "diameter-bound.md"
-    navigate_and_wait(cdp, f"{mut_url}/t/spectral-gap/c/diameter-bound")
+    navigate_and_wait(cdp, f"{mut_url}/t/spectral-gap/graph?card=diameter-bound")
+    opened = wait_until(
+        cdp,
+        "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/diameter-bound\"]') !== null",
+        timeout=5.0,
+    )
+    eval_js(
+        cdp,
+        "document.querySelector('#card-modal [data-cm-act=\"edit-card\"]')?.click()",
+        return_by_value=False,
+    )
+    edit_open = wait_until(
+        cdp,
+        "document.querySelector('#card-modal [data-cm-edit-form]') !== null",
+        timeout=3.0,
+    )
     eval_js(
         cdp,
         """(() => {
-              setViewMode('split', false);
-              const ta = document.querySelector('form[data-inline-save="1"] textarea[name="raw_text"]');
+              const ta = document.querySelector('#card-modal [data-cm-draft="notes"]');
+              if (!ta) return;
               ta.value = ta.value + '\\nQA_PERSIST_MARKER\\n';
               ta.dispatchEvent(new Event('input', { bubbles: true }));
             })()""",
         return_by_value=False,
     )
     dirty_after_edit = bool(eval_js(cdp, "window.Autocrank.dirty === true"))
-    cdp.events.clear()
+    raw_preserved = bool(
+        eval_js(
+            cdp,
+            """(() => {
+                  const hadChecks = (document.querySelector('#card-modal script[data-cm-state]')?.textContent || '').includes('[[checks]]');
+                  document.querySelector('#card-modal [data-cm-act="sw-raw"]')?.click();
+                  const rawVal = document.querySelector('#card-modal [data-cm-draft="raw"]')?.value || '';
+                  const origConfirm = window.confirm;
+                  window.confirm = () => true;
+                  document.querySelector('#card-modal [data-cm-act="sw-sections"]')?.click();
+                  window.confirm = origConfirm;
+                  return (!hadChecks || rawVal.includes('[[checks]]')) && rawVal.includes('QA_PERSIST_MARKER');
+                })()""",
+        )
+    )
     eval_js(
         cdp,
-        "document.querySelector('form[data-inline-save=\"1\"] button[type=\"submit\"]').click()",
+        "document.querySelector('#card-modal [data-cm-act=\"save-edit\"]')?.click()",
         return_by_value=False,
     )
-    saved_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
-    wait_raf_settled(cdp, frames=2)
+    saved_back_to_read = wait_until(
+        cdp,
+        "document.querySelector('#card-modal [data-cm-edit-form]') === null && (document.getElementById('card-modal')?.textContent || '').includes('QA_PERSIST_MARKER')",
+        timeout=5.0,
+    )
     persisted = "QA_PERSIST_MARKER" in card_path.read_text(encoding="utf-8")
 
-    # Dirty textarea BEFORE mutating disk so liveSync 2s poll does not auto-reload away our edit
+    # Re-enter Edit mode, dirty notes, mutate disk externally -> 409 conflict keeps draft & shows conflict panel
+    eval_js(
+        cdp,
+        "document.querySelector('#card-modal [data-cm-act=\"edit-card\"]')?.click()",
+        return_by_value=False,
+    )
+    wait_until(cdp, "document.querySelector('#card-modal [data-cm-edit-form]') !== null", timeout=3.0)
     eval_js(
         cdp,
         """(() => {
-              setViewMode('split', false);
-              const ta = document.querySelector('form[data-inline-save="1"] textarea[name="raw_text"]');
+              const ta = document.querySelector('#card-modal [data-cm-draft="notes"]');
+              if (!ta) return;
               ta.focus();
               ta.value = ta.value + '\\nQA_UNSAVED_CONFLICT_DRAFT\\n';
               ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -77,43 +115,35 @@ def _suite_a_local_edit_and_409(
     )
     eval_js(
         cdp,
-        "document.querySelector('form[data-inline-save=\"1\"] button[type=\"submit\"]').click()",
+        "document.querySelector('#card-modal [data-cm-act=\"save-edit\"]')?.click()",
         return_by_value=False,
     )
     conflict_shown = wait_until(
         cdp,
-        "document.querySelector('.inline-save-alert') !== null",
+        "document.querySelector('#card-modal .cm-conflict-bar') !== null",
         timeout=5.0,
     )
     conflict_res = eval_js(
         cdp,
         """(() => {
-              const alertTxt = document.querySelector('.inline-save-alert')?.textContent || '';
-              const taVal = document.querySelector('form[data-inline-save="1"] textarea[name="raw_text"]')?.value || '';
+              const taVal = document.querySelector('#card-modal [data-cm-draft="notes"]')?.value || '';
               window.__confirmCalls = 0;
               window.confirm = () => { window.__confirmCalls++; return false; };
-              document.querySelector('.left-rail a.scard[data-card-key="spectral-gap/cheeger-inequality"]')?.click();
+              document.querySelector('#card-modal [data-cm-act="cancel-edit"]')?.click();
+              const stillEdit = !!document.querySelector('#card-modal [data-cm-edit-form]');
+              window.confirm = () => true;
+              document.querySelector('#card-modal [data-cm-act="cancel-edit"]')?.click();
               return {
-                alertTxt,
                 keptDraft: taVal.includes('QA_UNSAVED_CONFLICT_DRAFT'),
-                stillDirty: window.Autocrank.dirty === true,
+                stillEdit,
                 confirmCalls: window.__confirmCalls,
-                stayedPath: location.pathname,
               };
             })()""",
     ) or {}
-    eval_js(
+    cancelled_ok = wait_until(
         cdp,
-        """(() => {
-              window.confirm = () => true;
-              document.querySelector('.left-rail a.scard[data-card-key="spectral-gap/cheeger-inequality"]')?.click();
-            })()""",
-        return_by_value=False,
-    )
-    nav_after_accept = wait_until(
-        cdp,
-        "location.pathname === '/t/spectral-gap/c/cheeger-inequality'",
-        timeout=5.0,
+        "document.querySelector('#card-modal [data-cm-edit-form]') === null",
+        timeout=3.0,
     )
     errs = _check_errors(
         cdp,
@@ -123,23 +153,18 @@ def _suite_a_local_edit_and_409(
         allow_net_substrings=("HTTP 409 ",),
     )
     if (
-        not dirty_after_edit
-        or not saved_loaded
-        or not persisted
-        or not conflict_shown
+        not (opened and edit_open and dirty_after_edit and raw_preserved and saved_back_to_read and persisted and conflict_shown and cancelled_ok)
         or not conflict_res.get("keptDraft")
-        or not conflict_res.get("stillDirty")
+        or not conflict_res.get("stillEdit")
         or conflict_res.get("confirmCalls", 0) < 1
-        or conflict_res.get("stayedPath") != "/t/spectral-gap/c/diameter-bound"
-        or not nav_after_accept
     ):
         failures.append(
-            f"flow-a-localedit-409-dirty: dirty={dirty_after_edit} saved={saved_loaded} persisted={persisted} "
-            f"conflict={conflict_shown} res={conflict_res!r} nav={nav_after_accept}"
+            f"flow-a-localedit-409-dirty: open={opened} edit={edit_open} dirty={dirty_after_edit} raw_preserved={raw_preserved} "
+            f"saved={saved_back_to_read} persisted={persisted} conflict={conflict_shown} res={conflict_res!r} cancel={cancelled_ok}"
         )
-        print(f"[FAIL] flow-a-localedit-409-dirty         -> res={conflict_res!r} nav={nav_after_accept}")
+        print(f"[FAIL] flow-a-localedit-409-dirty         -> res={conflict_res!r} cancel={cancelled_ok}")
     elif not errs:
-        print("[PASS] flow-a-localedit-409-dirty         -> 200 save persisted, 409 kept draft + alert, dirty confirm guard ok")
+        print("[PASS] flow-a-localedit-409-dirty         -> Card Studio /edit saved, 409 kept draft + alert, cancel confirm guard ok")
 
 
 def _suite_b_notes_promotion(cdp: SimpleCDPClient, mut_url: str, failures: list[str]) -> None:
@@ -361,16 +386,19 @@ def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failu
     _dispatch_key(cdp, "Escape", "Escape", 27)
     wait_raf_settled(cdp, frames=1)
     unpinned_after_esc = eval_js(cdp, "document.querySelector('.cb-node.is-selected') === null")
-    # Re-pin via `/` + `Enter`, then press `Enter` on the canvas to open the Workbench
+    # Re-pin via `/` + `Enter`, then press `Enter` on the canvas to open Card Studio Modal
     _dispatch_key(cdp, "/", "Slash", 191)
     _dispatch_key(cdp, "Enter", "Enter", 13)
     wait_raf_settled(cdp, frames=1)
     eval_js(cdp, "document.activeElement?.blur()", return_by_value=False)
-    cdp.events.clear()
     _dispatch_key(cdp, "Enter", "Enter", 13)
-    opened_wb = cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
+    opened_modal = wait_until(
+        cdp,
+        "document.querySelector('#card-modal[open] [data-cm-card=\"spectral-gap/cheeger-inequality\"]') !== null",
+        timeout=5.0,
+    )
+    _dispatch_key(cdp, "Escape", "Escape", 27)
     wait_raf_settled(cdp, frames=1)
-    wb_path = eval_js(cdp, "location.pathname") or ""
 
     # Ledger ArrowDown navigation
     navigate_and_wait(cdp, f"{mut_url}/t/spectral-gap/ledger")
@@ -390,23 +418,22 @@ def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failu
         or not sources_on
         or not preview_toggled
         or not unpinned_after_esc
-        or not opened_wb
-        or wb_path != "/t/spectral-gap/c/cheeger-inequality"
+        or not opened_modal
         or not second_active
         or second_active == first_active
     ):
         failures.append(
             f"flow-e-keyboard-nav: find={find_focused} pinned={pinned_after_find!r} "
             f"s={sources_on} space=({preview_before!r}->{preview_after!r}) esc={unpinned_after_esc} "
-            f"wb=({opened_wb},{wb_path!r}) ledger=({first_active!r}->{second_active!r})"
+            f"modal={opened_modal} ledger=({first_active!r}->{second_active!r})"
         )
         print(
             f"[FAIL] flow-e-keyboard-nav                -> find={find_focused} s={sources_on} "
-            f"space={preview_before}->{preview_after} esc={unpinned_after_esc} ledger={first_active!r}->{second_active!r}"
+            f"space={preview_before}->{preview_after} esc={unpinned_after_esc} modal={opened_modal} ledger={first_active!r}->{second_active!r}"
         )
     elif not errs:
         print(
-            f"[PASS] flow-e-keyboard-nav                -> Board /+s+Space+Esc+Enter -> {wb_path}, "
+            f"[PASS] flow-e-keyboard-nav                -> Board /+s+Space+Esc+Enter -> #card-modal, "
             f"Ledger ArrowDown {first_active}->{second_active}"
         )
 
@@ -435,6 +462,12 @@ def _suite_f_hostile_fixture(
         ]
         for key, path in pages:
             loaded = navigate_and_wait(cdp, f"{h_url}{path}")
+            if key in ("corrupt", "locked", "xss"):
+                loaded = loaded and wait_until(
+                    cdp,
+                    "document.querySelector('#card-modal[open] [data-cm-card]') !== null",
+                    timeout=5.0,
+                )
             res = eval_js(
                 cdp,
                 """(() => ({
