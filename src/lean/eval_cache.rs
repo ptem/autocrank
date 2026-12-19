@@ -488,3 +488,139 @@ impl LeanEvalCache {
             .map(|(h, _)| h)
     }
 }
+
+fn has_lakefile(dir: &Path) -> bool {
+    dir.join("lakefile.toml").is_file() || dir.join("lakefile.lean").is_file()
+}
+
+/// Collect Lake source roots outside the standard fingerprinted workspace subtrees (`threads/`,
+/// `formal/`, `manuscripts/`, `library/`, `.evidence/`, `.ledger/`) from root, `formal/`, and
+/// thread `lakefile.toml` / `lakefile.lean` configurations.
+///
+/// Returns `(scan_ws_root_lean, extra_subdirs)` where `scan_ws_root_lean` is true if any lakefile
+/// uses the workspace root itself as a Lean source root, and `extra_subdirs` is a sorted list of
+/// non-overlapping canonical directories strictly inside `ws_root`.
+pub(crate) fn extra_lean_fingerprint_roots(ws_root: &Path) -> (bool, Vec<PathBuf>) {
+    let mut workdirs: Vec<PathBuf> = Vec::new();
+    if has_lakefile(ws_root) {
+        workdirs.push(ws_root.to_path_buf());
+    }
+    let root_formal = ws_root.join("formal");
+    if has_lakefile(&root_formal) {
+        workdirs.push(root_formal);
+    }
+    let threads_dir = ws_root.join("threads");
+    if let Ok(entries) = fs::read_dir(&threads_dir) {
+        let mut tdirs: Vec<PathBuf> = entries
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let ft = e.file_type().ok()?;
+                ft.is_dir().then(|| e.path())
+            })
+            .collect();
+        tdirs.sort();
+        for td in tdirs {
+            if has_lakefile(&td) {
+                workdirs.push(td.clone());
+            }
+            let tf = td.join("formal");
+            if has_lakefile(&tf) {
+                workdirs.push(tf);
+            }
+        }
+    }
+    if workdirs.is_empty() {
+        return (false, Vec::new());
+    }
+    let Ok(ws_canon) = ws_root.canonicalize() else {
+        return (false, Vec::new());
+    };
+    let covered: Vec<PathBuf> = [
+        "threads",
+        "formal",
+        "manuscripts",
+        "library",
+        ".evidence",
+        ".ledger",
+    ]
+    .into_iter()
+    .map(|sub| ws_canon.join(sub))
+    .collect();
+
+    let mut scan_ws_root_lean = false;
+    let mut raw_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for wd in workdirs {
+        for root_dir in super::lake_source_roots_for_workdir(ws_root, &wd) {
+            if root_dir == ws_canon {
+                scan_ws_root_lean = true;
+            } else if !covered.iter().any(|c| root_dir.starts_with(c)) {
+                raw_dirs.insert(root_dir);
+            }
+        }
+    }
+
+    // Deduplicate nested subdirs (e.g. keep `shared_pkg/` without re-walking `shared_pkg/src/`).
+    let mut extra_subdirs: Vec<PathBuf> = Vec::new();
+    for dir in raw_dirs {
+        if !extra_subdirs.iter().any(|parent| dir.starts_with(parent)) {
+            extra_subdirs.push(dir);
+        }
+    }
+    (scan_ws_root_lean, extra_subdirs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::workspace_fingerprint;
+
+    #[test]
+    fn workspace_fingerprint_tracks_custom_root_and_required_lean_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("threads/t1/cards")).unwrap();
+        fs::create_dir_all(root.join("MyLib")).unwrap();
+        fs::create_dir_all(root.join("shared_pkg/src")).unwrap();
+        fs::create_dir_all(root.join(".lake/build")).unwrap();
+        fs::write(root.join("project.toml"), "name = \"lean-fp\"\n").unwrap();
+        fs::write(
+            root.join("lakefile.toml"),
+            "name = \"proj\"\n\n[[lean_lib]]\nname = \"MyLib\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/lakefile.toml"),
+            "name = \"t1\"\n\n[[require]]\nname = \"shared_pkg\"\npath = \"../../shared_pkg\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("shared_pkg/lakefile.toml"),
+            "name = \"shared_pkg\"\nsrcDir = \"src\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("MyLib/Helper.lean"), "def h : Nat := 1\n").unwrap();
+        fs::write(root.join("shared_pkg/src/Core.lean"), "def c : Nat := 1\n").unwrap();
+        fs::write(root.join("README.md"), "initial\n").unwrap();
+
+        let fp0 = workspace_fingerprint(root);
+
+        // Unrelated root README.md and `.lake/` build outputs must NOT flip the fingerprint.
+        fs::write(root.join("README.md"), "edited prose\n").unwrap();
+        fs::write(root.join(".lake/build/out.olean"), "bytes").unwrap();
+        assert_eq!(workspace_fingerprint(root), fp0);
+
+        // Editing a custom root Lean file (`MyLib/Helper.lean`) MUST flip the fingerprint.
+        fs::write(root.join("MyLib/Helper.lean"), "def h : Nat := 222\n").unwrap();
+        let fp1 = workspace_fingerprint(root);
+        assert_ne!(fp1, fp0);
+
+        // Editing a `[[require]]` local package Lean file (`shared_pkg/src/Core.lean`) MUST flip it.
+        fs::write(
+            root.join("shared_pkg/src/Core.lean"),
+            "def c : Nat := 9999\n",
+        )
+        .unwrap();
+        let fp2 = workspace_fingerprint(root);
+        assert_ne!(fp2, fp1);
+    }
+}

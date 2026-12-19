@@ -1,4 +1,5 @@
 pub mod assets;
+mod fingerprint;
 mod handlers;
 pub(crate) mod http;
 pub mod state;
@@ -8,6 +9,7 @@ pub mod views;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use fingerprint::workspace_fingerprint;
 pub use http::validate_serve_bind_policy;
 pub use state::{AppState, generate_csrf_token};
 
@@ -23,7 +25,6 @@ use axum::{
 };
 use http::validate_host_header;
 use state::AccessMode;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -818,130 +819,6 @@ pub async fn serve_on_listener(
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
-}
-
-const MAX_FINGERPRINT_DEPTH: usize = 32;
-
-fn hash_file_metadata(md: &fs::Metadata, hasher: &mut std::collections::hash_map::DefaultHasher) {
-    use std::hash::Hash;
-    md.file_type().is_symlink().hash(hasher);
-    md.len().hash(hasher);
-    if let Ok(modified) = md.modified()
-        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
-    {
-        dur.as_secs().hash(hasher);
-        dur.subsec_nanos().hash(hasher);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        md.ino().hash(hasher);
-        md.ctime().hash(hasher);
-        md.ctime_nsec().hash(hasher);
-    }
-}
-
-fn hash_dir_metadata(
-    dir: &std::path::Path,
-    depth: usize,
-    hasher: &mut std::collections::hash_map::DefaultHasher,
-) {
-    use std::hash::Hash;
-    if depth > MAX_FINGERPRINT_DEPTH {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    paths.sort();
-    for p in paths {
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(
-            name,
-            ".git"
-                | "blobs"
-                | "cache"
-                | "gerby"
-                | "target"
-                | ".autocrank-worktrees"
-                | ".lake"
-                | "build"
-                | "__pycache__"
-                | ".venv"
-                | ".direnv"
-                | "node_modules"
-        ) || name.ends_with(".synctex.gz")
-            || matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("aux" | "log" | "toc" | "out" | "bbl" | "blg" | "fls" | "fdb_latexmk")
-            )
-        {
-            continue;
-        }
-        name.hash(hasher);
-        // Use `symlink_metadata` so directory symlinks (including cycles) are hashed
-        // as metadata without recursing into their targets.
-        if let Ok(md) = fs::symlink_metadata(&p) {
-            let ft = md.file_type();
-            if ft.is_dir() {
-                hash_dir_metadata(&p, depth + 1, hasher);
-            } else {
-                hash_file_metadata(&md, hasher);
-            }
-        }
-    }
-}
-
-pub(crate) fn workspace_fingerprint(root: &std::path::Path) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for rel in [
-        "project.toml",
-        "conventions.toml",
-        "library/index.toml",
-        "lakefile.toml",
-        "lakefile.lean",
-        "lean-toolchain",
-        "drivers.toml",
-        ".autocrank/drivers.toml",
-        ".autocrank/local.toml",
-    ] {
-        let p = root.join(rel);
-        if let Ok(md) = fs::symlink_metadata(&p) {
-            rel.hash(&mut hasher);
-            hash_file_metadata(&md, &mut hasher);
-        }
-    }
-    for sub in [
-        "threads",
-        "formal",
-        "manuscripts",
-        "library/excerpts",
-        "library/transcripts",
-        ".evidence",
-        ".ledger/runs",
-    ] {
-        hash_dir_metadata(&root.join(sub), 0, &mut hasher);
-    }
-    // Shallow-hash top-level `library/blobs/` entries so terminal `autocrank source fetch`
-    // flips `/api/version` and clears missing-PDF badges automatically.
-    let blobs_dir = root.join("library").join("blobs");
-    if let Ok(entries) = fs::read_dir(&blobs_dir) {
-        let mut blob_paths: Vec<PathBuf> =
-            entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
-        blob_paths.sort();
-        for p in blob_paths {
-            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                "blob:".hash(&mut hasher);
-                name.hash(&mut hasher);
-            }
-            if let Ok(md) = fs::symlink_metadata(&p) {
-                hash_file_metadata(&md, &mut hasher);
-            }
-        }
-    }
-    hasher.finish()
 }
 
 async fn workspace_version_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {

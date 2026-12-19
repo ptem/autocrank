@@ -1,0 +1,176 @@
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+const MAX_FINGERPRINT_DEPTH: usize = 32;
+
+fn hash_file_metadata(md: &fs::Metadata, hasher: &mut DefaultHasher) {
+    md.file_type().is_symlink().hash(hasher);
+    md.len().hash(hasher);
+    if let Ok(modified) = md.modified()
+        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        dur.as_secs().hash(hasher);
+        dur.subsec_nanos().hash(hasher);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        md.ino().hash(hasher);
+        md.ctime().hash(hasher);
+        md.ctime_nsec().hash(hasher);
+    }
+}
+
+fn hash_dir_metadata(dir: &Path, depth: usize, lean_only: bool, hasher: &mut DefaultHasher) {
+    if depth > MAX_FINGERPRINT_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for p in paths {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            ".git"
+                | "blobs"
+                | "cache"
+                | "gerby"
+                | "target"
+                | ".autocrank-worktrees"
+                | ".lake"
+                | "build"
+                | "__pycache__"
+                | ".venv"
+                | ".direnv"
+                | "node_modules"
+        ) || name.ends_with(".synctex.gz")
+            || matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("aux" | "log" | "toc" | "out" | "bbl" | "blg" | "fls" | "fdb_latexmk")
+            )
+        {
+            continue;
+        }
+        // Use `symlink_metadata` so directory symlinks (including cycles) are hashed
+        // as metadata without recursing into their targets.
+        if let Ok(md) = fs::symlink_metadata(&p) {
+            let ft = md.file_type();
+            if ft.is_dir() {
+                if !lean_only {
+                    name.hash(hasher);
+                }
+                hash_dir_metadata(&p, depth + 1, lean_only, hasher);
+            } else if !lean_only
+                || p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+                || matches!(name, "lakefile.toml" | "lakefile.lean")
+            {
+                if lean_only {
+                    p.hash(hasher);
+                } else {
+                    name.hash(hasher);
+                }
+                hash_file_metadata(&md, hasher);
+            }
+        }
+    }
+}
+
+pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for rel in [
+        "project.toml",
+        "conventions.toml",
+        "library/index.toml",
+        "lakefile.toml",
+        "lakefile.lean",
+        "lean-toolchain",
+        "drivers.toml",
+        ".autocrank/drivers.toml",
+        ".autocrank/local.toml",
+    ] {
+        let p = root.join(rel);
+        if let Ok(md) = fs::symlink_metadata(&p) {
+            rel.hash(&mut hasher);
+            hash_file_metadata(&md, &mut hasher);
+        }
+    }
+    for sub in [
+        "threads",
+        "formal",
+        "manuscripts",
+        "library/excerpts",
+        "library/transcripts",
+        ".evidence",
+        ".ledger/runs",
+    ] {
+        hash_dir_metadata(&root.join(sub), 0, false, &mut hasher);
+    }
+    // Track custom Lean source roots configured in root, `formal/`, or thread `lakefile.*`
+    // (including local `[[require]]` packages and default-root Lean libraries).
+    let (scan_root_lean, extra_lean_dirs) = crate::lean::extra_lean_fingerprint_roots(root);
+    for dir in &extra_lean_dirs {
+        "lean-root:".hash(&mut hasher);
+        dir.hash(&mut hasher);
+        hash_dir_metadata(dir, 0, false, &mut hasher);
+    }
+    if scan_root_lean && let Ok(entries) = fs::read_dir(root) {
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        paths.sort();
+        for p in paths {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.starts_with('.')
+                || matches!(
+                    name,
+                    "threads"
+                        | "formal"
+                        | "manuscripts"
+                        | "library"
+                        | "target"
+                        | "build"
+                        | "node_modules"
+                        | "__pycache__"
+                )
+            {
+                continue;
+            }
+            if let Ok(md) = fs::symlink_metadata(&p) {
+                if md.file_type().is_dir() {
+                    hash_dir_metadata(&p, 1, true, &mut hasher);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+                {
+                    "root-lean:".hash(&mut hasher);
+                    name.hash(&mut hasher);
+                    hash_file_metadata(&md, &mut hasher);
+                }
+            }
+        }
+    }
+    // Shallow-hash top-level `library/blobs/` entries so terminal `autocrank source fetch`
+    // flips `/api/version` and clears missing-PDF badges automatically.
+    let blobs_dir = root.join("library").join("blobs");
+    if let Ok(entries) = fs::read_dir(&blobs_dir) {
+        let mut blob_paths: Vec<PathBuf> =
+            entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        blob_paths.sort();
+        for p in blob_paths {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                "blob:".hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+            if let Ok(md) = fs::symlink_metadata(&p) {
+                hash_file_metadata(&md, &mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}

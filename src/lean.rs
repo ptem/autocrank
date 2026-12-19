@@ -1,5 +1,6 @@
 mod eval_cache;
 pub use eval_cache::LeanEvalCache;
+pub(crate) use eval_cache::extra_lean_fingerprint_roots;
 
 use crate::merkle::{CardKey, parse_card_ref, sha256_file};
 use crate::model::{CardKind, CheckKind, CheckSpec, ClaimDoc, Lifecycle};
