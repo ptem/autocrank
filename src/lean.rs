@@ -3,7 +3,7 @@ pub use eval_cache::LeanEvalCache;
 
 use crate::merkle::{CardKey, parse_card_ref, sha256_file};
 use crate::model::{CardKind, CheckKind, CheckSpec, ClaimDoc, Lifecycle};
-use crate::workspace::{ThreadData, Workspace, git_show_workspace_file, safe_join};
+use crate::workspace::{ThreadData, Workspace, safe_join};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
@@ -805,8 +805,12 @@ pub fn resolve_git_lean_closure(
     spec: &CheckSpec,
     git_ref: &str,
 ) -> Option<(String, BTreeMap<String, String>)> {
+    if !crate::workspace::is_safe_git_oid_or_head(git_ref) {
+        return None;
+    }
     let main_rel = normalize_rel_str(&Path::new("threads").join(thread_slug).join(&spec.path))?;
-    let main_bytes = git_show_workspace_file(ws_root, git_ref, &main_rel)?;
+    let mut reader = crate::git::GitBatchReader::new(ws_root);
+    let main_bytes = reader.read_workspace_blob(git_ref, &main_rel)?.to_vec();
     let main_sha = crate::merkle::sha256_bytes(&main_bytes);
     let main_text = String::from_utf8_lossy(&main_bytes).to_string();
 
@@ -817,17 +821,42 @@ pub fn resolve_git_lean_closure(
         return Some((main_sha, files_by_rel));
     }
 
+    // List all tracked workspace-relative paths in `git_ref` once so external imports
+    // (`Mathlib.*`, `Std.*`, `Init.*`) are rejected in O(1) without spawning git or cat-file misses.
+    let tracked_files: Option<std::collections::HashSet<String>> =
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(ws_root)
+            .args(["ls-tree", "-r", "-z", "--name-only", git_ref])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                o.stdout
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        String::from_utf8_lossy(s)
+                            .trim_start_matches("./")
+                            .to_string()
+                    })
+                    .collect()
+            });
+    let read_text = |r: &mut crate::git::GitBatchReader, rel: &str| -> Option<String> {
+        if let Some(ref set) = tracked_files
+            && !set.contains(rel)
+        {
+            return None;
+        }
+        r.read_workspace_blob(git_ref, rel)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+    };
+
     let thread_prefix = format!("threads/{thread_slug}");
-    let t_toml =
-        git_show_workspace_file(ws_root, git_ref, &format!("{thread_prefix}/lakefile.toml"))
-            .map(|b| String::from_utf8_lossy(&b).to_string());
-    let t_lean =
-        git_show_workspace_file(ws_root, git_ref, &format!("{thread_prefix}/lakefile.lean"))
-            .map(|b| String::from_utf8_lossy(&b).to_string());
-    let r_toml = git_show_workspace_file(ws_root, git_ref, "lakefile.toml")
-        .map(|b| String::from_utf8_lossy(&b).to_string());
-    let r_lean = git_show_workspace_file(ws_root, git_ref, "lakefile.lean")
-        .map(|b| String::from_utf8_lossy(&b).to_string());
+    let t_toml = read_text(&mut reader, &format!("{thread_prefix}/lakefile.toml"));
+    let t_lean = read_text(&mut reader, &format!("{thread_prefix}/lakefile.lean"));
+    let r_toml = read_text(&mut reader, "lakefile.toml");
+    let r_lean = read_text(&mut reader, "lakefile.lean");
 
     let (workdir_rel, lake_toml, lake_lean, has_lake) = if t_toml.is_some() || t_lean.is_some() {
         (PathBuf::from(&thread_prefix), t_toml, t_lean, true)
@@ -896,14 +925,19 @@ pub fn resolve_git_lean_closure(
                 if visited.contains(&cand_rel) {
                     break;
                 }
-                if let Some(bytes) = git_show_workspace_file(ws_root, git_ref, &cand_rel) {
+                if let Some(ref set) = tracked_files
+                    && !set.contains(&cand_rel)
+                {
+                    continue;
+                }
+                if let Some(bytes) = reader.read_workspace_blob(git_ref, &cand_rel) {
                     visited.insert(cand_rel.clone());
                     if import_hashes.len() >= MAX_LEAN_LOCAL_IMPORTS {
                         let h = compute_lean_closure_hash(&main_sha, &import_hashes);
                         return Some((h, files_by_rel));
                     }
-                    let sha = crate::merkle::sha256_bytes(&bytes);
-                    let txt = String::from_utf8_lossy(&bytes).to_string();
+                    let sha = crate::merkle::sha256_bytes(bytes);
+                    let txt = String::from_utf8_lossy(bytes).into_owned();
                     import_hashes.insert(cand_rel.clone(), sha);
                     files_by_rel.insert(cand_rel, txt.clone());
                     queue.push_back(txt);

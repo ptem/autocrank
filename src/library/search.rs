@@ -131,8 +131,43 @@ impl SearchReport {
 /// backslashes into compact lowercase ASCII so `λ₁` and `\lambda_1` match each other.
 pub fn normalize_math_search(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    normalize_math_search_into(s, &mut out);
+    out
+}
+
+fn normalize_math_search_into(s: &str, out: &mut String) {
+    out.clear();
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
     let mut prev_space = true;
-    for ch in s.chars() {
+    while i < n {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            match b {
+                b'\\' | b'{' | b'}' | b'_' | b'^' | b'$' => {}
+                b'A'..=b'Z' => {
+                    out.push((b + 32) as char);
+                    prev_space = false;
+                }
+                b'a'..=b'z' | b'0'..=b'9' => {
+                    out.push(b as char);
+                    prev_space = false;
+                }
+                _ => {
+                    if !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
         let mapped: Option<&str> = match ch {
             'α' | 'Α' => Some("alpha"),
             'β' | 'Β' => Some("beta"),
@@ -197,9 +232,6 @@ pub fn normalize_math_search(s: &str) -> String {
             prev_space = false;
             continue;
         }
-        if matches!(ch, '\\' | '{' | '}' | '_' | '^' | '$') {
-            continue;
-        }
         if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
                 out.push(lc);
@@ -210,7 +242,9 @@ pub fn normalize_math_search(s: &str) -> String {
             prev_space = true;
         }
     }
-    out.trim().to_string()
+    if out.ends_with(' ') {
+        out.pop();
+    }
 }
 
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
@@ -219,16 +253,91 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     }
     if needle_lower.is_ascii() {
         let nb = needle_lower.as_bytes();
-        haystack
-            .as_bytes()
-            .windows(nb.len())
-            .any(|w| w.eq_ignore_ascii_case(nb))
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let first_upper = first.to_ascii_uppercase();
+        let last_start = hb.len() - nb.len();
+        let mut i = 0usize;
+        while i <= last_start {
+            let b = hb[i];
+            if (b == first || b == first_upper) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+            i += 1;
+        }
+        false
     } else {
         haystack.to_lowercase().contains(needle_lower)
     }
 }
 
-fn matches_query_terms(haystack: &str, st: &SearchState<'_>) -> bool {
+/// Pick the rarest lowercase ASCII alphanumeric byte from an ASCII query's normalized terms.
+/// For any ASCII haystack line, `normalize_math_search` never invents new ASCII letters/digits,
+/// so if this byte is absent (case-insensitively) from an ASCII line, neither raw nor normalized
+/// search can match.
+fn pick_rare_ascii_alnum(phrase: &str, norm_terms: &[String]) -> Option<u8> {
+    if !phrase.is_ascii() {
+        return None;
+    }
+    // English/math letter rarity rank (lower = rarer)
+    let rank = |b: u8| -> u8 {
+        match b {
+            b'z' => 0,
+            b'q' => 1,
+            b'x' => 2,
+            b'j' => 3,
+            b'k' => 4,
+            b'v' => 5,
+            b'w' => 6,
+            b'y' => 7,
+            b'b' => 8,
+            b'g' => 9,
+            b'f' => 10,
+            b'p' => 11,
+            b'0'..=b'9' => 12,
+            b'm' => 13,
+            b'u' => 14,
+            b'c' => 15,
+            b'd' => 16,
+            b'l' => 17,
+            b'h' => 18,
+            b'r' => 19,
+            b's' => 20,
+            b'n' => 21,
+            b'i' => 22,
+            b'o' => 23,
+            b'a' => 24,
+            b't' => 25,
+            b'e' => 26,
+            _ => 255,
+        }
+    };
+    norm_terms
+        .iter()
+        .flat_map(|t| t.bytes())
+        .filter(|b| b.is_ascii_alphanumeric())
+        .min_by_key(|&b| rank(b))
+}
+
+#[inline]
+fn ascii_contains_byte_ci(bytes: &[u8], lower_b: u8) -> bool {
+    if lower_b.is_ascii_lowercase() {
+        bytes.iter().any(|&b| (b | 0x20) == lower_b)
+    } else {
+        bytes.contains(&lower_b)
+    }
+}
+
+fn matches_query_terms(haystack: &str, st: &mut SearchState<'_>) -> bool {
+    if let Some(rare) = st.rare_ascii_byte
+        && haystack.is_ascii()
+        && !ascii_contains_byte_ci(haystack.as_bytes(), rare)
+    {
+        return false;
+    }
     if contains_ignore_case(haystack, &st.phrase) {
         return true;
     }
@@ -236,11 +345,16 @@ fn matches_query_terms(haystack: &str, st: &SearchState<'_>) -> bool {
         return true;
     }
     if !st.norm_phrase.is_empty() {
-        let hay_norm = normalize_math_search(haystack);
-        if hay_norm.contains(&st.norm_phrase) {
+        normalize_math_search_into(haystack, &mut st.norm_scratch);
+        if st.norm_scratch.contains(st.norm_phrase.as_str()) {
             return true;
         }
-        if st.norm_terms.len() > 1 && st.norm_terms.iter().all(|t| hay_norm.contains(t.as_str())) {
+        if st.norm_terms.len() > 1
+            && st
+                .norm_terms
+                .iter()
+                .all(|t| st.norm_scratch.contains(t.as_str()))
+        {
             return true;
         }
     }
@@ -252,6 +366,8 @@ struct SearchState<'a> {
     terms: Vec<String>,
     norm_phrase: String,
     norm_terms: Vec<String>,
+    rare_ascii_byte: Option<u8>,
+    norm_scratch: String,
     opts: &'a SearchOptions,
     seen_matches: usize,
     report: SearchReport,
@@ -363,6 +479,8 @@ pub fn search_library_in_data_with_options(
         .collect();
     let lib_dir = root.join("library");
     let mut st = SearchState {
+        rare_ascii_byte: pick_rare_ascii_alnum(&phrase, &norm_terms),
+        norm_scratch: String::with_capacity(256),
         phrase,
         terms,
         norm_phrase,
@@ -387,7 +505,7 @@ pub fn search_library_in_data_with_options(
                 src.identifier.as_deref().unwrap_or(""),
                 src.ref_note
             );
-            if matches_query_terms(&combined, &st) {
+            if matches_query_terms(&combined, &mut st) {
                 let snip: String = src.citation.trim().chars().take(180).collect();
                 st.record(src_id, || SearchHit {
                     tier: "meta",
@@ -414,10 +532,10 @@ pub fn search_library_in_data_with_options(
                     doc.frontmatter.locator.as_deref().unwrap_or(""),
                     doc.frontmatter.pages.as_deref().unwrap_or("")
                 );
-                let meta_match = matches_query_terms(&header_hay, &st);
+                let meta_match = matches_query_terms(&header_hay, &mut st);
                 let mut matched = false;
                 for (ln, line) in doc.body.lines().enumerate() {
-                    if matches_query_terms(line, &st) {
+                    if matches_query_terms(line, &mut st) {
                         st.record(src_id, || SearchHit {
                             tier: "excerpt",
                             source_id: src_id.clone(),
@@ -523,6 +641,9 @@ pub fn search_library_in_data_with_options(
 }
 
 fn parse_explicit_anchor(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with("=== ") {
+        return None;
+    }
     for (prefix, label) in [
         ("=== PAGE ", "page"),
         ("=== SLIDE ", "slide"),
@@ -546,14 +667,17 @@ fn search_anchored_text(content: &str, tier: &'static str, src_id: &str, st: &mu
         "start".to_string()
     };
     let mut fence = crate::workspace::FenceState::default();
+    let is_transcript = tier == "transcript";
+    let ascii_rare = content.is_ascii().then_some(()).and(st.rare_ascii_byte);
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
-        if !fence.step(line) {
+        let in_fence = is_transcript && fence.step(line);
+        if !in_fence {
             if let Some(anchor) = parse_explicit_anchor(trimmed) {
                 cur_loc = anchor;
                 continue;
             }
-            if tier == "transcript" && trimmed.starts_with('#') {
+            if is_transcript && trimmed.starts_with('#') {
                 let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
                 if (1..=3).contains(&hashes)
                     && let Some(rest) = trimmed[hashes..].strip_prefix(' ')
@@ -564,6 +688,11 @@ fn search_anchored_text(content: &str, tier: &'static str, src_id: &str, st: &mu
                     }
                 }
             }
+        }
+        if let Some(rare) = ascii_rare
+            && !ascii_contains_byte_ci(line.as_bytes(), rare)
+        {
+            continue;
         }
         if matches_query_terms(line, st) {
             let loc = if cur_loc == "start" {
@@ -614,7 +743,13 @@ fn search_tex_dir(dir: &Path, src_id: &str, depth: usize, st: &mut SearchState<'
                 .to_string_lossy()
                 .to_string();
             if let Ok(txt) = fs::read_to_string(&p) {
+                let ascii_rare = txt.is_ascii().then_some(()).and(st.rare_ascii_byte);
                 for (idx, line) in txt.lines().enumerate() {
+                    if let Some(rare) = ascii_rare
+                        && !ascii_contains_byte_ci(line.as_bytes(), rare)
+                    {
+                        continue;
+                    }
                     if matches_query_terms(line, st) {
                         st.record(src_id, || SearchHit {
                             tier: "tex",
@@ -642,19 +777,19 @@ pub(super) fn search_tex_dir_for_test(
         max_hits,
         ..SearchOptions::default()
     };
+    let phrase = q_low.to_lowercase();
+    let terms = phrase.split_whitespace().map(str::to_string).collect();
     let norm_phrase = normalize_math_search(q_low);
-    let norm_terms = norm_phrase
+    let norm_terms: Vec<String> = norm_phrase
         .split_whitespace()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
     let mut st = SearchState {
-        phrase: q_low.to_lowercase(),
-        terms: q_low
-            .to_lowercase()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect(),
+        rare_ascii_byte: pick_rare_ascii_alnum(&phrase, &norm_terms),
+        norm_scratch: String::with_capacity(256),
+        phrase,
+        terms,
         norm_phrase,
         norm_terms,
         opts: &opts,

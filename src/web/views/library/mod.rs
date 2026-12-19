@@ -3,12 +3,83 @@ mod snapshot;
 mod ssr;
 
 pub use snapshot::{
-    LibraryBootPayload, LibraryExportCatalog, LibraryWorkspaceSnapshot, build_library_snapshot,
+    LibraryBootPayload, LibraryWorkspaceSnapshot, build_library_snapshot,
     build_library_snapshot_with_eval, build_source_detail,
 };
 
-use crate::web::state::PageChrome;
+use crate::markdown::rewrite_html_links;
+use crate::web::state::{AccessMode, PageChrome};
 use crate::workspace::{ThreadData, Workspace};
+use snapshot::SourceDetailPayload;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+/// Reusable workspace-wide citation, snapshot, and per-source detail cache so
+/// `export_static_site` computes each snapshot depth and source detail once instead of
+/// `O(S + E)` times.
+#[derive(Debug, Clone)]
+pub struct LibraryExportCatalog {
+    pub base_snapshot: LibraryWorkspaceSnapshot,
+    depth_snapshots: RefCell<BTreeMap<usize, LibraryWorkspaceSnapshot>>,
+    base_details: RefCell<BTreeMap<String, Option<SourceDetailPayload>>>,
+    depth_details: RefCell<BTreeMap<(String, usize), Option<SourceDetailPayload>>>,
+}
+
+impl LibraryExportCatalog {
+    pub fn build(ws: &Workspace, active_thread: &ThreadData, mode: AccessMode) -> Self {
+        let base_snapshot = build_library_snapshot(ws, active_thread, mode, 0);
+        Self {
+            base_snapshot,
+            depth_snapshots: RefCell::new(BTreeMap::new()),
+            base_details: RefCell::new(BTreeMap::new()),
+            depth_details: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn snapshot_for_depth(&self, depth: usize) -> LibraryWorkspaceSnapshot {
+        if depth == 0 {
+            return self.base_snapshot.clone();
+        }
+        if let Some(hit) = self.depth_snapshots.borrow().get(&depth) {
+            return hit.clone();
+        }
+        let mut snap = self.base_snapshot.clone();
+        let prefix = "../".repeat(depth);
+        snap.static_prefix = prefix.clone();
+        for ms in &mut snap.manuscripts {
+            ms.href = format!("{prefix}manuscript/{}/index.html", ms.slug);
+        }
+        for cv in &mut snap.conventions {
+            cv.symbol_html = rewrite_html_links(&cv.symbol_html, depth);
+            cv.definition_html = rewrite_html_links(&cv.definition_html, depth);
+            cv.source_notation_html = cv
+                .source_notation_html
+                .as_deref()
+                .map(|h| rewrite_html_links(h, depth));
+            cv.ledger_href = format!(
+                "{prefix}t/{}/ledger/index.html#shared-conv-{}",
+                snap.active_thread, cv.key
+            );
+        }
+        for src in &mut snap.sources {
+            for c in &mut src.used_by {
+                c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
+            }
+            for ex in &mut src.excerpts {
+                for c in &mut ex.used_by {
+                    c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
+                }
+                for c in &mut ex.audited_by {
+                    c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
+                }
+            }
+        }
+        self.depth_snapshots
+            .borrow_mut()
+            .insert(depth, snap.clone());
+        snap
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LibraryViewOpts<'a> {
@@ -50,7 +121,7 @@ pub fn render_library_page(
     chrome: PageChrome<'_>,
 ) -> String {
     let snapshot = build_library_snapshot(ws, active_thread, chrome.mode, opts.static_depth);
-    render_library_page_inner(ws, active_thread, opts, snapshot, chrome)
+    render_library_page_inner(ws, active_thread, opts, snapshot, None, chrome)
 }
 
 pub fn render_library_page_with_catalog(
@@ -61,7 +132,77 @@ pub fn render_library_page_with_catalog(
     chrome: PageChrome<'_>,
 ) -> String {
     let snapshot = catalog.snapshot_for_depth(opts.static_depth);
-    render_library_page_inner(ws, active_thread, opts, snapshot, chrome)
+    render_library_page_inner(ws, active_thread, opts, snapshot, Some(catalog), chrome)
+}
+
+fn rewrite_source_detail_links(
+    base: &SourceDetailPayload,
+    active_thread: &str,
+    depth: usize,
+) -> SourceDetailPayload {
+    let mut out = base.clone();
+    if depth == 0 {
+        return out;
+    }
+    if let Some(ref html) = out.transcript_html {
+        out.transcript_html = Some(rewrite_html_links(html, depth));
+    }
+    for item in out.excerpts.values_mut() {
+        item.verbatim_html = rewrite_html_links(&item.verbatim_html, depth);
+        if !item.notes_html.is_empty() {
+            item.notes_html = rewrite_html_links(&item.notes_html, depth);
+        }
+    }
+    for nm in &mut out.notation_maps {
+        nm.symbol_html = rewrite_html_links(&nm.symbol_html, depth);
+        nm.expr_html = rewrite_html_links(&nm.expr_html, depth);
+    }
+    let pref = "../".repeat(depth);
+    out.conventions_by_paper_href = if out.conventions_by_paper_href.contains("?source=") {
+        format!(
+            "{pref}t/{active_thread}/ledger/index.html?source={}",
+            crate::web::state::percent_encode_query(&out.source_id)
+        )
+    } else {
+        format!("{pref}t/{active_thread}/ledger/index.html")
+    };
+    out
+}
+
+fn cached_source_detail(
+    catalog: &LibraryExportCatalog,
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    sid: &str,
+    mode: AccessMode,
+    static_depth: usize,
+) -> Option<SourceDetailPayload> {
+    let depth_key = (sid.to_string(), static_depth);
+    if let Some(hit) = catalog.depth_details.borrow().get(&depth_key) {
+        return hit.clone();
+    }
+    let base = {
+        let mut base_map = catalog.base_details.borrow_mut();
+        if let Some(existing) = base_map.get(sid) {
+            existing.clone()
+        } else {
+            let built = build_source_detail(ws, active_thread, sid, mode, 0);
+            base_map.insert(sid.to_string(), built.clone());
+            built
+        }
+    };
+    let adapted = base.map(|b| {
+        if mode.is_static_export() && static_depth > 0 {
+            rewrite_source_detail_links(&b, &active_thread.slug, static_depth)
+        } else {
+            b
+        }
+    });
+    catalog
+        .depth_details
+        .borrow_mut()
+        .insert(depth_key, adapted.clone());
+    adapted
 }
 
 fn render_library_page_inner(
@@ -69,6 +210,7 @@ fn render_library_page_inner(
     active_thread: &ThreadData,
     opts: LibraryViewOpts<'_>,
     snapshot: LibraryWorkspaceSnapshot,
+    catalog: Option<&LibraryExportCatalog>,
     chrome: PageChrome<'_>,
 ) -> String {
     let selected_source = opts
@@ -85,8 +227,11 @@ fn render_library_page_inner(
             })
             .map(str::to_string)
     });
-    let initial_detail = selected_source.as_deref().and_then(|sid| {
-        build_source_detail(ws, active_thread, sid, chrome.mode, opts.static_depth)
+    let initial_detail = selected_source.as_deref().and_then(|sid| match catalog {
+        Some(cat) => {
+            cached_source_detail(cat, ws, active_thread, sid, chrome.mode, opts.static_depth)
+        }
+        None => build_source_detail(ws, active_thread, sid, chrome.mode, opts.static_depth),
     });
     let initial_from = opts.from_card.and_then(|raw| {
         let (t, c) = raw.trim().split_once('/')?;

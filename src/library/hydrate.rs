@@ -167,31 +167,50 @@ pub async fn hydrate_local_pdfs_from_paths(
     search_paths: &[PathBuf],
     use_symlink: bool,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let candidates = collect_pdf_files(search_paths);
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut by_sha: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for p in candidates {
-        if let Ok(bytes) = fs::read(&p) {
-            by_sha.entry(sha256_bytes(&bytes)).or_insert(p);
-        }
-    }
-
+    // Check which sources actually need a local PDF BEFORE walking/hashing `--from` directories!
     let lib = load_library(root);
-    let mut hydrated = Vec::new();
+    let mut wanted: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
     for (slug, src) in &lib.index.sources {
         let missing = src.expects_pdf_blob() && resolve_local_pdf_blob(root, slug, src).is_err();
         if !missing {
             continue;
         }
-        if let Some(ref want_sha) = src.sha256
-            && let Some(found_path) = by_sha.get(want_sha)
-        {
+        if let Some(ref want_sha) = src.sha256 {
             let keep_scanned = src.provenance == SourceProvenance::ScannedPdf;
-            attach_local_pdf(root, slug, found_path, use_symlink, false, keep_scanned).await?;
-            hydrated.push((slug.clone(), found_path.clone()));
+            wanted
+                .entry(want_sha.clone())
+                .or_default()
+                .push((slug.clone(), keep_scanned));
         }
+    }
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidates = collect_pdf_files(search_paths);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut matched: BTreeMap<String, (PathBuf, bool)> = BTreeMap::new();
+    for p in candidates {
+        let Ok(bytes) = fs::read(&p) else {
+            continue;
+        };
+        let sha = sha256_bytes(&bytes);
+        if let Some(targets) = wanted.remove(&sha) {
+            for (slug, keep_scanned) in targets {
+                matched.insert(slug, (p.clone(), keep_scanned));
+            }
+            if wanted.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let mut hydrated = Vec::new();
+    for (slug, (found_path, keep_scanned)) in matched {
+        attach_local_pdf(root, &slug, &found_path, use_symlink, false, keep_scanned).await?;
+        hydrated.push((slug, found_path));
     }
     Ok(hydrated)
 }

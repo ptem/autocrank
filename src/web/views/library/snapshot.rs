@@ -4,10 +4,10 @@ use super::meta::{
     unwrap_tex_env_for_display,
 };
 use crate::library::{
-    EffectiveExcerptStatus, MAX_TRANSCRIPT_BYTES, TexDiffLine, clean_tex_env_inner,
-    closest_tex_env_diff_in, compute_tex_diff_lines, excerpt_body_hash, excerpt_canonical_url,
-    is_formatting_only_tex_diff, list_source_tex_envs, parse_scan_flag, parse_source_ref,
-    resolve_excerpt_context_ref, resolve_local_pdf_blob, transcript_page_coverage,
+    EffectiveExcerptStatus, IndexedTexEnvs, MAX_TRANSCRIPT_BYTES, TexDiffLine, clean_tex_env_inner,
+    compute_tex_diff_lines, excerpt_body_hash, excerpt_canonical_url, is_formatting_only_tex_diff,
+    list_source_tex_envs_for_source, parse_scan_flag, parse_source_ref,
+    parse_transcript_page_coverage, resolve_excerpt_context_ref, resolve_local_pdf_blob,
 };
 use crate::manuscript::WorkspaceManuscriptCitations;
 use crate::markdown::{render_markdown_in_workspace, rewrite_html_links};
@@ -221,59 +221,6 @@ pub struct LibraryBootPayload {
     pub flash_err: Option<String>,
     pub snapshot: LibraryWorkspaceSnapshot,
     pub initial_detail: Option<SourceDetailPayload>,
-}
-
-/// Reusable workspace-wide citation & manuscript indexes so `export_static_site` computes
-/// them once instead of `O(S + E)` times.
-#[derive(Debug, Clone)]
-pub struct LibraryExportCatalog {
-    pub base_snapshot: LibraryWorkspaceSnapshot,
-}
-
-impl LibraryExportCatalog {
-    pub fn build(ws: &Workspace, active_thread: &ThreadData, mode: AccessMode) -> Self {
-        let ms_cites = WorkspaceManuscriptCitations::collect(ws);
-        let base_snapshot = build_library_snapshot_with_ms(ws, active_thread, &ms_cites, mode, 0);
-        Self { base_snapshot }
-    }
-
-    pub fn snapshot_for_depth(&self, depth: usize) -> LibraryWorkspaceSnapshot {
-        let mut snap = self.base_snapshot.clone();
-        if depth == 0 {
-            return snap;
-        }
-        let prefix = "../".repeat(depth);
-        snap.static_prefix = prefix.clone();
-        for ms in &mut snap.manuscripts {
-            ms.href = format!("{prefix}manuscript/{}/index.html", ms.slug);
-        }
-        for cv in &mut snap.conventions {
-            cv.symbol_html = rewrite_html_links(&cv.symbol_html, depth);
-            cv.definition_html = rewrite_html_links(&cv.definition_html, depth);
-            cv.source_notation_html = cv
-                .source_notation_html
-                .as_deref()
-                .map(|h| rewrite_html_links(h, depth));
-            cv.ledger_href = format!(
-                "{prefix}t/{}/ledger/index.html#shared-conv-{}",
-                snap.active_thread, cv.key
-            );
-        }
-        for src in &mut snap.sources {
-            for c in &mut src.used_by {
-                c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
-            }
-            for ex in &mut src.excerpts {
-                for c in &mut ex.used_by {
-                    c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
-                }
-                for c in &mut ex.audited_by {
-                    c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
-                }
-            }
-        }
-        snap
-    }
 }
 
 pub fn resolve_source_transcript_on_disk(
@@ -778,25 +725,24 @@ pub fn build_source_detail(
         }
     };
 
-    let (transcript_rel, transcript_html) = match resolve_source_transcript_on_disk(ws, sid, src) {
-        Some((rel, text)) => {
-            let rendered = rw(render_markdown_in_workspace(&text, ws, &active_thread.slug));
-            (Some(rel), Some(rendered))
-        }
-        None => (None, None),
-    };
-    let transcript_pages = if transcript_rel.is_some() {
-        transcript_page_coverage(&ws.root, src)
-    } else {
-        Vec::new()
-    };
+    let (transcript_rel, transcript_html, transcript_pages) =
+        match resolve_source_transcript_on_disk(ws, sid, src) {
+            Some((rel, text)) => {
+                let pages = parse_transcript_page_coverage(&text);
+                let rendered = rw(render_markdown_in_workspace(&text, ws, &active_thread.slug));
+                (Some(rel), Some(rendered), pages)
+            }
+            None => (None, None, Vec::new()),
+        };
 
     let raw_envs = if src.provenance == SourceProvenance::OpenedTex && src.tex_dir.is_some() {
-        list_source_tex_envs(&ws.root, sid).unwrap_or_default()
+        list_source_tex_envs_for_source(&ws.root, sid, src).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let tex_envs: Vec<TexEnvSummary> = raw_envs
+    let indexed_envs = IndexedTexEnvs::new(raw_envs);
+    let tex_envs: Vec<TexEnvSummary> = indexed_envs
+        .entries()
         .iter()
         .map(|e| TexEnvSummary {
             index: e.index,
@@ -857,8 +803,8 @@ pub fn build_source_detail(
                     body_hash,
                 },
             );
-            if !raw_envs.is_empty()
-                && let Some((env, exact)) = closest_tex_env_diff_in(&raw_envs, &doc.verbatim_body)
+            if !indexed_envs.is_empty()
+                && let Some((env, exact)) = indexed_envs.closest_diff(&doc.verbatim_body)
             {
                 let diff_target =
                     if env.is_trusted && !doc.verbatim_body.trim_start().starts_with("\\begin{") {

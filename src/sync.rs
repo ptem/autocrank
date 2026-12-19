@@ -1834,16 +1834,32 @@ pub(crate) fn check_structural_gate(
 /// each card's statement hash against its locked_statement_hash in that ref (zero checkout needed).
 async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
     let mut broken = BTreeSet::new();
-    let Ok(list) = run_git_ok(
+    // Filter server-side to `.evidence/` receipts that actually contain `locked_statement_hash`
+    // (1 git call), then stream all needed blobs through a single `git cat-file --batch` reader.
+    let list = match run_git_ok(
         root,
-        &["ls-tree", "-r", "--name-only", git_ref, ".evidence"],
+        &[
+            "grep",
+            "-l",
+            "-F",
+            "locked_statement_hash",
+            git_ref,
+            "--",
+            ".evidence",
+        ],
         None,
     )
     .await
-    else {
-        return broken;
+    {
+        Ok(out) => out,
+        Err(_) => return broken,
     };
-    for p in list.lines() {
+    let mut targets: Vec<(String, String, String)> = Vec::new();
+    for line in list.lines() {
+        let p = line
+            .strip_prefix(git_ref)
+            .and_then(|s| s.strip_prefix(':'))
+            .unwrap_or(line);
         let Some(rest) = p.strip_prefix(".evidence/") else {
             continue;
         };
@@ -1856,30 +1872,50 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
         {
             continue;
         }
-        let thread = parts[0];
-        let card = parts[1].trim_end_matches(".json");
-        let Some(ev_raw) = git_show_opt(root, &format!("{git_ref}:{p}")).await else {
-            continue;
-        };
-        let Ok(ev) = serde_json::from_str::<EvidenceFile>(&ev_raw) else {
-            continue;
-        };
-        let Some(locked_hash) = ev.locked_statement_hash else {
-            continue;
-        };
-        let card_path = format!("threads/{thread}/cards/{card}.md");
-        let Some(card_raw) = git_show_opt(root, &format!("{git_ref}:{card_path}")).await else {
-            continue;
-        };
-        if let Ok(doc) = crate::workspace::parse_claim_file(&card_raw) {
-            let cur_sh = crate::merkle::compute_card_statement_hash(
-                doc.frontmatter.kind,
-                &doc.statement_section,
-            );
-            if cur_sh != locked_hash {
-                broken.insert(format!("{thread}/{card}"));
+        targets.push((
+            p.to_string(),
+            parts[0].to_string(),
+            parts[1].trim_end_matches(".json").to_string(),
+        ));
+    }
+    if targets.is_empty() {
+        return broken;
+    }
+
+    let root_buf = root.to_path_buf();
+    let ref_str = git_ref.to_string();
+    let computed = tokio::task::spawn_blocking(move || {
+        let mut out = BTreeSet::new();
+        let mut reader = crate::git::GitBatchReader::new(&root_buf);
+        for (ev_path, thread, card) in targets {
+            let Some(ev_raw) = reader.read_repo_blob_utf8(&ref_str, &ev_path) else {
+                continue;
+            };
+            let Ok(ev) = serde_json::from_str::<EvidenceFile>(&ev_raw) else {
+                continue;
+            };
+            let Some(locked_hash) = ev.locked_statement_hash else {
+                continue;
+            };
+            let card_path = format!("threads/{thread}/cards/{card}.md");
+            let Some(card_raw) = reader.read_repo_blob_utf8(&ref_str, &card_path) else {
+                continue;
+            };
+            if let Ok(doc) = crate::workspace::parse_claim_file(&card_raw) {
+                let cur_sh = crate::merkle::compute_card_statement_hash(
+                    doc.frontmatter.kind,
+                    &doc.statement_section,
+                );
+                if cur_sh != locked_hash {
+                    out.insert(format!("{thread}/{card}"));
+                }
             }
         }
+        out
+    })
+    .await;
+    if let Ok(set) = computed {
+        broken = set;
     }
     broken
 }

@@ -1,4 +1,5 @@
 mod library;
+mod tex;
 
 use super::{emit, run_git, run_git_raw_stdout, stage_and_commit_paths};
 use crate::merkle::{compute_card_statement_hash, current_check_file_hashes, sha256_bytes};
@@ -6,7 +7,8 @@ use crate::model::*;
 use crate::workspace::{ThreadData, Workspace};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use tex::check_shared_proof_file_sibling_drift;
 use tokio::process::Command;
 use tokio::sync::broadcast;
 
@@ -536,192 +538,6 @@ async fn scan_branch_name_status_drift(
         reasons.push(format!("Branch modified `{thread_sources_rel}`"));
     }
     diff_paths
-}
-
-async fn load_thread_tex_blobs(
-    repo_dir: &Path,
-    git_ref: &str,
-    thread: &str,
-) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    if let Ok(all_names) = run_git_raw_stdout(
-        repo_dir,
-        &[
-            "ls-tree",
-            "-r",
-            "--name-only",
-            &format!("{git_ref}:threads/{thread}"),
-        ],
-    )
-    .await
-    {
-        for rel in all_names.lines() {
-            if Path::new(rel)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
-                && let Ok(txt) = run_git_raw_stdout(
-                    repo_dir,
-                    &["show", &format!("{git_ref}:threads/{thread}/{rel}")],
-                )
-                .await
-            {
-                map.insert(rel.to_string(), txt);
-            }
-        }
-    }
-    map
-}
-
-async fn check_shared_proof_file_sibling_drift(
-    repo_dir: &Path,
-    base_ref: &str,
-    target_ref: &str,
-    thread: &str,
-    claim: &str,
-    diff_paths: &[String],
-    reasons: &mut Vec<String>,
-) {
-    let thread_prefix = format!("threads/{thread}/");
-    let modified_in_thread: std::collections::BTreeSet<String> = diff_paths
-        .iter()
-        .filter(|p| p.starts_with(&thread_prefix))
-        .cloned()
-        .collect();
-    if modified_in_thread.is_empty() {
-        return;
-    }
-    let Ok(tree_out) = run_git_raw_stdout(
-        repo_dir,
-        &[
-            "ls-tree",
-            "--name-only",
-            &format!("{base_ref}:threads/{thread}/cards"),
-        ],
-    )
-    .await
-    else {
-        return;
-    };
-
-    let mut base_tex_blobs: Option<BTreeMap<String, String>> = None;
-    let mut target_tex_blobs: Option<BTreeMap<String, String>> = None;
-
-    for fname in tree_out.lines() {
-        let Some(other_slug) = fname.strip_suffix(".md") else {
-            continue;
-        };
-        if other_slug == claim {
-            continue;
-        }
-        let other_rel = format!("threads/{thread}/cards/{fname}");
-        let Ok(other_raw) =
-            run_git_raw_stdout(repo_dir, &["show", &format!("{base_ref}:{other_rel}")]).await
-        else {
-            continue;
-        };
-        let Ok((other_fm, _)) = crate::workspace::split_frontmatter(&other_raw) else {
-            continue;
-        };
-        let Some(ref sib_pf) = other_fm.proof_file else {
-            continue;
-        };
-        let Ok(sib_ref) = crate::proof_file::split_proof_file_ref_checked(None, sib_pf) else {
-            continue;
-        };
-        let sib_rel_in_thread = sib_ref.path_str.trim_start_matches("./");
-        let pf_repo_rel = format!("threads/{thread}/{sib_rel_in_thread}");
-        let is_tex_fragment = sib_ref.fragment.is_some()
-            && Path::new(&sib_ref.path_str)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("tex"));
-
-        if !is_tex_fragment && !modified_in_thread.contains(&pf_repo_rel) {
-            continue;
-        }
-
-        if is_tex_fragment && base_tex_blobs.is_none() {
-            base_tex_blobs = Some(load_thread_tex_blobs(repo_dir, base_ref, thread).await);
-        }
-
-        let old_blob =
-            run_git_raw_stdout(repo_dir, &["show", &format!("{base_ref}:{pf_repo_rel}")])
-                .await
-                .ok();
-        let base_reader = |cand: &str| -> Option<(PathBuf, String)> {
-            base_tex_blobs
-                .as_ref()
-                .and_then(|m| m.get(cand))
-                .map(|txt| (PathBuf::from(cand), txt.clone()))
-        };
-        let base_reader_ref: &crate::proof_file::TexIncludeReader<'_> = &base_reader;
-        let old_res = old_blob.as_deref().map(|text| {
-            crate::proof_file::resolve_proof_file_from_text_with_includes(
-                &sib_ref.path_str,
-                PathBuf::from(sib_rel_in_thread),
-                text,
-                sib_ref.fragment.as_deref(),
-                None,
-                is_tex_fragment.then_some(base_reader_ref),
-            )
-        });
-
-        let base_includes_modified = old_res.as_ref().is_some_and(|res| {
-            res.as_ref().is_ok_and(|r| {
-                r.included_paths.iter().any(|inc| {
-                    let inc_repo = format!(
-                        "threads/{thread}/{}",
-                        inc.to_string_lossy().replace('\\', "/")
-                    );
-                    modified_in_thread.contains(&inc_repo)
-                })
-            })
-        });
-        if !modified_in_thread.contains(&pf_repo_rel) && !base_includes_modified {
-            continue;
-        }
-
-        if is_tex_fragment && target_tex_blobs.is_none() {
-            target_tex_blobs = Some(load_thread_tex_blobs(repo_dir, target_ref, thread).await);
-        }
-
-        let now_blob =
-            run_git_raw_stdout(repo_dir, &["show", &format!("{target_ref}:{pf_repo_rel}")])
-                .await
-                .ok();
-        let target_reader = |cand: &str| -> Option<(PathBuf, String)> {
-            target_tex_blobs
-                .as_ref()
-                .and_then(|m| m.get(cand))
-                .map(|txt| (PathBuf::from(cand), txt.clone()))
-        };
-        let target_reader_ref: &crate::proof_file::TexIncludeReader<'_> = &target_reader;
-        let now_res = now_blob.as_deref().map(|text| {
-            crate::proof_file::resolve_proof_file_from_text_with_includes(
-                &sib_ref.path_str,
-                PathBuf::from(sib_rel_in_thread),
-                text,
-                sib_ref.fragment.as_deref(),
-                None,
-                is_tex_fragment.then_some(target_reader_ref),
-            )
-        });
-
-        let res_token = |res: Option<
-            Result<crate::proof_file::ResolvedProofFile, crate::proof_file::ProofFileError>,
-        >|
-         -> String {
-            match res {
-                None => "MISSING_FILE".to_string(),
-                Some(Ok(r)) => r.merkle_hash_token(),
-                Some(Err(e)) => e.merkle_sentinel().to_string(),
-            }
-        };
-        if res_token(old_res) != res_token(now_res) {
-            reasons.push(format!(
-                "Shared proof_file edit modified or broke sibling card `{thread}/{other_slug}` (`{sib_pf}`)"
-            ));
-        }
-    }
 }
 
 pub async fn detect_card_integrity_drift_between(

@@ -1,12 +1,11 @@
 use super::model::{CardEnvKind, CardRenderMode, PaperManifest};
-use super::ops::missing_upstream_cone_order;
 use super::sync::CardSlotInspection;
 use crate::library::parse_source_ref;
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, Lifecycle};
 use crate::workspace::Workspace;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UnplacedPoolCard {
@@ -151,6 +150,100 @@ fn card_gist_preview(raw: &str) -> String {
     }
 }
 
+/// Compute exact `missing_upstream_cone_order(ws, manifest, card_ref).len()` for every unplaced
+/// active non-`DeadEnd` card in a single dense-bitset pass (`O((V + E) * V / 64)` instead of
+/// `O(V * (V + E))` repeated BFS + Kahn sorts).
+fn compute_missing_cone_sizes(unplaced_refs: &[String], ws: &Workspace) -> Vec<usize> {
+    let n = unplaced_refs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let idx_of: HashMap<&str, usize> = unplaced_refs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.as_str(), i))
+        .collect();
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
+
+    for (u, uref) in unplaced_refs.iter().enumerate() {
+        let Some((th, cid)) = uref.split_once('/') else {
+            continue;
+        };
+        let Some(card) = ws.card(th, cid) else {
+            continue;
+        };
+        for raw_dep in &card.frontmatter.deps {
+            let (dth, dcid) = parse_card_ref(th, raw_dep);
+            let dref = format!("{dth}/{dcid}");
+            if let Some(&v) = idx_of.get(dref.as_str())
+                && v != u
+                && !deps[u].contains(&v)
+            {
+                deps[u].push(v);
+                dependents[v].push(u);
+                indeg[u] += 1;
+            }
+        }
+    }
+
+    let words = n.div_ceil(64);
+    let mut reach = vec![0u64; n * words];
+    for u in 0..n {
+        reach[u * words + (u / 64)] |= 1u64 << (u % 64);
+    }
+
+    let mut q: VecDeque<usize> = (0..n).filter(|&u| indeg[u] == 0).collect();
+    let mut processed = 0usize;
+    while let Some(v) = q.pop_front() {
+        processed += 1;
+        let v_off = v * words;
+        for &u in &dependents[v] {
+            let u_off = u * words;
+            for w in 0..words {
+                reach[u_off + w] |= reach[v_off + w];
+            }
+            indeg[u] -= 1;
+            if indeg[u] == 0 {
+                q.push_back(u);
+            }
+        }
+    }
+
+    // Fixed-point propagation if any dependency cycles exist among unplaced cards.
+    if processed < n {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (u, u_deps) in deps.iter().enumerate() {
+                let u_off = u * words;
+                for &v in u_deps {
+                    let v_off = v * words;
+                    for w in 0..words {
+                        let before = reach[u_off + w];
+                        let after = before | reach[v_off + w];
+                        if after != before {
+                            reach[u_off + w] = after;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (0..n)
+        .map(|u| {
+            let off = u * words;
+            reach[off..off + words]
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum()
+        })
+        .collect()
+}
+
 /// Build deterministic unplaced card pool metadata for the Proof Loom `Ghosts` popover and
 /// inline Ghost Beat topological projection.
 pub fn compute_unplaced_pool(
@@ -186,7 +279,7 @@ pub fn compute_unplaced_pool(
         }
     }
 
-    let mut out = Vec::new();
+    let mut candidates: Vec<(&str, &str, String)> = Vec::new();
     for (th, td) in &ws.threads {
         for (cid, card) in &td.claims {
             if card.frontmatter.kind == CardKind::DeadEnd
@@ -198,30 +291,111 @@ pub fn compute_unplaced_pool(
             if placed_cards.contains(&card_ref) {
                 continue;
             }
-            let (_, _, kind_code) =
-                CardEnvKind::Auto.resolve(card.frontmatter.kind, &card.frontmatter.title);
-            let mut extends_slots = Vec::new();
-            for dep in &card.frontmatter.deps {
-                let (dth, dcid) = parse_card_ref(th, dep);
-                let dref = format!("{dth}/{dcid}");
-                if let Some(pslot) = primary_slot_by_card.get(&dref)
-                    && !extends_slots.contains(pslot)
-                {
-                    extends_slots.push(pslot.clone());
-                }
-            }
-            let cone = missing_upstream_cone_order(ws, manifest, &card_ref);
-            out.push(UnplacedPoolCard {
-                needed_by_slots: needed_by.remove(&card_ref).unwrap_or_default(),
-                extends_slots,
-                missing_cone_size: cone.len(),
-                card_ref,
-                thread: th.clone(),
-                kind_code: kind_code.to_string(),
-                title: card.frontmatter.title.clone(),
-                gist: card_gist_preview(&card.statement_section),
-            });
+            candidates.push((th.as_str(), cid.as_str(), card_ref));
         }
     }
+
+    let unplaced_refs: Vec<String> = candidates.iter().map(|(_, _, r)| r.clone()).collect();
+    let cone_sizes = compute_missing_cone_sizes(&unplaced_refs, ws);
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for ((th, cid, card_ref), missing_cone_size) in candidates.into_iter().zip(cone_sizes) {
+        let Some(card) = ws.card(th, cid) else {
+            continue;
+        };
+        let (_, _, kind_code) =
+            CardEnvKind::Auto.resolve(card.frontmatter.kind, &card.frontmatter.title);
+        let mut extends_slots = Vec::new();
+        for dep in &card.frontmatter.deps {
+            let (dth, dcid) = parse_card_ref(th, dep);
+            let dref = format!("{dth}/{dcid}");
+            if let Some(pslot) = primary_slot_by_card.get(&dref)
+                && !extends_slots.contains(pslot)
+            {
+                extends_slots.push(pslot.clone());
+            }
+        }
+        out.push(UnplacedPoolCard {
+            needed_by_slots: needed_by.remove(&card_ref).unwrap_or_default(),
+            extends_slots,
+            missing_cone_size,
+            card_ref,
+            thread: th.to_string(),
+            kind_code: kind_code.to_string(),
+            title: card.frontmatter.title.clone(),
+            gist: card_gist_preview(&card.statement_section),
+        });
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manuscript::ops::missing_upstream_cone_order;
+    use std::fs;
+
+    #[test]
+    fn dense_bitset_cone_sizes_match_reference_bfs_including_cycles_and_placed_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cards = root.join("threads/t1/cards");
+        fs::create_dir_all(&cards).unwrap();
+        fs::write(root.join("project.toml"), "name = \"t\"\n").unwrap();
+        fs::write(
+            root.join("threads/t1/thread.toml"),
+            "title = \"T1\"\nquestion = \"Q\"\nmode = \"informal\"\nstatus = \"active\"\n",
+        )
+        .unwrap();
+        let write_card = |id: &str, kind: &str, lifecycle: &str, deps: &[&str]| {
+            let dep_s = deps
+                .iter()
+                .map(|d| format!("\"{d}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            fs::write(
+                cards.join(format!("{id}.md")),
+                format!(
+                    "+++\ntitle = \"{id}\"\nkind = \"{kind}\"\nlifecycle = \"{lifecycle}\"\ndeps = [{dep_s}]\n+++\n\n## Statement\nS\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_card("p", "claim", "active", &[]);
+        write_card("a", "claim", "active", &["p"]);
+        write_card("b", "claim", "active", &["a", "dead", "parked"]);
+        write_card("c", "claim", "active", &["a"]);
+        write_card("d", "claim", "active", &["b", "c"]);
+        write_card("cyc1", "claim", "active", &["cyc2", "a"]);
+        write_card("cyc2", "claim", "active", &["cyc1"]);
+        write_card("dead", "dead_end", "active", &[]);
+        write_card("parked", "claim", "parked", &[]);
+
+        let ws = Workspace::load(root).unwrap();
+        let manifest: PaperManifest = toml::from_str(
+            r#"
+title = "Test"
+engine = "tex"
+
+[[sections]]
+id = "sec-1"
+title = "S1"
+
+[[sections.items]]
+card = "t1/p"
+"#,
+        )
+        .unwrap();
+
+        let pool = compute_unplaced_pool(&ws, &manifest, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(pool.len(), 6);
+        for item in &pool {
+            let expected = missing_upstream_cone_order(&ws, &manifest, &item.card_ref).len();
+            assert_eq!(
+                item.missing_cone_size, expected,
+                "mismatch for {}",
+                item.card_ref
+            );
+        }
+    }
 }

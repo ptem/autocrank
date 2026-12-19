@@ -37,17 +37,16 @@ fn extract_first_tex_label(block: &str) -> Option<String> {
     (!lbl.is_empty()).then(|| lbl.to_string())
 }
 
-/// Enumerate all theorem-like environments in an `OpenedTex` source's unpacked `.tex` tree.
-pub fn list_source_tex_envs(root: &Path, source_id: &str) -> Result<Vec<TexEnvEntry>> {
+/// Enumerate all theorem-like environments in an `OpenedTex` source's unpacked `.tex` tree
+/// given an already-loaded `LibrarySource` (avoids reloading `library/index.toml` and excerpts).
+pub fn list_source_tex_envs_for_source(
+    root: &Path,
+    source_id: &str,
+    src: &LibrarySource,
+) -> Result<Vec<TexEnvEntry>> {
     if !is_valid_slug(source_id) {
         bail!("invalid source id `{source_id}`");
     }
-    let lib = load_library(root);
-    let src = lib
-        .index
-        .sources
-        .get(source_id)
-        .ok_or_else(|| anyhow!("unknown library source `{source_id}`"))?;
     let Some(ref tex_rel) = src.tex_dir else {
         bail!(
             "source `{source_id}` has no unpacked `.tex` directory (run `autocrank source fetch`)"
@@ -86,6 +85,20 @@ pub fn list_source_tex_envs(root: &Path, source_id: &str) -> Result<Vec<TexEnvEn
         }
     }
     Ok(out)
+}
+
+/// Enumerate all theorem-like environments in an `OpenedTex` source's unpacked `.tex` tree.
+pub fn list_source_tex_envs(root: &Path, source_id: &str) -> Result<Vec<TexEnvEntry>> {
+    if !is_valid_slug(source_id) {
+        bail!("invalid source id `{source_id}`");
+    }
+    let lib = load_library(root);
+    let src = lib
+        .index
+        .sources
+        .get(source_id)
+        .ok_or_else(|| anyhow!("unknown library source `{source_id}`"))?;
+    list_source_tex_envs_for_source(root, source_id, src)
 }
 
 /// Select one theorem environment by exact `\label{...}` or 1-based index from `list_source_tex_envs`.
@@ -128,50 +141,88 @@ pub fn closest_tex_env_diff(
         Ok(v) if !v.is_empty() => v,
         _ => return None,
     };
-    closest_tex_env_diff_in(&envs, verbatim)
+    IndexedTexEnvs::new(envs).closest_diff(verbatim)
 }
 
-/// Compare an excerpt's verbatim body against an already-loaded slice of `TexEnvEntry`.
-pub fn closest_tex_env_diff_in(
-    envs: &[TexEnvEntry],
-    verbatim: &str,
-) -> Option<(TexEnvEntry, bool)> {
-    let needle = canonicalize_whitespace(&strip_tex_labels(&strip_tex_comments(verbatim)));
-    let needle_tokens: BTreeSet<&str> = needle.split_whitespace().collect();
-    if needle_tokens.is_empty() {
-        return None;
-    }
-    let mut best: Option<(usize, usize, TexEnvEntry, bool)> = None;
-    for env in envs {
-        let full_c = canonicalize_whitespace(&strip_tex_labels(&env.full_block));
-        let inner_c = canonicalize_whitespace(&strip_tex_labels(&env.inner));
-        if needle == full_c {
-            return Some((env.clone(), true));
+/// Pre-normalized and pre-tokenized index over a source's `.tex` theorem environments so
+/// comparing many excerpts against the same source avoids `O(E * M)` repeated normalization.
+pub struct IndexedTexEnvs {
+    envs: Vec<TexEnvEntry>,
+    exact_lookup: std::collections::HashMap<String, usize>,
+    cand_tokens: Vec<std::collections::HashSet<String>>,
+}
+
+impl IndexedTexEnvs {
+    pub fn new(envs: Vec<TexEnvEntry>) -> Self {
+        let mut exact_lookup: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(envs.len() * 2);
+        let mut cand_tokens = Vec::with_capacity(envs.len());
+        for (idx, env) in envs.iter().enumerate() {
+            let full_c = canonicalize_whitespace(&strip_tex_labels(&env.full_block));
+            let inner_c = canonicalize_whitespace(&strip_tex_labels(&env.inner));
+            exact_lookup.entry(full_c).or_insert(idx);
+            if env.is_trusted {
+                exact_lookup.entry(inner_c.clone()).or_insert(idx);
+                let inner_no_opt = canonicalize_whitespace(&strip_tex_labels(
+                    strip_leading_opt_bracket(&env.inner),
+                ));
+                exact_lookup.entry(inner_no_opt).or_insert(idx);
+            }
+            let toks: std::collections::HashSet<String> =
+                inner_c.split_whitespace().map(str::to_string).collect();
+            cand_tokens.push(toks);
         }
-        if env.is_trusted {
-            let inner_no_opt =
-                canonicalize_whitespace(&strip_tex_labels(strip_leading_opt_bracket(&env.inner)));
-            if needle == inner_c || needle == inner_no_opt {
-                return Some((env.clone(), true));
+        Self {
+            envs,
+            exact_lookup,
+            cand_tokens,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.envs.is_empty()
+    }
+
+    pub fn entries(&self) -> &[TexEnvEntry] {
+        &self.envs
+    }
+
+    pub fn closest_diff(&self, verbatim: &str) -> Option<(TexEnvEntry, bool)> {
+        let needle = canonicalize_whitespace(&strip_tex_labels(&strip_tex_comments(verbatim)));
+        let needle_tokens: std::collections::HashSet<&str> = needle.split_whitespace().collect();
+        if needle_tokens.is_empty() {
+            return None;
+        }
+        if let Some(&idx) = self.exact_lookup.get(&needle) {
+            return Some((self.envs[idx].clone(), true));
+        }
+        let n_len = needle_tokens.len();
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (idx, c_toks) in self.cand_tokens.iter().enumerate() {
+            let inter = if n_len <= c_toks.len() {
+                needle_tokens
+                    .iter()
+                    .filter(|&&t| c_toks.contains(t))
+                    .count()
+            } else {
+                c_toks
+                    .iter()
+                    .filter(|t| needle_tokens.contains(t.as_str()))
+                    .count()
+            };
+            if inter == 0 {
+                continue;
+            }
+            let union = (n_len + c_toks.len() - inter).max(1);
+            let score = inter * 1000 / union;
+            if best.is_none_or(|(bs, bi, _)| (score, inter) > (bs, bi)) {
+                best = Some((score, inter, idx));
             }
         }
-        let cand_tokens: BTreeSet<&str> = inner_c.split_whitespace().collect();
-        let inter = needle_tokens.intersection(&cand_tokens).count();
-        if inter == 0 {
-            continue;
-        }
-        let union = needle_tokens.union(&cand_tokens).count().max(1);
-        let score = inter * 1000 / union;
-        let better = best
-            .as_ref()
-            .is_none_or(|(bs, bi, _, _)| (score, inter) > (*bs, *bi));
-        if better {
-            best = Some((score, inter, env.clone(), false));
-        }
+        best.and_then(|(score, inter, idx)| {
+            (score >= 120 || inter >= 3).then(|| (self.envs[idx].clone(), false))
+        })
     }
-    best.and_then(|(score, inter, env, exact)| {
-        (exact || score >= 120 || inter >= 3).then_some((env, exact))
-    })
 }
 
 #[derive(Debug, Default)]

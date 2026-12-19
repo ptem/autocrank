@@ -559,11 +559,12 @@ pub async fn scan_source_artifacts(
     {
         scan_pdf_raw_bytes(&bytes, &mut out);
     }
-    if let Some(ref p) = pdf_path
-        && let Some(vis_xml) = run_pdftohtml_xml(p, false).await
-    {
-        let hid_xml = run_pdftohtml_xml(p, true).await;
-        analyze_pdftohtml_xml_into(&vis_xml, hid_xml.as_deref(), &mut out);
+    if let Some(ref p) = pdf_path {
+        let (vis_xml, hid_xml) =
+            tokio::join!(run_pdftohtml_xml(p, false), run_pdftohtml_xml(p, true));
+        if let Some(vis_xml) = vis_xml {
+            analyze_pdftohtml_xml_into(&vis_xml, hid_xml.as_deref(), &mut out);
+        }
     }
 
     // 2. Unpacked arXiv `.tex` files (lexicographically sorted, strictly confined under library).

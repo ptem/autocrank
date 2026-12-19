@@ -1,4 +1,4 @@
-use super::{SyncConflict, git_show_opt, run_git_ok};
+use super::{SyncConflict, run_git_ok};
 use crate::library::excerpt_body_hash;
 use crate::manuscript::{
     ManuscriptSlotReceiptsFile, ManuscriptVerifyReceipt, compute_all_slot_fingerprints,
@@ -32,12 +32,13 @@ fn parse_opt_json<T: serde::de::DeserializeOwned>(
 }
 
 struct JsonMergeSink<'a> {
-    root: &'a Path,
     auto_resolved: &'a mut Vec<String>,
     remaining_conflicts: &'a mut Vec<SyncConflict>,
+    paths_to_add: Vec<String>,
+    paths_to_rm: Vec<String>,
 }
 
-async fn apply_json_merge_outcome<T: serde::Serialize>(
+fn apply_json_merge_outcome<T: serde::Serialize>(
     sink: &mut JsonMergeSink<'_>,
     full: &Path,
     path: &str,
@@ -49,17 +50,12 @@ async fn apply_json_merge_outcome<T: serde::Serialize>(
         MergeOutcome::Clean(merged) => {
             let body = serde_json::to_string_pretty(&merged)? + "\n";
             atomic_write_bytes(full, body.as_bytes())?;
-            run_git_ok(sink.root, &["add", "--", path], None).await?;
+            sink.paths_to_add.push(path.to_string());
             sink.auto_resolved.push(path.to_string());
         }
         MergeOutcome::Deleted => {
             let _ = fs::remove_file(full);
-            run_git_ok(
-                sink.root,
-                &["rm", "-f", "--ignore-unmatch", "--", path],
-                None,
-            )
-            .await?;
+            sink.paths_to_rm.push(path.to_string());
             sink.auto_resolved.push(format!("{path} (deleted)"));
         }
         MergeOutcome::Conflict { reasons } => {
@@ -85,18 +81,37 @@ pub(crate) async fn resolve_deferred_evidence(
     if deferred_evidence.is_empty() {
         return Ok(());
     }
+    // Batch all 3*M blob reads through one `git cat-file --batch` reader.
+    let root_buf = root.to_path_buf();
+    let mb_str = merge_base.to_string();
+    let tr_str = target_ref.to_string();
+    let req_paths: Vec<String> = deferred_evidence.iter().map(|(p, _)| p.clone()).collect();
+    let triple_blobs = tokio::task::spawn_blocking(move || {
+        let mut reader = crate::git::GitBatchReader::new(&root_buf);
+        req_paths
+            .into_iter()
+            .map(|p| {
+                let b = reader.read_repo_blob_utf8(&mb_str, &p);
+                let o = reader.read_repo_blob_utf8("HEAD", &p);
+                let t = reader.read_repo_blob_utf8(&tr_str, &p);
+                (b, o, t)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await?;
+
     let ws_post = Workspace::load(root).ok();
     let eval_post = ws_post.as_ref().map(evaluate_workspace_with_all_legacy);
     let mut sink = JsonMergeSink {
-        root,
         auto_resolved,
         remaining_conflicts,
+        paths_to_add: Vec::new(),
+        paths_to_rm: Vec::new(),
     };
 
-    for (path, kind) in deferred_evidence {
-        let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
-        let ours_txt = git_show_opt(root, &format!("HEAD:{path}")).await;
-        let theirs_txt = git_show_opt(root, &format!("{target_ref}:{path}")).await;
+    for ((path, kind), (base_txt, ours_txt, theirs_txt)) in
+        deferred_evidence.iter().zip(triple_blobs)
+    {
         let full = safe_join(root, path)?;
 
         match kind {
@@ -141,8 +156,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
-                )
-                .await?;
+                )?;
             }
             StructuredFileKind::ManuscriptReceiptJson => {
                 let (b, o, t) = match (
@@ -191,8 +205,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
-                )
-                .await?;
+                )?;
             }
             StructuredFileKind::ManuscriptSlotReceiptJson => {
                 let (b, o, t) = match (
@@ -238,8 +251,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
-                )
-                .await?;
+                )?;
             }
             StructuredFileKind::ExcerptReceiptJson => {
                 let (b, o, t) = match (
@@ -283,14 +295,27 @@ pub(crate) async fn resolve_deferred_evidence(
                     outcome,
                     ours_txt.is_some(),
                     theirs_txt.is_some(),
-                )
-                .await?;
+                )?;
             }
             StructuredFileKind::ConventionsToml
             | StructuredFileKind::SourcesToml
             | StructuredFileKind::RoutesToml
             | StructuredFileKind::ThreadToml => {}
         }
+    }
+
+    // Batch git index staging / removal in chunks to avoid O(M) git spawns and ARG_MAX limits.
+    for chunk in sink.paths_to_add.chunks(200) {
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 2);
+        args.extend(["add", "--"]);
+        args.extend(chunk.iter().map(String::as_str));
+        run_git_ok(root, &args, None).await?;
+    }
+    for chunk in sink.paths_to_rm.chunks(200) {
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+        args.extend(["rm", "-f", "--ignore-unmatch", "--"]);
+        args.extend(chunk.iter().map(String::as_str));
+        run_git_ok(root, &args, None).await?;
     }
     Ok(())
 }
@@ -324,9 +349,12 @@ fn extract_card_hashes_for_evidence(
     let (checks, kind) = ws
         .and_then(|w| w.threads.get(thread))
         .and_then(|td| {
-            td.claims
-                .get(card)
-                .map(|d| (current_check_file_hashes(td, d), Some(d.frontmatter.kind)))
+            td.claims.get(card).map(|d| {
+                let h = st
+                    .and_then(|s| s.current_check_file_hashes.clone())
+                    .unwrap_or_else(|| current_check_file_hashes(td, d));
+                (h, Some(d.frontmatter.kind))
+            })
         })
         .unwrap_or_default();
     (merkle, legacies, checks, kind)

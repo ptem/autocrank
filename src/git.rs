@@ -214,6 +214,32 @@ impl GitBatchReader {
         self.read_spec(&spec)
     }
 
+    /// Read a repository-root-relative blob (`<git_ref>:<repo_rel>`) for any valid git ref
+    /// (branch, tag, `origin/main`, or commit SHA).
+    pub(crate) fn read_repo_blob(&mut self, git_ref: &str, repo_rel: &str) -> Option<&[u8]> {
+        let g = git_ref.trim();
+        if g.is_empty()
+            || g.starts_with('-')
+            || g.contains('\0')
+            || g.contains('\n')
+            || g.contains('\r')
+            || g.contains(char::is_whitespace)
+            || repo_rel.contains('\0')
+            || repo_rel.contains('\n')
+            || repo_rel.contains('\r')
+        {
+            return None;
+        }
+        let spec = format!("{g}:{repo_rel}");
+        self.read_spec(&spec)
+    }
+
+    /// UTF-8 lossy convenience wrapper around `read_repo_blob`.
+    pub(crate) fn read_repo_blob_utf8(&mut self, git_ref: &str, repo_rel: &str) -> Option<String> {
+        self.read_repo_blob(git_ref, repo_rel)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+    }
+
     fn ensure_started(&mut self) -> bool {
         if self.child.is_some() {
             return true;

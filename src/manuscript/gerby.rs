@@ -295,17 +295,45 @@ fn rewrite_gerby_refs(chapters: &mut [(String, String)], map: &BTreeMap<String, 
         return;
     }
     for (_, body) in chapters.iter_mut() {
-        for (legacy, gerby) in map {
-            let old_ref = format!("\\ref{{{legacy}}}");
-            let new_ref = format!("\\ref{{{gerby}}}");
-            if body.contains(&old_ref) {
-                *body = body.replace(&old_ref, &new_ref);
+        let bytes = body.as_bytes();
+        let n = bytes.len();
+        let mut out = String::with_capacity(n);
+        let mut i = 0usize;
+        let mut last = 0usize;
+        let mut changed = false;
+        while i < n {
+            if bytes[i] == b'\\' {
+                let (prefix, cmd_len) = if body[i..].starts_with("\\ref{") {
+                    ("\\ref{", 5usize)
+                } else if body[i..].starts_with("\\eqref{") {
+                    ("\\eqref{", 7usize)
+                } else {
+                    i += 1;
+                    continue;
+                };
+                if let Some(rel_close) = body[i + cmd_len..].find('}') {
+                    let key_start = i + cmd_len;
+                    let key_end = key_start + rel_close;
+                    let key = &body[key_start..key_end];
+                    if let Some(gerby) = map.get(key) {
+                        out.push_str(&body[last..i]);
+                        out.push_str(prefix);
+                        out.push_str(gerby);
+                        out.push('}');
+                        last = key_end + 1;
+                        i = last;
+                        changed = true;
+                        continue;
+                    }
+                    i = key_start;
+                    continue;
+                }
             }
-            let old_eqref = format!("\\eqref{{{legacy}}}");
-            let new_eqref = format!("\\eqref{{{gerby}}}");
-            if body.contains(&old_eqref) {
-                *body = body.replace(&old_eqref, &new_eqref);
-            }
+            i += 1;
+        }
+        if changed {
+            out.push_str(&body[last..]);
+            *body = out;
         }
     }
 }

@@ -248,6 +248,12 @@ pub struct ProofFileCache {
     include_paths: HashMap<(PathBuf, String), Option<PathBuf>>,
 }
 
+#[derive(Clone, Copy)]
+struct TexIncludeEnv<'a> {
+    thread_dir: Option<&'a Path>,
+    include_reader: Option<&'a super::TexIncludeReader<'a>>,
+}
+
 impl ProofFileCache {
     fn get_or_load_tex(&mut self, file_path: &Path) -> Result<Arc<TexFileIndex>, std::io::Error> {
         if let Some(idx) = self.tex_indices.get(file_path) {
@@ -263,17 +269,23 @@ impl ProofFileCache {
     fn resolve_include_index(
         &mut self,
         current_file: &Path,
-        thread_dir: &Path,
+        env: TexIncludeEnv<'_>,
         inc_raw: &str,
     ) -> Option<(PathBuf, Arc<TexFileIndex>)> {
         let key = (current_file.to_path_buf(), inc_raw.to_string());
         if let Some(cached_path) = self.include_paths.get(&key) {
             let p = cached_path.as_ref()?.clone();
-            let idx = self.get_or_load_tex(&p).ok()?;
-            return Some((p, idx));
+            if let Some(idx) = self.tex_indices.get(&p) {
+                return Some((p, Arc::clone(idx)));
+            }
+            if env.include_reader.is_none() {
+                let idx = self.get_or_load_tex(&p).ok()?;
+                return Some((p, idx));
+            }
+            return None;
         }
         if let Some((inc_path, inc_src)) =
-            load_tex_include(current_file, Some(thread_dir), None, inc_raw)
+            load_tex_include(current_file, env.thread_dir, env.include_reader, inc_raw)
         {
             let idx = Arc::clone(
                 self.tex_indices
@@ -293,7 +305,7 @@ impl ProofFileCache {
         idx: &Arc<TexFileIndex>,
         limit: usize,
         current_file: &Path,
-        thread_dir: &Path,
+        env: TexIncludeEnv<'_>,
         depth: usize,
         state: &mut (BTreeSet<PathBuf>, Vec<(Arc<TexFileIndex>, usize)>),
     ) {
@@ -304,7 +316,7 @@ impl ProofFileCache {
                         continue;
                     }
                     if let Some((inc_path, inc_idx)) =
-                        self.resolve_include_index(current_file, thread_dir, raw)
+                        self.resolve_include_index(current_file, env, raw)
                         && state.0.insert(inc_path.clone())
                     {
                         let inc_limit = inc_idx.masked.len();
@@ -312,7 +324,7 @@ impl ProofFileCache {
                             &inc_idx,
                             inc_limit,
                             &inc_path,
-                            thread_dir,
+                            env,
                             depth + 1,
                             state,
                         );
@@ -325,6 +337,33 @@ impl ProofFileCache {
                 }
             }
         }
+    }
+
+    /// Resolve a `.tex#label` fragment from in-memory text (caching the parsed `TexFileIndex` by
+    /// `file_path` across multiple siblings in the same git ref).
+    pub fn resolve_tex_from_text(
+        &mut self,
+        path_str: &str,
+        file_path: PathBuf,
+        content: &str,
+        fragment: &str,
+        include_reader: Option<&super::TexIncludeReader<'_>>,
+    ) -> Result<ResolvedProofFile, ProofFileError> {
+        let idx = Arc::clone(
+            self.tex_indices
+                .entry(file_path.clone())
+                .or_insert_with(|| Arc::new(TexFileIndex::build(content.to_string()))),
+        );
+        self.resolve_tex_indexed(
+            &idx,
+            path_str,
+            file_path,
+            fragment,
+            TexIncludeEnv {
+                thread_dir: None,
+                include_reader,
+            },
+        )
     }
 
     /// Resolve a card's `proof_file` using cached `.tex` file indices when possible.
@@ -353,16 +392,35 @@ impl ProofFileCache {
         let idx = self.get_or_load_tex(&file_path).map_err(|e| {
             ProofFileError::InvalidPath(format!("cannot read proof_file `{raw}`: {e}"))
         })?;
+        self.resolve_tex_indexed(
+            &idx,
+            &parsed.path_str,
+            file_path,
+            frag,
+            TexIncludeEnv {
+                thread_dir: Some(thread_dir),
+                include_reader: None,
+            },
+        )
+    }
 
+    fn resolve_tex_indexed(
+        &mut self,
+        idx: &Arc<TexFileIndex>,
+        path_str: &str,
+        file_path: PathBuf,
+        frag: &str,
+        env: TexIncludeEnv<'_>,
+    ) -> Result<ResolvedProofFile, ProofFileError> {
         let Some(label_hits) = idx.labels.get(frag) else {
             return Err(ProofFileError::MissingLabel {
-                path: parsed.path_str,
+                path: path_str.to_string(),
                 label: frag.to_string(),
             });
         };
         if label_hits.len() > 1 {
             return Err(ProofFileError::AmbiguousLabel {
-                path: parsed.path_str,
+                path: path_str.to_string(),
                 label: frag.to_string(),
                 count: label_hits.len(),
             });
@@ -446,14 +504,7 @@ impl ProofFileCache {
         let mut visited = BTreeSet::new();
         visited.insert(file_path.clone());
         let mut macro_state = (visited, Vec::new());
-        self.collect_macros_cached(
-            &idx,
-            macro_limit,
-            &file_path,
-            thread_dir,
-            0,
-            &mut macro_state,
-        );
+        self.collect_macros_cached(idx, macro_limit, &file_path, env, 0, &mut macro_state);
         let (visited, macro_refs) = macro_state;
         let preamble_macros =
             filter_transitive_indexed_macros(&macro_refs, target_masked, proof_masked);
@@ -462,7 +513,7 @@ impl ProofFileCache {
 
         Ok(ResolvedProofFile {
             file_path,
-            path_str: parsed.path_str,
+            path_str: path_str.to_string(),
             fragment: Some(frag.to_string()),
             preamble_macros,
             target_body,
