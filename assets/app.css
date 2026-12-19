@@ -10980,6 +10980,7 @@ input[type="checkbox"].lib-chk:indeterminate::after { content: ""; width: 8px; h
 }
 .lib-ed-ta.sm { min-height: 52px; font-family: inherit; font-size: 12.5px; }
 .lib-ed-preview {
+  width: 100%; max-width: none; box-sizing: border-box;
   padding: 10px 12px; border: 1px solid var(--border); background: var(--bg);
   font-family: var(--serif); font-size: 14.5px; line-height: 1.58;
   white-space: pre-wrap; overflow-x: auto;
