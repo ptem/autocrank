@@ -66,7 +66,7 @@ fn render_excerpt_signoff_row(
             .map(|s| s.citation.as_str())
             .unwrap_or(sid);
         let body_html = render_markdown_in_workspace(&ex_doc.body, ws, thread_slug);
-        let verify_btn = if !mode.is_read_only() && !is_verified {
+        let verify_btn = if !mode.is_read_only() && !is_verified && !ex_doc.frontmatter.suspect {
             let orig_status =
                 if ex_doc.frontmatter.status == crate::model::ExcerptStatus::OcrUnverified {
                     "ocr_unverified"
@@ -84,11 +84,19 @@ fn render_excerpt_signoff_row(
         } else {
             String::new()
         };
-        let ex_href = escape_html(&crate::web::urls::library_excerpt_url(
+        let ex_url_base = crate::web::urls::library_excerpt_url(
             sid,
             ex,
             (!mode.is_static_export() && !thread_slug.is_empty()).then_some(thread_slug),
-        ));
+        );
+        let ex_url = if mode.is_static_export() {
+            ex_url_base
+        } else if ex_url_base.contains('?') {
+            format!("{ex_url_base}&tab=verify")
+        } else {
+            format!("{ex_url_base}?tab=verify")
+        };
+        let ex_href = escape_html(&ex_url);
         format!(
             r#"<div class="cb-modal-row">
   <div class="cb-modal-row-head">

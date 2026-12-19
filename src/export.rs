@@ -4,8 +4,9 @@ use crate::markdown::{escape_html, note_file_slug, rewrite_html_links};
 use crate::merkle::evaluate_workspace;
 use crate::web::assets;
 use crate::web::views::{
-    ManuscriptViewOpts, PageChrome, render_claim_workbench, render_graph_page, render_ledger_page,
-    render_library_page, render_manuscript_page, render_notes_workbench,
+    LibraryExportCatalog, LibraryViewOpts, ManuscriptViewOpts, PageChrome, render_claim_workbench,
+    render_graph_page, render_ledger_page, render_library_page_with_catalog,
+    render_manuscript_page, render_notes_workbench,
 };
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Result, bail};
@@ -143,15 +144,15 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         crate::web::views::render_project_map_page(&ws, active_thread, &ws_eval, chrome.clone());
     write_page(out_dir, "graph/map", &pm_html, &mut stats)?;
 
-    let lib_index_html = render_library_page(
+    let lib_catalog = LibraryExportCatalog::build(&ws, active_thread, chrome.mode);
+    let lib_index_html = render_library_page_with_catalog(
         &ws,
         active_thread,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        LibraryViewOpts {
+            static_depth: 1,
+            ..Default::default()
+        },
+        &lib_catalog,
         chrome.clone(),
     );
     write_page(out_dir, "library", &lib_index_html, &mut stats)?;
@@ -160,30 +161,31 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         if !crate::workspace::is_valid_slug(sid) {
             bail!("refusing to export invalid library source id `{sid}`");
         }
-        let src_html = render_library_page(
+        let src_html = render_library_page_with_catalog(
             &ws,
             active_thread,
-            Some(sid.as_str()),
-            None,
-            None,
-            None,
-            None,
-            None,
+            LibraryViewOpts {
+                selected_source: Some(sid.as_str()),
+                static_depth: 2,
+                ..Default::default()
+            },
+            &lib_catalog,
             chrome.clone(),
         );
         write_page(out_dir, &format!("library/{sid}"), &src_html, &mut stats)?;
 
         if let Some(ex_map) = ws.library.excerpts.get(sid) {
             for ex_slug in ex_map.keys() {
-                let ex_html = render_library_page(
+                let ex_html = render_library_page_with_catalog(
                     &ws,
                     active_thread,
-                    Some(sid.as_str()),
-                    Some(ex_slug.as_str()),
-                    None,
-                    None,
-                    None,
-                    None,
+                    LibraryViewOpts {
+                        selected_source: Some(sid.as_str()),
+                        selected_excerpt: Some(ex_slug.as_str()),
+                        static_depth: 4,
+                        ..Default::default()
+                    },
+                    &lib_catalog,
                     chrome.clone(),
                 );
                 write_page(
@@ -307,7 +309,6 @@ fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
         ("assets/favicon-32.png", assets::FAVICON_PNG),
         ("assets/wordmark.svg", assets::WORDMARK_SVG),
         ("assets/icon.svg", assets::ICON_SVG),
-        ("assets/babel.jpg", assets::BABEL_JPG),
         ("assets/app.css", assets::APP_CSS.as_bytes()),
         ("assets/htmx.min.js", assets::HTMX_JS),
         ("assets/katex.min.js", assets::KATEX_JS),

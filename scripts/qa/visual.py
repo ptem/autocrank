@@ -24,6 +24,7 @@ from qa.fixtures import seed_showcase
 from qa.harness import resolve_and_ensure_binary, start_isolated_server, verify_view
 from qa.interactive_export import run_export_and_a11y_suites
 from qa.interactive_flows import run_browser_flow_suites
+from qa.interactive_library import run_library_read_suites
 from qa.interactive_nav import run_nav_suites
 
 VIEWPORT_PRESETS: dict[str, tuple[str, int, int]] = {
@@ -69,10 +70,13 @@ ALL_CHECKS: list[tuple[str, str, str | None, str | None, float]] = [
     ("manuscript-split-pdf", "/manuscript/sl2-spectral-gap", "document.querySelector('[data-ms-toggle-pdf=\"1\"]')?.click()", "(() => { const p = document.getElementById('ms-split-pdf-pane'); const s = document.getElementById('ms-pdf-stage'); const f = s?.querySelector('iframe.pdf-frame.is-active'); return !!p && !p.hidden && !!f && s.getAttribute('data-pdf-ready') !== '0'; })()", 1.0),
     ("notes-tex", "/t/spectral-gap/notes?file=spectral-gap-draft.tex", None, None, 0.0),
     ("notes-typ", "/t/spectral-gap/notes?file=spectral-gap-summary.typ", None, None, 0.0),
-    ("library-excerpt", "/library/bourgain-gamburd-2008/e/prop-4-1-trace", None, "(() => { const s = document.getElementById('lib-pdf-stage'); const f = s?.querySelector('iframe.pdf-frame.is-active'); return !!f && s.getAttribute('data-pdf-ready') !== '0' && parseFloat(getComputedStyle(f).opacity) >= 0.99; })()", 1.4),
-    ("library-verified", "/library/bourgain-gamburd-2008/e/thm-3-4-flattening", None, "(() => { const s = document.getElementById('lib-pdf-stage'); const f = s?.querySelector('iframe.pdf-frame.is-active'); return !!f && s.getAttribute('data-pdf-ready') !== '0' && parseFloat(getComputedStyle(f).opacity) >= 0.99; })()", 1.4),
-    ("library-transcript", "/library/iwaniec-kowalski-2004", None, None, 0.0),
-    ("library-flagged", "/library/cutoff-preprint-2026", None, "(() => { const s = document.getElementById('lib-pdf-stage'); const f = s?.querySelector('iframe.pdf-frame.is-active'); return !!f && s.getAttribute('data-pdf-ready') !== '0' && parseFloat(getComputedStyle(f).opacity) >= 0.99 && document.querySelector('.source-scan-note') !== null; })()", 1.4),
+    ("library-sources", "/library", "localStorage.removeItem('autocrank_lib_sources_view'); document.querySelector('[data-src-view=\"cards\"]')?.click()", "document.querySelectorAll('.lib-src-row').length >= 3 && !document.getElementById('lib-preview-rail')", 0.0),
+    ("library-table", "/library", "document.querySelector('[data-src-view=\"table\"]')?.click()", "document.querySelector('.lib-src-table tbody tr.data-row') !== null", 0.0),
+    ("library-excerpt", "/library/bourgain-gamburd-2008/e/prop-4-1-trace", None, "document.getElementById('ex-bourgain-gamburd-2008__prop-4-1-trace') !== null && document.querySelectorAll('#lib-reader-scroll .katex').length >= 1", 0.0),
+    ("library-verified", "/library/bourgain-gamburd-2008/e/thm-3-4-flattening", None, "(() => { const c = document.getElementById('lib-doc-canvas'); if (!c) return false; if (c.querySelector('img.lib-pdf-page-img')) return true; const f = c.querySelector('iframe.pdf-frame.is-active'); return !!f && c.querySelector('[data-pdf-ready=\"1\"]') !== null; })()", 0.8),
+    ("library-transcript", "/library/iwaniec-kowalski-2004", None, "document.querySelector('#lib-doc-canvas .lib-transcript-body') !== null", 0.0),
+    ("library-flagged", "/library/cutoff-preprint-2026", None, "(() => { const c = document.getElementById('lib-doc-canvas'); return !!c && !!document.querySelector('.lib-reader-alert .lib-notice-bar.err') && !!(c.querySelector('img.lib-pdf-page-img') || c.querySelector('iframe.pdf-frame.is-active')); })()", 0.8),
+    ("library-verify", "/library?tab=verify", None, "(() => { if (document.querySelectorAll('#lib-verify-scroll .lib-ex-row').length < 1) return false; const stg = document.getElementById('lib-verify-pdf-stage'); if (!stg) return !!document.querySelector('#lib-source-col .lib-nosrc-card, #lib-source-col .lib-transcript-body'); return stg.getAttribute('data-pdf-ready') === '1' && !!stg.querySelector('img.lib-pdf-page-img, iframe.pdf-frame.is-active'); })()", 0.8),
     ("ledger", "/t/spectral-gap/ledger", None, None, 0.0),
     ("stats", "/stats?t=spectral-gap&scope=all", None, None, 0.0),
     ("stats-detailed", "/stats?t=spectral-gap&scope=all&detail=full", None, None, 0.0),
@@ -242,6 +246,7 @@ def run_visual_qa(args: argparse.Namespace) -> int:
                 for bname, bpath, bjs, bready in [
                     ("balmer-workbench", "/t/spectral-gap/c/mixing-time-corollary", "document.documentElement.setAttribute('data-theme','balmer')", "document.documentElement.getAttribute('data-theme') === 'balmer'"),
                     ("balmer-graph-sources", "/t/spectral-gap/graph", "document.documentElement.setAttribute('data-theme','balmer'); document.getElementById('cb-sources-btn').click(); document.getElementById('cb-zoom-fit').click()", "document.documentElement.getAttribute('data-theme') === 'balmer' && document.getElementById('cb-sources-btn').classList.contains('is-on')"),
+                    ("balmer-library-sources", "/library", "localStorage.removeItem('autocrank_lib_sources_view'); document.documentElement.setAttribute('data-theme','balmer'); document.querySelector('[data-src-view=\"cards\"]')?.click()", "document.documentElement.getAttribute('data-theme') === 'balmer' && document.querySelectorAll('.lib-src-row').length >= 3"),
                 ]:
                     geom, page_fail = verify_view(cdp, base_url, bpath, after_js=bjs, ready_js=bready, pre_capture_js=pre_js)
                     tag = f"{bname}-1728x1080-{theme}"
@@ -256,9 +261,12 @@ def run_visual_qa(args: argparse.Namespace) -> int:
                     captured.append(str(png_path))
 
         if run_interactive:
+            # Clear accumulated screenshot captures so Chromium's 50-entry history cap never prunes interactive popstate tests.
+            cdp.call("Page.resetNavigationHistory")
             cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1728, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
             cdp.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "dark"}]})
             run_nav_suites(cdp, base_url, failures)
+            run_library_read_suites(cdp, base_url, failures)
             run_export_and_a11y_suites(cdp, base_url, ws_dir, ac_bin, tmp_dir, failures)
             run_browser_flow_suites(cdp, ws_dir, ac_bin, REPO_ROOT, tmp_dir, failures)
 

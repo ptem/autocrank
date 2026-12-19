@@ -88,7 +88,12 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
     assert!(html.contains("<h2>Blockers</h2>"));
     assert!(html.contains(r#"href="/t/t1/c/base-lemma""#));
     assert!(html.contains("Base Lemma"));
-    assert!(html.contains(r#"href="/library/book-1990/e/proposition-2?t=t1""#));
+    assert!(
+        html.contains(r#"href="/library/book-1990/e/proposition-2?t=t1&amp;from=t1%2Fmain-thm""#)
+    );
+    assert!(html.contains(
+        r#"href="/library/book-1990/e/proposition-2?t=t1&amp;tab=verify&amp;from=t1%2Fmain-thm""#
+    ));
     assert!(html.contains("Read excerpt inline"));
     assert!(html.contains("Open side-by-side PDF verifier"));
 

@@ -640,8 +640,19 @@ fn is_top_level_braced(s: &str) -> bool {
     false
 }
 
-fn format_authors(raw: &str) -> String {
-    let people: Vec<String> = split_bibtex_and(raw)
+pub fn format_authors(raw: &str) -> String {
+    let people = extract_author_names(raw);
+    match people.len() {
+        0 => String::new(),
+        1 => people[0].clone(),
+        2 => format!("{} & {}", people[0], people[1]),
+        _ => format!("{} et al.", people[0]),
+    }
+}
+
+/// Parse BibTeX `and`-separated author names into normalized `"First Last"` (or corporate) strings.
+pub fn extract_author_names(raw: &str) -> Vec<String> {
+    split_bibtex_and(raw)
         .into_iter()
         .filter_map(|piece| {
             let trimmed = piece.trim();
@@ -659,13 +670,7 @@ fn format_authors(raw: &str) -> String {
                 Some(normalize_person_name(&cleaned))
             }
         })
-        .collect();
-    match people.len() {
-        0 => String::new(),
-        1 => people[0].clone(),
-        2 => format!("{} & {}", people[0], people[1]),
-        _ => format!("{} et al.", people[0]),
-    }
+        .collect()
 }
 
 /// Split a BibTeX author/editor list on whitespace-bounded case-insensitive `and`

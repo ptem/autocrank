@@ -472,6 +472,35 @@ fn resolve_wikilink_html(
     ))
 }
 
+const KATEX_TOP_LEVEL_ENVS: &[&str] = &[
+    "align",
+    "align*",
+    "alignat",
+    "alignat*",
+    "equation",
+    "equation*",
+    "gather",
+    "gather*",
+    "CD",
+];
+
+fn match_top_level_math_env(src: &str, start: usize) -> Option<usize> {
+    if !src[start..].starts_with("\\begin{") {
+        return None;
+    }
+    for &env in KATEX_TOP_LEVEL_ENVS {
+        let open = format!("\\begin{{{env}}}");
+        if src[start..].starts_with(&open) {
+            let close = format!("\\end{{{env}}}");
+            if let Some(rel) = src[start + open.len()..].find(&close) {
+                return Some(start + open.len() + rel + close.len());
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn protect_math_and_wikilinks(
     src: &str,
     sentinel: &str,
@@ -505,6 +534,17 @@ fn protect_math_and_wikilinks(
         if let Some(next_i) = advance_code_or_fence(src, i, &mut fence) {
             out.push_str(&src[i..next_i]);
             i = next_i;
+            continue;
+        }
+
+        if !is_escaped_backslash_parity(bytes, i)
+            && let Some(env_end) = match_top_level_math_env(src, i)
+        {
+            let idx = math_slots.len();
+            let raw = &src[i..env_end];
+            math_slots.push((raw.to_string(), escape_html(raw)));
+            out.push_str(&format!("{sentinel}M{idx}E"));
+            i = env_end;
             continue;
         }
 

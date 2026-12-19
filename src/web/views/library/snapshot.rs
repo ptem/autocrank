@@ -1,0 +1,988 @@
+use super::meta::{
+    assign_canonical_ref_codes, extract_latest_suspect_reason, has_doubt_marker, is_stub_excerpt,
+    parse_rosetta_for_source, parse_source_meta, strip_suspect_bullet_from_notes,
+    unwrap_tex_env_for_display,
+};
+use crate::library::{
+    EffectiveExcerptStatus, MAX_TRANSCRIPT_BYTES, TexDiffLine, clean_tex_env_inner,
+    closest_tex_env_diff_in, compute_tex_diff_lines, excerpt_body_hash, excerpt_canonical_url,
+    is_formatting_only_tex_diff, list_source_tex_envs, parse_scan_flag, parse_source_ref,
+    resolve_excerpt_context_ref, resolve_local_pdf_blob, transcript_page_coverage,
+};
+use crate::manuscript::WorkspaceManuscriptCitations;
+use crate::markdown::{render_markdown_in_workspace, rewrite_html_links};
+use crate::merkle::{WorkspaceEvaluation, evaluate_workspace};
+use crate::model::{
+    BadgeTone, CardKind, ExcerptVerifyMethod, LibrarySource, Lifecycle, SourceProvenance,
+};
+use crate::web::handlers::library_pdf::{cached_pdf_page_count, pdftoppm_available};
+use crate::web::state::AccessMode;
+use crate::web::urls;
+use crate::workspace::{ThreadData, Workspace, safe_join};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadBrief {
+    pub slug: String,
+    pub title: String,
+    pub mode: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ManuscriptBrief {
+    pub slug: String,
+    pub title: String,
+    pub href: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedConventionItem {
+    pub key: String,
+    pub symbol: String,
+    pub symbol_html: String,
+    pub definition: String,
+    pub definition_html: String,
+    pub source_notation: Option<String>,
+    pub source_notation_html: Option<String>,
+    pub katex_macro: Option<(String, String)>,
+    pub ledger_href: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanFlagItem {
+    pub raw: String,
+    pub code: String,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CardRefItem {
+    pub key: String,
+    pub thread: String,
+    pub card: String,
+    pub title: String,
+    pub href: String,
+    pub tone: String,
+    pub state_label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExcerptIndexItem {
+    pub slug: String,
+    pub title: String,
+    pub locator: Option<String>,
+    pub pages: Option<String>,
+    pub page_start: Option<u32>,
+    pub display_locator: Option<String>,
+    pub status: String,
+    pub effective_status: String,
+    pub receipt_method: Option<String>,
+    pub signed_by: Option<String>,
+    pub verified_at: Option<String>,
+    pub suspect: bool,
+    pub suspect_reason: Option<String>,
+    pub erratum: Option<String>,
+    pub superseded_by: Option<String>,
+    pub context: Vec<String>,
+    pub conventions: Vec<String>,
+    pub used_by: Vec<CardRefItem>,
+    pub audited_by: Vec<CardRefItem>,
+    pub manuscripts: Vec<String>,
+    pub has_doubt: bool,
+    pub is_stub: bool,
+    pub body_hash: String,
+    pub raw_sha256: String,
+    pub verbatim_text: String,
+    pub notes_text: String,
+    pub canonical_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceIndexItem {
+    pub id: String,
+    pub ref_code: String,
+    pub citation: String,
+    pub title: String,
+    pub authors: String,
+    pub year: String,
+    pub cite_key: String,
+    pub kind: String,
+    pub kind_badge: String,
+    pub provenance: String,
+    pub is_caveat: bool,
+    pub is_tainted: bool,
+    pub arxiv_id: Option<String>,
+    pub doi: Option<String>,
+    pub url: Option<String>,
+    pub canonical_url: Option<String>,
+    pub identifier: Option<String>,
+    pub ref_note: String,
+    pub bibtex: Option<String>,
+    pub has_pdf: bool,
+    pub expects_pdf: bool,
+    pub can_hydrate_remote: bool,
+    pub has_tex: bool,
+    pub has_transcript: bool,
+    pub transcript_pages: Vec<String>,
+    pub scan_flags: Vec<ScanFlagItem>,
+    pub used_by: Vec<CardRefItem>,
+    pub bare_cites: usize,
+    pub threads: Vec<String>,
+    pub manuscripts: Vec<String>,
+    pub blast_direct: usize,
+    pub blast_total: usize,
+    pub excerpts: Vec<ExcerptIndexItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExcerptDetailItem {
+    pub verbatim_html: String,
+    pub notes_html: String,
+    pub raw_sha256: String,
+    pub body_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TexEnvSummary {
+    pub index: usize,
+    pub env_name: String,
+    pub is_trusted: bool,
+    pub label: Option<String>,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExcerptTexDiff {
+    pub env_index: usize,
+    pub env_name: String,
+    pub is_trusted: bool,
+    pub label: Option<String>,
+    pub exact: bool,
+    pub formatting_only: bool,
+    pub tex_block: String,
+    pub lines: Vec<TexDiffLine>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceNotationMapItem {
+    pub key: String,
+    pub symbol: String,
+    pub symbol_html: String,
+    pub expr: String,
+    pub expr_html: String,
+    pub where_label: String,
+    pub full_note: String,
+    pub diverges: bool,
+    pub applies_specifically: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceDetailPayload {
+    pub source_id: String,
+    pub pdf_page_count: Option<u32>,
+    pub excerpts: BTreeMap<String, ExcerptDetailItem>,
+    pub transcript_rel: Option<String>,
+    pub transcript_html: Option<String>,
+    pub transcript_pages: Vec<String>,
+    pub tex_envs: Vec<TexEnvSummary>,
+    pub tex_diffs: BTreeMap<String, ExcerptTexDiff>,
+    pub notation_maps: Vec<SourceNotationMapItem>,
+    pub conventions_by_paper_href: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryWorkspaceSnapshot {
+    pub version_etag: String,
+    pub active_thread: String,
+    pub read_only: bool,
+    pub static_export: bool,
+    pub include_pdfs: bool,
+    pub pdf_png_available: bool,
+    pub static_prefix: String,
+    pub threads: Vec<ThreadBrief>,
+    pub manuscripts: Vec<ManuscriptBrief>,
+    pub conventions: Vec<SharedConventionItem>,
+    pub sources: Vec<SourceIndexItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryBootPayload {
+    pub initial_tab: String,
+    pub selected_source: Option<String>,
+    pub selected_excerpt: Option<String>,
+    pub initial_from: Option<String>,
+    pub initial_page: Option<u32>,
+    pub initial_query: Option<String>,
+    pub flash: Option<String>,
+    pub flash_err: Option<String>,
+    pub snapshot: LibraryWorkspaceSnapshot,
+    pub initial_detail: Option<SourceDetailPayload>,
+}
+
+/// Reusable workspace-wide citation & manuscript indexes so `export_static_site` computes
+/// them once instead of `O(S + E)` times.
+#[derive(Debug, Clone)]
+pub struct LibraryExportCatalog {
+    pub base_snapshot: LibraryWorkspaceSnapshot,
+}
+
+impl LibraryExportCatalog {
+    pub fn build(ws: &Workspace, active_thread: &ThreadData, mode: AccessMode) -> Self {
+        let ms_cites = WorkspaceManuscriptCitations::collect(ws);
+        let base_snapshot = build_library_snapshot_with_ms(ws, active_thread, &ms_cites, mode, 0);
+        Self { base_snapshot }
+    }
+
+    pub fn snapshot_for_depth(&self, depth: usize) -> LibraryWorkspaceSnapshot {
+        let mut snap = self.base_snapshot.clone();
+        if depth == 0 {
+            return snap;
+        }
+        let prefix = "../".repeat(depth);
+        snap.static_prefix = prefix.clone();
+        for ms in &mut snap.manuscripts {
+            ms.href = format!("{prefix}manuscript/{}/index.html", ms.slug);
+        }
+        for cv in &mut snap.conventions {
+            cv.symbol_html = rewrite_html_links(&cv.symbol_html, depth);
+            cv.definition_html = rewrite_html_links(&cv.definition_html, depth);
+            cv.source_notation_html = cv
+                .source_notation_html
+                .as_deref()
+                .map(|h| rewrite_html_links(h, depth));
+            cv.ledger_href = format!(
+                "{prefix}t/{}/ledger/index.html#shared-conv-{}",
+                snap.active_thread, cv.key
+            );
+        }
+        for src in &mut snap.sources {
+            for c in &mut src.used_by {
+                c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
+            }
+            for ex in &mut src.excerpts {
+                for c in &mut ex.used_by {
+                    c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
+                }
+                for c in &mut ex.audited_by {
+                    c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
+                }
+            }
+        }
+        snap
+    }
+}
+
+pub fn resolve_source_transcript_on_disk(
+    ws: &Workspace,
+    sid: &str,
+    src: &LibrarySource,
+) -> Option<(String, String)> {
+    let lib_dir = ws.root.join("library");
+    let tr_dir = lib_dir.join("transcripts");
+    let default_rel = format!("transcripts/{sid}.md");
+    let rel = src.transcript.as_deref().unwrap_or(&default_rel);
+    let p = safe_join(&lib_dir, rel).ok()?;
+    if !p.starts_with(&tr_dir) || !p.is_file() {
+        return None;
+    }
+    if fs::metadata(&p).is_ok_and(|m| m.len() as usize > MAX_TRANSCRIPT_BYTES) {
+        return None;
+    }
+    let text = fs::read_to_string(&p).ok()?;
+    Some((rel.to_string(), text))
+}
+
+fn effective_status_code(st: EffectiveExcerptStatus) -> &'static str {
+    st.prompt_tag()
+}
+
+pub fn build_library_snapshot(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    mode: AccessMode,
+    static_depth: usize,
+) -> LibraryWorkspaceSnapshot {
+    let ms_cites = WorkspaceManuscriptCitations::collect(ws);
+    build_library_snapshot_with_ms(ws, active_thread, &ms_cites, mode, static_depth)
+}
+
+#[derive(Default)]
+struct ReverseCitationMaps {
+    src_used_by: BTreeMap<String, Vec<CardRefItem>>,
+    src_bare_cites: BTreeMap<String, usize>,
+    ex_used_by: BTreeMap<(String, String), Vec<CardRefItem>>,
+    ex_audited_by: BTreeMap<(String, String), Vec<CardRefItem>>,
+    src_threads: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn card_tone_str(tone: BadgeTone) -> &'static str {
+    match tone {
+        BadgeTone::Success => "ok",
+        BadgeTone::Primary => "live",
+        BadgeTone::Warning => "warn",
+        BadgeTone::Error => "err",
+        BadgeTone::Muted => "mute",
+    }
+}
+
+fn collect_reverse_citation_maps(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    card_href: &dyn Fn(&str, &str) -> String,
+) -> ReverseCitationMaps {
+    let mut maps = ReverseCitationMaps::default();
+    for (t_slug, td) in &ws.threads {
+        for (c_id, cdoc) in &td.claims {
+            if cdoc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            let (tone, state_label) = eval
+                .card(t_slug, c_id)
+                .map(|st| (card_tone_str(st.tone).to_string(), st.label.clone()))
+                .unwrap_or_else(|| ("mute".to_string(), String::new()));
+            let cref = CardRefItem {
+                key: format!("{t_slug}/{c_id}"),
+                thread: t_slug.clone(),
+                card: c_id.clone(),
+                title: cdoc.frontmatter.title.clone(),
+                href: card_href(t_slug, c_id),
+                tone,
+                state_label,
+            };
+            let is_dead = cdoc.frontmatter.kind == CardKind::DeadEnd;
+            for raw in &cdoc.frontmatter.sources {
+                let (sid, ex_opt) = parse_source_ref(raw);
+                if sid.is_empty() {
+                    continue;
+                }
+                maps.src_threads
+                    .entry(sid.to_string())
+                    .or_default()
+                    .insert(t_slug.clone());
+                if !is_dead {
+                    let s_list = maps.src_used_by.entry(sid.to_string()).or_default();
+                    if !s_list.iter().any(|x| x.key == cref.key) {
+                        s_list.push(cref.clone());
+                    }
+                    if let Some(ex) = ex_opt {
+                        let e_list = maps
+                            .ex_used_by
+                            .entry((sid.to_string(), ex.to_string()))
+                            .or_default();
+                        if !e_list.iter().any(|x| x.key == cref.key) {
+                            e_list.push(cref.clone());
+                        }
+                    } else {
+                        *maps.src_bare_cites.entry(sid.to_string()).or_default() += 1;
+                    }
+                }
+            }
+            if let Some(ref ae) = cdoc.frontmatter.audited_excerpt {
+                let (sid, ex_opt) = parse_source_ref(ae);
+                if !sid.is_empty() {
+                    maps.src_threads
+                        .entry(sid.to_string())
+                        .or_default()
+                        .insert(t_slug.clone());
+                    if let Some(ex) = ex_opt {
+                        maps.ex_audited_by
+                            .entry((sid.to_string(), ex.to_string()))
+                            .or_default()
+                            .push(cref.clone());
+                    }
+                }
+            }
+        }
+    }
+    maps
+}
+
+fn build_source_index_item(
+    ws: &Workspace,
+    sid: &str,
+    src: &LibrarySource,
+    maps: &ReverseCitationMaps,
+    ms_cites: &WorkspaceManuscriptCitations,
+    etag_buf: &mut String,
+) -> (SourceIndexItem, Vec<String>) {
+    let meta = parse_source_meta(sid, src);
+    let title = meta.title;
+    let authors = meta.authors;
+    let year = meta.year;
+    let cite_key = meta.cite_key;
+    let surnames = meta.surnames;
+    let has_pdf = resolve_local_pdf_blob(&ws.root, sid, src).is_ok();
+    let expects_pdf = src.expects_pdf_blob();
+    let can_hydrate_remote =
+        !has_pdf && (src.arxiv_id.is_some() || src.downloadable_pdf_url().is_some());
+    let has_tex = src
+        .tex_dir
+        .as_ref()
+        .is_some_and(|d| ws.root.join("library").join(d).is_dir());
+    let has_transcript = resolve_source_transcript_on_disk(ws, sid, src).is_some();
+    let transcript_pages = if has_transcript {
+        transcript_page_coverage(&ws.root, src)
+    } else {
+        Vec::new()
+    };
+    let canonical_url = src
+        .canonical_doi_url()
+        .or_else(|| src.safe_web_url().map(str::to_string));
+    let scan_flags: Vec<ScanFlagItem> = src
+        .scan_flags
+        .iter()
+        .map(|raw| {
+            let (code, detail) = parse_scan_flag(raw);
+            ScanFlagItem {
+                raw: raw.clone(),
+                code: code.to_string(),
+                label: super::super::source_flags::human_flag_label(code).to_string(),
+                detail: detail.to_string(),
+            }
+        })
+        .collect();
+    let (blast_direct, blast_total, _) = crate::frontier::source_citation_blast_radius(ws, sid);
+
+    let mut excerpts: Vec<ExcerptIndexItem> = ws
+        .library
+        .excerpts
+        .get(sid)
+        .map(|ex_map| {
+            ex_map
+                .iter()
+                .map(|(ex_slug, doc)| {
+                    let eff = ws.library.effective_excerpt_status(sid, ex_slug);
+                    let rec = ws
+                        .library
+                        .excerpt_receipts
+                        .get(sid)
+                        .and_then(|m| m.get(ex_slug));
+                    let body_hash = excerpt_body_hash(&doc.verbatim_body);
+                    let raw_sha256 = crate::merkle::sha256_bytes(doc.raw_text.as_bytes());
+                    let context: Vec<String> = doc
+                        .frontmatter
+                        .context
+                        .iter()
+                        .map(|c| {
+                            let (cs, ce) = resolve_excerpt_context_ref(sid, c);
+                            format!("{cs}#{ce}")
+                        })
+                        .collect();
+                    let used_by = maps
+                        .ex_used_by
+                        .get(&(sid.to_string(), ex_slug.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    let audited_by = maps
+                        .ex_audited_by
+                        .get(&(sid.to_string(), ex_slug.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    let ms_list: Vec<String> = ms_cites
+                        .by_excerpt
+                        .get(&(sid.to_string(), ex_slug.clone()))
+                        .map(|s| s.iter().cloned().collect())
+                        .unwrap_or_default();
+                    let suspect_reason = if doc.frontmatter.suspect {
+                        extract_latest_suspect_reason(&doc.notes_section)
+                    } else {
+                        None
+                    };
+                    let item = ExcerptIndexItem {
+                        slug: ex_slug.clone(),
+                        title: doc.frontmatter.title.clone(),
+                        locator: doc.frontmatter.locator.clone(),
+                        pages: doc.frontmatter.pages.clone(),
+                        page_start: doc.frontmatter.effective_page_start(),
+                        display_locator: doc.frontmatter.display_locator(),
+                        status: doc.frontmatter.status.label().to_string(),
+                        effective_status: effective_status_code(eff).to_string(),
+                        receipt_method: rec.map(|r| r.method.label().to_string()),
+                        signed_by: rec
+                            .filter(|r| r.method == ExcerptVerifyMethod::HumanVerified)
+                            .and_then(|r| r.signed_by.clone()),
+                        verified_at: rec.map(|r| r.verified_at.to_rfc3339()),
+                        suspect: doc.frontmatter.suspect,
+                        suspect_reason,
+                        erratum: doc.frontmatter.erratum_note().map(str::to_string),
+                        superseded_by: doc.frontmatter.superseded_by_card().map(str::to_string),
+                        context,
+                        conventions: doc.frontmatter.conventions.clone(),
+                        used_by,
+                        audited_by,
+                        manuscripts: ms_list,
+                        has_doubt: has_doubt_marker(&doc.notes_section)
+                            || has_doubt_marker(&doc.verbatim_body),
+                        is_stub: is_stub_excerpt(doc),
+                        body_hash: body_hash.clone(),
+                        raw_sha256: raw_sha256.clone(),
+                        verbatim_text: doc.verbatim_body.trim().to_string(),
+                        notes_text: doc.notes_section.trim().to_string(),
+                        canonical_url: excerpt_canonical_url(src, &doc.frontmatter),
+                    };
+                    etag_buf.push_str(&format!(
+                        "{sid}#{ex_slug}:{}:{}:{}:{}:{};",
+                        raw_sha256,
+                        item.effective_status,
+                        item.suspect,
+                        item.erratum.as_deref().unwrap_or(""),
+                        item.used_by.len()
+                    ));
+                    item
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // True page/locator order rather than raw alphabetical slug order
+    excerpts.sort_by(|a, b| {
+        a.page_start
+            .unwrap_or(u32::MAX)
+            .cmp(&b.page_start.unwrap_or(u32::MAX))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+
+    let used_by = maps.src_used_by.get(sid).cloned().unwrap_or_default();
+    let bare_cites = maps.src_bare_cites.get(sid).copied().unwrap_or(0);
+    let src_thr: Vec<String> = maps
+        .src_threads
+        .get(sid)
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    let src_ms: Vec<String> = ms_cites
+        .by_source
+        .get(sid)
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+
+    etag_buf.push_str(&format!(
+        "S:{sid}:{}:{}:{}:{}:{}:{}:{};",
+        src.citation,
+        src.provenance.label(),
+        has_pdf,
+        has_tex,
+        has_transcript,
+        scan_flags.len(),
+        used_by.len()
+    ));
+
+    (
+        SourceIndexItem {
+            id: sid.to_string(),
+            ref_code: String::new(),
+            citation: src.citation.clone(),
+            title,
+            authors,
+            year,
+            cite_key,
+            kind: src.effective_kind().label().to_string(),
+            kind_badge: src.effective_kind().short_badge().to_string(),
+            provenance: src.provenance.label().to_string(),
+            is_caveat: src.provenance.is_caveat_source(),
+            is_tainted: src.provenance.is_tainted(),
+            arxiv_id: src.arxiv_id.clone(),
+            doi: src.doi.clone(),
+            url: src.safe_web_url().map(str::to_string),
+            canonical_url,
+            identifier: src.identifier.clone(),
+            ref_note: src.ref_note.clone(),
+            bibtex: src.bibtex.clone(),
+            has_pdf,
+            expects_pdf,
+            can_hydrate_remote,
+            has_tex,
+            has_transcript,
+            transcript_pages,
+            scan_flags,
+            used_by,
+            bare_cites,
+            threads: src_thr,
+            manuscripts: src_ms,
+            blast_direct,
+            blast_total,
+            excerpts,
+        },
+        surnames,
+    )
+}
+
+pub fn build_library_snapshot_with_ms(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    ms_cites: &WorkspaceManuscriptCitations,
+    mode: AccessMode,
+    static_depth: usize,
+) -> LibraryWorkspaceSnapshot {
+    let is_static = mode.is_static_export();
+    let prefix = if is_static && static_depth > 0 {
+        "../".repeat(static_depth)
+    } else {
+        String::new()
+    };
+    let card_href = |t: &str, c: &str| -> String {
+        if is_static && static_depth > 0 {
+            format!("{prefix}t/{t}/c/{c}/index.html")
+        } else {
+            urls::card_url(t, c)
+        }
+    };
+    let rw = |html: String| -> String {
+        if is_static && static_depth > 0 {
+            rewrite_html_links(&html, static_depth)
+        } else {
+            html
+        }
+    };
+
+    let eval = evaluate_workspace(ws);
+    let maps = collect_reverse_citation_maps(ws, &eval, &card_href);
+
+    let threads: Vec<ThreadBrief> = ws
+        .threads
+        .iter()
+        .map(|(slug, td)| ThreadBrief {
+            slug: slug.clone(),
+            title: td.config.title.clone(),
+            mode: td.config.mode.to_string(),
+            status: td.config.status.label().to_string(),
+        })
+        .collect();
+
+    let manuscripts: Vec<ManuscriptBrief> = ms_cites
+        .manuscripts
+        .iter()
+        .map(|(slug, title)| ManuscriptBrief {
+            slug: slug.clone(),
+            title: title.clone(),
+            href: if is_static && static_depth > 0 {
+                format!("{prefix}manuscript/{slug}/index.html")
+            } else {
+                urls::manuscript_url(
+                    Some(slug),
+                    (!is_static).then_some(active_thread.slug.as_str()),
+                )
+            },
+        })
+        .collect();
+
+    let conventions: Vec<SharedConventionItem> = ws
+        .conventions
+        .symbols
+        .iter()
+        .map(|(key, cv)| {
+            let sym_html = rw(render_markdown_in_workspace(
+                &cv.symbol,
+                ws,
+                &active_thread.slug,
+            ));
+            let def_html = rw(render_markdown_in_workspace(
+                &cv.definition,
+                ws,
+                &active_thread.slug,
+            ));
+            let sn = cv
+                .source_notation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let sn_html = sn
+                .as_deref()
+                .map(|s| rw(render_markdown_in_workspace(s, ws, &active_thread.slug)));
+            let ledger_href = if is_static && static_depth > 0 {
+                format!(
+                    "{prefix}t/{}/ledger/index.html#shared-conv-{key}",
+                    active_thread.slug
+                )
+            } else {
+                urls::thread_ledger_url(&active_thread.slug, Some(&format!("shared-conv-{key}")))
+            };
+            SharedConventionItem {
+                key: key.clone(),
+                symbol: cv.symbol.clone(),
+                symbol_html: sym_html,
+                definition: cv.definition.clone(),
+                definition_html: def_html,
+                source_notation: sn,
+                source_notation_html: sn_html,
+                katex_macro: cv.katex_macro.clone(),
+                ledger_href,
+            }
+        })
+        .collect();
+
+    let mut etag_buf = String::new();
+    let mut sources = Vec::with_capacity(ws.library.index.sources.len());
+    let mut surnames_per_source = Vec::with_capacity(ws.library.index.sources.len());
+    for (sid, src) in &ws.library.index.sources {
+        let (item, surnames) =
+            build_source_index_item(ws, sid, src, &maps, ms_cites, &mut etag_buf);
+        sources.push(item);
+        surnames_per_source.push(surnames);
+    }
+    assign_canonical_ref_codes(&mut sources, &surnames_per_source);
+
+    for cv in &conventions {
+        etag_buf.push_str(&format!(
+            "C:{}:{}:{};",
+            cv.key,
+            cv.symbol,
+            cv.source_notation.as_deref().unwrap_or("")
+        ));
+    }
+    let version_etag = crate::merkle::sha256_bytes(etag_buf.as_bytes())[..16].to_string();
+
+    LibraryWorkspaceSnapshot {
+        version_etag,
+        active_thread: active_thread.slug.clone(),
+        read_only: mode.is_read_only(),
+        static_export: is_static,
+        include_pdfs: !mode.static_omits_library_pdfs(),
+        pdf_png_available: !is_static && pdftoppm_available(),
+        static_prefix: prefix,
+        threads,
+        manuscripts,
+        conventions,
+        sources,
+    }
+}
+
+/// Build the per-source rich detail payload (pre-rendered KaTeX-safe Markdown HTML for excerpts,
+/// tracked transcript HTML, unpacked `.tex` theorem environments, and closest `.tex` diffs).
+pub fn build_source_detail(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    sid: &str,
+    mode: AccessMode,
+    static_depth: usize,
+) -> Option<SourceDetailPayload> {
+    let src = ws.library.index.sources.get(sid)?;
+    let is_static = mode.is_static_export();
+    let rw = |html: String| -> String {
+        if is_static && static_depth > 0 {
+            rewrite_html_links(&html, static_depth)
+        } else {
+            html
+        }
+    };
+
+    let (transcript_rel, transcript_html) = match resolve_source_transcript_on_disk(ws, sid, src) {
+        Some((rel, text)) => {
+            let rendered = rw(render_markdown_in_workspace(&text, ws, &active_thread.slug));
+            (Some(rel), Some(rendered))
+        }
+        None => (None, None),
+    };
+    let transcript_pages = if transcript_rel.is_some() {
+        transcript_page_coverage(&ws.root, src)
+    } else {
+        Vec::new()
+    };
+
+    let raw_envs = if src.provenance == SourceProvenance::OpenedTex && src.tex_dir.is_some() {
+        list_source_tex_envs(&ws.root, sid).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let tex_envs: Vec<TexEnvSummary> = raw_envs
+        .iter()
+        .map(|e| TexEnvSummary {
+            index: e.index,
+            env_name: e.env_name.clone(),
+            is_trusted: e.is_trusted,
+            label: e.label.clone(),
+            preview: e.preview.clone(),
+        })
+        .collect();
+
+    let pdf_page_count = if !is_static {
+        resolve_local_pdf_blob(&ws.root, sid, src)
+            .ok()
+            .and_then(|p| cached_pdf_page_count(&p))
+    } else {
+        None
+    };
+
+    let meta = parse_source_meta(sid, src);
+    let mut cited_convs: BTreeSet<String> = BTreeSet::new();
+    let mut excerpts = BTreeMap::new();
+    let mut tex_diffs = BTreeMap::new();
+    if let Some(ex_map) = ws.library.excerpts.get(sid) {
+        for (ex_slug, doc) in ex_map {
+            for ck in &doc.frontmatter.conventions {
+                cited_convs.insert(ck.clone());
+            }
+            let display_verbatim = unwrap_tex_env_for_display(&doc.verbatim_body);
+            let verbatim_html = rw(render_markdown_in_workspace(
+                &display_verbatim,
+                ws,
+                &active_thread.slug,
+            ));
+            let suspect_reason = if doc.frontmatter.suspect {
+                extract_latest_suspect_reason(&doc.notes_section)
+            } else {
+                None
+            };
+            let display_notes =
+                strip_suspect_bullet_from_notes(&doc.notes_section, suspect_reason.as_deref());
+            let notes_html = if display_notes.is_empty() {
+                String::new()
+            } else {
+                rw(render_markdown_in_workspace(
+                    &display_notes,
+                    ws,
+                    &active_thread.slug,
+                ))
+            };
+            let body_hash = excerpt_body_hash(&doc.verbatim_body);
+            let raw_sha256 = crate::merkle::sha256_bytes(doc.raw_text.as_bytes());
+            excerpts.insert(
+                ex_slug.clone(),
+                ExcerptDetailItem {
+                    verbatim_html,
+                    notes_html,
+                    raw_sha256,
+                    body_hash,
+                },
+            );
+            if !raw_envs.is_empty()
+                && let Some((env, exact)) = closest_tex_env_diff_in(&raw_envs, &doc.verbatim_body)
+            {
+                let diff_target =
+                    if env.is_trusted && !doc.verbatim_body.trim_start().starts_with("\\begin{") {
+                        clean_tex_env_inner(&env.inner)
+                    } else {
+                        env.full_block.clone()
+                    };
+                let formatting_only =
+                    !exact && is_formatting_only_tex_diff(&doc.verbatim_body, &diff_target);
+                let lines = if exact {
+                    Vec::new()
+                } else {
+                    compute_tex_diff_lines(&doc.verbatim_body, &diff_target)
+                };
+                tex_diffs.insert(
+                    ex_slug.clone(),
+                    ExcerptTexDiff {
+                        env_index: env.index,
+                        env_name: env.env_name,
+                        is_trusted: env.is_trusted,
+                        label: env.label,
+                        exact,
+                        formatting_only,
+                        tex_block: env.full_block,
+                        lines,
+                    },
+                );
+            }
+        }
+    }
+
+    let notation_maps =
+        build_source_notation_maps(ws, active_thread, sid, &meta, &cited_convs, &rw);
+    let has_linked_convs = !cited_convs.is_empty();
+    let conventions_by_paper_href = if is_static && static_depth > 0 {
+        let pref = "../".repeat(static_depth);
+        if has_linked_convs {
+            format!(
+                "{pref}t/{}/ledger/index.html?source={}",
+                active_thread.slug,
+                crate::web::state::percent_encode_query(sid)
+            )
+        } else {
+            format!("{pref}t/{}/ledger/index.html", active_thread.slug)
+        }
+    } else if has_linked_convs {
+        urls::thread_ledger_for_source_url(&active_thread.slug, sid)
+    } else {
+        urls::thread_ledger_url(&active_thread.slug, None)
+    };
+
+    Some(SourceDetailPayload {
+        source_id: sid.to_string(),
+        pdf_page_count,
+        excerpts,
+        transcript_rel,
+        transcript_html,
+        transcript_pages,
+        tex_envs,
+        tex_diffs,
+        notation_maps,
+        conventions_by_paper_href,
+    })
+}
+
+fn build_source_notation_maps(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    sid: &str,
+    meta: &super::meta::ParsedSourceMeta,
+    cited_convs: &BTreeSet<String>,
+    rw: &dyn Fn(String) -> String,
+) -> Vec<SourceNotationMapItem> {
+    let thread_slug = active_thread.slug.as_str();
+    let mut merged: BTreeMap<&str, &crate::model::Convention> = BTreeMap::new();
+    for (k, cv) in &ws.conventions.symbols {
+        merged.insert(k.as_str(), cv);
+    }
+    for (k, cv) in &active_thread.conventions.symbols {
+        merged.insert(k.as_str(), cv);
+    }
+    let mut notation_maps = Vec::new();
+    for (key, cv) in merged {
+        let sn = cv
+            .source_notation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matched = sn.and_then(|raw| {
+            parse_rosetta_for_source(
+                &cv.symbol,
+                raw,
+                sid,
+                &meta.cite_key,
+                &meta.authors,
+                &meta.year,
+            )
+        });
+        let is_cited = cited_convs.contains(key);
+        let Some(m) = matched else {
+            if is_cited {
+                let symbol_html = rw(render_markdown_in_workspace(&cv.symbol, ws, thread_slug));
+                notation_maps.push(SourceNotationMapItem {
+                    key: key.to_string(),
+                    symbol: cv.symbol.clone(),
+                    symbol_html: symbol_html.clone(),
+                    expr: cv.symbol.clone(),
+                    expr_html: symbol_html,
+                    where_label: String::new(),
+                    full_note: sn.unwrap_or_default().to_string(),
+                    diverges: false,
+                    applies_specifically: true,
+                });
+            }
+            continue;
+        };
+        if !m.applies_specifically && !is_cited {
+            continue;
+        }
+        let symbol_html = rw(render_markdown_in_workspace(&cv.symbol, ws, thread_slug));
+        let expr_html = rw(render_markdown_in_workspace(&m.expr, ws, thread_slug));
+        notation_maps.push(SourceNotationMapItem {
+            key: key.to_string(),
+            symbol: cv.symbol.clone(),
+            symbol_html,
+            expr: m.expr,
+            expr_html,
+            where_label: m.where_label,
+            full_note: sn.unwrap_or_default().to_string(),
+            diverges: m.diverges,
+            applies_specifically: m.applies_specifically,
+        });
+    }
+    notation_maps
+}

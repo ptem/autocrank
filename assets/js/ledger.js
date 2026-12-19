@@ -50,14 +50,18 @@
   }
 
   function initSelection() {
+    var srcQ = new URLSearchParams(location.search || "").get("source");
+    if (srcQ && (DATA.sources || []).some(function (s) { return s.id === srcQ; })) {
+      state.facet = { kind: "source", value: srcQ };
+    }
     var hk = parseHashKey();
     if (hk && findItem(hk)) {
       state.selectedKey = hk;
       state.tab = "details";
       return;
     }
-    var ord = orderedDefaults();
-    state.selectedKey = ord.length ? ord[0].key : null;
+    var pool = state.facet.kind === "all" ? orderedDefaults() : filteredItems();
+    state.selectedKey = pool.length ? pool[0].key : null;
   }
 
   function filteredItems() {

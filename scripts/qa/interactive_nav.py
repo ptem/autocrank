@@ -1,4 +1,4 @@
-"""Read-only browser interactive suites 1 through 6 (Board HUD, sash, Library, Workbench, Lean)."""
+"""Read-only browser interactive suites (Board HUD, Workbench sash/nav/Lean, boot/appearance)."""
 
 from __future__ import annotations
 
@@ -195,116 +195,6 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
     elif not suite2_errs:
         print(f"[PASS] workbench-sash-drag-collapse       -> {sash_res['w0']}px -> {sash_res['wGrow']}px -> collapsed -> reset {sash_res['wReset']}px")
 
-    # 3. Unified collapsible Library tree status filters (All | Todo | Susp | Clean)
-    navigate_and_wait(cdp, f"{base_url}/library/bourgain-gamburd-2008/e/prop-4-1-trace")
-    lib_res = eval_js(
-        cdp,
-        """(() => {
-              const allCards = document.querySelectorAll('.lib-ex-card').length;
-              document.querySelector('[data-lib-filter="clean"]').click();
-              const cleanVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-              document.querySelector('[data-lib-filter="todo"]').click();
-              const todoVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-              document.querySelector('[data-lib-filter="suspect"]').click();
-              const suspVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-              document.querySelector('[data-lib-filter="all"]').click();
-              const restoredVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-              const previewPost = document.querySelector('textarea[name="raw_text"]')?.getAttribute('hx-post') || '';
-              const previewText = document.getElementById('ex-preview')?.textContent || '';
-              return { allCards, cleanVis, todoVis, suspVis, restoredVis, previewPost, hasRawFm: previewText.includes('+++') };
-            })()""",
-    ) or {}
-    suite3_errs = _check_errors(cdp, base_url, "library-tree-filters", failures)
-    if (
-        lib_res.get("allCards", 0) < 6
-        or lib_res.get("cleanVis", 0) < 5
-        or lib_res.get("todoVis", 0) < 1
-        or lib_res.get("suspVis", 0) < 1
-        or lib_res.get("restoredVis") != lib_res.get("allCards")
-        or not str(lib_res.get("previewPost", "")).endswith("/api/preview-excerpt")
-        or lib_res.get("hasRawFm", True)
-    ):
-        failures.append(f"library-tree-filters: unexpected {lib_res!r}")
-        print(f"[FAIL] library-tree-filters               -> {lib_res!r}")
-    elif not suite3_errs:
-        print(f"[PASS] library-tree-filters               -> all={lib_res['allCards']} clean={lib_res['cleanVis']} todo={lib_res['todoVis']} susp={lib_res['suspVis']}")
-
-    # 4. Zero-reload Library excerpt + source switching, persistent PDF iframe, and popstate Back
-    eval_js(
-        cdp,
-        """(() => {
-              window.__navToken = 'lib-alive-1';
-              const f = document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active');
-              if (f) f.__origFrame = true;
-              document.querySelector('.lib-ex-card[data-lib-source="bourgain-gamburd-2008"][data-lib-excerpt="sec-2-setup"]').click();
-            })()""",
-        return_by_value=False,
-    )
-    lib_w1 = wait_until(
-        cdp,
-        "location.pathname === '/library/bourgain-gamburd-2008/e/sec-2-setup'"
-        " && document.querySelector('.lib-ex-card.active')?.getAttribute('data-lib-excerpt') === 'sec-2-setup'"
-        " && document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame').length === 1"
-        " && (document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active')?.getAttribute('src') || '').includes('page=2')",
-    )
-    lib_nav1 = eval_js(
-        cdp,
-        """({
-              token: window.__navToken,
-              path: location.pathname,
-              mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode'),
-              h1: document.querySelector('#lib-head-slot h1')?.textContent || '',
-              katex: document.querySelectorAll('#lib-left-slot .katex').length,
-              activeEx: document.querySelector('.lib-ex-card.active')?.getAttribute('data-lib-excerpt'),
-              activeFrames: document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame.is-active').length,
-              totalFrames: document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame').length
-            })""",
-    ) or {}
-    eval_js(
-        cdp,
-        """(() => {
-              const f = document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active');
-              if (f) f.__beforeSource = true;
-              document.querySelector('#lib-head-slot .lib-breadcrumb a[href="/library/bourgain-gamburd-2008"]').click();
-            })()""",
-        return_by_value=False,
-    )
-    lib_w2 = wait_until(cdp, "document.getElementById('lib-pane')?.getAttribute('data-lib-mode') === 'source'")
-    lib_nav2 = eval_js(
-        cdp,
-        """({
-              token: window.__navToken,
-              path: location.pathname,
-              mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode'),
-              sameIframe: !!(document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active')?.__beforeSource)
-            })""",
-    ) or {}
-    eval_js(cdp, "history.back()", return_by_value=False)
-    lib_w3 = wait_until(cdp, "location.pathname === '/library/bourgain-gamburd-2008/e/sec-2-setup'")
-    lib_back = eval_js(
-        cdp,
-        "({ token: window.__navToken, path: location.pathname, mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode') })",
-    ) or {}
-    suite4_errs = _check_errors(cdp, base_url, "library-zero-reload-nav", failures)
-    if (
-        not (lib_w1 and lib_w2 and lib_w3)
-        or lib_nav1.get("token") != "lib-alive-1"
-        or lib_nav1.get("path") != "/library/bourgain-gamburd-2008/e/sec-2-setup"
-        or lib_nav1.get("activeEx") != "sec-2-setup"
-        or lib_nav1.get("katex", 0) < 1
-        or lib_nav1.get("activeFrames") != 1
-        or lib_nav1.get("totalFrames") != 1
-        or lib_nav2.get("token") != "lib-alive-1"
-        or lib_nav2.get("mode") != "source"
-        or not lib_nav2.get("sameIframe")
-        or lib_back.get("token") != "lib-alive-1"
-        or lib_back.get("path") != "/library/bourgain-gamburd-2008/e/sec-2-setup"
-    ):
-        failures.append(f"library-zero-reload-nav: waits={(lib_w1, lib_w2, lib_w3)} nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
-        print(f"[FAIL] library-zero-reload-nav            -> waits={(lib_w1, lib_w2, lib_w3)} nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
-    elif not suite4_errs:
-        print("[PASS] library-zero-reload-nav            -> 0 reloads, same-PDF iframe preserved, popstate ok")
-
     # 5. Zero-reload Workbench card switching
     navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
     eval_js(
@@ -421,22 +311,21 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
     elif not suite6_errs:
         print(f"[PASS] workbench-lean-pane                -> side-by-side {lean_res['prevW']}px|{lean_res['leanW']}px, {lean_res['targetLines']} target line(s), soft-nav fallback={lean_fallback['mode']}")
 
-    # 7. Pre-paint boot rail width, Library PDF reveal, live appearance API, and Settings trigger hook
-    eval_js(cdp, "localStorage.setItem('autocrank_lib_w', '340')", return_by_value=False)
+    # 7. Saved Library split ratio, Library PDF reveal, live appearance API, and Settings trigger hook
+    eval_js(cdp, "localStorage.setItem('autocrank_lib_split_pct', '42')", return_by_value=False)
     navigate_and_wait(cdp, f"{base_url}/library/bourgain-gamburd-2008/e/prop-4-1-trace?t=spectral-gap")
     pdf_ready = wait_until(
         cdp,
-        "document.getElementById('lib-pdf-stage')?.getAttribute('data-pdf-ready') === '1'"
-        " && parseFloat(getComputedStyle(document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active')).opacity) >= 0.99",
+        "(() => { const c = document.getElementById('lib-doc-canvas'); if (!c) return false; if (c.querySelector('img.lib-pdf-page-img')) return true; const f = c.querySelector('iframe.pdf-frame.is-active'); return !!f && c.querySelector('[data-pdf-ready=\"1\"]') !== null; })()",
     )
     coh_lib = eval_js(
         cdp,
         """(() => {
-              const rail = document.querySelector('.shell-lib > .left-rail');
-              const libW = rail ? Math.round(rail.getBoundingClientRect().width) : 0;
+              const sp = document.getElementById('lib-split-two');
+              const splitPct = sp ? sp.style.getPropertyValue('--lib-split-pct').trim() : '';
               const selT = document.querySelector('header.topbar select[aria-label="Select thread"]')?.value || '';
-              localStorage.removeItem('autocrank_lib_w');
-              return { libW, selT, jsBoot: document.documentElement.classList.contains('js-boot') };
+              localStorage.removeItem('autocrank_lib_split_pct');
+              return { splitPct, selT, jsBoot: document.documentElement.classList.contains('js-boot') };
             })()""",
     ) or {}
     navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
@@ -486,7 +375,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
     suite7_errs = _check_errors(cdp, base_url, "cohesion-boot-and-appearance", failures)
     if (
         not pdf_ready
-        or abs(coh_lib.get("libW", 0) - 340) > 2
+        or coh_lib.get("splitPct") != "42%"
         or coh_lib.get("selT") != "spectral-gap"
         or not coh_lib.get("jsBoot")
         or not coh_app.get("evFired")
@@ -500,4 +389,4 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
         failures.append(f"cohesion-boot-and-appearance: pdf_ready={pdf_ready} lib={coh_lib!r} app={coh_app!r}")
         print(f"[FAIL] cohesion-boot-and-appearance       -> pdf_ready={pdf_ready} lib={coh_lib!r} app={coh_app!r}")
     elif not suite7_errs:
-        print(f"[PASS] cohesion-boot-and-appearance       -> libW={coh_lib['libW']}px, PDF ready, live appearance + settings hook ok")
+        print(f"[PASS] cohesion-boot-and-appearance       -> splitPct={coh_lib['splitPct']}, PDF ready, live appearance + settings hook ok")

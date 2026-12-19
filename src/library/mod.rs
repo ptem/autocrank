@@ -1,3 +1,4 @@
+mod edit;
 mod erratum;
 mod hydrate;
 mod ingest;
@@ -8,6 +9,7 @@ mod scan;
 mod search;
 mod tex;
 
+pub use edit::*;
 pub use erratum::set_excerpt_erratum;
 pub(crate) use erratum::{excerpt_prompt_flag_suffix, format_erratum_taint_message};
 pub use hydrate::*;
@@ -1935,11 +1937,16 @@ pub fn save_excerpt_raw(
     }
     let (mut fm, body) = split_excerpt_frontmatter(raw_text)
         .map_err(|e| SaveExcerptError::BadInput(format!("Invalid excerpt frontmatter: {e}")))?;
+    if want_verify && fm.suspect {
+        return Err(SaveExcerptError::BadInput(
+            "Cannot verify suspect excerpt; clear suspect flag with a reason or escalate via Audit as claim.".into(),
+        ));
+    }
     let pre_eval = crate::workspace::Workspace::load(root)
         .ok()
         .map(|w| crate::merkle::evaluate_workspace(&w));
     let matches_tex = excerpt_matches_source_tex(root, source_id, &body);
-    let auto_verified = fm.status != ExcerptStatus::Verified && matches_tex;
+    let auto_verified = !fm.suspect && fm.status != ExcerptStatus::Verified && matches_tex;
     let need_rewrite_fm = auto_verified || (want_verify && fm.status != ExcerptStatus::Verified);
     let to_write = if need_rewrite_fm {
         fm.status = ExcerptStatus::Verified;
@@ -1959,7 +1966,7 @@ pub fn save_excerpt_raw(
             .get(source_id)
             .and_then(|m| m.get(excerpt_slug))
             .cloned();
-        if matches_tex {
+        if matches_tex && !fm.suspect {
             write_excerpt_verify_receipt(
                 root,
                 source_id,
@@ -2036,6 +2043,11 @@ pub fn set_excerpt_status(
     )?;
     let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
     let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
+    if status == ExcerptStatus::Verified && fm.suspect {
+        bail!(
+            "Cannot verify suspect excerpt `{source_id}#{excerpt_slug}`; clear suspect flag with a reason or escalate via `autocrank card from-excerpt`."
+        );
+    }
     fm.status = status;
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
     if status == ExcerptStatus::Verified {

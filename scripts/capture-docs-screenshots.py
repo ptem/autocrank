@@ -152,7 +152,9 @@ def main() -> int:
             {
                 "name": "cards-library-src",
                 "path": "/library/bourgain-gamburd-2008/e/prop-4-1-trace",
-                "extra_wait_s": 1.4,
+                "after_js": None,
+                "ready_js": "(() => { const c = document.getElementById('lib-doc-canvas'); return !!c && !!(c.querySelector('img.lib-pdf-page-img') || c.querySelector('iframe.pdf-frame.is-active')); })()",
+                "extra_wait_s": 0.8,
             },
             {
                 "name": "cards-signoff-modal",
@@ -216,8 +218,9 @@ def main() -> int:
             },
             {
                 "name": "library-verifier",
-                "path": "/library/bourgain-gamburd-2008/e/thm-3-4-flattening",
-                "extra_wait_s": 1.4,
+                "path": "/library?tab=verify",
+                "ready_js": "(() => { if (document.querySelectorAll('#lib-verify-scroll .lib-ex-row').length < 1) return false; const stg = document.getElementById('lib-verify-pdf-stage'); if (!stg) return !!document.querySelector('#lib-source-col .lib-nosrc-card, #lib-source-col .lib-transcript-body'); return stg.getAttribute('data-pdf-ready') === '1' && !!stg.querySelector('img.lib-pdf-page-img, iframe.pdf-frame.is-active'); })()",
+                "extra_wait_s": 0.8,
             },
             {
                 "name": "manuscript-editor",

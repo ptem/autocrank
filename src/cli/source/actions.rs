@@ -18,7 +18,7 @@ pub(crate) struct SourceVerifyArgs {
     /// Verify every clean unverified (`draft`/`ocr_unverified`) excerpt after confirmation
     #[arg(long)]
     pub all: bool,
-    /// Include `suspect` and `erratum` excerpts when verifying with `--all`
+    /// Include `erratum` excerpts when verifying with `--all` (suspect excerpts are always blocked)
     #[arg(long)]
     pub include_flagged: bool,
     /// Print clickable `autocrank serve` Verify deep links for pending excerpts instead of prompting
@@ -45,13 +45,13 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
                 if lib.is_excerpt_verified(sid, ex_slug) {
                     continue;
                 }
-                if !args.include_flagged
-                    && (doc.frontmatter.suspect || doc.frontmatter.has_erratum())
+                if doc.frontmatter.suspect
+                    || (!args.include_flagged && doc.frontmatter.has_erratum())
                 {
                     continue;
                 }
                 urls.push(format!(
-                    "http://127.0.0.1:8765/library/{sid}?tab=verify#ex={ex_slug}  ({sid}#{ex_slug}: {})",
+                    "http://127.0.0.1:8765/library/{sid}/e/{ex_slug}?tab=verify  ({sid}#{ex_slug}: {})",
                     doc.frontmatter.title
                 ));
             }
@@ -76,8 +76,8 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
                 .filter(|(sid, m)| {
                     m.iter().any(|(ex, d)| {
                         !lib.is_excerpt_verified(sid, ex)
-                            && (args.include_flagged
-                                || (!d.frontmatter.suspect && !d.frontmatter.has_erratum()))
+                            && !d.frontmatter.suspect
+                            && (args.include_flagged || !d.frontmatter.has_erratum())
                     })
                 })
                 .map(|(sid, _)| sid.clone())
@@ -122,33 +122,38 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
             .excerpts
             .get(&source)
             .ok_or_else(|| anyhow!("no excerpts found for source `{source}`"))?;
-        let mut skipped_flagged = 0usize;
+        let mut skipped_suspect = 0usize;
+        let mut skipped_erratum = 0usize;
         let pending: Vec<(&String, &ExcerptDoc)> = ex_map
             .iter()
             .filter(|(slug, d)| {
                 if lib.is_excerpt_verified(&source, slug) {
                     return false;
                 }
-                if !args.include_flagged && (d.frontmatter.suspect || d.frontmatter.has_erratum()) {
-                    skipped_flagged += 1;
+                if d.frontmatter.suspect {
+                    skipped_suspect += 1;
+                    return false;
+                }
+                if !args.include_flagged && d.frontmatter.has_erratum() {
+                    skipped_erratum += 1;
                     return false;
                 }
                 true
             })
             .collect();
         if pending.is_empty() {
-            if skipped_flagged > 0 {
+            if skipped_suspect > 0 || skipped_erratum > 0 {
                 println!(
-                    "No clean unverified excerpts on `{source}` ({skipped_flagged} suspect/erratum excerpt(s) skipped; pass `--include-flagged` or verify individually)."
+                    "No clean unverified excerpts on `{source}` ({skipped_suspect} suspect blocked, {skipped_erratum} erratum skipped; clear suspect first or pass `--include-flagged` for erratum excerpts)."
                 );
             } else {
                 println!("All excerpts on `{source}` are already verified.");
             }
             return Ok(());
         }
-        if skipped_flagged > 0 {
+        if skipped_suspect > 0 || skipped_erratum > 0 {
             println!(
-                "Skipping {skipped_flagged} suspect/erratum excerpt(s) on `{source}` (pass `--include-flagged` or verify individually)."
+                "Skipping {skipped_suspect} suspect excerpt(s) (cannot sign while suspect) and {skipped_erratum} erratum excerpt(s) on `{source}`."
             );
         }
         println!("Unverified excerpts on `{source}` ({}):", pending.len());
@@ -193,6 +198,11 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
         .get(&source)
         .and_then(|m| m.get(&excerpt))
         .ok_or_else(|| anyhow!("unknown excerpt `{source}#{excerpt}`"))?;
+    if ex.frontmatter.suspect {
+        bail!(
+            "Cannot verify suspect excerpt `{source}#{excerpt}`; clear suspect flag with a reason or escalate via `autocrank card from-excerpt`."
+        );
+    }
     println!(
         "Excerpt: `{source}#{excerpt}` — {} (status: {}, {})",
         ex.frontmatter.title,

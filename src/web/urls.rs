@@ -59,6 +59,10 @@ pub(crate) fn thread_ledger_url(thread: &str, anchor: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn thread_ledger_for_source_url(thread: &str, source: &str) -> String {
+    format!("/t/{thread}/ledger?source={}", percent_encode_query(source))
+}
+
 pub(crate) fn thread_notes_url(thread: &str, file: Option<&str>) -> String {
     match file.filter(|f| !f.is_empty()) {
         Some(f) => format!("/t/{thread}/notes?file={}", percent_encode_query(f)),
@@ -80,6 +84,30 @@ pub(crate) fn library_excerpt_url(source: &str, excerpt: &str, thread: Option<&s
             percent_encode_query(t)
         ),
         None => format!("/library/{source}/e/{excerpt}"),
+    }
+}
+
+pub(crate) fn library_excerpt_url_with_opts(
+    source: &str,
+    excerpt: &str,
+    thread: Option<&str>,
+    tab: Option<&str>,
+    from_card: Option<&str>,
+) -> String {
+    let mut params = Vec::new();
+    if let Some(t) = thread.filter(|s| !s.is_empty()) {
+        params.push(format!("t={}", percent_encode_query(t)));
+    }
+    if let Some(tb) = tab.filter(|s| !s.is_empty()) {
+        params.push(format!("tab={}", percent_encode_query(tb)));
+    }
+    if let Some(fc) = from_card.filter(|s| !s.is_empty()) {
+        params.push(format!("from={}", percent_encode_query(fc)));
+    }
+    if params.is_empty() {
+        format!("/library/{source}/e/{excerpt}")
+    } else {
+        format!("/library/{source}/e/{excerpt}?{}", params.join("&"))
     }
 }
 

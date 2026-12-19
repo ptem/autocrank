@@ -63,7 +63,8 @@ async fn security_headers_middleware(
 /// Drives both the live Axum router and the automated ReadOnly / CSRF security sweeps in `tests`.
 fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
     use handlers::{
-        jobs, ledger, library, library_erratum, notes, threads, workbench, workbench_jobs,
+        jobs, ledger, library, library_api, library_erratum, library_sources, library_verify,
+        notes, threads, workbench, workbench_jobs,
     };
 
     let mut routes = vec![
@@ -95,12 +96,22 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
         (
             "/library/add-source",
             Method::POST,
-            post(library::library_add_source_handler),
+            post(library_sources::library_add_source_handler),
         ),
         (
             "/library/{source}/edit",
             Method::POST,
-            post(library::library_edit_source_handler),
+            post(library_sources::library_edit_source_handler),
+        ),
+        (
+            "/library/{source}/clear-flags",
+            Method::POST,
+            post(library_api::library_clear_flags_handler),
+        ),
+        (
+            "/library/{source}/hydrate",
+            Method::POST,
+            post(library_api::library_hydrate_source_handler),
         ),
         (
             "/library/{source}/excerpts/new",
@@ -118,9 +129,24 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(library::library_save_excerpt_handler),
         ),
         (
+            "/library/{source}/e/{excerpt}/edit",
+            Method::POST,
+            post(library_verify::library_edit_excerpt_handler),
+        ),
+        (
+            "/library/{source}/e/{excerpt}/accept-tex",
+            Method::POST,
+            post(library_verify::library_accept_tex_handler),
+        ),
+        (
             "/library/{source}/e/{excerpt}/verify",
             Method::POST,
             post(library::library_verify_excerpt_handler),
+        ),
+        (
+            "/api/library/verify/commit",
+            Method::POST,
+            post(library_verify::library_verify_commit_handler),
         ),
         (
             "/library/{source}/e/{excerpt}/suspect",
@@ -495,7 +521,10 @@ fn local_edit_route_specs() -> Vec<(&'static str, Method)> {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    use handlers::{jobs, ledger, library, manuscript, notes, routes, threads, workbench};
+    use handlers::{
+        jobs, ledger, library, library_api, library_pdf, manuscript, notes, routes, threads,
+        workbench,
+    };
 
     let read_routes = Router::new()
         .route("/", get(workbench::index_redirect))
@@ -557,8 +586,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/t/{thread}/ledger", get(ledger::ledger_handler))
         .route("/t/{thread}/pdf/{*path}", get(notes::pdf_handler))
         .route("/api/version", get(workspace_version_handler))
+        .route(
+            "/api/library/state",
+            get(library_api::library_state_handler),
+        )
+        .route(
+            "/api/library/search",
+            get(library_api::library_search_handler),
+        )
         .route("/library", get(library::library_index_handler))
         .route("/library/{source}", get(library::library_source_handler))
+        .route(
+            "/library/{source}/detail",
+            get(library_api::library_source_detail_handler),
+        )
         .route(
             "/library/{source}/preview-drawer",
             get(library::source_preview_drawer_handler),
@@ -575,7 +616,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/library/{source}/e/{excerpt}/context-prompt",
             get(library::library_excerpt_context_prompt_handler),
         )
-        .route("/library/pdf/{source}", get(library::library_pdf_handler))
+        .route(
+            "/library/pdf/{source}",
+            get(library_pdf::library_pdf_handler),
+        )
+        .route(
+            "/library/pdf/{source}/page/{page}",
+            get(library_pdf::library_pdf_page_handler),
+        )
         .route("/manuscript", get(manuscript::manuscript_index_handler))
         .route(
             "/manuscript/{slug}",
@@ -608,7 +656,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(assets::serve_spinner_compact_svg),
         )
         .route("/assets/swarm-icon.svg", get(assets::serve_swarm_icon_svg))
-        .route("/assets/babel.jpg", get(assets::serve_babel_jpg))
         .route("/assets/app.css", get(assets::serve_app_css))
         .route("/assets/js/{name}", get(assets::serve_app_js))
         .route("/assets/htmx.min.js", get(assets::serve_htmx))
@@ -861,6 +908,29 @@ fn workspace_fingerprint(root: &std::path::Path) -> u64 {
         ".ledger/runs",
     ] {
         hash_dir_metadata(&root.join(sub), 0, &mut hasher);
+    }
+    // Shallow-hash top-level `library/blobs/` entries so terminal `autocrank source fetch`
+    // flips `/api/version` and clears missing-PDF badges automatically.
+    let blobs_dir = root.join("library").join("blobs");
+    if let Ok(entries) = fs::read_dir(&blobs_dir) {
+        let mut blob_paths: Vec<PathBuf> =
+            entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        blob_paths.sort();
+        for p in blob_paths {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                "blob:".hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+            if let Ok(md) = fs::symlink_metadata(&p) {
+                md.len().hash(&mut hasher);
+                if let Ok(m) = md.modified()
+                    && let Ok(dur) = m.duration_since(std::time::UNIX_EPOCH)
+                {
+                    dur.as_secs().hash(&mut hasher);
+                    dur.subsec_nanos().hash(&mut hasher);
+                }
+            }
+        }
     }
     hasher.finish()
 }

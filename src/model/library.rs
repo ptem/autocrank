@@ -349,27 +349,24 @@ impl ExcerptFrontmatter {
 
     /// Effective starting PDF page: explicit `page_start` if set (> 0), otherwise the first
     /// positive integer parsed from `pages` (e.g. `"49-50"` -> `Some(49)`, `"13,69"` -> `Some(13)`,
-    /// `"p. 17"` -> `Some(17)`). Never extracts arbitrary digits from `locator`.
+    /// `"p. 17"` -> `Some(17)`), or an explicit `p. N` / `pp. N` token inside `locator`
+    /// (e.g. `"§4, Lemma 1, p. 11"` -> `Some(11)`). Never extracts arbitrary digits like theorem or tag numbers.
     pub fn effective_page_start(&self) -> Option<u32> {
         self.page_start.filter(|&p| p > 0).or_else(|| {
-            let raw = self.pages.as_deref()?;
-            let lower = raw.to_ascii_lowercase();
-            let search = lower
-                .find("pp.")
-                .map(|i| &raw[i + 3..])
-                .or_else(|| lower.find("p.").map(|i| &raw[i + 2..]))
-                .unwrap_or(raw);
-            let digits: String = search
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            digits.parse::<u32>().ok().filter(|&p| p > 0)
+            self.pages
+                .as_deref()
+                .and_then(extract_page_num_from_pages)
+                .or_else(|| {
+                    self.locator
+                        .as_deref()
+                        .and_then(extract_explicit_page_num_from_locator)
+                })
         })
     }
 
     /// Unified human-readable location label combining `locator` and `pages`/`page_start`.
-    /// Prepends `"p. "` only when `pages` begins with an ASCII digit.
+    /// Prepends `"p. "` only when `pages` begins with an ASCII digit, and skips repeating
+    /// the page suffix when `locator` already mentions `p. N` / `pp. N`.
     pub fn display_locator(&self) -> Option<String> {
         let loc = self
             .locator
@@ -389,7 +386,13 @@ impl ExcerptFrontmatter {
                 }
             });
         match (loc, pg_fmt) {
-            (Some(l), Some(p)) => Some(format!("{l} · {p}")),
+            (Some(l), Some(p)) => {
+                if extract_explicit_page_num_from_locator(l).is_some() {
+                    Some(l.to_string())
+                } else {
+                    Some(format!("{l} · {p}"))
+                }
+            }
             (Some(l), None) => Some(l.to_string()),
             (None, Some(p)) => Some(p),
             (None, None) => self
@@ -398,6 +401,53 @@ impl ExcerptFrontmatter {
                 .map(|p| format!("p. {p}")),
         }
     }
+}
+
+fn extract_page_num_from_pages(raw: &str) -> Option<u32> {
+    let lower = raw.to_ascii_lowercase();
+    let search = lower
+        .find("pp.")
+        .map(|i| &raw[i + 3..])
+        .or_else(|| lower.find("p.").map(|i| &raw[i + 2..]))
+        .unwrap_or(raw);
+    let digits: String = search
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+fn extract_explicit_page_num_from_locator(raw: &str) -> Option<u32> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok && matches!(bytes[i], b'p' | b'P') {
+            let mut j = i + 1;
+            if j < bytes.len() && matches!(bytes[j], b'p' | b'P') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'.' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start
+                    && let Ok(n) = raw[start..j].parse::<u32>()
+                    && n > 0
+                {
+                    return Some(n);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 #[derive(Debug, Clone)]

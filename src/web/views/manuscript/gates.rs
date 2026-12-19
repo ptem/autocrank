@@ -198,8 +198,13 @@ pub(super) fn render_gates_drawer_inner(
             ));
         }
         for (card_ref, sid) in &insp.flagged_source_placed {
+            let thread_opt = (!ctx.mode.is_static_export())
+                .then(|| card_ref.split('/').next())
+                .flatten();
+            let href = crate::web::urls::library_source_url(sid, thread_opt);
             checks_html.push_str(&format!(
-                r#"<div class="ms-gate-row is-warn"><span class="muted">Flagged source:</span> <span class="mono">{}</span> cited by <span class="mono">{}</span></div>"#,
+                r#"<div class="ms-gate-row is-warn"><span class="muted">Flagged source:</span> <a class="mono" href="{}">{}</a> cited by <span class="mono">{}</span></div>"#,
+                escape_html(&href),
                 escape_html(sid),
                 escape_html(card_ref)
             ));

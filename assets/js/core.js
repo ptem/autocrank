@@ -17,16 +17,6 @@
   window.AUTOCRANK_CSRF = cfg.csrf;
 })();
 
-window.__autocrankIsLibTreeEditing = function () {
-  if (document.querySelector('#lib-tree details.lib-add-ex[open]')) return true;
-  var act = document.activeElement;
-  if (!act || !act.closest) return false;
-  return !!(
-    act.closest('#lib-tree, #lib-search-form') &&
-    (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT")
-  );
-};
-
 function readScopeMacros(el) {
   var sc = el && el.querySelector(':scope > script[data-katex-macros="1"]');
   if (!sc) return null;
@@ -43,9 +33,18 @@ function renderAutocrankMath(root, extraMacros) {
     window.renderMathInElement(target, {
       delimiters: [
         { left: "$$", right: "$$", display: true }, { left: "\\[", right: "\\]", display: true },
+        { left: "\\begin{equation}", right: "\\end{equation}", display: true },
+        { left: "\\begin{equation*}", right: "\\end{equation*}", display: true },
+        { left: "\\begin{align}", right: "\\end{align}", display: true },
+        { left: "\\begin{align*}", right: "\\end{align*}", display: true },
+        { left: "\\begin{alignat}", right: "\\end{alignat}", display: true },
+        { left: "\\begin{alignat*}", right: "\\end{alignat*}", display: true },
+        { left: "\\begin{gather}", right: "\\end{gather}", display: true },
+        { left: "\\begin{gather*}", right: "\\end{gather*}", display: true },
+        { left: "\\begin{CD}", right: "\\end{CD}", display: true },
         { left: "$", right: "$", display: false }, { left: "\\(", right: "\\)", display: false }
       ],
-      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code"].concat(isScope ? [] : ["katex-macro-scope"]),
+      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? [] : ["katex-macro-scope"]),
       macros: macros, throwOnError: false, errorColor: "var(--muted)"
     });
   } catch (_) {}
@@ -59,8 +58,7 @@ function renderAutocrankMath(root, extraMacros) {
 
 function applyRailState(side, hidden, persist) {
   document.documentElement.removeAttribute("data-boot-hide-" + side);
-  var isLib = side === "lib";
-  var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
+  var shell = document.querySelector(".shell-3col");
   if (!shell) return;
   var attr = side === "right" ? "data-hide-right" : "data-hide-left";
   if (hidden) shell.setAttribute(attr, "1");
@@ -84,8 +82,7 @@ function setRailWidth(side, px, persist) {
 function initDragSashes() {
   var specs = [
     { shellSel: ".shell-3col", side: "left",  defW: 272, minW: 196, maxW: 440, dir: 1 },
-    { shellSel: ".shell-3col", side: "right", defW: 336, minW: 220, maxW: 480, dir: -1 },
-    { shellSel: ".shell-lib",  side: "lib",   defW: 296, minW: 210, maxW: 440, dir: 1 }
+    { shellSel: ".shell-3col", side: "right", defW: 336, minW: 220, maxW: 480, dir: -1 }
   ];
   specs.forEach(function (sp) {
     var shell = document.querySelector(sp.shellSel);
@@ -110,11 +107,6 @@ function initDragSashes() {
       }
     } catch (_) {
       setRailWidth(sp.side, sp.defW, false);
-    }
-    if (sp.side === "lib") {
-      try {
-        applyRailState("lib", localStorage.getItem("autocrank_hide_lib") === "1", false);
-      } catch (_) {}
     }
     sash.addEventListener("pointerdown", function (ev) {
       if (ev.button !== 0) return;
@@ -167,13 +159,12 @@ function initDragSashes() {
 }
 
 function toggleRail(side) {
-  var isLib = side === "lib";
-  var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
+  var shell = document.querySelector(".shell-3col");
   if (!shell) return;
   if (!shell.querySelector('.sash[data-sash="' + side + '"]')) return;
   var attr = side === "right" ? "data-hide-right" : "data-hide-left";
   var nextHidden = !shell.hasAttribute(attr);
-  applyRailState(side, nextHidden, window.innerWidth > 1200 || isLib);
+  applyRailState(side, nextHidden, window.innerWidth > 1200);
 }
 
 function writeClipboardText(text) {
@@ -484,12 +475,15 @@ document.addEventListener("submit", function (e) {
     submitInlineSaveForm(form, e.submitter || null);
     return;
   }
+  if (form.getAttribute("data-js-submit") === "1") {
+    return;
+  }
   if (form.getAttribute("data-save-form") === "1") {
     window.AUTOCRANK_DIRTY = false;
     return;
   }
   if (form.classList && form.classList.contains("unlink-form") && form.dataset.confirmed !== "1") {
-    ["left", "right", "lib"].forEach(function (s) {
+    ["left", "right"].forEach(function (s) {
     document.documentElement.removeAttribute("data-boot-hide-" + s);
   });
   var dlg = document.getElementById("unlink-dialog");
@@ -561,9 +555,6 @@ document.addEventListener("keydown", function (e) {
     if (document.querySelector(".shell-3col")) {
       e.preventDefault();
       toggleRail(e.key === "[" ? "left" : "right");
-    } else if (e.key === "[" && document.querySelector(".shell-lib")) {
-      e.preventDefault();
-      toggleRail("lib");
     }
   }
 });
@@ -796,6 +787,7 @@ document.addEventListener("keydown", function (e) {
   document.addEventListener("htmx:afterRequest", function () { window.autocrankBusyEnd(); });
   document.addEventListener("submit", function (ev) {
     if (!ev.defaultPrevented && ev.target && ev.target.tagName === "FORM") {
+      if (ev.target.getAttribute && ev.target.getAttribute("data-js-submit") === "1") return;
       if (ev.target.target && ev.target.target !== "_self") return;
       window.autocrankBusyNav();
     }
@@ -931,7 +923,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var msRight = document.getElementById("ms-right");
     if (msHdr) renderAutocrankMath(msHdr);
     if (msRight) renderAutocrankMath(msRight);
-  } else {
+  } else if (!document.getElementById("lib-app")) {
     renderAutocrankMath(document.body);
   }
   initDragSashes();
@@ -951,7 +943,7 @@ document.addEventListener("DOMContentLoaded", function () {
       }
     }
   }
-  ["left", "right", "lib"].forEach(function (s) {
+  ["left", "right"].forEach(function (s) {
     document.documentElement.removeAttribute("data-boot-hide-" + s);
   });
   var dlg = document.getElementById("unlink-dialog");

@@ -116,6 +116,22 @@ pub(super) fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
                 } else {
                     "Open excerpt verifier"
                 };
+                let is_static = ctx.mode.is_static_export();
+                let eff = ctx.ws.library.effective_excerpt_status(sid, ex);
+                let thread_opt = (!is_static).then_some(ctx.td.slug.as_str());
+                let from_card = format!("{}/{}", ctx.td.slug, ctx.cid_raw);
+                let from_opt = (!is_static).then_some(from_card.as_str());
+                let reader_href = crate::web::urls::library_excerpt_url_with_opts(
+                    sid, ex, thread_opt, None, from_opt,
+                );
+                let verifier_tab = (!is_static && !eff.is_verified()).then_some("verify");
+                let verifier_href = crate::web::urls::library_excerpt_url_with_opts(
+                    sid,
+                    ex,
+                    thread_opt,
+                    verifier_tab,
+                    from_opt,
+                );
                 let unlink = ctx.unlink_form(
                     "sources",
                     raw_ref,
@@ -125,7 +141,7 @@ pub(super) fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
                 sources_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
-    <a href="/library/{s}/e/{e}{lib_t_q}">{t}</a>
+    <a href="{r_href}">{t}</a>
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{st}</span>
   </div>
   <div class="small muted">{cit}{loc_suffix}</div>
@@ -134,14 +150,14 @@ pub(super) fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
     <summary class="small">Read excerpt inline</summary>
     <div class="excerpt-inline">{ex_rendered}
       <div class="conv-foot">
-        <a href="/library/{s}/e/{e}{lib_t_q}">{open_lbl} &rarr;</a>
+        <a href="{v_href}">{open_lbl} &rarr;</a>
         {unlink}
       </div>
     </div>
   </details>
 </div>"#,
-                    s = escape_html(sid),
-                    e = escape_html(ex),
+                    r_href = escape_html(&reader_href),
+                    v_href = escape_html(&verifier_href),
                     t = escape_html(&ex_doc.frontmatter.title),
                     st = status_label,
                     cit = escape_html(src_cit),

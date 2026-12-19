@@ -70,7 +70,9 @@ GEOMETRY_JS = r"""
     '.stats-actions',
     '.cb-modal-row-actions',
     '.rr-actions-row',
-    '.ex-toolbar',
+    '.lib-header-left',
+    '.lib-header-right',
+    '.lib-sub-controls',
     '.ms-center-controls'
   ];
   for (const sel of barSelectors) {
@@ -90,9 +92,9 @@ GEOMETRY_JS = r"""
       }
     }
   }
-  // Check side-card height uniformity (86px Workbench, 80px Library source, 66px Library excerpt)
+  // Check side-card height uniformity (86px Workbench)
   const cardDrifts = [];
-  for (const [sel, expected] of [['.scard.ws-card', 86], ['.lib-src-card', 80], ['.lib-ex-card', 66]]) {
+  for (const [sel, expected] of [['.scard.ws-card', 86]]) {
     const els = Array.from(document.querySelectorAll(sel)).filter(el => {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;

@@ -46,8 +46,7 @@
   try {
     var specs = [
       { side: "left",  minW: 196, maxW: 440 },
-      { side: "right", minW: 220, maxW: 480 },
-      { side: "lib",   minW: 210, maxW: 440 }
+      { side: "right", minW: 220, maxW: 480 }
     ];
     for (var i = 0; i < specs.length; i++) {
       var sp = specs[i];
@@ -64,9 +63,6 @@
       if (localStorage.getItem("autocrank_hide_left") === "1") root.setAttribute("data-boot-hide-left", "1");
       if (localStorage.getItem("autocrank_hide_right") === "1") root.setAttribute("data-boot-hide-right", "1");
     }
-    if (localStorage.getItem("autocrank_hide_lib") === "1") {
-      root.setAttribute("data-boot-hide-lib", "1");
-    }
   } catch (_) {
     if (vw > 0 && vw <= 1200) root.style.setProperty("--rail-right-w", "304px");
     if (isHalf) root.setAttribute("data-boot-hide-left", "1");
@@ -75,18 +71,5 @@
   // Pre-paint Workbench auto layout (< 1720px opens in Preview without flashing Split).
   if (root.getAttribute("data-editor-default") === "auto" && vw > 0 && vw < 1720) {
     root.setAttribute("data-boot-wb-mode", "preview");
-  }
-
-  // Pre-paint Library status filter bucket.
-  if (/^\/library(\/|$)/.test(location.pathname || "")) {
-    try {
-      var lf = sessionStorage.getItem("autocrank_lib_filter");
-      if (lf === "todo" || lf === "suspect" || lf === "clean") {
-        root.setAttribute("data-boot-lib-filter", lf);
-      }
-    } catch (_) {}
-    if (/[?&]msg=/.test(location.search || "")) {
-      root.setAttribute("data-boot-lib-msg", "1");
-    }
   }
 })();

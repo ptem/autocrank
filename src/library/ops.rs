@@ -4,8 +4,8 @@ use super::{
     collect_theorem_env_sets, excerpt_body_hash, excerpt_matches_source_tex,
     extract_matching_env_blocks, load_library, load_library_index_strict, mutate_library_index,
     resolve_local_pdf_blob, safe_join_strict_child, split_excerpt_body, split_excerpt_frontmatter,
-    strip_tex_comments, strip_tex_labels, validate_library_subpath, validate_library_tex_dir,
-    write_excerpt_verify_receipt,
+    strip_leading_opt_bracket, strip_tex_comments, strip_tex_labels, validate_library_subpath,
+    validate_library_tex_dir, write_excerpt_verify_receipt,
 };
 use crate::model::*;
 use crate::workspace::{
@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 pub struct TexEnvEntry {
     pub index: usize,
     pub env_name: String,
+    pub is_trusted: bool,
     pub label: Option<String>,
     pub preview: String,
     pub full_block: String,
@@ -60,12 +61,13 @@ pub fn list_source_tex_envs(root: &Path, source_id: &str) -> Result<Vec<TexEnvEn
     let mut tex_files = Vec::new();
     collect_tex_files(&tex_dir, 0, &mut tex_files);
     let (trusted_envs, conjecture_envs) = collect_theorem_env_sets(&tex_files);
-    let mut all_allowed: BTreeSet<String> = trusted_envs;
+    let mut all_allowed: BTreeSet<String> = trusted_envs.clone();
     all_allowed.extend(conjecture_envs);
 
     let mut out = Vec::new();
     for tex in &tex_files {
         for (env_name, full_block, inner) in extract_matching_env_blocks(tex, &all_allowed) {
+            let is_trusted = trusted_envs.contains(&env_name);
             let label = extract_first_tex_label(&full_block);
             let preview: String = canonicalize_whitespace(&strip_tex_labels(&inner))
                 .chars()
@@ -75,6 +77,7 @@ pub fn list_source_tex_envs(root: &Path, source_id: &str) -> Result<Vec<TexEnvEn
             out.push(TexEnvEntry {
                 index,
                 env_name,
+                is_trusted,
                 label,
                 preview,
                 full_block,
@@ -113,7 +116,9 @@ pub fn extract_tex_env_by_selector(
     )
 }
 
-/// Compare an excerpt's verbatim body against the closest unpacked `.tex` theorem environment.
+/// Compare an excerpt's verbatim body against the closest unpacked `.tex` theorem environment,
+/// aligned with `excerpt_matches_source_tex` (`trusted_envs` vs conjecture `full_block` framing)
+/// and suppressing zero-overlap candidates.
 pub fn closest_tex_env_diff(
     root: &Path,
     source_id: &str,
@@ -123,6 +128,14 @@ pub fn closest_tex_env_diff(
         Ok(v) if !v.is_empty() => v,
         _ => return None,
     };
+    closest_tex_env_diff_in(&envs, verbatim)
+}
+
+/// Compare an excerpt's verbatim body against an already-loaded slice of `TexEnvEntry`.
+pub fn closest_tex_env_diff_in(
+    envs: &[TexEnvEntry],
+    verbatim: &str,
+) -> Option<(TexEnvEntry, bool)> {
     let needle = canonicalize_whitespace(&strip_tex_labels(&strip_tex_comments(verbatim)));
     let needle_tokens: BTreeSet<&str> = needle.split_whitespace().collect();
     if needle_tokens.is_empty() {
@@ -132,21 +145,33 @@ pub fn closest_tex_env_diff(
     for env in envs {
         let full_c = canonicalize_whitespace(&strip_tex_labels(&env.full_block));
         let inner_c = canonicalize_whitespace(&strip_tex_labels(&env.inner));
-        if needle == full_c || needle == inner_c {
-            return Some((env, true));
+        if needle == full_c {
+            return Some((env.clone(), true));
+        }
+        if env.is_trusted {
+            let inner_no_opt =
+                canonicalize_whitespace(&strip_tex_labels(strip_leading_opt_bracket(&env.inner)));
+            if needle == inner_c || needle == inner_no_opt {
+                return Some((env.clone(), true));
+            }
         }
         let cand_tokens: BTreeSet<&str> = inner_c.split_whitespace().collect();
         let inter = needle_tokens.intersection(&cand_tokens).count();
+        if inter == 0 {
+            continue;
+        }
         let union = needle_tokens.union(&cand_tokens).count().max(1);
         let score = inter * 1000 / union;
         let better = best
             .as_ref()
             .is_none_or(|(bs, bi, _, _)| (score, inter) > (*bs, *bi));
         if better {
-            best = Some((score, inter, env, false));
+            best = Some((score, inter, env.clone(), false));
         }
     }
-    best.map(|(_, _, env, exact)| (env, exact))
+    best.and_then(|(score, inter, env, exact)| {
+        (exact || score >= 120 || inter >= 3).then_some((env, exact))
+    })
 }
 
 #[derive(Debug, Default)]
@@ -262,7 +287,7 @@ pub fn edit_excerpt(
     let body_changed = new_hash != old_hash;
     let mut auto_verified = false;
     if body_changed {
-        if excerpt_matches_source_tex(root, source_id, &new_verbatim) {
+        if !fm.suspect && excerpt_matches_source_tex(root, source_id, &new_verbatim) {
             fm.status = ExcerptStatus::Verified;
             auto_verified = true;
             write_excerpt_verify_receipt(

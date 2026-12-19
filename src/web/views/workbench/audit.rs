@@ -25,8 +25,12 @@ fn format_taint_entry_html(ctx: &ClaimPaneCtx<'_>, entry: &TaintEntry) -> String
         } else {
             String::new()
         };
-        let lib_t_q = ctx.lib_thread_query();
+        let is_static = ctx.mode.is_static_export();
+        let thread_opt = (!is_static).then_some(ctx.td.slug.as_str());
+        let from_card = format!("{}/{}", ctx.td.slug, ctx.cid_raw);
+        let from_opt = (!is_static).then_some(from_card.as_str());
         if entry.category == TaintCategory::Structural {
+            let lib_t_q = ctx.lib_thread_query();
             let href = if ctx.ws.library.index.sources.contains_key(sid.as_str()) {
                 format!("/library/{}{lib_t_q}", escape_html(sid))
             } else {
@@ -37,14 +41,19 @@ fn format_taint_entry_html(ctx: &ClaimPaneCtx<'_>, entry: &TaintEntry) -> String
                 r = escape_html(&ex_ref)
             )
         } else if entry.category == TaintCategory::SuspectSource {
+            let eff = ctx.ws.library.effective_excerpt_status(sid, ex);
+            let tab_opt = (!is_static && !eff.is_verified()).then_some("verify");
+            let href = crate::web::urls::library_excerpt_url_with_opts(
+                sid, ex, thread_opt, tab_opt, from_opt,
+            );
             format!(
-                r#"<strong>Suspect excerpt:</strong> <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
-                s = escape_html(sid),
-                e = escape_html(ex),
+                r#"<strong>Suspect excerpt:</strong> <a href="{href}">{r}</a>{via_tag}"#,
+                href = escape_html(&href),
                 r = escape_html(&ex_ref)
             )
         } else {
-            let kind_lbl = match ctx.ws.library.effective_excerpt_status(sid, ex) {
+            let eff = ctx.ws.library.effective_excerpt_status(sid, ex);
+            let kind_lbl = match eff {
                 crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
                     "Invalid excerpt receipt"
                 }
@@ -55,10 +64,13 @@ fn format_taint_entry_html(ctx: &ClaimPaneCtx<'_>, entry: &TaintEntry) -> String
                 | crate::library::EffectiveExcerptStatus::Missing
                 | crate::library::EffectiveExcerptStatus::Verified => "Draft excerpt",
             };
+            let tab_opt = (!is_static && !eff.is_verified()).then_some("verify");
+            let href = crate::web::urls::library_excerpt_url_with_opts(
+                sid, ex, thread_opt, tab_opt, from_opt,
+            );
             format!(
-                r#"{kind_lbl}: <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
-                s = escape_html(sid),
-                e = escape_html(ex),
+                r#"{kind_lbl}: <a href="{href}">{r}</a>{via_tag}"#,
+                href = escape_html(&href),
                 r = escape_html(&ex_ref)
             )
         }

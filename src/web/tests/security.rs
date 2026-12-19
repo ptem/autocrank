@@ -637,7 +637,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
     let ver_body = TestApp::body_text(r_ver).await;
     assert_eq!(ver_body.len(), 16);
     assert!(ver_body.bytes().all(|b| b.is_ascii_hexdigit()));
-    for asset_uri in ["/assets/babel.jpg", "/assets/auto-render.min.js"] {
+    for asset_uri in ["/assets/app.css", "/assets/auto-render.min.js"] {
         let r_asset = ro_app
             .clone()
             .oneshot(
@@ -1006,7 +1006,7 @@ async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers
         .collect();
     assert_eq!(
         post_specs.len(),
-        74,
+        79,
         "update sample_post_payload when adding or removing LocalEdit POST routes"
     );
 
@@ -1255,7 +1255,7 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
         crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
     )));
     assert!(core_js.contains(
-        "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\"]"
+        "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\", \"lib-tex-diff\"]"
     ));
     assert!(core_js.contains("form[data-save-form=\"1\"]"));
     assert!(
@@ -1277,9 +1277,10 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
     );
 
     let lib_ex = app.get_ok("/library/p1/e/theorem-1").await;
-    assert!(lib_ex.contains(
-        "action=\"/library/p1/e/theorem-1/save\" class=\"ws-editor-col\" data-save-form=\"1\""
-    ));
+    assert!(lib_ex.contains(r#"data-lib-root="1""#));
+    assert!(lib_ex.contains(r#"id="autocrank-library-data""#));
+    let lib_reader_js = app.get_ok("/assets/js/library-reader.js").await;
+    assert!(lib_reader_js.contains(r#"data-save-form="1""#));
 
     let ledger = app.get_ok("/t/t1/ledger").await;
     assert!(

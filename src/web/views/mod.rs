@@ -26,7 +26,10 @@ pub use graph::{
 };
 pub use job_stream::ActiveJobView;
 pub use ledger::render_ledger_page;
-pub use library::{render_library_page, render_library_partial};
+pub use library::{
+    LibraryExportCatalog, LibraryViewOpts, build_library_snapshot, build_source_detail,
+    render_library_page, render_library_page_with_catalog,
+};
 pub use manuscript::{ManuscriptViewOpts, render_manuscript_page};
 pub use notes::render_notes_workbench;
 pub use premise_peek::render_premise_peek_fragment;

@@ -181,6 +181,16 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/library/{source}/e/{excerpt}/save" | "/t/{thread}/c/{claim}/save" => {
             (form, format!("csrf={csrf}&expected_sha256=x&raw_text=x"))
         }
+        "/library/{source}/clear-flags" | "/library/{source}/hydrate" => (json, "{}".into()),
+        "/library/{source}/e/{excerpt}/edit" => (
+            json,
+            r#"{"expected_sha256":"x","verbatim":"x","notes":"","conventions":[]}"#.into(),
+        ),
+        "/library/{source}/e/{excerpt}/accept-tex" => (
+            json,
+            r#"{"expected_sha256":"x","selector":"theorem-1"}"#.into(),
+        ),
+        "/api/library/verify/commit" => (json, r#"{"items":[]}"#.into()),
         "/library/{source}/e/{excerpt}/suspect" => (form, format!("csrf={csrf}&suspect=1")),
         "/library/{source}/e/{excerpt}/erratum" => {
             (form, format!("csrf={csrf}&action=set&note=Sign+error"))

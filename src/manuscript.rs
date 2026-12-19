@@ -21,6 +21,7 @@ pub mod slots;
 pub mod sync;
 
 pub use bib::export_manuscript_bib;
+pub use citations::WorkspaceManuscriptCitations;
 pub use compile::{compile_manuscript_pdf, parse_compile_error_summary};
 #[cfg(test)]
 pub use compile::{derive_bibtex_command, summarize_compiler_failure};

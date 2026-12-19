@@ -1,0 +1,207 @@
+use crate::library::{
+    BatchVerifyError, BatchVerifyItem, SaveExcerptError, StructuredExcerptEdit,
+    accept_tex_match_for_excerpt, commit_verified_excerpts, edit_excerpt_structured,
+    excerpt_body_hash, load_library,
+};
+use crate::web::http::{json_error, verify_mutation};
+use crate::web::state::AppState;
+use crate::workspace::is_valid_slug;
+use axum::{
+    Json,
+    extract::{Path as AxPath, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+pub struct StructuredEditPayload {
+    pub expected_sha256: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub locator: Option<String>,
+    #[serde(default)]
+    pub pages: Option<String>,
+    #[serde(default)]
+    pub page_start: Option<u32>,
+    pub verbatim: String,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub context: Option<Vec<String>>,
+    #[serde(default)]
+    pub conventions: Option<Vec<String>>,
+    #[serde(default)]
+    pub verify: bool,
+}
+
+/// `POST /library/{source}/e/{excerpt}/edit`: structured Hash-Boundary Editor save.
+pub async fn library_edit_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+    Json(payload): Json<StructuredEditPayload>,
+) -> Response {
+    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
+        return json_error(code, msg);
+    }
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid source or excerpt slug");
+    }
+    let _ev_guard = state.evidence_lock.lock().await;
+    let root = state.root.clone();
+    let src_bg = source.clone();
+    let ex_bg = excerpt.clone();
+    let sha = payload.expected_sha256;
+    let want_verify = payload.verify;
+    let fields = StructuredExcerptEdit {
+        title: payload.title,
+        locator: payload.locator,
+        pages: payload.pages,
+        page_start: payload.page_start,
+        verbatim: payload.verbatim,
+        notes: payload.notes,
+        context: payload.context,
+        conventions: payload.conventions,
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let out = edit_excerpt_structured(&root, &src_bg, &ex_bg, &sha, &fields, want_verify)?;
+        let lib = load_library(&root);
+        let doc = lib.excerpts.get(&src_bg).and_then(|m| m.get(&ex_bg));
+        let new_raw_sha = doc
+            .map(|d| crate::merkle::sha256_bytes(d.raw_text.as_bytes()))
+            .unwrap_or_default();
+        let new_body_hash = doc
+            .map(|d| excerpt_body_hash(&d.verbatim_body))
+            .unwrap_or_default();
+        let eff_status = lib.effective_excerpt_status(&src_bg, &ex_bg).prompt_tag();
+        Ok::<_, SaveExcerptError>((out, new_raw_sha, new_body_hash, eff_status))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((out, raw_sha256, body_hash, effective_status))) => axum::Json(serde_json::json!({
+            "ok": true,
+            "source": source,
+            "excerpt": excerpt,
+            "verified": out.verified,
+            "auto_verified": out.auto_verified,
+            "raw_sha256": raw_sha256,
+            "body_hash": body_hash,
+            "effective_status": effective_status,
+        }))
+        .into_response(),
+        Ok(Err(SaveExcerptError::BadInput(m))) => json_error(StatusCode::BAD_REQUEST, m),
+        Ok(Err(SaveExcerptError::NotFound(m))) => json_error(StatusCode::NOT_FOUND, m),
+        Ok(Err(SaveExcerptError::Conflict(m))) => json_error(StatusCode::CONFLICT, m),
+        Ok(Err(SaveExcerptError::Internal(e))) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AcceptTexPayload {
+    pub expected_sha256: String,
+    pub selector: String,
+}
+
+/// `POST /library/{source}/e/{excerpt}/accept-tex`: replace `verbatim_body` from an explicit
+/// unpacked `.tex` theorem environment (`env.full_block`) and mint an `OpenedTexExact` receipt.
+pub async fn library_accept_tex_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+    Json(payload): Json<AcceptTexPayload>,
+) -> Response {
+    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
+        return json_error(code, msg);
+    }
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid source or excerpt slug");
+    }
+    let _ev_guard = state.evidence_lock.lock().await;
+    let root = state.root.clone();
+    let src_bg = source.clone();
+    let ex_bg = excerpt.clone();
+    let sha = payload.expected_sha256;
+    let sel = payload.selector;
+    let res = tokio::task::spawn_blocking(move || {
+        accept_tex_match_for_excerpt(&root, &src_bg, &ex_bg, &sha, &sel)
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) => axum::Json(serde_json::json!({
+            "ok": true,
+            "source": source,
+            "excerpt": excerpt,
+            "verified": out.verified,
+            "auto_verified": out.auto_verified,
+        }))
+        .into_response(),
+        Ok(Err(SaveExcerptError::BadInput(m))) => json_error(StatusCode::BAD_REQUEST, m),
+        Ok(Err(SaveExcerptError::NotFound(m))) => json_error(StatusCode::NOT_FOUND, m),
+        Ok(Err(SaveExcerptError::Conflict(m))) => json_error(StatusCode::CONFLICT, m),
+        Ok(Err(SaveExcerptError::Internal(e))) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BatchCommitPayload {
+    pub items: Vec<BatchVerifyItem>,
+}
+
+/// `POST /api/library/verify/commit`: atomic all-or-nothing batch verification commit from
+/// Verify Pre-Commit Review modal under `state.evidence_lock`.
+pub async fn library_verify_commit_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<BatchCommitPayload>,
+) -> Response {
+    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
+        return json_error(code, msg);
+    }
+    let _ev_guard = state.evidence_lock.lock().await;
+    let root = state.root.clone();
+    let items = payload.items;
+    let res = tokio::task::spawn_blocking(move || commit_verified_excerpts(&root, &items)).await;
+    match res {
+        Ok(Ok(out)) => axum::Json(serde_json::json!({
+            "ok": true,
+            "verified": out.verified,
+            "reverted": out.reverted,
+            "restamped_cards": out.restamped_cards,
+        }))
+        .into_response(),
+        Ok(Err(BatchVerifyError::BadInput(m))) => json_error(StatusCode::BAD_REQUEST, m),
+        Ok(Err(BatchVerifyError::NotFound(m))) => json_error(StatusCode::NOT_FOUND, m),
+        Ok(Err(BatchVerifyError::Conflict { message, drifted })) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "error": message,
+                "drifted": drifted,
+            })),
+        )
+            .into_response(),
+        Ok(Err(BatchVerifyError::Internal(e))) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
+    }
+}

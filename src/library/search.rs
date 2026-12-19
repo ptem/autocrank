@@ -127,6 +127,92 @@ impl SearchReport {
     }
 }
 
+/// Normalize Unicode Greek letters, sub/superscripts, common math operators, and TeX braces/
+/// backslashes into compact lowercase ASCII so `λ₁` and `\lambda_1` match each other.
+pub fn normalize_math_search(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        let mapped: Option<&str> = match ch {
+            'α' | 'Α' => Some("alpha"),
+            'β' | 'Β' => Some("beta"),
+            'γ' | 'Γ' => Some("gamma"),
+            'δ' | 'Δ' => Some("delta"),
+            'ε' | 'ϵ' | 'Ε' => Some("epsilon"),
+            'ζ' | 'Ζ' => Some("zeta"),
+            'η' | 'Η' => Some("eta"),
+            'θ' | 'ϑ' | 'Θ' => Some("theta"),
+            'ι' | 'Ι' => Some("iota"),
+            'κ' | 'Κ' => Some("kappa"),
+            'λ' | 'Λ' => Some("lambda"),
+            'μ' | 'Μ' => Some("mu"),
+            'ν' | 'Ν' => Some("nu"),
+            'ξ' | 'Ξ' => Some("xi"),
+            'π' | 'Π' => Some("pi"),
+            'ρ' | 'ϱ' | 'Ρ' => Some("rho"),
+            'σ' | 'ς' | 'Σ' => Some("sigma"),
+            'τ' | 'Τ' => Some("tau"),
+            'υ' | 'Υ' => Some("upsilon"),
+            'φ' | 'ϕ' | 'Φ' => Some("phi"),
+            'χ' | 'Χ' => Some("chi"),
+            'ψ' | 'Ψ' => Some("psi"),
+            'ω' | 'Ω' => Some("omega"),
+            '₀' | '⁰' => Some("0"),
+            '₁' | '¹' => Some("1"),
+            '₂' | '²' => Some("2"),
+            '₃' | '³' => Some("3"),
+            '₄' | '⁴' => Some("4"),
+            '₅' | '⁵' => Some("5"),
+            '₆' | '⁶' => Some("6"),
+            '₇' | '⁷' => Some("7"),
+            '₈' | '⁸' => Some("8"),
+            '₉' | '⁹' => Some("9"),
+            '≤' => Some("le"),
+            '≥' => Some("ge"),
+            '≠' => Some("ne"),
+            '∈' => Some("in"),
+            '∉' => Some("notin"),
+            '⊂' | '⊆' => Some("subset"),
+            '→' | '⟶' => Some("to"),
+            '↦' => Some("mapsto"),
+            '⊗' => Some("otimes"),
+            '⊕' => Some("oplus"),
+            '∞' => Some("infty"),
+            '∀' => Some("forall"),
+            '∃' => Some("exists"),
+            '∂' => Some("partial"),
+            '∇' => Some("nabla"),
+            '×' => Some("times"),
+            '·' => Some("cdot"),
+            'ℝ' => Some("r"),
+            'ℂ' => Some("c"),
+            'ℤ' => Some("z"),
+            'ℚ' => Some("q"),
+            'ℕ' => Some("n"),
+            '𝔽' => Some("f"),
+            _ => None,
+        };
+        if let Some(tok) = mapped {
+            out.push_str(tok);
+            prev_space = false;
+            continue;
+        }
+        if matches!(ch, '\\' | '{' | '}' | '_' | '^' | '$') {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -142,16 +228,30 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     }
 }
 
-fn matches_query_terms(haystack: &str, phrase_lower: &str, terms: &[String]) -> bool {
-    if contains_ignore_case(haystack, phrase_lower) {
+fn matches_query_terms(haystack: &str, st: &SearchState<'_>) -> bool {
+    if contains_ignore_case(haystack, &st.phrase) {
         return true;
     }
-    terms.len() > 1 && terms.iter().all(|t| contains_ignore_case(haystack, t))
+    if st.terms.len() > 1 && st.terms.iter().all(|t| contains_ignore_case(haystack, t)) {
+        return true;
+    }
+    if !st.norm_phrase.is_empty() {
+        let hay_norm = normalize_math_search(haystack);
+        if hay_norm.contains(&st.norm_phrase) {
+            return true;
+        }
+        if st.norm_terms.len() > 1 && st.norm_terms.iter().all(|t| hay_norm.contains(t.as_str())) {
+            return true;
+        }
+    }
+    false
 }
 
 struct SearchState<'a> {
     phrase: String,
     terms: Vec<String>,
+    norm_phrase: String,
+    norm_terms: Vec<String>,
     opts: &'a SearchOptions,
     seen_matches: usize,
     report: SearchReport,
@@ -221,6 +321,7 @@ pub fn search_library_detailed(
     search_library_in_data(root, &lib, query, source_filter, max_hits)
 }
 
+#[cfg(test)]
 pub fn search_library_in_data(
     root: &Path,
     lib: &LibraryData,
@@ -254,10 +355,18 @@ pub fn search_library_in_data_with_options(
         return SearchReport::default();
     }
     let terms: Vec<String> = phrase.split_whitespace().map(str::to_string).collect();
+    let norm_phrase = normalize_math_search(&phrase);
+    let norm_terms: Vec<String> = norm_phrase
+        .split_whitespace()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
     let lib_dir = root.join("library");
     let mut st = SearchState {
         phrase,
         terms,
+        norm_phrase,
+        norm_terms,
         opts,
         seen_matches: 0,
         report: SearchReport::default(),
@@ -278,7 +387,7 @@ pub fn search_library_in_data_with_options(
                 src.identifier.as_deref().unwrap_or(""),
                 src.ref_note
             );
-            if matches_query_terms(&combined, &st.phrase, &st.terms) {
+            if matches_query_terms(&combined, &st) {
                 let snip: String = src.citation.trim().chars().take(180).collect();
                 st.record(src_id, || SearchHit {
                     tier: "meta",
@@ -305,10 +414,10 @@ pub fn search_library_in_data_with_options(
                     doc.frontmatter.locator.as_deref().unwrap_or(""),
                     doc.frontmatter.pages.as_deref().unwrap_or("")
                 );
-                let meta_match = matches_query_terms(&header_hay, &st.phrase, &st.terms);
+                let meta_match = matches_query_terms(&header_hay, &st);
                 let mut matched = false;
                 for (ln, line) in doc.body.lines().enumerate() {
-                    if matches_query_terms(line, &st.phrase, &st.terms) {
+                    if matches_query_terms(line, &st) {
                         st.record(src_id, || SearchHit {
                             tier: "excerpt",
                             source_id: src_id.clone(),
@@ -456,7 +565,7 @@ fn search_anchored_text(content: &str, tier: &'static str, src_id: &str, st: &mu
                 }
             }
         }
-        if matches_query_terms(line, &st.phrase, &st.terms) {
+        if matches_query_terms(line, st) {
             let loc = if cur_loc == "start" {
                 format!("L{}", idx + 1)
             } else {
@@ -506,7 +615,7 @@ fn search_tex_dir(dir: &Path, src_id: &str, depth: usize, st: &mut SearchState<'
                 .to_string();
             if let Ok(txt) = fs::read_to_string(&p) {
                 for (idx, line) in txt.lines().enumerate() {
-                    if matches_query_terms(line, &st.phrase, &st.terms) {
+                    if matches_query_terms(line, st) {
                         st.record(src_id, || SearchHit {
                             tier: "tex",
                             source_id: src_id.to_string(),
@@ -533,6 +642,12 @@ pub(super) fn search_tex_dir_for_test(
         max_hits,
         ..SearchOptions::default()
     };
+    let norm_phrase = normalize_math_search(q_low);
+    let norm_terms = norm_phrase
+        .split_whitespace()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
     let mut st = SearchState {
         phrase: q_low.to_lowercase(),
         terms: q_low
@@ -540,6 +655,8 @@ pub(super) fn search_tex_dir_for_test(
             .split_whitespace()
             .map(str::to_string)
             .collect(),
+        norm_phrase,
+        norm_terms,
         opts: &opts,
         seen_matches: 0,
         report: SearchReport::default(),

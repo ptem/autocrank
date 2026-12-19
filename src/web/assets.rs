@@ -24,7 +24,6 @@ pub const SPINNER_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-spin
 pub const SPINNER_COMPACT_SVG: &[u8] =
     include_bytes!("../../assets/brand/autocrank-spinner-compact.svg");
 pub const SWARM_ICON_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-swarm-icon.svg");
-pub const BABEL_JPG: &[u8] = include_bytes!("../../assets/brand/babel.jpg");
 pub const HTMX_JS: &[u8] = include_bytes!("../../assets/vendor/htmx.min.js");
 pub const KATEX_JS: &[u8] = include_bytes!("../../assets/vendor/katex.min.js");
 pub const KATEX_CSS: &[u8] = include_bytes!("../../assets/vendor/katex.min.css");
@@ -79,6 +78,26 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
         include_str!("../../assets/js/board-swarm.js"),
     ),
     ("ledger.js", include_str!("../../assets/js/ledger.js")),
+    (
+        "library-state.js",
+        include_str!("../../assets/js/library-state.js"),
+    ),
+    (
+        "library-sources.js",
+        include_str!("../../assets/js/library-sources.js"),
+    ),
+    (
+        "library-reader.js",
+        include_str!("../../assets/js/library-reader.js"),
+    ),
+    (
+        "library-verify.js",
+        include_str!("../../assets/js/library-verify.js"),
+    ),
+    (
+        "library-modals.js",
+        include_str!("../../assets/js/library-modals.js"),
+    ),
     ("library.js", include_str!("../../assets/js/library.js")),
     (
         "manuscript-dnd.js",
@@ -412,15 +431,6 @@ pub(super) async fn serve_swarm_icon_svg() -> impl IntoResponse {
             (header::CACHE_CONTROL, VENDOR_CACHE),
         ],
         SWARM_ICON_SVG,
-    )
-}
-pub(super) async fn serve_babel_jpg() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "image/jpeg"),
-            (header::CACHE_CONTROL, VENDOR_CACHE),
-        ],
-        BABEL_JPG,
     )
 }
 pub(super) async fn serve_htmx() -> impl IntoResponse {

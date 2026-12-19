@@ -57,14 +57,9 @@ window.autocrankSyncLibraryThread = function () {
   document.querySelectorAll("input.js-active-thread").forEach(function (inp) {
     inp.value = target;
   });
-  document.querySelectorAll("textarea[hx-post]").forEach(function (ta) {
-    var hp = ta.getAttribute("hx-post") || "";
-    var nextHp = "/t/" + enc + "/api/preview-excerpt";
-    if (/^\/t\/[^\/]+\/api\/preview-excerpt$/.test(hp) && hp !== nextHp) {
-      ta.setAttribute("hx-post", nextHp);
-      if (window.htmx && typeof window.htmx.process === "function") window.htmx.process(ta);
-    }
-  });
+  if (typeof window.autocrankOnLibraryThreadChange === "function") {
+    window.autocrankOnLibraryThreadChange(target);
+  }
 };
 
 window.autocrankSyncBoardScope = function () {
@@ -289,7 +284,6 @@ document.addEventListener("DOMContentLoaded", function () {
 (function () {
   var navSeq = 0;
   var navCtrl = null;
-  var pdfSwapSeq = 0;
 
   function isStaticOrFile() {
     return !document.body
@@ -321,139 +315,12 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
-  function matchLibraryRoute(url) {
-    if (!document.getElementById("lib-pane")) return false;
-    var p = url.pathname;
-    if (p === "/library") return true;
-    if (p.indexOf("/library/pdf/") === 0) {
-      return false;
-    }
-    return /^\/library\/[^/]+(?:\/e\/[^/]+)?$/.test(p);
-  }
-
-  function syncLibraryPdf(data, preserveScroll) {
-    var bar = document.getElementById("lib-pdf-bar");
-    var barTitle = document.getElementById("lib-pdf-title");
-    var openLink = document.getElementById("lib-pdf-open");
-    var stage = document.getElementById("lib-pdf-stage");
-    var trPane = document.getElementById("lib-transcript-pane");
-    var emptyBox = document.getElementById("lib-pdf-empty");
-    if (!stage) return;
-
-    var nextUrl = data.pdf_iframe_url || "";
-    if (!nextUrl) {
-      if (bar) bar.hidden = true;
-      stage.hidden = true;
-      if (trPane) {
-        trPane.innerHTML = "";
-        trPane.hidden = true;
-      }
-      if (typeof window.autocrankSyncLibRightMode === "function") {
-        window.autocrankSyncLibRightMode(false, false);
-      }
-      if (data.mode !== "other") {
-        ++pdfSwapSeq;
-        stage.__pdfRevealGen = (stage.__pdfRevealGen || 0) + 1;
-        stage.removeAttribute("data-pdf-ready");
-        stage.innerHTML = "";
-        stage.setAttribute("data-pdf-source", "");
-        stage.setAttribute("data-pdf-page", "");
-        stage.setAttribute("data-pdf-url", "");
-      }
-      if (emptyBox) {
-        emptyBox.innerHTML = data.pdf_empty_html || "";
-        emptyBox.hidden = false;
-      }
-      return;
-    }
-
-    var curSource = stage.getAttribute("data-pdf-source") || "";
-    var curUrl = stage.getAttribute("data-pdf-url") || "";
-    var nextSource = data.pdf_source || "";
-    var sameSource = curSource && curSource === nextSource;
-    var prevTrScroll = (preserveScroll && sameSource && trPane) ? trPane.scrollTop : 0;
-
-    if (emptyBox) emptyBox.hidden = true;
-    stage.hidden = false;
-    if (bar) bar.hidden = false;
-    if (barTitle) barTitle.textContent = data.pdf_bar_title || "Original PDF";
-    if (openLink) {
-      openLink.href = data.pdf_tab_url || "#";
-      openLink.hidden = !data.pdf_tab_url;
-    }
-    var hasTr = !!(data.transcript_html && String(data.transcript_html).trim());
-    if (trPane) {
-      trPane.innerHTML = hasTr ? data.transcript_html : "";
-      if (preserveScroll && sameSource) trPane.scrollTop = prevTrScroll;
-    }
-    if (typeof window.autocrankSyncLibRightMode === "function") {
-      window.autocrankSyncLibRightMode(hasTr, !!(preserveScroll || sameSource));
-    }
-
-    var nextPage = data.pdf_page != null ? String(data.pdf_page) : "";
-    var curFrame = stage.querySelector("iframe.pdf-frame.is-active");
-
-    if (curFrame && (curUrl === nextUrl || (curSource === nextSource && nextPage === ""))) {
-      return;
-    }
-
-    stage.querySelectorAll("iframe.pdf-frame.is-incoming").forEach(function (f) {
-      f.remove();
-    });
-    stage.setAttribute("data-pdf-source", nextSource);
-    stage.setAttribute("data-pdf-page", nextPage);
-    stage.setAttribute("data-pdf-url", nextUrl);
-
-    var nextFrame = document.createElement("iframe");
-    nextFrame.className = curFrame ? "pdf-frame is-incoming" : "pdf-frame is-active";
-    nextFrame.title = "Source PDF";
-    nextFrame.src = nextUrl;
-
-    if (!curFrame) {
-      var initToken = ++pdfSwapSeq;
-      stage.__pdfRevealGen = (stage.__pdfRevealGen || 0) + 1;
-      stage.setAttribute("data-pdf-ready", "0");
-      var initDone = false;
-      function revealInitial() {
-        if (initDone) return;
-        initDone = true;
-        if (initToken !== pdfSwapSeq) return;
-        stage.setAttribute("data-pdf-ready", "1");
-      }
-      nextFrame.addEventListener("load", function () {
-        setTimeout(revealInitial, 70);
-      }, { once: true });
-      setTimeout(revealInitial, 1200);
-      stage.innerHTML = "";
-      stage.appendChild(nextFrame);
-      return;
-    }
-
-    var token = ++pdfSwapSeq;
-    var done = false;
-    function promote() {
-      if (done) return;
-      done = true;
-      if (token !== pdfSwapSeq) {
-        nextFrame.remove();
-        return;
-      }
-      stage.__pdfRevealGen = (stage.__pdfRevealGen || 0) + 1;
-      nextFrame.classList.remove("is-incoming");
-      nextFrame.classList.add("is-active");
-      stage.setAttribute("data-pdf-ready", "1");
-      setTimeout(function () {
-        if (token !== pdfSwapSeq) return;
-        stage.querySelectorAll("iframe.pdf-frame").forEach(function (f) {
-          if (f !== nextFrame) f.remove();
-        });
-      }, 120);
-    }
-    nextFrame.addEventListener("load", function () {
-      setTimeout(promote, 70);
-    });
-    setTimeout(promote, 2500);
-    stage.appendChild(nextFrame);
+  function isMountedLibraryUrl(url) {
+    return !!(
+      document.querySelector('[data-lib-root="1"]')
+      && /^\/library(\/|$)/.test(url.pathname)
+      && url.pathname.indexOf("/library/pdf/") !== 0
+    );
   }
 
   function applyWorkbenchPartial(data, targetUrl, opts) {
@@ -550,89 +417,17 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
-  function applyLibraryPartial(data, targetUrl, opts) {
-    var pane = document.getElementById("lib-pane");
-    var headSlot = document.getElementById("lib-head-slot");
-    var leftSlot = document.getElementById("lib-left-slot");
-    if (!pane || !headSlot || !leftSlot) {
-      if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
-      location.assign(targetUrl);
-      return;
-    }
-    var preserveScroll = !!(opts && opts.preserveScroll);
-    var prevExPrev = preserveScroll ? document.getElementById("ex-preview") : null;
-    var prevExScroll = prevExPrev ? prevExPrev.scrollTop : 0;
-    var prevLeftScroll = preserveScroll ? leftSlot.scrollTop : 0;
-    var emptyBox = document.getElementById("lib-pdf-empty");
-    var prevEmptyScroll = (preserveScroll && emptyBox) ? emptyBox.scrollTop : 0;
-
-    pane.setAttribute("data-lib-mode", data.mode || "other");
-    headSlot.innerHTML = data.head_html || "";
-    leftSlot.innerHTML = data.left_html || "";
-    window.AUTOCRANK_DIRTY = false;
-    var libSyncBanner = document.getElementById("sync-banner");
-    if (libSyncBanner) libSyncBanner.classList.remove("visible");
-    if (data.title) document.title = data.title;
-    if (typeof data.tree_html === "string" && typeof window.autocrankRefreshLibTree === "function") {
-      window.autocrankRefreshLibTree(
-        data.tree_html,
-        data.source_count,
-        data.excerpt_count,
-        data.active_source || null,
-        data.active_excerpt || null,
-        { preserveScroll: preserveScroll }
-      );
-    } else if (typeof window.autocrankSetLibActive === "function") {
-      window.autocrankSetLibActive(data.active_source || null, data.active_excerpt || null, { preserveScroll: preserveScroll });
-    }
-    if (typeof window.autocrankSyncLibraryThread === "function") {
-      window.autocrankSyncLibraryThread();
-    }
-    if (window.htmx && typeof window.htmx.process === "function") {
-      window.htmx.process(headSlot);
-      window.htmx.process(leftSlot);
-    }
-    renderAutocrankMath(headSlot);
-    renderAutocrankMath(leftSlot);
-    syncLibraryPdf(data, preserveScroll);
-    if (emptyBox && !emptyBox.hidden) {
-      renderAutocrankMath(emptyBox);
-      emptyBox.scrollTop = preserveScroll ? prevEmptyScroll : 0;
-    }
-
-    var nextExPrev = document.getElementById("ex-preview");
-    if (nextExPrev) nextExPrev.scrollTop = preserveScroll ? prevExScroll : 0;
-    leftSlot.scrollTop = preserveScroll ? prevLeftScroll : 0;
-
-    if (opts && opts.push) {
-      history.pushState({ autocrankSoft: "lib" }, "", targetUrl);
-    }
-    lastPathSearch = location.pathname + location.search;
-    lastHref = location.href;
-    if (typeof window.autocrankEnsureLiveSync === "function") {
-      window.autocrankEnsureLiveSync();
-    }
-  }
-
   var lastPathSearch = location.pathname + location.search;
   var lastHref = location.href;
+  window.autocrankSyncNavUrl = function () {
+    lastPathSearch = location.pathname + location.search;
+    lastHref = location.href;
+  };
   window.addEventListener("hashchange", function () {
     lastHref = location.href;
   });
 
   function softNavigate(kind, urlObj, opts) {
-    if (kind === "lib" && !urlObj.searchParams.has("t")) {
-      var libT = "";
-      try { libT = new URLSearchParams(location.search).get("t") || ""; } catch (_) {}
-      if (!libT) {
-        try { libT = sessionStorage.getItem("autocrank_last_thread") || ""; } catch (_) {}
-      }
-      if (!libT) {
-        var tSel = document.querySelector('header.topbar select[aria-label="Select thread"]');
-        if (tSel && tSel.value) libT = tSel.value;
-      }
-      if (libT) urlObj.searchParams.set("t", libT);
-    }
     var targetUrl = urlObj.pathname + urlObj.search + (urlObj.hash || "");
     var seq = ++navSeq;
     if (navCtrl) {
@@ -692,7 +487,6 @@ document.addEventListener("DOMContentLoaded", function () {
           hash: urlObj.hash || ""
         };
         if (kind === "wb") applyWorkbenchPartial(data, targetUrl, merged);
-        else applyLibraryPartial(data, targetUrl, merged);
       })
       .catch(function (err) {
         endBusy();
@@ -704,20 +498,6 @@ document.addEventListener("DOMContentLoaded", function () {
         }
       });
   }
-
-  window.autocrankSoftRefreshLibrary = function () {
-    if (isStaticOrFile() || !document.getElementById("lib-pane")) return false;
-    try {
-      var u = new URL(location.href);
-      if (!matchLibraryRoute(u)) return false;
-      u.searchParams.delete("msg");
-      u.searchParams.delete("err");
-      softNavigate("lib", u, { push: false, preserveScroll: true });
-      return true;
-    } catch (_) {
-      return false;
-    }
-  };
 
   // Listen on window in the bubble phase so document-level feature handlers
   // (card-modal.js, premise-peek.js, etc.) run first and set defaultPrevented.
@@ -751,13 +531,11 @@ document.addEventListener("DOMContentLoaded", function () {
 
     var allowSoft = !isStaticOrFile() && !a.hasAttribute("data-no-soft-nav");
     var kind = null;
-    if (allowSoft) {
-      if (matchWorkbenchCard(url)) kind = "wb";
-      else if (matchLibraryRoute(url)) kind = "lib";
-    }
+    if (allowSoft && matchWorkbenchCard(url)) kind = "wb";
     if (!kind) {
       if (
         !isStaticOrFile()
+        && !isMountedLibraryUrl(url)
         && /^\/library(\/|$)/.test(url.pathname)
         && url.pathname.indexOf("/library/pdf/") !== 0
         && !url.searchParams.has("t")
@@ -812,8 +590,8 @@ document.addEventListener("DOMContentLoaded", function () {
     lastHref = location.href;
     if (matchWorkbenchCard(url)) {
       softNavigate("wb", url, { push: false, preserveScroll: false });
-    } else if (matchLibraryRoute(url)) {
-      softNavigate("lib", url, { push: false, preserveScroll: false });
+    } else if (isMountedLibraryUrl(url)) {
+      return;
     } else {
       if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
       location.reload();

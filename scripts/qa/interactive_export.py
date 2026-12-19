@@ -14,6 +14,7 @@ from qa.cdp import (
     wait_raf_settled,
     wait_until,
 )
+from qa.interactive_library import check_library_static_export
 
 
 def _check_errors(
@@ -249,6 +250,8 @@ def run_export_and_a11y_suites(
             print(f"[FAIL] static-export-manuscript           -> {ms_export_res!r}")
         elif not suite8c_errs:
             print(f"[PASS] static-export-manuscript           -> {ms_export_res['slabs']} cards + Full Stream + Split PDF over file://, 0 root-absolute links")
+
+        check_library_static_export(cdp, export_dir, failures)
 
     # 9. Narrow 760x900 responsive stacking, right-rail clamp, and keyboard :focus-visible outline
     navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")

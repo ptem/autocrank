@@ -1,5 +1,40 @@
 use super::*;
 
+fn extract_library_boot_json(html: &str) -> serde_json::Value {
+    let marker = r#"<script type="application/json" id="autocrank-library-data">"#;
+    let start = html
+        .find(marker)
+        .expect("missing #autocrank-library-data script island")
+        + marker.len();
+    let end = html[start..]
+        .find("</script>")
+        .expect("unterminated #autocrank-library-data script island")
+        + start;
+    serde_json::from_str(&html[start..end]).expect("invalid JSON in #autocrank-library-data")
+}
+
+fn find_boot_source<'a>(boot: &'a serde_json::Value, sid: &str) -> &'a serde_json::Value {
+    boot["snapshot"]["sources"]
+        .as_array()
+        .expect("boot snapshot.sources must be array")
+        .iter()
+        .find(|s| s["id"].as_str() == Some(sid))
+        .unwrap_or_else(|| panic!("source `{sid}` missing from boot snapshot"))
+}
+
+fn find_boot_excerpt<'a>(
+    boot: &'a serde_json::Value,
+    sid: &str,
+    slug: &str,
+) -> &'a serde_json::Value {
+    find_boot_source(boot, sid)["excerpts"]
+        .as_array()
+        .expect("source excerpts must be array")
+        .iter()
+        .find(|e| e["slug"].as_str() == Some(slug))
+        .unwrap_or_else(|| panic!("excerpt `{sid}#{slug}` missing from boot snapshot"))
+}
+
 #[tokio::test]
 async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_work() {
     let dir = tempdir().unwrap();
@@ -73,12 +108,20 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
     )
     .unwrap();
 
-    // 2. Library excerpt page shows Used by reverse link, Flag as suspect, and Verify excerpt against PDF
+    // 2. Library excerpt page shows Used by reverse link, Flag as suspect dialog, and boot JSON for Reader + PDF dock
     let ex_html = app.get_ok(&format!("/library/{sid}/e/{ex_slug}")).await;
     assert!(ex_html.contains("Used by (1)"));
     assert!(ex_html.contains("t1/main-claim"));
     assert!(ex_html.contains("Flag as suspect"));
-    assert!(ex_html.contains("Verify excerpt against PDF"));
+    let boot = extract_library_boot_json(&ex_html);
+    assert_eq!(boot["initial_tab"], "reader");
+    assert_eq!(boot["selected_source"], sid);
+    assert_eq!(boot["selected_excerpt"], ex_slug);
+    assert_eq!(find_boot_source(&boot, &sid)["has_pdf"], true);
+    assert_eq!(
+        find_boot_excerpt(&boot, &sid, &ex_slug)["effective_status"],
+        "draft"
+    );
 
     // 3. Board renders Shift-peekable Sources and Sign-off button & modal
     let board_html = app.get_ok("/t/t1/graph").await;
@@ -199,6 +242,18 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
     assert!(smodal_html.contains("Suspect source"));
     assert!(smodal_html.contains("Clear suspect"));
     assert!(smodal_html.contains(&format!("/library/{sid}/e/{ex_slug}/suspect")));
+    assert!(
+        !smodal_html.contains("Mark verified"),
+        "suspect excerpts must not offer Mark verified in sign-off modal"
+    );
+    let r_susp_verify = app
+        .post_form_json(&format!("/library/{sid}/e/{ex_slug}/verify"), "csrf=tok")
+        .await;
+    assert_eq!(
+        r_susp_verify.status(),
+        StatusCode::BAD_REQUEST,
+        "signing a suspect excerpt must be rejected"
+    );
 
     let r_unsus = app
         .post_form_json(
@@ -468,7 +523,7 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     assert!(wb_json["center_html"].as_str().unwrap().contains("Lemma B"));
     assert!(wb_json["right_html"].as_str().unwrap().contains("lem-a"));
 
-    // 4. Library partial header returns typed JSON with PDF metadata & mode
+    // 4. Library partial header returns LibraryWorkspaceSnapshot JSON with PDF & page metadata
     let r_lib_part = app
         .clone()
         .oneshot(
@@ -489,38 +544,30 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     let lib_json: serde_json::Value =
         serde_json::from_slice(&r_lib_part.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(lib_json["mode"], "excerpt");
-    assert_eq!(lib_json["active_source"], "paper");
-    assert_eq!(lib_json["active_excerpt"], "thm-1");
-    assert_eq!(lib_json["pdf_source"], "paper");
-    assert_eq!(lib_json["pdf_page"], 4);
-    assert_eq!(
-        lib_json["pdf_iframe_url"],
-        "/library/pdf/paper#page=4&navpanes=0&pagemode=none"
+    assert_eq!(lib_json["active_thread"], "t1");
+    assert!(
+        !lib_json["version_etag"].as_str().unwrap().is_empty(),
+        "snapshot must carry non-empty version_etag"
     );
+    let paper = &lib_json["sources"][0];
+    assert_eq!(paper["id"], "paper");
+    assert_eq!(paper["has_pdf"], true);
+    let thm1 = paper["excerpts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["slug"] == "thm-1")
+        .unwrap();
+    assert_eq!(thm1["page_start"], 4);
 
     // Excerpt with only `pages = "49-50"` (no explicit `page_start`) falls back to page 49.
-    let r_lib_part2 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/library/paper/e/thm-2")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("x-autocrank-partial", "1")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let thm2 = paper["excerpts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["slug"] == "thm-2")
         .unwrap();
-    assert_eq!(r_lib_part2.status(), StatusCode::OK);
-    let lib_json2: serde_json::Value =
-        serde_json::from_slice(&r_lib_part2.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
-    assert_eq!(lib_json2["pdf_page"], 49);
-    assert_eq!(
-        lib_json2["pdf_iframe_url"],
-        "/library/pdf/paper#page=49&navpanes=0&pagemode=none"
-    );
+    assert_eq!(thm2["page_start"], 49);
 
     let r_src_part = app
         .oneshot(
@@ -537,9 +584,8 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     let src_json: serde_json::Value =
         serde_json::from_slice(&r_src_part.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert_eq!(src_json["mode"], "source");
-    assert_eq!(src_json["pdf_source"], "paper");
-    assert!(src_json["pdf_page"].is_null());
+    assert_eq!(src_json["sources"][0]["id"], "paper");
+    assert_eq!(src_json["sources"][0]["has_pdf"], true);
 }
 #[tokio::test]
 async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
@@ -650,15 +696,20 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     assert!(!prev_html.contains("status ="));
     assert!(!prev_html.contains(r#"<div class="prose">"#));
 
-    // 3. Library page shows Save & Verify + Audit as claim on draft-theorem, hides Audit as claim on empty-stub.
+    // 3. Library boot JSON classifies draft-theorem as non-stub draft and empty-stub as stub.
     let lib_draft_html = app.get_ok("/library/paper/e/draft-theorem").await;
-    assert!(lib_draft_html.contains("Save &amp; Verify"));
-    assert!(lib_draft_html.contains("Audit as claim"));
-    assert!(lib_draft_html.contains(r#"hx-post="/t/t1/api/preview-excerpt""#));
-    assert!(lib_draft_html.contains(r#"id="ex-audit-form""#));
+    let draft_boot = extract_library_boot_json(&lib_draft_html);
+    let draft_ex = find_boot_excerpt(&draft_boot, "paper", "draft-theorem");
+    assert_eq!(draft_ex["is_stub"], false);
+    assert_eq!(draft_ex["effective_status"], "draft");
+    assert!(draft_ex["audited_by"].as_array().unwrap().is_empty());
 
     let lib_stub_html = app.get_ok("/library/paper/e/empty-stub").await;
-    assert!(!lib_stub_html.contains("Audit as claim"));
+    let stub_boot = extract_library_boot_json(&lib_stub_html);
+    assert_eq!(
+        find_boot_excerpt(&stub_boot, "paper", "empty-stub")["is_stub"],
+        true
+    );
 
     // 4. Save & Verify updates frontmatter status = "verified", writes receipt, and redirects cleanly.
     let ex_path = root.join("library/excerpts/paper/draft-theorem.md");
@@ -822,11 +873,17 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
         "unexpected duplicate audit redirect: {loc2}"
     );
 
-    // Library excerpt page now hides `Audit as claim` and shows `Audited by (1)`.
+    // Library excerpt page now shows `Audited by (1)` in SSR and records audited_by in boot JSON.
     let lib_audited_html = app.get_ok("/library/paper/e/draft-theorem").await;
-    assert!(!lib_audited_html.contains("Audit as claim"));
-    assert!(!lib_audited_html.contains("Save &amp; Verify"));
     assert!(lib_audited_html.contains("Audited by (1)"));
+    let audited_boot = extract_library_boot_json(&lib_audited_html);
+    assert_eq!(
+        find_boot_excerpt(&audited_boot, "paper", "draft-theorem")["audited_by"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 #[tokio::test]
 async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export() {
@@ -979,9 +1036,14 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
     assert!(ex_html.contains("§II.5, p. 112"));
     assert!(ex_html.contains("https://doi.org/10.1007/978-1-4757-3849-0"));
     assert!(!ex_html.contains("javascript:alert(1)"));
-    assert!(ex_html.contains("Verify excerpt"));
-    assert!(!ex_html.contains("Verify excerpt against PDF"));
-    assert!(ex_html.contains("autocrank source attach hartshorne"));
+    let hart_boot = extract_library_boot_json(&ex_html);
+    let hart_src = find_boot_source(&hart_boot, "hartshorne");
+    assert_eq!(hart_src["has_pdf"], false);
+    assert!(hart_src["url"].is_null());
+    assert_eq!(
+        find_boot_excerpt(&hart_boot, "hartshorne", "theorem-ii-5-1")["effective_status"],
+        "draft"
+    );
 
     // 4. Quick add stacks:004Z redirects straight to /library/stacks-project/e/tag-004z
     let st_resp = post_form(
@@ -1188,7 +1250,7 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
         }
     };
 
-    // 1. Server-side `?t=t2` sets active thread on Library, renders Copy excerpt + Verify & next
+    // 1. Server-side `?t=t2` sets active thread on Library, renders Copy excerpt + pending verify count
     let (st_a, _, html_a) = get_resp(app.clone(), "/library/paper/e/ex-a?t=t2").await;
     assert_eq!(st_a, StatusCode::OK);
     assert!(
@@ -1196,16 +1258,19 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
             || html_a
                 .contains(r#"value="t2" data-mode="informal" selected>t2 (informal)</option>"#)
     );
-    assert!(html_a.contains(r#"name="thread" class="js-active-thread" value="t2""#));
+    assert!(html_a.contains(r#"name="t" class="js-active-thread" value="t2""#));
     assert!(html_a.contains("Copy excerpt"));
     assert!(html_a.contains("/library/paper/e/ex-a/context-prompt"));
-    assert!(html_a.contains("Verify &amp; next"));
+    assert!(html_a.contains(r#"id="lib-cnt-verify">2</span>"#));
+    let boot_a = extract_library_boot_json(&html_a);
+    assert_eq!(boot_a["snapshot"]["active_thread"], "t2");
+    assert_eq!(boot_a["initial_tab"], "reader");
 
     // 2. Read-only mode exposes Copy excerpt + context-prompt endpoint; StaticExport omits Copy excerpt
     let (st_ro, _, html_ro) = get_resp(ro_app.clone(), "/library/paper/e/ex-a?t=t2").await;
     assert_eq!(st_ro, StatusCode::OK);
     assert!(html_ro.contains("Copy excerpt"));
-    assert!(!html_ro.contains("Verify &amp; next"));
+    assert!(html_ro.contains(r#"data-read-only="1""#));
 
     let (st_cp, ct_cp, body_cp) = get_resp(ro_app, "/library/paper/e/ex-a/context-prompt").await;
     assert_eq!(st_cp, StatusCode::OK);
@@ -1246,10 +1311,18 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
         "/library/paper/e/ex-b?msg=Excerpt%20verified&t=t2"
     );
 
-    // Now on ex-b (last unverified excerpt), Verify & next is omitted (only single Verify excerpt shown)
+    // Now on ex-b (last unverified excerpt), pending Verify counter drops to 1
     let (_, _, html_b) = get_resp(app.clone(), "/library/paper/e/ex-b?t=t2").await;
-    assert!(html_b.contains("Verify excerpt"));
-    assert!(!html_b.contains("Verify &amp; next"));
+    assert!(html_b.contains(r#"id="lib-cnt-verify">1</span>"#));
+    let boot_b = extract_library_boot_json(&html_b);
+    assert_eq!(
+        find_boot_excerpt(&boot_b, "paper", "ex-a")["effective_status"],
+        "verified"
+    );
+    assert_eq!(
+        find_boot_excerpt(&boot_b, "paper", "ex-b")["effective_status"],
+        "draft"
+    );
 
     // Verifying ex-b with advance=1 reports All excerpts verified and keeps `&t=t2`
     let v2 = app
@@ -1387,19 +1460,27 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
     )
     .unwrap();
 
-    // `Edit metadata` button appears in `#lib-head-slot` for Reference, PDF, AND Transcript sources!
+    // Edit metadata dialog and source metadata appear for Reference, PDF, AND Transcript sources!
     for sid in ["hartshorne", "local-p", "lec1"] {
         let html = app.get_ok(&format!("/library/{sid}?t=t1")).await;
         assert!(
-            html.contains(r#"data-lib-edit-open="1""#)
-                && html.contains(&format!(r#"data-src-id="{sid}""#)),
-            "Edit metadata button missing on source `{sid}`"
+            html.contains(r#"id="lib-edit-dialog""#),
+            "Edit metadata dialog missing on source `{sid}`"
         );
+        let b = extract_library_boot_json(&html);
+        assert_eq!(b["selected_source"], sid);
+        assert_eq!(find_boot_source(&b, sid)["id"], sid);
     }
     let hart_html = app.get_ok("/library/hartshorne?t=t1").await;
-    assert!(
-        hart_html.contains(r#"data-src-direct="1""#) && hart_html.contains(r#"data-src-total="1""#),
-        "citation blast radius attributes missing on hartshorne"
+    let hart_boot = extract_library_boot_json(&hart_html);
+    let hart_src = find_boot_source(&hart_boot, "hartshorne");
+    assert_eq!(
+        hart_src["blast_direct"], 1,
+        "citation blast_direct missing on hartshorne"
+    );
+    assert_eq!(
+        hart_src["blast_total"], 1,
+        "citation blast_total missing on hartshorne"
     );
 
     // 3. Valid `POST /library/hartshorne/edit` updates metadata and preserves `?t=t1`;
@@ -1522,14 +1603,14 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
     );
 
     let ex_html = app.get_ok("/library/hartshorne/e/theorem-one?t=t2").await;
-    assert!(ex_html.contains(r#"action="/library/hartshorne/e/theorem-one/verify""#));
-    assert!(ex_html.contains(r#"data-lib-dirty-guard="1""#));
-    assert!(ex_html.contains(r#"data-lib-suspect-open="1""#));
     assert!(ex_html.contains(r#"id="lib-suspect-form""#));
-    assert!(ex_html.contains(r#"data-src-excerpt="theorem-one""#));
-    assert!(ex_html.contains(r#"id="lib-search-form""#));
+    assert!(ex_html.contains(r#"id="lib-search-input""#));
     assert!(ex_html.contains(r#"id="lib-edit-form""#));
     assert!(ex_html.contains(r#"name="t" class="js-active-thread" value="t2""#));
+    let ex_boot = extract_library_boot_json(&ex_html);
+    assert_eq!(ex_boot["snapshot"]["active_thread"], "t2");
+    assert_eq!(ex_boot["selected_source"], "hartshorne");
+    assert_eq!(ex_boot["selected_excerpt"], "theorem-one");
 
     let resp_vall = app
         .post_form(
@@ -1608,67 +1689,16 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
     )
     .unwrap();
 
-    let app = build_router(Arc::new(AppState::new(
-        root.canonicalize().unwrap(),
-        AccessMode::LocalEdit,
-        "test-csrf".into(),
-        vec!["127.0.0.1:8765".into()],
-    )));
-    let http_get = |router: &axum::Router, uri: &str| {
-        let r = router.clone();
-        let u = uri.to_string();
-        async move {
-            let resp = r
-                .oneshot(
-                    Request::builder()
-                        .uri(&u)
-                        .header(header::HOST, "127.0.0.1:8765")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let status = resp.status();
-            let body = String::from_utf8(
-                resp.into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .to_vec(),
-            )
-            .unwrap();
-            (status, body)
-        }
-    };
-    let http_post_form = |router: &axum::Router, uri: &str, payload: &str| {
-        let r = router.clone();
-        let u = uri.to_string();
-        let p = payload.to_string();
-        async move {
-            r.oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(&u)
-                    .header(header::HOST, "127.0.0.1:8765")
-                    .header(header::ORIGIN, "http://127.0.0.1:8765")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(p))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-        }
-    };
+    let app = TestApp::local_edit(root);
 
     // 1. Quick import accepts BOM + `%`-prefixed BibTeX exports
     let bom_bib = "%EF%BB%BF%25+Encoding%3A+UTF-8%0A%25+user%40uni.edu+(2026)%0A%40book%7BSerre1979%2C+author+%3D+%7BJean-Pierre+Serre%7D%2C+title+%3D+%7BLocal+Fields%7D%2C+year+%3D+%7B1979%7D%7D";
-    let resp_bib = http_post_form(
-        &app,
-        "/library/add-source",
-        &format!("csrf=test-csrf&mode=quick&t=t2&target={bom_bib}"),
-    )
-    .await;
+    let resp_bib = app
+        .post_form(
+            "/library/add-source",
+            &format!("csrf=test-csrf&mode=quick&t=t2&target={bom_bib}"),
+        )
+        .await;
     assert_eq!(resp_bib.status(), StatusCode::SEE_OTHER);
     let bib_loc = resp_bib
         .headers()
@@ -1696,12 +1726,12 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
     .unwrap();
 
     // 2. Edit metadata from excerpt page redirects back to excerpt page (and rejects traversal)
-    let resp_edit = http_post_form(
-        &app,
-        "/library/serre1979/edit",
-        "csrf=test-csrf&t=t2&excerpt=ramification-bound&citation=J.-P.+Serre%2C+Local+Fields+(GTM+67)&kind=book",
-    )
-    .await;
+    let resp_edit = app
+        .post_form(
+            "/library/serre1979/edit",
+            "csrf=test-csrf&t=t2&excerpt=ramification-bound&citation=J.-P.+Serre%2C+Local+Fields+(GTM+67)&kind=book",
+        )
+        .await;
     assert_eq!(resp_edit.status(), StatusCode::SEE_OTHER);
     let edit_loc = resp_edit
         .headers()
@@ -1714,12 +1744,12 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
             && edit_loc.ends_with("&t=t2"),
         "editing metadata from excerpt must return to excerpt page: {edit_loc}"
     );
-    let resp_bad_ex = http_post_form(
-        &app,
-        "/library/serre1979/edit",
-        "csrf=test-csrf&t=t2&excerpt=..%2Fevil&citation=J.-P.+Serre%2C+Local+Fields+(GTM+67)&kind=book",
-    )
-    .await;
+    let resp_bad_ex = app
+        .post_form(
+            "/library/serre1979/edit",
+            "csrf=test-csrf&t=t2&excerpt=..%2Fevil&citation=J.-P.+Serre%2C+Local+Fields+(GTM+67)&kind=book",
+        )
+        .await;
     assert_eq!(resp_bad_ex.status(), StatusCode::SEE_OTHER);
     let bad_ex_loc = resp_bad_ex
         .headers()
@@ -1733,12 +1763,12 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
     );
 
     // 3. Suspect with reason appends under ## Notes without breaking verification receipt, and Clear suspect renders inline form
-    let resp_susp = http_post_form(
-        &app,
-        "/library/serre1979/e/ramification-bound/suspect",
-        "csrf=test-csrf&t=t2&suspect=1&reason=missing+separable+residue+field+assumption",
-    )
-    .await;
+    let resp_susp = app
+        .post_form(
+            "/library/serre1979/e/ramification-bound/suspect",
+            "csrf=test-csrf&t=t2&suspect=1&reason=missing+separable+residue+field+assumption",
+        )
+        .await;
     assert_eq!(resp_susp.status(), StatusCode::SEE_OTHER);
     let lib_after = crate::library::load_library(root);
     assert!(lib_after.is_excerpt_verified("serre1979", "ramification-bound"));
@@ -1747,12 +1777,22 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
             .notes_section
             .contains("missing separable residue field assumption")
     );
-    let (_, susp_ex_html) = http_get(&app, "/library/serre1979/e/ramification-bound?t=t2").await;
-    assert!(susp_ex_html.contains("Clear suspect"));
-    assert!(susp_ex_html.contains("id=\"lib-tree-groups\""));
+    let susp_ex_html = app
+        .get_ok("/library/serre1979/e/ramification-bound?t=t2")
+        .await;
+    let susp_boot = extract_library_boot_json(&susp_ex_html);
+    let susp_ex = find_boot_excerpt(&susp_boot, "serre1979", "ramification-bound");
+    assert_eq!(susp_ex["suspect"], true);
+    assert!(
+        susp_ex["suspect_reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing separable residue field assumption")
+    );
 
-    // 4. Library partial JSON returns tree_html, source_count, excerpt_count
+    // 4. Library partial JSON returns LibraryWorkspaceSnapshot with sources and excerpts
     let partial_resp = app
+        .router
         .clone()
         .oneshot(
             Request::builder()
@@ -1767,16 +1807,13 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
     assert_eq!(partial_resp.status(), StatusCode::OK);
     let p_bytes = partial_resp.into_body().collect().await.unwrap().to_bytes();
     let p_json: serde_json::Value = serde_json::from_slice(&p_bytes).unwrap();
-    assert_eq!(p_json["source_count"], 1);
-    assert_eq!(p_json["excerpt_count"], 1);
-    assert!(
-        p_json["tree_html"]
-            .as_str()
-            .unwrap()
-            .contains("ramification-bound")
+    assert_eq!(p_json["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        p_json["sources"][0]["excerpts"][0]["slug"],
+        "ramification-bound"
     );
 
-    // 5. Audit as claim Rewire (1) excludes DeadEnd citers and rewires direct active citer on submit
+    // 5. Audit as claim excludes DeadEnd citers from used_by and rewires direct active citer on submit
     std::fs::write(
         root.join("threads/t2/cards/citer.md"),
         "+++\ntitle = \"Active Citer\"\nsources = [\"serre1979#ramification-bound\"]\n+++\n\n## Statement\n\nUses bound.\n\n## Proof\n\nTODO.\n",
@@ -1787,17 +1824,25 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
         "+++\ntitle = \"Dead Citer\"\nkind = \"dead_end\"\nsources = [\"serre1979#ramification-bound\"]\n+++\n\n## Approach\n\nNo.\n\n## Obstruction\n\nNo.\n",
     )
     .unwrap();
-    let (_, ex_rewire_html) = http_get(&app, "/library/serre1979/e/ramification-bound?t=t2").await;
-    assert!(
-        ex_rewire_html.contains("name=\"rewire\" value=\"1\" data-no-dirty=\"1\" />Rewire (1)"),
-        "expected Rewire (1) excluding DeadEnd citer"
+    let ex_rewire_html = app
+        .get_ok("/library/serre1979/e/ramification-bound?t=t2")
+        .await;
+    let rewire_boot = extract_library_boot_json(&ex_rewire_html);
+    let rewire_used = find_boot_excerpt(&rewire_boot, "serre1979", "ramification-bound")["used_by"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        rewire_used.len(),
+        1,
+        "expected 1 active citer excluding DeadEnd citer"
     );
-    let resp_audit = http_post_form(
-        &app,
-        "/library/serre1979/e/ramification-bound/audit",
-        "csrf=test-csrf&thread=t2&rewire=1",
-    )
-    .await;
+    assert_eq!(rewire_used[0]["key"], "t2/citer");
+    let resp_audit = app
+        .post_form(
+            "/library/serre1979/e/ramification-bound/audit",
+            "csrf=test-csrf&thread=t2&rewire=1",
+        )
+        .await;
     assert_eq!(resp_audit.status(), StatusCode::SEE_OTHER);
     let audit_loc = resp_audit
         .headers()
@@ -1814,15 +1859,17 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
     assert!(citer_doc.frontmatter.sources.is_empty());
 
     // 6. Notes page keeps editor visible (`data-keep-editor="1"`) and redirects >64KB seed cleanly to ?err=
-    let (_, notes_html) = http_get(&app, "/t/t1/notes").await;
+    let notes_html = app.get_ok("/t/t1/notes").await;
     assert!(notes_html.contains("data-keep-editor=\"1\""));
     let huge = "a".repeat(66_000);
-    let resp_huge = http_post_form(
-        &app,
-        "/t/t1/cards/new",
-        &format!("csrf=test-csrf&kind=claim&title=Huge&source_note=scratch.md&seed_body={huge}"),
-    )
-    .await;
+    let resp_huge = app
+        .post_form(
+            "/t/t1/cards/new",
+            &format!(
+                "csrf=test-csrf&kind=claim&title=Huge&source_note=scratch.md&seed_body={huge}"
+            ),
+        )
+        .await;
     assert_eq!(resp_huge.status(), StatusCode::SEE_OTHER);
     let huge_loc = resp_huge
         .headers()
@@ -1834,7 +1881,7 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
         huge_loc.starts_with("/t/t1/notes?file=scratch.md&err="),
         "oversized seed from Notes must redirect with inline err: {huge_loc}"
     );
-    let (_, notes_err_html) = http_get(&app, huge_loc).await;
+    let notes_err_html = app.get_ok(huge_loc).await;
     assert!(notes_err_html.contains(r#"class="alert error""#));
 
     // 7. Board renders HIGH/LOW priority and Swarm skips auto-check on low frontier + sorts non-frontier by priority
@@ -1858,7 +1905,7 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
         "+++\ntitle = \"NF Z High\"\npriority = \"high\"\ndeps = [\"f-norm\"]\n+++\n\n## Statement\n\nZ.\n\n## Proof\n\nTODO.\n",
     )
     .unwrap();
-    let (_, board_html) = http_get(&app, "/t/t1/graph").await;
+    let board_html = app.get_ok("/t/t1/graph").await;
     assert!(board_html.contains("id=\"cb-insp-prio\""));
     assert!(
         board_html.contains(
@@ -1894,7 +1941,7 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
         ),
     )
     .unwrap();
-    let (_, t2_ledger) = http_get(&app, "/t/t2/ledger").await;
+    let t2_ledger = app.get_ok("/t/t2/ledger").await;
     assert!(
         t2_ledger.contains("/library/serre1979?t=t2")
             && t2_ledger.contains("/library/serre1979/e/ramification-bound?t=t2"),
@@ -1959,7 +2006,14 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
     let notes_tex_html = app.get_ok("/t/t1/notes?file=paper.tex").await;
     assert!(notes_tex_html.contains(r#"name="expected_sha256""#));
     let ex_html = app.get_ok("/library/p1/e/theorem-1").await;
-    assert!(ex_html.contains(r#"name="expected_sha256""#));
+    let ex_boot = extract_library_boot_json(&ex_html);
+    let expected_ex_sha = crate::merkle::sha256_bytes(
+        &fs::read(root.join("library/excerpts/p1/theorem-1.md")).unwrap(),
+    );
+    assert_eq!(
+        find_boot_excerpt(&ex_boot, "p1", "theorem-1")["raw_sha256"],
+        expected_ex_sha
+    );
 
     // 2. `/api/swarm/*` returns JSON `{ "error": ... }` on 403 CSRF mismatch and 400 invalid slug.
     for (uri, body) in [
@@ -2180,12 +2234,18 @@ async fn source_scan_flags_render_and_escape_across_workbench_library_and_notes(
         .push("prompt_injection: <script>alert(1)</script>".into());
     crate::library::save_library_index(root, &idx).unwrap();
 
-    // Clean newly-imported 0-excerpt flagged PDF must show `FLAG` chip in Library tree + note in header.
+    // Clean newly-imported 0-excerpt flagged PDF exposes scan_flags in snapshot + escaped note in SSR.
     let app = TestApp::new(root, AccessMode::LocalEdit, "tok", vec![]);
     let lib_src_html = app.get_ok(&format!("/library/{sid}?t=t1")).await;
+    let flag_boot = extract_library_boot_json(&lib_src_html);
+    let flag_src = find_boot_source(&flag_boot, &sid);
     assert!(
-        lib_src_html.contains(">FLAG<"),
-        "0-excerpt flagged source must show FLAG chip"
+        flag_src["scan_flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "prompt_injection"),
+        "0-excerpt flagged source must carry prompt_injection scan_flags in snapshot"
     );
     assert!(lib_src_html.contains("source-scan-note"));
     assert!(
@@ -2271,22 +2331,15 @@ async fn uncited_zero_excerpt_external_ref_renders_muted_until_cited() {
     let app = TestApp::local_edit(root);
 
     let html_uncited = app.get_ok(&format!("/library/{sid}?t=t1")).await;
-    assert!(
-        html_uncited.contains(&format!(
-            r#"class="lib-src-card st-mute active" data-lib-source="{sid}""#
-        )),
-        "uncited 0-excerpt external_ref should render muted in tree"
-    );
-    assert!(
-        html_uncited.contains("lib-head-rule st-mute"),
-        "uncited 0-excerpt external_ref should render muted header rule"
-    );
-    assert!(
-        html_uncited.contains(r#"<span class="badge muted">external_ref</span>"#),
-        "uncited 0-excerpt external_ref should render muted provenance badge"
-    );
+    let boot_uncited = extract_library_boot_json(&html_uncited);
+    let src_uncited = find_boot_source(&boot_uncited, &sid);
+    assert_eq!(src_uncited["provenance"], "external_ref");
+    assert_eq!(src_uncited["is_tainted"], true);
+    assert_eq!(src_uncited["bare_cites"], 0);
+    assert!(src_uncited["used_by"].as_array().unwrap().is_empty());
+    assert!(src_uncited["threads"].as_array().unwrap().is_empty());
 
-    // Once an active card cites the source bare, the 0-excerpt external_ref must warn.
+    // Once an active card cites the source bare, snapshot surfaces bare_cites = 1 and active thread.
     std::fs::write(
         root.join("threads/t1/cards/c1.md"),
         format!(
@@ -2295,20 +2348,13 @@ async fn uncited_zero_excerpt_external_ref_renders_muted_until_cited() {
     )
     .unwrap();
     let html_cited = app.get_ok(&format!("/library/{sid}?t=t1")).await;
-    assert!(
-        html_cited.contains(&format!(
-            r#"class="lib-src-card st-warn active" data-lib-source="{sid}""#
-        )),
-        "cited 0-excerpt external_ref must warn in tree"
-    );
-    assert!(
-        html_cited.contains("lib-head-rule st-warn"),
-        "cited 0-excerpt external_ref must warn in header rule"
-    );
-    assert!(
-        html_cited.contains(r#"<span class="badge warning">external_ref</span>"#),
-        "cited 0-excerpt external_ref must show warning provenance badge"
-    );
+    let boot_cited = extract_library_boot_json(&html_cited);
+    let src_cited = find_boot_source(&boot_cited, &sid);
+    assert_eq!(src_cited["provenance"], "external_ref");
+    assert_eq!(src_cited["is_tainted"], true);
+    assert_eq!(src_cited["bare_cites"], 1);
+    assert_eq!(src_cited["used_by"].as_array().unwrap().len(), 1);
+    assert_eq!(src_cited["threads"][0], "t1");
 }
 
 #[tokio::test]
@@ -2406,9 +2452,13 @@ async fn excerpt_erratum_blocks_direct_citers_stays_calm_when_rewired_and_clears
     let ex_html_cited = app
         .get_ok(&format!("/library/{sid}/e/{ex_slug}?t=t1"))
         .await;
-    assert!(ex_html_cited.contains("ERRATUM"));
+    assert!(ex_html_cited.contains("tone-error"));
     assert!(ex_html_cited.contains("active citer(s) blocked"));
     assert!(ex_html_cited.contains("t1/fixed-thm"));
+    let cited_boot = extract_library_boot_json(&ex_html_cited);
+    let cited_ex = find_boot_excerpt(&cited_boot, &sid, &ex_slug);
+    assert_eq!(cited_ex["erratum"], "Missing (-1)^c sign factor");
+    assert_eq!(cited_ex["superseded_by"], "t1/fixed-thm");
 
     // Rewire c1 to depend on fixed-thm instead of citing the erratum excerpt directly.
     std::fs::write(
@@ -2422,7 +2472,7 @@ async fn excerpt_erratum_blocks_direct_citers_stays_calm_when_rewired_and_clears
     let ex_html_resolved = app
         .get_ok(&format!("/library/{sid}/e/{ex_slug}?t=t1"))
         .await;
-    assert!(ex_html_resolved.contains("lib-head-rule st-mute"));
+    assert!(ex_html_resolved.contains("tone-muted"));
     assert!(ex_html_resolved.contains("Confirmed erratum"));
     assert!(!ex_html_resolved.contains("active citer(s) blocked"));
 
@@ -2439,4 +2489,519 @@ async fn excerpt_erratum_blocks_direct_citers_stays_calm_when_rewired_and_clears
     assert!(!ex_cleared.frontmatter.has_erratum());
     assert!(ex_cleared.frontmatter.superseded_by_card().is_none());
     assert!(ws_cleared.library.is_excerpt_verified(&sid, &ex_slug));
+}
+
+#[tokio::test]
+async fn library_v53_apis_suspect_guard_atomic_commit_structured_edit_search_and_export() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "v53-api", "t1", VerificationMode::Hybrid).unwrap();
+    let pdf = root.join("paper.pdf");
+    fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+    let (sid, _) = crate::library::add_local_pdf(
+        root,
+        &pdf,
+        Some("Spectral Paper (2025)"),
+        Some("spec25"),
+        false,
+    )
+    .await
+    .unwrap();
+    // Attach an unpacked `.tex` directory with an exact theorem environment + label.
+    let tex_dir = root.join("library/tex/spec25");
+    fs::create_dir_all(&tex_dir).unwrap();
+    fs::write(
+        tex_dir.join("main.tex"),
+        "\\begin{theorem}[Spectral Gap]\\label{thm:gap}\nFor every $d$-regular expander, $\\lambda_1 \\le 2\\sqrt{d-1}$.\n\\end{theorem}\n",
+    )
+    .unwrap();
+    let mut idx = crate::library::load_library_index_strict(root).unwrap();
+    let s_entry = idx.sources.get_mut(&sid).unwrap();
+    s_entry.provenance = SourceProvenance::OpenedTex;
+    s_entry.tex_dir = Some("tex/spec25".into());
+    s_entry
+        .scan_flags
+        .push("hidden_pdf_text: sample warning".into());
+    crate::library::save_library_index(root, &idx).unwrap();
+
+    // Excerpt 1: clean draft (close to TeX theorem, minor typo)
+    crate::library::create_excerpt_with_body(
+        root,
+        &sid,
+        "Spectral Gap",
+        Some("4"),
+        Some(4),
+        ExcerptStatus::Draft,
+        Some("For every $d$-regular expander, $\\lambda_1 < 2\\sqrt{d-1}$.\n\n## Notes\n\nKeep this note."),
+    )
+    .unwrap();
+    // Excerpt 2: draft that will be flagged suspect
+    crate::library::create_excerpt_with_body(
+        root,
+        &sid,
+        "Suspect Bound",
+        Some("7"),
+        Some(7),
+        ExcerptStatus::Draft,
+        Some("Unchecked bound on $\\lambda_1$."),
+    )
+    .unwrap();
+    crate::library::set_excerpt_suspect_with_reason(
+        root,
+        &sid,
+        "suspect-bound",
+        true,
+        Some("check constant"),
+    )
+    .unwrap();
+
+    // 1. Suspect hard-block across Rust APIs
+    assert!(
+        crate::library::set_excerpt_status(root, &sid, "suspect-bound", ExcerptStatus::Verified)
+            .is_err(),
+        "set_excerpt_status must refuse verifying a suspect excerpt"
+    );
+    let susp_path = root.join("library/excerpts/spec25/suspect-bound.md");
+    let susp_raw = fs::read_to_string(&susp_path).unwrap();
+    let susp_sha = crate::merkle::sha256_bytes(susp_raw.as_bytes());
+    assert!(
+        crate::library::save_excerpt_raw(root, &sid, "suspect-bound", &susp_sha, &susp_raw, true)
+            .is_err(),
+        "save_excerpt_raw(verify=true) must refuse suspect excerpt"
+    );
+    let (v_all_n, _) = crate::library::verify_all_source_excerpts(root, &sid).unwrap();
+    assert_eq!(
+        v_all_n, 1,
+        "verify-all must verify non-suspect excerpt while skipping suspect excerpt"
+    );
+    assert!(
+        !crate::library::load_library(root).is_excerpt_verified(&sid, "suspect-bound"),
+        "verify-all must never verify a suspect excerpt"
+    );
+
+    let app = TestApp::local_edit_with_csrf(root, "tok");
+
+    // 2. Clear scan flags via POST /library/{s}/clear-flags
+    let r_cf = app.post_json("/library/spec25/clear-flags", "{}").await;
+    assert_eq!(r_cf.status(), StatusCode::OK);
+    let cf_json: serde_json::Value = serde_json::from_str(&TestApp::body_text(r_cf).await).unwrap();
+    assert_eq!(cf_json["ok"], true);
+    assert_eq!(cf_json["cleared"], 1);
+    assert!(
+        crate::library::load_library(root).index.sources["spec25"]
+            .scan_flags
+            .is_empty()
+    );
+
+    // 3. GET /api/library/state returns ETag and 304 Not Modified on matching If-None-Match
+    let r_st = app.get("/api/library/state?t=t1").await;
+    assert_eq!(r_st.status(), StatusCode::OK);
+    let st_etag = r_st
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let r_st_304 = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/library/state?t=t1")
+                .header(header::HOST, &app.host)
+                .header(header::IF_NONE_MATCH, &st_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_st_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 4. GET /library/spec25/detail returns closest `.tex` diff with label `thm:gap`
+    let det_json = app.get_json("/library/spec25/detail?t=t1").await;
+    assert_eq!(det_json["source_id"], "spec25");
+    assert_eq!(det_json["tex_diffs"]["spectral-gap"]["label"], "thm:gap");
+    assert_eq!(det_json["tex_diffs"]["spectral-gap"]["exact"], false);
+
+    // 5. POST /library/spec25/e/spectral-gap/accept-tex replaces verbatim with env.full_block,
+    //    preserves ## Notes, and mints OpenedTexExact receipt (and rejects suspect excerpt).
+    let sg_path = root.join("library/excerpts/spec25/spectral-gap.md");
+    let sg_sha = || crate::merkle::sha256_bytes(&fs::read(&sg_path).unwrap());
+    let r_susp_tex = app
+        .post_json(
+            "/library/spec25/e/suspect-bound/accept-tex",
+            &serde_json::json!({ "expected_sha256": susp_sha, "selector": "thm:gap" }).to_string(),
+        )
+        .await;
+    assert_eq!(r_susp_tex.status(), StatusCode::BAD_REQUEST);
+
+    let r_acc = app
+        .post_json(
+            "/library/spec25/e/spectral-gap/accept-tex",
+            &serde_json::json!({ "expected_sha256": sg_sha(), "selector": "thm:gap" }).to_string(),
+        )
+        .await;
+    assert_eq!(r_acc.status(), StatusCode::OK);
+    let lib_acc = crate::library::load_library(root);
+    assert_eq!(
+        lib_acc.excerpt_receipts["spec25"]["spectral-gap"].method,
+        ExcerptVerifyMethod::OpenedTexExact
+    );
+    assert!(
+        lib_acc.excerpts["spec25"]["spectral-gap"]
+            .verbatim_body
+            .contains("\\begin{theorem}[Spectral Gap]")
+    );
+    assert!(
+        lib_acc.excerpts["spec25"]["spectral-gap"]
+            .notes_section
+            .contains("Keep this note.")
+    );
+
+    // 6. Structured POST /edit: notes-only edit preserves OpenedTexExact; `## ` injection returns 400; stale SHA returns 409.
+    let v_body = lib_acc.excerpts["spec25"]["spectral-gap"]
+        .verbatim_body
+        .clone();
+    let r_edit_notes = app
+        .post_json(
+            "/library/spec25/e/spectral-gap/edit",
+            &serde_json::json!({
+                "expected_sha256": sg_sha(),
+                "verbatim": v_body,
+                "notes": "Updated note without touching verbatim.",
+                "verify": false
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_edit_notes.status(), StatusCode::OK);
+    let lib_en = crate::library::load_library(root);
+    assert_eq!(
+        lib_en.excerpt_receipts["spec25"]["spectral-gap"].method,
+        ExcerptVerifyMethod::OpenedTexExact
+    );
+
+    let r_edit_h2 = app
+        .post_json(
+            "/library/spec25/e/spectral-gap/edit",
+            &serde_json::json!({
+                "expected_sha256": sg_sha(),
+                "verbatim": "Safe line\n\n## Notes\nSmuggled section",
+                "notes": "",
+                "verify": false
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_edit_h2.status(), StatusCode::BAD_REQUEST);
+
+    let r_edit_stale = app
+        .post_json(
+            "/library/spec25/e/spectral-gap/edit",
+            &serde_json::json!({
+                "expected_sha256": "deadbeef",
+                "verbatim": "x",
+                "notes": "",
+                "verify": false
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_edit_stale.status(), StatusCode::CONFLICT);
+
+    // 7. Atomic POST /api/library/verify/commit:
+    //    (a) drift on second item leaves first item untouched (zero partial writes!)
+    let lib_pre = crate::library::load_library(root);
+    let sg_doc = &lib_pre.excerpts["spec25"]["spectral-gap"];
+    let sg_bhash = crate::library::excerpt_body_hash(&sg_doc.verbatim_body);
+    let sg_rsha = crate::merkle::sha256_bytes(sg_doc.raw_text.as_bytes());
+    let mk_item = |ex: &str, bh: &str, rs: &str, act: &str| {
+        serde_json::json!({
+            "source": "spec25", "excerpt": ex,
+            "expected_body_hash": bh, "expected_raw_sha256": rs, "action": act
+        })
+    };
+    let r_commit_fail = app
+        .post_json(
+            "/api/library/verify/commit",
+            &serde_json::json!({
+                "items": [
+                    mk_item("spectral-gap", &sg_bhash, &sg_rsha, "revert_draft"),
+                    mk_item("suspect-bound", "wrong-hash", "wrong-sha", "verify"),
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_commit_fail.status(), StatusCode::CONFLICT);
+    assert!(
+        crate::library::load_library(root).is_excerpt_verified("spec25", "spectral-gap"),
+        "failed atomic batch commit must not mutate earlier items"
+    );
+
+    //    (b) clear suspect, then commit revert_draft + verify together atomically
+    crate::library::set_excerpt_suspect(root, "spec25", "suspect-bound", false).unwrap();
+    let lib_pre2 = crate::library::load_library(root);
+    let sb_doc = &lib_pre2.excerpts["spec25"]["suspect-bound"];
+    let sb_bhash = crate::library::excerpt_body_hash(&sb_doc.verbatim_body);
+    let sb_rsha = crate::merkle::sha256_bytes(sb_doc.raw_text.as_bytes());
+    let r_commit_ok = app
+        .post_json(
+            "/api/library/verify/commit",
+            &serde_json::json!({
+                "items": [
+                    mk_item("spectral-gap", &sg_bhash, &sg_rsha, "revert_draft"),
+                    mk_item("suspect-bound", &sb_bhash, &sb_rsha, "verify"),
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_commit_ok.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_commit_ok).await).unwrap();
+    assert_eq!(
+        ok_json["verified"],
+        serde_json::json!(["spec25#suspect-bound"])
+    );
+    assert_eq!(
+        ok_json["reverted"],
+        serde_json::json!(["spec25#spectral-gap"])
+    );
+    let lib_post = crate::library::load_library(root);
+    assert!(!lib_post.is_excerpt_verified("spec25", "spectral-gap"));
+    assert!(lib_post.is_excerpt_verified("spec25", "suspect-bound"));
+
+    // 8. GET /api/library/search matches Unicode math `λ₁` against `\lambda_1` in excerpts & .tex
+    let s_json = app
+        .get_json(&format!(
+            "/api/library/search?q={}",
+            percent_encode_query("λ₁")
+        ))
+        .await;
+    let hits = s_json["hits"].as_array().unwrap();
+    assert!(
+        hits.iter().any(|h| h["source_id"] == "spec25"),
+        "Unicode math query `λ₁` must match `\\lambda_1` in Library search: {s_json}"
+    );
+
+    // 9. Static export produces relative links (zero root-absolute `/...`) across depths 1, 2, 4
+    let exp_dir = tempdir().unwrap();
+    crate::export::export_static_site(root, exp_dir.path(), true).unwrap();
+    for (rel, expected_prefix) in [
+        ("library/index.html", "../"),
+        ("library/spec25/index.html", "../../"),
+        ("library/spec25/e/spectral-gap/index.html", "../../../../"),
+    ] {
+        let html = fs::read_to_string(exp_dir.path().join(rel)).unwrap();
+        assert!(
+            !html.contains(r#"href="/"#) && !html.contains(r#"src="/"#),
+            "static export `{rel}` must not contain root-absolute href/src links"
+        );
+        let b = extract_library_boot_json(&html);
+        assert_eq!(
+            b["snapshot"]["static_prefix"], expected_prefix,
+            "wrong static_prefix in {rel}"
+        );
+        assert_eq!(b["snapshot"]["include_pdfs"], true);
+    }
+}
+
+#[tokio::test]
+async fn library_pdf_page_png_endpoint_and_polished_metadata_snapshot() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "pdf-meta-test", "t1", VerificationMode::Hybrid).unwrap();
+
+    fs::write(
+        root.join("conventions.toml"),
+        "[symbols.hk]\nsymbol = \"$\\\\mathcal{H}_k$\"\ndefinition = \"Hook multiset\"\nsource_notation = \"$\\\\mathcal{H}_k$ in anible-keith-2018 §1; $\\\\tau(a)$ in bacher-manivel-2001 §1\"\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(root.join("library/blobs")).unwrap();
+    fs::write(
+        root.join("library/blobs/anible-keith-2018.pdf"),
+        b"%PDF-1.4\n%%EOF\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("library/excerpts/anible-keith-2018")).unwrap();
+    fs::write(
+        root.join("library/excerpts/anible-keith-2018/lemma-1.md"),
+        "+++\ntitle = \"Lemma 1\"\nlocator = \"§4, Lemma 1, p. 11\"\npages = \"11\"\nstatus = \"verified\"\nsuspect = true\nconventions = [\"hk\"]\n+++\n\n\\begin{lemma}[Hook sum]\\label{lem:hk}\nLet $x > 0$.\n\\end{lemma}\n\n## Notes\n\nReal reading note.\n\n- Suspect (2026-12-13): Printed sign error.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("library/index.toml"),
+        "[sources.anible-keith-2018]\ncitation = \"E. E. Anible and W. J. Keith, Colored partitions and the hooklength formula, arXiv:1812.11256v1 (2018).\"\nkind = \"arxiv\"\nprovenance = \"local_pdf\"\narxiv_id = \"1812.11256v1\"\npdf_blob = \"blobs/anible-keith-2018.pdf\"\n\n[sources.bacher-manivel-2001]\ncitation = \"R. Bacher and L. Manivel, Hooks and powers of parts in partitions, Sém. Lothar. Combin. 47 (2001).\"\nkind = \"paper\"\nprovenance = \"external_ref\"\n",
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+
+    // 1. PDF page PNG route validates missing sources and page 0 cleanly.
+    let r_miss = app.get("/library/pdf/no-such-source/page/1").await;
+    assert_eq!(r_miss.status(), StatusCode::NOT_FOUND);
+    let r_zero = app.get("/library/pdf/anible-keith-2018/page/0").await;
+    assert_eq!(r_zero.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Snapshot assigns compact <=6-char ref_codes and parses year 2018 (not 1812!).
+    let snap = app.get_json("/api/library/state").await;
+    let sources = snap["sources"].as_array().unwrap();
+    let ak = sources
+        .iter()
+        .find(|s| s["id"] == "anible-keith-2018")
+        .unwrap();
+    assert_eq!(ak["year"], "2018");
+    let ref_code = ak["ref_code"].as_str().unwrap();
+    assert!(
+        ref_code.len() <= 6 && !ref_code.is_empty(),
+        "ref_code={ref_code}"
+    );
+    assert_eq!(ak["excerpts"][0]["display_locator"], "§4, Lemma 1, p. 11");
+
+    // 3. Detail payload unwraps outer \begin{lemma}...\end{lemma} for display, strips duplicate suspect bullet,
+    //    and scopes notation_maps strictly to the requested source.
+    let det_ak = app.get_json("/library/anible-keith-2018/detail").await;
+    let ex_html = det_ak["excerpts"]["lemma-1"]["verbatim_html"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !ex_html.contains("\\begin{lemma}"),
+        "outer theorem env must unwrap for display: {ex_html}"
+    );
+    assert!(
+        ex_html.contains("Let $x &gt; 0$."),
+        "inner math must survive: {ex_html}"
+    );
+    let notes_html = det_ak["excerpts"]["lemma-1"]["notes_html"]
+        .as_str()
+        .unwrap();
+    assert!(notes_html.contains("Real reading note."));
+    assert!(!notes_html.contains("Suspect (2026-12-13)"));
+
+    let ak_maps = det_ak["notation_maps"].as_array().unwrap();
+    assert_eq!(ak_maps.len(), 1);
+    assert_eq!(ak_maps[0]["diverges"], false);
+
+    let det_bm = app.get_json("/library/bacher-manivel-2001/detail").await;
+    let bm_maps = det_bm["notation_maps"].as_array().unwrap();
+    assert_eq!(bm_maps.len(), 1);
+    assert_eq!(bm_maps[0]["diverges"], true);
+
+    // 4. Bare top-level LaTeX math environments (`\begin{align*}...\end{align*}`) survive Markdown intact without `<em>` corruption.
+    let align_html = crate::markdown::render_markdown_with_math(
+        r"Then \begin{align*} C'_{1-b,j}(q) &= \sum_{\lambda \vdash n} a_i \end{align*} holds.",
+    );
+    assert!(
+        !align_html.contains("<em>") && align_html.contains("\\begin{align*}"),
+        "bare align* math must stay intact for KaTeX: {align_html}"
+    );
+}
+
+#[tokio::test]
+async fn library_v64_from_crumb_page_guard_notes_preserve_and_missing_pdf_commit_block() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "v64", "t1", VerificationMode::Hybrid).unwrap();
+    crate::workspace::create_card(root, "t1", "target-claim", "Target Claim", CardKind::Claim)
+        .unwrap();
+
+    // Missing-PDF source (`expects_pdf_blob() == true`, blob absent)
+    fs::create_dir_all(root.join("library/excerpts/missing-paper")).unwrap();
+    fs::write(
+        root.join("library/index.toml"),
+        r#"[sources.missing-paper]
+citation = "A. Author (2020), Missing Paper."
+provenance = "local_pdf"
+kind = "paper"
+pdf_blob = "blobs/missing-paper.pdf"
+"#,
+    )
+    .unwrap();
+    let (ex_slug, _) = crate::library::create_excerpt_with_body(
+        root,
+        "missing-paper",
+        "Theorem 1",
+        Some("10"),
+        Some(10),
+        ExcerptStatus::Draft,
+        Some("Every $x > 0$ satisfies $x^2 > 0$.\n\n## Notes\n\nKeep this note intact."),
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit_with_csrf(root, "tok");
+
+    // 1. Valid `?from=` populates `initial_from`; malformed `?page=abc` does NOT 400.
+    let html_ok = app
+        .get_ok(&format!(
+            "/library/missing-paper/e/{ex_slug}?t=t1&from=t1/target-claim&page=abc"
+        ))
+        .await;
+    let boot = extract_library_boot_json(&html_ok);
+    assert_eq!(boot["initial_from"], "t1/target-claim");
+    assert!(boot["initial_page"].is_null());
+
+    // 2. Bogus `?from=t1/no-such-card` is dropped cleanly.
+    let html_bogus = app
+        .get_ok("/library?t=t1&from=t1/no-such-card&page=12")
+        .await;
+    let boot_b = extract_library_boot_json(&html_bogus);
+    assert!(boot_b["initial_from"].is_null());
+    assert_eq!(boot_b["initial_page"], 12);
+
+    // 3. Omitting `notes` in structured `/edit` (as `Set page to p. N` does) preserves `## Notes`!
+    let snap = app.get_json("/api/library/state?t=t1").await;
+    let ex_obj = &snap["sources"][0]["excerpts"][0];
+    let sha = ex_obj["raw_sha256"].as_str().unwrap();
+    let body_hash = ex_obj["body_hash"].as_str().unwrap();
+    let r_edit = app
+        .post_json(
+            &format!("/library/missing-paper/e/{ex_slug}/edit"),
+            &serde_json::json!({
+                "expected_sha256": sha,
+                "pages": "13",
+                "page_start": 13,
+                "verbatim": "Every $x > 0$ satisfies $x^2 > 0$.",
+                "verify": false
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_edit.status(), StatusCode::OK);
+    let edit_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_edit).await).unwrap();
+    let new_sha = edit_json["raw_sha256"].as_str().unwrap();
+    let on_disk =
+        fs::read_to_string(root.join(format!("library/excerpts/missing-paper/{ex_slug}.md")))
+            .unwrap();
+    assert!(
+        on_disk.contains("Keep this note intact."),
+        "omitting notes in /edit must preserve ## Notes: {on_disk}"
+    );
+    assert!(on_disk.contains("page_start = 13"));
+
+    // 4. `POST /api/library/verify/commit` blocks verifying excerpts whose local PDF blob is missing.
+    let r_commit = app
+        .post_json(
+            "/api/library/verify/commit",
+            &serde_json::json!({
+                "items": [{
+                    "source": "missing-paper",
+                    "excerpt": ex_slug,
+                    "expected_body_hash": body_hash,
+                    "expected_raw_sha256": new_sha,
+                    "action": "verify"
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_commit.status(), StatusCode::BAD_REQUEST);
+    let err_txt = TestApp::body_text(r_commit).await;
+    assert!(
+        err_txt.contains("missing local PDF"),
+        "expected missing-PDF block, got: {err_txt}"
+    );
 }

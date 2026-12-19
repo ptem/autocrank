@@ -665,6 +665,134 @@ fn collect_local_bib_keys(
     keys
 }
 
+/// Fault-tolerant reverse map of workspace manuscripts citing library sources and excerpts.
+/// Malformed manifests under `manuscripts/*` are skipped individually so one broken draft never
+/// breaks Library views or hides healthy manuscripts.
+#[derive(Debug, Default, Clone)]
+pub struct WorkspaceManuscriptCitations {
+    /// `(slug, title)` of every healthy manuscript in `manuscripts/`.
+    pub manuscripts: Vec<(String, String)>,
+    /// `source_id -> BTreeSet<manuscript_slug>` (direct `\cite` / `@cite` OR via placed/backing card).
+    pub by_source: BTreeMap<String, BTreeSet<String>>,
+    /// `(source_id, excerpt_slug) -> BTreeSet<manuscript_slug>` (via placed/backing cards).
+    pub by_excerpt: BTreeMap<(String, String), BTreeSet<String>>,
+}
+
+impl WorkspaceManuscriptCitations {
+    pub fn collect(ws: &Workspace) -> Self {
+        let mut out = Self::default();
+        let ms_root = ws.root.join("manuscripts");
+        let Ok(entries) = fs::read_dir(&ms_root) else {
+            return out;
+        };
+        let mut slugs: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|s| crate::workspace::is_valid_slug(s))
+            .collect();
+        slugs.sort();
+
+        // Precompute lowercase citation-key -> library source_id map (slug + BibTeX cite keys).
+        let mut lib_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (sid, src) in &ws.library.index.sources {
+            lib_key_map
+                .entry(sid.to_ascii_lowercase())
+                .or_default()
+                .push(sid.clone());
+            if let Some(ref bib) = src.bibtex {
+                for bk in extract_bibtex_cite_keys(bib) {
+                    let low = bk.to_ascii_lowercase();
+                    let entry = lib_key_map.entry(low).or_default();
+                    if !entry.contains(sid) {
+                        entry.push(sid.clone());
+                    }
+                }
+            }
+        }
+
+        for slug in slugs {
+            let Ok(manifest) = super::load_paper_manifest(&ws.root, &slug) else {
+                continue;
+            };
+            out.manuscripts.push((slug.clone(), manifest.title.clone()));
+
+            // 1. Card-backed citations (placed + backing cards) give exact excerpt-level attribution.
+            let mut card_refs: BTreeSet<String> = BTreeSet::new();
+            for (cref, _, _, _) in manifest.placed_cards() {
+                card_refs.insert(cref);
+            }
+            for cref in manifest.backing_cards() {
+                card_refs.insert(cref);
+            }
+            for cref in card_refs {
+                let Some((t_slug, c_slug)) = cref.split_once('/') else {
+                    continue;
+                };
+                let Some(card) = ws.card(t_slug, c_slug) else {
+                    continue;
+                };
+                for raw in &card.frontmatter.sources {
+                    let (sid, ex_opt) = parse_source_ref(raw);
+                    if !sid.is_empty() {
+                        out.by_source
+                            .entry(sid.to_string())
+                            .or_default()
+                            .insert(slug.clone());
+                        if let Some(ex) = ex_opt {
+                            out.by_excerpt
+                                .entry((sid.to_string(), ex.to_string()))
+                                .or_default()
+                                .insert(slug.clone());
+                        }
+                    }
+                }
+                if let Some(ref ae) = card.frontmatter.audited_excerpt {
+                    let (sid, ex_opt) = parse_source_ref(ae);
+                    if !sid.is_empty() {
+                        out.by_source
+                            .entry(sid.to_string())
+                            .or_default()
+                            .insert(slug.clone());
+                        if let Some(ex) = ex_opt {
+                            out.by_excerpt
+                                .entry((sid.to_string(), ex.to_string()))
+                                .or_default()
+                                .insert(slug.clone());
+                        }
+                    }
+                }
+            }
+
+            // 2. Direct `\cite{...}` / `@key` citations in the manuscript's `.tex`/`.typ` file.
+            let rel_src = manifest.rel_source_path(&slug);
+            if let Ok(abs_src) = safe_join(&ws.root, &rel_src)
+                && let Ok(raw) = fs::read_to_string(&abs_src)
+            {
+                let cites: Vec<(usize, String)> = if rel_src.to_ascii_lowercase().ends_with(".typ")
+                {
+                    extract_typst_citation_data(&raw).0
+                } else {
+                    let body = super::precheck::extract_document_body(&raw);
+                    extract_tex_citation_data(&raw, body, 1).cites
+                };
+                for (_, key) in cites {
+                    let low = key.to_ascii_lowercase();
+                    if let Some(sids) = lib_key_map.get(&low) {
+                        for sid in sids {
+                            out.by_source
+                                .entry(sid.clone())
+                                .or_default()
+                                .insert(slug.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 pub(super) fn check_citations_and_sources(
     raw: &str,
     body: &str,
