@@ -1,5 +1,5 @@
 (function () {
-  var B = window.__autocrankBoard;
+  var B = window.Autocrank.board;
   if (!B) return;
   var DATA = B.DATA;
   var inspCookBtn = B.inspCookBtn;
@@ -67,8 +67,8 @@
       B.flushPendingBoardReload();
     }
   }
-  window.autocrankBoardIsLogsOpen = function () { return !!(B.getPreviewOpen() && B.getBottomTab() === "logs"); };
-  window.autocrankBoardToggleLogs = function () {
+  window.Autocrank.boardIsLogsOpen = function () { return !!(B.getPreviewOpen() && B.getBottomTab() === "logs"); };
+  window.Autocrank.boardToggleLogs = function () {
     if (!swarmRun || !swarmRun.cards || !swarmRun.cards.length) return;
     var currentlyOpen = !!(B.getPreviewOpen() && B.getBottomTab() === "logs");
     setSwarmLogsOpen(!currentlyOpen);
@@ -123,7 +123,7 @@
       swarmDrawerErr.hidden = false;
       swarmDrawerErr.textContent = text;
       if (opts && opts.offerCommitMain) {
-        var D = window.autocrankDom;
+        var D = window.Autocrank.dom;
         var btn = D.el("button", {
           type: "button",
           className: "btn ctrl-sm primary",
@@ -224,7 +224,7 @@
     if (!same) {
       closeSwarmStream();
       swarmLogPre.textContent = "";
-      var swarmAppender = window.autocrankDom.createLogAppender(swarmLogPre, { stickToBottom: true });
+      var swarmAppender = window.Autocrank.dom.createLogAppender(swarmLogPre, { stickToBottom: true });
       var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/stream/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
       swarmEs = new EventSource(url);
       swarmEs.onmessage = function (ev) {
@@ -251,8 +251,8 @@
         if (idleLblEmpty) swarmBtn.textContent = idleLblEmpty;
       }
       B.syncBottomDrawer();
-      if (typeof window.autocrankSyncSwarmIndicator === "function") {
-        window.autocrankSyncSwarmIndicator(null);
+      if (typeof window.Autocrank.syncSwarmIndicator === "function") {
+        window.Autocrank.syncSwarmIndicator(null);
       }
       closeSwarmStream();
       var focusEmpty = B.getFocusId();
@@ -273,7 +273,7 @@
         el.classList.toggle("is-swarm-active", active);
       }
       if (swarmChips) {
-        var D = window.autocrankDom;
+        var D = window.Autocrank.dom;
         swarmChips.appendChild(D.el("button", {
           type: "button",
           className: "cb-swarm-worker" + (c.key === swarmSelectedKey ? " active" : ""),
@@ -301,8 +301,8 @@
         swarmBtn.textContent = run.active ? "Cooking\u2026" : idleLbl;
       }
     }
-    if (typeof window.autocrankSyncSwarmIndicator === "function") {
-      window.autocrankSyncSwarmIndicator(run);
+    if (typeof window.Autocrank.syncSwarmIndicator === "function") {
+      window.Autocrank.syncSwarmIndicator(run);
     }
 
     if (selectedCardObj && swarmLogsOpen) {
@@ -342,7 +342,7 @@
       .finally(scheduleSwarmPoll);
   }
 
-  window.autocrankBoardOnSwarmUpdate = function (next) {
+  window.Autocrank.boardOnSwarmUpdate = function (next) {
     if (!next) {
       swarmSelectedKey = null;
       B.setBottomTab("preview");
@@ -374,14 +374,14 @@
     clearSwarmDrawerError();
     setSwarmLandBusy(true);
     var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/land/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
-    window.autocrankDom.postJson(url, undefined, { csrf: DATA.csrf })
+    window.Autocrank.dom.postJson(url, undefined, { csrf: DATA.csrf })
       .then(function (res) {
         setSwarmLandBusy(false);
         if (res.ok) {
           clearSwarmDrawerError();
           renderSwarmState(res.body);
           B.saveRestoreState();
-          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
           window.location.reload();
         } else {
           if (res.body && res.body.run) renderSwarmState(res.body.run);
@@ -417,7 +417,7 @@
         }, 120);
       }
       var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/fidelity/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
-      window.autocrankDom.postJson(url, {}, { csrf: DATA.csrf })
+      window.Autocrank.dom.postJson(url, {}, { csrf: DATA.csrf })
         .then(function (res) {
           if (fidStreamTimer) { clearTimeout(fidStreamTimer); fidStreamTimer = null; }
           if (res.ok && res.body) {
@@ -460,7 +460,7 @@
     clearSwarmDrawerError();
     setSwarmDiscardBusy(true);
     var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/discard/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
-    window.autocrankDom.postJson(url, undefined, { csrf: DATA.csrf })
+    window.Autocrank.dom.postJson(url, undefined, { csrf: DATA.csrf })
       .then(function (res) {
         setSwarmDiscardBusy(false);
         if (res.ok && res.body) {
@@ -480,7 +480,7 @@
 
   // ---- Swarm preflight modal & wave launcher ----
   function createSwarmPreflight(ctx) {
-    var D = window.autocrankDom;
+    var D = window.Autocrank.dom;
     var $id = D.byId;
     var B = ctx.B;
     var DATA = ctx.DATA;

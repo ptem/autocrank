@@ -47,7 +47,7 @@ def _suite_a_local_edit_and_409(
             })()""",
         return_by_value=False,
     )
-    dirty_after_edit = bool(eval_js(cdp, "window.AUTOCRANK_DIRTY === true"))
+    dirty_after_edit = bool(eval_js(cdp, "window.Autocrank.dirty === true"))
     cdp.events.clear()
     eval_js(
         cdp,
@@ -95,7 +95,7 @@ def _suite_a_local_edit_and_409(
               return {
                 alertTxt,
                 keptDraft: taVal.includes('QA_UNSAVED_CONFLICT_DRAFT'),
-                stillDirty: window.AUTOCRANK_DIRTY === true,
+                stillDirty: window.Autocrank.dirty === true,
                 confirmCalls: window.__confirmCalls,
                 stayedPath: location.pathname,
               };

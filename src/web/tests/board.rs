@@ -1156,11 +1156,11 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(wb.contains(r#"data-live-rail="1""#));
     assert!(wb.contains(r#"src="/assets/js/workbench.js?v="#));
     assert!(wb.contains(r#"src="/assets/js/swarm-strip.js?v="#));
-    assert!(core_js.contains("window.autocrankEnsureLiveChip = function (sw, stageCode)"));
+    assert!(core_js.contains("window.Autocrank.ensureLiveChip = function (sw, stageCode)"));
     assert!(wb_js.contains("setInterval(tickRailElapsed, 1000)"));
     assert!(nav_js.contains("applyResponsiveViewMode(true)"));
-    assert!(wb_js.contains("window.__autocrankJobRedirectTimer"));
-    assert!(nav_js.contains("window.autocrankEnsureLiveSync"));
+    assert!(wb_js.contains("window.Autocrank.jobRedirectTimer"));
+    assert!(nav_js.contains("window.Autocrank.ensureLiveSync"));
     assert!(nav_js.contains("function getJobLogEl()"));
     assert!(nav_js.contains("var lastPathSearch = location.pathname + location.search;"));
     assert!(swarm_strip_js.contains("var swarmPollGen = 0;"));
@@ -1168,7 +1168,7 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     let notes_job = app.get_ok("/t/t1/notes?file=paper.tex&job=j1").await;
     assert!(notes_job.contains(r#"src="/assets/js/workbench.js?v="#));
     assert!(notes_job.contains(r#"data-job-stream-url="/api/jobs/j1/stream""#));
-    assert!(wb_js.contains("window.__autocrankJobES = es;"));
+    assert!(wb_js.contains("window.Autocrank.jobES = es;"));
 }
 
 #[tokio::test]

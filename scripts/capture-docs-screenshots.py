@@ -241,7 +241,7 @@ def main() -> int:
             {
                 "name": "settings-local",
                 "path": "/t/spectral-gap/c/cheeger-inequality",
-                "after_js": "window.autocrankOpenSettingsOverlay(null, { thread: 'spectral-gap', section: 'appearance', scope: 'repo' })",
+                "after_js": "window.Autocrank.openSettingsOverlay(null, { thread: 'spectral-gap', section: 'appearance', scope: 'repo' })",
                 "ready_js": "document.querySelector('#settings-dialog[open] [data-settings-root=\"1\"][data-settings-scope=\"repo\"]') !== null",
             },
         ]

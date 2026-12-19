@@ -8,8 +8,8 @@
     var shell = document.getElementById("ms-shell");
     if (!shell) return;
 
-    function bridge() { return window.autocrankManuscript || null; }
-    var esc = window.autocrankDom.esc;
+    function bridge() { return window.Autocrank.manuscript || null; }
+    var esc = window.Autocrank.dom.esc;
 
     // ---- 1. Undo-safe textarea insertion (preserves native browser Ctrl/Cmd+Z stack) ----
     function insertTextareaText(ta, start, end, text) {
@@ -38,7 +38,7 @@
       }
       ta.scrollTop = prevScroll;
     }
-    window.autocrankInsertTextareaText = insertTextareaText;
+    window.Autocrank.insertTextareaText = insertTextareaText;
 
     // ---- 2. Rich XSS-safe LaTeX preview (nested enumerate/itemize, balanced braces, math-safe) ----
     function findBalancedBrace(s, openIdx) {
@@ -500,7 +500,7 @@
       var graph = (b && b.cfg && b.cfg.loomGraph) || {};
       var html = renderLatexBlock(ta.value, graph);
       prev.innerHTML = html || '<span class="small subtle">Empty prose block.</span>';
-      if (typeof window.renderAutocrankMath === "function") window.renderAutocrankMath(prev);
+      if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(prev);
     }
 
     shell.addEventListener("click", function (ev) {
@@ -618,9 +618,9 @@
         b.jumpToSection(it.id);
       } else if (it.kind === "slot" && b && typeof b.jumpToSlot === "function") {
         b.jumpToSlot(it.id);
-      } else if (it.kind === "ghost" && typeof window.autocrankOpenCardModal === "function") {
+      } else if (it.kind === "ghost" && typeof window.Autocrank.openCardModal === "function") {
         var sp = it.id.split("/");
-        if (sp.length === 2) window.autocrankOpenCardModal(sp[0], sp[1]);
+        if (sp.length === 2) window.Autocrank.openCardModal(sp[0], sp[1]);
       }
     }
 
@@ -668,7 +668,7 @@
     });
 
     // Keyboard support for Fisheye ribs (Enter/Space) and Gates drawer focus management (Tab/open/close)
-    window.autocrankSyncManuscriptGatesFocus = function (isOpen, wasOpen) {
+    window.Autocrank.syncManuscriptGatesFocus = function (isOpen, wasOpen) {
       var rightEl = document.getElementById("ms-right");
       var gatesBtn = document.getElementById("ms-gates-btn");
       if (isOpen && !wasOpen && rightEl) {
@@ -726,8 +726,8 @@
     if (!shell) return;
     var lastActiveTa = null;
 
-    function bridge() { return window.autocrankManuscript || null; }
-    var esc = window.autocrankDom.esc;
+    function bridge() { return window.Autocrank.manuscript || null; }
+    var esc = window.Autocrank.dom.esc;
     function getSlug() {
       var b = bridge();
       return (b && b.cfg && b.cfg.slug) || shell.getAttribute("data-ms-slug") || "";
@@ -743,7 +743,7 @@
     function ackVersion() {
       var b = bridge();
       if (b && typeof b.ackVersion === "function") b.ackVersion();
-      else if (typeof window.autocrankAckWorkspaceVersion === "function") window.autocrankAckWorkspaceVersion();
+      else if (typeof window.Autocrank.ackWorkspaceVersion === "function") window.Autocrank.ackWorkspaceVersion();
     }
     function notify(msg, isErr) {
       var b = bridge();
@@ -755,7 +755,7 @@
     }
 
     function postJson(url, payload) {
-      return window.autocrankDom.postJson(url, payload || {}, {
+      return window.Autocrank.dom.postJson(url, payload || {}, {
         headers: { "Accept": "application/json" }
       });
     }
@@ -964,7 +964,7 @@
         var oldDrawer = slab.querySelector(".ms-slab-editor");
         if (oldDrawer) oldDrawer.hidden = true;
         if (body) body.hidden = false;
-        window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
+        window.Autocrank.dirty = !!shell.querySelector(".is-editing");
         redrawLoom();
         return;
       }
@@ -980,7 +980,7 @@
         if (host) host.hidden = false;
         if (drawer) drawer.hidden = false;
         if (body) body.hidden = true;
-        window.AUTOCRANK_DIRTY = true;
+        window.Autocrank.dirty = true;
         if (drawer) {
           observeEditorWidth(drawer);
           growDrawerTextareas(drawer);
@@ -1112,7 +1112,7 @@
         var sec = wrap.closest(".ms-sec-block");
         var body = sec && sec.querySelector(":scope > .ms-sec-body");
         if (body) body.hidden = false;
-        window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
+        window.Autocrank.dirty = !!shell.querySelector(".is-editing");
         var b = bridge();
         if (b && typeof b.applyPartial === "function" && res.body.partial) {
           b.applyPartial(res.body.partial, null, null);
@@ -1136,8 +1136,8 @@
       }
       var pos = ta.selectionStart != null ? ta.selectionStart : ta.value.length;
       var end = ta.selectionEnd != null ? ta.selectionEnd : pos;
-      if (typeof window.autocrankInsertTextareaText === "function") {
-        window.autocrankInsertTextareaText(ta, pos, end, snip);
+      if (typeof window.Autocrank.insertTextareaText === "function") {
+        window.Autocrank.insertTextareaText(ta, pos, end, snip);
       } else {
         ta.value = ta.value.slice(0, pos) + snip + ta.value.slice(end);
         ta.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1194,7 +1194,7 @@
           var nextOpen = ed.hidden;
           ed.hidden = !nextOpen;
           hdr.classList.toggle("is-editing", nextOpen);
-          window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
+          window.Autocrank.dirty = !!shell.querySelector(".is-editing");
         }
         return;
       }
@@ -1203,7 +1203,7 @@
         var edC = document.getElementById("ms-meta-editor");
         if (edC) edC.hidden = true;
         if (hdrC) hdrC.classList.remove("is-editing");
-        window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
+        window.Autocrank.dirty = !!shell.querySelector(".is-editing");
         return;
       }
       var saveMeta = target.closest("[data-ms-save-meta]");
@@ -1374,7 +1374,7 @@
               hdrBtn.textContent = opening ? "Done § TeX" : "Section TeX";
             }
             if (opening) wrap.querySelectorAll("textarea.ms-tex-ta").forEach(autoGrow);
-            window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
+            window.Autocrank.dirty = !!shell.querySelector(".is-editing");
             redrawLoom();
           }
         }
@@ -1400,7 +1400,7 @@
     });
 
     // Expose Stage-3 opener for double-click shortcut in manuscript.js
-    window.autocrankOpenManuscriptSlotEditor = function (slab) {
+    window.Autocrank.openManuscriptSlotEditor = function (slab) {
       setSlotEditing(slab, true);
     };
   })();
@@ -1416,7 +1416,7 @@
     var refreshTimer = 0;
 
     function bridge() {
-      return window.autocrankManuscript || null;
+      return window.Autocrank.manuscript || null;
     }
 
     function getSlug() {
@@ -1426,7 +1426,7 @@
     }
 
     function getCsrf() {
-      return window.autocrankDom ? window.autocrankDom.csrf() : "";
+      return window.Autocrank.dom ? window.Autocrank.dom.csrf() : "";
     }
 
     function readAuditOptions() {
@@ -1459,7 +1459,7 @@
         box.id = "ms-live-job-box";
         seamPanel.appendChild(box);
       }
-      var esc = window.autocrankDom ? window.autocrankDom.esc : function (s) { return String(s || ""); };
+      var esc = window.Autocrank.dom ? window.Autocrank.dom.esc : function (s) { return String(s || ""); };
       box.hidden = false;
       box.innerHTML =
         '<div class="ms-job-head">' +
@@ -1479,9 +1479,9 @@
         try { activeEs.close(); } catch (_) {}
         activeEs = null;
       }
-      if (window.__autocrankJobES) {
-        try { window.__autocrankJobES.close(); } catch (_) {}
-        window.__autocrankJobES = null;
+      if (window.Autocrank.jobES) {
+        try { window.Autocrank.jobES.close(); } catch (_) {}
+        window.Autocrank.jobES = null;
       }
     }
 
@@ -1497,7 +1497,7 @@
       logEl._msStreamed = true;
       var es = new EventSource("/api/jobs/" + encodeURIComponent(jobId) + "/stream");
       activeEs = es;
-      window.__autocrankJobES = es;
+      window.Autocrank.jobES = es;
 
       function finishJob(refresh) {
         closeStream();
@@ -1517,7 +1517,7 @@
         }
       }
 
-      var auditAppender = window.autocrankDom.createLogAppender(logEl);
+      var auditAppender = window.Autocrank.dom.createLogAppender(logEl);
       es.onmessage = function (ev) {
         var line = ev.data || "";
         auditAppender.push(line);
@@ -1581,7 +1581,7 @@
     function openAuditReport(kind, slot) {
       var slug = getSlug();
       var dlg = document.getElementById("ms-ref-report-modal");
-      if (!slug || !dlg || typeof window.autocrankOpenRefereeReportModal !== "function") return;
+      if (!slug || !dlg || typeof window.Autocrank.openRefereeReportModal !== "function") return;
       var url = "/manuscript/" + encodeURIComponent(slug) + "/audit-report?kind=" + encodeURIComponent(kind || "seam");
       if (slot) url += "&slot=" + encodeURIComponent(slot);
       fetch(url, { headers: { "Accept": "application/json" }, cache: "no-store" })
@@ -1592,7 +1592,7 @@
         })
         .then(function (res) {
           if (res.ok && res.data && !res.data.error) {
-            window.autocrankOpenRefereeReportModal(dlg, res.data);
+            window.Autocrank.openRefereeReportModal(dlg, res.data);
           } else {
             toast((res.data && res.data.error) || "Could not load audit report.", true);
           }

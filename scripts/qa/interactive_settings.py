@@ -25,7 +25,7 @@ def run_settings_overlay_suite(
         cdp,
         """(() => {
               window.__wbKeepAlive = 'stay';
-              window.AUTOCRANK_DIRTY = true;
+              window.Autocrank.dirty = true;
               document.querySelector('[data-settings-trigger="1"]')?.click();
             })()""",
         return_by_value=False,
@@ -49,7 +49,7 @@ def run_settings_overlay_suite(
                 ok: true,
                 themeNow: document.documentElement.getAttribute('data-theme'),
                 widthNow: document.documentElement.getAttribute('data-preview-width'),
-                dirtyKept: window.AUTOCRANK_DIRTY === true,
+                dirtyKept: window.Autocrank.dirty === true,
                 token: window.__wbKeepAlive,
                 busySpin: document.documentElement.classList.contains('is-busy'),
               };
@@ -130,8 +130,8 @@ def run_settings_overlay_suite(
         cdp,
         """(() => {
               const dlg = document.getElementById('settings-dialog');
-              const dirtyStillTrue = window.AUTOCRANK_DIRTY === true;
-              window.AUTOCRANK_DIRTY = false;
+              const dirtyStillTrue = window.Autocrank.dirty === true;
+              window.Autocrank.dirty = false;
               return { closed: !!dlg && !dlg.open, emptied: !!dlg && dlg.innerHTML === '', dirtyStillTrue };
             })()""",
     ) or {}

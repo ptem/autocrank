@@ -444,7 +444,7 @@ def run_manuscript_interactive_suite(
     eval_js(
         cdp,
         "document.querySelectorAll('#ms-paper-doc .katex-display.is-overfull').forEach((n) => n.classList.remove('is-overfull')); "
-        "window.autocrankSoftRefreshManuscript && window.autocrankSoftRefreshManuscript();",
+        "window.Autocrank.softRefreshManuscript && window.Autocrank.softRefreshManuscript();",
         return_by_value=False,
     )
     soft_ref_ok = wait_until(

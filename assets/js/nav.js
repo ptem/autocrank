@@ -1,4 +1,4 @@
-window.autocrankSyncTopbarThread = function (target) {
+window.Autocrank.syncTopbarThread = function (target) {
   if (!target || !document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return false;
   var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
   if (!sel) return false;
@@ -30,22 +30,22 @@ window.autocrankSyncTopbarThread = function (target) {
   });
   var swarmOpen = document.getElementById("swarm-strip-open");
   if (swarmOpen) swarmOpen.setAttribute("href", "/t/" + enc + "/graph");
-  if (typeof window.autocrankSyncBoardScope === "function") {
-    window.autocrankSyncBoardScope();
+  if (typeof window.Autocrank.syncBoardScope === "function") {
+    window.Autocrank.syncBoardScope();
   }
   return true;
 };
 
-window.autocrankSyncLibraryThread = function () {
+window.Autocrank.syncLibraryThread = function () {
   if (!document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return;
   if (!/^\/library(\/|$)/.test(location.pathname)) return;
   var urlT = null;
   try { urlT = new URLSearchParams(location.search || "").get("t"); } catch (_) {}
   var saved = null;
   try { saved = sessionStorage.getItem("autocrank_last_thread"); } catch (_) {}
-  var target = (!window.__autocrankLibUrlSynced && urlT) ? urlT : (saved || urlT);
-  window.__autocrankLibUrlSynced = true;
-  if (!window.autocrankSyncTopbarThread(target)) return;
+  var target = (!window.Autocrank.libUrlSynced && urlT) ? urlT : (saved || urlT);
+  window.Autocrank.libUrlSynced = true;
+  if (!window.Autocrank.syncTopbarThread(target)) return;
   var enc = encodeURIComponent(target);
   if (urlT && urlT !== target && window.history && typeof window.history.replaceState === "function") {
     try {
@@ -57,12 +57,12 @@ window.autocrankSyncLibraryThread = function () {
   document.querySelectorAll("input.js-active-thread").forEach(function (inp) {
     inp.value = target;
   });
-  if (typeof window.autocrankOnLibraryThreadChange === "function") {
-    window.autocrankOnLibraryThreadChange(target);
+  if (typeof window.Autocrank.onLibraryThreadChange === "function") {
+    window.Autocrank.onLibraryThreadChange(target);
   }
 };
 
-window.autocrankSyncBoardScope = function () {
+window.Autocrank.syncBoardScope = function () {
   if (!document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return;
   var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
   if (!sel || sel.options.length <= 1) return;
@@ -101,7 +101,7 @@ window.autocrankSyncBoardScope = function () {
   }
 };
 
-window.autocrankSwitchThread = function (sel) {
+window.Autocrank.switchThread = function (sel) {
   if (!sel || !sel.value) return;
   var next = sel.value;
   var enc = encodeURIComponent(next);
@@ -109,19 +109,19 @@ window.autocrankSwitchThread = function (sel) {
   var isStatic = !!(document.body && document.body.hasAttribute("data-static-export")) || location.protocol === "file:";
   var p = location.pathname || "";
 
-  if ((activeTab === "library" || /^\/library(\/|$)/.test(p)) && !isStatic && typeof window.autocrankSyncLibraryThread === "function") {
+  if ((activeTab === "library" || /^\/library(\/|$)/.test(p)) && !isStatic && typeof window.Autocrank.syncLibraryThread === "function") {
     try { sessionStorage.setItem("autocrank_last_thread", next); } catch (_) {}
-    window.autocrankSyncLibraryThread();
+    window.Autocrank.syncLibraryThread();
     return;
   }
 
-  if (window.AUTOCRANK_DIRTY) {
+  if (window.Autocrank.dirty) {
     if (!window.confirm("You have unsaved edits. Discard them and switch threads?")) {
       var curOpt = sel.querySelector("option[selected]");
       if (curOpt) sel.value = curOpt.value;
       return;
     }
-    window.AUTOCRANK_DIRTY = false;
+    window.Autocrank.dirty = false;
   }
 
   if (!isStatic) {
@@ -161,7 +161,7 @@ window.autocrankSwitchThread = function (sel) {
     dest = "/t/" + enc;
   }
 
-  if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+  if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
   window.location = dest;
 };
 
@@ -176,16 +176,16 @@ document.addEventListener("DOMContentLoaded", function () {
       if (qt) {
         try { sessionStorage.setItem("autocrank_last_thread", qt); } catch (_) {}
       }
-      window.autocrankSyncLibraryThread();
+      window.Autocrank.syncLibraryThread();
     }
-    window.autocrankSyncBoardScope();
+    window.Autocrank.syncBoardScope();
   }
 
-  var cfg = window.__autocrankShellConfig || {};
+  var cfg = window.Autocrank.shellConfig || {};
   if (cfg.liveSync && typeof fetch === "function" && location.protocol !== "file:") {
     var lastFp = null;
     var pollTimer = null;
-    window.__autocrankPendingReload = false;
+    window.Autocrank.pendingReload = false;
     function isSwarmLogOpen() {
       var sp = document.getElementById("cb-swarm-log-pane");
       var sd = document.getElementById("cb-swarm-drawer");
@@ -196,11 +196,11 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     function hasActiveJobLog() {
       if (!getJobLogEl()) return false;
-      var es = window.__autocrankJobES;
+      var es = window.Autocrank.jobES;
       return !!(es && es.readyState !== 2);
     }
     function isLibTreeEditing() {
-      return typeof window.__autocrankIsLibTreeEditing === "function" && window.__autocrankIsLibTreeEditing();
+      return typeof window.Autocrank.isLibTreeEditing === "function" && window.Autocrank.isLibTreeEditing();
     }
     function isTypingInput(el) {
       if (!el) return false;
@@ -210,15 +210,15 @@ document.addEventListener("DOMContentLoaded", function () {
     function checkWorkspaceVersion() {
       if (document.visibilityState === "hidden") return;
       var openDialogNow = document.querySelector("dialog[open]");
-      if (window.__autocrankPendingReload && !openDialogNow && !isSwarmLogOpen() && !getJobLogEl() && !isLibTreeEditing()) {
+      if (window.Autocrank.pendingReload && !openDialogNow && !isSwarmLogOpen() && !getJobLogEl() && !isLibTreeEditing()) {
         var typingNow = isTypingInput(document.activeElement);
         var openPopNow = document.querySelector("details.pop-wrap[open]");
-        if (!window.AUTOCRANK_DIRTY && !typingNow && !openPopNow) {
-          window.__autocrankPendingReload = false;
-          if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {
+        if (!window.Autocrank.dirty && !typingNow && !openPopNow) {
+          window.Autocrank.pendingReload = false;
+          if (typeof window.Autocrank.softRefreshLibrary === "function" && window.Autocrank.softRefreshLibrary()) {
             return;
           }
-          if (typeof window.autocrankSoftRefreshManuscript === "function" && window.autocrankSoftRefreshManuscript()) {
+          if (typeof window.Autocrank.softRefreshManuscript === "function" && window.Autocrank.softRefreshManuscript()) {
             return;
           }
           if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
@@ -241,18 +241,18 @@ document.addEventListener("DOMContentLoaded", function () {
             } else if (getJobLogEl()) {
               var jb = document.getElementById("sync-banner");
               if (jb) jb.classList.add("visible");
-              else window.__autocrankPendingReload = true;
+              else window.Autocrank.pendingReload = true;
             } else if (openDialog || isSwarmLogOpen() || isLibTreeEditing()) {
-              window.__autocrankPendingReload = true;
-            } else if (window.AUTOCRANK_DIRTY || typing || openPop) {
+              window.Autocrank.pendingReload = true;
+            } else if (window.Autocrank.dirty || typing || openPop) {
               var b = document.getElementById("sync-banner");
               if (b) b.classList.add("visible");
-              else window.__autocrankPendingReload = true;
+              else window.Autocrank.pendingReload = true;
             } else {
-              if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {
+              if (typeof window.Autocrank.softRefreshLibrary === "function" && window.Autocrank.softRefreshLibrary()) {
                 return;
               }
-              if (typeof window.autocrankSoftRefreshManuscript === "function" && window.autocrankSoftRefreshManuscript()) {
+              if (typeof window.Autocrank.softRefreshManuscript === "function" && window.Autocrank.softRefreshManuscript()) {
                 return;
               }
               if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
@@ -262,19 +262,19 @@ document.addEventListener("DOMContentLoaded", function () {
         })
         .catch(function () {});
     }
-    window.autocrankAckWorkspaceVersion = function () {
+    window.Autocrank.ackWorkspaceVersion = function () {
       fetch("/api/version", { cache: "no-store" })
         .then(function (r) { return r.ok ? r.text() : null; })
         .then(function (fp) { if (fp) lastFp = fp; })
         .catch(function () {});
     };
-    window.autocrankEnsureLiveSync = function () {
+    window.Autocrank.ensureLiveSync = function () {
       if (!pollTimer) {
         checkWorkspaceVersion();
         pollTimer = setInterval(checkWorkspaceVersion, 2000);
       }
     };
-    window.autocrankEnsureLiveSync();
+    window.Autocrank.ensureLiveSync();
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible") checkWorkspaceVersion();
     });
@@ -327,7 +327,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var wbCenter = document.getElementById("wb-center");
     var wbRight = document.getElementById("wb-right");
     if (!wbCenter || !wbRight) {
-      if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+      if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
       location.assign(targetUrl);
       return;
     }
@@ -341,8 +341,8 @@ document.addEventListener("DOMContentLoaded", function () {
 
     wbCenter.innerHTML = data.center_html || "";
     wbRight.innerHTML = data.right_html || "";
-    window.AUTOCRANK_DIRTY = false;
-    window.__autocrankPendingReload = false;
+    window.Autocrank.dirty = false;
+    window.Autocrank.pendingReload = false;
     var wbSyncBanner = document.getElementById("sync-banner");
     if (wbSyncBanner) wbSyncBanner.classList.remove("visible");
     if (data.title) document.title = data.title;
@@ -352,22 +352,22 @@ document.addEventListener("DOMContentLoaded", function () {
       window.htmx.process(wbRight);
     }
     initRightRailTabs();
-    if (typeof window.renderWorkbenchMath === "function") {
-      window.renderWorkbenchMath(wbCenter, wbRight, null, { preserveScroll: !!(opts && opts.preserveScroll) });
+    if (typeof window.Autocrank.renderWorkbenchMath === "function") {
+      window.Autocrank.renderWorkbenchMath(wbCenter, wbRight, null, { preserveScroll: !!(opts && opts.preserveScroll) });
     } else {
       renderAutocrankMath(wbCenter);
       renderAutocrankMath(wbRight);
     }
 
     if (
-      window.AUTOCRANK_MANUAL_MODE
+      window.Autocrank.manualMode
       && prevViewMode
       && prevViewMode !== "diff"
       && document.querySelector('[data-mode-btn="' + prevViewMode + '"]')
     ) {
       setViewMode(prevViewMode, true);
     } else {
-      window.AUTOCRANK_MANUAL_MODE = false;
+      window.Autocrank.manualMode = false;
       applyResponsiveViewMode(true);
     }
 
@@ -410,8 +410,8 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     lastPathSearch = location.pathname + location.search;
     lastHref = location.href;
-    if (typeof window.autocrankEnsureLiveSync === "function") {
-      window.autocrankEnsureLiveSync();
+    if (typeof window.Autocrank.ensureLiveSync === "function") {
+      window.Autocrank.ensureLiveSync();
     }
     if (opts && opts.hash) {
       var anchor = document.getElementById(opts.hash.slice(1));
@@ -423,7 +423,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
   var lastPathSearch = location.pathname + location.search;
   var lastHref = location.href;
-  window.autocrankSyncNavUrl = function () {
+  window.Autocrank.syncNavUrl = function () {
     lastPathSearch = location.pathname + location.search;
     lastHref = location.href;
   };
@@ -438,24 +438,24 @@ document.addEventListener("DOMContentLoaded", function () {
       try { navCtrl.abort(); } catch (_) {}
     }
     navCtrl = typeof AbortController === "function" ? new AbortController() : null;
-    if (window.__autocrankJobES) {
-      try { window.__autocrankJobES.close(); } catch (_) {}
-      window.__autocrankJobES = null;
+    if (window.Autocrank.jobES) {
+      try { window.Autocrank.jobES.close(); } catch (_) {}
+      window.Autocrank.jobES = null;
     }
-    if (window.__autocrankJobRedirectTimer) {
-      clearTimeout(window.__autocrankJobRedirectTimer);
-      window.__autocrankJobRedirectTimer = null;
+    if (window.Autocrank.jobRedirectTimer) {
+      clearTimeout(window.Autocrank.jobRedirectTimer);
+      window.Autocrank.jobRedirectTimer = null;
     }
 
     var didStartBusy = false;
-    if (typeof window.autocrankBusyStart === "function") {
-      window.autocrankBusyStart();
+    if (typeof window.Autocrank.busyStart === "function") {
+      window.Autocrank.busyStart();
       didStartBusy = true;
     }
     function endBusy() {
       if (didStartBusy) {
         didStartBusy = false;
-        if (typeof window.autocrankBusyEnd === "function") window.autocrankBusyEnd();
+        if (typeof window.Autocrank.busyEnd === "function") window.Autocrank.busyEnd();
       }
     }
 
@@ -476,12 +476,12 @@ document.addEventListener("DOMContentLoaded", function () {
         if (seq !== navSeq) return;
         if (opts && opts.preserveScroll) {
           var act = document.activeElement;
-          var libEditing = typeof window.__autocrankIsLibTreeEditing === "function" && window.__autocrankIsLibTreeEditing();
+          var libEditing = typeof window.Autocrank.isLibTreeEditing === "function" && window.Autocrank.isLibTreeEditing();
           var activeEditing = !!(
             act && (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT" || act.isContentEditable)
           );
-          if (window.AUTOCRANK_DIRTY || document.querySelector("dialog[open]") || activeEditing || libEditing) {
-            window.__autocrankPendingReload = true;
+          if (window.Autocrank.dirty || document.querySelector("dialog[open]") || activeEditing || libEditing) {
+            window.Autocrank.pendingReload = true;
             return;
           }
         }
@@ -497,7 +497,7 @@ document.addEventListener("DOMContentLoaded", function () {
         if (err && err.name === "AbortError") return;
         if (seq !== navSeq) return;
         if (!(opts && opts.preserveScroll)) {
-          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
           location.assign(urlObj.href);
         }
       });
@@ -519,17 +519,17 @@ document.addEventListener("DOMContentLoaded", function () {
     if (url.origin !== location.origin) return;
 
     if (a.hasAttribute("data-settings-trigger") || a.hasAttribute("data-settings-open")) {
-      if (typeof window.autocrankOpenSettingsOverlay === "function") {
+      if (typeof window.Autocrank.openSettingsOverlay === "function") {
         ev.preventDefault();
-        window.autocrankOpenSettingsOverlay(a);
+        window.Autocrank.openSettingsOverlay(a);
         return;
       }
-      var sUrl = window.__autocrankShellConfig && window.__autocrankShellConfig.settingsJsUrl;
+      var sUrl = window.Autocrank.shellConfig && window.Autocrank.shellConfig.settingsJsUrl;
       if (sUrl && document.getElementById("settings-dialog")) {
         ev.preventDefault();
-        var pending = window.__autocrankSettingsJsPromise;
+        var pending = window.Autocrank.settingsJsPromise;
         if (!pending) {
-          pending = window.__autocrankSettingsJsPromise = new Promise(function (resolve, reject) {
+          pending = window.Autocrank.settingsJsPromise = new Promise(function (resolve, reject) {
             var sc = document.createElement("script");
             sc.src = sUrl;
             sc.onload = resolve;
@@ -538,8 +538,8 @@ document.addEventListener("DOMContentLoaded", function () {
           });
         }
         pending.then(function () {
-          if (typeof window.autocrankOpenSettingsOverlay === "function") {
-            window.autocrankOpenSettingsOverlay(a);
+          if (typeof window.Autocrank.openSettingsOverlay === "function") {
+            window.Autocrank.openSettingsOverlay(a);
           } else {
             location.assign(a.href);
           }
@@ -551,12 +551,12 @@ document.addEventListener("DOMContentLoaded", function () {
     }
 
     var samePathSearch = url.pathname + url.search === location.pathname + location.search;
-    if (!samePathSearch && window.AUTOCRANK_DIRTY) {
+    if (!samePathSearch && window.Autocrank.dirty) {
       if (!window.confirm("You have unsaved edits. Discard them and switch views?")) {
         ev.preventDefault();
         return;
       }
-      window.AUTOCRANK_DIRTY = false;
+      window.Autocrank.dirty = false;
     }
 
     var allowSoft = !isStaticOrFile() && !a.hasAttribute("data-no-soft-nav");
@@ -578,13 +578,13 @@ document.addEventListener("DOMContentLoaded", function () {
         if (libT) {
           url.searchParams.set("t", libT);
           ev.preventDefault();
-          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
           location.assign(url.pathname + url.search + (url.hash || ""));
           return;
         }
       }
-      if (!samePathSearch && typeof window.autocrankBusyNav === "function") {
-        window.autocrankBusyNav();
+      if (!samePathSearch && typeof window.Autocrank.busyNav === "function") {
+        window.Autocrank.busyNav();
       }
       return;
     }
@@ -609,12 +609,12 @@ document.addEventListener("DOMContentLoaded", function () {
       lastHref = location.href;
       return;
     }
-    if (window.AUTOCRANK_DIRTY) {
+    if (window.Autocrank.dirty) {
       if (!window.confirm("You have unsaved edits. Discard them and switch views?")) {
         try { history.pushState(null, "", lastHref); } catch (_) {}
         return;
       }
-      window.AUTOCRANK_DIRTY = false;
+      window.Autocrank.dirty = false;
     }
     lastPathSearch = nextPathSearch;
     lastHref = location.href;
@@ -623,7 +623,7 @@ document.addEventListener("DOMContentLoaded", function () {
     } else if (isMountedLibraryUrl(url)) {
       return;
     } else {
-      if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+      if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
       location.reload();
     }
   });

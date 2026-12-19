@@ -1,4 +1,4 @@
-window.AUTOCRANK_MANUAL_MODE = false;
+window.Autocrank.manualMode = false;
 
 function setViewMode(mode, persist) {
   document.documentElement.removeAttribute("data-boot-wb-mode");
@@ -12,7 +12,7 @@ function setViewMode(mode, persist) {
     b.classList.toggle("active", b.getAttribute("data-mode-btn") === mode);
   });
   if (persist !== false) {
-    window.AUTOCRANK_MANUAL_MODE = true;
+    window.Autocrank.manualMode = true;
   }
 }
 
@@ -56,7 +56,7 @@ function inspectLeanCheck(idx, line) {
 
 function applyResponsiveViewMode(force) {
   var ws = document.getElementById("split-ws");
-  if (!ws || ws.hasAttribute("data-readonly") || (!force && window.AUTOCRANK_MANUAL_MODE)) return;
+  if (!ws || ws.hasAttribute("data-readonly") || (!force && window.Autocrank.manualMode)) return;
   if (ws.hasAttribute("data-keep-editor")) {
     setViewMode(window.innerWidth >= 1100 ? "split" : "edit", false);
     return;
@@ -68,6 +68,7 @@ function applyResponsiveViewMode(force) {
   }
   setViewMode(window.innerWidth >= 1720 ? "split" : "preview", false);
 }
+window.Autocrank.applyResponsiveViewMode = applyResponsiveViewMode;
 
 function setRightRailTab(tab, persist) {
   var bar = document.querySelector(".rr-tabs");
@@ -82,9 +83,9 @@ function setRightRailTab(tab, persist) {
   document.querySelectorAll(".rr-panel[data-rr-panel]").forEach(function (p) {
     p.classList.toggle("active", p.getAttribute("data-rr-panel") === tab);
   });
-  if (target.dataset && target.dataset.acMathDone !== "1" && typeof window.renderAutocrankMath === "function") {
+  if (target.dataset && target.dataset.acMathDone !== "1" && typeof window.Autocrank.renderMath === "function") {
     target.dataset.acMathDone = "1";
-    window.renderAutocrankMath(target);
+    window.Autocrank.renderMath(target);
   }
   if (persist !== false) {
     try { sessionStorage.setItem("autocrank_rr_tab", tab); } catch (_) {}
@@ -138,8 +139,8 @@ document.addEventListener("click", function (ev) {
     ev.preventDefault();
     var dlg = document.getElementById("wb-ref-report-modal");
     var data = readRefereeReportData();
-    if (dlg && data && typeof window.autocrankOpenRefereeReportModal === "function") {
-      window.autocrankOpenRefereeReportModal(dlg, data, openBtn.getAttribute("data-ref-report-open") || "0");
+    if (dlg && data && typeof window.Autocrank.openRefereeReportModal === "function") {
+      window.Autocrank.openRefereeReportModal(dlg, data, openBtn.getAttribute("data-ref-report-open") || "0");
     }
     return;
   }
@@ -147,8 +148,8 @@ document.addEventListener("click", function (ev) {
   if (copyBtn) {
     ev.preventDefault();
     var cData = readRefereeReportData();
-    if (cData && typeof window.autocrankFormatRefereeReportMarkdown === "function" && typeof window.autocrankCopyWithFeedback === "function") {
-      window.autocrankCopyWithFeedback(copyBtn, window.autocrankFormatRefereeReportMarkdown(cData, copyBtn.getAttribute("data-ref-report-copy") || "0"), "Copied");
+    if (cData && typeof window.Autocrank.formatRefereeReportMarkdown === "function" && typeof window.Autocrank.copyWithFeedback === "function") {
+      window.Autocrank.copyWithFeedback(copyBtn, window.Autocrank.formatRefereeReportMarkdown(cData, copyBtn.getAttribute("data-ref-report-copy") || "0"), "Copied");
     }
     return;
   }
@@ -156,8 +157,8 @@ document.addEventListener("click", function (ev) {
   if (clampedNotes && !t.closest("a")) {
     var cDlg = document.getElementById("wb-ref-report-modal");
     var rData = readRefereeReportData();
-    if (cDlg && rData && typeof window.autocrankOpenRefereeReportModal === "function") {
-      window.autocrankOpenRefereeReportModal(cDlg, rData, clampedNotes.getAttribute("data-ref-report-idx") || "0");
+    if (cDlg && rData && typeof window.Autocrank.openRefereeReportModal === "function") {
+      window.Autocrank.openRefereeReportModal(cDlg, rData, clampedNotes.getAttribute("data-ref-report-idx") || "0");
     }
   }
 });
@@ -226,7 +227,7 @@ function initJobLiveStream() {
       if (st) st.textContent = "Cancelling...";
       fetch(cancelUrl, {
         method: "POST",
-        headers: { "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }
+        headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" }
       })
         .then(function (r) {
           return r.json().catch(function () { return {}; }).then(function (body) {
@@ -248,9 +249,9 @@ function initJobLiveStream() {
     });
   }
   var firstMsg = true;
-  var appender = window.autocrankDom.createLogAppender(pre, { clearOnFirst: clearPlaceholder });
+  var appender = window.Autocrank.dom.createLogAppender(pre, { clearOnFirst: clearPlaceholder });
   var es = new EventSource(streamUrl);
-  window.__autocrankJobES = es;
+  window.Autocrank.jobES = es;
   es.onmessage = function (e) {
     firstMsg = false;
     appender.push(e.data);
@@ -262,13 +263,13 @@ function initJobLiveStream() {
       var wasCancelled = e.data.indexOf("[done] cancelled") === 0;
       var doneLabel = wasCancelled ? "Cancelled" : "Finished";
       if (autoRefresh && redirectUrl) {
-        if (window.AUTOCRANK_DIRTY) {
+        if (window.Autocrank.dirty) {
           if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
         } else {
           if (st) st.textContent = doneLabel + " \u2014 refreshing...";
-          window.__autocrankJobRedirectTimer = setTimeout(function () {
-            window.__autocrankJobRedirectTimer = null;
-            if (window.AUTOCRANK_DIRTY) {
+          window.Autocrank.jobRedirectTimer = setTimeout(function () {
+            window.Autocrank.jobRedirectTimer = null;
+            if (window.Autocrank.dirty) {
               if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
               return;
             }
@@ -337,14 +338,14 @@ function initLeftRail() {
       if (info) {
         el.classList.remove("st-ok", "st-warn", "st-err", "st-mute");
         el.classList.add("st-live", "is-ref-running");
-        window.autocrankEnsureLiveChip(sw, info.stage_code || "REF");
+        window.Autocrank.ensureLiveChip(sw, info.stage_code || "REF");
         if (fl) {
           fl.textContent = info.label || "referee";
           fl.title = info.full_label || info.label || "";
           fl.className = "slot-foot-left mono t-sub";
         }
         if (fr) {
-          fr.textContent = info.started_ms ? window.autocrankFmtElapsed(info.started_ms) : "live";
+          fr.textContent = info.started_ms ? window.Autocrank.fmtElapsed(info.started_ms) : "live";
           fr.className = "slot-foot-right mono t-live";
         }
       } else if (el.classList.contains("st-live") || (sw && sw.hasAttribute("data-live-stage"))) {
@@ -372,7 +373,7 @@ function initLeftRail() {
       var info = activeDetails[el.getAttribute("data-card-key")];
       if (!info || !info.started_ms) return;
       var fr = el.querySelector(".slot-foot-right");
-      if (fr) fr.textContent = window.autocrankFmtElapsed(info.started_ms);
+      if (fr) fr.textContent = window.Autocrank.fmtElapsed(info.started_ms);
     });
   }
   function poll() {

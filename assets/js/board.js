@@ -165,11 +165,11 @@
           ev.preventDefault();
           var openHref = ev.target.closest("a.cb-open-link").getAttribute("href");
           if (openHref) {
-            if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+            if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
             window.location = openHref;
           }
         } else if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.button === 0) {
-          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
         }
         return;
       }
@@ -203,7 +203,7 @@
       ev.stopPropagation();
       var a = el.querySelector("a.cb-open-link");
       if (a && a.getAttribute("href")) {
-        if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+        if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
         window.location = a.getAttribute("href");
       }
     });
@@ -362,7 +362,7 @@
               : (swCard.phase === "checking" ? "CHK" : (swCard.phase === "refereeing" ? "REF" : (swCard.phase === "landing" ? "LAND" : "QUEUE"))));
         el.classList.remove("st-ok", "st-warn", "st-err", "st-mute");
         el.classList.add("st-live", "is-ref-running", "is-swarm-active");
-        window.autocrankEnsureLiveChip(sw, stageCode);
+        window.Autocrank.ensureLiveChip(sw, stageCode);
         if (fl) {
           fl.textContent = (swRun && swRun.dev_driver) ? swRun.dev_driver : "cook";
           fl.className = "slot-foot-left mono t-sub";
@@ -374,14 +374,14 @@
       } else if (refJid) {
         el.classList.remove("st-ok", "st-warn", "st-err", "st-mute", "is-swarm-active");
         el.classList.add("st-live", "is-ref-running");
-        window.autocrankEnsureLiveChip(sw, (det && det.stage_code) || "REF");
+        window.Autocrank.ensureLiveChip(sw, (det && det.stage_code) || "REF");
         if (fl) {
           fl.textContent = (det && det.label) || "referee";
           fl.title = (det && (det.full_label || det.label)) || "";
           fl.className = "slot-foot-left mono t-sub";
         }
         if (fr) {
-          fr.textContent = (det && det.started_ms) ? window.autocrankFmtElapsed(det.started_ms) : "live";
+          fr.textContent = (det && det.started_ms) ? window.Autocrank.fmtElapsed(det.started_ms) : "live";
           fr.className = "slot-foot-right mono t-live";
         }
       } else if (
@@ -422,7 +422,7 @@
       var det = runningDetails[ck];
       var fr = el.querySelector(".slot-foot-right");
       if (fr && det && det.started_ms) {
-        fr.textContent = window.autocrankFmtElapsed(det.started_ms);
+        fr.textContent = window.Autocrank.fmtElapsed(det.started_ms);
       }
     });
   }
@@ -639,7 +639,7 @@
         }
       }
       inspTitle.textContent = info.title;
-      if (typeof window.renderAutocrankMath === "function") window.renderAutocrankMath(inspTitle);
+      if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(inspTitle);
       inspTitle.setAttribute("title", info.title);
       inspRef.textContent = (info.kind === "card" || info.kind === "dead_end") ? (info.thread + "/" + info.slug + " \u00b7 " + info.hash) : info.slug;
       if (info.kind === "dead_end") {
@@ -865,7 +865,7 @@
       if (footerTabsEl) footerTabsEl.hidden = !hasLogs;
       if (tabLogsCount) tabLogsCount.textContent = hasLogs ? String(swRun.cards.length) : "";
       if (tabLogsDot && hasLogs) {
-        var tInfo = typeof window.autocrankClassifySwarm === "function" ? window.autocrankClassifySwarm(swRun) : null;
+        var tInfo = typeof window.Autocrank.classifySwarm === "function" ? window.Autocrank.classifySwarm(swRun) : null;
         tabLogsDot.className = "cb-tab-dot tone-" + (tInfo ? tInfo.tone : "live");
       }
       if (tabPreviewBtn) {
@@ -881,8 +881,8 @@
       if (swarmApi) {
         swarmApi.setLogsOpen(showLogs);
         if (!showLogs) swarmApi.closeStream();
-        if (typeof window.autocrankSyncSwarmIndicator === "function") {
-          window.autocrankSyncSwarmIndicator(swRun);
+        if (typeof window.Autocrank.syncSwarmIndicator === "function") {
+          window.Autocrank.syncSwarmIndicator(swRun);
         }
       }
     }
@@ -1056,8 +1056,8 @@
             if (!r.ok) {
               var parsed = null;
               try { parsed = JSON.parse(txt); } catch (_) {}
-              var msg = window.autocrankDom && window.autocrankDom.extractHttpError
-                ? window.autocrankDom.extractHttpError(r.status, parsed, txt)
+              var msg = window.Autocrank.dom && window.Autocrank.dom.extractHttpError
+                ? window.Autocrank.dom.extractHttpError(r.status, parsed, txt)
                 : ((txt || "").trim() || ("HTTP " + r.status));
               throw new Error(msg);
             }
@@ -1111,7 +1111,7 @@
             vBtn.textContent = wasVerified ? "Reverting\u2026" : "Verifying\u2026";
             var row = vBtn.closest(".cb-modal-row");
             setModalRowError(row, null);
-            window.autocrankDom.postForm(vUrl, { csrf: DATA.csrf, status: targetStatus }, { headers: { "Accept": "application/json" } })
+            window.Autocrank.dom.postForm(vUrl, { csrf: DATA.csrf, status: targetStatus }, { headers: { "Accept": "application/json" } })
               .then(function (r) { if (!r.ok) throw new Error(r.error || ("HTTP " + r.status)); return r.data; })
               .then(function () {
                 ctx.markBoardReloadPending();
@@ -1153,7 +1153,7 @@
             setModalRowError(cRow, null);
             cBtn.disabled = true;
             cBtn.textContent = "Clearing\u2026";
-            window.autocrankDom.postForm(cUrl, { csrf: DATA.csrf, suspect: "0" }, { headers: { "Accept": "application/json" } })
+            window.Autocrank.dom.postForm(cUrl, { csrf: DATA.csrf, suspect: "0" }, { headers: { "Accept": "application/json" } })
               .then(function (r) { if (!r.ok) throw new Error(r.error || ("HTTP " + r.status)); return r.data; })
               .then(function () {
                 ctx.markBoardReloadPending();
@@ -1185,7 +1185,7 @@
         ctx.syncInspActions(info);
         clearInspError();
         var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/run-referee";
-        window.autocrankDom.postForm(url, { csrf: DATA.csrf, driver: inspDriver.value }, { headers: { "X-Autocrank-Async": "1" } })
+        window.Autocrank.dom.postForm(url, { csrf: DATA.csrf, driver: inspDriver.value }, { headers: { "X-Autocrank-Async": "1" } })
           .then(function (r) {
             if (!r.ok) throw new Error(r.error || ("HTTP " + r.status));
             return r.data;
@@ -1237,7 +1237,7 @@
           var prefix = (det && det.label) ? (det.label + " \u00b7 ") : "";
           refLogStatus.textContent = prefix + "Running\u2026";
         }
-        var refLogAppender = window.autocrankDom.createLogAppender(refLogPre, { stickToBottom: true });
+        var refLogAppender = window.Autocrank.dom.createLogAppender(refLogPre, { stickToBottom: true });
         refLogEs = new EventSource("/api/jobs/" + encodeURIComponent(jid) + "/stream");
         refLogEs.onmessage = function (ev) {
           refLogAppender.push(ev.data);
@@ -1274,7 +1274,7 @@
         refLogCancel.disabled = true;
         refLogCancel.textContent = "Cancelling\u2026";
         if (refLogStatus) refLogStatus.textContent = "Cancelling\u2026";
-        window.autocrankDom.postJson("/api/jobs/" + encodeURIComponent(jid) + "/cancel")
+        window.Autocrank.dom.postJson("/api/jobs/" + encodeURIComponent(jid) + "/cancel")
           .then(function (res) {
             if (!res.ok) {
               refLogCancel.disabled = false;
@@ -1384,7 +1384,7 @@
         inspRefReportsBtn.disabled = true;
         inspRefReportsBtn.textContent = "Loading\u2026";
         var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/referee-report";
-        window.autocrankDom.getJson(url, { cache: "no-store" })
+        window.Autocrank.dom.getJson(url, { cache: "no-store" })
           .then(function (res) {
             if (!res.ok) throw new Error((res.body && res.body.error) || ("HTTP " + res.status));
             return res.body;
@@ -1393,8 +1393,8 @@
             if (mySeq !== refReportSeq) return;
             inspRefReportsBtn.disabled = false;
             inspRefReportsBtn.textContent = origLabel;
-            if (typeof window.autocrankOpenRefereeReportModal === "function") {
-              window.autocrankOpenRefereeReportModal(refReportModal, data, null);
+            if (typeof window.Autocrank.openRefereeReportModal === "function") {
+              window.Autocrank.openRefereeReportModal(refReportModal, data, null);
             }
           })
           .catch(function (err) {
@@ -1455,7 +1455,7 @@
     var openUnattachedDead = false;
 
     // ---- Collapsible Source Paper Stacks ----
-    var D = window.autocrankDom;
+    var D = window.Autocrank.dom;
     var escHtml = D.esc;
     function chevSvg() {
       return '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>';
@@ -1723,9 +1723,9 @@
           var stackLink = stackEl.querySelector("a.cb-open-link");
           if (stackLink) stackLink.setAttribute("href", stackHref);
           nodesWrap.appendChild(stackEl);
-          if (typeof window.renderAutocrankMath === "function") {
+          if (typeof window.Autocrank.renderMath === "function") {
             var stTitle = stackEl.querySelector(".cb-card-title");
-            if (stTitle) window.renderAutocrankMath(stTitle);
+            if (stTitle) window.Autocrank.renderMath(stTitle);
           }
           ctx.bindNodeInteractions(stackEl);
 
@@ -2141,10 +2141,10 @@
       renderDeadEnds();
     }
 
-    if (typeof window.renderAutocrankMath === "function") {
+    if (typeof window.Autocrank.renderMath === "function") {
       stage.querySelectorAll(".cb-node .cb-card-title").forEach(function (el) {
         var t = el.textContent || "";
-        if (t.indexOf("$") !== -1 || t.indexOf("\\") !== -1) window.renderAutocrankMath(el);
+        if (t.indexOf("$") !== -1 || t.indexOf("\\") !== -1) window.Autocrank.renderMath(el);
       });
     }
     if (hasAnyMultiSource) {
@@ -2399,7 +2399,7 @@
       var dest = (openA && openA.getAttribute("href")) || (DATA.nodes[pinnedId] && DATA.nodes[pinnedId].href);
       if (dest) {
         ev.preventDefault();
-        if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+        if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
         window.location = dest;
       }
     } else if (ev.key === "Escape") {
@@ -2466,8 +2466,8 @@
     overlays.setPreviewOpen(true);
   }
   fitBoard();
-  window.autocrankBoardSaveRestore = saveRestoreState;
-  window.__autocrankBoard = {
+  window.Autocrank.boardSaveRestore = saveRestoreState;
+  window.Autocrank.board = {
     DATA: DATA,
     inspCookBtn: inspCookBtn,
     getCardElByKey: function () { return cardElByKey; },

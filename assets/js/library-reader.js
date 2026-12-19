@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  var L = window.autocrankLib;
+  var L = window.Autocrank.lib;
   if (!L) return;
   var esc = L.esc;
 
@@ -220,7 +220,7 @@
       + ((st.snap.conventions && st.snap.conventions.length) ? '<div class="lib-ed-conv-sec" id="lib-he-conv-row">' + L.renderDraftConvsInner(src, k, draft.convs) + "</div>" : "")
       + '<div class="lib-ed-lbl"><span>Note (safe to edit anytime)</span><span class="t-ok">Does not reset verification</span></div>'
       + '<textarea class="lib-ed-ta sm" id="lib-he-notes" name="notes" data-draft-field="notes" data-draft-ex="' + esc(k) + '" placeholder="Notes, errata, or [? open questions]…">' + esc(draft.notes) + "</textarea>"
-      + '<div class="lib-ed-foot"><span class="subtle" id="lib-ed-status">' + (window.AUTOCRANK_DIRTY ? "Unsaved changes" : "Cmd/Ctrl+Enter saves · Esc cancels") + "</span>"
+      + '<div class="lib-ed-foot"><span class="subtle" id="lib-ed-status">' + (window.Autocrank.dirty ? "Unsaved changes" : "Cmd/Ctrl+Enter saves · Esc cancels") + "</span>"
       + '<div class="lib-btn-row"><button type="button" class="ctrl-xs ghost" data-act="cancel-edit">Cancel</button>'
       + (canStage
           ? '<button type="submit" class="ctrl-xs" data-he-stage="0">Save draft</button><button type="submit" class="ctrl-xs primary" data-he-stage="1">Save &amp; stage</button>'
@@ -663,7 +663,7 @@
 (function () {
   "use strict";
 
-  var L = window.autocrankLib;
+  var L = window.Autocrank.lib;
   if (!L) return;
   var esc = L.esc;
 
@@ -925,10 +925,10 @@
 (function () {
   "use strict";
 
-  var L = window.autocrankLib;
+  var L = window.Autocrank.lib;
   if (!L) return;
   var esc = L.esc;
-  var dom = window.autocrankDom || {};
+  var dom = window.Autocrank.dom || {};
   var triggerStack = [];
 
   function openDialogEl(dlg) {
@@ -1270,7 +1270,7 @@
         ev.preventDefault();
         var sub = L.byId("lib-nex-submit"); if (sub) sub.disabled = true;
         var fd = new FormData(form);
-        var params = { csrf: dom.csrf ? dom.csrf() : (window.AUTOCRANK_CSRF || ""), t: st.activeThread || "" };
+        var params = { csrf: dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""), t: st.activeThread || "" };
         fd.forEach(function (v, k) { params[k] = String(v); });
         if (pgVal) params.page_start = pgVal;
         dom.postForm("/library/" + encodeURIComponent(sid) + "/excerpts/new", params, { headers: { "Accept": "application/json" } }).then(function (res) {
@@ -1316,7 +1316,7 @@
         ev.preventDefault();
         var sub = L.byId("lib-aud-submit"); if (sub) sub.disabled = true;
         var fd = new FormData(form);
-        var params = { csrf: dom.csrf ? dom.csrf() : (window.AUTOCRANK_CSRF || ""), t: st.activeThread || "" };
+        var params = { csrf: dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""), t: st.activeThread || "" };
         fd.forEach(function (v, k) { params[k] = String(v); });
         dom.postForm("/library/" + encodeURIComponent(src.id) + "/e/" + encodeURIComponent(ex.slug) + "/audit", params, { headers: { "Accept": "application/json" } }).then(function (res) {
           var body = res.data || {};
@@ -1466,7 +1466,7 @@
         var sub = form.querySelector('button[type="submit"]');
         if (sub) sub.disabled = true;
         var fd = new FormData(form);
-        var params = { csrf: dom.csrf ? dom.csrf() : (window.AUTOCRANK_CSRF || ""), t: (L.state && L.state.activeThread) || "" };
+        var params = { csrf: dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""), t: (L.state && L.state.activeThread) || "" };
         fd.forEach(function (v, k) { params[k] = String(v); });
         dom.postForm(form.getAttribute("action"), params, { headers: { "Accept": "application/json" } }).then(function (res) {
           if (sub) sub.disabled = false;
@@ -1654,7 +1654,7 @@
     };
     dom.postJson(form.getAttribute("action"), payload).then(function (res) {
       if (res.ok && res.body && res.body.ok) {
-        window.AUTOCRANK_DIRTY = false;
+        window.Autocrank.dirty = false;
         st.editingFullKey = null; st.activeDraft = null;
         if (alsoStage && L.canStageExcerpt(src, ex).ok) {
           st.stagedMap.set(k, { body_hash: res.body.body_hash, raw_sha256: res.body.raw_sha256, action: "verify" });
@@ -1685,7 +1685,7 @@
       verify: false
     }).then(function (res) {
       if (res.ok && res.body && res.body.ok) {
-        window.AUTOCRANK_DIRTY = false;
+        window.Autocrank.dirty = false;
         st.editingNoteKey = null;
         L.showToast("Saved note");
         L.fetchSnapshotState({ force: true });
@@ -1730,7 +1730,7 @@
 
 (function () {
   "use strict";
-  if (window.autocrankLib && typeof window.autocrankLib.boot === "function") {
-    window.autocrankLib.boot();
+  if (window.Autocrank.lib && typeof window.Autocrank.lib.boot === "function") {
+    window.Autocrank.lib.boot();
   }
 })();

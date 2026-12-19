@@ -390,12 +390,12 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
               const sample = orig + '\n\\begin{enumerate}\\item \\textbf{(Part $1$)} A\\begin{itemize}\\item B\\end{itemize}\\item C\\end{enumerate} ';
               ta.focus();
               ta.setSelectionRange(0, ta.value.length);
-              window.autocrankInsertTextareaText(ta, 0, ta.value.length, sample);
+              window.Autocrank.insertTextareaText(ta, 0, ta.value.length, sample);
               const prev = ed.querySelector('[data-ms-split-pane$="|preview"]');
               const hasList = !!(prev && prev.querySelector('ol') && prev.querySelector('ul') && !prev.textContent.includes('\\begin{enumerate}'));
               // Type \ref{ to open autocomplete, accept first option, then undo with execCommand('undo')!
               const beforeRef = ta.value;
-              window.autocrankInsertTextareaText(ta, ta.value.length, ta.value.length, '\\ref{');
+              window.Autocrank.insertTextareaText(ta, ta.value.length, ta.value.length, '\\ref{');
               const acOpen = !document.getElementById('ms-ac-pop')?.hidden;
               const firstOpt = document.querySelector('#ms-ac-pop [data-ms-ac-idx="0"]');
               if (firstOpt) firstOpt.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));

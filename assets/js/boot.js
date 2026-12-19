@@ -1,4 +1,5 @@
 (function () {
+  window.Autocrank = window.Autocrank || {};
   var root = document.documentElement;
   if (!root) return;
   root.classList.add("js-boot");
@@ -34,7 +35,7 @@
           root.style.setProperty("--crank-delay", "-" + ph + "ms");
           root.style.setProperty("--crank-iters", String(it));
           root.classList.add("is-busy");
-          window.__autocrankCrankInit = { activeCycleMs: cMs, spinOrigin: now - ph, remMs: (it * cMs) - ph };
+          window.Autocrank.crankInit = { activeCycleMs: cMs, spinOrigin: now - ph, remMs: (it * cMs) - ph };
         }
       }
     }

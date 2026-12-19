@@ -12,7 +12,7 @@
       }
     } catch (_) {}
   }
-  window.__autocrankShellConfig = cfg; window.AUTOCRANK_MACROS = cfg.macros; window.AUTOCRANK_CSRF = cfg.csrf;
+  window.Autocrank.shellConfig = cfg; window.Autocrank.macros = cfg.macros; window.Autocrank.csrf = cfg.csrf;
 })();
 
 var KATEX_DELIMS_FAST = [
@@ -37,7 +37,7 @@ function renderAutocrankMath(root, extraMacros) {
   if (txt.indexOf("$") === -1 && txt.indexOf("\\") === -1) return;
   var isScope = !!(target.classList && target.classList.contains("katex-macro-scope"));
   var scopeMacros = isScope ? readScopeMacros(target) : null;
-  var macros = scopeMacros ? Object.assign({}, scopeMacros, extraMacros || {}) : (extraMacros ? Object.assign({}, window.AUTOCRANK_MACROS || {}, extraMacros) : (window.AUTOCRANK_MACROS || {}));
+  var macros = scopeMacros ? Object.assign({}, scopeMacros, extraMacros || {}) : (extraMacros ? Object.assign({}, window.Autocrank.macros || {}, extraMacros) : (window.Autocrank.macros || {}));
   var skippedDetails = [];
   if (target.querySelectorAll) {
     target.querySelectorAll("details:not([open])").forEach(function (d) {
@@ -61,6 +61,7 @@ function renderAutocrankMath(root, extraMacros) {
     });
   }
 }
+window.Autocrank.renderMath = renderAutocrankMath;
 
 function applyRailState(side, hidden, persist) {
   document.documentElement.removeAttribute("data-boot-hide-" + side);
@@ -212,7 +213,7 @@ function flashButtonLabel(btn, nextLabel, ms) {
   }
 }
 
-window.autocrankCopyText = function (btn, text, copiedLabel, ms) {
+window.Autocrank.copyText = function (btn, text, copiedLabel, ms) {
   var doneLabel = copiedLabel || "Copied";
   var delay = typeof ms === "number" ? ms : 1500;
   return writeClipboardText(text).then(function () {
@@ -223,7 +224,7 @@ window.autocrankCopyText = function (btn, text, copiedLabel, ms) {
 };
 
 function copyAutocrankRef(el, text) {
-  window.autocrankCopyText(el, text, "copied", 1100);
+  window.Autocrank.copyText(el, text, "copied", 1100);
 }
 
 function copyStatsPayload(btn, id, unwrapJsonString) {
@@ -233,7 +234,7 @@ function copyStatsPayload(btn, id, unwrapJsonString) {
   if (unwrapJsonString) {
     try { text = JSON.parse(text); } catch (_) {}
   }
-  window.autocrankCopyText(btn, text, "Copied", 1600);
+  window.Autocrank.copyText(btn, text, "Copied", 1600);
 }
 
 function copyRefereePrompt(btn, url, copiedLabel) {
@@ -307,16 +308,16 @@ document.addEventListener("click", function (ev) {
   }
 });
 
-window.autocrankParseJsonResponse = function (r) {
-  return window.autocrankDom.parseJsonResponse(r);
+window.Autocrank.parseJsonResponse = function (r) {
+  return window.Autocrank.dom.parseJsonResponse(r);
 };
 
-window.autocrankFmtElapsed = function (ms) {
+window.Autocrank.fmtElapsed = function (ms) {
   var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   return s < 60 ? (s + "s") : (Math.floor(s / 60) + "m " + (s % 60) + "s");
 };
 
-window.autocrankEnsureLiveChip = function (sw, stageCode) {
+window.Autocrank.ensureLiveChip = function (sw, stageCode) {
   if (!sw) return;
   var stage = String(stageCode || "REF");
   if (sw.getAttribute("data-live-stage") === stage && sw.querySelector(".cb-ref-light")) {
@@ -336,7 +337,7 @@ window.autocrankEnsureLiveChip = function (sw, stageCode) {
 
 function reloadPreservingScroll() {
   try {
-    if (typeof window.autocrankBoardSaveRestore === "function") window.autocrankBoardSaveRestore();
+    if (typeof window.Autocrank.boardSaveRestore === "function") window.Autocrank.boardSaveRestore();
     var p = document.querySelector(".ws-preview-col");
     var r = document.querySelector(".rr-body") || document.querySelector(".right-rail");
     sessionStorage.setItem("autocrank_scroll", JSON.stringify({
@@ -349,10 +350,10 @@ function reloadPreservingScroll() {
   location.reload();
 }
 
-window.AUTOCRANK_DIRTY = false;
+window.Autocrank.dirty = false;
 var pendingUnlinkForm = null;
 window.addEventListener("beforeunload", function (e) {
-  if (window.AUTOCRANK_DIRTY) {
+  if (window.Autocrank.dirty) {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -408,7 +409,7 @@ function submitInlineSaveForm(form, submitter) {
   }
   var submitBtns = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"]'));
   submitBtns.forEach(function (b) { b.disabled = true; });
-  if (typeof window.autocrankBusyStart === "function") window.autocrankBusyStart();
+  if (typeof window.Autocrank.busyStart === "function") window.Autocrank.busyStart();
   fetch(form.action, {
     method: "POST",
     headers: {
@@ -427,10 +428,10 @@ function submitInlineSaveForm(form, submitter) {
     })
     .then(function (res) {
       form.dataset.inlineSaving = "0";
-      if (typeof window.autocrankBusyEnd === "function") window.autocrankBusyEnd();
+      if (typeof window.Autocrank.busyEnd === "function") window.Autocrank.busyEnd();
       if (res.ok && res.body && res.body.ok && res.body.redirect) {
-        window.AUTOCRANK_DIRTY = false;
-        if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+        window.Autocrank.dirty = false;
+        if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
         var nextUrl = new URL(res.body.redirect, location.href);
         if (nextUrl.origin === location.origin && nextUrl.pathname === location.pathname && nextUrl.search === location.search) {
           if (nextUrl.hash !== location.hash) location.hash = nextUrl.hash;
@@ -451,7 +452,7 @@ function submitInlineSaveForm(form, submitter) {
     })
     .catch(function (err) {
       form.dataset.inlineSaving = "0";
-      if (typeof window.autocrankBusyEnd === "function") window.autocrankBusyEnd();
+      if (typeof window.Autocrank.busyEnd === "function") window.Autocrank.busyEnd();
       submitBtns.forEach(function (b) { b.disabled = false; });
       showInlineSaveError(form, "Save failed: " + (err && err.message ? err.message : String(err)));
     });
@@ -462,7 +463,7 @@ document.addEventListener("input", function (e) {
     if (e.target.closest("[data-no-dirty]")) return;
     var f = e.target.closest("form[method='post']");
     if (f && !f.hasAttribute("data-no-dirty")) {
-      window.AUTOCRANK_DIRTY = true;
+      window.Autocrank.dirty = true;
     }
   }
 });
@@ -485,7 +486,7 @@ document.addEventListener("submit", function (e) {
     return;
   }
   if (form.getAttribute("data-save-form") === "1") {
-    window.AUTOCRANK_DIRTY = false;
+    window.Autocrank.dirty = false;
     return;
   }
   if (form.classList && form.classList.contains("unlink-form") && form.dataset.confirmed !== "1") {
@@ -500,14 +501,14 @@ document.addEventListener("submit", function (e) {
       if (titleEl) titleEl.textContent = "Unlink " + kind + "?";
       if (bodyEl) {
         bodyEl.textContent = "Remove \"" + label + "\" from this card? This edits the card frontmatter and updates its Merkle hash."
-          + (window.AUTOCRANK_DIRTY ? " Unsaved editor edits on this page will also be discarded." : "");
+          + (window.Autocrank.dirty ? " Unsaved editor edits on this page will also be discarded." : "");
       }
       dlg.showModal();
       return;
     }
   }
   if (
-    window.AUTOCRANK_DIRTY
+    window.Autocrank.dirty
     && !form.hasAttribute("hx-post")
     && !form.hasAttribute("hx-get")
     && (!form.target || form.target === "_self")
@@ -518,7 +519,7 @@ document.addEventListener("submit", function (e) {
       return;
     }
   }
-  window.AUTOCRANK_DIRTY = false;
+  window.Autocrank.dirty = false;
 });
 
 document.addEventListener("keydown", function (e) {
@@ -541,8 +542,8 @@ document.addEventListener("keydown", function (e) {
       e.preventDefault();
       if (typeof form.requestSubmit === "function") form.requestSubmit();
       else {
-        window.AUTOCRANK_DIRTY = false;
-        if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+        window.Autocrank.dirty = false;
+        if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
         form.submit();
       }
     }
@@ -702,9 +703,9 @@ document.addEventListener("keydown", function (e) {
     scheduleFinishFallback(Math.max(0, activeCycleMs - live.phaseMs));
   }
 
-  if (window.__autocrankCrankInit) {
-    var handoff = window.__autocrankCrankInit;
-    window.__autocrankCrankInit = null;
+  if (window.Autocrank.crankInit) {
+    var handoff = window.Autocrank.crankInit;
+    window.Autocrank.crankInit = null;
     activeCycleMs = handoff.activeCycleMs || NAV_CYCLE_MS;
     spinOrigin = handoff.spinOrigin || Date.now();
     isFinishing = true;
@@ -726,7 +727,7 @@ document.addEventListener("keydown", function (e) {
     }
   });
 
-  window.autocrankBusyNav = function () {
+  window.Autocrank.busyNav = function () {
     if (reducedMotion()) return;
     var now = Date.now();
     var live = root.classList.contains("is-busy") ? getLivePhaseMs() : null;
@@ -757,7 +758,7 @@ document.addEventListener("keydown", function (e) {
     }
   };
 
-  window.autocrankBusyStart = function () {
+  window.Autocrank.busyStart = function () {
     busyCount++;
     if (reducedMotion()) return;
     if (busyTimer || (root.classList.contains("is-busy") && !isFinishing)) return;
@@ -767,7 +768,7 @@ document.addEventListener("keydown", function (e) {
     }, DELAY_MS);
   };
 
-  window.autocrankBusyEnd = function () {
+  window.Autocrank.busyEnd = function () {
     if (busyCount > 0) busyCount--;
     if (busyCount === 0) {
       if (busyTimer) {
@@ -786,20 +787,20 @@ document.addEventListener("keydown", function (e) {
       resetAll();
     }
   });
-  document.addEventListener("htmx:beforeRequest", function () { window.autocrankBusyStart(); });
-  document.addEventListener("htmx:afterRequest", function () { window.autocrankBusyEnd(); });
+  document.addEventListener("htmx:beforeRequest", function () { window.Autocrank.busyStart(); });
+  document.addEventListener("htmx:afterRequest", function () { window.Autocrank.busyEnd(); });
   document.addEventListener("submit", function (ev) {
     if (!ev.defaultPrevented && ev.target && ev.target.tagName === "FORM") {
       if (ev.target.getAttribute && ev.target.getAttribute("data-js-submit") === "1") return;
       if (ev.target.target && ev.target.target !== "_self") return;
-      window.autocrankBusyNav();
+      window.Autocrank.busyNav();
     }
   });
 })();
 
 document.addEventListener("htmx:confirm", function (e) {
   var elt = e.detail && e.detail.elt;
-  if (elt && elt.getAttribute && elt.getAttribute("data-compile-warn-dirty") === "1" && window.AUTOCRANK_DIRTY) {
+  if (elt && elt.getAttribute && elt.getAttribute("data-compile-warn-dirty") === "1" && window.Autocrank.dirty) {
     if (!window.confirm("You have unsaved edits in this file. Compiling uses the last saved version on disk. Continue?")) {
       e.preventDefault();
     }
@@ -879,7 +880,7 @@ document.addEventListener("autocrank:pdf-compiled", function (e) {
 
 document.addEventListener("htmx:afterSwap", function (e) {
   renderAutocrankMath(e.detail && e.detail.target);
-  if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
+  if (typeof window.Autocrank.syncCookingPans === "function") window.Autocrank.syncCookingPans();
 });
 
 document.addEventListener("htmx:responseError", function (e) {
@@ -932,7 +933,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (msHdr) renderAutocrankMath(msHdr);
     if (msRight) renderAutocrankMath(msRight);
   } else if (document.getElementById("wb-center") && document.getElementById("wb-right")) {
-    window.renderWorkbenchMath(
+    window.Autocrank.renderWorkbenchMath(
       document.getElementById("wb-center"),
       document.getElementById("wb-right"),
       document.querySelector(".shell-3col > .left-rail")
@@ -973,8 +974,8 @@ document.addEventListener("DOMContentLoaded", function () {
         f.dataset.confirmed = "1";
         if (typeof f.requestSubmit === "function") f.requestSubmit();
         else {
-          window.AUTOCRANK_DIRTY = false;
-          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+          window.Autocrank.dirty = false;
+          if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
           f.submit();
         }
       }

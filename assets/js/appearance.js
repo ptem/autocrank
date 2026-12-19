@@ -97,7 +97,7 @@
     if (el) el.textContent = cssText;
   }
 
-  window.autocrankApplyAppearance = function (patch) {
+  window.Autocrank.applyAppearance = function (patch) {
     if (!patch || typeof patch !== "object") return;
     var root = document.documentElement;
     if (!root) return;
@@ -132,10 +132,10 @@
           && !ws.hasAttribute("data-keep-editor")
           && curMode !== "diff"
           && curMode !== "lean"
-          && typeof window.applyResponsiveViewMode === "function"
+          && typeof window.Autocrank.applyResponsiveViewMode === "function"
         ) {
-          window.AUTOCRANK_MANUAL_MODE = false;
-          window.applyResponsiveViewMode(true);
+          window.Autocrank.manualMode = false;
+          window.Autocrank.applyResponsiveViewMode(true);
         }
       }
     }

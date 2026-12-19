@@ -2,7 +2,7 @@
 // Progressive enhancement: links with `data-card-modal="thread/card"` open in place on left-click,
 // while middle-click, Ctrl/Cmd-click, and static exports navigate directly to the Workbench.
 (function () {
-  var esc = window.autocrankDom.esc;
+  var esc = window.Autocrank.dom.esc;
 
   var fetchSeq = 0;
   var currentCard = null;
@@ -35,8 +35,8 @@
         if (parsed && typeof parsed === "object") macros = parsed;
       } catch (_) {}
     }
-    if (typeof window.renderAutocrankMath === "function") {
-      window.renderAutocrankMath(root, macros);
+    if (typeof window.Autocrank.renderMath === "function") {
+      window.Autocrank.renderMath(root, macros);
     }
   }
 
@@ -208,7 +208,7 @@
     }
   });
 
-  window.autocrankOpenCardModal = function (thread, card) {
+  window.Autocrank.openCardModal = function (thread, card) {
     return openCardModal(thread, card, false);
   };
 })();

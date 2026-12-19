@@ -229,7 +229,7 @@
     rafId = requestAnimationFrame(tick);
   }
 
-  window.autocrankSyncCookingPans = function () {
+  window.Autocrank.syncCookingPans = function () {
     var pans = getMountedPans();
     var anyChurning = false;
     for (var i = 0; i < pans.length; i++) {

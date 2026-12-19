@@ -397,7 +397,7 @@ pub fn page_shell(
       <div class="topbar-left">
         <a href="/t/{slug_esc}" class="brand" aria-label="autocrank">{wordmark_svg}</a>
         <span class="vsep"></span>
-        <select aria-label="Select thread" data-active-tab="{active_tab_esc}" data-static-prefix="" onchange="window.autocrankSwitchThread(this)">
+        <select aria-label="Select thread" data-active-tab="{active_tab_esc}" data-static-prefix="" onchange="window.Autocrank.switchThread(this)">
           {thread_opts}
         </select>
         {new_thread_pop}

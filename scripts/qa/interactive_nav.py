@@ -321,7 +321,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
               let evFired = false;
               const onEv = () => { evFired = true; };
               document.addEventListener('autocrank:appearance', onEv, { once: true });
-              window.autocrankApplyAppearance({
+              window.Autocrank.applyAppearance({
                 theme: 'custom',
                 color_scheme: 'light',
                 preview_width: 'standard',
@@ -330,19 +330,19 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
               const styleText = document.getElementById('autocrank-custom-theme')?.textContent || '';
               const metaCs = document.querySelector('meta[name="color-scheme"]')?.getAttribute('content') || '';
               setViewMode('diff', false);
-              window.autocrankApplyAppearance({ editor_default: 'preview' });
+              window.Autocrank.applyAppearance({ editor_default: 'preview' });
               const stayedDiff = document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'diff';
-              window.autocrankApplyAppearance({
+              window.Autocrank.applyAppearance({
                 theme: origTheme, color_scheme: origScheme, preview_width: origWidth, editor_default: origEd, custom_theme: null
               });
               let overlayOpened = false;
-              const origOpenOverlay = window.autocrankOpenSettingsOverlay;
-              window.AUTOCRANK_DIRTY = true;
-              window.autocrankOpenSettingsOverlay = () => { overlayOpened = true; };
+              const origOpenOverlay = window.Autocrank.openSettingsOverlay;
+              window.Autocrank.dirty = true;
+              window.Autocrank.openSettingsOverlay = () => { overlayOpened = true; };
               document.querySelector('[data-settings-trigger="1"]')?.click();
-              const keptDirty = window.AUTOCRANK_DIRTY === true;
-              window.autocrankOpenSettingsOverlay = origOpenOverlay;
-              window.AUTOCRANK_DIRTY = false;
+              const keptDirty = window.Autocrank.dirty === true;
+              window.Autocrank.openSettingsOverlay = origOpenOverlay;
+              window.Autocrank.dirty = false;
               return {
                 evFired,
                 hasCustomCss: styleText.includes('#2800ff') && styleText.includes('#00efff'),

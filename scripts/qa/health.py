@@ -54,12 +54,177 @@ _EXPECT_LINT_RE = re.compile(r"#!?\[expect\(([^]]+)\)", re.DOTALL)
 _TEST_FN_RE = re.compile(r"#\[(?:tokio::)?test(?:\([^)]*\))?\]")
 
 _JS_TOP_FN_RE = re.compile(r"^(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(", re.MULTILINE)
-_JS_WIN_EXPORT_RE = re.compile(
-    r"\bwindow\.(autocrank[A-Za-z0-9_$]*)\s*=(?!=)\s*(?!null\b|false\b|true\b|undefined\b)"
+_JS_NS_EXPORT_RE = re.compile(
+    r"(?<![.$\w])window\s*\.\s*Autocrank\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)\s*(?:(?:async\s+)?function\b|\{)"
 )
-_JS_WIN_DUNDER_FN_RE = re.compile(
-    r"\bwindow\.(__autocrank[A-Za-z0-9_$]*)\s*=(?!=)\s*(?:async\s+)?function\b"
+_JS_ALLOWED_WINDOW_WRITES = frozenset({
+    "Autocrank",
+    "location",
+    "onload",
+    "onerror",
+    "onbeforeunload",
+})
+_JS_WIN_DOT_WRITE_RE = re.compile(
+    r"(?<![.$\w])(?:window|globalThis)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=(?!=)|(?:&&|\|\||\?\?|[+\-*/%&|^])=)"
 )
+_JS_WIN_BRACKET_OPEN_RE = re.compile(r"(?<![.$\w])(?:window|globalThis)\s*\[")
+_JS_ASSIGN_OP_RE = re.compile(r"\s*(?:=(?!=)|(?:&&|\|\||\?\?|[+\-*/%&|^])=)")
+_JS_WIN_OBJ_MUTATE_RE = re.compile(
+    r"(?<![.$\w])Object\s*\.\s*(?:defineProperty|defineProperties|assign)\s*\(\s*(?:window|globalThis)\b"
+)
+_JS_REGEX_PREFIX_KW = frozenset({
+    "return", "case", "throw", "in", "of", "typeof", "void",
+    "delete", "new", "else", "do", "yield", "await",
+})
+_JS_REGEX_PREFIX_CH = frozenset("([,{;:?!&|^~+-*%=<>")
+
+
+def _strip_js_comments_and_strings(src: str) -> str:
+    """Blank JS comments, string/regex literals, and template text while preserving newlines."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    prev_ch = ""
+    prev_word = ""
+    tpl_brace_stack: list[int] = []
+
+    def push_blank(ch: str) -> None:
+        out.append("\n" if ch == "\n" else " ")
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.extend((" ", " "))
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.extend((" ", " "))
+                    i += 2
+                    break
+                push_blank(src[i])
+                i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    push_blank(c)
+                    push_blank(src[i + 1])
+                    i += 2
+                    continue
+                push_blank(c)
+                i += 1
+                if c == quote:
+                    break
+            prev_ch = quote
+            prev_word = ""
+            continue
+        if ch == "`" or (ch == "}" and tpl_brace_stack and tpl_brace_stack[-1] == 0):
+            if ch == "}":
+                tpl_brace_stack.pop()
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    push_blank(c)
+                    push_blank(src[i + 1])
+                    i += 2
+                    continue
+                if c == "$" and i + 1 < n and src[i + 1] == "{":
+                    out.extend((" ", " "))
+                    i += 2
+                    tpl_brace_stack.append(0)
+                    prev_ch = "{"
+                    prev_word = ""
+                    break
+                push_blank(c)
+                i += 1
+                if c == "`":
+                    prev_ch = "`"
+                    prev_word = ""
+                    break
+            continue
+        if ch == "/" and (
+            prev_ch == "" or prev_ch in _JS_REGEX_PREFIX_CH or prev_word in _JS_REGEX_PREFIX_KW
+        ):
+            out.append(" ")
+            i += 1
+            in_class = False
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    push_blank(c)
+                    push_blank(src[i + 1])
+                    i += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                push_blank(c)
+                i += 1
+                if c == "/" and not in_class:
+                    while i < n and src[i].isalpha():
+                        out.append(" ")
+                        i += 1
+                    break
+                if c == "\n":
+                    break
+            prev_ch = "/"
+            prev_word = ""
+            continue
+
+        if tpl_brace_stack:
+            if ch == "{":
+                tpl_brace_stack[-1] += 1
+            elif ch == "}":
+                tpl_brace_stack[-1] -= 1
+
+        out.append(ch)
+        if ch.isalnum() or ch in ("_", "$"):
+            start = i
+            i += 1
+            while i < n and (src[i].isalnum() or src[i] in ("_", "$")):
+                out.append(src[i])
+                i += 1
+            prev_word = src[start:i]
+            prev_ch = prev_word[-1]
+            continue
+        if not ch.isspace():
+            prev_ch = ch
+            prev_word = ""
+        i += 1
+
+    return "".join(out)
+
+
+def _find_js_window_bracket_writes(stripped: str) -> list[int]:
+    """Return start offsets of `window[...] = ...` / `globalThis[...] = ...` writes (supports nested brackets)."""
+    offsets: list[int] = []
+    n = len(stripped)
+    for m in _JS_WIN_BRACKET_OPEN_RE.finditer(stripped):
+        depth = 1
+        j = m.end()
+        while j < n and depth > 0:
+            if stripped[j] == "[":
+                depth += 1
+            elif stripped[j] == "]":
+                depth -= 1
+            j += 1
+        if depth == 0 and _JS_ASSIGN_OP_RE.match(stripped, j):
+            offsets.append(m.start())
+    return offsets
 
 __all__ = [
     "BASELINE_PATH",
@@ -91,6 +256,7 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         "serde_unwrap_default": [],
         "duplicate_html_escaper": [],
         "duplicate_js_globals": [],
+        "js_window_globals": [],
     }
 
     # 1. Rust sources under src/
@@ -148,13 +314,22 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
             loc = len(raw.splitlines())
             file_locs[rel] = loc
             raw_locs[rel] = loc
+            stripped = _strip_js_comments_and_strings(raw)
             seen_in_file: set[str] = set()
-            for pat in (_JS_TOP_FN_RE, _JS_WIN_EXPORT_RE, _JS_WIN_DUNDER_FN_RE):
-                for m in pat.finditer(raw):
-                    sym = m.group(1)
+            for prefix, pat in (("", _JS_TOP_FN_RE), ("Autocrank.", _JS_NS_EXPORT_RE)):
+                for m in pat.finditer(stripped):
+                    sym = prefix + m.group(1)
                     if sym not in seen_in_file:
                         seen_in_file.add(sym)
-                        js_defs[sym].append(f"{rel}:{_line_of(raw, m.start())}")
+                        js_defs[sym].append(f"{rel}:{_line_of(stripped, m.start())}")
+            for m in _JS_WIN_DOT_WRITE_RE.finditer(stripped):
+                prop = m.group(1)
+                if prop not in _JS_ALLOWED_WINDOW_WRITES:
+                    hits["js_window_globals"].append(f"{rel}:{_line_of(stripped, m.start())} (window.{prop})")
+            for pos in _find_js_window_bracket_writes(stripped):
+                hits["js_window_globals"].append(f"{rel}:{_line_of(stripped, pos)} (window[...])")
+            for m in _JS_WIN_OBJ_MUTATE_RE.finditer(stripped):
+                hits["js_window_globals"].append(f"{rel}:{_line_of(stripped, m.start())} (Object.*(window))")
     for sym, locs in sorted(js_defs.items()):
         if len(locs) > 1:
             hits["duplicate_js_globals"].append(f"{sym} ({', '.join(locs)})")

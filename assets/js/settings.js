@@ -377,7 +377,7 @@
     }
 
     function applyOptimisticAppearance(changedName) {
-      if (typeof window.autocrankApplyAppearance !== "function") return;
+      if (typeof window.Autocrank.applyAppearance !== "function") return;
       var inh = meta.inherited || {}, patch = {};
       var wins = function (k) {
         if (activeScope === "repo") return true;
@@ -395,7 +395,7 @@
           patch[spec[0]] = (!rv || rv === "inherit") ? (inh[spec[0]] || spec[1]) : rv;
         }
       });
-      if (Object.keys(patch).length > 0) window.autocrankApplyAppearance(patch);
+      if (Object.keys(patch).length > 0) window.Autocrank.applyAppearance(patch);
     }
 
     var saveTimer = null, saveInFlight = false, saveQueued = false;
@@ -411,7 +411,7 @@
         .then(function (res) {
           saveInFlight = false;
           if (res.ok && res.body && res.body.ok) {
-            if (res.body.effective && typeof window.autocrankApplyAppearance === "function") window.autocrankApplyAppearance(res.body.effective);
+            if (res.body.effective && typeof window.Autocrank.applyAppearance === "function") window.Autocrank.applyAppearance(res.body.effective);
             repoOverrideSet = {};
             (res.body.overridden_keys || []).forEach(function (k) { repoOverrideSet[k] = true; });
             updateScopeUi();
@@ -537,7 +537,7 @@
       } else if ((el = closestIn(root, ev.target, '[data-copy-flake="1"]'))) {
         ev.preventDefault();
         var pre = root.querySelector('[data-flake-preview="1"]');
-        if (pre && typeof window.autocrankCopyText === "function") window.autocrankCopyText(el, pre.textContent || "", "Copied", 1500);
+        if (pre && typeof window.Autocrank.copyText === "function") window.Autocrank.copyText(el, pre.textContent || "", "Copied", 1500);
       }
     });
 
@@ -611,7 +611,7 @@
         setStatus("Clearing...", "", 0);
         postFormJson(form.getAttribute("action") || "/settings/local", serializeFormPairs(form)).then(function (res) {
           if (res.ok && res.body && res.body.ok) {
-            if (res.body.effective && typeof window.autocrankApplyAppearance === "function") window.autocrankApplyAppearance(res.body.effective);
+            if (res.body.effective && typeof window.Autocrank.applyAppearance === "function") window.Autocrank.applyAppearance(res.body.effective);
             if (overlayCtx) overlayCtx.needsPageRefresh = true;
             reloadCurrentView("repo", activeSection, "Cleared overrides");
           } else setStatus((res.body && res.body.error) || "Failed to clear overrides", "error", 0);
@@ -631,7 +631,7 @@
           if (res.ok && res.body && res.body.ok) {
             sharedInitial[kind] = snapshotFormMap(form);
             refreshSharedDirtyUi(kind);
-            if (res.body.effective && typeof window.autocrankApplyAppearance === "function") window.autocrankApplyAppearance(res.body.effective);
+            if (res.body.effective && typeof window.Autocrank.applyAppearance === "function") window.Autocrank.applyAppearance(res.body.effective);
             if (overlayCtx) overlayCtx.needsPageRefresh = true;
             setStatus(res.body.message || "Saved", "saved", 2200);
           } else setStatus((res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), "error", 0);
@@ -736,20 +736,20 @@
     dlg.addEventListener("pointerdown", function (ev) { backdropDown = (ev.target === dlg); });
     dlg.addEventListener("click", function (ev) { var ok = backdropDown && ev.target === dlg; backdropDown = false; if (ok) requestClose(); });
     dlg.addEventListener("close", function () {
-      var shouldRefresh = !!(overlayState.needsPageRefresh || window.__autocrankPendingReload);
+      var shouldRefresh = !!(overlayState.needsPageRefresh || window.Autocrank.pendingReload);
       overlayState.needsPageRefresh = false;
       activeOverlayCtrl = null;
       dlg.innerHTML = "";
       document.querySelectorAll('[data-settings-trigger="1"]').forEach(function (a) { a.classList.remove("active"); });
       if (shouldRefresh) {
-        window.__autocrankPendingReload = false;
-        if (window.AUTOCRANK_DIRTY) { var b = document.getElementById("sync-banner"); if (b) b.classList.add("visible"); }
+        window.Autocrank.pendingReload = false;
+        if (window.Autocrank.dirty) { var b = document.getElementById("sync-banner"); if (b) b.classList.add("visible"); }
         else if (typeof reloadPreservingScroll === "function") reloadPreservingScroll();
         else location.reload();
         return;
       }
-      if (window.__autocrankBoard && typeof window.__autocrankBoard.flushPendingBoardReload === "function") {
-        window.__autocrankBoard.flushPendingBoardReload();
+      if (window.Autocrank.board && typeof window.Autocrank.board.flushPendingBoardReload === "function") {
+        window.Autocrank.board.flushPendingBoardReload();
       }
     });
     dlg.__autocrankRequestClose = requestClose;
@@ -797,7 +797,7 @@
     try { return new URL(anchorEl.getAttribute("href") || "", location.origin).searchParams.get(key) || ""; } catch (_) { return ""; }
   }
 
-  window.autocrankOpenSettingsOverlay = function (anchorEl, opts) {
+  window.Autocrank.openSettingsOverlay = function (anchorEl, opts) {
     if (document.querySelector('.app-frame [data-settings-root="1"]')) return;
     var dlg = document.getElementById("settings-dialog");
     if (!dlg || typeof dlg.showModal !== "function") {

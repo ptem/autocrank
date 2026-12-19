@@ -1,6 +1,6 @@
 // Manuscript math/partial patching, Raw TeX view, compile flash, and Gerby export.
 (function () {
-  window.autocrankCreateManuscriptTex = function (ctx) {
+  window.Autocrank.createManuscriptTex = function (ctx) {
     var lastJumpLine = null;
     var lazyMathObserver = null;
     var layoutResizeObserver = null;
@@ -396,8 +396,8 @@
       var pfx = typeof meta.prefix === "string" ? meta.prefix : "%";
       var marker = pfx + " autocrank:";
       var slotStates = (meta.slotStates && typeof meta.slotStates === "object") ? meta.slotStates : {};
-      var esc = (window.autocrankDom && window.autocrankDom.esc)
-        ? window.autocrankDom.esc
+      var esc = (window.Autocrank.dom && window.Autocrank.dom.esc)
+        ? window.Autocrank.dom.esc
         : function (s) { return String(s || ""); };
 
       var lines = rawText.replace(/\r\n/g, "\n").split("\n");
@@ -717,7 +717,7 @@
       ta.value = ta.defaultValue;
       ta.classList.remove("is-editing");
       var sh = document.getElementById("ms-shell");
-      window.AUTOCRANK_DIRTY = !!(sh && sh.querySelector(".is-editing"));
+      window.Autocrank.dirty = !!(sh && sh.querySelector(".is-editing"));
       return true;
     }
 
@@ -727,7 +727,7 @@
       var dirty = ta.value !== ta.defaultValue;
       ta.classList.toggle("is-editing", dirty);
       var sh = document.getElementById("ms-shell");
-      window.AUTOCRANK_DIRTY = dirty || !!(sh && sh.querySelector(".is-editing"));
+      window.Autocrank.dirty = dirty || !!(sh && sh.querySelector(".is-editing"));
     });
 
     document.addEventListener("click", function (ev) {
@@ -818,7 +818,7 @@
 // Proof Loom overlay engine: viewport-windowed orthogonal SVG brackets,
 // Ghosts popover + inline Ghost Beat projection, Floating Pin Stack, and Focus dim.
 (function () {
-  window.autocrankCreateManuscriptLoom = function (ctx) {
+  window.Autocrank.createManuscriptLoom = function (ctx) {
     var shell = ctx.shell;
     var graph = { sections: [], slots: [], unplacedPool: [], pdfAnchors: {} };
     var slotById = Object.create(null);
@@ -1144,7 +1144,7 @@
       return '<a class="ms-txt-act" href="' + esc(href) + '"' + modalAttr + ' title="Inspect full card details before placing">Card</a>';
     }
 
-    var esc = window.autocrankDom.esc;
+    var esc = window.Autocrank.dom.esc;
 
     function setGraph(nextGraph) {
       graph = (nextGraph && typeof nextGraph === "object")

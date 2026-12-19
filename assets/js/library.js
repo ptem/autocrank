@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  var dom = window.autocrankDom || {};
+  var dom = window.Autocrank.dom || {};
   var esc = dom.esc || function (s) {
     return String(s == null ? "" : s)
       .replace(/&/g, "&amp;")
@@ -175,12 +175,12 @@
   }
 
   function renderMath(el) {
-    if (el && typeof window.renderAutocrankMath === "function") window.renderAutocrankMath(el);
+    if (el && typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(el);
   }
 
   function renderPaneMathLazy(host, preserveScroll) {
     if (!host) return;
-    if (typeof window.renderAutocrankMathLazy !== "function") {
+    if (typeof window.Autocrank.renderMathLazy !== "function") {
       renderMath(host);
       return;
     }
@@ -194,12 +194,12 @@
     var exScroll = host.querySelector("#lib-reader-scroll, #lib-verify-scroll");
     var exRows = host.querySelectorAll(".lib-ex-row");
     if (exRows.length) {
-      window.renderAutocrankMathLazy(exScroll || host, exRows, { atTop: atTop, eagerCount: 8, eagerMargin: 450, rootMargin: "450px 0px" });
+      window.Autocrank.renderMathLazy(exScroll || host, exRows, { atTop: atTop, eagerCount: 8, eagerMargin: 450, rootMargin: "450px 0px" });
     }
     var trBody = host.querySelector(".lib-transcript-body");
     if (trBody && trBody.children && trBody.children.length) {
       var trScroll = host.querySelector("#lib-doc-canvas") || trBody.closest(".lib-doc-canvas, .lib-pane-scroll") || host;
-      window.renderAutocrankMathLazy(trScroll, trBody.children, { atTop: atTop, eagerCount: 10, eagerMargin: 450, rootMargin: "450px 0px" });
+      window.Autocrank.renderMathLazy(trScroll, trBody.children, { atTop: atTop, eagerCount: 10, eagerMargin: 450, rootMargin: "450px 0px" });
     }
   }
 
@@ -928,7 +928,7 @@
         } else if (typeof L.renderChrome === "function") {
           L.renderChrome();
         }
-        if (typeof window.autocrankAckWorkspaceVersion === "function") window.autocrankAckWorkspaceVersion();
+        if (typeof window.Autocrank.ackWorkspaceVersion === "function") window.Autocrank.ackWorkspaceVersion();
         return true;
       })
       .catch(function () { return false; });
@@ -950,14 +950,14 @@
     toastTimer = setTimeout(function () { el.classList.remove("show"); el.hidden = true; }, undoLabel ? 4600 : 2800);
   };
 
-  window.autocrankLib = L;
+  window.Autocrank.lib = L;
 })();
 
 // ---- Sources workspace ----
 (function () {
   "use strict";
 
-  var L = window.autocrankLib;
+  var L = window.Autocrank.lib;
   if (!L) return;
   var esc = L.esc;
 
@@ -1334,18 +1334,18 @@
 (function () {
   "use strict";
 
-  var L = window.autocrankLib;
+  var L = window.Autocrank.lib;
   if (!L) return;
   var esc = L.esc;
-  var dom = window.autocrankDom || {};
+  var dom = window.Autocrank.dom || {};
   var detailLoadedPending = new Set();
   var detailLoadedRaf = 0;
   var hePreviewDebounce = null;
 
   L.confirmDiscardDirty = function () {
-    if (!window.AUTOCRANK_DIRTY) return true;
+    if (!window.Autocrank.dirty) return true;
     if (!window.confirm("You have unsaved excerpt edits. Discard them?")) return false;
-    window.AUTOCRANK_DIRTY = false;
+    window.Autocrank.dirty = false;
     if (L.state) { L.state.editingFullKey = null; L.state.editingNoteKey = null; L.state.activeDraft = null; }
     return true;
   };
@@ -1459,7 +1459,7 @@
       try {
         if (opts && opts.replace) history.replaceState({ lib: 1 }, "", nextUrl);
         else history.pushState({ lib: 1 }, "", nextUrl);
-        if (typeof window.autocrankSyncNavUrl === "function") window.autocrankSyncNavUrl();
+        if (typeof window.Autocrank.syncNavUrl === "function") window.Autocrank.syncNavUrl();
       } catch (_) {}
     }
   };
@@ -1634,7 +1634,7 @@
       var st = L.state;
       var t = ev.target;
       if (!st || !t || !t.getAttribute) return;
-      if (t.matches("form.lib-note-ed textarea")) { window.AUTOCRANK_DIRTY = true; return; }
+      if (t.matches("form.lib-note-ed textarea")) { window.Autocrank.dirty = true; return; }
       var df = t.getAttribute("data-draft-field");
       if (!df) return;
       var ek = t.getAttribute("data-draft-ex"), found = L.findExcerptByKey(ek);
@@ -1648,7 +1648,7 @@
         };
       }
       st.activeDraft[df] = t.value;
-      window.AUTOCRANK_DIRTY = true;
+      window.Autocrank.dirty = true;
       var lbl = L.byId("lib-ed-status"); if (lbl) lbl.textContent = "Unsaved changes";
       if (df === "stmt") {
         var val = t.value;
@@ -1672,7 +1672,7 @@
             st.activeDraft = { exKey: addConvEx, baseSha: found.ex.raw_sha256, baseHash: found.ex.body_hash, locator: found.ex.locator || "", pages: found.ex.pages || "", stmt: found.ex.verbatim_text || "", notes: found.ex.notes_text || "", convs: (found.ex.conventions || []).slice() };
           }
           if (st.activeDraft.convs.indexOf(t.value) === -1) st.activeDraft.convs.push(t.value);
-          window.AUTOCRANK_DIRTY = true;
+          window.Autocrank.dirty = true;
           var row = L.byId("lib-he-conv-row");
           if (row) { row.innerHTML = L.renderDraftConvsInner(found.src, addConvEx, st.activeDraft.convs); L.renderMath(row); }
         }
@@ -1925,7 +1925,7 @@
           }
           var ci = st.activeDraft.convs.indexOf(dk);
           if (ci >= 0) st.activeDraft.convs.splice(ci, 1); else st.activeDraft.convs.push(dk);
-          window.AUTOCRANK_DIRTY = true;
+          window.Autocrank.dirty = true;
           var crow = L.byId("lib-he-conv-row");
           if (crow) { crow.innerHTML = L.renderDraftConvsInner(dfound.src, dex, st.activeDraft.convs); L.renderMath(crow); }
         }
@@ -1933,7 +1933,7 @@
       }
 
       var reloadDr = t.closest("[data-reload-draft]");
-      if (reloadDr) { st.activeDraft = null; window.AUTOCRANK_DIRTY = false; L.renderAll({ preserveScroll: true, skipUrl: true }); return; }
+      if (reloadDr) { st.activeDraft = null; window.Autocrank.dirty = false; L.renderAll({ preserveScroll: true, skipUrl: true }); return; }
 
       var actEl = t.closest("[data-act]");
       if (actEl) { handleNamedAction(actEl); return; }
@@ -2077,7 +2077,7 @@
         if (st.openDepPeeks.size) { st.openDepPeeks.clear(); L.renderAll({ preserveScroll: true, skipUrl: true }); return; }
         if ((st.editingFullKey || st.editingNoteKey) && !L.isAnyDialogOpen()) {
           if (inInput) { ev.target.blur(); L.showToast("Press Esc again to cancel edit"); return; }
-          st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.AUTOCRANK_DIRTY = false;
+          st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.Autocrank.dirty = false;
           L.renderAll({ preserveScroll: true, skipUrl: true });
           return;
         }
@@ -2196,7 +2196,7 @@
       if (!L.patchNotesInPlace || !L.patchNotesInPlace(nk)) L.renderAll({ preserveScroll: true, skipUrl: true });
     } else if (a === "edit-full") { st.editingFullKey = el.getAttribute("data-key"); st.editingNoteKey = null; L.renderAll({ preserveScroll: true, skipUrl: true }); var ta = L.byId("lib-he-stmt"); if (ta) ta.focus(); }
     else if (a === "edit-note") { st.editingNoteKey = el.getAttribute("data-key"); st.editingFullKey = null; L.renderAll({ preserveScroll: true, skipUrl: true }); var nta = L.byId("lib-quick-note-ta"); if (nta) nta.focus(); }
-    else if (a === "cancel-edit") { st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.AUTOCRANK_DIRTY = false; L.renderAll({ preserveScroll: true, skipUrl: true }); }
+    else if (a === "cancel-edit") { st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.Autocrank.dirty = false; L.renderAll({ preserveScroll: true, skipUrl: true }); }
     else if (a === "toggle-dark-paper") {
       st.darkPaper = !st.darkPaper;
       L.savePref("autocrank_lib_dark_paper", st.darkPaper);
@@ -2257,17 +2257,17 @@
   }
 
   /* ---------- Cross-Shell Hooks (Single Global Definitions) ---------- */
-  window.__autocrankIsLibTreeEditing = function () {
+  window.Autocrank.isLibTreeEditing = function () {
     var st = L.state;
     if (!st) return false;
     return !!(st.editingFullKey || st.editingNoteKey || st.issuesOpen || st.searchOpen || st.filterPopOpen || L.isAnyDialogOpen());
   };
-  window.autocrankSoftRefreshLibrary = function () {
+  window.Autocrank.softRefreshLibrary = function () {
     if (!document.querySelector('[data-lib-root="1"]') || !L.state || L.state.staticExport) return false;
     L.fetchSnapshotState({ fromLiveSync: true });
     return true;
   };
-  window.autocrankOnLibraryThreadChange = function (target) {
+  window.Autocrank.onLibraryThreadChange = function (target) {
     if (!L.state || !target || L.state.activeThread === target) return;
     L.state.activeThread = target;
     L.detailCache.clear();

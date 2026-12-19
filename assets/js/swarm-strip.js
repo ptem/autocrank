@@ -1,4 +1,4 @@
-window.autocrankClassifySwarm = function (run) {
+window.Autocrank.classifySwarm = function (run) {
   if (!run || !Array.isArray(run.cards) || !run.cards.length) return null;
   var cards = run.cards;
   var activeCt = 0, doneCt = 0, landedCt = 0, passedCt = 0, reviewCt = 0;
@@ -79,15 +79,15 @@ window.autocrankClassifySwarm = function (run) {
   };
 };
 
-window.autocrankSyncSwarmIndicator = function (run) {
-  window.__autocrankLastSwarmRun = run || null;
+window.Autocrank.syncSwarmIndicator = function (run) {
+  window.Autocrank.lastSwarmRun = run || null;
   var strip = document.getElementById("swarm-strip");
   if (!strip) return;
-  var info = window.autocrankClassifySwarm(run);
+  var info = window.Autocrank.classifySwarm(run);
   if (!info) {
     strip.hidden = true;
     strip.className = "swarm-strip";
-    if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
+    if (typeof window.Autocrank.syncCookingPans === "function") window.Autocrank.syncCookingPans();
     return;
   }
   strip.className = "swarm-strip tone-" + info.tone + (info.churning ? " is-churning" : "");
@@ -106,18 +106,18 @@ window.autocrankSyncSwarmIndicator = function (run) {
   if (openBtn) openBtn.hidden = onBoard;
   if (logsBtn) {
     logsBtn.hidden = !onBoard;
-    var logsOpen = onBoard && typeof window.autocrankBoardIsLogsOpen === "function" && window.autocrankBoardIsLogsOpen();
+    var logsOpen = onBoard && typeof window.Autocrank.boardIsLogsOpen === "function" && window.Autocrank.boardIsLogsOpen();
     logsBtn.textContent = logsOpen ? "Hide logs" : "Open logs";
     logsBtn.setAttribute("aria-expanded", logsOpen ? "true" : "false");
   }
   if (refreshBtn) refreshBtn.hidden = info.churning || !onBoard || info.tone === "muted";
   if (dismissBtn) dismissBtn.hidden = info.churning;
   strip.hidden = false;
-  if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
+  if (typeof window.Autocrank.syncCookingPans === "function") window.Autocrank.syncCookingPans();
 };
 
 document.addEventListener("DOMContentLoaded", function () {
-  var cfg = window.__autocrankShellConfig || {};
+  var cfg = window.Autocrank.shellConfig || {};
   if (cfg.swarmPoll && typeof fetch === "function" && location.protocol !== "file:" && !document.getElementById("cb-swarm-drawer")) {
     var stripSwarmTimer = null;
     var swarmPollGen = 0;
@@ -136,7 +136,7 @@ document.addEventListener("DOMContentLoaded", function () {
         .then(function (data) {
           if (gen !== swarmPollGen) return;
           var run = data && data.run ? data.run : null;
-          window.autocrankSyncSwarmIndicator(run);
+          window.Autocrank.syncSwarmIndicator(run);
           stripSwarmTimer = setTimeout(function () { if (gen === swarmPollGen) pollGlobalSwarm(); }, (run && run.active) ? 3000 : 10000);
         })
         .catch(function () {
@@ -155,8 +155,8 @@ document.addEventListener("DOMContentLoaded", function () {
   var stripLogs = document.getElementById("swarm-strip-logs");
   if (stripLogs) {
     stripLogs.addEventListener("click", function () {
-      if (typeof window.autocrankBoardToggleLogs === "function") {
-        window.autocrankBoardToggleLogs();
+      if (typeof window.Autocrank.boardToggleLogs === "function") {
+        window.Autocrank.boardToggleLogs();
       }
     });
   }
@@ -172,14 +172,14 @@ document.addEventListener("DOMContentLoaded", function () {
   var stripCancel = document.getElementById("swarm-strip-cancel");
   if (stripCancel) {
     stripCancel.addEventListener("click", function () {
-      var run = window.__autocrankLastSwarmRun;
+      var run = window.Autocrank.lastSwarmRun;
       if (!run || !run.id) return;
       stripCancel.disabled = true;
       fetch("/api/swarm/" + encodeURIComponent(run.id) + "/cancel", {
         method: "POST",
-        headers: { "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }
+        headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" }
       })
-        .then(window.autocrankParseJsonResponse)
+        .then(window.Autocrank.parseJsonResponse)
         .then(function (res) {
           stripCancel.disabled = false;
           if (!res.ok) {
@@ -187,10 +187,10 @@ document.addEventListener("DOMContentLoaded", function () {
             return;
           }
           if (res.body) {
-            if (typeof window.autocrankBoardOnSwarmUpdate === "function") {
-              window.autocrankBoardOnSwarmUpdate(res.body);
+            if (typeof window.Autocrank.boardOnSwarmUpdate === "function") {
+              window.Autocrank.boardOnSwarmUpdate(res.body);
             } else {
-              window.autocrankSyncSwarmIndicator(res.body);
+              window.Autocrank.syncSwarmIndicator(res.body);
             }
           }
         })
@@ -203,10 +203,10 @@ document.addEventListener("DOMContentLoaded", function () {
   var stripRefresh = document.getElementById("swarm-strip-refresh");
   if (stripRefresh) {
     stripRefresh.addEventListener("click", function () {
-      if (typeof window.autocrankBoardSaveRestore === "function") {
-        window.autocrankBoardSaveRestore();
+      if (typeof window.Autocrank.boardSaveRestore === "function") {
+        window.Autocrank.boardSaveRestore();
       }
-      if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+      if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
       window.location.reload();
     });
   }
@@ -216,19 +216,19 @@ document.addEventListener("DOMContentLoaded", function () {
       stripDismiss.disabled = true;
       fetch("/api/swarm/dismiss", {
         method: "POST",
-        headers: { "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }
+        headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" }
       })
-        .then(window.autocrankParseJsonResponse)
+        .then(window.Autocrank.parseJsonResponse)
         .then(function (res) {
           stripDismiss.disabled = false;
           if (!res.ok) {
             showStripError((res.body && res.body.error) || ("Dismiss failed (HTTP " + res.status + ")"));
             return;
           }
-          if (typeof window.autocrankBoardOnSwarmUpdate === "function") {
-            window.autocrankBoardOnSwarmUpdate(null);
+          if (typeof window.Autocrank.boardOnSwarmUpdate === "function") {
+            window.Autocrank.boardOnSwarmUpdate(null);
           } else {
-            window.autocrankSyncSwarmIndicator(null);
+            window.Autocrank.syncSwarmIndicator(null);
           }
         })
         .catch(function (err) {

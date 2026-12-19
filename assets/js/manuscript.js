@@ -75,15 +75,15 @@
   var initialDrawer = document.getElementById("ms-right");
   if (initialDrawer && !initialDrawer.hidden) ui.gatesOpen = true;
 
-  var csrf = function () { return window.autocrankDom.csrf(); };
+  var csrf = function () { return window.Autocrank.dom.csrf(); };
   function isTypingEl(el) {
     if (!el) return false;
     var tag = el.tagName ? el.tagName.toUpperCase() : "";
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
   }
   function ackVersion() {
-    if (typeof window.autocrankAckWorkspaceVersion === "function") {
-      window.autocrankAckWorkspaceVersion();
+    if (typeof window.Autocrank.ackWorkspaceVersion === "function") {
+      window.Autocrank.ackWorkspaceVersion();
     }
   }
   function showToast(msg, isErr, opts) {
@@ -107,7 +107,7 @@
   }
 
   function postJson(url, payload) {
-    return window.autocrankDom.postJson(url, payload || {}, { headers: { "Accept": "application/json" } }).then(function (r) {
+    return window.Autocrank.dom.postJson(url, payload || {}, { headers: { "Accept": "application/json" } }).then(function (r) {
       return { ok: !!(r.ok && r.body && r.body.ok), status: r.status, body: r.body };
     });
   }
@@ -126,7 +126,7 @@
     var clickMove = null;
     var scrollRaf = 0;
 
-    var esc = window.autocrankDom.esc;
+    var esc = window.Autocrank.dom.esc;
 
     function clearDropHighlights() {
       shell.querySelectorAll(".is-drag-over, .is-drop-hit").forEach(function (el) {
@@ -821,7 +821,7 @@
     var proseSaveTimers = Object.create(null);
     var pendingConfirm = null;
 
-    var esc = window.autocrankDom.esc;
+    var esc = window.Autocrank.dom.esc;
 
     function openProseEditor(proseId) {
       if (ctx.isReadOnly()) return;
@@ -862,7 +862,7 @@
         if (res.ok && res.body) {
           if (res.body.source_sha256) ctx.setSourceSha(res.body.source_sha256);
           if (res.body.history) ctx.syncHistory(res.body.history);
-          window.AUTOCRANK_DIRTY = !!shell.querySelector('.is-editing:not([data-ms-prose-id="' + CSS.escape(proseId) + '"])');
+          window.Autocrank.dirty = !!shell.querySelector('.is-editing:not([data-ms-prose-id="' + CSS.escape(proseId) + '"])');
           ctx.ackVersion();
           if (stEl) stEl.textContent = "saved";
           var ren = blk.querySelector(".ms-prose-rendered");
@@ -876,7 +876,7 @@
             var wrap = blk.querySelector(".ms-prose-edit-wrap");
             if (row) row.hidden = false;
             if (wrap) wrap.hidden = true;
-            window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
+            window.Autocrank.dirty = !!shell.querySelector(".is-editing");
             ctx.redrawBrackets();
           }
         } else {
@@ -899,7 +899,7 @@
       var wrap = blk.querySelector(".ms-prose-edit-wrap");
       if (row) row.hidden = false;
       if (wrap) wrap.hidden = true;
-      window.AUTOCRANK_DIRTY = !!shell.querySelector(".is-editing");
+      window.Autocrank.dirty = !!shell.querySelector(".is-editing");
       var editBtn = blk.querySelector('button[data-ms-open-prose]');
       if (editBtn) editBtn.focus();
       ctx.redrawBrackets();
@@ -911,7 +911,7 @@
         ta._msBound = true;
         var pid = ta.getAttribute("data-ms-prose-ta");
         ta.addEventListener("input", function () {
-          window.AUTOCRANK_DIRTY = true;
+          window.Autocrank.dirty = true;
           ta.style.height = "auto";
           ta.style.height = Math.max(66, ta.scrollHeight + 4) + "px";
           var stEl = shell.querySelector('[data-ms-prose-status="' + CSS.escape(pid) + '"]');
@@ -1119,8 +1119,8 @@
     };
   }
 
-  var loomCtl = typeof window.autocrankCreateManuscriptLoom === "function"
-    ? window.autocrankCreateManuscriptLoom({
+  var loomCtl = typeof window.Autocrank.createManuscriptLoom === "function"
+    ? window.Autocrank.createManuscriptLoom({
         shell: shell,
         getFocusedSlot: function () { return ui.focusedSlot; },
         isReadOnly: function () { return msCfg.readOnly; }
@@ -1138,8 +1138,8 @@
         }
       });
 
-  var texCtl = typeof window.autocrankCreateManuscriptTex === "function"
-    ? window.autocrankCreateManuscriptTex({
+  var texCtl = typeof window.Autocrank.createManuscriptTex === "function"
+    ? window.Autocrank.createManuscriptTex({
         getSlug: function () { return msCfg.slug; },
         getSourceSha: function () { return msCfg.sourceSha; },
         postJson: postJson,
@@ -1301,8 +1301,8 @@
       gatesBtn.classList.toggle("is-toggled", ui.gatesOpen);
       gatesBtn.setAttribute("aria-expanded", ui.gatesOpen ? "true" : "false");
     }
-    if (typeof window.autocrankSyncManuscriptGatesFocus === "function") {
-      window.autocrankSyncManuscriptGatesFocus(ui.gatesOpen, wasGatesOpen);
+    if (typeof window.Autocrank.syncManuscriptGatesFocus === "function") {
+      window.Autocrank.syncManuscriptGatesFocus(ui.gatesOpen, wasGatesOpen);
     }
     shell.querySelectorAll("[data-ms-rtab]").forEach(function (b) {
       var active = b.getAttribute("data-ms-rtab") === ui.rightTab;
@@ -1419,10 +1419,10 @@
 
     var syncBanner = document.getElementById("sync-banner");
     if (syncBanner) syncBanner.classList.remove("visible");
-    window.__autocrankPendingReload = false;
+    window.Autocrank.pendingReload = false;
     var liveRawTa = document.getElementById("ms-raw-source-ta");
     if (!liveRawTa || !liveRawTa.classList.contains("is-editing")) ui.rawEditing = false;
-    window.AUTOCRANK_DIRTY = !!(ui.rawEditing || shell.querySelector(".is-editing"));
+    window.Autocrank.dirty = !!(ui.rawEditing || shell.querySelector(".is-editing"));
     if (focusSecId) openSection(focusSecId);
     ensureInitialSelection();
     applyUiState();
@@ -1594,8 +1594,8 @@
     if (msCfg.readOnly) return;
     var slab = ev.target && ev.target.closest ? ev.target.closest(".ms-card-slab[data-ms-slot]") : null;
     if (slab && !slab.classList.contains("is-editing") && !ev.target.closest("button, a, input, textarea, select")) {
-      if (typeof window.autocrankOpenManuscriptSlotEditor === "function") {
-        window.autocrankOpenManuscriptSlotEditor(slab);
+      if (typeof window.Autocrank.openManuscriptSlotEditor === "function") {
+        window.Autocrank.openManuscriptSlotEditor(slab);
       }
     }
   });
@@ -1937,7 +1937,7 @@
   });
 
   // Shared bridge for sibling manuscript modules (slots, audits, PDF, Loom).
-  window.autocrankManuscript = {
+  window.Autocrank.manuscript = {
     cfg: msCfg,
     applyPartial: applyPartial,
     sendStructure: sendStructure,
@@ -1955,16 +1955,16 @@
       applyUiState();
     },
     refreshPartial: function () {
-      if (typeof window.autocrankSoftRefreshManuscript === "function") {
-        window.autocrankSoftRefreshManuscript();
+      if (typeof window.Autocrank.softRefreshManuscript === "function") {
+        window.Autocrank.softRefreshManuscript();
       }
     }
   };
 
   // Soft-refresh hook invoked by nav.js: never fall through to location.reload() while editing!
-  window.autocrankSoftRefreshManuscript = function () {
+  window.Autocrank.softRefreshManuscript = function () {
     if (!document.getElementById("ms-shell") || !msCfg.slug || msCfg.staticExport) return false;
-    var isEditing = function () { return !!(window.AUTOCRANK_DIRTY || ui.rawEditing || shell.querySelector(".is-editing")); };
+    var isEditing = function () { return !!(window.Autocrank.dirty || ui.rawEditing || shell.querySelector(".is-editing")); };
     if (isEditing()) {
       var syncBanner = document.getElementById("sync-banner");
       if (syncBanner) syncBanner.classList.add("visible");

@@ -27,7 +27,7 @@
     }, 2600);
   }
 
-  var postForm = window.autocrankDom.postForm;
+  var postForm = window.Autocrank.dom.postForm;
 
   function hydrateThreadInspectorHeader(bodyEl, headerRoot) {
     var payload = qs(".pm-drawer-payload", bodyEl);
@@ -52,7 +52,7 @@
     wireInspectorMutations(root);
   }
 
-  var escHtml = window.autocrankDom.esc;
+  var escHtml = window.Autocrank.dom.esc;
 
   function ensureLifecycleDialog() {
     var dlg = qs("#pm-lifecycle-dialog");
@@ -277,10 +277,10 @@
     var bodyEl = qs("#cb-preview-body", drawer);
     var isDedicatedMapDrawer = !!bodyEl;
     var seq = ++inspectorSeq;
-    if (!isDedicatedMapDrawer && window.__autocrankBoard) {
-      window.__autocrankBoard.setBottomTab("preview");
-      window.__autocrankBoard.setPreviewOpenRaw(true);
-      window.__autocrankBoard.syncBottomDrawer();
+    if (!isDedicatedMapDrawer && window.Autocrank.board) {
+      window.Autocrank.board.setBottomTab("preview");
+      window.Autocrank.board.setPreviewOpenRaw(true);
+      window.Autocrank.board.syncBottomDrawer();
     } else {
       drawer.hidden = false;
       drawer.classList.add("is-open");
@@ -302,7 +302,7 @@
       })
       .then(function (html) {
         if (seq !== inspectorSeq) return;
-        if (!isDedicatedMapDrawer && window.__autocrankBoard && !window.__autocrankBoard.getPreviewOpen()) {
+        if (!isDedicatedMapDrawer && window.Autocrank.board && !window.Autocrank.board.getPreviewOpen()) {
           return;
         }
         if (isDedicatedMapDrawer) {
@@ -507,8 +507,8 @@
             window.history.replaceState(window.history.state, "", "/graph/map?thread=" + enc);
           } catch (_) {}
         }
-        if (typeof window.autocrankSyncTopbarThread === "function") {
-          window.autocrankSyncTopbarThread(slug);
+        if (typeof window.Autocrank.syncTopbarThread === "function") {
+          window.Autocrank.syncTopbarThread(slug);
         }
         var thisLink = qs('#cb-scope-hud a[href^="/t/"]');
         if (thisLink) thisLink.setAttribute("href", "/t/" + enc + "/graph");

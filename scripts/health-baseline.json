@@ -11,6 +11,7 @@
     "allow_attrs": 0,
     "duplicate_html_escaper": 0,
     "duplicate_js_globals": 0,
+    "js_window_globals": 0,
     "serde_unwrap_default": 6,
     "strict_loader_unwrap_default": 0,
     "swallowed_run_git": 8,

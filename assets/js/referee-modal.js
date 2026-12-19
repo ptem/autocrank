@@ -1,5 +1,5 @@
 (function () {
-  var escHtml = window.autocrankDom.esc;
+  var escHtml = window.Autocrank.dom.esc;
 
   function renderSubchecksHtml(subs) {
     if (!subs || !subs.length) return "";
@@ -11,8 +11,8 @@
 
   function renderMathInside(el) {
     if (!el) return;
-    if (typeof window.renderAutocrankMath === "function") {
-      window.renderAutocrankMath(el);
+    if (typeof window.Autocrank.renderMath === "function") {
+      window.Autocrank.renderMath(el);
     } else if (typeof window.renderMathInElement === "function") {
       try {
         window.renderMathInElement(el, {
@@ -28,8 +28,8 @@
 
   function copyWithFeedback(btn, text, doneLabel) {
     if (!text) return;
-    if (typeof window.autocrankCopyText === "function") {
-      window.autocrankCopyText(btn, text, doneLabel || "Copied", 1200);
+    if (typeof window.Autocrank.copyText === "function") {
+      window.Autocrank.copyText(btn, text, doneLabel || "Copied", 1200);
     }
   }
 
@@ -180,7 +180,7 @@
     if (!dlg.open && typeof dlg.showModal === "function") dlg.showModal();
   }
 
-  window.autocrankFormatRefereeReportMarkdown = formatReportMarkdown;
-  window.autocrankCopyWithFeedback = copyWithFeedback;
-  window.autocrankOpenRefereeReportModal = openRefereeReportModal;
+  window.Autocrank.formatRefereeReportMarkdown = formatReportMarkdown;
+  window.Autocrank.copyWithFeedback = copyWithFeedback;
+  window.Autocrank.openRefereeReportModal = openRefereeReportModal;
 })();

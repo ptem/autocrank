@@ -2,8 +2,8 @@
   "use strict";
 
   function renderMath(el) {
-    if (typeof window.renderAutocrankMath === "function") {
-      window.renderAutocrankMath(el);
+    if (typeof window.Autocrank.renderMath === "function") {
+      window.Autocrank.renderMath(el);
     } else if (typeof window.renderMathInElement === "function") {
       try {
         window.renderMathInElement(el, {
