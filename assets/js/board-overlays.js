@@ -516,12 +516,12 @@ window.__autocrankBoardOverlays = function (ctx) {
         var prefix = (det && det.label) ? (det.label + " \u00b7 ") : "";
         refLogStatus.textContent = prefix + "Running\u2026";
       }
+      var refLogAppender = window.autocrankDom.createLogAppender(refLogPre, { stickToBottom: true });
       refLogEs = new EventSource("/api/jobs/" + encodeURIComponent(jid) + "/stream");
       refLogEs.onmessage = function (ev) {
-        var atBottom = (refLogPre.scrollHeight - refLogPre.scrollTop - refLogPre.clientHeight) < 36;
-        refLogPre.textContent += ev.data + "\n";
-        if (atBottom) refLogPre.scrollTop = refLogPre.scrollHeight;
+        refLogAppender.push(ev.data);
         if (ev.data.indexOf("[done]") === 0) {
+          refLogAppender.flushNow();
           if (refLogCancel) refLogCancel.hidden = true;
           if (refLogStatus) {
             refLogStatus.textContent = ev.data.indexOf("[done] cancelled") === 0 ? "Cancelled" : "Finished";
@@ -529,6 +529,7 @@ window.__autocrankBoardOverlays = function (ctx) {
           ctx.markBoardReloadPending();
           closeRefLogStream();
         } else if (ev.data.indexOf("[error]") === 0) {
+          refLogAppender.flushNow();
           if (refLogCancel) refLogCancel.hidden = true;
           if (refLogStatus) refLogStatus.textContent = "Failed";
           ctx.markBoardReloadPending();

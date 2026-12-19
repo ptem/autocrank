@@ -661,41 +661,28 @@
     }
 
     // ---- Viewport-Windowed Orthogonal Left-Gutter SVG Bracket Router ----
+    var cachedLoomLayout = null;
+    var loomLayoutDirty = true;
+    var lastSvgWindow = null;
+
     function scheduleBrackets() {
+      loomLayoutDirty = true;
       if (drawRaf) return;
       drawRaf = requestAnimationFrame(function () {
         drawRaf = 0;
-        drawBracketsNow();
+        drawBracketsNow(false);
       });
     }
 
-    function drawBracketsNow() {
-      var canvas = document.getElementById("ms-loom-canvas");
-      var svg = document.getElementById("ms-loom-svg");
-      var scroller = document.getElementById("ms-paper-scroll");
-      if (!canvas || !svg || !scroller) return;
+    function scheduleScrollBrackets() {
+      if (drawRaf) return;
+      drawRaf = requestAnimationFrame(function () {
+        drawRaf = 0;
+        drawBracketsNow(true);
+      });
+    }
 
-      var paperPanel = shell.querySelector('[data-ms-panel="paper"]');
-      if (paperPanel && paperPanel.hidden) return;
-
-      var cr = canvas.getBoundingClientRect();
-      var sr = scroller.getBoundingClientRect();
-      if (cr.width <= 0 || sr.height <= 0) return;
-
-      // Viewport-windowed SVG: only cover the visible scroll window (+280px overscan),
-      // avoiding Chromium's backing-store limits on 40,000px-tall manuscripts!
-      var overscan = 280;
-      var canvasH = Math.max(canvas.scrollHeight, 240);
-      var winTop = Math.max(0, Math.floor((sr.top - cr.top) - overscan));
-      var winBot = Math.min(canvasH, Math.ceil((sr.bottom - cr.top) + overscan));
-      var winH = Math.max(240, winBot - winTop);
-      var w = Math.max(Math.round(cr.width), 260);
-
-      svg.style.top = winTop + "px";
-      svg.setAttribute("width", String(w));
-      svg.setAttribute("height", String(winH));
-      svg.setAttribute("viewBox", "0 " + winTop + " " + w + " " + winH);
-
+    function measureLoomLayout(canvas, cr) {
       var anchors = Object.create(null);
       canvas.querySelectorAll(".ms-card-slab[data-loom-node]").forEach(function (el) {
         if (el.offsetParent === null) return;
@@ -716,6 +703,62 @@
           x: Math.round(r.left - cr.left)
         };
       });
+      return {
+        anchors: anchors,
+        secAnchors: secAnchors,
+        canvasH: Math.max(canvas.scrollHeight, 240),
+        w: Math.max(Math.round(cr.width), 260)
+      };
+    }
+
+    function drawBracketsNow(scrollOnly) {
+      var canvas = document.getElementById("ms-loom-canvas");
+      var svg = document.getElementById("ms-loom-svg");
+      var scroller = document.getElementById("ms-paper-scroll");
+      if (!canvas || !svg || !scroller) return;
+
+      var paperPanel = shell.querySelector('[data-ms-panel="paper"]');
+      if (paperPanel && paperPanel.hidden) return;
+
+      var activeId = ctx.getFocusedSlot();
+      var hasGhosts = !!canvas.querySelector(".ms-ghost-beat");
+      var hasKnots = !!(graph && graph.order_knots && graph.order_knots.length);
+      if (scrollOnly && !loomLayoutDirty && !activeId && !hasGhosts && !hasKnots && svg.childNodes.length === 0) {
+        return;
+      }
+
+      var cr = canvas.getBoundingClientRect();
+      var sr = scroller.getBoundingClientRect();
+      if (cr.width <= 0 || sr.height <= 0) return;
+
+      // Batch all DOM reads BEFORE mutating svg attributes/styles (zero read-after-write reflow).
+      if (loomLayoutDirty || !cachedLoomLayout) {
+        cachedLoomLayout = measureLoomLayout(canvas, cr);
+        loomLayoutDirty = false;
+        lastSvgWindow = null;
+      }
+
+      var overscan = 280;
+      var visTop = Math.max(0, Math.floor(sr.top - cr.top));
+      var visBot = Math.min(cachedLoomLayout.canvasH, Math.ceil(sr.bottom - cr.top));
+      if (
+        scrollOnly
+        && lastSvgWindow
+        && lastSvgWindow.activeId === activeId
+        && visTop >= lastSvgWindow.winTop + 60
+        && visBot <= lastSvgWindow.winBot - 60
+      ) {
+        return;
+      }
+
+      var winTop = Math.max(0, visTop - overscan);
+      var winBot = Math.min(cachedLoomLayout.canvasH, visBot + overscan);
+      var winH = Math.max(240, winBot - winTop);
+      var w = cachedLoomLayout.w;
+      lastSvgWindow = { winTop: winTop, winBot: winBot, activeId: activeId };
+
+      var anchors = cachedLoomLayout.anchors;
+      var secAnchors = cachedLoomLayout.secAnchors;
 
       function anchorOf(slotId) {
         if (anchors[slotId]) return anchors[slotId];
@@ -730,7 +773,6 @@
       }
 
       var parts = [];
-      var activeId = ctx.getFocusedSlot();
       var selA = activeId ? anchorOf(activeId) : null;
       var selSlot = activeId ? slotById[activeId] : null;
       var R = 6;
@@ -876,6 +918,10 @@
         }
       }
 
+      svg.style.top = winTop + "px";
+      svg.setAttribute("width", String(w));
+      svg.setAttribute("height", String(winH));
+      svg.setAttribute("viewBox", "0 " + winTop + " " + w + " " + winH);
       svg.innerHTML = parts.join("");
     }
 
@@ -883,7 +929,7 @@
       var scroller = document.getElementById("ms-paper-scroll");
       if (scroller && !scroller._msLoomScroll) {
         scroller._msLoomScroll = true;
-        scroller.addEventListener("scroll", scheduleBrackets, { passive: true });
+        scroller.addEventListener("scroll", scheduleScrollBrackets, { passive: true });
       }
     }
 

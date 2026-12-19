@@ -244,14 +244,14 @@ function initJobLiveStream() {
     });
   }
   var firstMsg = true;
+  var appender = window.autocrankDom.createLogAppender(pre, { clearOnFirst: clearPlaceholder });
   var es = new EventSource(streamUrl);
   window.__autocrankJobES = es;
   es.onmessage = function (e) {
-    if (firstMsg && clearPlaceholder) pre.textContent = "";
     firstMsg = false;
-    pre.textContent += e.data + "\n";
-    pre.scrollTop = pre.scrollHeight;
+    appender.push(e.data);
     if (e.data.indexOf("[done]") === 0) {
+      appender.flushNow();
       es.close();
       if (cancelBtn) cancelBtn.hidden = true;
       if (refBtn) refBtn.hidden = false;
@@ -286,6 +286,7 @@ function initJobLiveStream() {
         if (st) st.textContent = doneLabel;
       }
     } else if (e.data.indexOf("[error]") === 0) {
+      appender.flushNow();
       if (cancelBtn) cancelBtn.hidden = true;
       if (st) st.textContent = "Failed";
       if (refBtn) refBtn.hidden = false;
@@ -293,6 +294,7 @@ function initJobLiveStream() {
     }
   };
   es.onerror = function () {
+    appender.flushNow();
     es.close();
     if (cancelBtn) cancelBtn.hidden = true;
     if (firstMsg && clearPlaceholder) pre.textContent = "Stream unavailable or expired.\n";

@@ -124,6 +124,49 @@
     });
   }
 
+  function createLogAppender(preEl, opts) {
+    var o = opts || {};
+    var stickToBottom = !!o.stickToBottom;
+    var clearOnFirst = !!o.clearOnFirst;
+    var cleared = false;
+    var pending = [];
+    var rafId = 0;
+
+    function flushNow() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (!pending.length || !preEl) return;
+      var atBottom = !stickToBottom || (preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight) < 36;
+      if (clearOnFirst && !cleared) {
+        preEl.textContent = "";
+        cleared = true;
+      }
+      var chunk = pending.join("\n") + "\n";
+      pending.length = 0;
+      preEl.appendChild(document.createTextNode(chunk));
+      if (atBottom) preEl.scrollTop = preEl.scrollHeight;
+    }
+
+    function push(line) {
+      pending.push(line == null ? "" : String(line));
+      if (!rafId) {
+        rafId = requestAnimationFrame(flushNow);
+      }
+    }
+
+    function cancel() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      pending.length = 0;
+    }
+
+    return { push: push, flushNow: flushNow, cancel: cancel };
+  }
+
   window.autocrankDom = {
     esc: esc,
     byId: byId,
@@ -135,5 +178,6 @@
     getJson: getJson,
     postJson: postJson,
     postForm: postForm,
+    createLogAppender: createLogAppender,
   };
 })();

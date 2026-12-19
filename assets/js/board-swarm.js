@@ -224,14 +224,13 @@
     if (!same) {
       closeSwarmStream();
       swarmLogPre.textContent = "";
+      var swarmAppender = window.autocrankDom.createLogAppender(swarmLogPre, { stickToBottom: true });
       var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/stream/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
       swarmEs = new EventSource(url);
       swarmEs.onmessage = function (ev) {
-        var atBottom = (swarmLogPre.scrollHeight - swarmLogPre.scrollTop - swarmLogPre.clientHeight) < 36;
-        swarmLogPre.textContent += ev.data + "\n";
-        if (atBottom) swarmLogPre.scrollTop = swarmLogPre.scrollHeight;
+        swarmAppender.push(ev.data);
       };
-      swarmEs.onerror = function () { closeSwarmStream(); };
+      swarmEs.onerror = function () { swarmAppender.flushNow(); closeSwarmStream(); };
     }
   }
 

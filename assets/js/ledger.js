@@ -101,7 +101,7 @@
   function visibleKeys() {
     var root = document.getElementById("conv-index-root");
     if (!root) return [];
-    return Array.prototype.map.call(root.querySelectorAll(".conv-entry[data-conv-key]"), function (el) {
+    return Array.prototype.map.call(root.querySelectorAll(".conv-entry[data-conv-key]:not([hidden])"), function (el) {
       return el.getAttribute("data-conv-key");
     });
   }
@@ -262,10 +262,40 @@
     '</div>';
   }
 
+  var renderedBaseKey = null;
+  function indexBaseKey() { return state.facet.kind + ":" + String(state.facet.value || "") + "|" + state.groupBy; }
+
+  function syncSelectedRow() {
+    var root = document.getElementById("conv-index-root");
+    if (!root) return;
+    var cur = curItem(), targetKey = (cur && state.tab !== "new") ? cur.key : null;
+    root.querySelectorAll(".conv-entry.is-selected").forEach(function (el) {
+      if (el.getAttribute("data-conv-key") !== targetKey) el.classList.remove("is-selected");
+    });
+    if (targetKey) {
+      root.querySelectorAll('.conv-entry[data-conv-key="' + CSS.escape(targetKey) + '"]').forEach(function (el) { el.classList.add("is-selected"); });
+    }
+  }
+
+  function filterIndexInPlace() {
+    var root = document.getElementById("conv-index-root");
+    if (!root || !items.length || renderedBaseKey !== indexBaseKey()) { renderIndex(); return; }
+    var visibleSet = Object.create(null), list = filteredItems();
+    for (var i = 0; i < list.length; i++) visibleSet[list[i].key] = true;
+    root.querySelectorAll(".conv-entry[data-conv-key]").forEach(function (el) { el.hidden = !visibleSet[el.getAttribute("data-conv-key")]; });
+    root.querySelectorAll("section.conv-group").forEach(function (sec) { sec.hidden = !sec.querySelector(".conv-entry[data-conv-key]:not([hidden])"); });
+    var emptyEl = root.querySelector(".conv-empty-slice");
+    if (!list.length) {
+      if (!emptyEl) { emptyEl = document.createElement("div"); emptyEl.className = "conv-empty-slice"; emptyEl.textContent = "No conventions match the current filter."; root.appendChild(emptyEl); }
+      emptyEl.hidden = false;
+    } else if (emptyEl) emptyEl.hidden = true;
+  }
+
   function renderIndex() {
     var root = document.getElementById("conv-index-root");
     if (!root) return;
     if (!items.length) {
+      renderedBaseKey = null;
       root.innerHTML = '<div class="conv-empty">' +
         '<div class="conv-empty-title">No conventions defined yet</div>' +
         '<p class="small muted">Shared notation lives in <code>conventions.toml</code> and thread-local overrides live in <code>threads/' + esc(threadSlug) + '/conventions.toml</code>.</p>' +
@@ -276,7 +306,11 @@
       return;
     }
 
+    var savedQuery = state.query;
+    state.query = "";
     var list = filteredItems();
+    state.query = savedQuery;
+    renderedBaseKey = indexBaseKey();
     var singlePaper = state.facet.kind === "source";
     var byPaper = singlePaper || state.groupBy === "source";
     var emittedIds = Object.create(null);
@@ -368,16 +402,12 @@
     renderMath(root);
     syncGutterWidth(root);
     root.querySelectorAll(".conv-entry[data-conv-key]").forEach(function (el) {
-      el.addEventListener("click", function () {
-        selectConv(el.getAttribute("data-conv-key"), true);
-      });
+      el.addEventListener("click", function () { selectConv(el.getAttribute("data-conv-key"), true); });
       el.addEventListener("keydown", function (ev) {
-        if (ev.key === "Enter" || ev.key === " ") {
-          ev.preventDefault();
-          selectConv(el.getAttribute("data-conv-key"), true);
-        }
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectConv(el.getAttribute("data-conv-key"), true); }
       });
     });
+    if (state.query && state.query.trim()) filterIndexInPlace();
   }
 
   function renderDetails() {
@@ -717,6 +747,11 @@
     return true;
   }
 
+  function ensureRightRailOpen() {
+    var shell = document.getElementById("conv-shell");
+    if (shell && shell.hasAttribute("data-hide-right") && typeof applyRailState === "function") applyRailState("right", false, true);
+  }
+
   function setTab(tab) {
     if ((tab === "edit" || tab === "new") && readOnly) return;
     if (tab === state.tab) return;
@@ -725,12 +760,9 @@
     state.tab = tab;
     state.armedAction = null;
     if (tab !== "edit") state.editTarget = "effective";
-    var shell = document.getElementById("conv-shell");
-    if (shell && shell.hasAttribute("data-hide-right") && typeof applyRailState === "function") {
-      applyRailState("right", false, true);
-    }
+    ensureRightRailOpen();
     syncTabs();
-    renderIndex();
+    syncSelectedRow();
   }
 
   function selectConv(key, pushHash) {
@@ -742,14 +774,9 @@
     state.editTarget = "effective";
     if (state.tab === "new") state.tab = "details";
     var cur = curItem();
-    if (pushHash && cur && history && history.replaceState) {
-      try { history.replaceState(null, "", "#" + cur.anchor); } catch (_) {}
-    }
-    var shell = document.getElementById("conv-shell");
-    if (shell && shell.hasAttribute("data-hide-right") && typeof applyRailState === "function") {
-      applyRailState("right", false, true);
-    }
-    renderIndex();
+    if (pushHash && cur && history && history.replaceState) { try { history.replaceState(null, "", "#" + cur.anchor); } catch (_) {} }
+    ensureRightRailOpen();
+    syncSelectedRow();
     syncTabs();
   }
 
@@ -762,10 +789,7 @@
     state.editTarget = nextTarget;
     state.tab = "edit";
     state.armedAction = null;
-    var shell = document.getElementById("conv-shell");
-    if (shell && shell.hasAttribute("data-hide-right") && typeof applyRailState === "function") {
-      applyRailState("right", false, true);
-    }
+    ensureRightRailOpen();
     syncTabs();
     var sym = document.getElementById("conv-edit-symbol");
     if (sym) sym.focus();
@@ -776,12 +800,9 @@
     if (state.tab === "edit" && !confirmDiscardConvEdits("You have unsaved convention edits. Discard them and create a new convention?")) return;
     state.tab = "new";
     state.armedAction = null;
-    var shell = document.getElementById("conv-shell");
-    if (shell && shell.hasAttribute("data-hide-right") && typeof applyRailState === "function") {
-      applyRailState("right", false, true);
-    }
+    ensureRightRailOpen();
     syncTabs();
-    renderIndex();
+    syncSelectedRow();
     var k = document.getElementById("conv-new-key");
     if (k) k.focus();
   }
@@ -803,22 +824,9 @@
 
   // Wire static controls
   var searchEl = document.getElementById("conv-search");
-  if (searchEl) {
-    searchEl.addEventListener("input", function () {
-      state.query = searchEl.value;
-      syncToolbar();
-      renderIndex();
-    });
-  }
+  if (searchEl) searchEl.addEventListener("input", function () { state.query = searchEl.value; syncToolbar(); filterIndexInPlace(); });
   var searchClear = document.getElementById("conv-search-clear");
-  if (searchClear) {
-    searchClear.addEventListener("click", function () {
-      state.query = "";
-      if (searchEl) { searchEl.value = ""; searchEl.focus(); }
-      syncToolbar();
-      renderIndex();
-    });
-  }
+  if (searchClear) searchClear.addEventListener("click", function () { state.query = ""; if (searchEl) { searchEl.value = ""; searchEl.focus(); } syncToolbar(); filterIndexInPlace(); });
   var sliceBtn = document.getElementById("conv-slice-btn");
   if (sliceBtn) {
     sliceBtn.addEventListener("click", function (ev) {

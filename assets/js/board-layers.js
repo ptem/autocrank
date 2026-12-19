@@ -120,7 +120,8 @@ window.__autocrankBoardLayers = function (ctx) {
     var minY = meta.bodyTop + 6;
     var maxY = meta.bodyBottom - 6;
     var x1 = meta.frameX + meta.frameW;
-    meta.edgePaths.forEach(function (entry) {
+    // Batch all layout reads (offsetTop) BEFORE mutating SVG paths/classes to prevent O(E) forced reflows.
+    var computed = meta.edgePaths.map(function (entry) {
       var childEl = meta.childEls[entry.from];
       var itemTop = childEl ? childEl.offsetTop : (SRC_BODY_PAD + entry.idx * (SRC_ITEM_H + SRC_ITEM_GAP));
       var rawY = meta.bodyTop + itemTop - st + SRC_ITEM_H * 0.5;
@@ -133,9 +134,12 @@ window.__autocrankBoardLayers = function (ctx) {
               " C " + (x1 + dx).toFixed(1) + " " + y1.toFixed(1) + ", " +
               (x2 - dx).toFixed(1) + " " + y2.toFixed(1) + ", " +
               x2.toFixed(1) + " " + y2.toFixed(1);
-      entry.path.setAttribute("d", d);
-      entry.path.classList.toggle("is-clipped-edge", clipped);
+      return { path: entry.path, d: d, clipped: clipped };
     });
+    for (var i = 0; i < computed.length; i++) {
+      computed[i].path.setAttribute("d", computed[i].d);
+      computed[i].path.classList.toggle("is-clipped-edge", computed[i].clipped);
+    }
   }
 
   function layoutSourceStacks() {

@@ -428,12 +428,32 @@
     closeAc();
   }
 
+  var prosePreviewTimers = Object.create(null);
+  var proseLastRunAt = Object.create(null);
+
+  function scheduleProseLivePreview(pid) {
+    var now = Date.now();
+    var last = proseLastRunAt[pid] || 0;
+    if (prosePreviewTimers[pid]) clearTimeout(prosePreviewTimers[pid]);
+    if (now - last >= 150) {
+      proseLastRunAt[pid] = now;
+      delete prosePreviewTimers[pid];
+      updateProseLivePreview(pid);
+      return;
+    }
+    prosePreviewTimers[pid] = setTimeout(function () {
+      delete prosePreviewTimers[pid];
+      proseLastRunAt[pid] = Date.now();
+      updateProseLivePreview(pid);
+    }, 150);
+  }
+
   shell.addEventListener("input", function (ev) {
     var ta = ev.target && ev.target.tagName === "TEXTAREA" ? ev.target : null;
     if (!ta) return;
     refreshAcForTextarea(ta);
     var pid = ta.getAttribute("data-ms-prose-ta");
-    if (pid) updateProseLivePreview(pid);
+    if (pid) scheduleProseLivePreview(pid);
   });
 
   shell.addEventListener("keydown", function (ev) {

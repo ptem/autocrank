@@ -276,20 +276,7 @@
           + '<div class="lib-btn-row"><button type="button" class="ctrl-xs ghost" data-act="cancel-edit">Cancel</button>'
           + '<button type="submit" class="ctrl-xs primary">Save note</button></div></div></form>';
       } else if (hasNotes) {
-        var isOpen = (k in st.noteOpenOverrides) ? st.noteOpenOverrides[k] : (st.notesExpandedAll || (isActive && (ex.erratum || ex.has_doubt)));
-        var cues = (ex.erratum ? ' <span class="t-warn">&middot; Erratum</span>' : "") + (ex.has_doubt ? ' <span class="t-warn">&middot; Question</span>' : "");
-        var plainNote = L.texToPlain(ex.notes_text || "");
-        noteHtml = '<div class="lib-ex-note">'
-          + '<div class="lib-ex-note-bar">'
-          + '<button type="button" class="lib-note-toggle" data-act="toggle-note-open" data-key="' + esc(k) + '" aria-expanded="' + isOpen + '">'
-          + '<span class="lib-not-caret">' + (isOpen ? "&#9662;" : "&#9656;") + "</span>"
-          + '<span class="lib-note-lbl">Note' + cues + "</span>"
-          + (!isOpen ? '<span class="lib-note-prev">' + esc(plainNote) + "</span>" : "")
-          + "</button>"
-          + (!st.readOnly ? '<button type="button" class="lib-txt-link lib-edit-note-btn" data-act="edit-note" data-key="' + esc(k) + '" data-stop="1">Edit note</button>' : "")
-          + "</div>"
-          + (isOpen ? '<div class="lib-ex-note-body prose" data-note-dbl="' + esc(k) + '" title="' + (st.readOnly ? "" : "Double-click note to edit") + '">' + L.notesHtml(src.id, ex) + "</div>" : "")
-          + "</div>";
+        noteHtml = L.renderExcerptNoteBlockHtml(src, ex, isActive);
       }
     }
 
@@ -405,6 +392,105 @@
       + "</article>";
   };
 
+  L.renderExcerptNoteBlockHtml = function (src, ex, isActive) {
+    var st = L.state;
+    var k = L.exKey(src.id, ex.slug);
+    var isOpen = (k in st.noteOpenOverrides) ? st.noteOpenOverrides[k] : (st.notesExpandedAll || (isActive && (ex.erratum || ex.has_doubt)));
+    var cues = (ex.erratum ? ' <span class="t-warn">&middot; Erratum</span>' : "") + (ex.has_doubt ? ' <span class="t-warn">&middot; Question</span>' : "");
+    var plainNote = L.texToPlain(ex.notes_text || "");
+    return '<div class="lib-ex-note">'
+      + '<div class="lib-ex-note-bar">'
+      + '<button type="button" class="lib-note-toggle" data-act="toggle-note-open" data-key="' + esc(k) + '" aria-expanded="' + isOpen + '">'
+      + '<span class="lib-not-caret">' + (isOpen ? "&#9662;" : "&#9656;") + "</span>"
+      + '<span class="lib-note-lbl">Note' + cues + "</span>"
+      + (!isOpen ? '<span class="lib-note-prev">' + esc(plainNote) + "</span>" : "")
+      + "</button>"
+      + (!st.readOnly ? '<button type="button" class="lib-txt-link lib-edit-note-btn" data-act="edit-note" data-key="' + esc(k) + '" data-stop="1">Edit note</button>' : "")
+      + "</div>"
+      + (isOpen ? '<div class="lib-ex-note-body prose" data-note-dbl="' + esc(k) + '" title="' + (st.readOnly ? "" : "Double-click note to edit") + '">' + L.notesHtml(src.id, ex) + "</div>" : "")
+      + "</div>";
+  };
+
+  L.renderRailPopoverHtml = function () {
+    var st = L.state;
+    if (!st || !st.snap) return "";
+    var q = st.railFilter.trim().toLowerCase();
+    if (!q) return "";
+    var jumpHits = st.snap.sources.filter(function (s) {
+      return (s._ref + " " + s.title + " " + s.authors + " " + s.id).toLowerCase().indexOf(q) >= 0;
+    }).slice(0, 7);
+    if (st.railSearchIdx >= jumpHits.length) st.railSearchIdx = 0;
+    return '<div class="lib-rail-pop" id="lib-rail-pop" data-stop="1">'
+      + (jumpHits.length ? jumpHits.map(function (s, idx) {
+          return '<button type="button" class="lib-pop-row' + (idx === st.railSearchIdx ? " is-hi" : "") + '" data-open-reader="' + esc(s.id) + '">'
+            + '<span class="lib-pop-body"><span class="lib-pop-top"><strong class="mono">' + esc(s._ref || s.id) + '</strong><span class="truncate">' + esc(s.title || s.citation) + "</span></span>"
+            + '<span class="lib-pop-snip">' + esc(s.authors || "") + (s.year ? (" &middot; " + s.year) : "") + "</span></span></button>";
+        }).join("") : '<div class="lib-pop-empty">No matching source</div>')
+      + "</div>";
+  };
+
+  L.patchRailPopoverInPlace = function () {
+    var inp = L.byId("lib-rail-search");
+    if (!inp || !inp.parentNode) return false;
+    var existing = L.byId("lib-rail-pop");
+    var html = L.renderRailPopoverHtml();
+    if (!html) {
+      if (existing) existing.remove();
+      return true;
+    }
+    var tmp = document.createElement("div");
+    tmp.innerHTML = html;
+    var nextPop = tmp.firstElementChild;
+    if (existing) existing.replaceWith(nextPop);
+    else inp.parentNode.appendChild(nextPop);
+    return true;
+  };
+
+  L.patchNotationInPlace = function (sid) {
+    var src = L.findSource(sid);
+    var cur = document.querySelector('[data-not-block="' + CSS.escape(sid) + '"]');
+    if (!src || !cur) return false;
+    var tmp = document.createElement("div");
+    tmp.innerHTML = L.renderNotationBlock(src);
+    var nextEl = tmp.firstElementChild;
+    if (!nextEl) return false;
+    cur.replaceWith(nextEl);
+    if (L.state.notOpenBySource[sid]) L.renderMath(nextEl);
+    return true;
+  };
+
+  L.patchNotesInPlace = function (onlyKey) {
+    var st = L.state;
+    var src = L.findSource(st.tab === "verify" ? st.verifyPaperId : st.activePaperId);
+    if (!src) return false;
+    var activeSlug = st.tab === "verify" ? st.verifyExSlug : st.activeExSlug;
+    var toggleAllBtn = document.querySelector('[data-act="toggle-all-notes"]');
+    if (toggleAllBtn) {
+      toggleAllBtn.textContent = st.notesExpandedAll ? "Collapse notes" : "Expand notes";
+    }
+    var rows = onlyKey
+      ? document.querySelectorAll('article.lib-ex-row[data-ex-key="' + CSS.escape(onlyKey) + '"]')
+      : document.querySelectorAll("article.lib-ex-row[data-ex-key]");
+    if (!rows.length) return false;
+    var bySlug = Object.create(null);
+    (src.excerpts || []).forEach(function (ex) { bySlug[ex.slug] = ex; });
+    rows.forEach(function (row) {
+      var slug = row.getAttribute("data-ex-row");
+      var ex = slug && bySlug[slug];
+      if (!ex || !L.hasDisplayNotes(src.id, ex)) return;
+      var oldNote = row.querySelector(".lib-ex-note");
+      if (!oldNote) return;
+      var tmp = document.createElement("div");
+      tmp.innerHTML = L.renderExcerptNoteBlockHtml(src, ex, ex.slug === activeSlug);
+      var nextNote = tmp.firstElementChild;
+      if (!nextNote) return;
+      oldNote.replaceWith(nextNote);
+      var body = nextNote.querySelector(".lib-ex-note-body");
+      if (body) L.renderMath(body);
+    });
+    return true;
+  };
+
   /* ---------- Reader Tab (Unified 268px Left Rail + Single-Paper Split Workbench) ---------- */
   L.renderReaderTab = function () {
     var st = L.state;
@@ -421,24 +507,13 @@
     var effLay = L.effectiveReaderLayout(src);
     var canDoc = L.hasDoc(src);
     var pdfOk = src.has_pdf && (!st.staticExport || st.includePdfs);
-    var q = st.railFilter.trim().toLowerCase();
-    var jumpHits = q ? st.snap.sources.filter(function (s) {
-      return (s._ref + " " + s.title + " " + s.authors + " " + s.id).toLowerCase().indexOf(q) >= 0;
-    }).slice(0, 7) : [];
-    if (st.railSearchIdx >= jumpHits.length) st.railSearchIdx = 0;
 
     var leftRail = st.railCollapsed ? "" : '<nav class="lib-rail" id="lib-rail" aria-label="Open sources">'
       + '<div class="lib-rail-top">'
       + '<div class="lib-pop-anchor" style="flex:1 1 auto">'
       + '<input class="ctrl-xs lib-rail-search" id="lib-rail-search" placeholder="Jump to source (' + st.snap.sources.length + ')…" value="' + esc(st.railFilter) + '" />'
       + '<span class="lib-rail-kbd">p</span>'
-      + (q ? '<div class="lib-rail-pop" id="lib-rail-pop" data-stop="1">'
-          + (jumpHits.length ? jumpHits.map(function (s, idx) {
-              return '<button type="button" class="lib-pop-row' + (idx === st.railSearchIdx ? " is-hi" : "") + '" data-open-reader="' + esc(s.id) + '">'
-                + '<span class="lib-pop-body"><span class="lib-pop-top"><strong class="mono">' + esc(s._ref || s.id) + '</strong><span class="truncate">' + esc(s.title || s.citation) + "</span></span>"
-                + '<span class="lib-pop-snip">' + esc(s.authors || "") + (s.year ? (" &middot; " + esc(s.year)) : "") + "</span></span></button>";
-            }).join("") : '<div class="lib-pop-empty">No matching source</div>')
-          + "</div>" : "")
+      + L.renderRailPopoverHtml()
       + "</div>"
       + '<button type="button" class="lib-txt-link" data-act="toggle-rail" aria-label="Hide sidebar" title="Hide sidebar ([)">&#171;</button>'
       + "</div>"

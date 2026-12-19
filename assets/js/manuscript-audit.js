@@ -110,17 +110,20 @@
       }
     }
 
+    var auditAppender = window.autocrankDom.createLogAppender(logEl);
     es.onmessage = function (ev) {
       var line = ev.data || "";
-      logEl.append(line + "\n");
-      logEl.scrollTop = logEl.scrollHeight;
+      auditAppender.push(line);
       if (line.indexOf("[done]") === 0) {
+        auditAppender.flushNow();
         finishJob(true);
       } else if (line.indexOf("[error]") === 0) {
+        auditAppender.flushNow();
         finishJob(false);
       }
     };
     es.onerror = function () {
+      auditAppender.flushNow();
       if (!logEl.textContent.trim()) {
         logEl.textContent += "[error] Audit stream closed unexpectedly.\n";
       }

@@ -175,10 +175,12 @@
       rs.oninput = function (ev) {
         st.railFilter = ev.target.value;
         st.railSearchIdx = 0;
-        var pos = ev.target.selectionStart;
-        L.renderAll({ preserveScroll: true, skipUrl: true });
-        var rs2 = L.byId("lib-rail-search");
-        if (rs2) { rs2.focus(); try { rs2.setSelectionRange(pos, pos); } catch (_) {} }
+        if (!L.patchRailPopoverInPlace || !L.patchRailPopoverInPlace()) {
+          var pos = ev.target.selectionStart;
+          L.renderAll({ preserveScroll: true, skipUrl: true });
+          var rs2 = L.byId("lib-rail-search");
+          if (rs2) { rs2.focus(); try { rs2.setSelectionRange(pos, pos); } catch (_) {} }
+        }
       };
       rs.onkeydown = function (ev) {
         var rows = document.querySelectorAll("#lib-rail-pop .lib-pop-row");
@@ -839,16 +841,42 @@
       L.saveOpenPapers();
       if (scoped[0]) L.openInReader(scoped[0].id, null, null, false);
     } else if (a === "src-edit-meta") { L.openEditSourceModal(el.getAttribute("data-sid")); }
-    else if (a === "toggle-notation") { var nsid = el.getAttribute("data-sid"); st.notOpenBySource[nsid] = !st.notOpenBySource[nsid]; L.renderAll({ preserveScroll: true, skipUrl: true }); }
-    else if (a === "toggle-all-notes") { st.notesExpandedAll = !st.notesExpandedAll; st.noteOpenOverrides = {}; L.renderAll({ preserveScroll: true, skipUrl: true }); }
+    else if (a === "toggle-notation") {
+      var nsid = el.getAttribute("data-sid");
+      st.notOpenBySource[nsid] = !st.notOpenBySource[nsid];
+      if (!L.patchNotationInPlace || !L.patchNotationInPlace(nsid)) L.renderAll({ preserveScroll: true, skipUrl: true });
+    }
+    else if (a === "toggle-all-notes") {
+      st.notesExpandedAll = !st.notesExpandedAll;
+      st.noteOpenOverrides = {};
+      if (!L.patchNotesInPlace || !L.patchNotesInPlace(null)) L.renderAll({ preserveScroll: true, skipUrl: true });
+    }
     else if (a === "toggle-note-open") {
       var nk = el.getAttribute("data-key");
       var cur = (nk in st.noteOpenOverrides) ? st.noteOpenOverrides[nk] : st.notesExpandedAll;
-      st.noteOpenOverrides[nk] = !cur; L.renderAll({ preserveScroll: true, skipUrl: true });
+      st.noteOpenOverrides[nk] = !cur;
+      if (!L.patchNotesInPlace || !L.patchNotesInPlace(nk)) L.renderAll({ preserveScroll: true, skipUrl: true });
     } else if (a === "edit-full") { st.editingFullKey = el.getAttribute("data-key"); st.editingNoteKey = null; L.renderAll({ preserveScroll: true, skipUrl: true }); var ta = L.byId("lib-he-stmt"); if (ta) ta.focus(); }
     else if (a === "edit-note") { st.editingNoteKey = el.getAttribute("data-key"); st.editingFullKey = null; L.renderAll({ preserveScroll: true, skipUrl: true }); var nta = L.byId("lib-quick-note-ta"); if (nta) nta.focus(); }
     else if (a === "cancel-edit") { st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.AUTOCRANK_DIRTY = false; L.renderAll({ preserveScroll: true, skipUrl: true }); }
-    else if (a === "toggle-dark-paper") { st.darkPaper = !st.darkPaper; L.savePref("autocrank_lib_dark_paper", st.darkPaper); L.renderAll({ preserveScroll: true, skipUrl: true }); }
+    else if (a === "toggle-dark-paper") {
+      st.darkPaper = !st.darkPaper;
+      L.savePref("autocrank_lib_dark_paper", st.darkPaper);
+      var patchedDark = false;
+      ["lib-doc-canvas", "lib-verify-pdf-stage"].forEach(function (cid) {
+        var c = L.byId(cid);
+        if (c) { c.classList.toggle("is-dark-paper", st.darkPaper); patchedDark = true; }
+      });
+      if (patchedDark) {
+        document.querySelectorAll('[data-act="toggle-dark-paper"]').forEach(function (btn) {
+          btn.classList.toggle("active", st.darkPaper);
+          btn.setAttribute("aria-pressed", String(st.darkPaper));
+          btn.textContent = st.darkPaper ? "Paper: Dark" : "Paper: Light";
+        });
+      } else {
+        L.renderAll({ preserveScroll: true, skipUrl: true });
+      }
+    }
     else if (a === "toggle-dark-paper-modal") {
       st.darkPaper = !st.darkPaper; L.savePref("autocrank_lib_dark_paper", st.darkPaper);
       var mc = L.byId("lib-qv-canvas"); if (mc) mc.classList.toggle("is-dark-paper", st.darkPaper);

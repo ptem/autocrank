@@ -59,14 +59,19 @@
   function markPreviewOverfullMath(pane) {
     if (!pane || pane.hidden) return;
     var nodes = pane.querySelectorAll(".katex-display");
+    var flags = [];
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
       var cw = el.clientWidth;
-      if (!cw) continue;
-      var over = el.scrollWidth > cw + 2;
-      el.classList.toggle("is-overfull", over);
-      if (over) el.setAttribute("title", "Scroll horizontally to view full equation");
-      else el.removeAttribute("title");
+      flags.push(cw ? (el.scrollWidth > cw + 2) : null);
+    }
+    for (var j = 0; j < nodes.length; j++) {
+      var over = flags[j];
+      if (over === null) continue;
+      var node = nodes[j];
+      node.classList.toggle("is-overfull", over);
+      if (over) node.setAttribute("title", "Scroll horizontally to view full equation");
+      else node.removeAttribute("title");
     }
   }
 
@@ -425,12 +430,34 @@
     if (ta) lastActiveTa = ta;
   });
 
+  var previewDebounceTimers = new WeakMap();
+  var previewLastRunAt = new WeakMap();
+
+  function scheduleEditorFeedback(drawer) {
+    if (!drawer) return;
+    var now = Date.now();
+    var last = previewLastRunAt.get(drawer) || 0;
+    var prev = previewDebounceTimers.get(drawer);
+    if (prev) clearTimeout(prev);
+    if (now - last >= 150) {
+      previewLastRunAt.set(drawer, now);
+      previewDebounceTimers.delete(drawer);
+      refreshEditorFeedback(drawer);
+      return;
+    }
+    previewDebounceTimers.set(drawer, setTimeout(function () {
+      previewDebounceTimers.delete(drawer);
+      previewLastRunAt.set(drawer, Date.now());
+      refreshEditorFeedback(drawer);
+    }, 150));
+  }
+
   shell.addEventListener("input", function (ev) {
     var ta = ev.target && ev.target.closest ? ev.target.closest("textarea.ms-tex-ta") : null;
     if (!ta) return;
     autoGrow(ta);
     var drawer = ta.closest(".ms-slab-editor");
-    if (drawer) refreshEditorFeedback(drawer);
+    if (drawer) scheduleEditorFeedback(drawer);
     redrawLoom();
   });
 
