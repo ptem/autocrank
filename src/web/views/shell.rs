@@ -259,30 +259,17 @@ pub fn page_shell(
 
     let live_sync_enabled =
         !mode.is_static_export() && active_tab != "sync" && active_tab != "settings";
+    let settings_js_url =
+        (!mode.is_read_only()).then(|| crate::web::assets::app_js_url("settings.js", mode));
     let shell_cfg_json = crate::web::state::json_for_script(&serde_json::json!({
         "macros": katex_macros_map(ws, active_thread, active_tab),
         "csrf": csrf_token,
         "liveSync": live_sync_enabled,
         "swarmPoll": !mode.is_read_only(),
+        "settingsJsUrl": settings_js_url,
     }));
-    let card_modal_tag = if mode.is_static_export() {
-        String::new()
-    } else {
-        format!(
-            "\n  <script src=\"{}\" defer></script>",
-            crate::web::assets::app_js_url("card-modal.js", mode),
-        )
-    };
-    let cook_pan_tag = if mode.is_read_only() {
-        card_modal_tag
-    } else {
-        format!(
-            "{card_modal_tag}\n  <script src=\"{}\" defer></script>\n  <script src=\"{}\" defer></script>\n  <script src=\"{}\" defer></script>",
-            crate::web::assets::app_js_url("swarm-strip.js", mode),
-            crate::web::assets::app_js_url("cook-pan.js", mode),
-            crate::web::assets::app_js_url("settings.js", mode),
-        )
-    };
+    let (katex_css_tag, vendor_tags, cook_pan_tag) =
+        crate::web::assets::shell_head_assets(mode, active_tab);
     let (initial_theme, custom_theme_style, color_scheme, editor_default, preview_width) =
         if mode.is_read_only() {
             let th = crate::settings::normalize_theme(ws.config.theme.as_deref())
@@ -356,14 +343,10 @@ pub fn page_shell(
   <title>{title} — autocrank</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/assets/katex.min.css" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />{katex_css_tag}
   {head_color_css}
   <script src="{boot_js_url}"></script>
-  <script type="application/json" id="autocrank-shell-config">{shell_cfg_json}</script>
-  <script src="/assets/htmx.min.js" defer></script>
-  <script src="/assets/katex.min.js" defer></script>
-  <script src="/assets/auto-render.min.js" defer></script>
+  <script type="application/json" id="autocrank-shell-config">{shell_cfg_json}</script>{vendor_tags}
   <script src="{appearance_js_url}" defer></script>
   <script src="{dom_js_url}" defer></script>
   <script src="{core_js_url}" defer></script>

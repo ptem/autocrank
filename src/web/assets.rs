@@ -270,6 +270,46 @@ pub fn app_js_version(name: &str) -> Option<&'static str> {
     app_js_versions().get(name).map(String::as_str)
 }
 
+pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, String, String) {
+    let needs_katex = !matches!(active_tab, "stats" | "settings" | "sync");
+    let katex_css = if needs_katex {
+        "\n  <link rel=\"stylesheet\" href=\"/assets/katex.min.css\" />"
+    } else {
+        ""
+    };
+    let mut vendor = String::new();
+    if active_tab == "workbench" {
+        vendor.push_str("\n  <script src=\"/assets/htmx.min.js\" defer></script>");
+    }
+    if needs_katex {
+        vendor.push_str("\n  <script src=\"/assets/katex.min.js\" defer></script>\n  <script src=\"/assets/auto-render.min.js\" defer></script>");
+    }
+    let names: &[&str] = if mode.is_static_export() {
+        &[]
+    } else if mode.is_read_only() {
+        &["card-modal.js"]
+    } else if active_tab == "settings" {
+        &[
+            "card-modal.js",
+            "swarm-strip.js",
+            "cook-pan.js",
+            "settings.js",
+        ]
+    } else {
+        &["card-modal.js", "swarm-strip.js", "cook-pan.js"]
+    };
+    let extra = names
+        .iter()
+        .map(|n| {
+            format!(
+                "\n  <script src=\"{}\" defer></script>",
+                app_js_url(n, mode)
+            )
+        })
+        .collect();
+    (katex_css, vendor, extra)
+}
+
 pub fn app_js_url(name: &str, mode: AccessMode) -> String {
     if !mode.is_static_export()
         && let Some(ver) = app_js_version(name)
@@ -282,17 +322,29 @@ pub fn app_js_url(name: &str, mode: AccessMode) -> String {
 /// Stamp content-hashed `?v=<sha16>` query params on `<script src="/assets/js/...">` tags in
 /// live server mode while keeping static export URLs bare for offline link rewriting.
 pub fn stamp_versioned_app_js_tags(html: &str, mode: AccessMode) -> String {
-    if mode.is_static_export() || !html.contains("/assets/js/") {
+    const PREFIX: &str = r#"src="/assets/js/"#;
+    if mode.is_static_export() || !html.contains(PREFIX) {
         return html.to_string();
     }
-    let mut out = html.to_string();
-    for (name, ver) in app_js_versions() {
-        let bare = format!(r#"src="/assets/js/{name}""#);
-        if out.contains(&bare) {
-            let stamped = format!(r#"src="/assets/js/{name}?v={ver}""#);
-            out = out.replace(&bare, &stamped);
+    let versions = app_js_versions();
+    let mut out = String::with_capacity(html.len() + 128);
+    let mut rest = html;
+    while let Some(pos) = rest.find(PREFIX) {
+        out.push_str(&rest[..pos + PREFIX.len()]);
+        rest = &rest[pos + PREFIX.len()..];
+        if let Some(q) = rest.find('"') {
+            let name = &rest[..q];
+            if let Some(ver) = versions.get(name) {
+                out.push_str(name);
+                out.push_str("?v=");
+                out.push_str(ver);
+                out.push('"');
+                rest = &rest[q + 1..];
+                continue;
+            }
         }
     }
+    out.push_str(rest);
     out
 }
 

@@ -328,17 +328,25 @@ impl From<&str> for ActiveJobInfo {
     }
 }
 
-type LibrarySnapshotCache = HashMap<(String, bool), (String, Arc<[u8]>)>;
+type LibrarySnapshotEntry = (
+    Arc<crate::web::views::LibraryWorkspaceSnapshot>,
+    String,
+    Arc<[u8]>,
+);
+type LibrarySnapshotCache = HashMap<(String, bool), LibrarySnapshotEntry>;
+type SourceDetailCache =
+    HashMap<(String, String, bool), Option<Arc<crate::web::views::SourceDetailPayload>>>;
 type FidelityAutoLabelCache = HashMap<(String, String, Option<String>), Option<String>>;
 
 /// Cached parsed workspace + lazily computed Merkle evaluation, drivers, library snapshots,
-/// and per-card fidelity auto-labels, keyed by `workspace_fingerprint(&root)`.
+/// source details, and per-card fidelity auto-labels, keyed by `workspace_fingerprint(&root)`.
 pub(crate) struct CachedWorkspace {
     pub fingerprint: u64,
     pub ws: Arc<crate::workspace::Workspace>,
     eval: OnceLock<Arc<crate::merkle::WorkspaceEvaluation>>,
     drivers: OnceLock<Arc<crate::drivers::DriversFile>>,
     library_snapshots: Mutex<LibrarySnapshotCache>,
+    source_details: Mutex<SourceDetailCache>,
     fidelity_auto_labels: Mutex<FidelityAutoLabelCache>,
 }
 
@@ -350,6 +358,7 @@ impl CachedWorkspace {
             eval: OnceLock::new(),
             drivers: OnceLock::new(),
             library_snapshots: Mutex::new(HashMap::new()),
+            source_details: Mutex::new(HashMap::new()),
             fidelity_auto_labels: Mutex::new(HashMap::new()),
         }
     }
@@ -367,11 +376,11 @@ impl CachedWorkspace {
         }))
     }
 
-    pub(crate) fn library_snapshot_json(
+    fn library_snapshot_entry(
         &self,
         td: &crate::workspace::ThreadData,
         mode: AccessMode,
-    ) -> (String, Arc<[u8]>) {
+    ) -> LibrarySnapshotEntry {
         let key = (td.slug.clone(), mode.is_read_only());
         if let Some(hit) = self
             .library_snapshots
@@ -383,18 +392,61 @@ impl CachedWorkspace {
             return hit;
         }
         let eval = self.eval();
-        let snap =
-            crate::web::views::build_library_snapshot_with_eval(&self.ws, &eval, td, mode, 0);
+        let snap = Arc::new(crate::web::views::build_library_snapshot_with_eval(
+            &self.ws, &eval, td, mode, 0,
+        ));
         let etag = format!("\"{}\"", snap.version_etag);
-        let json: Arc<[u8]> = serde_json::to_vec(&snap)
+        let json: Arc<[u8]> = serde_json::to_vec(snap.as_ref())
             .unwrap_or_else(|_| b"{}".to_vec())
             .into();
-        let entry = (etag, json);
+        let entry = (snap, etag, json);
         self.library_snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, entry.clone());
         entry
+    }
+
+    pub(crate) fn library_snapshot(
+        &self,
+        td: &crate::workspace::ThreadData,
+        mode: AccessMode,
+    ) -> Arc<crate::web::views::LibraryWorkspaceSnapshot> {
+        self.library_snapshot_entry(td, mode).0
+    }
+
+    pub(crate) fn library_snapshot_json(
+        &self,
+        td: &crate::workspace::ThreadData,
+        mode: AccessMode,
+    ) -> (String, Arc<[u8]>) {
+        let (_, etag, json) = self.library_snapshot_entry(td, mode);
+        (etag, json)
+    }
+
+    pub(crate) fn source_detail(
+        &self,
+        td: &crate::workspace::ThreadData,
+        sid: &str,
+        mode: AccessMode,
+    ) -> Option<Arc<crate::web::views::SourceDetailPayload>> {
+        let key = (sid.to_string(), td.slug.clone(), mode.is_read_only());
+        if let Some(hit) = self
+            .source_details
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+        let built =
+            crate::web::views::build_source_detail(&self.ws, td, sid, mode, 0).map(Arc::new);
+        self.source_details
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, built.clone());
+        built
     }
 
     pub(crate) fn fidelity_auto_label(&self, thread: &str, card: &str) -> Option<String> {

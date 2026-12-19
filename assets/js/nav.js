@@ -351,8 +351,13 @@ document.addEventListener("DOMContentLoaded", function () {
       window.htmx.process(wbCenter);
       window.htmx.process(wbRight);
     }
-    renderAutocrankMath(wbCenter);
-    renderAutocrankMath(wbRight);
+    initRightRailTabs();
+    if (typeof window.renderWorkbenchMath === "function") {
+      window.renderWorkbenchMath(wbCenter, wbRight, null, { preserveScroll: !!(opts && opts.preserveScroll) });
+    } else {
+      renderAutocrankMath(wbCenter);
+      renderAutocrankMath(wbRight);
+    }
 
     if (
       window.AUTOCRANK_MANUAL_MODE
@@ -365,7 +370,6 @@ document.addEventListener("DOMContentLoaded", function () {
       window.AUTOCRANK_MANUAL_MODE = false;
       applyResponsiveViewMode(true);
     }
-    initRightRailTabs();
 
     var key = (data.thread || "") + "/" + (data.card_id || "");
     var rail = document.querySelector(".shell-3col > .left-rail");
@@ -514,10 +518,36 @@ document.addEventListener("DOMContentLoaded", function () {
     try { url = new URL(a.href, location.href); } catch (_) { return; }
     if (url.origin !== location.origin) return;
 
-    if ((a.hasAttribute("data-settings-trigger") || a.hasAttribute("data-settings-open")) && typeof window.autocrankOpenSettingsOverlay === "function") {
-      ev.preventDefault();
-      window.autocrankOpenSettingsOverlay(a);
-      return;
+    if (a.hasAttribute("data-settings-trigger") || a.hasAttribute("data-settings-open")) {
+      if (typeof window.autocrankOpenSettingsOverlay === "function") {
+        ev.preventDefault();
+        window.autocrankOpenSettingsOverlay(a);
+        return;
+      }
+      var sUrl = window.__autocrankShellConfig && window.__autocrankShellConfig.settingsJsUrl;
+      if (sUrl && document.getElementById("settings-dialog")) {
+        ev.preventDefault();
+        var pending = window.__autocrankSettingsJsPromise;
+        if (!pending) {
+          pending = window.__autocrankSettingsJsPromise = new Promise(function (resolve, reject) {
+            var sc = document.createElement("script");
+            sc.src = sUrl;
+            sc.onload = resolve;
+            sc.onerror = reject;
+            document.head.appendChild(sc);
+          });
+        }
+        pending.then(function () {
+          if (typeof window.autocrankOpenSettingsOverlay === "function") {
+            window.autocrankOpenSettingsOverlay(a);
+          } else {
+            location.assign(a.href);
+          }
+        }).catch(function () {
+          location.assign(a.href);
+        });
+        return;
+      }
     }
 
     var samePathSearch = url.pathname + url.search === location.pathname + location.search;

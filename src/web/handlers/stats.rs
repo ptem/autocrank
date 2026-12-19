@@ -1,7 +1,5 @@
 use crate::audit::build_audit_report;
-use crate::drivers::load_drivers;
-use crate::merkle::evaluate_workspace;
-use crate::web::http::{load_ws, require_default_thread_or_redirect, require_thread};
+use crate::web::http::{load_ws_cached, require_default_thread_or_redirect, require_thread};
 use crate::web::state::AppState;
 use crate::web::views;
 use axum::{
@@ -23,10 +21,10 @@ pub async fn stats_page_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<StatsQuery>,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
+    let cw = load_ws_cached(&state)?;
     let td = match q.t.as_deref() {
-        Some(slug) if ws.threads.contains_key(slug) => require_thread(&ws, slug)?,
-        _ => require_default_thread_or_redirect(&ws)?,
+        Some(slug) if cw.ws.threads.contains_key(slug) => require_thread(&cw.ws, slug)?,
+        _ => require_default_thread_or_redirect(&cw.ws)?,
     };
     let td_slug = td.slug.clone();
     let scope_thread_only = q
@@ -42,17 +40,18 @@ pub async fn stats_page_handler(
     let swarm_strip = state.swarm_strip_summary();
 
     let html = tokio::task::spawn_blocking(move || {
-        let ws_eval = evaluate_workspace(&ws);
-        let drivers = load_drivers(&ws.root).unwrap_or_default();
+        let ws = &cw.ws;
+        let ws_eval = cw.eval();
+        let drivers = cw.drivers();
         let thread_filter = if scope_thread_only {
             Some(td_slug.as_str())
         } else {
             None
         };
-        let audit_report = build_audit_report(&ws, &ws_eval, &drivers, thread_filter).ok();
+        let audit_report = build_audit_report(ws, &ws_eval, &drivers, thread_filter).ok();
         let td = &ws.threads[&td_slug];
         views::render_stats_page(
-            &ws,
+            ws,
             td,
             &ws_eval,
             audit_report.as_ref(),

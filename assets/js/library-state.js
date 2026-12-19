@@ -178,6 +178,27 @@
     if (el && typeof window.renderAutocrankMath === "function") window.renderAutocrankMath(el);
   }
 
+  function renderPaneMathLazy(host, preserveScroll) {
+    if (!host) return;
+    if (typeof window.renderAutocrankMathLazy !== "function") {
+      renderMath(host);
+      return;
+    }
+    var notBody = host.querySelector(".lib-not-body");
+    if (notBody) renderMath(notBody);
+    var atTop = !preserveScroll;
+    var exScroll = host.querySelector("#lib-reader-scroll, #lib-verify-scroll");
+    var exRows = host.querySelectorAll(".lib-ex-row");
+    if (exRows.length) {
+      window.renderAutocrankMathLazy(exScroll || host, exRows, { atTop: atTop, eagerCount: 8, eagerMargin: 450, rootMargin: "450px 0px" });
+    }
+    var trBody = host.querySelector(".lib-transcript-body");
+    if (trBody && trBody.children && trBody.children.length) {
+      var trScroll = host.querySelector("#lib-doc-canvas") || trBody.closest(".lib-doc-canvas, .lib-pane-scroll") || host;
+      window.renderAutocrankMathLazy(trScroll, trBody.children, { atTop: atTop, eagerCount: 10, eagerMargin: 450, rootMargin: "450px 0px" });
+    }
+  }
+
   function copyText(text, label) {
     var str = String(text || "");
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -463,7 +484,7 @@
     parsePageRange: parsePageRange, isReceiptBroken: isReceiptBroken,
     statusBadgeLabel: statusBadgeLabel, isMissingPdf: isMissingPdf,
     isExternalOnly: isExternalOnly, hasDoc: hasDoc, hasSevereScanFlag: hasSevereScanFlag,
-    renderMath: renderMath, copyText: copyText, formatBibtexEntry: formatBibtexEntry,
+    renderMath: renderMath, renderPaneMathLazy: renderPaneMathLazy, copyText: copyText, formatBibtexEntry: formatBibtexEntry,
     uniqueCitedCards: uniqueCitedCards, renderWordDiffPair: renderWordDiffPair,
     swapPdfFrame: swapPdfFrame, swapPdfStage: swapPdfStage, mountPdfPageStack: mountPdfPageStack,
     state: null, detailCache: new Map(), detailPending: new Map(), dismissedTexDiffs: new Set()

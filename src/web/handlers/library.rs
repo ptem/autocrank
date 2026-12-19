@@ -6,8 +6,9 @@ use crate::library::{
 use crate::model::ExcerptStatus;
 use crate::web::http::{
     form_error_response, html_partial_vary, is_partial_request, json_error, json_partial_vary,
-    load_ws, load_ws_api, require_default_thread, require_default_thread_or_redirect,
-    save_err_response, save_ok_response, verify_mutation, wants_json,
+    load_ws, load_ws_api, load_ws_cached, require_default_thread,
+    require_default_thread_or_redirect, save_err_response, save_ok_response, verify_mutation,
+    wants_json,
 };
 use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views::{self, LibraryViewOpts};
@@ -73,15 +74,16 @@ pub async fn library_index_handler(
     Query(q): Query<LibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
-    let td = resolve_library_thread(&ws, q.t.as_deref(), !is_partial_request(&headers))?;
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
+    let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
+    let snap = cw.library_snapshot(td, state.mode);
     if is_partial_request(&headers) {
-        let snap = views::build_library_snapshot(&ws, td, state.mode, 0);
-        return Ok(json_partial_vary(snap));
+        return Ok(json_partial_vary(snap.as_ref()));
     }
     let chrome = state.page_chrome().await;
-    Ok(html_partial_vary(views::render_library_page(
-        &ws,
+    Ok(html_partial_vary(views::render_library_page_cached(
+        ws,
         td,
         LibraryViewOpts {
             selected_source: None,
@@ -94,6 +96,8 @@ pub async fn library_index_handler(
             flash_err: q.err.as_deref(),
             static_depth: 0,
         },
+        (*snap).clone(),
+        None,
         chrome,
     )))
 }
@@ -107,7 +111,8 @@ pub async fn library_source_handler(
     if !is_valid_slug(&source) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
     }
-    let ws = load_ws(&state)?;
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
     if !ws.library.index.sources.contains_key(&source) {
         return Err((
             StatusCode::NOT_FOUND,
@@ -115,14 +120,17 @@ pub async fn library_source_handler(
         )
             .into_response());
     }
-    let td = resolve_library_thread(&ws, q.t.as_deref(), !is_partial_request(&headers))?;
+    let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
+    let snap = cw.library_snapshot(td, state.mode);
     if is_partial_request(&headers) {
-        let snap = views::build_library_snapshot(&ws, td, state.mode, 0);
-        return Ok(json_partial_vary(snap));
+        return Ok(json_partial_vary(snap.as_ref()));
     }
+    let detail = cw
+        .source_detail(td, &source, state.mode)
+        .map(|d| (*d).clone());
     let chrome = state.page_chrome().await;
-    Ok(html_partial_vary(views::render_library_page(
-        &ws,
+    Ok(html_partial_vary(views::render_library_page_cached(
+        ws,
         td,
         LibraryViewOpts {
             selected_source: Some(&source),
@@ -135,6 +143,8 @@ pub async fn library_source_handler(
             flash_err: q.err.as_deref(),
             static_depth: 0,
         },
+        (*snap).clone(),
+        detail,
         chrome,
     )))
 }
@@ -148,7 +158,8 @@ pub async fn library_excerpt_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
     if !ws
         .library
         .excerpts
@@ -161,14 +172,17 @@ pub async fn library_excerpt_handler(
         )
             .into_response());
     }
-    let td = resolve_library_thread(&ws, q.t.as_deref(), !is_partial_request(&headers))?;
+    let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
+    let snap = cw.library_snapshot(td, state.mode);
     if is_partial_request(&headers) {
-        let snap = views::build_library_snapshot(&ws, td, state.mode, 0);
-        return Ok(json_partial_vary(snap));
+        return Ok(json_partial_vary(snap.as_ref()));
     }
+    let detail = cw
+        .source_detail(td, &source, state.mode)
+        .map(|d| (*d).clone());
     let chrome = state.page_chrome().await;
-    Ok(html_partial_vary(views::render_library_page(
-        &ws,
+    Ok(html_partial_vary(views::render_library_page_cached(
+        ws,
         td,
         LibraryViewOpts {
             selected_source: Some(&source),
@@ -181,6 +195,8 @@ pub async fn library_excerpt_handler(
             flash_err: q.err.as_deref(),
             static_depth: 0,
         },
+        (*snap).clone(),
+        detail,
         chrome,
     )))
 }

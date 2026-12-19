@@ -25,7 +25,7 @@ use crate::manuscript::{
 };
 use crate::merkle::{evaluate_workspace, sha256_bytes};
 use crate::web::http::{
-    form_error_response, load_ws, load_ws_api, serve_pdf_file, verify_mutation, wants_json,
+    form_error_response, load_ws_api, load_ws_cached, serve_pdf_file, verify_mutation, wants_json,
 };
 use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views::manuscript::{
@@ -81,7 +81,8 @@ pub async fn manuscript_index_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ManuscriptQuery>,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
     let list = list_manuscripts(&ws.root).unwrap_or_default();
     if let Some(first) = list.first() {
         let mut dest = format!("/manuscript/{}", percent_encode_query(&first.slug));
@@ -93,14 +94,14 @@ pub async fn manuscript_index_handler(
         }
         return Ok(Redirect::to(&dest).into_response());
     }
-    let Some(td) = pick_active_thread(&ws, q.t.as_deref()) else {
+    let Some(td) = pick_active_thread(ws, q.t.as_deref()) else {
         return Ok(Redirect::to("/").into_response());
     };
-    let ws_eval = evaluate_workspace(&ws);
-    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let ws_eval = cw.eval();
+    let drivers = cw.drivers();
     let chrome = state.page_chrome().await;
     let html = render_manuscript_page(
-        &ws,
+        ws,
         td,
         &ws_eval,
         &drivers,
@@ -124,12 +125,13 @@ pub async fn manuscript_page_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return Err((StatusCode::BAD_REQUEST, "Invalid manuscript slug").into_response());
     }
-    let ws = load_ws(&state)?;
-    let Some(td) = pick_active_thread(&ws, q.t.as_deref()) else {
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
+    let Some(td) = pick_active_thread(ws, q.t.as_deref()) else {
         return Ok(Redirect::to("/").into_response());
     };
-    let ws_eval = evaluate_workspace(&ws);
-    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let ws_eval = cw.eval();
+    let drivers = cw.drivers();
     let active_job = if state.mode.is_read_only() {
         None
     } else {
@@ -138,7 +140,7 @@ pub async fn manuscript_page_handler(
     let chrome = state.page_chrome().await;
     let history = state.manuscript_history_summary(&slug);
     let html = render_manuscript_page(
-        &ws,
+        ws,
         td,
         &ws_eval,
         &drivers,

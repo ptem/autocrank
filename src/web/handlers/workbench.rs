@@ -1,6 +1,6 @@
 use crate::frontier::compute_next_frontier;
 use crate::markdown::escape_html;
-use crate::merkle::{evaluate_workspace, sha256_bytes};
+use crate::merkle::sha256_bytes;
 use crate::model::*;
 use crate::referee::{
     FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt, is_read_only_safe_git_ref,
@@ -8,8 +8,8 @@ use crate::referee::{
 use crate::web::http::{
     FlashQuery, append_wb_view_from_referer, form_error_response, html_partial_vary,
     is_partial_request, json_partial_vary, load_ws, load_ws_api, load_ws_cached,
-    merge_conflict_api_response, require_default_thread_or_redirect, require_thread,
-    save_err_response, save_ok_response, verify_mutation, wb_redirect,
+    load_ws_cached_api, merge_conflict_api_response, require_default_thread_or_redirect,
+    require_thread, save_err_response, save_ok_response, verify_mutation, wb_redirect,
 };
 use crate::web::state::{
     AppState, is_job_cancellable, is_job_running, percent_encode_query,
@@ -203,13 +203,14 @@ pub async fn card_preview_drawer_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
-    let td = require_thread(&ws, &thread)?;
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let td = require_thread(ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let ws_eval = evaluate_workspace(&ws);
-    let html = views::render_card_preview_drawer(&ws, td, &ws_eval, &claim);
+    let ws_eval = cw.eval();
+    let html = views::render_card_preview_drawer(ws, td, &ws_eval, &claim);
     Ok(Html(html).into_response())
 }
 
@@ -220,14 +221,15 @@ pub async fn card_signoff_modal_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
-    let td = require_thread(&ws, &thread)?;
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let td = require_thread(ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let ws_eval = evaluate_workspace(&ws);
+    let ws_eval = cw.eval();
     let html = views::render_signoff_modal_fragment(
-        &ws,
+        ws,
         &ws_eval,
         views::SignoffModalScope::Card {
             thread: &thread,
@@ -246,11 +248,12 @@ pub async fn thread_signoff_modal_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
-    let _td = require_thread(&ws, &thread)?;
-    let ws_eval = evaluate_workspace(&ws);
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let _td = require_thread(ws, &thread)?;
+    let ws_eval = cw.eval();
     let html = views::render_signoff_modal_fragment(
-        &ws,
+        ws,
         &ws_eval,
         views::SignoffModalScope::Thread(&thread),
         state.mode,
@@ -262,10 +265,11 @@ pub async fn thread_signoff_modal_handler(
 pub async fn workspace_signoff_modal_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, Response> {
-    let ws = load_ws_api(&state)?;
-    let ws_eval = evaluate_workspace(&ws);
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let html = views::render_signoff_modal_fragment(
-        &ws,
+        ws,
         &ws_eval,
         views::SignoffModalScope::Workspace,
         state.mode,

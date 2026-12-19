@@ -82,6 +82,10 @@ function setRightRailTab(tab, persist) {
   document.querySelectorAll(".rr-panel[data-rr-panel]").forEach(function (p) {
     p.classList.toggle("active", p.getAttribute("data-rr-panel") === tab);
   });
+  if (target.dataset && target.dataset.acMathDone !== "1" && typeof window.renderAutocrankMath === "function") {
+    target.dataset.acMathDone = "1";
+    window.renderAutocrankMath(target);
+  }
   if (persist !== false) {
     try { sessionStorage.setItem("autocrank_rr_tab", tab); } catch (_) {}
   }
@@ -308,7 +312,9 @@ function initJobLiveStream() {
 function initLeftRail() {
   var activeCard = document.querySelector(".left-rail a.scard.active");
   if (activeCard && activeCard.scrollIntoView) {
-    try { activeCard.scrollIntoView({ block: "nearest" }); } catch (_) {}
+    requestAnimationFrame(function () {
+      try { activeCard.scrollIntoView({ block: "nearest" }); } catch (_) {}
+    });
   }
   var liveRail = document.querySelector('.left-rail[data-live-rail="1"]');
   if (!liveRail || typeof fetch !== "function") return;

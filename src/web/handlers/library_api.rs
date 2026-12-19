@@ -7,7 +7,6 @@ use crate::web::http::{
     etag_matches, json_error, load_ws_api, load_ws_cached_api, verify_mutation,
 };
 use crate::web::state::AppState;
-use crate::web::views;
 use crate::workspace::is_valid_slug;
 use axum::{
     extract::{Path as AxPath, Query, State},
@@ -72,14 +71,14 @@ pub async fn library_source_detail_handler(
     if !is_valid_slug(&source) {
         return Err(json_error(StatusCode::BAD_REQUEST, "Invalid source slug"));
     }
-    let ws = load_ws_api(&state)?;
-    let td = resolve_library_thread(&ws, q.t.as_deref(), false)?;
+    let cw = load_ws_cached_api(&state)?;
+    let td = resolve_library_thread(&cw.ws, q.t.as_deref(), false)?;
     let mode = state.mode;
     let source_owned = source.clone();
     let td_slug = td.slug.clone();
     let detail = tokio::task::spawn_blocking(move || {
-        let td_ref = ws.threads.get(&td_slug)?;
-        views::build_source_detail(&ws, td_ref, &source_owned, mode, 0)
+        let td_ref = cw.ws.threads.get(&td_slug)?;
+        cw.source_detail(td_ref, &source_owned, mode)
     })
     .await
     .ok()
@@ -90,7 +89,11 @@ pub async fn library_source_detail_handler(
             format!("Library source `{source}` not found"),
         ));
     };
-    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(detail)).into_response())
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(detail.as_ref()),
+    )
+        .into_response())
 }
 
 /// `GET /api/library/search`: offline 5-tier search across metadata, excerpts, unpacked `.tex`,

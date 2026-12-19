@@ -1,8 +1,6 @@
-use crate::merkle::evaluate_workspace;
 use crate::web::http::verify_mutation;
 use crate::web::state::{AppState, percent_encode_query};
 use crate::web::views;
-use crate::workspace::Workspace;
 use axum::{
     Form,
     extract::{Query, State},
@@ -58,11 +56,12 @@ pub async fn sync_page_handler(
             theirs_text,
         });
     }
-    let loaded_ws = Workspace::load(&state.root).ok();
-    let broken_locks: Vec<String> = loaded_ws
+    let loaded_cw = state.cached_workspace().ok();
+    let loaded_ws = loaded_cw.as_ref().map(|cw| cw.ws.as_ref());
+    let broken_locks: Vec<String> = loaded_cw
         .as_ref()
-        .map(|ws| {
-            let eval = evaluate_workspace(ws);
+        .map(|cw| {
+            let eval = cw.eval();
             let mut out = Vec::new();
             for (t_slug, tev) in &eval.threads {
                 for (c_id, ev) in &tev.states {
@@ -138,7 +137,7 @@ pub async fn sync_page_handler(
     };
 
     Html(views::render_sync_page(
-        loaded_ws.as_ref().zip(active_thread),
+        loaded_ws.zip(active_thread),
         &project_name,
         &fallback_eff,
         &status,

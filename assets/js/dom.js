@@ -180,4 +180,125 @@
     postForm: postForm,
     createLogAppender: createLogAppender,
   };
+
+  window.renderAutocrankMathLazy = function (scroller, blocks, opts) {
+    if (typeof window.renderMathInElement !== "function") return;
+    var list = blocks ? Array.prototype.slice.call(blocks) : [];
+    if (scroller && scroller.__acMathObs) {
+      try { scroller.__acMathObs.disconnect(); } catch (_) {}
+      scroller.__acMathObs = null;
+    }
+    if (!list.length) return;
+    var o = opts || {};
+    var onTypeset = typeof o.onTypeset === "function" ? o.onTypeset : null;
+    var eagerMargin = typeof o.eagerMargin === "number" ? o.eagerMargin : 450;
+    var rootMargin = typeof o.rootMargin === "string" ? o.rootMargin : "450px 0px";
+    var eager = [];
+    var pending = [];
+
+    function typesetOne(el) {
+      if (!el || el.dataset.acMathDone === "1") return;
+      el.dataset.acMathDone = "1";
+      window.renderAutocrankMath(el);
+      if (onTypeset) onTypeset(el);
+    }
+
+    if (o.atTop) {
+      // Zero forced synchronous layout on initial paint: typeset top N math blocks directly,
+      // and let IntersectionObserver handle everything else after first layout.
+      var eagerCap = typeof o.eagerCount === "number" ? o.eagerCount : 12;
+      for (var i = 0; i < list.length; i++) {
+        var blk = list[i];
+        if (!blk || blk.dataset.acMathDone === "1") continue;
+        var bt = blk.textContent || "";
+        if (bt.indexOf("$") === -1 && bt.indexOf("\\") === -1) {
+          blk.dataset.acMathDone = "1";
+          continue;
+        }
+        if (eager.length < eagerCap) eager.push(blk);
+        else pending.push(blk);
+      }
+    } else {
+      var winH = window.innerHeight || 1080;
+      var scRect = (scroller && scroller.clientHeight > 0) ? scroller.getBoundingClientRect() : null;
+      var eagerTop = scRect ? Math.max(scRect.top, 0) - 250 : -250;
+      var eagerBottom = (scRect ? Math.min(scRect.bottom, winH) : winH) + eagerMargin;
+      var pastViewport = false;
+      var fallbackCap = scRect ? list.length : (typeof o.eagerCount === "number" ? o.eagerCount : 12);
+
+      // Batch all geometry reads before any KaTeX DOM writes to avoid interleaved layout thrashing.
+      for (var j = 0; j < list.length; j++) {
+        var blk2 = list[j];
+        if (!blk2 || blk2.dataset.acMathDone === "1") continue;
+        var bt2 = blk2.textContent || "";
+        if (bt2.indexOf("$") === -1 && bt2.indexOf("\\") === -1) {
+          blk2.dataset.acMathDone = "1";
+          continue;
+        }
+        if (!pastViewport && scRect) {
+          var br = blk2.getBoundingClientRect();
+          if (br.height > 0 && br.bottom >= eagerTop && br.top <= eagerBottom) {
+            eager.push(blk2);
+            continue;
+          }
+          if (br.height > 0 && br.top > eagerBottom) pastViewport = true;
+        } else if (!scRect && eager.length < fallbackCap) {
+          eager.push(blk2);
+          continue;
+        }
+        pending.push(blk2);
+      }
+    }
+
+    for (var e = 0; e < eager.length; e++) typesetOne(eager[e]);
+
+    if (!pending.length) return;
+    if (typeof IntersectionObserver !== "function") {
+      pending.forEach(typesetOne);
+      return;
+    }
+    var obsRoot = o.atTop
+      ? (scroller || null)
+      : ((scroller && scroller.clientHeight > 0 && scroller.scrollHeight > scroller.clientHeight + 2) ? scroller : null);
+    var obs = new IntersectionObserver(function (entries) {
+      for (var n = 0; n < entries.length; n++) {
+        if (!entries[n].isIntersecting) continue;
+        var t = entries[n].target;
+        obs.unobserve(t);
+        typesetOne(t);
+      }
+    }, { root: obsRoot, rootMargin: rootMargin });
+    for (var k = 0; k < pending.length; k++) obs.observe(pending[k]);
+    if (scroller) scroller.__acMathObs = obs;
+  };
+
+  window.renderWorkbenchMath = function (centerEl, rightEl, railEl, opts) {
+    var preserve = !!(opts && opts.preserveScroll);
+    if (centerEl) {
+      var pvCol = centerEl.querySelector(".ws-preview-col");
+      if (pvCol) {
+        var hdr = pvCol.querySelector(".ws-head, .wb-head, .card-head");
+        if (hdr) window.renderAutocrankMath(hdr);
+        var blocks = pvCol.querySelectorAll(".prose > *, .ws-sec-head, .ws-meta-strip");
+        if (blocks.length > 10) {
+          window.renderAutocrankMathLazy(pvCol, blocks, { atTop: !preserve, eagerCount: 10, eagerMargin: 450, rootMargin: "400px 0px" });
+        } else {
+          window.renderAutocrankMath(pvCol);
+        }
+      } else {
+        window.renderAutocrankMath(centerEl);
+      }
+    }
+    if (rightEl) {
+      var activePanel = rightEl.querySelector(".rr-panel.active") || rightEl;
+      activePanel.dataset.acMathDone = "1";
+      window.renderAutocrankMath(activePanel);
+    }
+    if (railEl && railEl.querySelectorAll) {
+      railEl.querySelectorAll("a.scard, a.rail-item").forEach(function (el) {
+        var t = el.textContent || "";
+        if (t.indexOf("$") !== -1 || t.indexOf("\\") !== -1) window.renderAutocrankMath(el);
+      });
+    }
+  };
 })();

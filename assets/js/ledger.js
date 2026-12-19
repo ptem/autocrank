@@ -273,16 +273,27 @@
       if (el.getAttribute("data-conv-key") !== targetKey) el.classList.remove("is-selected");
     });
     if (targetKey) {
-      root.querySelectorAll('.conv-entry[data-conv-key="' + CSS.escape(targetKey) + '"]').forEach(function (el) { el.classList.add("is-selected"); });
+      root.querySelectorAll('.conv-entry[data-conv-key="' + CSS.escape(targetKey) + '"]').forEach(function (el) {
+        el.classList.add("is-selected");
+        if (el.dataset && el.dataset.acMathDone !== "1") { el.dataset.acMathDone = "1"; renderMath(el); }
+      });
     }
   }
 
   function filterIndexInPlace() {
     var root = document.getElementById("conv-index-root");
     if (!root || !items.length || renderedBaseKey !== indexBaseKey()) { renderIndex(); return; }
-    var visibleSet = Object.create(null), list = filteredItems();
+    var visibleSet = Object.create(null), list = filteredItems(), newlyShown = [];
     for (var i = 0; i < list.length; i++) visibleSet[list[i].key] = true;
-    root.querySelectorAll(".conv-entry[data-conv-key]").forEach(function (el) { el.hidden = !visibleSet[el.getAttribute("data-conv-key")]; });
+    root.querySelectorAll(".conv-entry[data-conv-key]").forEach(function (el) {
+      var show = !!visibleSet[el.getAttribute("data-conv-key")];
+      el.hidden = !show;
+      if (show && el.dataset && el.dataset.acMathDone !== "1") newlyShown.push(el);
+    });
+    if (newlyShown.length && typeof window.renderAutocrankMathLazy === "function") {
+      var sc = document.getElementById("conv-index-scroll") || root.closest(".conv-index-scroll") || root;
+      window.renderAutocrankMathLazy(sc, newlyShown, { eagerMargin: 400, onTypeset: scheduleGutterSync });
+    }
     root.querySelectorAll("section.conv-group").forEach(function (sec) { sec.hidden = !sec.querySelector(".conv-entry[data-conv-key]:not([hidden])"); });
     var emptyEl = root.querySelector(".conv-empty-slice");
     if (!list.length) {
@@ -399,13 +410,19 @@
     }
 
     root.innerHTML = html;
-    renderMath(root);
-    syncGutterWidth(root);
-    root.querySelectorAll(".conv-entry[data-conv-key]").forEach(function (el) {
+    root.dataset.gutterW = "0";
+    var entries = root.querySelectorAll(".conv-entry[data-conv-key]");
+    if (typeof window.renderAutocrankMathLazy === "function" && entries.length > 16) {
+      var sc = document.getElementById("conv-index-scroll") || root.closest(".conv-index-scroll") || root;
+      window.renderAutocrankMathLazy(sc, entries, { atTop: !parseHashKey(), eagerCount: 14, eagerMargin: 400, rootMargin: "450px 0px", onTypeset: scheduleGutterSync });
+    } else {
+      entries.forEach(function (el) { el.dataset.acMathDone = "1"; });
+      renderMath(root);
+    }
+    scheduleGutterSync();
+    entries.forEach(function (el) {
       el.addEventListener("click", function () { selectConv(el.getAttribute("data-conv-key"), true); });
-      el.addEventListener("keydown", function (ev) {
-        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectConv(el.getAttribute("data-conv-key"), true); }
-      });
+      el.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectConv(el.getAttribute("data-conv-key"), true); } });
     });
     if (state.query && state.query.trim()) filterIndexInPlace();
   }
@@ -916,24 +933,15 @@
     if (ev.key === "/") {
       ev.preventDefault();
       if (searchEl) searchEl.focus();
-    } else if (ev.key === "j" || ev.key === "ArrowDown") {
+    } else if (ev.key === "j" || ev.key === "ArrowDown" || ev.key === "k" || ev.key === "ArrowUp") {
       var keys = visibleKeys();
       if (!keys.length) return;
       ev.preventDefault();
-      var idx = keys.indexOf(state.selectedKey);
-      var next = keys[Math.min(keys.length - 1, idx + 1)];
-      selectConv(next, true);
-      var el = document.querySelector('.conv-entry[data-conv-key="' + CSS.escape(next) + '"]');
+      var delta = (ev.key === "j" || ev.key === "ArrowDown") ? 1 : -1;
+      var targetKey = keys[Math.max(0, Math.min(keys.length - 1, keys.indexOf(state.selectedKey) + delta))];
+      selectConv(targetKey, true);
+      var el = document.querySelector('.conv-entry[data-conv-key="' + CSS.escape(targetKey) + '"]');
       if (el) el.scrollIntoView({ block: "nearest" });
-    } else if (ev.key === "k" || ev.key === "ArrowUp") {
-      var keysUp = visibleKeys();
-      if (!keysUp.length) return;
-      ev.preventDefault();
-      var idxUp = keysUp.indexOf(state.selectedKey);
-      var prev = keysUp[Math.max(0, idxUp - 1)];
-      selectConv(prev, true);
-      var elUp = document.querySelector('.conv-entry[data-conv-key="' + CSS.escape(prev) + '"]');
-      if (elUp) elUp.scrollIntoView({ block: "nearest" });
     } else if (ev.key === "e" && !readOnly && curItem()) {
       ev.preventDefault();
       openEdit("effective");
@@ -954,9 +962,10 @@
 
   function syncGutterWidth(root) {
     if (!root) return;
-    var syms = root.querySelectorAll(".conv-entry-sym");
+    var syms = root.querySelectorAll('.conv-entry[data-ac-math-done="1"]:not([hidden]) .conv-entry-sym');
+    if (!syms.length) syms = root.querySelectorAll(".conv-entry:not([hidden]) .conv-entry-sym");
     if (!syms.length) return;
-    var minW = 216, maxW = Math.max(minW, Math.min(420, Math.floor((root.clientWidth || 960) * 0.36))), needed = 224;
+    var prevW = parseInt(root.dataset.gutterW || "0", 10) || 0, minW = 216, maxW = Math.max(minW, Math.min(420, Math.floor((root.clientWidth || 960) * 0.36))), needed = Math.max(224, prevW);
     syms.forEach(function (sym) {
       var lines = sym.querySelectorAll(".conv-sym-line");
       (lines.length ? Array.from(lines) : [sym]).forEach(function (blk) {
@@ -969,30 +978,19 @@
         if (toks.length > 0 && sum + 14 <= maxW && sum + 14 > needed) needed = sum + 14;
       });
     });
-    root.style.setProperty("--conv-gutter-w", Math.min(maxW, Math.max(minW, needed)) + "px");
+    var nextW = Math.min(maxW, Math.max(minW, needed));
+    root.dataset.gutterW = String(nextW);
+    root.style.setProperty("--conv-gutter-w", nextW + "px");
   }
-  var gutterTimer = null;
+  var gutterTimer = null, gutterRaf = 0;
   function resyncGutter() { syncGutterWidth(document.getElementById("conv-index-root")); }
-  window.addEventListener("resize", function () { clearTimeout(gutterTimer); gutterTimer = setTimeout(resyncGutter, 100); });
-  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
-    document.fonts.ready.then(resyncGutter);
-  }
-
+  function scheduleGutterSync() { if (!gutterRaf) gutterRaf = requestAnimationFrame(function () { gutterRaf = 0; resyncGutter(); }); }
+  window.addEventListener("resize", function () { var r = document.getElementById("conv-index-root"); if (r) r.dataset.gutterW = "0"; clearTimeout(gutterTimer); gutterTimer = setTimeout(resyncGutter, 100); });
+  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") document.fonts.ready.then(resyncGutter);
   function boot() {
-    initSelection();
-    syncToolbar();
-    renderIndex();
-    syncTabs();
-    var hk = parseHashKey();
-    if (hk) {
-      var el = document.querySelector('.conv-entry[data-conv-key="' + CSS.escape(hk) + '"]');
-      if (el) el.scrollIntoView({ block: "center" });
-    }
+    initSelection(); syncToolbar(); renderIndex(); syncTabs();
+    var hk = parseHashKey(), el = hk ? document.querySelector('.conv-entry[data-conv-key="' + CSS.escape(hk) + '"]') : null;
+    if (el) el.scrollIntoView({ block: "center" });
   }
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", boot);
-  } else {
-    boot();
-  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
 })();

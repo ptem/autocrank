@@ -11240,6 +11240,22 @@ dialog.lib-full-dialog::backdrop { background: rgba(8, 10, 14, 0.72); }
   .lib-onboard-grid { grid-template-columns: 1fr; }
 }
 
+.lib-ex-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 110px;
+}
+.lib-transcript-body > p,
+.lib-transcript-body > ul,
+.lib-transcript-body > ol,
+.lib-transcript-body > blockquote {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}
+.conv-entry {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }

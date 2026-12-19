@@ -155,15 +155,15 @@
       if (o.preserveScroll) { var sc = L.byId("lib-sources-scroll"); if (sc) sc.scrollTop = prevScroll; }
     } else if (st.tab === "reader") {
       host.innerHTML = L.renderReaderTab();
-      L.renderMath(host);
+      if (o.preserveScroll) { var rsc = L.byId("lib-reader-scroll"); if (rsc) rsc.scrollTop = prevScroll; }
+      L.renderPaneMathLazy(host, !!o.preserveScroll);
       L.mountReaderDocument();
       bindReaderInputs();
-      if (o.preserveScroll) { var rsc = L.byId("lib-reader-scroll"); if (rsc) rsc.scrollTop = prevScroll; }
     } else {
       host.innerHTML = L.renderVerifyTab();
-      L.renderMath(host);
-      L.mountVerifyWitness();
       if (o.preserveScroll) { var vsc = L.byId("lib-verify-scroll"); if (vsc) vsc.scrollTop = prevScroll; }
+      L.renderPaneMathLazy(host, !!o.preserveScroll);
+      L.mountVerifyWitness();
     }
     L.syncUrl(o);
   };
@@ -226,8 +226,8 @@
       var oldLeft = L.byId("lib-excerpts-col"), newLeft = tmp.querySelector("#lib-excerpts-col");
       if (oldLeft && newLeft) {
         oldLeft.replaceWith(newLeft);
-        L.renderMath(newLeft);
         var sc2 = L.byId("lib-reader-scroll"); if (sc2) sc2.scrollTop = prevTop;
+        L.renderPaneMathLazy(newLeft, prevTop > 0);
       }
       var curCanvas = L.byId("lib-doc-canvas");
       var needStack = det && det.pdf_page_count && curCanvas && curCanvas.getAttribute("data-stack-src") !== src.id;
@@ -236,7 +236,7 @@
         var oldRight = L.byId("lib-source-col"), newRight = tmp.querySelector("#lib-source-col");
         if (oldRight && newRight) {
           oldRight.replaceWith(newRight);
-          L.renderMath(newRight);
+          L.renderPaneMathLazy(newRight, false);
           L.mountReaderDocument();
           bindReaderInputs();
         }
@@ -930,7 +930,7 @@
     return true;
   };
   window.autocrankOnLibraryThreadChange = function (target) {
-    if (!L.state || !target) return;
+    if (!L.state || !target || L.state.activeThread === target) return;
     L.state.activeThread = target;
     L.detailCache.clear();
     L.detailPending.clear();

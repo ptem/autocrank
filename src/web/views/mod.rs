@@ -27,8 +27,8 @@ pub use graph::{
 pub use job_stream::ActiveJobView;
 pub use ledger::render_ledger_page;
 pub use library::{
-    LibraryExportCatalog, LibraryViewOpts, build_library_snapshot,
-    build_library_snapshot_with_eval, build_source_detail, render_library_page,
+    LibraryExportCatalog, LibraryViewOpts, LibraryWorkspaceSnapshot, SourceDetailPayload,
+    build_library_snapshot_with_eval, build_source_detail, render_library_page_cached,
     render_library_page_with_catalog,
 };
 pub use manuscript::{ManuscriptViewOpts, render_manuscript_page};

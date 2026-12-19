@@ -1,21 +1,27 @@
 (function () {
-  var cfg = { macros: {}, csrf: "", liveSync: false, swarmPoll: false };
+  var cfg = { macros: {}, csrf: "", liveSync: false, swarmPoll: false, settingsJsUrl: "" };
   var cfgEl = document.getElementById("autocrank-shell-config");
   if (cfgEl) {
     try {
-      var parsed = JSON.parse(cfgEl.textContent || "{}");
-      if (parsed && typeof parsed === "object") {
-        cfg.macros = (parsed.macros && typeof parsed.macros === "object") ? parsed.macros : {};
-        cfg.csrf = typeof parsed.csrf === "string" ? parsed.csrf : "";
-        cfg.liveSync = !!parsed.liveSync;
-        cfg.swarmPoll = !!parsed.swarmPoll;
+      var p = JSON.parse(cfgEl.textContent || "{}");
+      if (p && typeof p === "object") {
+        cfg.macros = (p.macros && typeof p.macros === "object") ? p.macros : {};
+        cfg.csrf = typeof p.csrf === "string" ? p.csrf : "";
+        cfg.liveSync = !!p.liveSync; cfg.swarmPoll = !!p.swarmPoll;
+        cfg.settingsJsUrl = typeof p.settingsJsUrl === "string" ? p.settingsJsUrl : "";
       }
     } catch (_) {}
   }
-  window.__autocrankShellConfig = cfg;
-  window.AUTOCRANK_MACROS = cfg.macros;
-  window.AUTOCRANK_CSRF = cfg.csrf;
+  window.__autocrankShellConfig = cfg; window.AUTOCRANK_MACROS = cfg.macros; window.AUTOCRANK_CSRF = cfg.csrf;
 })();
+
+var KATEX_DELIMS_FAST = [
+  { left: "$$", right: "$$", display: true }, { left: "\\[", right: "\\]", display: true },
+  { left: "$", right: "$", display: false }, { left: "\\(", right: "\\)", display: false }
+];
+var KATEX_DELIMS_FULL = KATEX_DELIMS_FAST.slice(0, 2).concat([
+  "equation", "equation*", "align", "align*", "alignat", "alignat*", "gather", "gather*", "CD"
+].map(function (e) { return { left: "\\begin{" + e + "}", right: "\\end{" + e + "}", display: true }; }), KATEX_DELIMS_FAST.slice(2));
 
 function readScopeMacros(el) {
   var sc = el && el.querySelector(':scope > script[data-katex-macros="1"]');
@@ -26,32 +32,29 @@ function readScopeMacros(el) {
 function renderAutocrankMath(root, extraMacros) {
   if (typeof window.renderMathInElement !== "function") return;
   var target = root || document.body;
-  var isScope = !!(target && target.classList && target.classList.contains("katex-macro-scope"));
+  if (!target) return;
+  var txt = target.textContent || "";
+  if (txt.indexOf("$") === -1 && txt.indexOf("\\") === -1) return;
+  var isScope = !!(target.classList && target.classList.contains("katex-macro-scope"));
   var scopeMacros = isScope ? readScopeMacros(target) : null;
   var macros = scopeMacros ? Object.assign({}, scopeMacros, extraMacros || {}) : (extraMacros ? Object.assign({}, window.AUTOCRANK_MACROS || {}, extraMacros) : (window.AUTOCRANK_MACROS || {}));
+  var skippedDetails = [];
+  if (target.tagName !== "DETAILS" && target.querySelectorAll) {
+    target.querySelectorAll("details:not([open])").forEach(function (d) {
+      if (!d.classList.contains("ac-math-skip")) { d.classList.add("ac-math-skip"); skippedDetails.push(d); }
+    });
+  }
   try {
     window.renderMathInElement(target, {
-      delimiters: [
-        { left: "$$", right: "$$", display: true }, { left: "\\[", right: "\\]", display: true },
-        { left: "\\begin{equation}", right: "\\end{equation}", display: true },
-        { left: "\\begin{equation*}", right: "\\end{equation*}", display: true },
-        { left: "\\begin{align}", right: "\\end{align}", display: true },
-        { left: "\\begin{align*}", right: "\\end{align*}", display: true },
-        { left: "\\begin{alignat}", right: "\\end{alignat}", display: true },
-        { left: "\\begin{alignat*}", right: "\\end{alignat*}", display: true },
-        { left: "\\begin{gather}", right: "\\end{gather}", display: true },
-        { left: "\\begin{gather*}", right: "\\end{gather*}", display: true },
-        { left: "\\begin{CD}", right: "\\end{CD}", display: true },
-        { left: "$", right: "$", display: false }, { left: "\\(", right: "\\)", display: false }
-      ],
-      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? [] : ["katex-macro-scope"]),
+      delimiters: txt.indexOf("\\begin{") === -1 ? KATEX_DELIMS_FAST : KATEX_DELIMS_FULL,
+      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? ["ac-math-skip"] : ["ac-math-skip", "katex-macro-scope"]),
       macros: macros, throwOnError: false, errorColor: "var(--muted)"
     });
   } catch (_) {}
-  if (!isScope && target && target.querySelectorAll) {
+  for (var i = 0; i < skippedDetails.length; i++) skippedDetails[i].classList.remove("ac-math-skip");
+  if (!isScope && target.querySelectorAll) {
     target.querySelectorAll(".katex-macro-scope").forEach(function (scEl) {
-      if (scEl.closest && scEl.closest("details:not([open])")) return;
-      renderAutocrankMath(scEl);
+      if (!(scEl.closest && scEl.closest("details:not([open])"))) renderAutocrankMath(scEl);
     });
   }
 }
@@ -814,7 +817,12 @@ document.addEventListener("htmx:beforeRequest", function (e) {
 
 document.addEventListener("toggle", function (e) {
   var d = e.target;
-  if (!d || !d.classList || !d.classList.contains("pdf-drawer") || !d.open) return;
+  if (!d || d.tagName !== "DETAILS" || !d.open) return;
+  if (d.dataset && d.dataset.acMathDone !== "1") {
+    d.dataset.acMathDone = "1";
+    renderAutocrankMath(d);
+  }
+  if (!d.classList || !d.classList.contains("pdf-drawer")) return;
   var fr = d.querySelector("iframe.pdf-frame[data-pdf-src]");
   if (fr && !fr.getAttribute("src")) {
     fr.setAttribute("src", fr.getAttribute("data-pdf-src") || "");
@@ -923,7 +931,13 @@ document.addEventListener("DOMContentLoaded", function () {
     var msRight = document.getElementById("ms-right");
     if (msHdr) renderAutocrankMath(msHdr);
     if (msRight) renderAutocrankMath(msRight);
-  } else if (!document.getElementById("lib-app")) {
+  } else if (document.getElementById("wb-center") && document.getElementById("wb-right")) {
+    window.renderWorkbenchMath(
+      document.getElementById("wb-center"),
+      document.getElementById("wb-right"),
+      document.querySelector(".shell-3col > .left-rail")
+    );
+  } else if (!document.getElementById("lib-app") && !document.getElementById("conv-ledger-data") && !document.getElementById("cb-board-data")) {
     renderAutocrankMath(document.body);
   }
   initDragSashes();

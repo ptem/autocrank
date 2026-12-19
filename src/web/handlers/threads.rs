@@ -1,8 +1,7 @@
-use crate::merkle::evaluate_workspace;
 use crate::model::VerificationMode;
 use crate::web::http::{
-    form_error_response, load_ws, load_ws_api, require_default_thread_or_redirect, require_thread,
-    verify_mutation, wants_html,
+    form_error_response, load_ws_cached, load_ws_cached_api, require_default_thread_or_redirect,
+    require_thread, verify_mutation, wants_html,
 };
 use crate::web::state::AppState;
 use crate::web::views;
@@ -32,14 +31,15 @@ pub async fn project_map_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ProjectMapQuery>,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
     let td = match q.thread.as_deref().filter(|s| ws.threads.contains_key(*s)) {
-        Some(t) => require_thread(&ws, t)?,
-        None => require_default_thread_or_redirect(&ws)?,
+        Some(t) => require_thread(ws, t)?,
+        None => require_default_thread_or_redirect(ws)?,
     };
-    let ws_eval = evaluate_workspace(&ws);
+    let ws_eval = cw.eval();
     let chrome = state.page_chrome().await;
-    let html = views::render_project_map_page(&ws, td, &ws_eval, chrome);
+    let html = views::render_project_map_page(ws, td, &ws_eval, chrome);
     Ok(Html(html).into_response())
 }
 
@@ -51,16 +51,12 @@ pub async fn thread_inspector_drawer_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
-    let _td = require_thread(&ws, &thread)?;
-    let ws_eval = evaluate_workspace(&ws);
-    let html = views::render_thread_inspector_drawer(
-        &ws,
-        &ws_eval,
-        &thread,
-        state.mode,
-        &state.csrf_token,
-    );
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let _td = require_thread(ws, &thread)?;
+    let ws_eval = cw.eval();
+    let html =
+        views::render_thread_inspector_drawer(ws, &ws_eval, &thread, state.mode, &state.csrf_token);
     Ok(Html(html).into_response())
 }
 
@@ -72,13 +68,14 @@ pub async fn premise_peek_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
-    let td = require_thread(&ws, &thread)?;
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let td = require_thread(ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Card not found").into_response());
     }
-    let ws_eval = evaluate_workspace(&ws);
-    let html = views::render_premise_peek_fragment(&ws, &ws_eval, &thread, &claim);
+    let ws_eval = cw.eval();
+    let html = views::render_premise_peek_fragment(ws, &ws_eval, &thread, &claim);
     Ok(Html(html).into_response())
 }
 
@@ -90,13 +87,14 @@ pub async fn card_modal_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
-    let td = require_thread(&ws, &thread)?;
+    let cw = load_ws_cached_api(&state)?;
+    let ws = &cw.ws;
+    let td = require_thread(ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let ws_eval = evaluate_workspace(&ws);
-    let html = views::render_card_modal_fragment(&ws, td, &ws_eval, &claim);
+    let ws_eval = cw.eval();
+    let html = views::render_card_modal_fragment(ws, td, &ws_eval, &claim);
     Ok(Html(html).into_response())
 }
 

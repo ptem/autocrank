@@ -264,8 +264,25 @@ fn render_ssr_initial_content(
         let transcript_block = detail
             .and_then(|d| d.transcript_html.as_deref())
             .map(|html| {
+                // Full transcript_html is already embedded in `autocrank-library-data`; cap the
+                // throwaway SSR fallback so large transcripts do not double HTML size/parse cost.
+                let preview = if html.len() <= 8192 {
+                    html
+                } else {
+                    let mut end = 8192;
+                    while end > 0 && !html.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let prefix = &html[..end];
+                    let cut = ["</p>", "</h1>", "</h2>", "</h3>", "</h4>", "</ul>", "</ol>", "</blockquote>", "</pre>"]
+                        .iter()
+                        .filter_map(|tag| prefix.rfind(tag).map(|i| i + tag.len()))
+                        .max()
+                        .unwrap_or(0);
+                    if cut > 0 { &html[..cut] } else { "" }
+                };
                 format!(
-                    r#"<section class="lib-ssr-transcript"><div class="lib-transcript-body prose">{html}</div></section>"#
+                    r#"<section class="lib-ssr-transcript"><div class="lib-transcript-body prose">{preview}</div></section>"#
                 )
             })
             .unwrap_or_default();

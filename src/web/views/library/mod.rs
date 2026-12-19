@@ -3,14 +3,13 @@ mod snapshot;
 mod ssr;
 
 pub use snapshot::{
-    LibraryBootPayload, LibraryWorkspaceSnapshot, build_library_snapshot,
+    LibraryBootPayload, LibraryWorkspaceSnapshot, SourceDetailPayload, build_library_snapshot,
     build_library_snapshot_with_eval, build_source_detail,
 };
 
 use crate::markdown::rewrite_html_links;
 use crate::web::state::{AccessMode, PageChrome};
 use crate::workspace::{ThreadData, Workspace};
-use snapshot::SourceDetailPayload;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -114,14 +113,23 @@ fn resolve_initial_tab(opts: &LibraryViewOpts<'_>) -> String {
     }
 }
 
-pub fn render_library_page(
+pub fn render_library_page_cached(
     ws: &Workspace,
     active_thread: &ThreadData,
     opts: LibraryViewOpts<'_>,
+    snapshot: LibraryWorkspaceSnapshot,
+    precomputed_detail: Option<SourceDetailPayload>,
     chrome: PageChrome<'_>,
 ) -> String {
-    let snapshot = build_library_snapshot(ws, active_thread, chrome.mode, opts.static_depth);
-    render_library_page_inner(ws, active_thread, opts, snapshot, None, chrome)
+    render_library_page_inner(
+        ws,
+        active_thread,
+        opts,
+        snapshot,
+        None,
+        Some(precomputed_detail),
+        chrome,
+    )
 }
 
 pub fn render_library_page_with_catalog(
@@ -132,7 +140,15 @@ pub fn render_library_page_with_catalog(
     chrome: PageChrome<'_>,
 ) -> String {
     let snapshot = catalog.snapshot_for_depth(opts.static_depth);
-    render_library_page_inner(ws, active_thread, opts, snapshot, Some(catalog), chrome)
+    render_library_page_inner(
+        ws,
+        active_thread,
+        opts,
+        snapshot,
+        Some(catalog),
+        None,
+        chrome,
+    )
 }
 
 fn rewrite_source_detail_links(
@@ -211,6 +227,7 @@ fn render_library_page_inner(
     opts: LibraryViewOpts<'_>,
     snapshot: LibraryWorkspaceSnapshot,
     catalog: Option<&LibraryExportCatalog>,
+    precomputed_detail: Option<Option<SourceDetailPayload>>,
     chrome: PageChrome<'_>,
 ) -> String {
     let selected_source = opts
@@ -227,12 +244,15 @@ fn render_library_page_inner(
             })
             .map(str::to_string)
     });
-    let initial_detail = selected_source.as_deref().and_then(|sid| match catalog {
-        Some(cat) => {
-            cached_source_detail(cat, ws, active_thread, sid, chrome.mode, opts.static_depth)
-        }
-        None => build_source_detail(ws, active_thread, sid, chrome.mode, opts.static_depth),
-    });
+    let initial_detail = match precomputed_detail {
+        Some(det) => det,
+        None => selected_source.as_deref().and_then(|sid| match catalog {
+            Some(cat) => {
+                cached_source_detail(cat, ws, active_thread, sid, chrome.mode, opts.static_depth)
+            }
+            None => build_source_detail(ws, active_thread, sid, chrome.mode, opts.static_depth),
+        }),
+    };
     let initial_from = opts.from_card.and_then(|raw| {
         let (t, c) = raw.trim().split_once('/')?;
         (crate::workspace::is_valid_slug(t)
