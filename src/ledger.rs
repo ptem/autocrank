@@ -1,8 +1,11 @@
 use crate::drivers::{DriverInvocation, TokenUsage};
 use crate::library::parse_source_ref;
 use crate::merkle::WorkspaceEvaluation;
-use crate::model::{CardKind, CheckKind, EpistemicState, Lifecycle, RouteStatus, VerificationMode};
-use crate::workspace::Workspace;
+use crate::model::{
+    CardKind, CheckKind, ClaimDoc, DerivedClaimState, EpistemicState, EvidenceFile, Lifecycle,
+    RouteStatus, VerificationMode,
+};
+use crate::workspace::{ThreadData, Workspace};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -368,7 +371,231 @@ pub struct WorkspaceProgressStats {
     pub per_thread: Vec<ThreadProgressRow>,
 }
 
+#[derive(Default)]
+struct ReferencedLibrary {
+    sources: BTreeSet<String>,
+    excerpts: BTreeSet<(String, String)>,
+}
+
+fn index_ledger_runs_by_thread(entries: &[RunLedgerEntry]) -> BTreeMap<&str, (usize, u64)> {
+    // Pre-index ledger runs and total tokens per thread for per-thread rollup rows.
+    let mut runs_by_thread: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for e in entries {
+        let slot = runs_by_thread.entry(e.thread.as_str()).or_insert((0, 0));
+        slot.0 += 1;
+        for req in &e.requests {
+            slot.1 += req.input_tokens
+                + req.cache_write_tokens
+                + req.cache_read_tokens
+                + req.output_tokens;
+        }
+    }
+    runs_by_thread
+}
+
 impl WorkspaceProgressStats {
+    fn tally_claim_state(
+        &mut self,
+        tr: &mut ThreadProgressRow,
+        st: &DerivedClaimState,
+        ev_opt: Option<&EvidenceFile>,
+    ) {
+        if st.is_clean_green {
+            self.clean_green += 1;
+            tr.clean_green += 1;
+        }
+        if st.referee_gap_waived {
+            self.waived_gaps += 1;
+        }
+        let is_passed_state = matches!(
+            st.state,
+            EpistemicState::RefereedPass
+                | EpistemicState::HumanVerified
+                | EpistemicState::FormalProved
+        );
+        if is_passed_state && (!st.taints.is_empty() || st.has_failed_check) {
+            self.passed_tainted += 1;
+            tr.passed_tainted += 1;
+        }
+        match st.state {
+            EpistemicState::RefereedPass => self.refereed_pass += 1,
+            EpistemicState::HumanVerified => self.human_verified += 1,
+            EpistemicState::FormalProved => self.formal_proved += 1,
+            EpistemicState::RefereeGap => {
+                self.referee_gap += 1;
+                tr.referee_gap += 1;
+            }
+            EpistemicState::RefereeAbstain => {
+                self.referee_abstain += 1;
+            }
+            EpistemicState::Falsified | EpistemicState::Cycle => {
+                self.falsified += 1;
+                tr.falsified += 1;
+            }
+            EpistemicState::Stale => self.stale += 1,
+            EpistemicState::NeedsReferee => self.needs_referee += 1,
+            EpistemicState::Untested => self.untested += 1,
+            EpistemicState::Definition | EpistemicState::Example | EpistemicState::DeadEnd => {}
+        }
+        if let Some(ev) = ev_opt {
+            let cur_passes = ev
+                .all_referee_passes()
+                .into_iter()
+                .filter(|p| st.matches_receipt_hash(&p.claim_hash) && !p.is_precheck())
+                .count();
+            self.total_current_referee_passes += cur_passes;
+            if cur_passes >= 2 {
+                self.multi_pass_refereed += 1;
+            }
+        }
+    }
+
+    fn tally_bound_checks(
+        &mut self,
+        tr: &mut ThreadProgressRow,
+        td: &ThreadData,
+        doc: &ClaimDoc,
+        st: &DerivedClaimState,
+        ev_opt: Option<&EvidenceFile>,
+    ) {
+        for ch in &doc.frontmatter.checks {
+            self.bound_checks += 1;
+            tr.bound_checks += 1;
+            let passed = ev_opt
+                .and_then(|e| e.checks.get(&ch.id))
+                .is_some_and(|rec| {
+                    rec.passed && crate::merkle::is_check_receipt_current_cached(td, ch, rec, st)
+                });
+            if passed {
+                self.passing_checks += 1;
+                tr.passing_checks += 1;
+            }
+            match ch.kind {
+                CheckKind::FormalProof => {
+                    self.checks_by_kind.formal_bound += 1;
+                    if passed {
+                        self.checks_by_kind.formal_passing += 1;
+                    }
+                }
+                CheckKind::Falsification => {
+                    self.checks_by_kind.falsification_bound += 1;
+                    if passed {
+                        self.checks_by_kind.falsification_passing += 1;
+                    }
+                }
+                CheckKind::Sanity => {
+                    self.checks_by_kind.sanity_bound += 1;
+                    if passed {
+                        self.checks_by_kind.sanity_passing += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn tally_excerpt_provenance(
+        &mut self,
+        ws: &Workspace,
+        src_id: &str,
+        ex_slug: &str,
+        suspect: bool,
+    ) {
+        if suspect {
+            self.excerpts_suspect += 1;
+        }
+        if ws.library.is_excerpt_verified(src_id, ex_slug) {
+            self.excerpts_verified += 1;
+        } else {
+            self.excerpts_unverified += 1;
+        }
+    }
+
+    fn tally_library_provenance(
+        &mut self,
+        ws: &Workspace,
+        thread_filter: Option<&str>,
+        referenced: &ReferencedLibrary,
+    ) {
+        // Library provenance counts: whole library for all-threads scope, referenced entries for thread scope.
+        if thread_filter.is_none() {
+            self.sources_count = ws.library.index.sources.len();
+            for (src_id, ex_map) in &ws.library.excerpts {
+                for (ex_slug, ex) in ex_map {
+                    self.tally_excerpt_provenance(ws, src_id, ex_slug, ex.frontmatter.suspect);
+                }
+            }
+            return;
+        }
+        self.sources_count = referenced
+            .sources
+            .iter()
+            .filter(|id| ws.library.index.sources.contains_key(*id))
+            .count();
+        for (src_id, ex_slug) in &referenced.excerpts {
+            if let Some(ex) = ws.library.excerpts.get(src_id).and_then(|m| m.get(ex_slug)) {
+                self.tally_excerpt_provenance(ws, src_id, ex_slug, ex.frontmatter.suspect);
+            }
+        }
+    }
+
+    fn tally_thread_card(
+        &mut self,
+        tr: &mut ThreadProgressRow,
+        td: &ThreadData,
+        cid: &str,
+        doc: &ClaimDoc,
+        st_opt: Option<&DerivedClaimState>,
+        referenced: &mut ReferencedLibrary,
+    ) {
+        if doc.frontmatter.lifecycle != Lifecycle::Active {
+            return;
+        }
+        if doc.frontmatter.kind == CardKind::DeadEnd {
+            self.dead_ends += 1;
+            self.routes_dead_end += 1;
+            return;
+        }
+        self.active_cards += 1;
+        tr.active_cards += 1;
+        match doc.frontmatter.kind {
+            CardKind::Claim => {
+                self.claims += 1;
+                tr.claims += 1;
+            }
+            CardKind::Definition => self.definitions += 1,
+            CardKind::Example => self.examples += 1,
+            CardKind::DeadEnd => unreachable!(),
+        }
+        for src_ref in &doc.frontmatter.sources {
+            let (src_id, ex_opt) = parse_source_ref(src_ref);
+            if !src_id.is_empty() {
+                referenced.sources.insert(src_id.to_string());
+                if let Some(ex) = ex_opt {
+                    referenced
+                        .excerpts
+                        .insert((src_id.to_string(), ex.to_string()));
+                }
+            }
+        }
+        let Some(st) = st_opt else {
+            return;
+        };
+        if st.statement_locked {
+            self.locked_statements += 1;
+        }
+        if st.statement_lock_broken {
+            self.broken_locks += 1;
+        }
+        if st.check_modified_since_referee {
+            self.stale_check_after_referee += 1;
+        }
+        let ev_opt = td.evidence.get(cid);
+        if doc.frontmatter.kind == CardKind::Claim {
+            self.tally_claim_state(tr, st, ev_opt);
+        }
+        self.tally_bound_checks(tr, td, doc, st, ev_opt);
+    }
+
     pub fn compute(
         ws: &Workspace,
         eval: &WorkspaceEvaluation,
@@ -379,22 +606,8 @@ impl WorkspaceProgressStats {
             conventions_shared: ws.conventions.symbols.len(),
             ..Self::default()
         };
-
-        // Pre-index ledger runs and total tokens per thread for per-thread rollup rows.
-        let mut runs_by_thread: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
-        for e in entries {
-            let slot = runs_by_thread.entry(e.thread.as_str()).or_insert((0, 0));
-            slot.0 += 1;
-            for req in &e.requests {
-                slot.1 += req.input_tokens
-                    + req.cache_write_tokens
-                    + req.cache_read_tokens
-                    + req.output_tokens;
-            }
-        }
-
-        let mut referenced_sources: BTreeSet<String> = BTreeSet::new();
-        let mut referenced_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+        let runs_by_thread = index_ledger_runs_by_thread(entries);
+        let mut referenced = ReferencedLibrary::default();
 
         for (slug, td) in &ws.threads {
             if thread_filter.is_some_and(|tf| tf != slug) {
@@ -426,179 +639,15 @@ impl WorkspaceProgressStats {
                 total_tokens: runs_by_thread.get(slug.as_str()).map(|x| x.1).unwrap_or(0),
             };
 
-            let Some(te) = eval.threads.get(slug) else {
-                s.per_thread.push(tr);
-                continue;
-            };
-            for (cid, doc) in &td.claims {
-                if doc.frontmatter.lifecycle != Lifecycle::Active {
-                    continue;
-                }
-                if doc.frontmatter.kind == CardKind::DeadEnd {
-                    s.dead_ends += 1;
-                    s.routes_dead_end += 1;
-                    continue;
-                }
-                s.active_cards += 1;
-                tr.active_cards += 1;
-                match doc.frontmatter.kind {
-                    CardKind::Claim => {
-                        s.claims += 1;
-                        tr.claims += 1;
-                    }
-                    CardKind::Definition => s.definitions += 1,
-                    CardKind::Example => s.examples += 1,
-                    CardKind::DeadEnd => unreachable!(),
-                }
-                for src_ref in &doc.frontmatter.sources {
-                    let (src_id, ex_opt) = parse_source_ref(src_ref);
-                    if !src_id.is_empty() {
-                        referenced_sources.insert(src_id.to_string());
-                        if let Some(ex) = ex_opt {
-                            referenced_excerpts.insert((src_id.to_string(), ex.to_string()));
-                        }
-                    }
-                }
-                if let Some(st) = te.states.get(cid) {
-                    if st.statement_locked {
-                        s.locked_statements += 1;
-                    }
-                    if st.statement_lock_broken {
-                        s.broken_locks += 1;
-                    }
-                    if st.check_modified_since_referee {
-                        s.stale_check_after_referee += 1;
-                    }
-                    if doc.frontmatter.kind == CardKind::Claim {
-                        if st.is_clean_green {
-                            s.clean_green += 1;
-                            tr.clean_green += 1;
-                        }
-                        if st.referee_gap_waived {
-                            s.waived_gaps += 1;
-                        }
-                        let is_passed_state = matches!(
-                            st.state,
-                            EpistemicState::RefereedPass
-                                | EpistemicState::HumanVerified
-                                | EpistemicState::FormalProved
-                        );
-                        if is_passed_state && (!st.taints.is_empty() || st.has_failed_check) {
-                            s.passed_tainted += 1;
-                            tr.passed_tainted += 1;
-                        }
-                        match st.state {
-                            EpistemicState::RefereedPass => s.refereed_pass += 1,
-                            EpistemicState::HumanVerified => s.human_verified += 1,
-                            EpistemicState::FormalProved => s.formal_proved += 1,
-                            EpistemicState::RefereeGap => {
-                                s.referee_gap += 1;
-                                tr.referee_gap += 1;
-                            }
-                            EpistemicState::RefereeAbstain => {
-                                s.referee_abstain += 1;
-                            }
-                            EpistemicState::Falsified | EpistemicState::Cycle => {
-                                s.falsified += 1;
-                                tr.falsified += 1;
-                            }
-                            EpistemicState::Stale => s.stale += 1,
-                            EpistemicState::NeedsReferee => s.needs_referee += 1,
-                            EpistemicState::Untested => s.untested += 1,
-                            EpistemicState::Definition
-                            | EpistemicState::Example
-                            | EpistemicState::DeadEnd => {}
-                        }
-                        if let Some(ev) = td.evidence.get(cid) {
-                            let cur_passes = ev
-                                .all_referee_passes()
-                                .into_iter()
-                                .filter(|p| {
-                                    st.matches_receipt_hash(&p.claim_hash) && !p.is_precheck()
-                                })
-                                .count();
-                            s.total_current_referee_passes += cur_passes;
-                            if cur_passes >= 2 {
-                                s.multi_pass_refereed += 1;
-                            }
-                        }
-                    }
-                    let ev_opt = td.evidence.get(cid);
-                    for ch in &doc.frontmatter.checks {
-                        s.bound_checks += 1;
-                        tr.bound_checks += 1;
-                        let passed = ev_opt
-                            .and_then(|e| e.checks.get(&ch.id))
-                            .is_some_and(|rec| {
-                                rec.passed
-                                    && crate::merkle::is_check_receipt_current_cached(
-                                        td, ch, rec, st,
-                                    )
-                            });
-                        if passed {
-                            s.passing_checks += 1;
-                            tr.passing_checks += 1;
-                        }
-                        match ch.kind {
-                            CheckKind::FormalProof => {
-                                s.checks_by_kind.formal_bound += 1;
-                                if passed {
-                                    s.checks_by_kind.formal_passing += 1;
-                                }
-                            }
-                            CheckKind::Falsification => {
-                                s.checks_by_kind.falsification_bound += 1;
-                                if passed {
-                                    s.checks_by_kind.falsification_passing += 1;
-                                }
-                            }
-                            CheckKind::Sanity => {
-                                s.checks_by_kind.sanity_bound += 1;
-                                if passed {
-                                    s.checks_by_kind.sanity_passing += 1;
-                                }
-                            }
-                        }
-                    }
+            if let Some(te) = eval.threads.get(slug) {
+                for (cid, doc) in &td.claims {
+                    s.tally_thread_card(&mut tr, td, cid, doc, te.states.get(cid), &mut referenced);
                 }
             }
             s.per_thread.push(tr);
         }
 
-        // Library provenance counts: whole library for all-threads scope, referenced entries for thread scope.
-        if thread_filter.is_none() {
-            s.sources_count = ws.library.index.sources.len();
-            for (src_id, ex_map) in &ws.library.excerpts {
-                for (ex_slug, ex) in ex_map {
-                    if ex.frontmatter.suspect {
-                        s.excerpts_suspect += 1;
-                    }
-                    if ws.library.is_excerpt_verified(src_id, ex_slug) {
-                        s.excerpts_verified += 1;
-                    } else {
-                        s.excerpts_unverified += 1;
-                    }
-                }
-            }
-        } else {
-            s.sources_count = referenced_sources
-                .iter()
-                .filter(|id| ws.library.index.sources.contains_key(*id))
-                .count();
-            for (src_id, ex_slug) in &referenced_excerpts {
-                if let Some(ex) = ws.library.excerpts.get(src_id).and_then(|m| m.get(ex_slug)) {
-                    if ex.frontmatter.suspect {
-                        s.excerpts_suspect += 1;
-                    }
-                    if ws.library.is_excerpt_verified(src_id, ex_slug) {
-                        s.excerpts_verified += 1;
-                    } else {
-                        s.excerpts_unverified += 1;
-                    }
-                }
-            }
-        }
-
+        s.tally_library_provenance(ws, thread_filter, &referenced);
         s
     }
 }

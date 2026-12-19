@@ -454,6 +454,73 @@ pub(crate) fn is_escaped_by_backslashes(bytes: &[u8], idx: usize) -> bool {
     backslashes % 2 == 1
 }
 
+fn try_mask_tex_verb(src: &str, i: usize, out: &mut [u8]) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    if !bytes[i..].starts_with(b"\\verb") {
+        return None;
+    }
+    let mut j = i + 5;
+    if j < len && bytes[j] == b'*' {
+        j += 1;
+    }
+    let delim = src[j..].chars().next()?;
+    if delim.is_ascii_alphabetic() || delim == '\n' {
+        return None;
+    }
+    let body_start = j + delim.len_utf8();
+    let mut end_idx = len;
+    for (rel, ch) in src[body_start..].char_indices() {
+        let abs = body_start + rel;
+        if ch == delim {
+            end_idx = abs + ch.len_utf8();
+            break;
+        }
+        if ch == '\n' {
+            end_idx = abs;
+            break;
+        }
+        out[abs..abs + ch.len_utf8()].fill(b' ');
+    }
+    Some(end_idx)
+}
+
+fn try_mask_tex_verbatim_env(src: &str, i: usize, out: &mut [u8]) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    if !bytes[i..].starts_with(b"\\begin") {
+        return None;
+    }
+    let after = i + 6;
+    if after >= len || bytes[after].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut j = after;
+    while j < len && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'{' {
+        return None;
+    }
+    let (_, close_excl) = parse_balanced_group(bytes, j, b'{', b'}')?;
+    let env = src[j + 1..close_excl - 1].trim();
+    if !matches!(env, "verbatim" | "verbatim*" | "comment" | "lstlisting") {
+        return None;
+    }
+    let end_pat = format!("\\end{{{env}}}");
+    let body_start = close_excl;
+    let body_end = src[body_start..]
+        .find(&end_pat)
+        .map(|rel| body_start + rel)
+        .unwrap_or(len);
+    for b in &mut out[body_start..body_end] {
+        if *b != b'\n' {
+            *b = b' ';
+        }
+    }
+    Some((body_end + end_pat.len()).min(len))
+}
+
 /// Mask TeX comments (`%...`), `\verb|...|`, and `verbatim`/`comment`/`lstlisting` bodies
 /// with ASCII spaces while preserving exact byte length and `\n` characters.
 pub(crate) fn mask_tex_comments(src: &str) -> String {
@@ -471,64 +538,13 @@ pub(crate) fn mask_tex_comments(src: &str) -> String {
             continue;
         }
         if bytes[i] == b'\\' && !is_escaped_by_backslashes(bytes, i) {
-            // `\verb` / `\verb*` inline verbatim
-            if bytes[i..].starts_with(b"\\verb") {
-                let mut j = i + 5;
-                if j < len && bytes[j] == b'*' {
-                    j += 1;
-                }
-                if let Some(delim) = src[j..].chars().next()
-                    && !delim.is_ascii_alphabetic()
-                    && delim != '\n'
-                {
-                    let body_start = j + delim.len_utf8();
-                    let mut end_idx = len;
-                    for (rel, ch) in src[body_start..].char_indices() {
-                        let abs = body_start + rel;
-                        if ch == delim {
-                            end_idx = abs + ch.len_utf8();
-                            break;
-                        }
-                        if ch == '\n' {
-                            end_idx = abs;
-                            break;
-                        }
-                        out[abs..abs + ch.len_utf8()].fill(b' ');
-                    }
-                    i = end_idx;
-                    continue;
-                }
+            if let Some(next_i) = try_mask_tex_verb(src, i, &mut out) {
+                i = next_i;
+                continue;
             }
-            // `\begin{verbatim|verbatim*|comment|lstlisting}`
-            if bytes[i..].starts_with(b"\\begin") {
-                let after = i + 6;
-                if after < len && !bytes[after].is_ascii_alphabetic() {
-                    let mut j = after;
-                    while j < len && matches!(bytes[j], b' ' | b'\t') {
-                        j += 1;
-                    }
-                    if j < len
-                        && bytes[j] == b'{'
-                        && let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}')
-                    {
-                        let env = src[j + 1..close_excl - 1].trim();
-                        if matches!(env, "verbatim" | "verbatim*" | "comment" | "lstlisting") {
-                            let end_pat = format!("\\end{{{env}}}");
-                            let body_start = close_excl;
-                            let body_end = src[body_start..]
-                                .find(&end_pat)
-                                .map(|rel| body_start + rel)
-                                .unwrap_or(len);
-                            for b in &mut out[body_start..body_end] {
-                                if *b != b'\n' {
-                                    *b = b' ';
-                                }
-                            }
-                            i = (body_end + end_pat.len()).min(len);
-                            continue;
-                        }
-                    }
-                }
+            if let Some(next_i) = try_mask_tex_verbatim_env(src, i, &mut out) {
+                i = next_i;
+                continue;
             }
         }
         i += 1;

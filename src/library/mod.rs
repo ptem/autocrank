@@ -1123,6 +1123,90 @@ pub fn create_excerpt(
     )
 }
 
+fn read_tex_cmd(s: &str, pos: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if pos >= bytes.len() || bytes[pos] != b'\\' {
+        return None;
+    }
+    let mut end = pos + 1;
+    while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+        end += 1;
+    }
+    (end > pos + 1).then(|| (&s[pos + 1..end], end))
+}
+
+fn skip_tex_comment_env(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut scan = start;
+    while scan < len {
+        if bytes[scan] != b'\\' {
+            scan += 1;
+            continue;
+        }
+        if scan + 1 < len && bytes[scan + 1] == b'\\' {
+            scan += 2;
+            continue;
+        }
+        if let Some((ecmd, eafter)) = read_tex_cmd(s, scan)
+            && ecmd == "end"
+            && let Some((eenv, eclose)) = read_braced_arg(s, eafter)
+            && eenv.trim() == "comment"
+        {
+            return eclose;
+        }
+        scan += 1;
+    }
+    len
+}
+
+fn is_nested_tex_if(bytes: &[u8], cmd: &str, after_cmd: usize) -> bool {
+    if matches!(cmd, "if" | "iftrue" | "iffalse") {
+        return true;
+    }
+    if !cmd.starts_with("if") || matches!(cmd, "iff" | "ifthenelse") {
+        return false;
+    }
+    let next_non_ws = bytes[after_cmd..]
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    next_non_ws != Some(b'{')
+}
+
+fn skip_tex_iffalse_block(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut depth = 1usize;
+    let mut scan = start;
+    while scan < len {
+        if bytes[scan] != b'\\' {
+            scan += 1;
+            continue;
+        }
+        if scan + 1 < len && bytes[scan + 1] == b'\\' {
+            scan += 2;
+            continue;
+        }
+        let Some((inner_cmd, inner_after)) = read_tex_cmd(s, scan) else {
+            scan += 1;
+            continue;
+        };
+        if inner_cmd == "fi" {
+            depth -= 1;
+            if depth == 0 {
+                return inner_after;
+            }
+        } else if inner_cmd == "else" && depth == 1 {
+            return inner_after;
+        } else if is_nested_tex_if(bytes, inner_cmd, inner_after) {
+            depth += 1;
+        }
+        scan = inner_after;
+    }
+    len
+}
+
 /// Strip `\begin{comment}...\end{comment}` and `\iffalse...\fi` blocks (tracking nested TeX
 /// conditionals conservatively) from `%`-stripped TeX source so commented-out theorems never
 /// satisfy `OpenedTexExact`.
@@ -1132,21 +1216,6 @@ fn strip_tex_comment_blocks(s: &str) -> String {
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
 
-    let read_cmd = |pos: usize| -> Option<(&str, usize)> {
-        if pos >= len || bytes[pos] != b'\\' {
-            return None;
-        }
-        let mut end = pos + 1;
-        while end < len && bytes[end].is_ascii_alphabetic() {
-            end += 1;
-        }
-        if end > pos + 1 {
-            Some((&s[pos + 1..end], end))
-        } else {
-            None
-        }
-    };
-
     while i < len {
         if bytes[i] == b'\\' {
             // Preserve `\\` control symbol intact so `\\iffalse` is not parsed as `\iffalse`.
@@ -1155,78 +1224,18 @@ fn strip_tex_comment_blocks(s: &str) -> String {
                 i += 2;
                 continue;
             }
-            if let Some((cmd, after_cmd)) = read_cmd(i) {
+            if let Some((cmd, after_cmd)) = read_tex_cmd(s, i) {
                 if cmd == "begin"
                     && let Some((env_raw, after_begin)) = read_braced_arg(s, after_cmd)
                     && env_raw.trim() == "comment"
                 {
-                    let mut scan = after_begin;
-                    let mut end_idx = len;
-                    while scan < len {
-                        if bytes[scan] == b'\\' {
-                            if scan + 1 < len && bytes[scan + 1] == b'\\' {
-                                scan += 2;
-                                continue;
-                            }
-                            if let Some((ecmd, eafter)) = read_cmd(scan)
-                                && ecmd == "end"
-                                && let Some((eenv, eclose)) = read_braced_arg(s, eafter)
-                                && eenv.trim() == "comment"
-                            {
-                                end_idx = eclose;
-                                break;
-                            }
-                        }
-                        scan += 1;
-                    }
                     out.push(' ');
-                    i = end_idx;
+                    i = skip_tex_comment_env(s, after_begin);
                     continue;
                 }
                 if cmd == "iffalse" {
-                    let mut depth = 1usize;
-                    let mut scan = after_cmd;
-                    let mut end_idx = len;
-                    while scan < len {
-                        if bytes[scan] == b'\\' {
-                            if scan + 1 < len && bytes[scan + 1] == b'\\' {
-                                scan += 2;
-                                continue;
-                            }
-                            if let Some((inner_cmd, inner_after)) = read_cmd(scan) {
-                                if inner_cmd == "fi" {
-                                    depth -= 1;
-                                    scan = inner_after;
-                                    if depth == 0 {
-                                        end_idx = scan;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                if inner_cmd == "else" && depth == 1 {
-                                    end_idx = inner_after;
-                                    break;
-                                }
-                                let next_non_ws = bytes[inner_after..]
-                                    .iter()
-                                    .copied()
-                                    .find(|b| !b.is_ascii_whitespace());
-                                let is_nested_if = matches!(inner_cmd, "if" | "iftrue" | "iffalse")
-                                    || (inner_cmd.starts_with("if")
-                                        && inner_cmd != "iff"
-                                        && inner_cmd != "ifthenelse"
-                                        && next_non_ws != Some(b'{'));
-                                if is_nested_if {
-                                    depth += 1;
-                                }
-                                scan = inner_after;
-                                continue;
-                            }
-                        }
-                        scan += 1;
-                    }
                     out.push(' ');
-                    i = end_idx;
+                    i = skip_tex_iffalse_block(s, after_cmd);
                     continue;
                 }
             }

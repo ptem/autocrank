@@ -16,7 +16,7 @@ use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{ThreadData, Workspace, normalize_repo_rel_path, safe_join};
 use anyhow::{Result, anyhow, bail};
-use std::{collections::BTreeMap, collections::BTreeSet, fs};
+use std::{collections::BTreeMap, collections::BTreeSet, fs, path::Path};
 
 /// Build a neutral, verdict-free `CHECK_MODIFIED` section for blind referees decoupled from
 /// `referee_current`: compares current bound check hashes against the latest non-precheck
@@ -630,6 +630,372 @@ fn render_target_card_body(
     }
 }
 
+fn render_upstream_deps_section(
+    ctx: &PromptCtx<'_>,
+    cid: &str,
+    claim: &ClaimDoc,
+    emitted_convs: &mut BTreeSet<(Option<String>, String)>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    if claim.frontmatter.deps.is_empty() {
+        return;
+    }
+    let thread_slug = ctx.thread.slug.as_str();
+    let mut project_deps = Vec::new();
+    for raw_dep in &claim.frontmatter.deps {
+        let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
+        let disp = CardKey::new(dt, dc_id).display_for(thread_slug);
+        if let (Some(dc), Some(dst)) = (ctx.ws.card(dt, dc_id), ctx.ws_eval.card(dt, dc_id)) {
+            if ctx.role == PromptRole::Referee {
+                project_deps.push(format!(
+                    "`{disp}` ({} | hash `{}`): {}",
+                    dc.frontmatter.kind.label(),
+                    dst.short_hash,
+                    dc.statement_section.trim()
+                ));
+            } else {
+                project_deps.push(format!(
+                    "`{disp}` ({} | {} | hash `{}`): {}",
+                    dc.frontmatter.kind.label(),
+                    dst.label,
+                    dst.short_hash,
+                    dc.statement_section.trim()
+                ));
+            }
+        } else {
+            project_deps.push(format!("`{disp}` [MISSING]"));
+        }
+    }
+    if !project_deps.is_empty() {
+        out.push_str("### Upstream dependencies\n");
+        for l in &project_deps {
+            push_anchored_bullet(
+                out,
+                ctx.use_anchors.then_some(&mut *corpus),
+                "DEP",
+                l,
+                "- ",
+                "  ",
+            );
+        }
+        out.push('\n');
+    }
+
+    let def_closure =
+        collect_transitive_defs_workspace(ctx.ws, thread_slug, cid, &claim.frontmatter.deps);
+    let inherited_defs = format_inherited_def_lines(
+        ctx.ws_eval,
+        thread_slug,
+        &def_closure,
+        ctx.role == PromptRole::Referee,
+    );
+    if !inherited_defs.is_empty() {
+        out.push_str("### Inherited upstream definitions (via deps)\n");
+        for l in &inherited_defs {
+            push_anchored_bullet(
+                out,
+                ctx.use_anchors.then_some(&mut *corpus),
+                "DEP",
+                l,
+                "- ",
+                "  ",
+            );
+        }
+        out.push('\n');
+    }
+
+    let conv_lines = collect_upstream_convention_lines(
+        ctx.ws,
+        thread_slug,
+        &claim.frontmatter.deps,
+        &def_closure,
+        emitted_convs,
+    );
+    if !conv_lines.is_empty() {
+        out.push_str("### Upstream conventions\n");
+        for l in &conv_lines {
+            push_anchored_bullet(
+                out,
+                ctx.use_anchors.then_some(&mut *corpus),
+                "CONV",
+                l,
+                "- ",
+                "  ",
+            );
+        }
+        out.push('\n');
+    }
+}
+
+fn render_used_by_section(ctx: &PromptCtx<'_>, cid: &str, out: &mut String) {
+    if ctx.role != PromptRole::Context {
+        return;
+    }
+    let thread_slug = ctx.thread.slug.as_str();
+    let mut used_by = Vec::new();
+    for (ot_slug, ot_data) in &ctx.ws.threads {
+        for (oc_id, oc_doc) in &ot_data.claims {
+            if ot_slug == thread_slug && oc_id == cid {
+                continue;
+            }
+            if oc_doc
+                .frontmatter
+                .deps
+                .iter()
+                .any(|raw| parse_card_ref(ot_slug, raw) == (thread_slug, cid))
+            {
+                let disp = CardKey::new(ot_slug, oc_id).display_for(thread_slug);
+                used_by.push(format!("`{disp}`"));
+            }
+        }
+    }
+    if !used_by.is_empty() {
+        out.push_str(&format!("**Used by:** {}\n\n", used_by.join(", ")));
+    }
+}
+
+fn render_audited_excerpt_provenance(ctx: &PromptCtx<'_>, claim: &ClaimDoc, out: &mut String) {
+    if matches!(ctx.role, PromptRole::Referee | PromptRole::Fidelity) {
+        return;
+    }
+    let Some(ref ae) = claim.frontmatter.audited_excerpt else {
+        return;
+    };
+    let (ae_sid, Some(ae_ex)) = parse_source_ref(ae) else {
+        return;
+    };
+    let Some(ex_doc) = ctx
+        .ws
+        .library
+        .excerpts
+        .get(ae_sid)
+        .and_then(|m| m.get(ae_ex))
+    else {
+        return;
+    };
+    let cit = ctx
+        .ws
+        .library
+        .index
+        .sources
+        .get(ae_sid)
+        .map_or(ae_sid, |s| s.citation.as_str());
+    let susp = crate::library::excerpt_prompt_flag_suffix(&ex_doc.frontmatter);
+    out.push_str(&format!(
+        "### Audited excerpt provenance\n- `{ae}` ({}, {}{susp}): {cit}\n",
+        ex_doc.frontmatter.title,
+        ctx.ws
+            .library
+            .effective_excerpt_status(ae_sid, ae_ex)
+            .prompt_tag(),
+    ));
+    if !ex_doc.notes_section.trim().is_empty() {
+        out.push_str("\n#### Excerpt notes (unhashed; hidden from blind referees)\n");
+        out.push_str(ex_doc.notes_section.trim());
+        out.push('\n');
+    }
+    out.push('\n');
+}
+
+fn render_excerpt_closure(
+    ctx: &PromptCtx<'_>,
+    sid: &str,
+    ex_slug: &str,
+    seen_excerpts: &mut BTreeSet<(String, String)>,
+    excerpt_shared_convs: &mut BTreeSet<String>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    if ctx
+        .ws
+        .library
+        .excerpts
+        .get(sid)
+        .and_then(|m| m.get(ex_slug))
+        .is_none()
+    {
+        return;
+    }
+    let mut queue = std::collections::VecDeque::new();
+    if seen_excerpts.insert((sid.to_string(), ex_slug.to_string())) {
+        queue.push_back((sid.to_string(), ex_slug.to_string(), false));
+    }
+    while let Some((cur_sid, cur_slug, is_ctx)) = queue.pop_front() {
+        let Some(cur_ex) = ctx
+            .ws
+            .library
+            .excerpts
+            .get(&cur_sid)
+            .and_then(|m| m.get(&cur_slug))
+        else {
+            let missing = format!("Context excerpt `{cur_sid}#{cur_slug}` [MISSING]");
+            push_anchored_bullet(
+                out,
+                ctx.use_anchors.then_some(&mut *corpus),
+                "EX",
+                &missing,
+                "  > ",
+                "  > ",
+            );
+            continue;
+        };
+        for ck in &cur_ex.frontmatter.conventions {
+            excerpt_shared_convs.insert(ck.clone());
+        }
+        let status_tag = ctx
+            .ws
+            .library
+            .effective_excerpt_status(&cur_sid, &cur_slug)
+            .prompt_tag();
+        let suspect_tag = if cur_ex.frontmatter.suspect {
+            " [SUSPECT — DO NOT TRUST]"
+        } else if cur_ex.frontmatter.has_erratum() {
+            " [CONFIRMED ERRATUM — DO NOT RELY ON PUBLISHED STATEMENT]"
+        } else {
+            ""
+        };
+        let role_tag = if is_ctx { "Context excerpt" } else { "Excerpt" };
+        let excerpt_text = if ctx.role == PromptRole::Referee {
+            cur_ex.verbatim_body.trim()
+        } else {
+            cur_ex.body.trim()
+        };
+        let loc_part = cur_ex
+            .frontmatter
+            .display_locator()
+            .map(|l| format!(", {l}"))
+            .unwrap_or_default();
+        let ex_hdr = format!(
+            "{role_tag} `{cur_sid}#{cur_slug}` ({}{loc_part}, status={status_tag}{suspect_tag}):",
+            cur_ex.frontmatter.title
+        );
+        if ctx.use_anchors {
+            out.push_str(&format!("  > {}\n", corpus.push_line("EX", &ex_hdr)));
+            for line in excerpt_text.lines() {
+                out.push_str(&format!("  > {}\n", corpus.push_line("EX", line)));
+            }
+        } else {
+            out.push_str(&format!(
+                "  > {ex_hdr}\n  > {}\n",
+                excerpt_text.replace('\n', "\n  > ")
+            ));
+        }
+        for raw_ctx in &cur_ex.frontmatter.context {
+            let (csid, cex) = resolve_excerpt_context_ref(&cur_sid, raw_ctx);
+            if seen_excerpts.insert((csid.to_string(), cex.to_string())) {
+                queue.push_back((csid.to_string(), cex.to_string(), true));
+            }
+        }
+    }
+}
+
+fn render_excerpt_shared_convs(
+    ctx: &PromptCtx<'_>,
+    excerpt_shared_convs: &BTreeSet<String>,
+    emitted_convs: &BTreeSet<(Option<String>, String)>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    if excerpt_shared_convs.is_empty() {
+        return;
+    }
+    let mut conv_lines = Vec::new();
+    for ck in excerpt_shared_convs {
+        if emitted_convs.contains(&(None, ck.clone())) {
+            continue;
+        }
+        if let Some(cv) = ctx.ws.conventions.symbols.get(ck) {
+            let src = cv
+                .source_notation
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" [source notation: {}]", s.trim()))
+                .unwrap_or_default();
+            conv_lines.push(format!("`{ck}` ({}): {}{src}", cv.symbol, cv.definition));
+        } else {
+            conv_lines.push(format!("`{ck}` [MISSING SHARED CONVENTION]"));
+        }
+    }
+    if conv_lines.is_empty() {
+        return;
+    }
+    out.push_str("### Shared conventions referenced by cited excerpts\n");
+    for l in &conv_lines {
+        push_anchored_bullet(
+            out,
+            ctx.use_anchors.then_some(&mut *corpus),
+            "CONV",
+            l,
+            "- ",
+            "  ",
+        );
+    }
+    out.push('\n');
+}
+
+fn render_cited_sources_and_excerpts(
+    ctx: &PromptCtx<'_>,
+    claim: &ClaimDoc,
+    emitted_convs: &BTreeSet<(Option<String>, String)>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    if claim.frontmatter.sources.is_empty() {
+        return;
+    }
+    let thread_slug = ctx.thread.slug.as_str();
+    out.push_str("### Cited sources & excerpts\n");
+    let mut excerpt_shared_convs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(ref ae) = claim.frontmatter.audited_excerpt {
+        let (ae_sid, ae_ex) = parse_source_ref(ae);
+        if let Some(ae_slug) = ae_ex {
+            seen_excerpts.insert((ae_sid.to_string(), ae_slug.to_string()));
+        }
+    }
+    for raw_ref in &claim.frontmatter.sources {
+        let (sid, ex_opt) = parse_source_ref(raw_ref);
+        if let Some(resolved) = ctx.ws.resolve_source(thread_slug, sid) {
+            let meta = if ctx.role == PromptRole::Referee || resolved.ref_note().trim().is_empty() {
+                format!(
+                    "`{raw_ref}` [{}]: {}",
+                    resolved.provenance().label(),
+                    resolved.citation()
+                )
+            } else {
+                format!(
+                    "`{raw_ref}` [{}]: {} ({})",
+                    resolved.provenance().label(),
+                    resolved.citation(),
+                    resolved.ref_note()
+                )
+            };
+            push_anchored_bullet(
+                out,
+                ctx.use_anchors.then_some(&mut *corpus),
+                "EX",
+                &meta,
+                "- ",
+                "  ",
+            );
+        }
+        if let Some(ex_slug) = ex_opt {
+            render_excerpt_closure(
+                ctx,
+                sid,
+                ex_slug,
+                &mut seen_excerpts,
+                &mut excerpt_shared_convs,
+                out,
+                corpus,
+            );
+        }
+    }
+    out.push('\n');
+    render_excerpt_shared_convs(ctx, &excerpt_shared_convs, emitted_convs, out, corpus);
+}
+
 fn render_target_deps_and_sources(
     ctx: &PromptCtx<'_>,
     cid: &str,
@@ -638,551 +1004,270 @@ fn render_target_deps_and_sources(
     out: &mut String,
     corpus: &mut AuditCorpus,
 ) {
-    let thread_slug = ctx.thread.slug.as_str();
-    if !claim.frontmatter.deps.is_empty() {
-        let mut project_deps = Vec::new();
-        for raw_dep in &claim.frontmatter.deps {
-            let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
-            let disp = CardKey::new(dt, dc_id).display_for(thread_slug);
-            if let (Some(dc), Some(dst)) = (ctx.ws.card(dt, dc_id), ctx.ws_eval.card(dt, dc_id)) {
-                if ctx.role == PromptRole::Referee {
-                    project_deps.push(format!(
-                        "`{disp}` ({} | hash `{}`): {}",
-                        dc.frontmatter.kind.label(),
-                        dst.short_hash,
-                        dc.statement_section.trim()
-                    ));
-                } else {
-                    project_deps.push(format!(
-                        "`{disp}` ({} | {} | hash `{}`): {}",
-                        dc.frontmatter.kind.label(),
-                        dst.label,
-                        dst.short_hash,
-                        dc.statement_section.trim()
-                    ));
-                }
-            } else {
-                project_deps.push(format!("`{disp}` [MISSING]"));
-            }
-        }
-        if !project_deps.is_empty() {
-            out.push_str("### Upstream dependencies\n");
-            for l in &project_deps {
-                push_anchored_bullet(
-                    out,
-                    ctx.use_anchors.then_some(&mut *corpus),
-                    "DEP",
-                    l,
-                    "- ",
-                    "  ",
-                );
-            }
-            out.push('\n');
-        }
-
-        let def_closure =
-            collect_transitive_defs_workspace(ctx.ws, thread_slug, cid, &claim.frontmatter.deps);
-        let inherited_defs = format_inherited_def_lines(
-            ctx.ws_eval,
-            thread_slug,
-            &def_closure,
-            ctx.role == PromptRole::Referee,
-        );
-        if !inherited_defs.is_empty() {
-            out.push_str("### Inherited upstream definitions (via deps)\n");
-            for l in &inherited_defs {
-                push_anchored_bullet(
-                    out,
-                    ctx.use_anchors.then_some(&mut *corpus),
-                    "DEP",
-                    l,
-                    "- ",
-                    "  ",
-                );
-            }
-            out.push('\n');
-        }
-
-        let conv_lines = collect_upstream_convention_lines(
-            ctx.ws,
-            thread_slug,
-            &claim.frontmatter.deps,
-            &def_closure,
-            emitted_convs,
-        );
-        if !conv_lines.is_empty() {
-            out.push_str("### Upstream conventions\n");
-            for l in &conv_lines {
-                push_anchored_bullet(
-                    out,
-                    ctx.use_anchors.then_some(&mut *corpus),
-                    "CONV",
-                    l,
-                    "- ",
-                    "  ",
-                );
-            }
-            out.push('\n');
-        }
-    }
-
-    if ctx.role == PromptRole::Context {
-        let mut used_by = Vec::new();
-        for (ot_slug, ot_data) in &ctx.ws.threads {
-            for (oc_id, oc_doc) in &ot_data.claims {
-                if ot_slug == thread_slug && oc_id == cid {
-                    continue;
-                }
-                if oc_doc
-                    .frontmatter
-                    .deps
-                    .iter()
-                    .any(|raw| parse_card_ref(ot_slug, raw) == (thread_slug, cid))
-                {
-                    let disp = CardKey::new(ot_slug, oc_id).display_for(thread_slug);
-                    used_by.push(format!("`{disp}`"));
-                }
-            }
-        }
-        if !used_by.is_empty() {
-            out.push_str(&format!("**Used by:** {}\n\n", used_by.join(", ")));
-        }
-    }
-
-    if ctx.role != PromptRole::Referee
-        && ctx.role != PromptRole::Fidelity
-        && let Some(ref ae) = claim.frontmatter.audited_excerpt
-    {
-        let (ae_sid, ae_ex_opt) = parse_source_ref(ae);
-        if let Some(ae_ex) = ae_ex_opt
-            && let Some(ex_doc) = ctx
-                .ws
-                .library
-                .excerpts
-                .get(ae_sid)
-                .and_then(|m| m.get(ae_ex))
-        {
-            let cit = ctx
-                .ws
-                .library
-                .index
-                .sources
-                .get(ae_sid)
-                .map_or(ae_sid, |s| s.citation.as_str());
-            let susp = crate::library::excerpt_prompt_flag_suffix(&ex_doc.frontmatter);
-            out.push_str(&format!(
-                "### Audited excerpt provenance\n- `{ae}` ({}, {}{susp}): {cit}\n",
-                ex_doc.frontmatter.title,
-                ctx.ws
-                    .library
-                    .effective_excerpt_status(ae_sid, ae_ex)
-                    .prompt_tag(),
-            ));
-            if !ex_doc.notes_section.trim().is_empty() {
-                out.push_str("\n#### Excerpt notes (unhashed; hidden from blind referees)\n");
-                out.push_str(ex_doc.notes_section.trim());
-                out.push('\n');
-            }
-            out.push('\n');
-        }
-    }
-
-    if !claim.frontmatter.sources.is_empty() {
-        out.push_str("### Cited sources & excerpts\n");
-        let mut excerpt_shared_convs: BTreeSet<String> = BTreeSet::new();
-        let mut seen_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
-        if let Some(ref ae) = claim.frontmatter.audited_excerpt {
-            let (ae_sid, ae_ex) = parse_source_ref(ae);
-            if let Some(ae_slug) = ae_ex {
-                seen_excerpts.insert((ae_sid.to_string(), ae_slug.to_string()));
-            }
-        }
-        for raw_ref in &claim.frontmatter.sources {
-            let (sid, ex_opt) = parse_source_ref(raw_ref);
-            if let Some(resolved) = ctx.ws.resolve_source(thread_slug, sid) {
-                let meta =
-                    if ctx.role == PromptRole::Referee || resolved.ref_note().trim().is_empty() {
-                        format!(
-                            "`{raw_ref}` [{}]: {}",
-                            resolved.provenance().label(),
-                            resolved.citation()
-                        )
-                    } else {
-                        format!(
-                            "`{raw_ref}` [{}]: {} ({})",
-                            resolved.provenance().label(),
-                            resolved.citation(),
-                            resolved.ref_note()
-                        )
-                    };
-                push_anchored_bullet(
-                    out,
-                    ctx.use_anchors.then_some(&mut *corpus),
-                    "EX",
-                    &meta,
-                    "- ",
-                    "  ",
-                );
-            }
-            if let Some(ex_slug) = ex_opt
-                && let Some(ex) = ctx
-                    .ws
-                    .library
-                    .excerpts
-                    .get(sid)
-                    .and_then(|m| m.get(ex_slug))
-            {
-                let mut queue = std::collections::VecDeque::new();
-                if seen_excerpts.insert((sid.to_string(), ex_slug.to_string())) {
-                    queue.push_back((sid.to_string(), ex_slug.to_string(), false));
-                }
-                while let Some((cur_sid, cur_slug, is_ctx)) = queue.pop_front() {
-                    let Some(cur_ex) = ctx
-                        .ws
-                        .library
-                        .excerpts
-                        .get(&cur_sid)
-                        .and_then(|m| m.get(&cur_slug))
-                    else {
-                        let missing = format!("Context excerpt `{cur_sid}#{cur_slug}` [MISSING]");
-                        push_anchored_bullet(
-                            out,
-                            ctx.use_anchors.then_some(&mut *corpus),
-                            "EX",
-                            &missing,
-                            "  > ",
-                            "  > ",
-                        );
-                        continue;
-                    };
-                    for ck in &cur_ex.frontmatter.conventions {
-                        excerpt_shared_convs.insert(ck.clone());
-                    }
-                    let status_tag = ctx
-                        .ws
-                        .library
-                        .effective_excerpt_status(&cur_sid, &cur_slug)
-                        .prompt_tag();
-                    let suspect_tag = if cur_ex.frontmatter.suspect {
-                        " [SUSPECT — DO NOT TRUST]"
-                    } else if cur_ex.frontmatter.has_erratum() {
-                        " [CONFIRMED ERRATUM — DO NOT RELY ON PUBLISHED STATEMENT]"
-                    } else {
-                        ""
-                    };
-                    let role_tag = if is_ctx { "Context excerpt" } else { "Excerpt" };
-                    let excerpt_text = if ctx.role == PromptRole::Referee {
-                        cur_ex.verbatim_body.trim()
-                    } else {
-                        cur_ex.body.trim()
-                    };
-                    let loc_part = cur_ex
-                        .frontmatter
-                        .display_locator()
-                        .map(|l| format!(", {l}"))
-                        .unwrap_or_default();
-                    let ex_hdr = format!(
-                        "{role_tag} `{cur_sid}#{cur_slug}` ({}{loc_part}, status={status_tag}{suspect_tag}):",
-                        cur_ex.frontmatter.title
-                    );
-                    if ctx.use_anchors {
-                        out.push_str(&format!("  > {}\n", corpus.push_line("EX", &ex_hdr)));
-                        for line in excerpt_text.lines() {
-                            out.push_str(&format!("  > {}\n", corpus.push_line("EX", line)));
-                        }
-                    } else {
-                        out.push_str(&format!(
-                            "  > {ex_hdr}\n  > {}\n",
-                            excerpt_text.replace('\n', "\n  > ")
-                        ));
-                    }
-                    for raw_ctx in &cur_ex.frontmatter.context {
-                        let (csid, cex) = resolve_excerpt_context_ref(&cur_sid, raw_ctx);
-                        if seen_excerpts.insert((csid.to_string(), cex.to_string())) {
-                            queue.push_back((csid.to_string(), cex.to_string(), true));
-                        }
-                    }
-                }
-                let _ = ex;
-            }
-        }
-        out.push('\n');
-
-        if !excerpt_shared_convs.is_empty() {
-            let mut conv_lines = Vec::new();
-            for ck in &excerpt_shared_convs {
-                if emitted_convs.contains(&(None, ck.clone())) {
-                    continue;
-                }
-                if let Some(cv) = ctx.ws.conventions.symbols.get(ck) {
-                    let src = cv
-                        .source_notation
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| format!(" [source notation: {}]", s.trim()))
-                        .unwrap_or_default();
-                    conv_lines.push(format!("`{ck}` ({}): {}{src}", cv.symbol, cv.definition));
-                } else {
-                    conv_lines.push(format!("`{ck}` [MISSING SHARED CONVENTION]"));
-                }
-            }
-            if !conv_lines.is_empty() {
-                out.push_str("### Shared conventions referenced by cited excerpts\n");
-                for l in &conv_lines {
-                    push_anchored_bullet(
-                        out,
-                        ctx.use_anchors.then_some(&mut *corpus),
-                        "CONV",
-                        l,
-                        "- ",
-                        "  ",
-                    );
-                }
-                out.push('\n');
-            }
-        }
-    }
+    render_upstream_deps_section(ctx, cid, claim, emitted_convs, out, corpus);
+    render_used_by_section(ctx, cid, out);
+    render_audited_excerpt_provenance(ctx, claim, out);
+    render_cited_sources_and_excerpts(ctx, claim, emitted_convs, out, corpus);
 }
 
-fn render_target_checks_and_history(
+fn render_single_check_receipt<'a>(
     ctx: &PromptCtx<'_>,
-    cid: &str,
-    claim: &ClaimDoc,
+    spec: &CheckSpec,
+    rec_opt: Option<&'a CheckReceipt>,
     st: &DerivedClaimState,
+    shown_failing_receipts: &mut Vec<&'a CheckReceipt>,
     out: &mut String,
     corpus: &mut AuditCorpus,
 ) {
-    let ev_opt = ctx.thread.evidence.get(cid);
-    let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
-    if !claim.frontmatter.checks.is_empty() {
-        out.push_str("### Bound checks & receipts\n");
-        for spec in &claim.frontmatter.checks {
-            match ev_opt.and_then(|e| e.checks.get(&spec.id)) {
-                Some(rec) => {
-                    let current = crate::merkle::is_check_receipt_current_for_state(
-                        ctx.thread, spec, rec, st,
-                    );
-                    let fresh = if current { "current" } else { "STALE" };
-                    let status_line = format!(
-                        "`{}` (`{}`, {}, {}): passed={} (exit {})",
-                        spec.id,
-                        spec.path,
-                        spec.kind.label(),
-                        fresh,
-                        rec.passed,
-                        rec.exit_code
-                    );
-                    push_anchored_bullet(
-                        out,
-                        ctx.use_anchors.then_some(&mut *corpus),
-                        "CHK",
-                        &status_line,
-                        "- ",
-                        "  ",
-                    );
-                    if let Some(ref sig) = rec.lean_signature {
-                        let sig_line = format!("Lean signature: `{sig}`");
-                        push_anchored_bullet(
-                            out,
-                            ctx.use_anchors.then_some(&mut *corpus),
-                            "CHK",
-                            &sig_line,
-                            "  ",
-                            "  ",
-                        );
-                    }
-                    if let Some(ref ax) = rec.lean_axioms {
-                        let ax_line = format!("Lean axioms: {ax:?}");
-                        push_anchored_bullet(
-                            out,
-                            ctx.use_anchors.then_some(&mut *corpus),
-                            "CHK",
-                            &ax_line,
-                            "  ",
-                            "  ",
-                        );
-                    }
-                    let show_tails = ctx.role == PromptRole::Context
-                        || (!rec.passed
-                            && matches!(
-                                ctx.role,
-                                PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify
-                            ));
-                    if show_tails {
-                        if !rec.passed {
-                            shown_failing_receipts.push(rec);
-                        }
-                        if !rec.stderr_tail.trim().is_empty() {
-                            let fenced = fence_markdown_block("text", rec.stderr_tail.trim())
-                                .replace('\n', "\n  ");
-                            out.push_str(&format!("  stderr tail:\n  {fenced}\n"));
-                        }
-                        if !rec.passed && !rec.stdout_tail.trim().is_empty() {
-                            let fenced = fence_markdown_block("text", rec.stdout_tail.trim())
-                                .replace('\n', "\n  ");
-                            out.push_str(&format!("  stdout tail:\n  {fenced}\n"));
-                        }
-                    }
-                }
-                None => {
-                    let unrun_line = format!(
-                        "`{}` (`{}`, {}, UNRUN): no receipt recorded yet",
-                        spec.id,
-                        spec.path,
-                        spec.kind.label()
-                    );
-                    push_anchored_bullet(
-                        out,
-                        ctx.use_anchors.then_some(&mut *corpus),
-                        "CHK",
-                        &unrun_line,
-                        "- ",
-                        "  ",
-                    );
-                }
-            }
-            if matches!(
-                ctx.role,
-                PromptRole::Referee | PromptRole::Fix | PromptRole::Context
-            ) {
-                match safe_join(&ctx.thread.dir, &spec.path)
-                    .and_then(|p| Ok(fs::read_to_string(p)?))
-                {
-                    Ok(src_code) => {
-                        let lang = fence_lang_for_path(&spec.path);
-                        let rendered_src = if ctx.use_anchors {
-                            corpus.push_truncated_source("CHK", &src_code, MAX_INLINED_CHECK_BYTES)
-                        } else {
-                            format_numbered_source(&src_code)
-                        };
-                        out.push_str(&format!(
-                            "\n#### Check script source: `{}` (`{}`)\n```{lang}\n{rendered_src}```\n",
-                            spec.id, spec.path,
-                        ));
-                        if spec.kind == CheckKind::FormalProof
-                            && let Ok(check_path) = safe_join(&ctx.thread.dir, &spec.path)
-                        {
-                            let closure = crate::lean::resolve_local_lean_imports(
-                                &ctx.ws.root,
-                                &ctx.thread.dir,
-                                &check_path,
-                                spec.module.as_deref(),
-                            );
-                            let mut rem_budget = MAX_INLINED_CHECK_BYTES;
-                            for imp_path in &closure.import_paths {
-                                if rem_budget == 0 {
-                                    out.push_str("\n> [Additional local Lean imports truncated due to byte budget]\n");
-                                    break;
-                                }
-                                let imp_rel =
-                                    crate::lean::workspace_rel_path(&ctx.ws.root, imp_path)
-                                        .unwrap_or_else(|| imp_path.display().to_string());
-                                if let Ok(imp_src) = fs::read_to_string(imp_path) {
-                                    let slice_budget = rem_budget.min(MAX_INLINED_CHECK_BYTES);
-                                    let rendered_imp = if ctx.use_anchors {
-                                        corpus.push_truncated_source("CHK", &imp_src, slice_budget)
-                                    } else {
-                                        let capped = if imp_src.len() > slice_budget {
-                                            let mut cut = slice_budget;
-                                            while cut > 0 && !imp_src.is_char_boundary(cut) {
-                                                cut -= 1;
-                                            }
-                                            format!("{}\n-- [truncated]\n", &imp_src[..cut])
-                                        } else {
-                                            imp_src
-                                        };
-                                        format_numbered_source(&capped)
-                                    };
-                                    rem_budget = rem_budget.saturating_sub(rendered_imp.len());
-                                    out.push_str(&format!(
-                                        "\n#### Local Lean import: `{imp_rel}` (for `{}`)\n```lean\n{rendered_imp}```\n",
-                                        spec.id
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let missing =
-                            format!("[MISSING/UNREADABLE CHECK FILE `{}`: {e}]", spec.path);
-                        push_anchored_bullet(
-                            out,
-                            ctx.use_anchors.then_some(&mut *corpus),
-                            "CHK",
-                            &missing,
-                            "  > ",
-                            "  > ",
-                        );
-                    }
-                }
-            }
-        }
-        out.push('\n');
-    }
+    let Some(rec) = rec_opt else {
+        let unrun_line = format!(
+            "`{}` (`{}`, {}, UNRUN): no receipt recorded yet",
+            spec.id,
+            spec.path,
+            spec.kind.label()
+        );
+        push_anchored_bullet(
+            out,
+            ctx.use_anchors.then_some(&mut *corpus),
+            "CHK",
+            &unrun_line,
+            "- ",
+            "  ",
+        );
+        return;
+    };
 
+    let current = crate::merkle::is_check_receipt_current_for_state(ctx.thread, spec, rec, st);
+    let fresh = if current { "current" } else { "STALE" };
+    let status_line = format!(
+        "`{}` (`{}`, {}, {}): passed={} (exit {})",
+        spec.id,
+        spec.path,
+        spec.kind.label(),
+        fresh,
+        rec.passed,
+        rec.exit_code
+    );
+    push_anchored_bullet(
+        out,
+        ctx.use_anchors.then_some(&mut *corpus),
+        "CHK",
+        &status_line,
+        "- ",
+        "  ",
+    );
+    if let Some(ref sig) = rec.lean_signature {
+        let sig_line = format!("Lean signature: `{sig}`");
+        push_anchored_bullet(
+            out,
+            ctx.use_anchors.then_some(&mut *corpus),
+            "CHK",
+            &sig_line,
+            "  ",
+            "  ",
+        );
+    }
+    if let Some(ref ax) = rec.lean_axioms {
+        let ax_line = format!("Lean axioms: {ax:?}");
+        push_anchored_bullet(
+            out,
+            ctx.use_anchors.then_some(&mut *corpus),
+            "CHK",
+            &ax_line,
+            "  ",
+            "  ",
+        );
+    }
+    let show_tails = ctx.role == PromptRole::Context
+        || (!rec.passed
+            && matches!(
+                ctx.role,
+                PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify
+            ));
+    if !show_tails {
+        return;
+    }
+    if !rec.passed {
+        shown_failing_receipts.push(rec);
+    }
+    if !rec.stderr_tail.trim().is_empty() {
+        let fenced = fence_markdown_block("text", rec.stderr_tail.trim()).replace('\n', "\n  ");
+        out.push_str(&format!("  stderr tail:\n  {fenced}\n"));
+    }
+    if !rec.passed && !rec.stdout_tail.trim().is_empty() {
+        let fenced = fence_markdown_block("text", rec.stdout_tail.trim()).replace('\n', "\n  ");
+        out.push_str(&format!("  stdout tail:\n  {fenced}\n"));
+    }
+}
+
+fn render_local_lean_imports(
+    ctx: &PromptCtx<'_>,
+    spec: &CheckSpec,
+    check_path: &Path,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    let closure = crate::lean::resolve_local_lean_imports(
+        &ctx.ws.root,
+        &ctx.thread.dir,
+        check_path,
+        spec.module.as_deref(),
+    );
+    let mut rem_budget = MAX_INLINED_CHECK_BYTES;
+    for imp_path in &closure.import_paths {
+        if rem_budget == 0 {
+            out.push_str("\n> [Additional local Lean imports truncated due to byte budget]\n");
+            break;
+        }
+        let Ok(imp_src) = fs::read_to_string(imp_path) else {
+            continue;
+        };
+        let imp_rel = crate::lean::workspace_rel_path(&ctx.ws.root, imp_path)
+            .unwrap_or_else(|| imp_path.display().to_string());
+        let slice_budget = rem_budget.min(MAX_INLINED_CHECK_BYTES);
+        let rendered_imp = if ctx.use_anchors {
+            corpus.push_truncated_source("CHK", &imp_src, slice_budget)
+        } else {
+            let capped = if imp_src.len() > slice_budget {
+                let mut cut = slice_budget;
+                while cut > 0 && !imp_src.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}\n-- [truncated]\n", &imp_src[..cut])
+            } else {
+                imp_src
+            };
+            format_numbered_source(&capped)
+        };
+        rem_budget = rem_budget.saturating_sub(rendered_imp.len());
+        out.push_str(&format!(
+            "\n#### Local Lean import: `{imp_rel}` (for `{}`)\n```lean\n{rendered_imp}```\n",
+            spec.id
+        ));
+    }
+}
+
+fn render_inlined_check_source(
+    ctx: &PromptCtx<'_>,
+    spec: &CheckSpec,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    if !matches!(
+        ctx.role,
+        PromptRole::Referee | PromptRole::Fix | PromptRole::Context
+    ) {
+        return;
+    }
+    let src_code =
+        match safe_join(&ctx.thread.dir, &spec.path).and_then(|p| Ok(fs::read_to_string(p)?)) {
+            Ok(src_code) => src_code,
+            Err(e) => {
+                let missing = format!("[MISSING/UNREADABLE CHECK FILE `{}`: {e}]", spec.path);
+                push_anchored_bullet(
+                    out,
+                    ctx.use_anchors.then_some(&mut *corpus),
+                    "CHK",
+                    &missing,
+                    "  > ",
+                    "  > ",
+                );
+                return;
+            }
+        };
+    let lang = fence_lang_for_path(&spec.path);
+    let rendered_src = if ctx.use_anchors {
+        corpus.push_truncated_source("CHK", &src_code, MAX_INLINED_CHECK_BYTES)
+    } else {
+        format_numbered_source(&src_code)
+    };
+    out.push_str(&format!(
+        "\n#### Check script source: `{}` (`{}`)\n```{lang}\n{rendered_src}```\n",
+        spec.id, spec.path,
+    ));
+    if spec.kind == CheckKind::FormalProof
+        && let Ok(check_path) = safe_join(&ctx.thread.dir, &spec.path)
+    {
+        render_local_lean_imports(ctx, spec, &check_path, out, corpus);
+    }
+}
+
+fn render_prior_check_failure_history(
+    ctx: &PromptCtx<'_>,
+    ev: &EvidenceFile,
+    st: &DerivedClaimState,
+    shown_failing_receipts: &[&CheckReceipt],
+    out: &mut String,
+) {
     // Inject preserved prior check failure history (counterexamples & errors) into dev/context
     // roles ONLY (strictly omitted from blind Referee, Fidelity, and Scout prompts).
-    if let Some(ev) = ev_opt
-        && matches!(
-            ctx.role,
-            PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify | PromptRole::Context
-        )
-    {
-        let prior_failures: Vec<&CheckFailureEntry> = ev
-            .check_failure_history
-            .iter()
-            .rev()
-            .filter(|entry| {
-                !shown_failing_receipts
-                    .iter()
-                    .any(|r| entry.matches_receipt(r))
-            })
-            .collect();
-        if !prior_failures.is_empty() {
-            out.push_str(&format!(
-                "### Prior check failure history ({} recorded)\n",
-                prior_failures.len()
-            ));
-            for entry in prior_failures.iter().take(5) {
-                let stmt_lbl = match entry.statement_hash.as_deref() {
-                    Some(s) if s == st.statement_hash => "current stmt".to_string(),
-                    Some(s) => format!("prior stmt {}", &s[..7.min(s.len())]),
-                    None => "stmt unknown".to_string(),
-                };
-                let git_lbl = entry
-                    .git_sha
-                    .as_deref()
-                    .map(|g| format!(", git {}", &g[..7.min(g.len())]))
-                    .unwrap_or_default();
-                out.push_str(&format!(
-                    "- `{}` ({}, exit {}, {}, {}{})\n",
-                    entry.check_id,
-                    entry.kind.label(),
-                    entry.exit_code,
-                    entry.ran_at.format("%Y-%m-%d %H:%M UTC"),
-                    stmt_lbl,
-                    git_lbl
-                ));
-                if let Some(ref ax) = entry.lean_axioms {
-                    out.push_str(&format!("  Lean axioms: {ax:?}\n"));
-                }
-                if let Some(combined) =
-                    format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail)
-                {
-                    let fenced = fence_markdown_block("text", &combined).replace('\n', "\n  ");
-                    out.push_str(&format!("  {fenced}\n"));
-                }
-            }
-            if prior_failures.len() > 5 {
-                out.push_str(&format!(
-                    "- ... and {} earlier failure(s) preserved in `.evidence/`\n",
-                    prior_failures.len() - 5
-                ));
-            }
-            out.push('\n');
+    if !matches!(
+        ctx.role,
+        PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify | PromptRole::Context
+    ) {
+        return;
+    }
+    let prior_failures: Vec<&CheckFailureEntry> = ev
+        .check_failure_history
+        .iter()
+        .rev()
+        .filter(|entry| {
+            !shown_failing_receipts
+                .iter()
+                .any(|r| entry.matches_receipt(r))
+        })
+        .collect();
+    if prior_failures.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "### Prior check failure history ({} recorded)\n",
+        prior_failures.len()
+    ));
+    for entry in prior_failures.iter().take(5) {
+        let stmt_lbl = match entry.statement_hash.as_deref() {
+            Some(s) if s == st.statement_hash => "current stmt".to_string(),
+            Some(s) => format!("prior stmt {}", &s[..7.min(s.len())]),
+            None => "stmt unknown".to_string(),
+        };
+        let git_lbl = entry
+            .git_sha
+            .as_deref()
+            .map(|g| format!(", git {}", &g[..7.min(g.len())]))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- `{}` ({}, exit {}, {}, {}{})\n",
+            entry.check_id,
+            entry.kind.label(),
+            entry.exit_code,
+            entry.ran_at.format("%Y-%m-%d %H:%M UTC"),
+            stmt_lbl,
+            git_lbl
+        ));
+        if let Some(ref ax) = entry.lean_axioms {
+            out.push_str(&format!("  Lean axioms: {ax:?}\n"));
+        }
+        if let Some(combined) = format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail) {
+            let fenced = fence_markdown_block("text", &combined).replace('\n', "\n  ");
+            out.push_str(&format!("  {fenced}\n"));
         }
     }
+    if prior_failures.len() > 5 {
+        out.push_str(&format!(
+            "- ... and {} earlier failure(s) preserved in `.evidence/`\n",
+            prior_failures.len() - 5
+        ));
+    }
+    out.push('\n');
+}
 
+fn render_prior_referee_reports_and_prechecks(
+    ctx: &PromptCtx<'_>,
+    cid: &str,
+    ev_opt: Option<&EvidenceFile>,
+    st: &DerivedClaimState,
+    out: &mut String,
+) {
     // Inject prior referee bug report(s) into Fix/Develop/Falsify/Context prompts so revisions address all findings.
     if let Some(ev) = ev_opt
         && matches!(
@@ -1240,6 +1325,40 @@ fn render_target_checks_and_history(
             out.push('\n');
         }
     }
+}
+
+fn render_target_checks_and_history(
+    ctx: &PromptCtx<'_>,
+    cid: &str,
+    claim: &ClaimDoc,
+    st: &DerivedClaimState,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    let ev_opt = ctx.thread.evidence.get(cid);
+    let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
+    if !claim.frontmatter.checks.is_empty() {
+        out.push_str("### Bound checks & receipts\n");
+        for spec in &claim.frontmatter.checks {
+            let rec_opt = ev_opt.and_then(|e| e.checks.get(&spec.id));
+            render_single_check_receipt(
+                ctx,
+                spec,
+                rec_opt,
+                st,
+                &mut shown_failing_receipts,
+                out,
+                corpus,
+            );
+            render_inlined_check_source(ctx, spec, out, corpus);
+        }
+        out.push('\n');
+    }
+
+    if let Some(ev) = ev_opt {
+        render_prior_check_failure_history(ctx, ev, st, &shown_failing_receipts, out);
+    }
+    render_prior_referee_reports_and_prechecks(ctx, cid, ev_opt, st, out);
 }
 
 fn render_role_instructions(ctx: &PromptCtx<'_>, claim_id: Option<&str>, out: &mut String) {

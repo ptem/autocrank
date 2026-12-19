@@ -954,6 +954,122 @@ pub fn build_excerpt_context_prompt(
     Some(out)
 }
 
+fn skip_markdown_backtick_span(bytes: &[u8], start: usize) -> usize {
+    let run = bytes[start..].iter().take_while(|&&c| c == b'`').count();
+    let mut k = start + run;
+    while k < bytes.len() {
+        if bytes[k] == b'`' {
+            let crun = bytes[k..].iter().take_while(|&&c| c == b'`').count();
+            if crun == run {
+                return k + crun;
+            }
+            k += crun;
+        } else {
+            k += 1;
+        }
+    }
+    start + run
+}
+
+fn advance_markdown_math_delim(bytes: &[u8], pos: usize, math_delim: &mut usize) -> usize {
+    let is_double = pos + 1 < bytes.len() && bytes[pos + 1] == b'$';
+    if *math_delim == 0 {
+        *math_delim = if is_double { 2 } else { 1 };
+        return pos + *math_delim;
+    }
+    if *math_delim == 2 && is_double {
+        *math_delim = 0;
+        return pos + 2;
+    }
+    if *math_delim == 1 && !is_double {
+        *math_delim = 0;
+        return pos + 1;
+    }
+    pos + 1
+}
+
+fn find_inline_question_close(raw_line: &str, start: usize) -> Option<usize> {
+    let bytes = raw_line.as_bytes();
+    let len = bytes.len();
+    let mut k = start;
+    let mut bracket_depth = 1usize;
+    let mut inner_math = 0usize;
+    while k < len {
+        let kb = bytes[k];
+        if kb == b'\\' {
+            let next_len = raw_line[k + 1..].chars().next().map_or(0, char::len_utf8);
+            k += 1 + next_len;
+            continue;
+        }
+        if kb == b'`' && inner_math == 0 {
+            k = skip_markdown_backtick_span(bytes, k);
+            continue;
+        }
+        if kb == b'$' {
+            k = advance_markdown_math_delim(bytes, k, &mut inner_math);
+            continue;
+        }
+        if inner_math == 0 && kb == b'[' {
+            bracket_depth += 1;
+        } else if inner_math == 0 && kb == b']' {
+            bracket_depth -= 1;
+            if bracket_depth == 0 {
+                return Some(k);
+            }
+        }
+        let ch_len = raw_line[k..].chars().next().map_or(1, char::len_utf8);
+        k += ch_len;
+    }
+    None
+}
+
+fn scan_inline_open_questions(raw_line: &str, out: &mut Vec<String>) {
+    // Scan for inline `[? ...]` outside backticks and `$...$` / `$$...$$` math spans.
+    let bytes = raw_line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut math_delim: usize = 0; // 0 = outside math, 1 = `$`, 2 = `$$`
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' {
+            let next_len = raw_line[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + next_len;
+            continue;
+        }
+        if b == b'`' && math_delim == 0 {
+            i = skip_markdown_backtick_span(bytes, i);
+            continue;
+        }
+        if b == b'$' {
+            i = advance_markdown_math_delim(bytes, i, &mut math_delim);
+            continue;
+        }
+        if math_delim == 0
+            && b == b'['
+            && i + 2 < len
+            && bytes[i + 1] == b'?'
+            && matches!(bytes[i + 2], b' ' | b']')
+        {
+            if bytes[i + 2] == b']' {
+                out.push("[?]".to_string());
+                i += 3;
+                continue;
+            }
+            if let Some(end_bracket) = find_inline_question_close(raw_line, i + 2) {
+                let end = end_bracket + 1;
+                let snippet = raw_line[i..end].trim();
+                if snippet.len() >= 3 {
+                    out.push(snippet.to_string());
+                }
+                i = end;
+                continue;
+            }
+        }
+        let ch_len = raw_line[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+}
+
 /// Extract open questions from Markdown prose: line-start `? ...` / `[?] ...` / `[? ...]`
 /// and inline `[? ...]` spans outside fenced code blocks, inline code, and `$...$`/`$$...$$` math.
 pub fn extract_open_questions_from_markdown(md: &str) -> Vec<String> {
@@ -974,141 +1090,7 @@ pub fn extract_open_questions_from_markdown(md: &str) -> Vec<String> {
             continue;
         }
 
-        // Scan for inline `[? ...]` outside backticks and `$...$` / `$$...$$` math spans.
-        let bytes = raw_line.as_bytes();
-        let len = bytes.len();
-        let mut i = 0usize;
-        let mut math_delim: usize = 0; // 0 = outside math, 1 = `$`, 2 = `$$`
-        while i < len {
-            let b = bytes[i];
-            if b == b'\\' {
-                let next_len = raw_line[i + 1..].chars().next().map_or(0, char::len_utf8);
-                i += 1 + next_len;
-                continue;
-            }
-            if b == b'`' && math_delim == 0 {
-                let run = bytes[i..].iter().take_while(|&&c| c == b'`').count();
-                let mut k = i + run;
-                let mut closed = None;
-                while k < len {
-                    if bytes[k] == b'`' {
-                        let crun = bytes[k..].iter().take_while(|&&c| c == b'`').count();
-                        if crun == run {
-                            closed = Some(k + crun);
-                            break;
-                        }
-                        k += crun;
-                    } else {
-                        k += 1;
-                    }
-                }
-                i = closed.unwrap_or(i + run);
-                continue;
-            }
-            if b == b'$' {
-                let is_double = i + 1 < len && bytes[i + 1] == b'$';
-                if math_delim == 0 {
-                    math_delim = if is_double { 2 } else { 1 };
-                    i += math_delim;
-                    continue;
-                } else if math_delim == 2 && is_double {
-                    math_delim = 0;
-                    i += 2;
-                    continue;
-                } else if math_delim == 1 && !is_double {
-                    math_delim = 0;
-                    i += 1;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if math_delim == 0
-                && b == b'['
-                && i + 2 < len
-                && bytes[i + 1] == b'?'
-                && matches!(bytes[i + 2], b' ' | b']')
-            {
-                if bytes[i + 2] == b']' {
-                    out.push("[?]".to_string());
-                    i += 3;
-                    continue;
-                }
-                let mut k = i + 2;
-                let mut bracket_depth = 1usize;
-                let mut inner_math = 0usize;
-                let mut close_idx = None;
-                while k < len {
-                    let kb = bytes[k];
-                    if kb == b'\\' {
-                        let next_len = raw_line[k + 1..].chars().next().map_or(0, char::len_utf8);
-                        k += 1 + next_len;
-                        continue;
-                    }
-                    if kb == b'`' && inner_math == 0 {
-                        let run = bytes[k..].iter().take_while(|&&c| c == b'`').count();
-                        let mut ck = k + run;
-                        let mut cclosed = None;
-                        while ck < len {
-                            if bytes[ck] == b'`' {
-                                let crun = bytes[ck..].iter().take_while(|&&c| c == b'`').count();
-                                if crun == run {
-                                    cclosed = Some(ck + crun);
-                                    break;
-                                }
-                                ck += crun;
-                            } else {
-                                ck += 1;
-                            }
-                        }
-                        k = cclosed.unwrap_or(k + run);
-                        continue;
-                    }
-                    if kb == b'$' {
-                        let dbl = k + 1 < len && bytes[k + 1] == b'$';
-                        if inner_math == 0 {
-                            inner_math = if dbl { 2 } else { 1 };
-                            k += inner_math;
-                            continue;
-                        } else if inner_math == 2 && dbl {
-                            inner_math = 0;
-                            k += 2;
-                            continue;
-                        } else if inner_math == 1 && !dbl {
-                            inner_math = 0;
-                            k += 1;
-                            continue;
-                        }
-                        k += 1;
-                        continue;
-                    }
-                    if inner_math == 0 {
-                        if kb == b'[' {
-                            bracket_depth += 1;
-                        } else if kb == b']' {
-                            bracket_depth -= 1;
-                            if bracket_depth == 0 {
-                                close_idx = Some(k);
-                                break;
-                            }
-                        }
-                    }
-                    let ch_len = raw_line[k..].chars().next().map_or(1, char::len_utf8);
-                    k += ch_len;
-                }
-                if let Some(end_bracket) = close_idx {
-                    let end = end_bracket + 1;
-                    let snippet = raw_line[i..end].trim();
-                    if snippet.len() >= 3 {
-                        out.push(snippet.to_string());
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-            let ch_len = raw_line[i..].chars().next().map_or(1, char::len_utf8);
-            i += ch_len;
-        }
+        scan_inline_open_questions(raw_line, &mut out);
     }
     out
 }

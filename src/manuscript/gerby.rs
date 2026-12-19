@@ -427,233 +427,116 @@ fn write_gerby_bundle(
     })
 }
 
-/// Export a workspace manuscript (`manuscripts/<slug>/`) to a one-way Gerby / Stacks Project
-/// LaTeX + append-only `tags/tags` directory.
-pub fn export_manuscript_to_gerby_with_backing(
-    ws: &Workspace,
-    ws_eval: &WorkspaceEvaluation,
-    slug: &str,
-    out_dir: &Path,
+struct GerbyManuscriptExporter<'a> {
+    ws: &'a Workspace,
+    ws_eval: &'a WorkspaceEvaluation,
+    link_ctx: RenderLinkContext,
     verified_only: bool,
-    include_backing: bool,
-) -> Result<GerbyExportStats> {
-    let insp = inspect_manuscript(ws, ws_eval, slug)?;
-    let mut ledger = GerbyTagLedger::load(&out_dir.join("tags").join("tags"))?;
-    let mut used_in_run: BTreeSet<String> = BTreeSet::new();
-    let mut emitted_backing: BTreeSet<String> = insp
-        .manifest
-        .placed_cards()
-        .into_iter()
-        .filter(|(_, _, mode, _)| *mode != CardRenderMode::Proof)
-        .map(|(card_ref, _, _, _)| card_ref)
-        .collect();
-    let link_ctx = RenderLinkContext::build(ws, &insp.manifest);
-    let mut source_ids: BTreeSet<String> = BTreeSet::new();
-    let mut chapters: Vec<(String, String)> = Vec::new();
-    let mut legacy_to_gerby: BTreeMap<String, String> = BTreeMap::new();
-    let mut cards_exported = 0usize;
-    let mut cards_skipped_unverified = 0usize;
+    ledger: GerbyTagLedger,
+    used_in_run: BTreeSet<String>,
+    source_ids: BTreeSet<String>,
+    legacy_to_gerby: BTreeMap<String, String>,
+    cards_exported: usize,
+    cards_skipped_unverified: usize,
+}
 
-    let mut cur_name: Option<String> = None;
-    let mut cur_body = String::new();
-    let mut chap_idx = 0usize;
-
-    let flush_chapter =
-        |name_opt: &mut Option<String>, body: &mut String, dst: &mut Vec<(String, String)>| {
-            if let Some(fname) = name_opt.take() {
-                dst.push((fname, std::mem::take(body)));
-            }
+impl GerbyManuscriptExporter<'_> {
+    fn append_card(
+        &mut self,
+        cur_body: &mut String,
+        card_ref: &str,
+        mode: CardRenderMode,
+        env: CardEnvKind,
+        existing_body: Option<&str>,
+    ) -> Result<()> {
+        let Some((th, cid)) = card_ref.split_once('/') else {
+            return Ok(());
         };
-
-    for sec in &insp.manifest.sections {
-        let lvl = sec.level.clamp(1, 3);
-        let tex_title = escape_tex_title_preserving_math(&sec.title, false);
-        if lvl == 1 || cur_name.is_none() {
-            flush_chapter(&mut cur_name, &mut cur_body, &mut chapters);
-            chap_idx += 1;
-            let ch_slug = gerby_safe_slug(&sec.id);
-            cur_name = Some(format!("{chap_idx:02}-{ch_slug}.tex"));
-            let ch_lbl = unique_label("chapter", &sec.id, &mut used_in_run);
-            ledger.mint_or_get(&ch_lbl)?;
-            cur_body.push_str(&format!(
-                "\\chapter{{{tex_title}}}\n\\label{{{ch_lbl}}}\n\n"
-            ));
-        } else if lvl == 2 {
-            let s_lbl = unique_label("section", &sec.id, &mut used_in_run);
-            ledger.mint_or_get(&s_lbl)?;
-            cur_body.push_str(&format!("\\section{{{tex_title}}}\n\\label{{{s_lbl}}}\n\n"));
-        } else {
-            let ss_lbl = unique_label("subsection", &sec.id, &mut used_in_run);
-            ledger.mint_or_get(&ss_lbl)?;
-            cur_body.push_str(&format!(
-                "\\subsection{{{tex_title}}}\n\\label{{{ss_lbl}}}\n\n"
-            ));
+        let Some(td) = self.ws.threads.get(th) else {
+            return Ok(());
+        };
+        let Some(claim) = td.claims.get(cid) else {
+            return Ok(());
+        };
+        if self.verified_only
+            && claim.frontmatter.kind == CardKind::Claim
+            && !self.ws_eval.card(th, cid).is_some_and(|e| e.is_clean_green)
+        {
+            self.cards_skipped_unverified += 1;
+            return Ok(());
         }
-
-        for item in &sec.items {
-            match item {
-                PaperItem::Prose { prose, .. } => {
-                    if let Some(pb) = insp.parsed.prose_blocks.get(prose) {
-                        let is_typst = insp.manifest.engine == ManuscriptEngine::Typst;
-                        let clean = strip_autocrank_fence_comments(&pb.text, is_typst);
-                        let trimmed = clean.trim();
-                        if !trimmed.is_empty() {
-                            if is_typst {
-                                // Convert Typst prose blocks so Gerby `.tex` chapters never get raw
-                                // `//` comments or `#` directives verbatim.
-                                for line in trimmed.lines() {
-                                    let l = line.trim_end();
-                                    let l_trim = l.trim_start();
-                                    if l_trim.starts_with("//") {
-                                        continue;
-                                    }
-                                    if let Some(h) = l_trim.strip_prefix("===") {
-                                        let t = escape_tex_title_preserving_math(h.trim(), false);
-                                        cur_body.push_str(&format!("\\subsubsection{{{t}}}\n"));
-                                    } else if let Some(h) = l_trim.strip_prefix("==") {
-                                        let t = escape_tex_title_preserving_math(h.trim(), false);
-                                        cur_body.push_str(&format!("\\subsection{{{t}}}\n"));
-                                    } else {
-                                        cur_body
-                                            .push_str(&escape_tex_title_preserving_math(l, false));
-                                        cur_body.push('\n');
-                                    }
-                                }
-                                cur_body.push('\n');
-                            } else {
-                                cur_body.push_str(trimmed);
-                                cur_body.push_str("\n\n");
-                            }
-                        }
-                    }
-                }
-                PaperItem::Card {
-                    card,
-                    mode,
-                    env,
-                    slot,
-                    backing,
-                    ..
-                } => {
-                    if include_backing {
-                        for bref in backing {
-                            if !emitted_backing.insert(bref.clone()) {
-                                continue;
-                            }
-                            let Some((bth, bcid)) = bref.split_once('/') else {
-                                continue;
-                            };
-                            let Some(btd) = ws.threads.get(bth) else {
-                                continue;
-                            };
-                            let Some(bclaim) = btd.claims.get(bcid) else {
-                                continue;
-                            };
-                            if verified_only
-                                && bclaim.frontmatter.kind == CardKind::Claim
-                                && !ws_eval.card(bth, bcid).is_some_and(|e| e.is_clean_green)
-                            {
-                                cards_skipped_unverified += 1;
-                                continue;
-                            }
-                            collect_card_sources(ws, btd, bcid, &mut source_ids);
-                            let (b_env_name, _, _) = crate::manuscript::CardEnvKind::Auto
-                                .resolve(bclaim.frontmatter.kind, &bclaim.frontmatter.title);
-                            let b_lbl = unique_label(
-                                b_env_name,
-                                &format!("{bth}-{bcid}"),
-                                &mut used_in_run,
-                            );
-                            ledger.mint_or_get(&b_lbl)?;
-                            if let Some((legacy_lbl, rendered)) =
-                                render_card_for_gerby(GerbyCardRenderOpts {
-                                    td: btd,
-                                    card_slug: bcid,
-                                    mode: CardRenderMode::Full,
-                                    env: crate::manuscript::CardEnvKind::Auto,
-                                    existing_body: None,
-                                    gerby_label: Some(&b_lbl),
-                                    link_ctx: Some(&link_ctx),
-                                })
-                            {
-                                legacy_to_gerby
-                                    .entry(legacy_lbl)
-                                    .or_insert_with(|| b_lbl.clone());
-                                legacy_to_gerby
-                                    .entry(format!("{b_env_name}:{bcid}"))
-                                    .or_insert_with(|| b_lbl.clone());
-                                cur_body.push_str(&rendered);
-                                cur_body.push_str("\n\n");
-                                cards_exported += 1;
-                            }
-                        }
-                    }
-                    let Some((th, cid)) = card.split_once('/') else {
-                        continue;
-                    };
-                    let Some(td) = ws.threads.get(th) else {
-                        continue;
-                    };
-                    let Some(claim) = td.claims.get(cid) else {
-                        continue;
-                    };
-                    if verified_only
-                        && claim.frontmatter.kind == CardKind::Claim
-                        && !ws_eval.card(th, cid).is_some_and(|e| e.is_clean_green)
-                    {
-                        cards_skipped_unverified += 1;
-                        continue;
-                    }
-                    collect_card_sources(ws, td, cid, &mut source_ids);
-                    let (env_name, _, _) =
-                        env.resolve(claim.frontmatter.kind, &claim.frontmatter.title);
-                    let g_lbl_opt = if *mode == CardRenderMode::Proof {
-                        None
-                    } else {
-                        let g_lbl =
-                            unique_label(env_name, &format!("{th}-{cid}"), &mut used_in_run);
-                        ledger.mint_or_get(&g_lbl)?;
-                        Some(g_lbl)
-                    };
-                    let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
-                    let existing = (insp.manifest.engine == ManuscriptEngine::Tex)
-                        .then(|| {
-                            insp.parsed
-                                .card_blocks
-                                .get(&slot_id)
-                                .map(|b| b.body.as_str())
-                        })
-                        .flatten();
-                    if let Some((legacy_lbl, rendered)) =
-                        render_card_for_gerby(GerbyCardRenderOpts {
-                            td,
-                            card_slug: cid,
-                            mode: *mode,
-                            env: *env,
-                            existing_body: existing,
-                            gerby_label: g_lbl_opt.as_deref(),
-                            link_ctx: Some(&link_ctx),
-                        })
-                    {
-                        if let Some(ref g_lbl) = g_lbl_opt {
-                            legacy_to_gerby
-                                .entry(legacy_lbl)
-                                .or_insert_with(|| g_lbl.clone());
-                            legacy_to_gerby
-                                .entry(format!("{env_name}:{cid}"))
-                                .or_insert_with(|| g_lbl.clone());
-                        }
-                        cur_body.push_str(&rendered);
-                        cur_body.push_str("\n\n");
-                        cards_exported += 1;
-                    }
-                }
+        collect_card_sources(self.ws, td, cid, &mut self.source_ids);
+        let (env_name, _, _) = env.resolve(claim.frontmatter.kind, &claim.frontmatter.title);
+        let g_lbl_opt = if mode == CardRenderMode::Proof {
+            None
+        } else {
+            let g_lbl = unique_label(env_name, &format!("{th}-{cid}"), &mut self.used_in_run);
+            self.ledger.mint_or_get(&g_lbl)?;
+            Some(g_lbl)
+        };
+        if let Some((legacy_lbl, rendered)) = render_card_for_gerby(GerbyCardRenderOpts {
+            td,
+            card_slug: cid,
+            mode,
+            env,
+            existing_body,
+            gerby_label: g_lbl_opt.as_deref(),
+            link_ctx: Some(&self.link_ctx),
+        }) {
+            if let Some(ref g_lbl) = g_lbl_opt {
+                self.legacy_to_gerby
+                    .entry(legacy_lbl)
+                    .or_insert_with(|| g_lbl.clone());
+                self.legacy_to_gerby
+                    .entry(format!("{env_name}:{cid}"))
+                    .or_insert_with(|| g_lbl.clone());
             }
+            cur_body.push_str(&rendered);
+            cur_body.push_str("\n\n");
+            self.cards_exported += 1;
+        }
+        Ok(())
+    }
+}
+
+fn append_gerby_prose_block(cur_body: &mut String, raw_text: &str, is_typst: bool) {
+    let clean = strip_autocrank_fence_comments(raw_text, is_typst);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !is_typst {
+        cur_body.push_str(trimmed);
+        cur_body.push_str("\n\n");
+        return;
+    }
+    // Convert Typst prose blocks so Gerby `.tex` chapters never get raw
+    // `//` comments or `#` directives verbatim.
+    for line in trimmed.lines() {
+        let l = line.trim_end();
+        let l_trim = l.trim_start();
+        if l_trim.starts_with("//") {
+            continue;
+        }
+        if let Some(h) = l_trim.strip_prefix("===") {
+            let t = escape_tex_title_preserving_math(h.trim(), false);
+            cur_body.push_str(&format!("\\subsubsection{{{t}}}\n"));
+        } else if let Some(h) = l_trim.strip_prefix("==") {
+            let t = escape_tex_title_preserving_math(h.trim(), false);
+            cur_body.push_str(&format!("\\subsection{{{t}}}\n"));
+        } else {
+            cur_body.push_str(&escape_tex_title_preserving_math(l, false));
+            cur_body.push('\n');
         }
     }
-    flush_chapter(&mut cur_name, &mut cur_body, &mut chapters);
-    rewrite_gerby_refs(&mut chapters, &legacy_to_gerby);
+    cur_body.push('\n');
+}
 
+fn collect_prose_cited_sources(
+    ws: &Workspace,
+    chapters: &[(String, String)],
+    source_ids: &mut BTreeSet<String>,
+) {
     // Also include any library source cited directly inside prose blocks via \cite{...}.
     let all_tex: String = chapters.iter().map(|(_, b)| b.as_str()).collect();
     let all_low = all_tex.to_ascii_lowercase();
@@ -668,6 +551,118 @@ pub fn export_manuscript_to_gerby_with_backing(
             source_ids.insert(sid.clone());
         }
     }
+}
+
+/// Export a workspace manuscript (`manuscripts/<slug>/`) to a one-way Gerby / Stacks Project
+/// LaTeX + append-only `tags/tags` directory.
+pub fn export_manuscript_to_gerby_with_backing(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    slug: &str,
+    out_dir: &Path,
+    verified_only: bool,
+    include_backing: bool,
+) -> Result<GerbyExportStats> {
+    let insp = inspect_manuscript(ws, ws_eval, slug)?;
+    let mut emitted_backing: BTreeSet<String> = insp
+        .manifest
+        .placed_cards()
+        .into_iter()
+        .filter(|(_, _, mode, _)| *mode != CardRenderMode::Proof)
+        .map(|(card_ref, _, _, _)| card_ref)
+        .collect();
+    let mut exp = GerbyManuscriptExporter {
+        ws,
+        ws_eval,
+        link_ctx: RenderLinkContext::build(ws, &insp.manifest),
+        verified_only,
+        ledger: GerbyTagLedger::load(&out_dir.join("tags").join("tags"))?,
+        used_in_run: BTreeSet::new(),
+        source_ids: BTreeSet::new(),
+        legacy_to_gerby: BTreeMap::new(),
+        cards_exported: 0,
+        cards_skipped_unverified: 0,
+    };
+    let mut chapters: Vec<(String, String)> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_body = String::new();
+    let mut chap_idx = 0usize;
+    let is_typst = insp.manifest.engine == ManuscriptEngine::Typst;
+
+    for sec in &insp.manifest.sections {
+        let lvl = sec.level.clamp(1, 3);
+        let tex_title = escape_tex_title_preserving_math(&sec.title, false);
+        if lvl == 1 || cur_name.is_none() {
+            if let Some(fname) = cur_name.take() {
+                chapters.push((fname, std::mem::take(&mut cur_body)));
+            }
+            chap_idx += 1;
+            let ch_slug = gerby_safe_slug(&sec.id);
+            cur_name = Some(format!("{chap_idx:02}-{ch_slug}.tex"));
+            let ch_lbl = unique_label("chapter", &sec.id, &mut exp.used_in_run);
+            exp.ledger.mint_or_get(&ch_lbl)?;
+            cur_body.push_str(&format!(
+                "\\chapter{{{tex_title}}}\n\\label{{{ch_lbl}}}\n\n"
+            ));
+        } else if lvl == 2 {
+            let s_lbl = unique_label("section", &sec.id, &mut exp.used_in_run);
+            exp.ledger.mint_or_get(&s_lbl)?;
+            cur_body.push_str(&format!("\\section{{{tex_title}}}\n\\label{{{s_lbl}}}\n\n"));
+        } else {
+            let ss_lbl = unique_label("subsection", &sec.id, &mut exp.used_in_run);
+            exp.ledger.mint_or_get(&ss_lbl)?;
+            cur_body.push_str(&format!(
+                "\\subsection{{{tex_title}}}\n\\label{{{ss_lbl}}}\n\n"
+            ));
+        }
+
+        for item in &sec.items {
+            match item {
+                PaperItem::Prose { prose, .. } => {
+                    if let Some(pb) = insp.parsed.prose_blocks.get(prose) {
+                        append_gerby_prose_block(&mut cur_body, &pb.text, is_typst);
+                    }
+                }
+                PaperItem::Card {
+                    card,
+                    mode,
+                    env,
+                    slot,
+                    backing,
+                    ..
+                } => {
+                    if include_backing {
+                        for bref in backing {
+                            if emitted_backing.insert(bref.clone()) {
+                                exp.append_card(
+                                    &mut cur_body,
+                                    bref,
+                                    CardRenderMode::Full,
+                                    CardEnvKind::Auto,
+                                    None,
+                                )?;
+                            }
+                        }
+                    }
+                    let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
+                    let existing = (insp.manifest.engine == ManuscriptEngine::Tex)
+                        .then(|| {
+                            insp.parsed
+                                .card_blocks
+                                .get(&slot_id)
+                                .map(|b| b.body.as_str())
+                        })
+                        .flatten();
+                    exp.append_card(&mut cur_body, card, *mode, *env, existing)?;
+                }
+            }
+        }
+    }
+    if let Some(fname) = cur_name.take() {
+        chapters.push((fname, std::mem::take(&mut cur_body)));
+    }
+    rewrite_gerby_refs(&mut chapters, &exp.legacy_to_gerby);
+    collect_prose_cited_sources(ws, &chapters, &mut exp.source_ids);
 
     let macros =
         super::format::collect_manuscript_macros_with_backing(ws, &insp.manifest, include_backing)
@@ -680,10 +675,10 @@ pub fn export_manuscript_to_gerby_with_backing(
             authors: &insp.manifest.authors,
             macros: &macros,
             chapters: &chapters,
-            source_ids: &source_ids,
-            ledger: &ledger,
-            cards_exported,
-            cards_skipped_unverified,
+            source_ids: &exp.source_ids,
+            ledger: &exp.ledger,
+            cards_exported: exp.cards_exported,
+            cards_skipped_unverified: exp.cards_skipped_unverified,
         },
     )
 }
