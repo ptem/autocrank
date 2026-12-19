@@ -166,6 +166,46 @@ pub(crate) fn read_ref_sha_fast(common_dir: &Path, ref_name: &str) -> Option<Str
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PorcelainEntry {
+    pub(crate) xy: [u8; 2],
+    pub(crate) path: String,
+    pub(crate) orig_path: Option<String>,
+    pub(crate) untracked: bool,
+}
+
+/// Parse `git status --porcelain=v1 -z` raw NUL-delimited output, preserving rename/copy
+/// source paths (`R`/`C` second NUL token) without mangling non-ASCII or spaces.
+pub(crate) fn parse_porcelain_z(raw: &[u8]) -> Vec<PorcelainEntry> {
+    let mut entries = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(rec) = parts.next() {
+        if rec.len() <= 3 || rec[2] != b' ' {
+            continue;
+        }
+        let xy = [rec[0], rec[1]];
+        let path = String::from_utf8_lossy(&rec[3..]).into_owned();
+        let is_rc = xy[0] == b'R' || xy[0] == b'C' || xy[1] == b'R' || xy[1] == b'C';
+        let orig_path = if is_rc {
+            parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+        } else {
+            None
+        };
+        if !path.is_empty() {
+            entries.push(PorcelainEntry {
+                xy,
+                path,
+                orig_path,
+                untracked: xy == *b"??",
+            });
+        }
+    }
+    entries
+}
+
 /// Pure-Rust zero-subprocess lookup of the current `HEAD` commit OID (returns `None` if unborn
 /// or outside a git work tree).
 pub(crate) fn read_head_oid_fast(root: &Path) -> Option<String> {

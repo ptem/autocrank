@@ -536,18 +536,17 @@ pub async fn verify_manuscript_with_options(
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("failed reading manuscript {}", abs.display()))?;
     let file_hash = sha256_bytes(raw.as_bytes());
-    let (ms_insp, ms_slot_evals) = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE {
-        rel_path
+    let (ms_insp, ms_slot_evals) = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE
+        && let Some((slug, _)) = rel_path
             .strip_prefix("manuscripts/")
-            .and_then(|rest| rest.split('/').next())
-            .and_then(|slug| {
-                let ws_eval = crate::merkle::evaluate_workspace(ws);
-                let insp = inspect_manuscript(ws, &ws_eval, slug).ok()?;
-                let receipts = load_manuscript_slot_receipts(&ws.root, slug);
-                let evals = evaluate_all_slot_audits(ws, &ws_eval, &insp, &receipts);
-                Some((insp, evals))
-            })
-            .map_or((None, None), |(i, e)| (Some(i), Some(e)))
+            .and_then(|rest| rest.split_once('/'))
+    {
+        let ws_eval = crate::merkle::evaluate_workspace(ws);
+        let insp = inspect_manuscript(ws, &ws_eval, slug)
+            .with_context(|| format!("inspect workspace manuscript `{slug}`"))?;
+        let receipts = load_manuscript_slot_receipts(&ws.root, slug);
+        let evals = evaluate_all_slot_audits(ws, &ws_eval, &insp, &receipts);
+        (Some(insp), Some(evals))
     } else {
         (None, None)
     };

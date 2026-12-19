@@ -232,47 +232,7 @@ pub struct HydrateRemoteReport {
 /// Fetch any missing remote arXiv / URL PDF blobs (or missing arXiv `tex_dir` caches) across
 /// `library/index.toml` and list remaining local-only PDFs that cannot be downloaded automatically.
 pub async fn hydrate_remote_sources(root: &Path) -> HydrateRemoteReport {
-    let lib = load_library(root);
-    let mut rep = HydrateRemoteReport::default();
-    for (slug, src) in &lib.index.sources {
-        let missing_pdf =
-            src.expects_pdf_blob() && resolve_local_pdf_blob(root, slug, src).is_err();
-        let missing_tex = src
-            .tex_dir
-            .as_ref()
-            .is_some_and(|d| !root.join("library").join(d).is_dir());
-        if !missing_pdf && !missing_tex {
-            continue;
-        }
-        if let Some(ref aid) = src.arxiv_id {
-            match hydrate_arxiv_source(root, slug, src).await {
-                Ok(()) => rep.hydrated.push((slug.clone(), format!("arXiv:{aid}"))),
-                Err(e) => {
-                    rep.warnings
-                        .push(format!("could not fetch `{slug}` (arXiv:{aid}): {e}"));
-                    rep.failed_count += 1;
-                }
-            }
-        } else if let Some(url) = src.downloadable_pdf_url() {
-            match hydrate_url_pdf(root, slug, src).await {
-                Ok(warn) => {
-                    rep.hydrated.push((slug.clone(), url.to_string()));
-                    if let Some(w) = warn {
-                        rep.warnings.push(w);
-                    }
-                }
-                Err(e) => {
-                    rep.warnings
-                        .push(format!("could not fetch `{slug}` ({url}): {e}"));
-                    rep.failed_count += 1;
-                }
-            }
-        } else if missing_pdf {
-            rep.missing_local_pdfs
-                .push((slug.clone(), src.citation.clone(), src.sha256.clone()));
-        }
-    }
-    rep
+    hydrate_remote_sources_filtered(root, &[], None, false).await
 }
 
 /// Parse a 1-indexed page selector like `"83"` or `"76-84"` into `(first, last)`.
@@ -474,11 +434,23 @@ pub async fn hydrate_remote_sources_filtered(
             }
         }
         if rescan {
-            let flags = scan_source_artifacts(root, slug, src, None).await;
-            if flags != src.scan_flags
+            let detected = scan_source_artifacts(root, slug, src, None).await;
+            // Additive-only union: never wipe committed `scan_flags` when local artifacts or
+            // `pdftohtml` are absent (clearing scan flags is human-only via `source edit --clear-flags`).
+            let mut merged = src.scan_flags.clone();
+            for flag in detected {
+                if !merged.contains(&flag) {
+                    merged.push(flag);
+                }
+            }
+            if merged != src.scan_flags
                 && let Err(e) = super::mutate_library_index(root, |idx| {
                     if let Some(saved) = idx.sources.get_mut(slug) {
-                        saved.scan_flags = flags.clone();
+                        for flag in &merged {
+                            if !saved.scan_flags.contains(flag) {
+                                saved.scan_flags.push(flag.clone());
+                            }
+                        }
                     }
                     Ok(())
                 })

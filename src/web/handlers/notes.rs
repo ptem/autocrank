@@ -209,6 +209,9 @@ pub async fn compile_pdf_handler(
     Form(form): Form<CompilePdfForm>,
 ) -> Result<Response, Response> {
     verify_mutation(&state, &headers, None).map_err(IntoResponse::into_response)?;
+    if !is_valid_slug(&thread) {
+        return Err((StatusCode::BAD_REQUEST, "invalid thread slug").into_response());
+    }
     let ws = load_ws_api(&state)?;
     match compile_pdf(&ws, &thread, &form.source).await {
         Ok((pdf, _)) => {

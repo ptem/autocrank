@@ -51,10 +51,11 @@ pub async fn library_erratum_excerpt_handler(
         return err_resp(code, msg);
     }
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "Invalid source or excerpt slug".into(),
-        );
+        return if json_mode {
+            json_error(StatusCode::BAD_REQUEST, "Invalid source or excerpt slug")
+        } else {
+            (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response()
+        };
     }
     let clear = matches!(
         form.action.trim().to_ascii_lowercase().as_str(),

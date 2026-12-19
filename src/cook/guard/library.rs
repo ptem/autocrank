@@ -10,7 +10,7 @@ pub(super) async fn verify_library_index_integrity(
     worktree: &Path,
     before_sha: &str,
 ) -> Result<()> {
-    let touched_idx = touched_paths_under(worktree, before_sha, "library/index.toml").await;
+    let touched_idx = touched_paths_under(worktree, before_sha, "library/index.toml").await?;
     if touched_idx.is_empty() {
         return Ok(());
     }

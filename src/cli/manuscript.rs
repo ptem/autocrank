@@ -185,14 +185,10 @@ fn run_manuscript_precheck_action(
     let raw = std::fs::read_to_string(&res.abs_path)?;
     let (ms_insp, ms_slot_evals) = if res.thread.is_none() {
         let ws_eval = evaluate_workspace(&ws);
-        inspect_manuscript(&ws, &ws_eval, target)
-            .ok()
-            .map(|insp| {
-                let receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
-                let evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &receipts);
-                (insp, evals)
-            })
-            .map_or((None, None), |(i, e)| (Some(i), Some(e)))
+        let insp = inspect_manuscript(&ws, &ws_eval, target)?;
+        let receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
+        let evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &receipts);
+        (Some(insp), Some(evals))
     } else {
         (None, None)
     };

@@ -138,18 +138,17 @@ pub async fn detect_out_of_scope_branch_paths(
     target_ref: &str,
     allowed_cards: &[(String, String)],
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let Ok(ns_out) = run_git_raw_stdout(
+    let ns_out = run_git_raw_stdout(
         repo_dir,
         &[
             "diff",
             "--name-status",
+            "-z",
             &format!("{base_ref}..{target_ref}"),
         ],
     )
     .await
-    else {
-        return Ok((Vec::new(), Vec::new()));
-    };
+    .context("git diff --name-status failed while checking branch scope")?;
 
     let mut allowed_threads: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut allowed_card_paths: std::collections::BTreeSet<String> =
@@ -175,22 +174,14 @@ pub async fn detect_out_of_scope_branch_paths(
     }
 
     let mut changed_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for line in ns_out.lines() {
-        let mut cols = line.split('\t');
-        let Some(_status) = cols.next() else {
-            continue;
-        };
-        let Some(p1) = cols.next() else {
-            continue;
-        };
-        let p2 = cols.next();
+    for (_status, p1, p2) in parse_diff_name_status_z(&ns_out) {
         if !p1.is_empty() {
-            changed_paths.insert(p1.to_string());
+            changed_paths.insert(p1);
         }
         if let Some(dest) = p2
             && !dest.is_empty()
         {
-            changed_paths.insert(dest.to_string());
+            changed_paths.insert(dest);
         }
     }
 
@@ -454,7 +445,7 @@ async fn scan_branch_name_status_drift(
     let mut touched_library_transcripts = false;
     let mut touched_thread_sources = false;
 
-    if let Ok(ns_out) = run_git_raw_stdout(
+    let ns_out = match run_git_raw_stdout(
         repo_dir,
         &[
             "diff",
@@ -465,6 +456,15 @@ async fn scan_branch_name_status_drift(
     )
     .await
     {
+        Ok(out) => Some(out),
+        Err(e) => {
+            reasons.push(format!(
+                "Could not inspect branch file changes via `git diff --name-status` ({e}); manual review required"
+            ));
+            None
+        }
+    };
+    if let Some(ns_out) = ns_out {
         for (status, path1, path2) in parse_diff_name_status_z(&ns_out) {
             let path1 = path1.as_str();
             let primary = path2.as_deref().unwrap_or(path1);
@@ -646,26 +646,29 @@ pub(super) async fn touched_paths_under(
     worktree: &Path,
     before_sha: &str,
     scope: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut touched = std::collections::BTreeSet::new();
     let out = Command::new("git")
         .args(["status", "--porcelain", "-uall", "-z", "--", scope])
         .current_dir(worktree)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .await;
-    if let Ok(o) = out
-        && o.status.success()
-    {
-        for e in parse_porcelain_z(&String::from_utf8_lossy(&o.stdout)) {
-            if !e.path.is_empty() {
-                touched.insert(e.path);
-            }
-            if let Some(op) = e.orig_path
-                && !op.is_empty()
-            {
-                touched.insert(op);
-            }
+        .await
+        .with_context(|| format!("git status failed while auditing `{scope}`"))?;
+    if !out.status.success() {
+        bail!(
+            "git status failed while auditing `{scope}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    for e in crate::git::parse_porcelain_z(&out.stdout) {
+        if !e.path.is_empty() {
+            touched.insert(e.path);
+        }
+        if let Some(op) = e.orig_path
+            && !op.is_empty()
+        {
+            touched.insert(op);
         }
     }
     let committed = run_git_raw_stdout(
@@ -673,11 +676,11 @@ pub(super) async fn touched_paths_under(
         &["diff", "--name-only", "-z", before_sha, "--", scope],
     )
     .await
-    .unwrap_or_default();
+    .with_context(|| format!("git diff failed while auditing `{scope}`"))?;
     for p in committed.split('\0').filter(|s| !s.is_empty()) {
         touched.insert(p.to_string());
     }
-    touched.into_iter().collect()
+    Ok(touched.into_iter().collect())
 }
 
 pub(super) async fn revert_rel_path(worktree: &Path, before_sha: &str, rel: &str) {
@@ -693,7 +696,7 @@ pub(super) async fn revert_rel_path(worktree: &Path, before_sha: &str, rel: &str
 /// Allows ONLY fresh `OpenedTexExact` excerpt receipts written by `autocrank source add-excerpt`
 /// whose corresponding excerpt verbatim body actually matches the fetched `.tex` environment.
 pub(super) async fn verify_no_evidence_tampering(worktree: &Path, before_sha: &str) -> Result<()> {
-    let touched = touched_paths_under(worktree, before_sha, ".evidence").await;
+    let touched = touched_paths_under(worktree, before_sha, ".evidence").await?;
     let mut forbidden = Vec::new();
     for rel in touched {
         let allowed_tex_receipt = if let Some(rest) = rel.strip_prefix(".evidence/_excerpts/")
@@ -753,7 +756,7 @@ pub(super) async fn verify_no_excerpt_self_verification(
     worktree: &Path,
     before_sha: &str,
 ) -> Result<()> {
-    let touched = touched_paths_under(worktree, before_sha, "library/excerpts").await;
+    let touched = touched_paths_under(worktree, before_sha, "library/excerpts").await?;
     for rel in touched {
         if !Path::new(&rel)
             .extension()
@@ -778,6 +781,12 @@ pub(super) async fn verify_no_excerpt_self_verification(
                 revert_rel_path(worktree, before_sha, &rel).await;
                 bail!(
                     "agent attempted to clear `suspect = true` on excerpt `{rel}` (human-only gate; reverted and halted)"
+                );
+            }
+            if prev.frontmatter.has_erratum() && !now_doc.frontmatter.has_erratum() {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent attempted to clear confirmed `erratum` on excerpt `{rel}` (human-only gate; reverted and halted)"
                 );
             }
             if prev.frontmatter.status == ExcerptStatus::Verified
@@ -836,8 +845,8 @@ pub(super) async fn verify_no_role_or_provenance_tampering(
     worktree: &Path,
     before_sha: &str,
 ) -> Result<()> {
-    let touched_cards = touched_paths_under(worktree, before_sha, "threads").await;
-    for rel in touched_cards {
+    let touched_threads = touched_paths_under(worktree, before_sha, "threads").await?;
+    for rel in &touched_threads {
         if !rel.contains("/cards/")
             || !Path::new(&rel)
                 .extension()
@@ -850,14 +859,14 @@ pub(super) async fn verify_no_role_or_provenance_tampering(
         else {
             continue;
         };
-        let now_raw = match tokio::fs::read_to_string(worktree.join(&rel)).await {
+        let now_raw = match tokio::fs::read_to_string(worktree.join(rel)).await {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                revert_rel_path(worktree, before_sha, &rel).await;
+                revert_rel_path(worktree, before_sha, rel).await;
                 bail!("agent attempted to delete pre-existing card `{rel}` (reverted and halted)");
             }
             Err(e) => {
-                revert_rel_path(worktree, before_sha, &rel).await;
+                revert_rel_path(worktree, before_sha, rel).await;
                 bail!("failed to read modified card `{rel}` ({e}); reverted and halted");
             }
         };
@@ -866,7 +875,7 @@ pub(super) async fn verify_no_role_or_provenance_tampering(
             crate::workspace::split_frontmatter(&now_raw),
         ) {
             if old_fm.kind != now_fm.kind {
-                revert_rel_path(worktree, before_sha, &rel).await;
+                revert_rel_path(worktree, before_sha, rel).await;
                 bail!(
                     "agent attempted to change card `{rel}` kind from `{}` to `{}` (reverted and halted)",
                     old_fm.kind.label(),
@@ -874,7 +883,7 @@ pub(super) async fn verify_no_role_or_provenance_tampering(
                 );
             }
             if old_fm.lifecycle != now_fm.lifecycle {
-                revert_rel_path(worktree, before_sha, &rel).await;
+                revert_rel_path(worktree, before_sha, rel).await;
                 bail!(
                     "agent attempted to change card `{rel}` lifecycle from `{}` to `{}` (reverted and halted)",
                     old_fm.lifecycle,
@@ -882,7 +891,7 @@ pub(super) async fn verify_no_role_or_provenance_tampering(
                 );
             }
             if old_fm.priority != now_fm.priority {
-                revert_rel_path(worktree, before_sha, &rel).await;
+                revert_rel_path(worktree, before_sha, rel).await;
                 bail!(
                     "agent attempted to change card `{rel}` priority from `{}` to `{}` (reverted and halted)",
                     old_fm.priority,
@@ -894,7 +903,6 @@ pub(super) async fn verify_no_role_or_provenance_tampering(
 
     library::verify_library_index_integrity(worktree, before_sha).await?;
 
-    let touched_threads = touched_paths_under(worktree, before_sha, "threads").await;
     for rel in touched_threads {
         if !rel.ends_with("/sources.toml") {
             continue;
@@ -1021,61 +1029,64 @@ pub fn detect_out_of_scope_files(
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PorcelainEntry {
-    pub(super) path: String,
-    pub(super) orig_path: Option<String>,
-    pub(super) untracked: bool,
-}
+use crate::git::PorcelainEntry;
 
-pub(super) fn parse_porcelain_z(raw: &str) -> Vec<PorcelainEntry> {
-    let mut entries = Vec::new();
-    let mut parts = raw.split('\0');
-    while let Some(rec) = parts.next() {
-        if rec.len() <= 3 {
-            continue;
-        }
-        let xy = &rec[..2];
-        let path = rec[3..].to_string();
-        let orig_path = if xy.contains('R') || xy.contains('C') {
-            parts
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-        } else {
-            None
-        };
-        if !path.is_empty() {
-            entries.push(PorcelainEntry {
-                path,
-                orig_path,
-                untracked: xy == "??",
-            });
-        }
-    }
-    entries
-}
-
-async fn list_porcelain_entries(worktree: &Path) -> Vec<PorcelainEntry> {
+async fn list_porcelain_entries(worktree: &Path) -> Result<Vec<PorcelainEntry>> {
     let out = Command::new("git")
         .args(["status", "--porcelain", "-uall", "-z"])
         .current_dir(worktree)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .await;
-    let raw = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => String::new(),
-    };
-    parse_porcelain_z(&raw)
+        .await
+        .context("git status failed in cook worktree")?;
+    if !out.status.success() {
+        bail!(
+            "git status failed in cook worktree: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(crate::git::parse_porcelain_z(&out.stdout))
 }
 
-pub(super) async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
-    list_porcelain_entries(worktree)
-        .await
+pub(super) async fn list_porcelain_paths(worktree: &Path) -> Result<Vec<String>> {
+    Ok(list_porcelain_entries(worktree)
+        .await?
         .into_iter()
         .map(|e| e.path)
-        .collect()
+        .collect())
+}
+
+fn is_workspace_scoped_stray(p: &str) -> bool {
+    let p = p.trim_start_matches("./");
+    p.starts_with("threads/")
+        || p.starts_with(".evidence/")
+        || p.starts_with("library/")
+        || p.starts_with("manuscripts/")
+        || matches!(
+            p,
+            "project.toml"
+                | "conventions.toml"
+                | "drivers.toml"
+                | "lakefile.toml"
+                | "lakefile.lean"
+                | "lean-toolchain"
+        )
+}
+
+fn sanitize_worker_declared_thread_rel(thread_dir: &Path, raw_rel: &str) -> Option<String> {
+    let clean = raw_rel.trim().trim_start_matches("./").replace('\\', "/");
+    if clean.is_empty()
+        || clean == "thread.toml"
+        || clean.starts_with("cards/")
+        || clean.starts_with(".evidence/")
+        || clean.contains("..")
+    {
+        return None;
+    }
+    if crate::workspace::safe_join(thread_dir, &clean).is_err() {
+        return None;
+    }
+    Some(clean)
 }
 
 /// Stage and commit ONLY in-scope changes. Stray untracked helper files (e.g. `rewrite.py`)
@@ -1133,7 +1144,7 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
         run_git(wt_dir, &["reset", "--mixed", before_sha]).await?;
     }
 
-    let entries = list_porcelain_entries(wt_dir).await;
+    let entries = list_porcelain_entries(wt_dir).await?;
     if entries.is_empty() {
         return Ok(false);
     }
@@ -1147,13 +1158,9 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
     let thread_dir = wt_dir.join("threads").join(thread);
     let mut check_paths_set = std::collections::BTreeSet::new();
     let mut preexisting_own_rels = std::collections::BTreeSet::new();
-    for doc in [fallback_doc, post_doc].into_iter().flatten() {
-        for c in &doc.frontmatter.checks {
-            check_paths_set.insert(c.path.clone());
-        }
-    }
     if let Some(fb) = fallback_doc {
         for c in &fb.frontmatter.checks {
+            check_paths_set.insert(c.path.clone());
             preexisting_own_rels.insert(format!(
                 "threads/{thread}/{}",
                 c.path.trim_start_matches("./")
@@ -1167,18 +1174,27 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
             ));
         }
     }
+    if let Some(pd) = post_doc {
+        for c in &pd.frontmatter.checks {
+            if let Some(clean) = sanitize_worker_declared_thread_rel(&thread_dir, &c.path) {
+                check_paths_set.insert(clean);
+            }
+        }
+    }
     let post_pf_phys = post_doc
         .and_then(|d| d.frontmatter.proof_file.as_deref())
-        .map(|pf| crate::proof_file::proof_file_path_str(Some(&thread_dir), pf));
+        .map(|pf| crate::proof_file::proof_file_path_str(Some(&thread_dir), pf))
+        .and_then(|phys| sanitize_worker_declared_thread_rel(&thread_dir, phys));
     let fb_pf_phys = fallback_doc
         .and_then(|d| d.frontmatter.proof_file.as_deref())
-        .map(|pf| crate::proof_file::proof_file_path_str(Some(&thread_dir), pf));
-    let proof_file = post_pf_phys.or(fb_pf_phys);
-    if let Some(fb_pf) = fb_pf_phys
-        && Some(fb_pf) != proof_file
+        .map(|pf| crate::proof_file::proof_file_path_str(Some(&thread_dir), pf).to_string());
+    let proof_file_owned = post_pf_phys.or_else(|| fb_pf_phys.clone());
+    if let Some(ref fb_pf) = fb_pf_phys
+        && proof_file_owned.as_deref() != Some(fb_pf.as_str())
     {
-        check_paths_set.insert(fb_pf.to_string());
+        check_paths_set.insert(fb_pf.clone());
     }
+    let proof_file = proof_file_owned.as_deref();
     let check_paths: Vec<String> = check_paths_set.into_iter().collect();
 
     let mut all_paths = Vec::new();
@@ -1189,10 +1205,14 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
         }
     }
     let mut protected_set = std::collections::BTreeSet::new();
+    protected_set.insert(format!("threads/{thread}/thread.toml"));
     if let Some(td) = fallback_ws.threads.get(thread) {
         for (other_id, other_doc) in &td.claims {
             if other_id == claim {
                 continue;
+            }
+            if other_doc.frontmatter.kind != CardKind::DeadEnd {
+                protected_set.insert(format!("threads/{thread}/cards/{other_id}.md"));
             }
             for c in &other_doc.frontmatter.checks {
                 let rel = format!("threads/{thread}/{}", c.path.trim_start_matches("./"));
@@ -1312,13 +1332,34 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
     }
 
     if !untracked_stray.is_empty() {
-        emit(
-            log_tx,
-            format!(
-                "[cook] [warn] {role_lbl} step left out-of-scope untracked file(s) unstaged: {}",
-                untracked_stray.join(", ")
-            ),
-        );
+        let mut kept_scratch = Vec::new();
+        let mut removed_ws_stray = Vec::new();
+        for p in &untracked_stray {
+            if is_workspace_scoped_stray(p) {
+                let _ = std::fs::remove_file(wt_dir.join(p));
+                removed_ws_stray.push(p.as_str());
+            } else {
+                kept_scratch.push(p.as_str());
+            }
+        }
+        if !removed_ws_stray.is_empty() {
+            emit(
+                log_tx,
+                format!(
+                    "[cook] [warn] {role_lbl} step created out-of-scope workspace file(s); removed: {}",
+                    removed_ws_stray.join(", ")
+                ),
+            );
+        }
+        if !kept_scratch.is_empty() {
+            emit(
+                log_tx,
+                format!(
+                    "[cook] [warn] {role_lbl} step left out-of-scope untracked file(s) unstaged: {}",
+                    kept_scratch.join(", ")
+                ),
+            );
+        }
     }
     if !tracked_stray.is_empty() {
         let stray_list: Vec<&str> = tracked_stray.iter().map(String::as_str).collect();
@@ -1340,7 +1381,7 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
                 .is_ok_and(|o| o.status.success());
             if in_head {
                 run_git(wt_dir, &["checkout", "HEAD", "--", p]).await?;
-            } else if stray_rename_targets.contains(p) {
+            } else if stray_rename_targets.contains(p) || is_workspace_scoped_stray(p) {
                 let _ = std::fs::remove_file(wt_dir.join(p));
             }
         }

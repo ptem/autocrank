@@ -318,6 +318,14 @@ fn run_source_erratum(
         println!("Cleared erratum on excerpt `{source}#{excerpt}`");
         return Ok(());
     }
+    let clean_note = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "erratum `--note` cannot be empty; pass `--clear` to remove an existing erratum"
+            )
+        })?;
     let currently_suspect = load_library(root)
         .excerpts
         .get(source)
@@ -328,7 +336,7 @@ fn run_source_erratum(
             std::env::var(k).ok()
         })?;
     }
-    set_excerpt_erratum(root, source, excerpt, note, superseded_by)?;
+    set_excerpt_erratum(root, source, excerpt, Some(clean_note), superseded_by)?;
     let sup_suffix = superseded_by
         .map(str::trim)
         .filter(|s| !s.is_empty())

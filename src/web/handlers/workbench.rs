@@ -673,6 +673,9 @@ pub async fn set_claim_lifecycle_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "invalid thread or card slug").into_response();
+    }
     let card_url = format!("/t/{thread}/c/{claim}");
     let Some(lc) = Lifecycle::parse(&form.lifecycle) else {
         return form_error_response(

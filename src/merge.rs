@@ -268,11 +268,23 @@ pub fn merge_toml_table_3way(
     if ours.is_none() && theirs.is_none() {
         return Ok(MergeOutcome::Deleted);
     }
-    if theirs.is_none() && base.is_some() && o_root == b_root {
-        return Ok(MergeOutcome::Deleted);
+    if theirs.is_none() && base.is_some() {
+        return if o_root == b_root {
+            Ok(MergeOutcome::Deleted)
+        } else {
+            Ok(MergeOutcome::Conflict {
+                reasons: vec!["file modified on one side and deleted on the other".to_string()],
+            })
+        };
     }
-    if ours.is_none() && base.is_some() && t_root == b_root {
-        return Ok(MergeOutcome::Deleted);
+    if ours.is_none() && base.is_some() {
+        return if t_root == b_root {
+            Ok(MergeOutcome::Deleted)
+        } else {
+            Ok(MergeOutcome::Conflict {
+                reasons: vec!["file modified on one side and deleted on the other".to_string()],
+            })
+        };
     }
 
     let mut conflicts = Vec::new();

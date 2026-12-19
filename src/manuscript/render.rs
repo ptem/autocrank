@@ -428,6 +428,11 @@ pub fn render_card_block_with_opts(
         Some(t) => t.trim(),
         None => card.frontmatter.title.trim(),
     };
+    let sketched_pf = if opts.mode == CardRenderMode::Sketch && !pf_tex.is_empty() {
+        Some(make_proof_sketch(&pf_tex))
+    } else {
+        None
+    };
     let body = assemble_card_block_body(&CardBlockAssembly {
         mode: opts.mode,
         env_name,
@@ -437,7 +442,7 @@ pub fn render_card_block_with_opts(
         ref_label_key,
         eff_title,
         stmt_tex: &stmt_tex,
-        pf_tex: &pf_tex,
+        pf_tex: sketched_pf.as_deref().unwrap_or(&pf_tex),
         engine: opts.engine,
     });
 
@@ -491,9 +496,9 @@ pub(super) fn assemble_card_block_body(a: &CardBlockAssembly<'_>) -> String {
                     parts.push(format!("\\begin{{proof}}\n{}\n\\end{{proof}}", a.pf_tex));
                 }
             } else if a.mode == CardRenderMode::Sketch && !a.pf_tex.is_empty() {
-                let sk = make_proof_sketch(a.pf_tex);
                 parts.push(format!(
-                    "\\begin{{proof}}[Proof sketch]\n{sk}\n\\end{{proof}}"
+                    "\\begin{{proof}}[Proof sketch]\n{}\n\\end{{proof}}",
+                    a.pf_tex
                 ));
             }
         }
@@ -514,7 +519,7 @@ pub(super) fn assemble_card_block_body(a: &CardBlockAssembly<'_>) -> String {
             {
                 parts.push(format!("_Proof._ {}", a.pf_tex));
             } else if a.mode == CardRenderMode::Sketch && !a.pf_tex.is_empty() {
-                parts.push(format!("_Proof sketch._ {}", make_proof_sketch(a.pf_tex)));
+                parts.push(format!("_Proof sketch._ {}", a.pf_tex));
             }
         }
     }

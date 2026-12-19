@@ -578,6 +578,10 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/library/book-1990/preview-drawer",
         "/library/book-1990/e/theorem-1/preview-drawer",
         "/t/t1/c/c1/diff",
+        "/graph/map",
+        "/t/t1/inspector-drawer",
+        "/t/t1/c/c1/premise-peek",
+        "/manuscript",
     ] {
         let resp = ro_app
             .clone()
@@ -1642,6 +1646,20 @@ async fn invalid_path_slugs_return_400_and_host_origin_referer_fail_closed() {
             "csrf=tok-sec&scope=shared&key=k",
         ),
         ("/t/bad%20slug/conventions/promote", "csrf=tok-sec&key=k"),
+        (
+            "/t/bad%C3%A9/c/c1/lifecycle",
+            "csrf=tok-sec&lifecycle=parked",
+        ),
+        (
+            "/library/bad%C3%A9/excerpts/new",
+            "csrf=tok-sec&title=T&body=B",
+        ),
+        ("/library/bad%C3%A9/excerpts/verify-all", "csrf=tok-sec"),
+        ("/library/bad%C3%A9/e/thm/erratum", "csrf=tok-sec&note=x"),
+        ("/t/bad%C3%A9/compile-pdf", "source=paper.tex"),
+        ("/t/bad%C3%A9/api/preview", "raw_text=hi"),
+        ("/t/bad%C3%A9/api/preview-md", "raw_text=hi"),
+        ("/t/bad%C3%A9/api/preview-excerpt", "raw_text=hi"),
     ];
     for (uri, body) in bad_slug_posts {
         let req = Request::builder()
@@ -1649,6 +1667,8 @@ async fn invalid_path_slugs_return_400_and_host_origin_referer_fail_closed() {
             .uri(*uri)
             .header(header::HOST, "127.0.0.1:8765")
             .header(header::ORIGIN, "http://127.0.0.1:8765")
+            .header("X-Autocrank-Csrf", "tok-sec")
+            .header(header::ACCEPT, "text/html")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(*body))
             .unwrap();

@@ -384,6 +384,15 @@ fn check_pre_excerpt_edit_violation(v: &Value, abs_target: &Path) -> Option<Stri
             }
             if before_doc
                 .as_ref()
+                .is_some_and(|b| b.frontmatter.has_erratum())
+                && !after_doc.frontmatter.has_erratum()
+            {
+                return Some(
+                    "Blocked by autocrank hook: clearing a confirmed `erratum` on a library excerpt is human-only (`autocrank source erratum --clear` in an interactive terminal or `autocrank serve`).\n".to_string(),
+                );
+            }
+            if before_doc
+                .as_ref()
                 .is_some_and(|b| b.frontmatter.status == ExcerptStatus::Verified)
                 && after_doc.frontmatter.status == ExcerptStatus::Verified
                 && let Some(ref bdoc) = before_doc

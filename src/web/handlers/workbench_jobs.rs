@@ -918,6 +918,9 @@ pub async fn preview_claim_handler(
     if let Err(e) = verify_mutation(&state, &headers, None) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
+    }
     let ws = crate::web::http::load_ws_api(&state).ok();
     match split_frontmatter(&form.raw_text) {
         Ok((fm, body)) => {
@@ -944,6 +947,9 @@ pub async fn preview_md_handler(
     if let Err(e) = verify_mutation(&state, &headers, None) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
+    }
     let html = match crate::web::http::load_ws_api(&state) {
         Ok(w) => render_markdown_in_workspace(&form.raw_text, &w, &thread),
         Err(_) => render_markdown_with_math(&form.raw_text),
@@ -959,6 +965,9 @@ pub async fn preview_excerpt_handler(
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, None) {
         return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
     }
     let ws = crate::web::http::load_ws_api(&state).ok();
     match crate::library::split_excerpt_frontmatter(&form.raw_text) {

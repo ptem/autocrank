@@ -115,14 +115,29 @@ fn load_card_canonical_proof(ws: &Workspace, thread: &str, doc: &ClaimDoc) -> St
     }
     if let Some(ref pf) = doc.frontmatter.proof_file
         && let Some(td) = ws.threads.get(thread)
-        && let Ok(abs) = safe_join(&td.dir, pf)
-        && let Ok(raw) = fs::read_to_string(&abs)
-        && !raw.trim().is_empty()
     {
-        parts.push(format!(
-            "From `{pf}`:\n{}",
-            truncate_bytes(raw.trim(), MAX_INLINED_PROOF_BYTES)
-        ));
+        let text = match crate::proof_file::resolve_proof_file(&td.dir, pf) {
+            Ok(res) => [
+                res.preamble_macros.trim(),
+                res.target_body.trim(),
+                res.proof_body.as_deref().map(str::trim).unwrap_or(""),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+            Err(_) => safe_join(&td.dir, pf)
+                .ok()
+                .and_then(|abs| fs::read_to_string(&abs).ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        };
+        if !text.is_empty() {
+            parts.push(format!(
+                "From `{pf}`:\n{}",
+                truncate_bytes(&text, MAX_INLINED_PROOF_BYTES)
+            ));
+        }
     }
     parts.join("\n\n")
 }
@@ -138,47 +153,50 @@ fn collect_card_and_def_conventions(
     card: &str,
     doc: &ClaimDoc,
 ) -> CardDefContext {
-    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    let mut seen_scoped: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+    let mut seen_bare: BTreeSet<String> = BTreeSet::new();
     let mut convs: Vec<(String, String, String, Option<String>)> = Vec::new();
-    let th_syms = ws.threads.get(thread).map(|t| &t.conventions.symbols);
     let sh_syms = &ws.conventions.symbols;
+    let mut push_conv = |scope_thread: &str, key: &str, qualify_collision: bool| {
+        let th_syms = ws.threads.get(scope_thread).map(|t| &t.conventions.symbols);
+        let (scope, conv_opt) = match th_syms.and_then(|m| m.get(key)) {
+            Some(c) => (Some(scope_thread.to_string()), Some(c)),
+            None => (None, sh_syms.get(key)),
+        };
+        let Some(c) = conv_opt else { return };
+        if !seen_scoped.insert((scope.clone(), key.to_string())) {
+            return;
+        }
+        let label = if qualify_collision && seen_bare.contains(key) {
+            match scope {
+                Some(ref t) => format!("{key} [in thread {t}]"),
+                None => format!("{key} [shared]"),
+            }
+        } else {
+            seen_bare.insert(key.to_string());
+            key.to_string()
+        };
+        convs.push((
+            label,
+            c.symbol.clone(),
+            c.definition.clone(),
+            c.source_notation.clone(),
+        ));
+    };
 
     for key in &doc.frontmatter.conventions {
-        if !seen_keys.insert(key.clone()) {
-            continue;
-        }
-        if let Some(c) = th_syms
-            .and_then(|m| m.get(key))
-            .or_else(|| sh_syms.get(key))
-        {
-            convs.push((
-                key.clone(),
-                c.symbol.clone(),
-                c.definition.clone(),
-                c.source_notation.clone(),
-            ));
-        }
+        push_conv(thread, key, false);
     }
-
     let closure = collect_transitive_defs_workspace(ws, thread, card, &doc.frontmatter.deps);
     for d in &closure.all_defs {
-        let d_syms = ws.threads.get(&d.thread).map(|t| &t.conventions.symbols);
         for key in &d.conventions {
-            if !seen_keys.insert(key.clone()) {
-                continue;
-            }
-            if let Some(c) = d_syms.and_then(|m| m.get(key)).or_else(|| sh_syms.get(key)) {
-                convs.push((
-                    key.clone(),
-                    c.symbol.clone(),
-                    c.definition.clone(),
-                    c.source_notation.clone(),
-                ));
-            }
+            push_conv(&d.thread, key, true);
         }
     }
-    let defs = closure.as_fidelity_tuples();
-    CardDefContext { convs, defs }
+    CardDefContext {
+        convs,
+        defs: closure.as_fidelity_tuples(),
+    }
 }
 
 /// Compose the blind per-slot Statement Fidelity prompt (zero card `## Notes`, zero dead ends).

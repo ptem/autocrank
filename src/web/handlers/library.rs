@@ -254,6 +254,13 @@ pub async fn library_new_excerpt_handler(
             (code, msg).into_response()
         };
     }
+    if !is_valid_slug(&source) {
+        return if json_mode {
+            json_error(StatusCode::BAD_REQUEST, "Invalid source slug")
+        } else {
+            (StatusCode::BAD_REQUEST, "Invalid source slug").into_response()
+        };
+    }
     let _ev_guard = state.evidence_lock.lock().await;
     let lib = crate::library::load_library(&state.root);
     let src_entry = lib.index.sources.get(&source);
@@ -753,6 +760,9 @@ pub async fn library_verify_all_excerpts_handler(
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
+    }
+    if !is_valid_slug(&source) {
+        return (StatusCode::BAD_REQUEST, "Invalid source slug").into_response();
     }
     let _ev_guard = state.evidence_lock.lock().await;
     let root_bg = state.root.clone();

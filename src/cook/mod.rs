@@ -9,6 +9,8 @@ use crate::drivers::{
     invoke_driver_with_options_streaming, is_driver_runnable, load_drivers,
 };
 use crate::frontier::{check_card_cookable, collect_upstream_cone, compute_next_frontier_for};
+#[cfg(test)]
+use crate::git::{PorcelainEntry, parse_porcelain_z};
 use crate::merkle::{CardKey, WorkspaceEvaluation, evaluate_workspace, parse_card_ref};
 use crate::model::*;
 use crate::referee::{
@@ -25,8 +27,6 @@ use crate::runners::{
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
-#[cfg(test)]
-use guard::parse_porcelain_z;
 use guard::{
     WorkerCommitCtx, card_check_state_digest, list_porcelain_paths, parse_diff_name_status_z,
     stage_and_commit_worker_changes, verify_no_evidence_tampering,
@@ -1582,7 +1582,7 @@ pub(crate) async fn run_cook_with_runtime_hooks(
         cancel_rx,
         sync_lock,
     } = hooks;
-    if is_cook_worker_env() {
+    if crate::drivers::is_cook_worker_env() {
         bail!(
             "refusing to run `autocrank cook` inside an automated cook/swarm worker (`{}=1`): workers must not spawn recursive cook loops",
             crate::drivers::COOK_WORKER_ENV
@@ -1904,7 +1904,10 @@ async fn cleanup_if_untouched_worktree(
     if wt_head.as_deref() != Some(base_sha) {
         return;
     }
-    if !list_porcelain_paths(wt_dir).await.is_empty() {
+    if !list_porcelain_paths(wt_dir)
+        .await
+        .is_ok_and(|paths| paths.is_empty())
+    {
         return;
     }
     if let Some(wt_str) = wt_dir.to_str() {
@@ -1917,13 +1920,6 @@ async fn cleanup_if_untouched_worktree(
         format!("[cook] cleaned up untouched worktree and empty branch `{branch}`."),
     );
 }
-
-// ============================================================================
-// CLI `autocrank cook diff <branch>` & `autocrank cook merge <branch>`
-// ============================================================================
-
-/// Returns true when running inside an automated cook/swarm worker environment (`AUTOCRANK_COOK_WORKER`).
-pub use crate::drivers::is_cook_worker_env;
 
 #[cfg(test)]
 mod tests {
@@ -1990,27 +1986,31 @@ mod tests {
 
     #[test]
     fn parse_porcelain_z_handles_untracked_tracked_spaces_and_renames() {
-        let raw = " M threads/t1/cards/c1.md\0?? rewrite.py\0?? dir/file with space.txt\0R  new name.md\0old name.md\0";
+        let raw = b" M threads/t1/cards/c1.md\0?? rewrite.py\0?? dir/file with space.txt\0R  new name.md\0old name.md\0";
         let entries = parse_porcelain_z(raw);
         assert_eq!(
             entries,
             vec![
                 PorcelainEntry {
+                    xy: *b" M",
                     path: "threads/t1/cards/c1.md".into(),
                     orig_path: None,
                     untracked: false,
                 },
                 PorcelainEntry {
+                    xy: *b"??",
                     path: "rewrite.py".into(),
                     orig_path: None,
                     untracked: true,
                 },
                 PorcelainEntry {
+                    xy: *b"??",
                     path: "dir/file with space.txt".into(),
                     orig_path: None,
                     untracked: true,
                 },
                 PorcelainEntry {
+                    xy: *b"R ",
                     path: "new name.md".into(),
                     orig_path: Some("old name.md".into()),
                     untracked: false,

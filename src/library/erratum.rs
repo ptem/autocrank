@@ -1,4 +1,4 @@
-use super::{excerpt_body_hash, split_excerpt_body, split_excerpt_frontmatter};
+use super::split_excerpt_frontmatter;
 use crate::workspace::{atomic_write_bytes, is_valid_slug, safe_join, serialize_toml_frontmatter};
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -41,11 +41,13 @@ pub fn set_excerpt_erratum(
     )?;
     let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
     let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
-    let (old_verbatim, _) = split_excerpt_body(&body);
-    let old_hash = excerpt_body_hash(&old_verbatim);
 
-    match note.map(normalize_inline_text).filter(|s| !s.is_empty()) {
-        Some(clean_note) => {
+    match note {
+        Some(raw_note) => {
+            let clean_note = normalize_inline_text(raw_note);
+            if clean_note.is_empty() {
+                bail!("erratum note cannot be empty; pass `--clear` to remove an erratum");
+            }
             let clean_sup = match superseded_by.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw_card) => Some(validate_superseded_by(raw_card)?),
                 None => None,
@@ -60,10 +62,6 @@ pub fn set_excerpt_erratum(
         }
     }
 
-    let (new_verbatim, _) = split_excerpt_body(&body);
-    if excerpt_body_hash(&new_verbatim) != old_hash {
-        bail!("refusing to write erratum: internal check detected verbatim excerpt body drift");
-    }
     let updated = serialize_toml_frontmatter(&fm, &body)?;
     atomic_write_bytes(&p, updated.as_bytes())?;
     Ok(())

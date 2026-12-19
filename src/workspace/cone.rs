@@ -53,7 +53,7 @@ fn git_path_in_head(root: &Path, rel_path: &str) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["cat-file", "-e", &format!("HEAD:{rel_path}")])
+        .args(["cat-file", "-e", &format!("HEAD:./{rel_path}")])
         .output()
         .is_ok_and(|o| o.status.success())
 }
@@ -113,6 +113,15 @@ pub fn git_clean_thread_cards_at_head(
     if tracked.is_empty() {
         return Some((head, tracked));
     }
+    let repo_prefix = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
     let st_out = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -129,16 +138,22 @@ pub fn git_clean_thread_cards_at_head(
     if !st_out.status.success() {
         return None;
     }
-    for entry in st_out.stdout.split(|&b| b == 0) {
-        if entry.len() < 4 {
-            continue;
-        }
-        let path_str = String::from_utf8_lossy(&entry[3..]);
-        if let Some(slug) = path_str
-            .strip_prefix(&cards_prefix)
-            .and_then(|f| f.strip_suffix(".md"))
+    for e in crate::git::parse_porcelain_z(&st_out.stdout) {
+        for raw_p in [Some(e.path.as_str()), e.orig_path.as_deref()]
+            .into_iter()
+            .flatten()
         {
-            tracked.remove(slug);
+            let ws_rel = if repo_prefix.is_empty() {
+                raw_p
+            } else {
+                raw_p.strip_prefix(&repo_prefix).unwrap_or(raw_p)
+            };
+            if let Some(slug) = ws_rel
+                .strip_prefix(&cards_prefix)
+                .and_then(|f| f.strip_suffix(".md"))
+            {
+                tracked.remove(slug);
+            }
         }
     }
     Some((head, tracked))

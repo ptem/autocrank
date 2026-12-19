@@ -1,7 +1,8 @@
 use super::{
-    detect_card_integrity_drift_between, detect_out_of_scope_branch_paths, is_cook_worker_env,
+    detect_card_integrity_drift_between, detect_out_of_scope_branch_paths,
     parse_diff_name_status_z, run_git, run_git_raw_stdout,
 };
+use crate::drivers::is_cook_worker_env;
 use crate::merge::{StructuredFileKind, classify_structured_path_in_repo};
 use crate::merkle::compute_card_statement_hash;
 use crate::model::*;
@@ -167,29 +168,25 @@ pub async fn validate_cook_branch_target(ws_root: &Path, branch: &str) -> Result
         &[
             "diff",
             "--name-status",
+            "-z",
             &format!("{merge_base}..{branch_ref}"),
         ],
     )
     .await
-    .unwrap_or_default();
+    .context("git diff --name-status failed while inspecting cook branch")?;
     let mut touched_cards_set: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     let mut touched_threads_set: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut changed_paths: Vec<(String, String)> = Vec::new();
 
-    for line in ns_raw.lines() {
-        let mut cols = line.split('\t');
-        let Some(status) = cols.next() else {
-            continue;
-        };
-        let Some(path1) = cols.next() else {
-            continue;
-        };
-        let path2 = cols.next();
-        let primary = path2.unwrap_or(path1);
-        changed_paths.push((status.to_string(), primary.to_string()));
-        for p in [Some(path1), path2].into_iter().flatten() {
+    for (status, path1, path2) in parse_diff_name_status_z(&ns_raw) {
+        let primary = path2.as_deref().unwrap_or(path1.as_str());
+        changed_paths.push((status, primary.to_string()));
+        for p in [Some(path1.as_str()), path2.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             if let Some(tc) = parse_card_path(p) {
                 touched_threads_set.insert(tc.0.clone());
                 touched_cards_set.insert(tc);
@@ -263,7 +260,7 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
         ],
     )
     .await
-    .unwrap_or_default();
+    .context("git diff --name-status failed while auditing `.evidence/`")?;
 
     for (status, path1, path2) in parse_diff_name_status_z(&ns_raw) {
         let path1 = path1.as_str();

@@ -928,6 +928,12 @@ pub fn upsert_driver_in_scope(
     {
         bail!("driver name must use letters, digits, `-`, or `_`");
     }
+    if scope == SettingsScope::Repo && crate::drivers::is_git_tracked_file(ws_root, "drivers.toml")
+    {
+        bail!(
+            "refusing to write git-tracked `drivers.toml` (runtime ignores tracked repo `drivers.toml` for security; untrack it or use global scope)"
+        );
+    }
     let path = drivers_file_path_for_scope(ws_root, scope)?;
     let mut file = if path.is_file() {
         toml::from_str::<DriversFile>(&fs::read_to_string(&path)?)
@@ -942,11 +948,18 @@ pub fn upsert_driver_in_scope(
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let body = toml::to_string_pretty(&file).context("serialize drivers.toml")?;
-    fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    crate::workspace::atomic_write_bytes(&path, body.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(path)
 }
 
 pub fn remove_driver_in_scope(ws_root: &Path, scope: SettingsScope, name: &str) -> Result<bool> {
+    if scope == SettingsScope::Repo && crate::drivers::is_git_tracked_file(ws_root, "drivers.toml")
+    {
+        bail!(
+            "refusing to edit git-tracked `drivers.toml` (runtime ignores tracked repo `drivers.toml` for security)"
+        );
+    }
     let path = drivers_file_path_for_scope(ws_root, scope)?;
     if !path.is_file() {
         return Ok(false);
@@ -959,7 +972,8 @@ pub fn remove_driver_in_scope(ws_root: &Path, scope: SettingsScope, name: &str) 
             fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         } else {
             let body = toml::to_string_pretty(&file).context("serialize drivers.toml")?;
-            fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+            crate::workspace::atomic_write_bytes(&path, body.as_bytes())
+                .with_context(|| format!("write {}", path.display()))?;
         }
     }
     Ok(removed)
@@ -995,6 +1009,7 @@ pub fn inspect_drivers(ws_root: &Path) -> Vec<DriverProbe> {
 
     let repo_path = ws_root.join("drivers.toml");
     if repo_path.is_file()
+        && !crate::drivers::is_git_tracked_file(ws_root, "drivers.toml")
         && let Ok(raw) = fs::read_to_string(&repo_path)
         && let Ok(parsed) = toml::from_str::<DriversFile>(&raw)
     {
