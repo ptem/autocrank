@@ -13,6 +13,7 @@ pub use edit::*;
 pub use erratum::set_excerpt_erratum;
 pub(crate) use erratum::{excerpt_prompt_flag_suffix, format_erratum_taint_message};
 pub use hydrate::*;
+pub(crate) use ingest::visit_tar_entries;
 pub use ingest::*;
 pub use lock::*;
 pub use ops::*;
@@ -3454,7 +3455,7 @@ mod tests {
             "http://example.com/paper.pdf",
         ] {
             assert!(!is_safe_public_https_url(&url::Url::parse(bad).unwrap()));
-            let add_err = add_url_pdf(root, bad, None, None)
+            let add_err = add_url_pdf_with_options(root, bad, &PdfAddOptions::default())
                 .await
                 .unwrap_err()
                 .to_string();

@@ -467,7 +467,7 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
         cdp,
         """(() => {
               const btn = document.getElementById('ms-stash-btn');
-              if (!btn) return { skipped: true };
+              if (!btn) return { ok: false, missingBtn: true };
               btn.click();
               const pop = document.getElementById('ms-stash-pop');
               const rows = pop ? Array.from(pop.querySelectorAll('.ms-stash-row')) : [];
@@ -484,5 +484,5 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
             })()""",
     )
     eval_js(cdp, "document.getElementById('ms-stash-btn')?.click()", return_by_value=False)
-    if stash_geom and not stash_geom.get("skipped") and not stash_geom.get("ok"):
-        problems.append(f"Stash popover text overflowed action buttons: {stash_geom}")
+    if not (stash_geom and stash_geom.get("ok")):
+        problems.append(f"Stash popover check failed: {stash_geom}")

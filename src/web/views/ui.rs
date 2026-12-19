@@ -83,7 +83,7 @@ pub fn render_status_chip(tone: &str, code: &str, human_verified: bool) -> Strin
     )
 }
 
-/// Renders the Option A live running chip (`10px` spinner arc + mono stage code e.g. `REF 2`, `COOK 2/3`).
+/// Renders the live running chip (`10px` spinner arc + mono stage code e.g. `REF 2`, `COOK 2/3`).
 pub fn render_live_chip(stage_code: &str) -> String {
     format!(
         r#"<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage">{code}</span></span>"#,

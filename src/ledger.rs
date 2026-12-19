@@ -1202,10 +1202,6 @@ pub fn render_stats_markdown(
     out
 }
 
-fn fmt_tok(n: u64) -> String {
-    format_tokens(n)
-}
-
 pub fn render_stats_table(summary: &LedgerSummary, thread_filter: Option<&str>) -> String {
     if summary.total_runs == 0 {
         return match thread_filter {
@@ -1254,10 +1250,10 @@ pub fn render_stats_table(summary: &LedgerSummary, thread_filter: Option<&str>) 
             b.effort,
             b.runs,
             b.requests,
-            fmt_tok(b.input_tokens),
-            fmt_tok(b.cache_write_tokens),
-            fmt_tok(b.cache_read_tokens),
-            fmt_tok(b.output_tokens),
+            format_tokens(b.input_tokens),
+            format_tokens(b.cache_write_tokens),
+            format_tokens(b.cache_read_tokens),
+            format_tokens(b.output_tokens),
             avg_ms,
             outcomes
         ));
@@ -1271,10 +1267,10 @@ pub fn render_stats_table(summary: &LedgerSummary, thread_filter: Option<&str>) 
         "Total: {} run(s), {} request(s), input={}, cache_write={}, cache_read={}, output={}, avg={}ms\n",
         summary.total_runs,
         summary.total_requests,
-        fmt_tok(summary.total_input_tokens),
-        fmt_tok(summary.total_cache_write_tokens),
-        fmt_tok(summary.total_cache_read_tokens),
-        fmt_tok(summary.total_output_tokens),
+        format_tokens(summary.total_input_tokens),
+        format_tokens(summary.total_cache_write_tokens),
+        format_tokens(summary.total_cache_read_tokens),
+        format_tokens(summary.total_output_tokens),
         avg_total_ms
     ));
     out

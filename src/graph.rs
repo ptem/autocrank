@@ -809,7 +809,7 @@ struct CardGeometry {
     back_edges: BTreeSet<(CardKey, CardKey)>,
 }
 
-/// Phase 1: collect active in-scope card keys (in `Thread` scope, also include 1-hop cross-thread
+/// Collect active in-scope card keys (in `Thread` scope, also include 1-hop cross-thread
 /// neighbors as external portal cards so cross-thread dependencies remain visible).
 fn collect_scope_cards(
     ws: &Workspace,
@@ -1037,7 +1037,7 @@ struct CardRankingContext {
     direct_uses: BTreeMap<CardKey, usize>,
 }
 
-/// Phase 6: materialize card `GraphNode`s with precomputed $O(V + E)$ direct-use counts.
+/// Materialize card `GraphNode`s with precomputed $O(V + E)$ direct-use counts.
 fn build_card_nodes(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
@@ -1352,7 +1352,7 @@ fn classify_source_node(
     }
 }
 
-/// Phase 7: collect cited sources and excerpts into Layer -1 (at `x = SRC_X`), centered near their
+/// Collect cited sources and excerpts into the left source column (`x = SRC_X`), centered near their
 /// citing cards without vertical overlap.
 fn append_source_nodes(
     ws: &Workspace,
@@ -1591,7 +1591,7 @@ struct EdgesAndConesOutput {
     blast_cards: BTreeMap<String, usize>,
 }
 
-/// Phase 8: build SVG edges and cycle-safe dense-bitset downstream card blast-radius counts.
+/// Build SVG edges and cycle-safe dense-bitset downstream card blast-radius counts.
 fn build_edges_and_cones(
     ws_eval: &WorkspaceEvaluation,
     nodes: &[GraphNode],

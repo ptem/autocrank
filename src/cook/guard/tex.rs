@@ -39,6 +39,7 @@ fn resolve_sibling_blob(
             PathBuf::from(sib_rel_in_thread),
             text,
             frag,
+            None,
             Some(reader_ref),
         ));
     }

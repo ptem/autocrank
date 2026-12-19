@@ -314,51 +314,6 @@ pub(crate) fn parse_sha256sums(text: &str, archive_name: &str) -> Result<String>
     bail!("SHA256SUMS does not contain an entry for `{archive_name}`")
 }
 
-fn parse_tar_octal(field: &[u8]) -> Option<u64> {
-    if field.first().is_some_and(|&b| b & 0x80 != 0) {
-        let mut v = u64::from(field[0] & 0x7f);
-        for &b in &field[1..] {
-            v = v.checked_shl(8)?.checked_add(u64::from(b))?;
-        }
-        return Some(v);
-    }
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    let s = std::str::from_utf8(&field[..end]).ok()?.trim();
-    if s.is_empty() {
-        return Some(0);
-    }
-    u64::from_str_radix(s, 8).ok()
-}
-
-fn verify_tar_header_checksum(hdr: &[u8; 512]) -> bool {
-    let Some(expected) = parse_tar_octal(&hdr[148..156]) else {
-        return false;
-    };
-    let mut unsigned_sum: u64 = 0;
-    for (i, &b) in hdr.iter().enumerate() {
-        let val = if (148..156).contains(&i) { b' ' } else { b };
-        unsigned_sum += u64::from(val);
-    }
-    unsigned_sum == expected
-}
-
-fn parse_tar_cstr(field: &[u8]) -> String {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    String::from_utf8_lossy(&field[..end]).to_string()
-}
-
-fn parse_pax_path(payload: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(payload).ok()?;
-    for line in text.lines() {
-        if let Some((_, rest)) = line.split_once(' ')
-            && let Some(path) = rest.strip_prefix("path=")
-        {
-            return Some(path.to_string());
-        }
-    }
-    None
-}
-
 /// Extract a single exact regular file from an uncompressed tar buffer in memory.
 /// Rejects symlinks, hardlinks, corrupt checksums, and path mismatches without touching disk.
 pub(crate) fn extract_single_file_from_tar(
@@ -368,71 +323,16 @@ pub(crate) fn extract_single_file_from_tar(
     if tar_bytes.len() < 512 {
         bail!("release archive is not a valid tar file (too short)");
     }
-    let mut offset = 0usize;
-    let mut next_long_name: Option<String> = None;
-    let mut next_pax_path: Option<String> = None;
-
-    while offset + 512 <= tar_bytes.len() {
-        let hdr: &[u8; 512] = tar_bytes[offset..offset + 512]
-            .try_into()
-            .map_err(|_| anyhow!("invalid tar header slice"))?;
-        offset += 512;
-        if hdr.iter().all(|&b| b == 0) {
-            break;
+    let mut found: Option<Vec<u8>> = None;
+    crate::library::visit_tar_entries(tar_bytes, "release archive", |entry| {
+        let norm = entry.name.trim_start_matches("./");
+        if (entry.typeflag == b'0' || entry.typeflag == 0) && norm == expected_rel {
+            found = Some(entry.payload.to_vec());
+            return Ok(std::ops::ControlFlow::Break(()));
         }
-        if !verify_tar_header_checksum(hdr) {
-            bail!("corrupt tar header checksum in release archive");
-        }
-        let size = parse_tar_octal(&hdr[124..136])
-            .ok_or_else(|| anyhow!("invalid tar entry size in release archive"))?;
-        let size_usize = usize::try_from(size)
-            .map_err(|_| anyhow!("tar entry size overflows platform usize"))?;
-        if offset.saturating_add(size_usize) > tar_bytes.len() {
-            bail!("truncated tar entry in release archive");
-        }
-        let payload = &tar_bytes[offset..offset + size_usize];
-        let padded = size_usize.div_ceil(512).saturating_mul(512);
-        offset = offset.saturating_add(padded).min(tar_bytes.len());
-
-        let typeflag = hdr[156];
-        if typeflag == b'L' {
-            next_long_name = Some(parse_tar_cstr(payload));
-            continue;
-        }
-        if typeflag == b'x' {
-            next_pax_path = parse_pax_path(payload);
-            continue;
-        }
-        if typeflag == b'g' || typeflag == b'K' {
-            continue;
-        }
-
-        let raw_name = if let Some(p) = next_pax_path.take() {
-            next_long_name = None;
-            p
-        } else if let Some(l) = next_long_name.take() {
-            l
-        } else {
-            let name = parse_tar_cstr(&hdr[0..100]);
-            let prefix = if &hdr[257..262] == b"ustar" {
-                parse_tar_cstr(&hdr[345..500])
-            } else {
-                String::new()
-            };
-            if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            }
-        };
-
-        let norm = raw_name.trim_start_matches("./");
-        if (typeflag == b'0' || typeflag == 0) && norm == expected_rel {
-            return Ok(payload.to_vec());
-        }
-    }
-
-    bail!("release archive is missing expected binary `{expected_rel}`")
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    found.ok_or_else(|| anyhow!("release archive is missing expected binary `{expected_rel}`"))
 }
 
 pub(crate) async fn download_and_verify_release_binary(

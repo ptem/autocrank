@@ -619,15 +619,7 @@ window.__autocrankBoardOverlays = function (ctx) {
       var info = activeId ? DATA.nodes[activeId] : null;
       if (!info || !info.canReferee) return;
       var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/referee-prompt";
-      if (typeof copyRefereePrompt === "function") {
-        copyRefereePrompt(inspCopyPrompt, url);
-      } else {
-        fetch(url).then(function (r) { return r.text(); }).then(function (txt) {
-          if (typeof window.autocrankCopyText === "function") {
-            window.autocrankCopyText(inspCopyPrompt, txt, "Copied!", 1800);
-          }
-        }).catch(function () {});
-      }
+      copyRefereePrompt(inspCopyPrompt, url);
     });
   }
   if (inspSignoffBtn) {

@@ -2,21 +2,15 @@
 
 from __future__ import annotations
 
-from qa.cdp import SimpleCDPClient, drain_cdp_errors, eval_js, navigate_and_wait, wait_raf_settled, wait_until
-
-
-def _dispatch_key(cdp: SimpleCDPClient, key: str, code: str, vk: int) -> None:
-    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk})
-    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk})
-
-
-def _check_errors(cdp: SimpleCDPClient, base_url: str, label: str, failures: list[str]) -> list[str]:
-    console_errs, net_errs = drain_cdp_errors(cdp, base_url)
-    errs = console_errs + net_errs
-    if errs:
-        failures.append(f"{label}: {errs}")
-        print(f"[FAIL] {label:38s} -> {errs}")
-    return errs
+from qa.cdp import (
+    SimpleCDPClient,
+    check_cdp_errors as _check_errors,
+    dispatch_key as _dispatch_key,
+    eval_js,
+    navigate_and_wait,
+    wait_raf_settled,
+    wait_until,
+)
 
 
 def run_settings_overlay_suite(

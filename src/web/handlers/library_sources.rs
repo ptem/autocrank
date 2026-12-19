@@ -1,8 +1,8 @@
 use super::library::append_thread_param;
 use crate::library::{
-    EditSourceOpts, ManualSourceOpts, add_arxiv_source, add_doi_source,
-    add_grouped_reference_excerpt, add_reference_source, add_url_pdf, edit_library_source,
-    import_bibtex_str, parse_grouped_ref_target,
+    EditSourceOpts, ManualSourceOpts, PdfAddOptions, add_arxiv_source, add_doi_source,
+    add_grouped_reference_excerpt, add_reference_source, add_url_pdf_with_options,
+    edit_library_source, import_bibtex_str, parse_grouped_ref_target,
 };
 use crate::model::SourceKind;
 use crate::web::http::{json_error, verify_mutation, wants_json};
@@ -222,7 +222,7 @@ async fn handle_quick_source_target(
         };
     }
     if target.starts_with("https://") || target.starts_with("http://") {
-        return match add_url_pdf(root, target, None, None).await {
+        return match add_url_pdf_with_options(root, target, &PdfAddOptions::default()).await {
             Ok((slug, src)) => ok_src(
                 &slug,
                 "Added PDF source",

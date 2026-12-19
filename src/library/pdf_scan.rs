@@ -228,38 +228,7 @@ fn strip_inner_xml_tags_and_decode(raw: &str) -> String {
             _ => {}
         }
     }
-    let mut out = String::with_capacity(stripped.len());
-    let mut rest = stripped.as_str();
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let ent = &after[..semi];
-            let decoded = match ent {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
-    out
+    super::ingest::decode_xml_entities(&stripped)
 }
 
 #[derive(Default)]

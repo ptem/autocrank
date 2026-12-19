@@ -261,15 +261,6 @@ fn compute_convention_diffs(
     diffs
 }
 
-fn collect_linked_def_deps_workspace(
-    ws: &Workspace,
-    thread: &str,
-    card: &str,
-    deps: &[String],
-) -> Vec<(String, String, String)> {
-    collect_transitive_defs_workspace(ws, thread, card, deps).as_fidelity_tuples()
-}
-
 fn collect_context_excerpts_from_git_oid(
     reader: &mut GitBatchReader,
     oid: &str,
@@ -601,7 +592,8 @@ fn build_excerpt_baseline(
         &mut linked_conventions,
     );
     let linked_def_deps =
-        collect_linked_def_deps_workspace(ws, thread, card, &cur_doc.frontmatter.deps);
+        collect_transitive_defs_workspace(ws, thread, card, &cur_doc.frontmatter.deps)
+            .as_fidelity_tuples();
 
     Ok(FidelityBaseline {
         thread: thread.to_string(),

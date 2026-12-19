@@ -186,12 +186,6 @@ def _strip_rust_tests_impl(src: str) -> tuple[str, list[tuple[int, int]]]:
     return "".join(out), spans
 
 
-def strip_rust_tests(src: str) -> str:
-    """Remove `#[cfg(test)]` modules and test-gated items while keeping line numbers intact."""
-    stripped, _ = _strip_rust_tests_impl(src)
-    return stripped
-
-
 def prod_line_count(raw: str, stripped: str, removed_spans: list[tuple[int, int]] | None = None) -> int:
     """Exact line count of `raw` excluding lines inside stripped `#[cfg(test)]` blocks."""
     if removed_spans is None:

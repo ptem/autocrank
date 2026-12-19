@@ -7,6 +7,72 @@ use crate::web::state::AccessMode;
 
 use crate::workspace::Workspace;
 
+pub(super) fn render_new_manuscript_form(
+    ws: &Workspace,
+    csrf_token: &str,
+    form_class: &str,
+    slug_placeholder: &str,
+    cancel_dialog_id: Option<&str>,
+    submit_label: &str,
+) -> String {
+    let csrf = escape_html(csrf_token);
+    let mut thread_opts = String::from(r#"<option value="">None (empty draft)</option>"#);
+    for (ts, td) in &ws.threads {
+        thread_opts.push_str(&format!(
+            r#"<option value="{ts_esc}">{ts_esc} &mdash; {title_esc}</option>"#,
+            ts_esc = escape_html(ts),
+            title_esc = escape_html(&td.config.title),
+        ));
+    }
+    let actions = if let Some(did) = cancel_dialog_id {
+        format!(
+            r#"<div class="confirm-dialog-actions">
+      <button type="button" class="btn" data-ms-close-dialog="{did}">Cancel</button>
+      <button type="submit" class="btn primary">{submit_label}</button>
+    </div>"#
+        )
+    } else {
+        format!(r#"<div><button type="submit" class="btn primary">{submit_label}</button></div>"#)
+    };
+    format!(
+        r##"<form method="post" action="/manuscript/new" class="{form_class}" data-no-dirty="1">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <label>Paper title
+      <input type="text" name="title" placeholder="e.g. Uniform Spectral Gaps in Cayley Graphs" required />
+    </label>
+    <label>Slug (optional)
+      <input type="text" name="slug" placeholder="{slug_placeholder}" />
+    </label>
+    <label>Authors (comma-separated, optional)
+      <input type="text" name="authors" placeholder="A. Author, B. Collaborator" />
+    </label>
+    <div class="ms-fmt-grid">
+      <label>Starting preset
+        <select name="preset">
+          <option value="paper" selected>Paper (amsart &middot; abstract)</option>
+          <option value="notes">Notes (article &middot; no abstract)</option>
+        </select>
+      </label>
+      <label>Engine
+        <select name="engine">
+          <option value="tex" selected>LaTeX (paper.tex)</option>
+          <option value="typst">Typst (paper.typ)</option>
+        </select>
+      </label>
+    </div>
+    <div class="ms-fmt-grid">
+      <label>Seed from thread (optional)
+        <select name="seed_thread">{thread_opts}</select>
+      </label>
+      <label>Or seed cone of card (optional)
+        <input type="text" name="seed_for" class="mono" placeholder="thread/card-slug" />
+      </label>
+    </div>
+    {actions}
+  </form>"##
+    )
+}
+
 pub(super) fn render_manuscript_dialogs(
     ws: &Workspace,
     mode: AccessMode,
@@ -49,55 +115,18 @@ pub(super) fn render_manuscript_dialogs(
     );
 
     // 2. Create new manuscript modal (data-no-dirty="1" so cancelling never marks page dirty).
-    let mut thread_opts = String::from(r#"<option value="">None (empty draft)</option>"#);
-    for (ts, td) in &ws.threads {
-        thread_opts.push_str(&format!(
-            r#"<option value="{ts_esc}">{ts_esc} &mdash; {title_esc}</option>"#,
-            ts_esc = escape_html(ts),
-            title_esc = escape_html(&td.config.title),
-        ));
-    }
+    let new_form = render_new_manuscript_form(
+        ws,
+        csrf_token,
+        "form-stack",
+        "auto-derived from title (e.g. sl2-spectral-gap)",
+        Some("ms-new-dialog"),
+        "Create manuscript",
+    );
     out.push_str(&format!(
         r##"<dialog id="ms-new-dialog" class="confirm-dialog ms-modal-wide" aria-labelledby="ms-new-title">
   <h2 id="ms-new-title">New manuscript</h2>
-  <form method="post" action="/manuscript/new" class="form-stack" data-no-dirty="1">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <label>Paper title
-      <input type="text" name="title" placeholder="e.g. Uniform Spectral Gaps in Cayley Graphs" required />
-    </label>
-    <label>Slug (optional)
-      <input type="text" name="slug" placeholder="auto-derived from title (e.g. sl2-spectral-gap)" />
-    </label>
-    <label>Authors (comma-separated, optional)
-      <input type="text" name="authors" placeholder="A. Author, B. Collaborator" />
-    </label>
-    <div class="ms-fmt-grid">
-      <label>Starting preset
-        <select name="preset">
-          <option value="paper" selected>Paper (amsart &middot; abstract)</option>
-          <option value="notes">Notes (article &middot; no abstract)</option>
-        </select>
-      </label>
-      <label>Engine
-        <select name="engine">
-          <option value="tex" selected>LaTeX (paper.tex)</option>
-          <option value="typst">Typst (paper.typ)</option>
-        </select>
-      </label>
-    </div>
-    <div class="ms-fmt-grid">
-      <label>Seed from thread (optional)
-        <select name="seed_thread">{thread_opts}</select>
-      </label>
-      <label>Or seed cone of card (optional)
-        <input type="text" name="seed_for" class="mono" placeholder="thread/card-slug" />
-      </label>
-    </div>
-    <div class="confirm-dialog-actions">
-      <button type="button" class="btn" data-ms-close-dialog="ms-new-dialog">Cancel</button>
-      <button type="submit" class="btn primary">Create manuscript</button>
-    </div>
-  </form>
+  {new_form}
 </dialog>"##
     ));
 

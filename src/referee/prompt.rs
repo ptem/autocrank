@@ -5,7 +5,7 @@ use super::defs::{
 use super::{
     AuditCorpus, FidelityTarget, MAX_CHECK_DIFF_BYTES, MAX_INLINED_CHECK_BYTES,
     MAX_INLINED_PROOF_FILE_BYTES, PromptRole, compose_fidelity_prompt, fence_lang_for_path,
-    format_numbered_source, git_show_file_bytes, render_unified_diff, sha256_bytes_hex,
+    format_numbered_source, git_show_file_bytes, render_unified_diff,
 };
 use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
 use crate::merkle::{
@@ -172,7 +172,7 @@ fn render_check_modified_section(
         if let Some(ref rel) = rel_path {
             for git_ref in &candidate_refs {
                 if let Some(old_bytes) = git_show_file_bytes(&ws.root, git_ref, rel)
-                    && sha256_bytes_hex(&old_bytes) == prior_hash
+                    && crate::merkle::sha256_bytes(&old_bytes) == prior_hash
                 {
                     matched_old = Some(old_bytes);
                     break;

@@ -3299,16 +3299,16 @@ fn e2e_serve_lifecycle_background_replace_restart_stop_upgrade_and_init_hints() 
     assert!(reinit_err.contains("autocrank setup-harness --force"));
 
     // Safety guard ensuring any background servers in `state_dir` are stopped even on panic.
-    struct BgCleanup(PathBuf);
+    struct BgCleanup(PathBuf, PathBuf);
     impl Drop for BgCleanup {
         fn drop(&mut self) {
-            let _ = Command::new(env!("CARGO_BIN_EXE_autocrank"))
-                .env("AUTOCRANK_STATE_DIR", &self.0)
+            let _ = ac_raw_cmd(&self.0)
+                .env("AUTOCRANK_STATE_DIR", &self.1)
                 .args(["serve", "stop", "--all"])
                 .output();
         }
     }
-    let _cleanup = BgCleanup(state_dir.clone());
+    let _cleanup = BgCleanup(dir.path().to_path_buf(), state_dir.clone());
 
     // Pick a free ephemeral port for deterministic background/replace/restart checks.
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3318,7 +3318,7 @@ fn e2e_serve_lifecycle_background_replace_restart_stop_upgrade_and_init_hints() 
     let addr = format!("127.0.0.1:{port}");
 
     let run_serve = |ws: Option<&Path>, args: &[&str]| -> std::process::Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_autocrank"));
+        let mut cmd = ac_raw_cmd(dir.path());
         cmd.env("AUTOCRANK_STATE_DIR", &state_dir);
         if let Some(root) = ws {
             cmd.arg("--root").arg(root);

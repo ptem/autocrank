@@ -7,30 +7,13 @@ from pathlib import Path
 
 from qa.cdp import (
     SimpleCDPClient,
+    check_cdp_errors as _check_errors,
     drain_cdp_errors,
     eval_js,
     navigate_and_wait,
     wait_raf_settled,
     wait_until,
 )
-
-
-def _check_errors(
-    cdp: SimpleCDPClient,
-    base_url: str,
-    suite_name: str,
-    failures: list[str],
-) -> list[str]:
-    net_errs, js_errs = drain_cdp_errors(cdp, base_url)
-    out: list[str] = []
-    if net_errs:
-        out.append(f"network errors: {net_errs}")
-    if js_errs:
-        out.append(f"js errors: {js_errs}")
-    for msg in out:
-        failures.append(f"{suite_name}: {msg}")
-        print(f"[FAIL] {suite_name:34s} -> {msg}")
-    return out
 
 
 def run_library_read_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> None:

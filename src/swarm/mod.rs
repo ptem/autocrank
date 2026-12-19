@@ -155,7 +155,6 @@ struct SwarmCardRuntime {
     branch: Option<String>,
     worktree: Option<PathBuf>,
     base_sha: Option<String>,
-    branch_head_sha: Option<String>,
     op_in_progress: bool,
     fidelity_running: bool,
     fidelity_result: Option<SwarmFidelityRecord>,
@@ -865,23 +864,9 @@ impl SwarmManager {
             diff: None,
         });
         if !drift.reasons.is_empty() {
-            let branch_head = run_git_raw(
-                &task.ws_root,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    &format!("refs/heads/{}", outcome.branch),
-                ],
-            )
-            .await
-            .ok()
-            .filter(|o| o.success())
-            .map(|o| o.stdout.trim().to_string())
-            .filter(|s| !s.is_empty());
             let reason_summary = drift.reasons.join("; ");
             self.update_card(&task.run_id, &task.thread, &task.card, |c| {
                 c.phase = SwarmCardPhase::ReviewRequired;
-                c.branch_head_sha = branch_head;
                 c.review_reasons = drift.reasons.clone();
                 c.review_diff = drift.diff.clone();
                 c.summary = format!("Review required: {reason_summary}");
@@ -1269,7 +1254,6 @@ impl SwarmManager {
                         branch: None,
                         worktree: None,
                         base_sha: None,
-                        branch_head_sha: None,
                         op_in_progress: false,
                         fidelity_running: false,
                         fidelity_result: None,
@@ -1589,7 +1573,6 @@ impl SwarmManager {
         };
         self.update_card(run_id, thread, card, |c| {
             if c.branch.as_deref() == Some(branch.as_str()) {
-                c.branch_head_sha = Some(branch_head_sha.clone());
                 c.fidelity_result = Some(rec);
                 c.push_log(format!(
                     "[fidelity] verdict={verdict_upper} — {summary_clean}"
@@ -2379,7 +2362,6 @@ EOF
             branch: None,
             worktree: None,
             base_sha: None,
-            branch_head_sha: None,
             op_in_progress: false,
             fidelity_running: false,
             fidelity_result: None,
@@ -3226,12 +3208,6 @@ EOF
         run_git_raw(root, &["commit", "-m", "worker weakened statement"])
             .await
             .unwrap();
-        let branch_head = run_git_raw(root, &["rev-parse", "HEAD"])
-            .await
-            .unwrap()
-            .stdout
-            .trim()
-            .to_string();
         run_git_raw(root, &["checkout", "main"]).await.unwrap();
 
         // Register a stub fidelity driver in repo drivers.toml (gitignored) and keep shim in a separate tempdir
@@ -3285,7 +3261,6 @@ EOF
                     branch: Some("swarm/t1-c1".into()),
                     worktree: None,
                     base_sha: Some(base_sha),
-                    branch_head_sha: Some(branch_head),
                     op_in_progress: false,
                     fidelity_running: false,
                     fidelity_result: None,
@@ -3495,7 +3470,6 @@ EOF
                     branch: Some("swarm/t1-c1-tamper".into()),
                     worktree: None,
                     base_sha: Some(base_sha),
-                    branch_head_sha: None,
                     op_in_progress: false,
                     fidelity_running: false,
                     fidelity_result: None,
@@ -4304,7 +4278,6 @@ EOF
                     branch: Some("swarm/conv-only-fid".into()),
                     worktree: None,
                     base_sha: Some(base_sha),
-                    branch_head_sha: Some(branch_head.clone()),
                     op_in_progress: false,
                     fidelity_running: false,
                     fidelity_result: Some(SwarmFidelityRecord {

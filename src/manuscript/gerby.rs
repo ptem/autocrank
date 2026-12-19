@@ -429,16 +429,6 @@ fn write_gerby_bundle(
 
 /// Export a workspace manuscript (`manuscripts/<slug>/`) to a one-way Gerby / Stacks Project
 /// LaTeX + append-only `tags/tags` directory.
-pub fn export_manuscript_to_gerby(
-    ws: &Workspace,
-    ws_eval: &WorkspaceEvaluation,
-    slug: &str,
-    out_dir: &Path,
-    verified_only: bool,
-) -> Result<GerbyExportStats> {
-    export_manuscript_to_gerby_with_backing(ws, ws_eval, slug, out_dir, verified_only, false)
-}
-
 pub fn export_manuscript_to_gerby_with_backing(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,

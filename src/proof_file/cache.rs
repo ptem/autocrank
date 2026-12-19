@@ -347,6 +347,7 @@ impl ProofFileCache {
         file_path: PathBuf,
         content: &str,
         fragment: &str,
+        thread_dir: Option<&Path>,
         include_reader: Option<&super::TexIncludeReader<'_>>,
     ) -> Result<ResolvedProofFile, ProofFileError> {
         let idx = Arc::clone(
@@ -360,7 +361,7 @@ impl ProofFileCache {
             file_path,
             fragment,
             TexIncludeEnv {
-                thread_dir: None,
+                thread_dir,
                 include_reader,
             },
         )

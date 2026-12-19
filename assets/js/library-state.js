@@ -555,7 +555,6 @@
       sortDir: readPref("autocrank_lib_sort_dir", "asc"),
       previewSourceId: null, // Zero default selection on Sources!
       selectedSources: new Set(),
-      lastSelectedSrcId: null,
       filterPopOpen: false,
 
       openPaperIds: openPaperIds,
@@ -580,14 +579,12 @@
       editingFullKey: null,
       editingNoteKey: null,
       activeDraft: null,
-      newDraftPage: null,
 
       verifyPaperId: (initTab === "verify" && selSrc) ? selSrc : null,
       verifyExSlug: (initTab === "verify" && selEx) ? selEx : null,
       verifyViewPage: null,
       stagedMap: new Map(),
       expandedStaged: new Set(),
-      extAttestedMap: new Map(),
 
       searchQuery: (boot.initial_query || "").trim(),
       searchOpen: false,
@@ -645,11 +642,6 @@
   L.findExcerptByKey = function (key) {
     var p = parseExKey(key);
     return p.slug ? L.findExcerpt(p.sid, p.slug) : null;
-  };
-  L.getConvention = function (key) {
-    var convs = (L.state && L.state.snap && L.state.snap.conventions) || [];
-    for (var i = 0; i < convs.length; i++) if (convs[i].key === key) return convs[i];
-    return null;
   };
 
   L.orderedExcerpts = function (src) {
@@ -753,9 +745,6 @@
     return "/library/pdf/" + encodeURIComponent(sid) + "/page/" + encodeURIComponent(String(page || 1)) + "?dpi=" + encodeURIComponent(String(dpi || 150));
   };
 
-  L.isExtAttestedFresh = function (src, ex) {
-    return L.state.extAttestedMap.get(exKey(src.id, ex.slug)) === ex.body_hash;
-  };
   L.isStagedFresh = function (src, ex) {
     var e = L.state.stagedMap.get(exKey(src.id, ex.slug));
     return !!(e && e.body_hash === ex.body_hash && e.raw_sha256 === ex.raw_sha256 && ex.effective_status !== "verified" && !ex.suspect);

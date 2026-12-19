@@ -1058,10 +1058,6 @@ pub async fn save_claim_handler(
     save_ok_response(&headers, &dest)
 }
 
-pub use super::workbench_jobs::{
-    preview_claim_handler, preview_excerpt_handler, preview_md_handler,
-};
-
 #[derive(Deserialize)]
 pub struct UpdateLinkForm {
     csrf: String,

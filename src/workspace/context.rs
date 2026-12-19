@@ -671,11 +671,11 @@ fn render_thread_overview_context(
     }
 
     if !dead_end_cards.is_empty() || !td.routes.routes.is_empty() {
+        use super::workspace_context::first_nonempty_compact_line as compact_line;
         out.push_str("\n## Routes & Dead Ends\n");
         for (id, doc) in &dead_end_cards {
-            let (approach, obstruction, _) = split_body_sections(&doc.body);
-            let summary = super::workspace_context::first_nonempty_compact_line(&obstruction, 160)
-                .or_else(|| super::workspace_context::first_nonempty_compact_line(&approach, 160));
+            let summary = compact_line(&doc.proof_section, 160)
+                .or_else(|| compact_line(&doc.statement_section, 160));
             out.push_str(&format!("- [DEAD] `{id}` {}", doc.frontmatter.title));
             if !doc.frontmatter.targets.is_empty() {
                 out.push_str(&format!(

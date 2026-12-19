@@ -140,12 +140,6 @@ impl WorkspaceEvaluation {
     }
 }
 
-/// Evaluate the complete workspace-wide Merkle DAG and derived epistemic states across all threads.
-/// Supports local (`lemma`) and cross-thread (`other-thread/lemma`) dependencies, two-tier conventions
-/// (thread-local overriding optional workspace-root `conventions.toml`), `CardKind` (`claim`, `definition`,
-/// `example`), unified `SRC` library excerpts (`context`, shared `conventions`, unhashed `## Notes`,
-/// `suspect`), statement locks, non-destructive excerpt verification with legacy hash compatibility,
-/// typed taint categories, and post-referee check script modification warnings.
 /// Find every card participating in a directed dependency cycle (SCC of size >= 2 or self-loop)
 /// over non-`DeadEnd` `deps` edges in deterministic O(V + E) time using Tarjan's SCC algorithm.
 fn find_cycle_nodes(ws: &Workspace) -> BTreeSet<CardKey> {
@@ -283,6 +277,12 @@ struct HashOptions {
     thread_qualified_deps: bool,
 }
 
+/// Evaluate the complete workspace-wide Merkle DAG and derived epistemic states across all threads.
+/// Supports local (`lemma`) and cross-thread (`other-thread/lemma`) dependencies, two-tier conventions
+/// (thread-local overriding optional workspace-root `conventions.toml`), `CardKind` (`claim`, `definition`,
+/// `example`), unified `SRC` library excerpts (`context`, shared `conventions`, unhashed `## Notes`,
+/// `suspect`), statement locks, non-destructive excerpt verification with legacy hash compatibility,
+/// typed taint categories, and post-referee check script modification warnings.
 pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
     evaluate_workspace_inner(ws, false)
 }

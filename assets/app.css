@@ -2956,7 +2956,7 @@ input[type="text"].settings-cap-input.is-invalid {
 }
 
 /* =========================================================================
-   Unified 3-Slot Anchored Cards + Quiet-When-Clean Mono Codes + Option A Live Sweep
+   Unified 3-Slot Anchored Cards + Quiet-When-Clean Mono Codes + Live Sweep
    ========================================================================= */
 .mono {
   font-family: var(--mono);
@@ -4360,7 +4360,7 @@ html[data-theme="balmer"][data-color-scheme="dark"] .cb-viewport {
   background-image: radial-gradient(circle, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
 }
 
-/* Layer -1 SRC provenance & excerpts: hidden by default (zero layout jump), 130ms peek on Shift.
+/* Source provenance & excerpts column: hidden by default (zero layout jump), 130ms peek on Shift.
    Suspect SRC excerpts stay visible even when clean sources are hidden. */
 .cb-edge.edge-source {
   stroke-dasharray: 2 3;
@@ -4486,7 +4486,7 @@ html[data-theme="balmer"][data-color-scheme="dark"] .cb-viewport {
   background: color-mix(in srgb, var(--live-bg) 42%, var(--card));
 }
 
-/* Layer -1 SRC slips -> 2.5px vertical LEFT rule on recessed surface */
+/* Source SRC slips -> 2.5px vertical LEFT rule on recessed surface */
 .cb-node.cb-source {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -4509,7 +4509,7 @@ html[data-theme="balmer"][data-color-scheme="dark"] .cb-viewport {
   border-color: var(--error);
 }
 
-/* Layer -1 Collapsible Paper Stacks & expanded group container frames */
+/* Collapsible Source Paper Stacks & expanded group container frames */
 .cb-src-frames {
   position: absolute;
   left: 0;
@@ -7633,9 +7633,6 @@ button:disabled,
 .ms-dot.err { background: var(--error); }
 .ms-dot.live { background: var(--live); }
 .ms-dot.mute { background: var(--subtle); }
-.t-err { color: var(--error); }
-.t-warn { color: var(--warning); }
-.t-live { color: var(--live); }
 .fw-500 { font-weight: 500; }
 
 /* Top Manuscript Bar (0px sibling control height drift in .ms-center-controls) */

@@ -675,12 +675,13 @@ pub(crate) fn run_export_command(
         let ws = Workspace::load(&root)?;
         let ws_eval = evaluate_workspace(&ws);
         let stats = if let Some(slug) = manuscript.as_deref() {
-            crate::manuscript::export_manuscript_to_gerby(
+            crate::manuscript::export_manuscript_to_gerby_with_backing(
                 &ws,
                 &ws_eval,
                 slug,
                 &gerby_dir,
                 verified_only,
+                false,
             )?
         } else {
             crate::manuscript::export_workspace_to_gerby(&ws, &ws_eval, &gerby_dir, verified_only)?

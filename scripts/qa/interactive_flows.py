@@ -13,7 +13,8 @@ from pathlib import Path
 
 from qa.cdp import (
     SimpleCDPClient,
-    drain_cdp_errors,
+    check_cdp_errors as _check_errors,
+    dispatch_key as _dispatch_key,
     eval_js,
     navigate_and_wait,
     stop_proc,
@@ -25,28 +26,6 @@ from qa.harness import start_isolated_server
 from qa.interactive_library import run_library_mutating_suites
 from qa.interactive_manuscript import run_manuscript_interactive_suite
 from qa.interactive_settings import run_settings_overlay_suite
-
-
-def _check_errors(
-    cdp: SimpleCDPClient,
-    base_url: str,
-    suite_name: str,
-    failures: list[str],
-    *,
-    allow_net_substrings: tuple[str, ...] = (),
-) -> list[str]:
-    net_errs, js_errs = drain_cdp_errors(cdp, base_url)
-    if allow_net_substrings:
-        net_errs = [e for e in net_errs if not any(sub in e for sub in allow_net_substrings)]
-    out: list[str] = []
-    if net_errs:
-        out.append(f"network errors: {net_errs}")
-    if js_errs:
-        out.append(f"js errors: {js_errs}")
-    for msg in out:
-        failures.append(f"{suite_name}: {msg}")
-        print(f"[FAIL] {suite_name:34s} -> {msg}")
-    return out
 
 
 def _suite_a_local_edit_and_409(
@@ -242,11 +221,6 @@ def _suite_d_settings_wcag_warning(cdp: SimpleCDPClient, mut_url: str, failures:
         print(f"[FAIL] flow-d-settings-wcag-live          -> {res!r}")
     elif not errs:
         print(f"[PASS] flow-d-settings-wcag-live          -> live warning `{res['warnText']}` + cleared on compliant hex, 0 reloads")
-
-
-def _dispatch_key(cdp: SimpleCDPClient, key: str, code: str, vk: int) -> None:
-    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk})
-    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk})
 
 
 def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failures: list[str]) -> None:

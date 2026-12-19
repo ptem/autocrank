@@ -291,6 +291,92 @@ fn parse_pax_path(payload: &[u8]) -> Option<String> {
     None
 }
 
+pub(crate) struct TarEntry<'a> {
+    pub name: String,
+    pub typeflag: u8,
+    pub payload: &'a [u8],
+}
+
+/// Iterate POSIX/ustar/GNU/PAX tar entries in memory, verifying every header checksum and
+/// resolving GNU LongName (`L`) and PAX (`x`, priority) extended paths.
+pub(crate) fn visit_tar_entries<'a>(
+    tar_bytes: &'a [u8],
+    archive_label: &str,
+    mut on_entry: impl FnMut(TarEntry<'a>) -> Result<std::ops::ControlFlow<()>>,
+) -> Result<()> {
+    let mut offset = 0usize;
+    let mut next_long_name: Option<String> = None;
+    let mut next_pax_path: Option<String> = None;
+
+    while offset + 512 <= tar_bytes.len() {
+        let hdr: &[u8; 512] = tar_bytes[offset..offset + 512]
+            .try_into()
+            .map_err(|_| anyhow!("invalid tar header slice"))?;
+        offset += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !verify_tar_header_checksum(hdr) {
+            bail!("corrupt tar header checksum in {archive_label}");
+        }
+        let size = parse_tar_octal(&hdr[124..136])
+            .ok_or_else(|| anyhow!("invalid tar entry size in {archive_label}"))?;
+        let size_usize = usize::try_from(size)
+            .map_err(|_| anyhow!("tar entry size overflows platform usize"))?;
+        if offset.saturating_add(size_usize) > tar_bytes.len() {
+            bail!("truncated tar entry in {archive_label}");
+        }
+        let payload = &tar_bytes[offset..offset + size_usize];
+        let padded = size_usize.div_ceil(512).saturating_mul(512);
+        offset = offset.saturating_add(padded).min(tar_bytes.len());
+
+        let typeflag = hdr[156];
+        if typeflag == b'L' {
+            next_long_name = Some(parse_tar_cstr(payload));
+            continue;
+        }
+        if typeflag == b'x' {
+            if let Some(p) = parse_pax_path(payload) {
+                next_pax_path = Some(p);
+            }
+            continue;
+        }
+        if typeflag == b'g' || typeflag == b'K' {
+            continue;
+        }
+
+        let name = if let Some(p) = next_pax_path.take() {
+            next_long_name = None;
+            p
+        } else if let Some(l) = next_long_name.take() {
+            l
+        } else {
+            let name = parse_tar_cstr(&hdr[0..100]);
+            let prefix = if &hdr[257..262] == b"ustar" {
+                parse_tar_cstr(&hdr[345..500])
+            } else {
+                String::new()
+            };
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        if on_entry(TarEntry {
+            name,
+            typeflag,
+            payload,
+        })?
+        .is_break()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Pure-Rust safe POSIX/ustar/GNU/PAX tar extractor: extracts ONLY regular files and directories
 /// strictly inside `tex_dir`, silently ignoring symlinks, hardlinks, FIFOs, and device nodes,
 /// rejecting path traversal (`..` / absolute paths), and enforcing file-count and byte caps.
@@ -306,100 +392,49 @@ fn try_extract_tar_safe(tar_bytes: &[u8], tex_dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     let tex_c = tex_dir.canonicalize()?;
-    let mut offset = 0usize;
     let mut file_count = 0usize;
     let mut total_written = 0u64;
-    let mut next_long_name: Option<String> = None;
 
-    while offset + 512 <= tar_bytes.len() {
-        let hdr: &[u8; 512] = tar_bytes[offset..offset + 512]
-            .try_into()
-            .map_err(|_| anyhow!("invalid tar header"))?;
-        offset += 512;
-        if hdr.iter().all(|&b| b == 0) {
-            break;
-        }
-        if !verify_tar_header_checksum(hdr) {
-            bail!("corrupt tar header checksum in arXiv e-print");
-        }
-        let size = parse_tar_octal(&hdr[124..136])
-            .ok_or_else(|| anyhow!("invalid tar entry size in arXiv e-print"))?;
-        let padded = ((size as usize).saturating_add(511) / 512).saturating_mul(512);
-        if offset.saturating_add(size as usize) > tar_bytes.len() {
-            bail!("truncated tar entry in arXiv e-print");
-        }
-        let payload = &tar_bytes[offset..offset + size as usize];
-        offset = offset.saturating_add(padded).min(tar_bytes.len());
-
-        let typeflag = hdr[156];
-        if typeflag == b'L' {
-            // GNU LongName for next entry
-            next_long_name = Some(parse_tar_cstr(payload));
-            continue;
-        }
-        if typeflag == b'x' {
-            if let Some(p) = parse_pax_path(payload) {
-                next_long_name = Some(p);
-            }
-            continue;
-        }
-        if typeflag == b'g' || typeflag == b'K' {
-            continue;
-        }
-
-        let raw_name = if let Some(long) = next_long_name.take() {
-            long
-        } else {
-            let name = parse_tar_cstr(&hdr[0..100]);
-            let prefix = if &hdr[257..262] == b"ustar" {
-                parse_tar_cstr(&hdr[345..500])
-            } else {
-                String::new()
-            };
-            if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            }
-        };
-
+    visit_tar_entries(tar_bytes, "arXiv e-print", |entry| {
         // Only extract regular files (0 / NUL) and directories (5); skip symlinks (2),
         // hardlinks (1), devices (3/4), FIFOs (6), and unknown types safely.
-        if !matches!(typeflag, b'0' | 0 | b'5') {
-            continue;
+        if !matches!(entry.typeflag, b'0' | 0 | b'5') {
+            return Ok(std::ops::ControlFlow::Continue(()));
         }
 
-        let clean = raw_name
+        let clean = entry
+            .name
             .trim()
             .trim_start_matches("./")
             .trim_end_matches('/');
         if clean.is_empty() || clean == "." {
-            continue;
+            return Ok(std::ops::ControlFlow::Continue(()));
         }
         if clean.contains('\0') || clean.contains('\\') {
             bail!("invalid path `{clean}` in arXiv tarball");
         }
         let dest = safe_join_strict_child(&tex_c, clean)
-            .with_context(|| format!("rejected unsafe tar entry path `{raw_name}`"))?;
+            .with_context(|| format!("rejected unsafe tar entry path `{}`", entry.name))?;
 
-        if typeflag == b'5' {
+        if entry.typeflag == b'5' {
             fs::create_dir_all(&dest)?;
-            continue;
+            return Ok(std::ops::ControlFlow::Continue(()));
         }
 
         file_count += 1;
         if file_count > MAX_EPRINT_FILES {
             bail!("arXiv tarball exceeds {MAX_EPRINT_FILES} file limit");
         }
-        total_written = total_written.saturating_add(size);
+        total_written = total_written.saturating_add(entry.payload.len() as u64);
         if total_written > MAX_EPRINT_UNCOMPRESSED_BYTES {
             bail!("arXiv tarball exceeds {MAX_EPRINT_UNCOMPRESSED_BYTES} uncompressed byte cap");
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&dest, payload)?;
-    }
+        fs::write(&dest, entry.payload)?;
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     Ok(true)
 }
 
@@ -435,7 +470,7 @@ pub(super) async fn unpack_arxiv_eprint_safe(raw_bytes: &[u8], tex_dir: &Path) -
     Ok(has_tex)
 }
 
-fn decode_xml_entities(s: &str) -> String {
+pub(super) fn decode_xml_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
@@ -876,24 +911,6 @@ pub async fn add_local_pdf_with_options(
 
 /// Download a direct HTTP/HTTPS PDF URL into `library/blobs/`, index pages via `pdftotext`,
 /// and store its canonical PDF URL so `autocrank source fetch` can re-hydrate it after `git clone`.
-pub async fn add_url_pdf(
-    root: &Path,
-    url: &str,
-    citation: Option<&str>,
-    explicit_id: Option<&str>,
-) -> Result<(String, LibrarySource)> {
-    add_url_pdf_with_options(
-        root,
-        url,
-        &PdfAddOptions {
-            citation,
-            explicit_id,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
 pub async fn add_url_pdf_with_options(
     root: &Path,
     url: &str,

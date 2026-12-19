@@ -209,7 +209,6 @@
       st.stagedMap.delete(key);
       st.expandedStaged.delete(key);
     } else {
-      if (L.isExternalOnly(src)) st.extAttestedMap.set(key, ex.body_hash);
       st.stagedMap.set(key, { body_hash: ex.body_hash, raw_sha256: ex.raw_sha256, action: "verify" });
       st.expandedStaged.delete(key);
       var ready = L.pendingExs(src).filter(function (e) { return !e.suspect && !e.is_stub; });

@@ -547,20 +547,22 @@ pub async fn inspect_cook_branch(
     let mut allowed_branch_cards: Vec<(String, String)> = Vec::new();
     for (th, cid) in &info.touched_cards {
         let rel = format!("threads/{th}/cards/{cid}.md");
-        let kind_opt =
+        let raw_opt =
             match run_git_raw_stdout(ws_root, &["show", &format!("{}:{rel}", info.merge_base)])
                 .await
-                .ok()
-                .or(
+            {
+                Ok(raw) => Some(raw),
+                Err(_) => {
                     run_git_raw_stdout(ws_root, &["show", &format!("{}:{rel}", info.branch_ref)])
                         .await
-                        .ok(),
-                ) {
-                Some(raw) => crate::workspace::split_frontmatter(&raw)
-                    .ok()
-                    .map(|(fm, _)| fm.kind),
-                None => None,
+                        .ok()
+                }
             };
+        let kind_opt = raw_opt.and_then(|raw| {
+            crate::workspace::split_frontmatter(&raw)
+                .ok()
+                .map(|(fm, _)| fm.kind)
+        });
         if matches!(kind_opt, Some(CardKind::Claim | CardKind::DeadEnd)) {
             allowed_branch_cards.push((th.clone(), cid.clone()));
         }

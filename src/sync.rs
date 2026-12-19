@@ -877,29 +877,6 @@ pub fn format_relative_age(unix_ts: i64) -> String {
     }
 }
 
-fn read_git_ref_sha(git_dir: &Path, ref_name: &str) -> Option<String> {
-    let loose = git_dir.join(ref_name);
-    if let Ok(raw) = fs::read_to_string(loose) {
-        let t = raw.trim();
-        if t.len() >= 40 && t.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(t.to_string());
-        }
-    }
-    let packed = fs::read_to_string(git_dir.join("packed-refs")).ok()?;
-    for line in packed.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
-            continue;
-        }
-        if let Some((sha, rname)) = line.split_once(' ')
-            && rname.trim() == ref_name
-        {
-            return Some(sha.trim().to_string());
-        }
-    }
-    None
-}
-
 pub(crate) enum QuickSyncRefState {
     Resolved(SyncNavIndicator),
     NeedRevList {
@@ -922,9 +899,10 @@ pub(crate) fn quick_sync_check_refs(root: &Path) -> QuickSyncRefState {
     let Some(branch) = head_raw.trim().strip_prefix("ref: refs/heads/") else {
         return QuickSyncRefState::Resolved(SyncNavIndicator::Clean);
     };
-    let local_sha = read_git_ref_sha(&dirs.common_dir, &format!("refs/heads/{branch}"));
+    let local_sha =
+        crate::git::read_ref_sha_fast(&dirs.common_dir, &format!("refs/heads/{branch}"));
     let remote_ref = format!("refs/remotes/origin/{branch}");
-    let remote_sha = read_git_ref_sha(&dirs.common_dir, &remote_ref);
+    let remote_sha = crate::git::read_ref_sha_fast(&dirs.common_dir, &remote_ref);
     if let (Some(l), Some(r)) = (local_sha, remote_sha)
         && l != r
     {

@@ -422,3 +422,30 @@ def wait_until(cdp: SimpleCDPClient, js_expr: str, timeout: float = 3.0) -> bool
             return True
         time.sleep(0.025)
     return False
+
+
+def dispatch_key(cdp: SimpleCDPClient, key: str, code: str, vk: int) -> None:
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk})
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk})
+
+
+def check_cdp_errors(
+    cdp: SimpleCDPClient,
+    base_url: str,
+    suite_name: str,
+    failures: list[str],
+    *,
+    allow_net_substrings: tuple[str, ...] = (),
+) -> list[str]:
+    net_errs, js_errs = drain_cdp_errors(cdp, base_url)
+    if allow_net_substrings:
+        net_errs = [e for e in net_errs if not any(sub in e for sub in allow_net_substrings)]
+    out: list[str] = []
+    if net_errs:
+        out.append(f"network errors: {net_errs}")
+    if js_errs:
+        out.append(f"js errors: {js_errs}")
+    for msg in out:
+        failures.append(f"{suite_name}: {msg}")
+        print(f"[FAIL] {suite_name:34s} -> {msg}")
+    return out

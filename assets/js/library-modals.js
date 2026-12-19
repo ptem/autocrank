@@ -25,12 +25,6 @@
   }
 
   L.isAnyDialogOpen = function () { return !!document.querySelector("dialog[open]"); };
-  L.closeAllDialogs = function () {
-    document.querySelectorAll("dialog[open]").forEach(function (d) {
-      if (d.id === "lib-full-modal") L.closeFullSourceModal();
-      else closeDialogEl(d);
-    });
-  };
 
   /* ---------- Quick-View PDF Modal (#lib-full-modal, 960px centered) ---------- */
   L.openFullSourceModal = function (sid, page, exSlug) {
@@ -261,7 +255,6 @@
         staged.forEach(function (it) {
           var k = L.exKey(it.src.id, it.ex.slug);
           st.stagedMap.delete(k);
-          st.extAttestedMap.delete(k);
         });
         L.closeGenericModal();
         var n = (res.body.verified && res.body.verified.length) || staged.length;

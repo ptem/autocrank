@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from qa.cdp import (
     SimpleCDPClient,
-    drain_cdp_errors,
+    check_cdp_errors as _check_errors,
     eval_js,
     navigate_and_wait,
     wait_raf_settled,
@@ -12,27 +12,9 @@ from qa.cdp import (
 )
 
 
-def _check_errors(
-    cdp: SimpleCDPClient,
-    base_url: str,
-    suite_name: str,
-    failures: list[str],
-) -> list[str]:
-    net_errs, js_errs = drain_cdp_errors(cdp, base_url)
-    out: list[str] = []
-    if net_errs:
-        out.append(f"network errors: {net_errs}")
-    if js_errs:
-        out.append(f"js errors: {js_errs}")
-    for msg in out:
-        failures.append(f"{suite_name}: {msg}")
-        print(f"[FAIL] {suite_name:34s} -> {msg}")
-    return out
-
-
 def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> None:
     """Run read-only interactive Suites 1 through 6 against `base_url`."""
-    # 1. Board HUD, Layer -1 stacks, preview drawer, and hotkeys
+    # 1. Board HUD, source paper stacks, preview drawer, and hotkeys
     navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph")
     gval = eval_js(
         cdp,

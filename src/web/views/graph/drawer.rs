@@ -492,7 +492,7 @@ pub fn render_excerpt_preview_drawer(
     )
 }
 
-/// Read-only preview drawer fragment for a collapsed Layer -1 paper stack (`GET /library/{s}/preview-drawer`).
+/// Read-only preview drawer fragment for a collapsed source paper stack (`GET /library/{s}/preview-drawer`).
 pub fn render_source_preview_drawer(
     ws: &Workspace,
     default_thread: &str,

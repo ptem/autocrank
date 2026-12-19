@@ -351,10 +351,6 @@
       return slotById[slotId] || null;
     }
 
-    function getGraph() {
-      return graph;
-    }
-
     // ---- Focus Cone Dynamic Fading (3-tier: focused, direct uses/used-by neighbors, everything else dimmed) ----
     function computeRelationMaps(activeSlotId) {
       var up = Object.create(null);
@@ -939,7 +935,6 @@
 
     return {
       setGraph: setGraph,
-      getGraph: getGraph,
       getSlot: getSlot,
       applyFocusDim: applyFocusDim,
       applyFolds: applyFolds,

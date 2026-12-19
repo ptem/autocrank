@@ -32,9 +32,7 @@ pub use format::{
 };
 #[cfg(test)]
 pub use format::{load_global_manuscript_format_from_path, save_global_manuscript_format_to_path};
-pub use gerby::{
-    export_manuscript_to_gerby, export_manuscript_to_gerby_with_backing, export_workspace_to_gerby,
-};
+pub use gerby::{export_manuscript_to_gerby_with_backing, export_workspace_to_gerby};
 pub use headings::heading_kind_label;
 pub use history::{
     HistoryApplyError, ManuscriptFilesSnapshot, ManuscriptHistoryStore, ManuscriptHistorySummary,
@@ -461,38 +459,8 @@ pub struct VerifyManuscriptOptions<'a> {
 
 /// Run deterministic pre-checks and (if clear or skipped) the standalone whole-manuscript seam referee,
 /// saving a content-hashed receipt under `.evidence/_manuscripts/<thread>/<slug>-<hash8>.json`.
-pub async fn verify_manuscript(
-    ws: &Workspace,
-    thread_slug: &str,
-    rel_path: &str,
-    driver_name: &str,
-    model_override: Option<&str>,
-    effort: EffortLevel,
-    skip_prechecks: bool,
-) -> Result<(
-    ManuscriptPrecheckReport,
-    ManuscriptVerifyReceipt,
-    Option<DriverInvocation>,
-)> {
-    verify_manuscript_with_options(
-        ws,
-        thread_slug,
-        rel_path,
-        VerifyManuscriptOptions {
-            driver_name,
-            model_override,
-            effort,
-            skip_prechecks,
-            evidence_lock: None,
-            log_tx: None,
-            cancel_rx: None,
-        },
-    )
-    .await
-}
-
-/// Like `verify_manuscript`, acquiring `evidence_lock` ONLY around `save_manuscript_receipt`,
-/// streaming live driver lines into `log_tx`, and honoring `cancel_rx` immediately.
+/// Acquires `evidence_lock` only around `save_manuscript_receipt`, streams live driver lines into
+/// `log_tx`, and honors `cancel_rx` immediately.
 pub async fn verify_manuscript_with_options(
     ws: &Workspace,
     thread_slug: &str,

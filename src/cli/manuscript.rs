@@ -17,11 +17,12 @@ use crate::cli::manuscript_struct::{
 use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, ManuscriptEngine, ManuscriptStartPreset,
-    ManuscriptVerdict, SeedTarget, WORKSPACE_MANUSCRIPT_NAMESPACE, compile_manuscript_pdf,
-    create_manuscript_with_options, evaluate_all_slot_audits, export_manuscript_bib,
-    export_manuscript_to_gerby_with_backing, inspect_manuscript, list_manuscripts,
-    load_manuscript_receipt, load_manuscript_slot_receipts, load_paper_manifest,
-    run_manuscript_prechecks_with_slot_evals, sync_manuscript_files, verify_manuscript,
+    ManuscriptVerdict, SeedTarget, VerifyManuscriptOptions, WORKSPACE_MANUSCRIPT_NAMESPACE,
+    compile_manuscript_pdf, create_manuscript_with_options, evaluate_all_slot_audits,
+    export_manuscript_bib, export_manuscript_to_gerby_with_backing, inspect_manuscript,
+    list_manuscripts, load_manuscript_receipt, load_manuscript_slot_receipts, load_paper_manifest,
+    run_manuscript_prechecks_with_slot_evals, sync_manuscript_files,
+    verify_manuscript_with_options,
 };
 use crate::merkle::{evaluate_workspace, sha256_file};
 use crate::workspace::{ThreadData, Workspace, safe_join};
@@ -449,14 +450,19 @@ pub(crate) async fn run_manuscript_command(
             let drv = resolve_driver_name(driver, eff.default_referee_driver);
             let eff_level =
                 parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
-            let (pre, receipt, inv) = verify_manuscript(
+            let (pre, receipt, inv) = verify_manuscript_with_options(
                 &ws,
                 &res.namespace,
                 &res.rel_path,
-                &drv,
-                model.as_deref(),
-                eff_level,
-                skip_prechecks,
+                VerifyManuscriptOptions {
+                    driver_name: &drv,
+                    model_override: model.as_deref(),
+                    effort: eff_level,
+                    skip_prechecks,
+                    evidence_lock: None,
+                    log_tx: None,
+                    cancel_rx: None,
+                },
             )
             .await?;
             if let Some(ref inv) = inv {

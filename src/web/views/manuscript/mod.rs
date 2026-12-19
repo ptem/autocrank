@@ -338,7 +338,6 @@ fn render_empty_manuscript_page(
     chrome: PageChrome<'_>,
 ) -> String {
     let mode = chrome.mode;
-    let csrf = escape_html(chrome.csrf_token);
     let flash = match (err, msg) {
         (Some(e), _) if !e.is_empty() => format!(
             r#"<div class="ms-flash is-err" role="alert">{}</div>"#,
@@ -354,50 +353,13 @@ fn render_empty_manuscript_page(
         r#"<p class="muted">No manuscripts have been created in this workspace yet.</p>"#
             .to_string()
     } else {
-        let mut thread_opts = String::from(r#"<option value="">None (empty draft)</option>"#);
-        for (ts, td) in &ws.threads {
-            thread_opts.push_str(&format!(
-                r#"<option value="{ts_esc}">{ts_esc} &mdash; {title_esc}</option>"#,
-                ts_esc = escape_html(ts),
-                title_esc = escape_html(&td.config.title),
-            ));
-        }
-        format!(
-            r##"<form method="post" action="/manuscript/new" class="form-stack ms-empty-form" data-no-dirty="1">
-  <input type="hidden" name="csrf" value="{csrf}" />
-  <label>Paper title
-    <input type="text" name="title" placeholder="e.g. Uniform Spectral Gaps in Cayley Graphs" required />
-  </label>
-  <label>Slug (optional)
-    <input type="text" name="slug" placeholder="auto-derived from title" />
-  </label>
-  <label>Authors (comma-separated, optional)
-    <input type="text" name="authors" placeholder="A. Author, B. Collaborator" />
-  </label>
-  <div class="ms-fmt-grid">
-    <label>Starting preset
-      <select name="preset">
-        <option value="paper" selected>Paper (amsart &middot; abstract)</option>
-        <option value="notes">Notes (article &middot; no abstract)</option>
-      </select>
-    </label>
-    <label>Engine
-      <select name="engine">
-        <option value="tex" selected>LaTeX (paper.tex)</option>
-        <option value="typst">Typst (paper.typ)</option>
-      </select>
-    </label>
-  </div>
-  <div class="ms-fmt-grid">
-    <label>Seed from thread (optional)
-      <select name="seed_thread">{thread_opts}</select>
-    </label>
-    <label>Or seed cone of card (optional)
-      <input type="text" name="seed_for" class="mono" placeholder="thread/card-slug" />
-    </label>
-  </div>
-  <div><button type="submit" class="btn primary">Create first manuscript</button></div>
-</form>"##
+        dialogs::render_new_manuscript_form(
+            ws,
+            chrome.csrf_token,
+            "form-stack ms-empty-form",
+            "auto-derived from title",
+            None,
+            "Create first manuscript",
         )
     };
     let body = format!(

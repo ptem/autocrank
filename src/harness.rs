@@ -991,10 +991,6 @@ fn is_checked_workspace_path(rel: &Path) -> bool {
     )
 }
 
-fn is_in_git_merge(ws_root: &Path) -> bool {
-    crate::git::is_git_merge_in_progress(ws_root)
-}
-
 fn format_stale_preview(prefix: &str, cards: &[String], max_show: usize) -> Option<String> {
     if cards.is_empty() {
         return None;
@@ -1025,18 +1021,10 @@ fn collect_katex_post_warnings(ws_root: &Path, edited_rel: &Path, rel_str: &str)
                 warnings.push(format!("{rel_str}: {w}"));
             }
         }
-    } else if is_card_path(edited_rel) {
-        if let Ok(raw) = fs::read_to_string(&abs_path) {
-            for w in crate::markdown::lint_card_markdown_file(&raw) {
-                warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
-            }
-        }
-    } else if rel_str.starts_with("threads/")
-        && rel_str.contains("/notes/")
-        && rel_str.to_ascii_lowercase().ends_with(".md")
+    } else if is_card_path(edited_rel)
         && let Ok(raw) = fs::read_to_string(&abs_path)
     {
-        for w in crate::markdown::lint_katex_markdown(&raw) {
+        for w in crate::markdown::lint_card_markdown_file(&raw) {
             warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
         }
     }
@@ -1180,7 +1168,7 @@ fn collect_stale_post_warnings(
 }
 
 fn collect_post_edit_feedback(ws_root: &Path, edited_rel: &Path) -> (Vec<String>, Vec<String>) {
-    if is_in_git_merge(ws_root) {
+    if crate::git::is_git_merge_in_progress(ws_root) {
         // While resolving a multi-file merge conflict one file at a time, only validate that
         // the file just edited no longer contains raw Git conflict markers (plus excerpt integrity).
         let mut errs = Vec::new();
@@ -2415,7 +2403,7 @@ mod tests {
             assert_eq!(sym_ext.exit_code, 2);
         }
 
-        // 6. Linked-worktree `.git` file (`gitdir:`) with `MERGE_HEAD` is detected by `is_in_git_merge`.
+        // 6. Linked-worktree `.git` file (`gitdir:`) with `MERGE_HEAD` is detected by `is_git_merge_in_progress`.
         let wt_fake = tempdir().unwrap();
         let git_meta = tempdir().unwrap();
         fs::write(
@@ -2423,9 +2411,9 @@ mod tests {
             format!("gitdir: {}\n", git_meta.path().display()),
         )
         .unwrap();
-        assert!(!is_in_git_merge(wt_fake.path()));
+        assert!(!crate::git::is_git_merge_in_progress(wt_fake.path()));
         fs::write(git_meta.path().join("MERGE_HEAD"), "0123456789abcdef\n").unwrap();
-        assert!(is_in_git_merge(wt_fake.path()));
+        assert!(crate::git::is_git_merge_in_progress(wt_fake.path()));
 
         // 7. `autocrank thread reopen` and settled `thread.toml` status/mode edits are blocked,
         //    while updating `exports` on a settled thread's `thread.toml` is allowed.

@@ -274,17 +274,17 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
         (
             "/t/{thread}/api/preview",
             Method::POST,
-            post(workbench::preview_claim_handler),
+            post(workbench_jobs::preview_claim_handler),
         ),
         (
             "/t/{thread}/api/preview-md",
             Method::POST,
-            post(workbench::preview_md_handler),
+            post(workbench_jobs::preview_md_handler),
         ),
         (
             "/t/{thread}/api/preview-excerpt",
             Method::POST,
-            post(workbench::preview_excerpt_handler),
+            post(workbench_jobs::preview_excerpt_handler),
         ),
         (
             "/api/jobs/{job_id}/stream",

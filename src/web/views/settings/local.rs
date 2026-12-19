@@ -8,13 +8,13 @@ use crate::model::EffortLevel;
 use crate::settings::{
     ColorScheme, DEFAULT_SYNC_AUTO_CHECK_SECS, DriverProbe, EditorDefault, EffectiveSettings,
     LocalSettingsFile, PreviewWidth, SettingsScope, format_model_label, normalize_theme,
-    repo_settings_path, user_settings_path,
+    user_settings_path,
 };
 use crate::workspace::Workspace;
 
 const LOCAL_FORM_ID: Option<&str> = Some("settings-local-form");
 
-fn scope_subtitle(ws: &Workspace, scope: SettingsScope) -> String {
+fn scope_subtitle(scope: SettingsScope) -> String {
     match scope {
         SettingsScope::Global => {
             let path = user_settings_path()
@@ -26,7 +26,6 @@ fn scope_subtitle(ws: &Workspace, scope: SettingsScope) -> String {
             )
         }
         SettingsScope::Repo => {
-            let _ = repo_settings_path(&ws.root);
             "Overrides global defaults for this repository (<code>.autocrank/local.toml</code>, gitignored). Changes save automatically.".to_string()
         }
     }
@@ -369,7 +368,7 @@ pub(super) fn render_appearance_layout_panel(
     );
     let wb_board_blocks =
         render_workbench_and_board_blocks(active_cfg, repo_cfg, inherited_for_repo, is_repo);
-    let sub = scope_subtitle(ws, scope);
+    let sub = scope_subtitle(scope);
 
     format!(
         r#"<section class="settings-panel" data-settings-panel="appearance" data-panel-label="Appearance &amp; Layout"{hidden}>
@@ -803,7 +802,7 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
     }
     let sync_ctrl = format!(r#"<div class="settings-radio-group">{sync_r}</div>"#);
 
-    let sub = scope_subtitle(ws, scope);
+    let sub = scope_subtitle(scope);
     let r_dev = render_inline_row(
         Some("default_dev_driver"),
         RowOverrideState::for_local(is_repo, repo_cfg.default_dev_driver.is_some()),

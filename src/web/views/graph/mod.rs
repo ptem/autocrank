@@ -151,7 +151,7 @@ fn render_board_toolbar_and_hud(
             )
         };
         format!(
-            r#"<button type="button" id="cb-sources-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle Layer -1 library SRC excerpts (S, or hold Shift to peek)"><span class="hud-led" aria-hidden="true"></span><span>{lbl}</span></button>"#,
+            r#"<button type="button" id="cb-sources-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle library SRC excerpts (S, or hold Shift to peek)"><span class="hud-led" aria-hidden="true"></span><span>{lbl}</span></button>"#,
         )
     } else {
         String::new()
@@ -258,7 +258,7 @@ pub fn render_graph_page_with_opts(
         .filter(|(_, cfg)| matches!(cfg, DriverConfig::Cli { .. }))
         .collect();
 
-    // Compute positive stage coordinate shift so Layer -1 sources & top cycle arcs never clip.
+    // Compute positive stage coordinate shift so left-column sources & top cycle arcs never clip.
     let mut all_min_x = layout.min_x;
     let mut all_min_y = layout.min_y;
     let mut all_max_x = layout.max_x;

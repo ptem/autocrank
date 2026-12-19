@@ -9,7 +9,6 @@ pub use prompt::*;
 
 use crate::model::*;
 use anyhow::{Result, anyhow, bail};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
@@ -150,12 +149,6 @@ pub(super) fn format_numbered_source(raw: &str) -> String {
         ));
     }
     out
-}
-
-pub(super) fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
 }
 
 /// Validate a user-supplied git revision reference against an explicit safe allowlist

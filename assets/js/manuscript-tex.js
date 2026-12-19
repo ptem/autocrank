@@ -802,7 +802,6 @@
       ensureCodePane: ensureCodePane,
       clearSourceJump: clearSourceJump,
       jumpToSourceBlock: jumpToSourceBlock,
-      jumpToSourceLine: jumpToSourceLine,
       renderFlash: renderFlash,
       scrollRawTextareaToLine: scrollRawTextareaToLine,
       consumeJumpLine: consumeJumpLine,

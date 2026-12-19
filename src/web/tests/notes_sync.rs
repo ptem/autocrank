@@ -298,7 +298,7 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
     ));
     let app = build_router(st);
 
-    // 1. Ledger page renders the 2A shell, hides empty legacy sources, and includes shadowed override
+    // 1. Ledger page renders the split shell, hides empty legacy sources, and includes shadowed override
     let resp = app
         .clone()
         .oneshot(

@@ -29,7 +29,7 @@ window.__autocrankBoardLayers = function (ctx) {
   var openDeadSkirtCardId = null;
   var openUnattachedDead = false;
 
-  // ---- Layer -1 Collapsible Paper Stacks ----
+  // ---- Collapsible Source Paper Stacks ----
   var D = window.autocrankDom;
   var escHtml = D.esc;
   function chevSvg() {
@@ -191,7 +191,7 @@ window.__autocrankBoardLayers = function (ctx) {
   function layoutSourceStacks() {
     if (!hasAnyMultiSource || !nodesWrap || !srcFramesEl || !stackEdgesG) return;
 
-    // Hide static source edges once; dynamic <g id="cb-stack-edges"> renders all Layer -1 wires
+    // Hide static source edges once; dynamic <g id="cb-stack-edges"> renders all source stack wires
     if (staticEdgesG) {
       Array.from(staticEdgesG.querySelectorAll(".edge-source")).forEach(function (p) {
         p.style.display = "none";
