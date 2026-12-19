@@ -691,6 +691,42 @@ fn check_no_leftovers_for_delete_src(
     Ok(())
 }
 
+fn collect_note_subdir_moves(
+    src_dir: &Path,
+    dst_dir: &Path,
+    dst_thread: &str,
+    moved_rel_files: &BTreeSet<String>,
+    moved_note_rels: &mut BTreeSet<String>,
+    note_moves: &mut Vec<(PathBuf, PathBuf, String)>,
+) -> Result<()> {
+    let src_notes = src_dir.join("notes");
+    for sub in ["figures", "scripts"] {
+        let sub_dir = src_notes.join(sub);
+        if !sub_dir.is_dir() {
+            continue;
+        }
+        let mut rels = Vec::new();
+        collect_files_recursive(&src_notes, &sub_dir, &mut rels)?;
+        rels.sort();
+        for sub_rel in rels {
+            let rel = format!("notes/{sub_rel}");
+            if moved_rel_files.contains(&rel) || moved_note_rels.contains(&rel) {
+                continue;
+            }
+            let from = src_notes.join(&sub_rel);
+            let to = dst_dir.join("notes").join(&sub_rel);
+            if to.exists() {
+                bail!(
+                    "note asset collision: `threads/{dst_thread}/notes/{sub_rel}` already exists"
+                );
+            }
+            moved_note_rels.insert(rel);
+            note_moves.push((from, to, sub_rel));
+        }
+    }
+    Ok(())
+}
+
 /// Merge all cards, exports, imports, and notes from `src_thread` into `dst_thread`.
 pub fn merge_thread(
     root: &Path,
@@ -769,6 +805,15 @@ pub fn merge_thread(
         moved_note_rels.insert(rel);
         note_moves.push((from, to, target_name));
     }
+
+    collect_note_subdir_moves(
+        &src_td.dir,
+        &dst_td.dir,
+        dst_thread,
+        &moved_rel_files,
+        &mut moved_note_rels,
+        &mut note_moves,
+    )?;
 
     if delete_src {
         check_no_leftovers_for_delete_src(

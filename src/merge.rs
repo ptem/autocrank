@@ -70,6 +70,8 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
                         | "sage"
                         | "gp"
                         | "nix"
+                        | "html"
+                        | "svg"
                 ) && let Ok(meta) = fs::metadata(&p)
                     && meta.len() <= 2 * 1024 * 1024
                     && let Ok(text) = fs::read_to_string(&p)

@@ -731,34 +731,56 @@ fn render_thread_overview_context(
 
     if !td.notes.is_empty() {
         out.push_str("\n## Notes & Scratch\n");
-        for n in &td.notes {
-            if n.is_manuscript() {
-                out.push_str(&format!("- `notes/{}`\n", n.slug));
-                continue;
-            }
-            let all_headings: Vec<&str> = n
-                .raw_text
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.starts_with("## ") || l.starts_with("# "))
-                .collect();
-            if all_headings.is_empty() {
-                out.push_str(&format!("- `notes/{}`\n", n.slug));
-            } else {
-                const MAX_HEADINGS: usize = 20;
-                let shown: Vec<&str> = all_headings.iter().copied().take(MAX_HEADINGS).collect();
-                let more = if all_headings.len() > MAX_HEADINGS {
-                    format!(" / ... (+{} more)", all_headings.len() - MAX_HEADINGS)
-                } else {
-                    String::new()
-                };
-                out.push_str(&format!(
-                    "- `notes/{}` ({}{more})\n",
-                    n.slug,
-                    shown.join(" / ")
-                ));
-            }
+        render_notes_overview_lines(&td.notes, out);
+    }
+}
+
+fn strip_optional_frontmatter(raw: &str) -> &str {
+    match crate::model::strip_frontmatter_block(raw) {
+        Ok(Some((_, body, _))) => body,
+        _ => raw,
+    }
+}
+
+fn extract_note_headings(raw: &str) -> Vec<&str> {
+    let body = strip_optional_frontmatter(raw);
+    let mut fence = FenceState::default();
+    let mut out = Vec::new();
+    for line in body.lines() {
+        if fence.step(line) {
+            continue;
         }
+        let trimmed = line.trim();
+        if trimmed.starts_with("## ") || trimmed.starts_with("# ") {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+fn render_notes_overview_lines(notes: &[NoteDoc], out: &mut String) {
+    const MAX_HEADINGS: usize = 20;
+    for n in notes {
+        if n.is_manuscript() {
+            out.push_str(&format!("- `notes/{}`\n", n.slug));
+            continue;
+        }
+        let all_headings = extract_note_headings(&n.raw_text);
+        if all_headings.is_empty() {
+            out.push_str(&format!("- `notes/{}`\n", n.slug));
+            continue;
+        }
+        let shown: Vec<&str> = all_headings.iter().copied().take(MAX_HEADINGS).collect();
+        let more = if all_headings.len() > MAX_HEADINGS {
+            format!(" / ... (+{} more)", all_headings.len() - MAX_HEADINGS)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "- `notes/{}` ({}{more})\n",
+            n.slug,
+            shown.join(" / ")
+        ));
     }
 }
 
@@ -1073,9 +1095,10 @@ fn scan_inline_open_questions(raw_line: &str, out: &mut Vec<String>) {
 /// Extract open questions from Markdown prose: line-start `? ...` / `[?] ...` / `[? ...]`
 /// and inline `[? ...]` spans outside fenced code blocks, inline code, and `$...$`/`$$...$$` math.
 pub fn extract_open_questions_from_markdown(md: &str) -> Vec<String> {
+    let body = strip_optional_frontmatter(md);
     let mut out = Vec::new();
     let mut fence = FenceState::default();
-    for raw_line in md.lines() {
+    for raw_line in body.lines() {
         if fence.step(raw_line) {
             continue;
         }

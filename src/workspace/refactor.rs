@@ -1098,16 +1098,26 @@ mod tests {
         .unwrap();
         fs::create_dir_all(root.join("threads/side/notes/figures")).unwrap();
         fs::write(root.join("threads/side/notes/figures/fig1.png"), "png").unwrap();
+        fs::create_dir_all(root.join("threads/side/notes/scripts")).unwrap();
+        fs::write(
+            root.join("threads/side/notes/scripts/sweep.py"),
+            "print(1)\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("threads/side/notes/misc")).unwrap();
+        fs::write(root.join("threads/side/notes/misc/extra.dat"), "raw").unwrap();
 
-        // Refuses --delete-src atomically BEFORE moving cards when nested notes/figures/fig1.png remains:
+        // Refuses --delete-src atomically BEFORE moving cards when unowned nested notes/misc/extra.dat remains:
         assert!(merge_thread(root, "side", "main", true, false).is_err());
         assert!(root.join("threads/side/cards/s1.md").is_file());
-        fs::remove_dir_all(root.join("threads/side/notes/figures")).unwrap();
+        fs::remove_dir_all(root.join("threads/side/notes/misc")).unwrap();
 
         let res = merge_thread(root, "side", "main", true, false).unwrap();
         assert!(res.deleted_src);
         assert!(!root.join("threads/side").exists());
         assert!(root.join("threads/main/cards/s1.md").is_file());
+        assert!(root.join("threads/main/notes/figures/fig1.png").is_file());
+        assert!(root.join("threads/main/notes/scripts/sweep.py").is_file());
         assert!(
             root.join("threads/main/notes/scratch-from-side.md")
                 .is_file()
