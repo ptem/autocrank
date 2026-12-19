@@ -150,7 +150,7 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 - **`conventions = ["..."]`:** links workspace-root shared notation entries from `conventions.toml` (including `source_notation` mappings from paper symbols to workspace symbols).
 - **`pages` and `page_start`:** record the page reference and open the side-by-side Library PDF viewer directly to that page.
 
-![Library SRC card view showing the collapsible Source to Excerpt tree on the left, USED BY, CONTEXT, and SHARED CONVS metadata, verbatim Markdown editor, live KaTeX preview, Flag as suspect, Verify excerpt against PDF, and the side-by-side PDF viewer](./images/cards-library-src.png)
+![Library Excerpts view showing the unified source and excerpt outline rail on the left, paper notation table, rendered KaTeX excerpt statements with dependency and citation backlinks, and the synced light-paper PDF viewer on the right](./images/cards-library-src.png)
 
 ### Library card states
 

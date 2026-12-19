@@ -71,11 +71,15 @@ Even at 56 cards and 72 dependencies across 5 interacting research threads, the 
 
 ![Two-pane Conventions Index of notation showing By scope and By paper toggles, Slice filter, and Details, Edit, and Macros inspector on the right](./images/conventions-ledger.png)
 
-## Library and side-by-side excerpt verifier
+## Library (`Sources`, `Excerpts`, and `Verify`)
 
-Open the **Library** tab to add papers by arXiv ID, DOI, `.bib` file, grouped reference (`stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`), manual citation, direct `https://...pdf` URL, or local PDF, attach git-tracked Markdown transcripts under `library/transcripts/`, run offline full-text search across excerpts, arXiv `.tex`, transcripts, and PDF caches (with exact per-source hit counts and truncation notices), inspect **Used by** and **Audited by** backlinks, edit source metadata safely (with citation blast-radius confirmation when citing cards hold receipts), record or clear confirmed published **Errata** on excerpts without invalidating verbatim verification, review non-blocking PDF/TeX import hygiene flags (dismissible only by a human), or verify an excerpt side by side against its PDF page or attached transcript (switching cleanly between **PDF** and **Transcript** when a source has both). Excerpt verification is human-only: agents leave newly created excerpts `draft` or `ocr_unverified` for you to confirm here or in an interactive terminal.
+Open the **Library** tab to manage papers and excerpts across three views:
 
-![Library excerpt verifier showing a verified excerpt with Audited by backlinks and live KaTeX preview on the left and the source PDF open to page 10 on the right](./images/library-verifier.png)
+- **Sources:** browse all registered sources (arXiv IDs, DOIs, `.bib` files, `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, manual citations, direct PDF URLs, local PDFs, and Markdown transcripts) in a multi-column **Cards** grid or **Table** view grouped into **Needs attention**, **Active threads**, and **Reference shelf**. Click a row to inspect excerpts in the side preview rail, click **PDF** for an inline Quick-View PDF modal, filter by thread, document state, or kind, or select multiple sources to open in **Excerpts** or copy BibTeX in bulk.
+- **Excerpts:** inspect one paper's excerpts beside its synced light-paper PDF (with an optional dark-paper toggle and **Hi-res** render mode) or attached Markdown transcript, navigate between open papers and theorem outlines in the collapsible left rail, expand the paper-to-workspace **Notation** table (with a direct link to **Conventions -> By paper**), peek prerequisite excerpts inline, and double-click an excerpt header or note body for inline editing (with live display-math preview and a two-column conventions checklist).
+- **Verify:** work through unverified excerpts grouped by source with a synced page viewer on the right, side-by-side arXiv `.tex` diffs, suspect and missing-PDF safety gates, and an atomic pre-commit sign-off modal. Excerpt verification, suspect resolution, and import scan flag dismissal stay human-only.
+
+![Library Verify view showing the per-paper verification queue on the left, a suspect excerpt notice with Audit as claim and Resolve flag actions in the center, and the synced source PDF page on the right](./images/library-verifier.png)
 
 ## Manuscript workbench (`/manuscript`)
 
