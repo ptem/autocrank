@@ -7,13 +7,17 @@ use crate::crystallize::{
 use crate::manuscript::{VerifyManuscriptOptions, verify_manuscript_with_options};
 use crate::markdown::escape_html;
 use crate::model::{CardKind, CheckKind};
-use crate::runners::compile_pdf;
+use crate::runners::{
+    LabScriptOutcome, LabScriptResolveError, LabScriptRunOpts, bwrap_sandbox_available,
+    compile_pdf, resolve_lab_script_path, run_lab_script,
+};
 use crate::web::http::{
     form_error_response, load_ws_api, load_ws_cached, require_thread, save_err_response,
     save_ok_response, serve_pdf_file, verify_mutation, wants_json,
 };
 use crate::web::state::{
-    AppState, append_job_line, next_job_id, register_job, try_claim_active_job,
+    AppState, append_job_line, next_job_id, register_cancellable_job, register_job,
+    try_claim_active_job,
 };
 use crate::web::types::{etag_matches, percent_encode_query};
 use crate::web::views;
@@ -1118,12 +1122,33 @@ pub async fn revert_figure_handler(
     }
     let _lock = state.notes_lock.lock().await;
     match revert_figure_to_revision(&state.root, &thread, &req.rel, req.target_sha.as_deref()) {
-        Ok(restored_sha) => Json(serde_json::json!({
-            "ok": true,
-            "rel": req.rel,
-            "restored_sha": restored_sha,
-        }))
-        .into_response(),
+        Ok(restored_sha) => {
+            let fig_path = state
+                .root
+                .join("threads")
+                .join(&thread)
+                .join("notes/figures")
+                .join(&req.rel);
+            let (mtime_ms, size) = fs::metadata(&fig_path)
+                .map(|md| {
+                    let mt = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    (mt, md.len())
+                })
+                .unwrap_or((0, 0));
+            Json(serde_json::json!({
+                "ok": true,
+                "rel": req.rel,
+                "restored_sha": restored_sha,
+                "mtime_ms": mtime_ms,
+                "size": size,
+            }))
+            .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -1451,4 +1476,184 @@ fn verify_dirty_trail_sha(
             .into_response());
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct RunLabScriptReq {
+    rel: String,
+}
+
+pub async fn run_lab_script_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Json(req): Json<RunLabScriptReq>,
+) -> Response {
+    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
+        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid thread slug" })),
+        )
+            .into_response();
+    }
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown thread `{thread}`") })),
+        )
+            .into_response();
+    };
+    let resolved = match resolve_lab_script_path(&ws, td, &req.rel) {
+        Ok(r) => r,
+        Err(LabScriptResolveError::NotFound(msg)) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(LabScriptResolveError::Invalid(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    let job_id = next_job_id("lab-script");
+    let active_key = format!("lab-script:{thread}:{}", resolved.norm_rel);
+    let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
+        Ok(g) => g,
+        Err(existing_id) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("notes/scripts/{} is already running", resolved.norm_rel),
+                    "job_id": existing_id,
+                })),
+            )
+                .into_response();
+        }
+    };
+    let Ok(permit) = Arc::clone(&state.lab_script_sem).try_acquire_owned() else {
+        drop(active_guard);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "At most 2 Lab scripts can run at once; wait or stop an active run."
+            })),
+        )
+            .into_response();
+    };
+
+    let sandboxed = bwrap_sandbox_available();
+    let (finish_guard, cancel_rx) = register_cancellable_job(&state, job_id.clone());
+    append_job_line(
+        &state,
+        &job_id,
+        format!(
+            "[autocrank] running notes/scripts/{} ({})",
+            resolved.norm_rel,
+            if sandboxed {
+                "sandbox: bwrap (ro-fs, no-net)"
+            } else {
+                "sandbox: off (env allowlist + limits only)"
+            }
+        ),
+    );
+
+    let rel_resp = resolved.norm_rel.clone();
+    let st_bg = Arc::clone(&state);
+    let jid_bg = job_id.clone();
+    let thread_bg = thread.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _active_guard = active_guard;
+        let _finish_guard = finish_guard;
+        let Some(td_bg) = ws.threads.get(&thread_bg) else {
+            append_job_line(
+                &st_bg,
+                &jid_bg,
+                format!("[error] unknown thread `{thread_bg}`"),
+            );
+            return;
+        };
+        let st_line = Arc::clone(&st_bg);
+        let jid_line = jid_bg.clone();
+        let res = run_lab_script(
+            &ws,
+            td_bg,
+            &resolved,
+            LabScriptRunOpts {
+                cancel_rx: Some(cancel_rx),
+                ..LabScriptRunOpts::default()
+            },
+            move |stream_tag, line| {
+                // Always prefix child output so raw stdout/stderr can never spoof `[done]` / `[error]`.
+                let prefixed = if stream_tag == "stderr" {
+                    format!("[stderr] {line}")
+                } else {
+                    format!("  {line}")
+                };
+                append_job_line(&st_line, &jid_line, prefixed);
+            },
+        )
+        .await;
+
+        let terminal = match res {
+            Ok(report) => match report.outcome {
+                LabScriptOutcome::Exited(0) => {
+                    let mode_tag = if report.sandboxed { "bwrap" } else { "local" };
+                    format!("[done] exit=0 ({}ms, {mode_tag})", report.duration_ms)
+                }
+                LabScriptOutcome::Exited(code) => {
+                    format!("[error] exit={code} ({}ms)", report.duration_ms)
+                }
+                LabScriptOutcome::TimedOut => {
+                    format!("[error] timed out after {}ms", report.duration_ms)
+                }
+                LabScriptOutcome::Cancelled => {
+                    format!("[error] cancelled ({}ms)", report.duration_ms)
+                }
+                LabScriptOutcome::OutputLimitExceeded {
+                    is_stderr,
+                    limit_bytes,
+                } => {
+                    let stream = if is_stderr { "stderr" } else { "stdout" };
+                    format!(
+                        "[error] {stream} limit exceeded ({limit_bytes} bytes); script terminated"
+                    )
+                }
+            },
+            Err(e) => format!("[error] {e}"),
+        };
+        append_job_line(&st_bg, &jid_bg, terminal);
+    });
+
+    let encoded_jid = percent_encode_query(&job_id);
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "job_id": job_id,
+            "rel": rel_resp,
+            "sandboxed": sandboxed,
+            "stream_url": format!("/api/jobs/{encoded_jid}/stream"),
+            "cancel_url": format!("/api/jobs/{encoded_jid}/cancel"),
+        })),
+    )
+        .into_response()
 }

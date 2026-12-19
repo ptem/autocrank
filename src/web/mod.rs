@@ -277,6 +277,11 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(notes::revert_figure_handler),
         ),
         (
+            "/t/{thread}/notes/scripts/run",
+            Method::POST,
+            post(notes::run_lab_script_handler),
+        ),
+        (
             "/t/{thread}/notes/crystallize/single",
             Method::POST,
             post(notes::crystallize_single_handler),

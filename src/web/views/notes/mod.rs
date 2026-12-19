@@ -872,6 +872,7 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
                 "ext": s.ext,
                 "preview": s.preview,
                 "run_cmd": s.run_cmd,
+                "runnable": s.runnable,
             })
         })
         .collect();
@@ -882,6 +883,7 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
                 "rel": a.rel,
                 "ext": a.ext,
                 "mtime_ms": a.mtime_ms,
+                "size": a.size_bytes,
                 "rev_count": a.rev_count,
             })
         })

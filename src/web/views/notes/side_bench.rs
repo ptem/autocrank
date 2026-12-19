@@ -74,6 +74,7 @@ fn collect_lab_assets_rec(
             rel,
             ext,
             mtime_ms,
+            size_bytes: md.len(),
             referenced,
             rev_count,
         });
@@ -118,12 +119,14 @@ pub(super) fn collect_lab_scripts(ws: &Workspace, td: &ThreadData) -> Vec<LabScr
         }
         let rel_from_root = format!("threads/{}/notes/scripts/{name}", td.slug);
         let run_cmd = build_script_run_cmd(&ext, &rel_from_root, has_direnv, has_flake);
+        let runnable = crate::runners::is_lab_script_runnable(ws, td, &ext);
         out.push(LabScriptItem {
             rel: name.to_string(),
             ext,
             size_bytes: md.len(),
             preview,
             run_cmd,
+            runnable,
         });
     }
     out
@@ -438,7 +441,7 @@ pub(super) fn render_side_bench(ctx: SideBenchCtx<'_>) -> String {
     };
 
     let fig_panel = render_figure_panel(&td.slug, assets, mode, default_tab == "figure");
-    let scr_panel = render_script_panel(scripts, default_tab == "script");
+    let scr_panel = render_script_panel(scripts, mode, default_tab == "script");
     let tp_panel = render_touchpoints_panel(touchpoints, default_tab == "touchpoints");
 
     let fig_lbl = if fig_cnt > 0 {
@@ -624,14 +627,14 @@ fn render_figure_panel(
     )
 }
 
-fn render_script_panel(scripts: &[LabScriptItem], active: bool) -> String {
+fn render_script_panel(scripts: &[LabScriptItem], mode: AccessMode, active: bool) -> String {
     let hidden = if active { "" } else { " hidden" };
     if scripts.is_empty() {
         return format!(
             r#"<div class="lab-bench-panel" data-bench-panel="script"{hidden}>
   <div class="lab-bench-empty">
     <div class="small"><strong>No scripts in <code>notes/scripts/</code> yet.</strong></div>
-    <div class="small muted">Exploratory Python, Sage, or PARI probes placed in <code>notes/scripts/</code> appear here with one-click copy run commands and clean snapshot graduation into <code>checks/</code>.</div>
+    <div class="small muted">Exploratory Python, Sage, or PARI probes placed in <code>notes/scripts/</code> appear here with bounded in-browser execution and clean snapshot graduation into <code>checks/</code>.</div>
   </div>
 </div>"#
         );
@@ -649,13 +652,37 @@ fn render_script_panel(scripts: &[LabScriptItem], active: bool) -> String {
             sz = s.size_bytes,
         ));
     }
+    let run_btn = if !mode.is_read_only() {
+        let hide_run = if first.runnable { "" } else { " hidden" };
+        format!(
+            r#"<button type="button" id="lab-script-run-btn" class="lab-mini-btn primary"{hide_run}>&#x25B6; Run</button>"#
+        )
+    } else {
+        String::new()
+    };
+    let out_drawer = if !mode.is_read_only() {
+        r#"  <div id="lab-script-out" class="lab-script-out" hidden>
+    <div class="lab-script-out-head">
+      <span id="lab-script-out-status" class="mono small">Running...</span>
+      <span id="lab-script-out-fig-cue" class="lab-script-out-cue" hidden></span>
+      <button type="button" id="lab-script-out-clear" class="lab-mini-btn">Hide</button>
+    </div>
+    <pre id="lab-script-out-log" class="lab-script-out-log"></pre>
+  </div>"#
+    } else {
+        ""
+    };
     format!(
         r#"<div class="lab-bench-panel" data-bench-panel="script"{hidden}>
   <div class="lab-stage-head">
     <code id="lab-script-name" class="truncate">notes/scripts/{name}</code>
-    <button type="button" id="lab-script-copy-cmd" class="lab-mini-btn" data-copy-text="{cmd}">Copy run cmd</button>
+    <div class="lab-stage-actions">
+      {run_btn}
+      <button type="button" id="lab-script-copy-cmd" class="lab-mini-btn" data-copy-text="{cmd}">Copy run cmd</button>
+    </div>
   </div>
   <div class="lab-script-cmd-line mono small muted truncate" id="lab-script-cmd-preview" title="{cmd}">{cmd}</div>
+{out_drawer}
   <pre id="lab-script-code" class="lab-script-code"><code>{code}</code></pre>
   <div class="lab-asset-group">
     <div class="lab-group-lbl">Scripts in thread ({cnt})</div>

@@ -355,6 +355,7 @@ pub struct LabAssetItem {
     pub rel: String,
     pub ext: String,
     pub mtime_ms: u64,
+    pub size_bytes: u64,
     pub referenced: bool,
     pub rev_count: usize,
 }
@@ -366,6 +367,7 @@ pub struct LabScriptItem {
     pub size_bytes: u64,
     pub preview: String,
     pub run_cmd: String,
+    pub runnable: bool,
 }
 
 #[derive(Debug, Clone)]

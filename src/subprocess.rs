@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -274,6 +275,310 @@ async fn run_command_bounded_with_grace(
     }
 }
 
+/// Default byte caps for live-streamed exploratory Lab scripts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StreamCaps {
+    pub(crate) max_stdout_bytes: usize,
+    pub(crate) max_stderr_bytes: usize,
+    pub(crate) max_line_bytes: usize,
+}
+
+impl Default for StreamCaps {
+    fn default() -> Self {
+        Self {
+            max_stdout_bytes: 2 * 1024 * 1024,
+            max_stderr_bytes: 512 * 1024,
+            max_line_bytes: 4 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug)]
+pub(crate) enum StreamOutcome {
+    Completed(ExitStatus),
+    OutputLimitExceeded {
+        stream: StreamKind,
+        limit_bytes: usize,
+    },
+    Cancelled,
+    TimedOut,
+}
+
+enum StreamingWaitResult {
+    Exited(ExitStatus),
+    Cancelled,
+    TimedOut,
+    LimitExceeded(StreamKind, usize),
+}
+
+fn emit_stream_line<F>(on_line: &F, kind: StreamKind, line_buf: &mut Vec<u8>, truncated: &mut bool)
+where
+    F: Fn(StreamKind, String) + Send + Sync + 'static,
+{
+    if line_buf.last() == Some(&b'\r') {
+        line_buf.pop();
+    }
+    let mut line = String::from_utf8_lossy(line_buf).into_owned();
+    if *truncated {
+        line.push_str(" ... [line truncated]");
+    }
+    on_line(kind, line);
+    line_buf.clear();
+    *truncated = false;
+}
+
+async fn drain_stream_chunks<R, F>(
+    mut reader: R,
+    kind: StreamKind,
+    max_bytes: usize,
+    max_line_bytes: usize,
+    limit_tx: watch::Sender<Option<(StreamKind, usize)>>,
+    on_line: Arc<F>,
+) -> usize
+where
+    R: AsyncRead + Unpin,
+    F: Fn(StreamKind, String) + Send + Sync + 'static,
+{
+    let mut chunk = [0u8; 8192];
+    let mut line_buf = Vec::new();
+    let mut line_truncated = false;
+    let mut total_bytes = 0usize;
+
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n);
+        if total_bytes > max_bytes {
+            let _ = limit_tx.send(Some((kind, max_bytes)));
+            return total_bytes;
+        }
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                emit_stream_line(on_line.as_ref(), kind, &mut line_buf, &mut line_truncated);
+            } else if line_buf.len() < max_line_bytes {
+                line_buf.push(b);
+            } else {
+                line_truncated = true;
+            }
+        }
+    }
+    if !line_buf.is_empty() {
+        emit_stream_line(on_line.as_ref(), kind, &mut line_buf, &mut line_truncated);
+    }
+    total_bytes
+}
+
+async fn wait_for_limit(
+    rx: &mut watch::Receiver<Option<(StreamKind, usize)>>,
+) -> (StreamKind, usize) {
+    if let Some(hit) = *rx.borrow() {
+        return hit;
+    }
+    while rx.changed().await.is_ok() {
+        if let Some(hit) = *rx.borrow() {
+            return hit;
+        }
+    }
+    std::future::pending().await
+}
+
+async fn wait_streaming_child(
+    child: &mut Child,
+    timeout: Duration,
+    cancel_rx: &mut Option<watch::Receiver<bool>>,
+    limit_rx: &mut watch::Receiver<Option<(StreamKind, usize)>>,
+) -> Result<StreamingWaitResult> {
+    if let Some(crx) = cancel_rx.as_mut() {
+        tokio::select! {
+            res = child.wait() => Ok(StreamingWaitResult::Exited(res?)),
+            _ = tokio::time::sleep(timeout) => Ok(StreamingWaitResult::TimedOut),
+            _ = wait_for_cancel(crx) => Ok(StreamingWaitResult::Cancelled),
+            (stream, limit) = wait_for_limit(limit_rx) => {
+                Ok(StreamingWaitResult::LimitExceeded(stream, limit))
+            }
+        }
+    } else {
+        tokio::select! {
+            res = child.wait() => Ok(StreamingWaitResult::Exited(res?)),
+            _ = tokio::time::sleep(timeout) => Ok(StreamingWaitResult::TimedOut),
+            (stream, limit) = wait_for_limit(limit_rx) => {
+                Ok(StreamingWaitResult::LimitExceeded(stream, limit))
+            }
+        }
+    }
+}
+
+async fn await_stream_tasks(
+    stdout_task: Option<tokio::task::JoinHandle<usize>>,
+    stderr_task: Option<tokio::task::JoinHandle<usize>>,
+) {
+    if let Some(t) = stdout_task {
+        let _ = t.await;
+    }
+    if let Some(t) = stderr_task {
+        let _ = t.await;
+    }
+}
+
+async fn teardown_streaming_child(
+    guard: &mut ProcessGroupGuard,
+    child: &mut Child,
+    stdout_task: Option<tokio::task::JoinHandle<usize>>,
+    stderr_task: Option<tokio::task::JoinHandle<usize>>,
+) {
+    guard.kill_group_and_abort();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    await_stream_tasks(stdout_task, stderr_task).await;
+    guard.disarm();
+}
+
+/// Spawn a headless child in its own process group with fixed-chunk bounded stdout/stderr
+/// streaming, live line callback, wall-clock timeout, cancellation, and immediate termination
+/// on output-cap breach.
+pub(crate) async fn run_command_streaming<F>(
+    mut cmd: Command,
+    timeout: Duration,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    caps: StreamCaps,
+    on_line: F,
+) -> Result<StreamOutcome>
+where
+    F: Fn(StreamKind, String) + Send + Sync + 'static,
+{
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(StreamOutcome::Cancelled);
+    }
+
+    configure_process_group(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("failed to spawn subprocess")?;
+    let mut guard = ProcessGroupGuard::new(&child);
+    let on_line = Arc::new(on_line);
+    let (limit_tx, mut limit_rx) = watch::channel::<Option<(StreamKind, usize)>>(None);
+
+    let mut stdout_task = child.stdout.take().map(|stdout| {
+        let h = tokio::spawn(drain_stream_chunks(
+            stdout,
+            StreamKind::Stdout,
+            caps.max_stdout_bytes,
+            caps.max_line_bytes,
+            limit_tx.clone(),
+            Arc::clone(&on_line),
+        ));
+        guard.track_task(h.abort_handle());
+        h
+    });
+    let mut stderr_task = child.stderr.take().map(|stderr| {
+        let h = tokio::spawn(drain_stream_chunks(
+            stderr,
+            StreamKind::Stderr,
+            caps.max_stderr_bytes,
+            caps.max_line_bytes,
+            limit_tx,
+            on_line,
+        ));
+        guard.track_task(h.abort_handle());
+        h
+    });
+
+    let status =
+        match wait_streaming_child(&mut child, timeout, &mut cancel_rx, &mut limit_rx).await? {
+            StreamingWaitResult::Exited(st) => st,
+            StreamingWaitResult::Cancelled => {
+                teardown_streaming_child(&mut guard, &mut child, stdout_task, stderr_task).await;
+                return Ok(StreamOutcome::Cancelled);
+            }
+            StreamingWaitResult::TimedOut => {
+                teardown_streaming_child(&mut guard, &mut child, stdout_task, stderr_task).await;
+                return Ok(StreamOutcome::TimedOut);
+            }
+            StreamingWaitResult::LimitExceeded(stream, limit_bytes) => {
+                teardown_streaming_child(&mut guard, &mut child, stdout_task, stderr_task).await;
+                return Ok(StreamOutcome::OutputLimitExceeded {
+                    stream,
+                    limit_bytes,
+                });
+            }
+        };
+
+    // Drain pipes bounded by `POST_EXIT_PIPE_GRACE` and `cancel_rx`, keeping task handles
+    // accessible so aborted tasks are always awaited before returning.
+    let mut cancelled_in_drain = false;
+    if stdout_task.is_some() || stderr_task.is_some() {
+        let grace = tokio::time::sleep(POST_EXIT_PIPE_GRACE);
+        tokio::pin!(grace);
+        let drain_step = async {
+            if let Some(t) = stdout_task.as_mut() {
+                let _ = t.await;
+                stdout_task = None;
+            }
+            if let Some(t) = stderr_task.as_mut() {
+                let _ = t.await;
+                stderr_task = None;
+            }
+        };
+        if let Some(crx) = cancel_rx.as_mut() {
+            tokio::select! {
+                () = drain_step => {}
+                () = &mut grace => {}
+                () = wait_for_cancel(crx) => {
+                    cancelled_in_drain = true;
+                }
+            }
+        } else {
+            tokio::select! {
+                () = drain_step => {}
+                () = &mut grace => {}
+            }
+        }
+    }
+
+    if cancelled_in_drain {
+        guard.kill_group_and_abort();
+        await_stream_tasks(stdout_task, stderr_task).await;
+        guard.disarm();
+        return Ok(StreamOutcome::Cancelled);
+    }
+
+    if stdout_task.is_some() || stderr_task.is_some() {
+        guard.kill_group_only();
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            if let Some(t) = stdout_task.as_mut() {
+                let _ = t.await;
+                stdout_task = None;
+            }
+            if let Some(t) = stderr_task.as_mut() {
+                let _ = t.await;
+                stderr_task = None;
+            }
+        })
+        .await;
+        guard.kill_group_and_abort();
+        await_stream_tasks(stdout_task, stderr_task).await;
+    }
+    guard.disarm();
+
+    if let Some((stream, limit_bytes)) = *limit_rx.borrow() {
+        return Ok(StreamOutcome::OutputLimitExceeded {
+            stream,
+            limit_bytes,
+        });
+    }
+
+    Ok(StreamOutcome::Completed(status))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -516,5 +821,60 @@ mod tests {
         drop(guard);
         let _ = child.wait().await;
         wait_until_dead(&gc_pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_enforces_non_newline_output_cap_and_cancel() {
+        // 1. Non-newline noisy stream hits 16 KiB cap quickly without waiting for 10s timeout.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "while true; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done",
+        ]);
+        let caps = StreamCaps {
+            max_stdout_bytes: 16 * 1024,
+            max_stderr_bytes: 8 * 1024,
+            max_line_bytes: 256,
+        };
+        let t0 = std::time::Instant::now();
+        let out = run_command_streaming(cmd, Duration::from_secs(10), None, caps, |_, _| {})
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                out,
+                StreamOutcome::OutputLimitExceeded {
+                    stream: StreamKind::Stdout,
+                    limit_bytes: 16384
+                }
+            ),
+            "expected stdout cap breach, got {out:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "cap breach took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Cancellation immediately kills a sleeping child.
+        let (tx, rx) = watch::channel(false);
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.args(["-c", "echo started; sleep 20"]);
+        let handle = tokio::spawn(async move {
+            run_command_streaming(
+                cmd2,
+                Duration::from_secs(10),
+                Some(rx),
+                StreamCaps::default(),
+                |_, _| {},
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = tx.send(true);
+        let res = handle.await.unwrap();
+        assert!(matches!(res, StreamOutcome::Cancelled), "got {res:?}");
     }
 }

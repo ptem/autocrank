@@ -4,8 +4,11 @@ use crate::lean::{
 };
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::*;
-use crate::subprocess::{DEFAULT_COMPILE_PDF_TIMEOUT, RunOutcome, run_command_bounded};
-use crate::workspace::{Workspace, git_head_if_card_cone_clean, safe_join};
+use crate::subprocess::{
+    DEFAULT_COMPILE_PDF_TIMEOUT, RunOutcome, StreamCaps, StreamKind, StreamOutcome,
+    run_command_bounded, run_command_streaming,
+};
+use crate::workspace::{ThreadData, Workspace, git_head_if_card_cone_clean, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::ffi::OsStr;
@@ -1278,6 +1281,404 @@ pub async fn compile_pdf(
     Ok((pdf_path, tail_string(&combined, 1500)))
 }
 
+/// Default wall-clock cap for exploratory `notes/scripts/*` runs from Research Lab.
+pub const DEFAULT_LAB_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+const LAB_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LOCALE_ARCHIVE",
+    "LOCALE_ARCHIVE_2_27",
+    "TZ",
+    "TZDIR",
+    "TERM",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "NIX_LD",
+    "NIX_LD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "NIX_SSL_CERT_FILE",
+    "SAGE_ROOT",
+    "GP_DATA_DIR",
+];
+
+#[derive(Debug, Clone)]
+pub struct LabScriptRunOpts {
+    pub timeout: Duration,
+    pub cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+impl Default for LabScriptRunOpts {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_LAB_SCRIPT_TIMEOUT,
+            cancel_rx: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabScriptOutcome {
+    Exited(i32),
+    TimedOut,
+    Cancelled,
+    OutputLimitExceeded { is_stderr: bool, limit_bytes: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct LabScriptReport {
+    pub outcome: LabScriptOutcome,
+    pub sandboxed: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug)]
+pub enum LabScriptResolveError {
+    NotFound(String),
+    Invalid(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedLabScript {
+    pub norm_rel: String,
+    pub script_canon: PathBuf,
+    pub runner_cmd: Vec<String>,
+}
+
+/// True when `ext` has a non-empty runnable Lab script runner (excludes empty extensions and `.lean`).
+pub fn is_lab_script_runnable(ws: &Workspace, td: &ThreadData, ext: &str) -> bool {
+    let lower = ext.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "lean" {
+        return false;
+    }
+    ws.resolve_runner(td, &lower)
+        .is_some_and(|cmd| cmd.first().is_some_and(|b| !b.trim().is_empty()))
+}
+
+fn verify_unlinked_workspace_notes(
+    ws: &Workspace,
+    td: &ThreadData,
+) -> std::result::Result<(PathBuf, PathBuf), LabScriptResolveError> {
+    let ws_root_canon = ws
+        .root
+        .canonicalize()
+        .map_err(|e| LabScriptResolveError::Invalid(format!("canonicalize workspace root: {e}")))?;
+    let threads_dir = ws.root.join("threads");
+    let notes_dir = td.dir.join("notes");
+    for (label, dir) in [
+        ("threads/", threads_dir.as_path()),
+        ("thread directory", td.dir.as_path()),
+        ("notes/", notes_dir.as_path()),
+    ] {
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|_| LabScriptResolveError::NotFound(format!("{label} missing")))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(LabScriptResolveError::Invalid(format!(
+                "{label} must be a non-symlink directory"
+            )));
+        }
+    }
+    let notes_canon = notes_dir
+        .canonicalize()
+        .map_err(|e| LabScriptResolveError::Invalid(format!("canonicalize notes dir: {e}")))?;
+    if !notes_canon.starts_with(&ws_root_canon) {
+        return Err(LabScriptResolveError::Invalid(
+            "notes/ escapes workspace root".to_string(),
+        ));
+    }
+    Ok((ws_root_canon, notes_canon))
+}
+
+/// Strictly validate and canonicalize a script path under `threads/<t>/notes/scripts/`.
+pub fn resolve_lab_script_path(
+    ws: &Workspace,
+    td: &ThreadData,
+    rel_script: &str,
+) -> std::result::Result<ResolvedLabScript, LabScriptResolveError> {
+    let clean = rel_script.trim();
+    if clean.is_empty() || clean.starts_with('/') || clean.contains('\\') || clean.contains('\0') {
+        return Err(LabScriptResolveError::Invalid(
+            "invalid script path".to_string(),
+        ));
+    }
+    let (ws_root_canon, _) = verify_unlinked_workspace_notes(ws, td)?;
+    let scripts_dir = td.dir.join("notes/scripts");
+    let scripts_meta = std::fs::symlink_metadata(&scripts_dir).map_err(|_| {
+        LabScriptResolveError::NotFound(
+            "notes/scripts/ directory does not exist in this thread".to_string(),
+        )
+    })?;
+    if scripts_meta.file_type().is_symlink() || !scripts_meta.is_dir() {
+        return Err(LabScriptResolveError::Invalid(
+            "notes/scripts/ must be a non-symlink directory".to_string(),
+        ));
+    }
+    let joined = safe_join(&scripts_dir, clean)
+        .map_err(|e| LabScriptResolveError::Invalid(format!("script path rejected: {e}")))?;
+    let mut walk = scripts_dir.clone();
+    for comp in Path::new(clean).components() {
+        if let std::path::Component::Normal(seg) = comp {
+            walk.push(seg);
+            let step_meta = std::fs::symlink_metadata(&walk).map_err(|_| {
+                LabScriptResolveError::NotFound(format!("script not found: notes/scripts/{clean}"))
+            })?;
+            if step_meta.file_type().is_symlink() {
+                return Err(LabScriptResolveError::Invalid(
+                    "Lab script path cannot traverse symlinks".to_string(),
+                ));
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(&joined).map_err(|_| {
+        LabScriptResolveError::NotFound(format!("script not found: notes/scripts/{clean}"))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(LabScriptResolveError::Invalid(
+            "Lab script must be a non-symlink regular file".to_string(),
+        ));
+    }
+    let scripts_canon = scripts_dir
+        .canonicalize()
+        .map_err(|e| LabScriptResolveError::Invalid(format!("canonicalize scripts dir: {e}")))?;
+    let script_canon = joined
+        .canonicalize()
+        .map_err(|e| LabScriptResolveError::Invalid(format!("canonicalize script: {e}")))?;
+    if !script_canon.starts_with(&ws_root_canon) {
+        return Err(LabScriptResolveError::Invalid(
+            "script path escapes workspace root".to_string(),
+        ));
+    }
+    let rel_p = script_canon.strip_prefix(&scripts_canon).map_err(|_| {
+        LabScriptResolveError::Invalid("script path escapes notes/scripts/".to_string())
+    })?;
+    let norm_rel = rel_p.to_string_lossy().replace('\\', "/");
+    let ext = script_canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !is_lab_script_runnable(ws, td, &ext) {
+        return Err(LabScriptResolveError::Invalid(format!(
+            "unsupported or unconfigured script extension `.{ext}`"
+        )));
+    }
+    let runner_cmd = ws.resolve_runner(td, &ext).ok_or_else(|| {
+        LabScriptResolveError::Invalid(format!("no runner configured for `.{ext}`"))
+    })?;
+    if runner_cmd.first().is_none_or(|b| b.trim().is_empty()) {
+        return Err(LabScriptResolveError::Invalid(format!(
+            "empty runner configured for `.{ext}`"
+        )));
+    }
+    Ok(ResolvedLabScript {
+        norm_rel,
+        script_canon,
+        runner_cmd,
+    })
+}
+
+/// Probe Linux `bwrap` once with the exact runtime flags and process-group setup.
+pub fn bwrap_sandbox_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            use std::os::unix::process::CommandExt;
+            let mut cmd = std::process::Command::new("bwrap");
+            cmd.args([
+                "--unshare-net",
+                "--unshare-pid",
+                "--die-with-parent",
+                "--new-session",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--",
+                "true",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+            cmd.status().is_ok_and(|s| s.success())
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn prepare_safe_notes_and_figures(
+    ws: &Workspace,
+    td: &ThreadData,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let (ws_root_canon, notes_canon) =
+        verify_unlinked_workspace_notes(ws, td).map_err(|e| match e {
+            LabScriptResolveError::NotFound(m) | LabScriptResolveError::Invalid(m) => anyhow!(m),
+        })?;
+    let notes_dir = td.dir.join("notes");
+    let raw_figures = notes_dir.join("figures");
+    match std::fs::symlink_metadata(&raw_figures) {
+        Ok(fmeta) => {
+            if fmeta.file_type().is_symlink() || !fmeta.is_dir() {
+                bail!("notes/figures/ must be a non-symlink directory");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&raw_figures)
+                .with_context(|| format!("failed to create {}", raw_figures.display()))?;
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspect {}", raw_figures.display()));
+        }
+    }
+    let figures_canon = raw_figures.canonicalize()?;
+    if figures_canon != notes_canon.join("figures") || !figures_canon.starts_with(&ws_root_canon) {
+        bail!("notes/figures/ escaped notes/ boundary");
+    }
+    Ok((ws_root_canon, notes_canon, figures_canon))
+}
+
+fn apply_lab_script_env(cmd: &mut Command, run_tmp_canon: &Path) -> Result<()> {
+    let tmp_dir = run_tmp_canon.join("tmp");
+    let home_dir = run_tmp_canon.join("home");
+    let mpl_dir = run_tmp_canon.join("mpl");
+    let cache_dir = run_tmp_canon.join("cache");
+    for d in [&tmp_dir, &home_dir, &mpl_dir, &cache_dir] {
+        std::fs::create_dir_all(d)?;
+    }
+    cmd.env_clear();
+    for key in LAB_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("TMPDIR", &tmp_dir)
+        .env("HOME", &home_dir)
+        .env("MPLCONFIGDIR", &mpl_dir)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("PYTHONUNBUFFERED", "1")
+        .env("MPLBACKEND", "Agg");
+    Ok(())
+}
+
+/// Execute an exploratory Lab script under `notes/scripts/` with bounded streaming pipes,
+/// stripped non-secret environment, optional Linux `bwrap` isolation, and cancellation.
+pub async fn run_lab_script<F>(
+    ws: &Workspace,
+    td: &ThreadData,
+    resolved: &ResolvedLabScript,
+    opts: LabScriptRunOpts,
+    on_line: F,
+) -> Result<LabScriptReport>
+where
+    F: Fn(&'static str, String) + Send + Sync + 'static,
+{
+    let t0 = Instant::now();
+    let (ws_root_canon, notes_canon, figures_canon) = prepare_safe_notes_and_figures(ws, td)?;
+    let run_tmp = tempfile::Builder::new()
+        .prefix("autocrank-lab-")
+        .tempdir()
+        .context("failed to create ephemeral Lab script tempdir")?;
+    let run_tmp_canon = run_tmp.path().canonicalize()?;
+
+    let (bin, args) = resolved
+        .runner_cmd
+        .split_first()
+        .ok_or_else(|| anyhow!("empty runner command"))?;
+
+    let sandboxed = bwrap_sandbox_available();
+    let mut cmd = if sandboxed {
+        let mut c = Command::new("bwrap");
+        c.args([
+            "--unshare-net",
+            "--unshare-pid",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+        ])
+        .arg(&ws_root_canon)
+        .arg(&ws_root_canon)
+        .arg("--bind")
+        .arg(&figures_canon)
+        .arg(&figures_canon)
+        .arg("--bind")
+        .arg(&run_tmp_canon)
+        .arg(&run_tmp_canon)
+        .arg("--chdir")
+        .arg(&notes_canon)
+        .arg("--")
+        .arg(bin)
+        .args(args)
+        .arg(&resolved.script_canon);
+        c
+    } else {
+        let mut c = Command::new(bin);
+        c.args(args)
+            .arg(&resolved.script_canon)
+            .current_dir(&notes_canon);
+        c
+    };
+    apply_lab_script_env(&mut cmd, &run_tmp_canon)?;
+
+    let stream_outcome = run_command_streaming(
+        cmd,
+        opts.timeout,
+        opts.cancel_rx,
+        StreamCaps::default(),
+        move |kind, line| {
+            let tag = match kind {
+                StreamKind::Stdout => "stdout",
+                StreamKind::Stderr => "stderr",
+            };
+            on_line(tag, line);
+        },
+    )
+    .await?;
+
+    // Keep `run_tmp` alive until after child exit and pipe teardown.
+    drop(run_tmp);
+
+    let outcome = match stream_outcome {
+        StreamOutcome::Completed(status) => LabScriptOutcome::Exited(status.code().unwrap_or(-1)),
+        StreamOutcome::TimedOut => LabScriptOutcome::TimedOut,
+        StreamOutcome::Cancelled => LabScriptOutcome::Cancelled,
+        StreamOutcome::OutputLimitExceeded {
+            stream,
+            limit_bytes,
+        } => LabScriptOutcome::OutputLimitExceeded {
+            is_stderr: stream == StreamKind::Stderr,
+            limit_bytes: u32::try_from(limit_bytes).unwrap_or(u32::MAX),
+        },
+    };
+
+    Ok(LabScriptReport {
+        outcome,
+        sandboxed,
+        duration_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2237,6 +2638,87 @@ Formalized in Lean.
         assert!(
             rt.block_on(execute_bound_check(&ws, "t1", "c1", "bad-runner"))
                 .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lab_script_runner_enforces_paths_env_and_bwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "lab-run", "t1", VerificationMode::Hybrid).unwrap();
+        let scripts = root.join("threads/t1/notes/scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            scripts.join("probe.sh"),
+            "#!/bin/sh\nset -e\nprintf 'pyunbuf=%s mpl=%s secret=%s\\n' \"$PYTHONUNBUFFERED\" \"$MPLBACKEND\" \"${AUTOCRANK_SECRET_SHOULD_NOT_LEAK:-}\"\nprintf '<svg/>' > figures/out.svg\nif printf 'pwn' > ../cards/pwn.md 2>/dev/null; then\n  echo 'CARD_WRITE=OK'\nelse\n  echo 'CARD_WRITE=BLOCKED'\nfi\n",
+        )
+        .unwrap();
+        std::fs::write(scripts.join("bad.lean"), "theorem t : True := trivial\n").unwrap();
+        std::os::unix::fs::symlink(scripts.join("probe.sh"), scripts.join("link.sh")).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let td = &ws.threads["t1"];
+
+        assert!(matches!(
+            resolve_lab_script_path(&ws, td, "../scratch.md"),
+            Err(LabScriptResolveError::Invalid(_))
+        ));
+        assert!(matches!(
+            resolve_lab_script_path(&ws, td, "missing.sh"),
+            Err(LabScriptResolveError::NotFound(_))
+        ));
+        assert!(matches!(
+            resolve_lab_script_path(&ws, td, "link.sh"),
+            Err(LabScriptResolveError::Invalid(_))
+        ));
+        assert!(matches!(
+            resolve_lab_script_path(&ws, td, "bad.lean"),
+            Err(LabScriptResolveError::Invalid(_))
+        ));
+        assert!(!is_lab_script_runnable(&ws, td, "lean"));
+        assert!(is_lab_script_runnable(&ws, td, "sh"));
+
+        let resolved = resolve_lab_script_path(&ws, td, "./probe.sh").unwrap();
+        assert_eq!(resolved.norm_rel, "probe.sh");
+
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let lines_cb = std::sync::Arc::clone(&lines);
+        let report = run_lab_script(
+            &ws,
+            td,
+            &resolved,
+            LabScriptRunOpts::default(),
+            move |tag, line| {
+                lines_cb.lock().unwrap().push(format!("{tag}:{line}"));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.outcome, LabScriptOutcome::Exited(0));
+        let captured = lines.lock().unwrap().join("\n");
+        assert!(
+            captured.contains("stdout:pyunbuf=1 mpl=Agg secret="),
+            "unexpected env output: {captured}"
+        );
+        assert!(
+            root.join("threads/t1/notes/figures/out.svg").is_file(),
+            "script should be able to write notes/figures/out.svg"
+        );
+        if report.sandboxed {
+            assert!(
+                captured.contains("stdout:CARD_WRITE=BLOCKED"),
+                "bwrap sandbox must block writes to cards/: {captured}"
+            );
+            assert!(!root.join("threads/t1/cards/pwn.md").exists());
+        }
+
+        // Internal symlink `notes/figures -> .` must be rejected (prevents ro-fs write-scope escape)
+        std::fs::remove_dir_all(root.join("threads/t1/notes/figures")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("threads/t1/notes/figures")).unwrap();
+        assert!(
+            prepare_safe_notes_and_figures(&ws, td).is_err(),
+            "internal symlink notes/figures -> . must be rejected"
         );
     }
 }

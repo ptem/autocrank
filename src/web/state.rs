@@ -213,6 +213,8 @@ pub struct AppState {
     pub manuscript_lock: Arc<AsyncMutex<()>>,
     /// Serializes Research Lab note saves, trail spawns, figure reverts, and crystallize applies.
     pub notes_lock: Arc<AsyncMutex<()>>,
+    /// Caps concurrent exploratory `notes/scripts/*` executions from Research Lab to 2.
+    pub lab_script_sem: Arc<tokio::sync::Semaphore>,
     pub manuscript_history: Mutex<crate::manuscript::ManuscriptHistoryStore>,
     pub jobs: Mutex<JobStore>,
     /// Active non-referee background jobs (`"check:..."`, `"manuscript:..."` -> `job_id`) for dedup.
@@ -243,6 +245,7 @@ impl AppState {
             sync_lock: Arc::new(AsyncMutex::new(())),
             manuscript_lock: Arc::new(AsyncMutex::new(())),
             notes_lock: Arc::new(AsyncMutex::new(())),
+            lab_script_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             manuscript_history: Mutex::new(crate::manuscript::ManuscriptHistoryStore::default()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_jobs: Mutex::new(HashMap::new()),
