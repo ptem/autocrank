@@ -142,7 +142,7 @@ impl WorkspaceEvaluation {
 
 /// Find every card participating in a directed dependency cycle (SCC of size >= 2 or self-loop)
 /// over non-`DeadEnd` `deps` edges in deterministic O(V + E) time using Tarjan's SCC algorithm.
-fn find_cycle_nodes(ws: &Workspace) -> BTreeSet<CardKey> {
+pub(crate) fn find_cycle_nodes(ws: &Workspace) -> BTreeSet<CardKey> {
     struct Tarjan<'a> {
         ws: &'a Workspace,
         next_index: usize,

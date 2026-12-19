@@ -17,6 +17,7 @@ window.Autocrank.syncTopbarThread = function (target) {
   document.querySelectorAll("header.topbar nav.nav a").forEach(function (a) {
     var href = a.getAttribute("href") || "";
     if (/^\/t\/[^\/]+$/.test(href)) a.setAttribute("href", "/t/" + enc);
+    else if (/^\/t\/[^\/]+\/notes$/.test(href)) a.setAttribute("href", "/t/" + enc + "/notes");
     else if (/^\/t\/[^\/]+\/graph$/.test(href)) a.setAttribute("href", "/t/" + enc + "/graph");
     else if (/^\/t\/[^\/]+\/ledger$/.test(href)) a.setAttribute("href", "/t/" + enc + "/ledger");
     else if (/^\/library(\?|$)/.test(href)) a.setAttribute("href", "/library?t=" + enc);
@@ -133,7 +134,7 @@ window.Autocrank.switchThread = function (sel) {
     var pref = sel.getAttribute("data-static-prefix") || "";
     if (activeTab === "graph") dest = pref + "t/" + enc + "/graph/index.html";
     else if (activeTab === "ledger") dest = pref + "t/" + enc + "/ledger/index.html";
-    else if (/\/notes(\/|$)/.test(p)) dest = pref + "t/" + enc + "/notes/index.html";
+    else if ((activeTab === "lab" || /\/notes(\/|$)/.test(p)) && document.querySelector('header.topbar nav.nav a[href*="/notes"]')) dest = pref + "t/" + enc + "/notes/index.html";
     else dest = pref + "t/" + enc + "/index.html";
   } else if (p === "/graph/map" || p === "/graph/map/") {
     dest = "/graph/map?thread=" + enc;
@@ -141,7 +142,7 @@ window.Autocrank.switchThread = function (sel) {
     dest = "/t/" + enc + "/graph";
   } else if (activeTab === "ledger" || /^\/t\/[^\/]+\/ledger\/?$/.test(p)) {
     dest = "/t/" + enc + "/ledger";
-  } else if (/^\/t\/[^\/]+\/notes\/?$/.test(p)) {
+  } else if (activeTab === "lab" || /^\/t\/[^\/]+\/notes\/?$/.test(p)) {
     dest = "/t/" + enc + "/notes";
   } else if (/^\/t\/[^\/]+\/routes\/?$/.test(p)) {
     dest = "/t/" + enc + "/routes";
@@ -215,6 +216,9 @@ document.addEventListener("DOMContentLoaded", function () {
         var openPopNow = document.querySelector("details.pop-wrap[open]");
         if (!window.Autocrank.dirty && !typingNow && !openPopNow) {
           window.Autocrank.pendingReload = false;
+          if (typeof window.Autocrank.softRefreshLab === "function" && window.Autocrank.softRefreshLab()) {
+            return;
+          }
           if (typeof window.Autocrank.softRefreshLibrary === "function" && window.Autocrank.softRefreshLibrary()) {
             return;
           }
@@ -249,6 +253,9 @@ document.addEventListener("DOMContentLoaded", function () {
               if (b) b.classList.add("visible");
               else window.Autocrank.pendingReload = true;
             } else {
+              if (typeof window.Autocrank.softRefreshLab === "function" && window.Autocrank.softRefreshLab()) {
+                return;
+              }
               if (typeof window.Autocrank.softRefreshLibrary === "function" && window.Autocrank.softRefreshLibrary()) {
                 return;
               }

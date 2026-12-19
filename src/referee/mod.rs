@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-pub(super) const MAX_INLINED_CHECK_BYTES: usize = 20_480;
+pub(crate) const MAX_INLINED_CHECK_BYTES: usize = 20_480;
 pub(super) const MAX_CHECK_DIFF_BYTES: usize = 8_192;
 pub(super) const MAX_INLINED_PROOF_FILE_BYTES: usize = 32_768;
 pub(super) const MAX_QUOTE_RETRY_CORPUS_BYTES: usize = 24_000;

@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from qa.cdp import (
@@ -142,42 +143,58 @@ def _suite_a_local_edit_and_409(
 
 
 def _suite_b_notes_promotion(cdp: SimpleCDPClient, mut_url: str, failures: list[str]) -> None:
-    """Suite B: Notes text-selection capture and card promotion via #note-promote-form."""
+    """Suite B: Lab raw-Markdown text selection and in-place + Card crystallization."""
     navigate_and_wait(cdp, f"{mut_url}/t/spectral-gap/notes?file=scratch.md")
     sel_state = eval_js(
         cdp,
         """(() => {
-              const ed = document.querySelector('.split-workspace textarea[name="raw_text"]');
+              const ed = document.getElementById('lab-editor');
               if (!ed) return { ok: false };
               ed.focus();
               ed.setSelectionRange(0, Math.min(80, ed.value.length));
               ed.dispatchEvent(new Event('select', { bubbles: true }));
-              const seed = document.getElementById('note-promote-seed')?.value || '';
-              const lbl = document.getElementById('note-promote-label')?.textContent || '';
-              const titleInp = document.querySelector('#note-promote-form input[name="title"]');
-              if (titleInp) titleInp.value = 'Promoted scratch lemma';
-              return { ok: seed.length > 0, seedLen: seed.length, lbl };
+              document.getElementById('lab-open-single-btn')?.click();
+              const dlg = document.getElementById('lab-single-modal');
+              const stmt = document.getElementById('lab-single-stmt')?.value || '';
+              const titleInp = document.getElementById('lab-single-title-inp');
+              if (titleInp) {
+                titleInp.value = 'Promoted scratch lemma';
+                titleInp.dispatchEvent(new Event('input', { bubbles: true }));
+              }
+              return { ok: !!(dlg && dlg.open && stmt.length > 0), seedLen: stmt.length };
             })()""",
     ) or {}
-    cdp.events.clear()
     eval_js(
         cdp,
-        "document.querySelector('#note-promote-form button[type=\"submit\"]')?.click()",
+        "document.getElementById('lab-single-submit')?.click()",
         return_by_value=False,
     )
-    loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
+    deadline = time.time() + 5.0
+    receipt_state: dict[str, Any] = {}
+    while time.time() < deadline:
+        receipt_state = eval_js(
+            cdp,
+            """(() => {
+                  const bar = document.getElementById('lab-receipt-bar');
+                  const dlg = document.getElementById('lab-single-modal');
+                  const link = bar ? bar.querySelector('a[href*="/c/promoted-scratch-lemma"]') : null;
+                  return {
+                    done: !!(bar && !bar.hidden && dlg && !dlg.open && link),
+                    href: link ? link.getAttribute('href') : '',
+                    text: bar ? bar.textContent : '',
+                  };
+                })()""",
+        ) or {}
+        if receipt_state.get("done"):
+            break
+        time.sleep(0.1)
     wait_raf_settled(cdp, frames=2)
-    dest = eval_js(cdp, "location.pathname") or ""
     errs = _check_errors(cdp, mut_url, "flow-b-notes-promote", failures)
-    if (
-        not sel_state.get("ok")
-        or not loaded
-        or not re.match(r"^/t/spectral-gap/c/promoted-scratch-lemma", dest)
-    ):
-        failures.append(f"flow-b-notes-promote: sel={sel_state!r} loaded={loaded} dest={dest!r}")
-        print(f"[FAIL] flow-b-notes-promote               -> sel={sel_state!r} loaded={loaded} dest={dest!r}")
+    if not sel_state.get("ok") or not receipt_state.get("done"):
+        failures.append(f"flow-b-notes-promote: sel={sel_state!r} receipt={receipt_state!r}")
+        print(f"[FAIL] flow-b-notes-promote               -> sel={sel_state!r} receipt={receipt_state!r}")
     elif not errs:
-        print(f"[PASS] flow-b-notes-promote               -> captured {sel_state['seedLen']} chars -> created {dest}")
+        print(f"[PASS] flow-b-notes-promote               -> captured {sel_state['seedLen']} chars -> created {receipt_state['href']}")
 
 
 def _suite_d_settings_wcag_warning(cdp: SimpleCDPClient, mut_url: str, failures: list[str]) -> None:

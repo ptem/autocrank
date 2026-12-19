@@ -832,3 +832,229 @@ async fn local_only_sync_commit_supports_default_and_custom_messages() {
     let subj2 = String::from_utf8_lossy(&log2.stdout).trim().to_string();
     assert_eq!(subj2, "Record second claim snapshot");
 }
+
+#[tokio::test]
+async fn lab_asset_csp_cdn_revert_and_note_markdown() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "lab-sec", "t1", VerificationMode::Hybrid).unwrap();
+    let figs = root.join("threads/t1/notes/figures");
+    fs::create_dir_all(&figs).unwrap();
+    let html_v1 =
+        "<!doctype html><html><body><p>v1 https://arxiv.org/abs/2401.00001</p></body></html>";
+    let html_v2 = "<!doctype html><html><body><p>v2</p></body></html>";
+    let html_cdn = "<!doctype html><html><head>\n<script src=\"https://cdn.plot.ly/plotly.min.js\"></script>\n</head><body></body></html>";
+    let svg_raw =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
+    fs::write(figs.join("plot.html"), html_v1).unwrap();
+    fs::write(figs.join("cdn.html"), html_cdn).unwrap();
+    fs::write(figs.join("chart.svg"), svg_raw).unwrap();
+
+    let app = TestApp::local_edit(root);
+
+    // 1. Direct `.html` figure preserves strict sandbox CSP (not clobbered by middleware) and allows literal arXiv caption URLs.
+    let r_html = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/notes/asset/plot.html")
+                .header(header::HOST, &app.host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_html.status(), StatusCode::OK);
+    let csp_html = r_html
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp_html.contains("sandbox allow-scripts; default-src 'none'"));
+    let body_html = String::from_utf8(
+        r_html
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body_html.contains("v1 https://arxiv.org/abs/2401.00001"));
+
+    // 2. Overwrite `plot.html` -> snapshot v2 -> revert restores v1.
+    fs::write(figs.join("plot.html"), html_v2).unwrap();
+    let _ = app.get_ok("/t/t1/notes/asset/plot.html").await;
+    let r_rev = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/notes/asset/revert")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"rel":"plot.html"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rev.status(), StatusCode::OK);
+    assert_eq!(fs::read_to_string(figs.join("plot.html")).unwrap(), html_v1);
+
+    // 3. Blocked CDN resource renders diagnostic banner with exact line number & URL.
+    let cdn_body = app.get_ok("/t/t1/notes/asset/cdn.html").await;
+    assert!(cdn_body.contains("Offline CSP blocked external resource"));
+    assert!(cdn_body.contains("Line 2:"));
+    assert!(cdn_body.contains("https://cdn.plot.ly/plotly.min.js"));
+
+    // 4. `.svg` figure enforces script-free sandbox CSP (no `allow-scripts`).
+    let r_svg = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/notes/asset/chart.svg")
+                .header(header::HOST, &app.host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_svg.status(), StatusCode::OK);
+    let csp_svg = r_svg
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp_svg.starts_with("sandbox; default-src 'none'"));
+    assert!(!csp_svg.contains("allow-scripts"));
+
+    // 5. Path traversal outside `notes/figures/` is rejected.
+    let r_trav = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/notes/asset/..%2F..%2Fproject.toml")
+                .header(header::HOST, &app.host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        r_trav.status(),
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+    ));
+
+    // 6. Note Markdown renderer strips `+++` frontmatter, rewrites existing `.html` figure to
+    //    sandboxed iframe, and emits non-iframe fallback for missing figures.
+    let ws = Workspace::load(root).unwrap();
+    let md = "+++\ntitle = \"T\"\nstatus = \"active\"\n+++\n\n![Good](figures/plot.html)\n\n![Missing](figures/nope.html)\n";
+    let rendered = crate::markdown::render_note_markdown_in_workspace(md, &ws, "t1");
+    assert!(!rendered.contains("status = \"active\""));
+    assert!(rendered.contains(r#"<iframe sandbox="allow-scripts" referrerpolicy="no-referrer""#));
+    assert!(rendered.contains("/t/t1/notes/asset/plot.html"));
+    assert!(rendered.contains("Figure not found:"));
+    assert!(!rendered.contains("/t/t1/notes/asset/nope.html"));
+
+    // 7. CDN preflight avoids SVG XMLNS false positives and catches multi-line / ES-module loaders.
+    assert!(
+        crate::web::handlers::notes::find_blocked_external_resource(
+            r#"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg"></svg><script>const src=[1,2];</script></body></html>"#
+        )
+        .is_none(),
+        "inline SVG namespace + variable named src must not false-positive"
+    );
+    assert!(
+        crate::web::handlers::notes::find_blocked_external_resource(
+            "<script\n src=\"https://cdn.example/x.js\"></script>"
+        )
+        .is_some()
+    );
+    assert!(
+        crate::web::handlers::notes::find_blocked_external_resource(
+            r#"<script type="module">import * as d3 from "https://esm.sh/d3";</script>"#
+        )
+        .is_some()
+    );
+    assert!(
+        crate::web::handlers::notes::find_blocked_external_resource(
+            r#"<script src="//cdn.example/lib.js"></script>"#
+        )
+        .is_some()
+    );
+
+    // 8. `POST /t/{thread}/notes/status` rejects `.tex` notes and `..` thread traversal;
+    //    `POST /t/t1/notes/save` with `Accept: application/json` returns `"sha256"`.
+    let r_tex_st = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/notes/status")
+                .header(header::HOST, &app.host)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .body(Body::from(r#"{"file":"paper.tex","status":"pruned"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tex_st.status(), StatusCode::BAD_REQUEST);
+
+    let r_trav_st = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/%2e%2e/notes/status")
+                .header(header::HOST, &app.host)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .body(Body::from(r#"{"file":"scratch.md","status":"pruned"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_trav_st.status(), StatusCode::BAD_REQUEST);
+
+    let scratch_sha =
+        crate::merkle::sha256_bytes(&fs::read(root.join("threads/t1/notes/scratch.md")).unwrap());
+    let r_save_json = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/notes/save")
+                .header(header::HOST, &app.host)
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .body(Body::from(format!(
+                    "csrf={}&file=scratch.md&expected_sha256={scratch_sha}&raw_text=Updated+scratch",
+                    app.state.csrf_token
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_save_json.status(), StatusCode::OK);
+    let save_body: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_save_json).await).unwrap();
+    assert_eq!(
+        save_body["sha256"].as_str(),
+        Some(crate::merkle::sha256_bytes(b"Updated scratch").as_str())
+    );
+}

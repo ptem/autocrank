@@ -59,12 +59,11 @@ async fn security_headers_middleware(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
     );
-    hdrs.insert(
-        header::CONTENT_SECURITY_POLICY,
+    hdrs.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
         HeaderValue::from_static(
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-src 'self'; frame-ancestors 'self'; object-src 'self'; base-uri 'self'; form-action 'self'",
-        ),
-    );
+        )
+    });
     resp
 }
 
@@ -261,6 +260,36 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             "/t/{thread}/notes/save",
             Method::POST,
             post(notes::save_note_handler),
+        ),
+        (
+            "/t/{thread}/notes/spawn-trail",
+            Method::POST,
+            post(notes::spawn_trail_handler),
+        ),
+        (
+            "/t/{thread}/notes/status",
+            Method::POST,
+            post(notes::set_trail_status_handler),
+        ),
+        (
+            "/t/{thread}/notes/asset/revert",
+            Method::POST,
+            post(notes::revert_figure_handler),
+        ),
+        (
+            "/t/{thread}/notes/crystallize/single",
+            Method::POST,
+            post(notes::crystallize_single_handler),
+        ),
+        (
+            "/t/{thread}/notes/crystallize/apply",
+            Method::POST,
+            post(notes::crystallize_apply_handler),
+        ),
+        (
+            "/t/{thread}/notes/crystallize/dismiss",
+            Method::POST,
+            post(notes::crystallize_dismiss_handler),
         ),
         (
             "/t/{thread}/manuscript/verify",
@@ -591,6 +620,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(workbench::fidelity_prompt_handler),
         )
         .route("/t/{thread}/notes", get(notes::notes_handler))
+        .route(
+            "/t/{thread}/notes/asset/{*path}",
+            get(notes::note_asset_handler),
+        )
+        .route(
+            "/t/{thread}/notes/lab-status",
+            get(notes::lab_status_handler),
+        )
+        .route("/t/{thread}/notes/brief", get(notes::note_brief_handler))
         .route("/t/{thread}/routes", get(routes::routes_handler))
         .route("/t/{thread}/ledger", get(ledger::ledger_handler))
         .route("/t/{thread}/pdf/{*path}", get(notes::pdf_handler))

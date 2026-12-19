@@ -1,7 +1,8 @@
 use super::workbench::{format_web_fidelity_error, parse_web_fidelity_target};
 use crate::drivers::load_drivers;
 use crate::markdown::{
-    escape_html, render_markdown_in_workspace, render_markdown_with_deps, render_markdown_with_math,
+    escape_html, render_markdown_in_workspace, render_markdown_with_deps,
+    render_markdown_with_math, render_note_markdown_in_workspace,
 };
 use crate::model::*;
 use crate::referee::{
@@ -951,7 +952,7 @@ pub async fn preview_md_handler(
         return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
     }
     let html = match crate::web::http::load_ws_api(&state) {
-        Ok(w) => render_markdown_in_workspace(&form.raw_text, &w, &thread),
+        Ok(w) => render_note_markdown_in_workspace(&form.raw_text, &w, &thread),
         Err(_) => render_markdown_with_math(&form.raw_text),
     };
     Html(html).into_response()

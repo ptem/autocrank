@@ -211,6 +211,8 @@ pub struct AppState {
     pub sync_lock: Arc<AsyncMutex<()>>,
     /// Serializes manuscript file mutations and Undo/Redo snapshots per server instance.
     pub manuscript_lock: Arc<AsyncMutex<()>>,
+    /// Serializes Research Lab note saves, trail spawns, figure reverts, and crystallize applies.
+    pub notes_lock: Arc<AsyncMutex<()>>,
     pub manuscript_history: Mutex<crate::manuscript::ManuscriptHistoryStore>,
     pub jobs: Mutex<JobStore>,
     /// Active non-referee background jobs (`"check:..."`, `"manuscript:..."` -> `job_id`) for dedup.
@@ -240,6 +242,7 @@ impl AppState {
             evidence_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             manuscript_lock: Arc::new(AsyncMutex::new(())),
+            notes_lock: Arc::new(AsyncMutex::new(())),
             manuscript_history: Mutex::new(crate::manuscript::ManuscriptHistoryStore::default()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_jobs: Mutex::new(HashMap::new()),

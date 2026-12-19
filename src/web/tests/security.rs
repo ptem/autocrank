@@ -625,7 +625,37 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
             .headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/t/t1")
+        Some("/t/t1/graph")
+    );
+    // Zero-card thread lands in Lab (`/t/{slug}/notes`) instead of an empty Board
+    let empty_dir = tempdir().unwrap();
+    init_workspace(
+        empty_dir.path(),
+        "empty-lab",
+        "t0",
+        VerificationMode::Informal,
+    )
+    .unwrap();
+    let empty_app = TestApp::local_edit(empty_dir.path());
+    let r_empty_root = empty_app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_empty_root.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        r_empty_root
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/t/t0/notes")
     );
     let r_ver = ro_app
         .clone()
@@ -1010,7 +1040,7 @@ async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers
         .collect();
     assert_eq!(
         post_specs.len(),
-        79,
+        85,
         "update sample_post_payload when adding or removing LocalEdit POST routes"
     );
 
@@ -1888,7 +1918,8 @@ async fn versioned_assets_return_immutable_cache_and_unversioned_return_no_cache
     // Static export stays bare (no ?v= query) so offline link rewriting works identically.
     assert_eq!(
         assets::app_css_url(AccessMode::StaticExport {
-            include_pdfs: false
+            include_pdfs: false,
+            include_notes: false,
         }),
         "/assets/app.css"
     );
@@ -1896,7 +1927,8 @@ async fn versioned_assets_return_immutable_cache_and_unversioned_return_no_cache
         assets::app_js_url(
             "boot.js",
             AccessMode::StaticExport {
-                include_pdfs: false
+                include_pdfs: false,
+                include_notes: false,
             }
         ),
         "/assets/js/boot.js"

@@ -24,7 +24,7 @@ pub fn escape_html(s: &str) -> String {
 /// verbatim (HTML-escaped) so vendored KaTeX auto-render can typeset them cleanly without
 /// CommonMark mangling underscores or backslashes.
 pub fn render_markdown_with_math(input: &str) -> String {
-    render_markdown_inner(input, None)
+    render_markdown_inner(input, None, false)
 }
 
 /// Render Markdown safely to HTML with KaTeX math protection AND nLab-style `[[slug]]` wiki-links
@@ -37,7 +37,23 @@ pub fn render_markdown_with_math(input: &str) -> String {
 /// Math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) and code spans/fences are skipped so
 /// formal power series rings such as `$\mathbb{Z}_p[[T]]$` are never touched.
 pub fn render_markdown_in_workspace(input: &str, ws: &Workspace, active_thread: &str) -> String {
-    render_markdown_inner(input, Some((ws, active_thread, &[])))
+    render_markdown_inner(input, Some((ws, active_thread, &[])), false)
+}
+
+/// Render Research Lab note Markdown: strips optional `+++` trail frontmatter and rewrites
+/// verified `figures/<rel>` image links into script-safe `<img>` (`.svg`/`.png`) or sandboxed
+/// `<iframe sandbox="allow-scripts">` (`.html`) embeds. Never used on formal card sections.
+pub fn render_note_markdown_in_workspace(
+    input: &str,
+    ws: &Workspace,
+    active_thread: &str,
+) -> String {
+    let norm = input.replace("\r\n", "\n");
+    let body = match crate::model::strip_frontmatter_block(&norm) {
+        Ok(Some((_, b, _))) => b,
+        _ => norm.as_str(),
+    };
+    render_markdown_inner(body, Some((ws, active_thread, &[])), true)
 }
 
 /// Variant of `render_markdown_in_workspace` using an explicit dependency list so unsaved card
@@ -48,7 +64,7 @@ pub fn render_markdown_with_deps(
     active_thread: &str,
     deps: &[String],
 ) -> String {
-    render_markdown_inner(input, Some((ws, active_thread, deps)))
+    render_markdown_inner(input, Some((ws, active_thread, deps)), false)
 }
 
 /// Variant of `render_markdown_in_workspace` scoped to a specific card so bare `[[slug]]` links
@@ -159,7 +175,11 @@ fn parse_slot_marker(text: &str, after_prefix: usize) -> Option<(u8, usize, usiz
     Some((kind, idx, k + 1))
 }
 
-fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str, &[String])>) -> String {
+fn render_markdown_inner(
+    input: &str,
+    ctx: Option<(&Workspace, &str, &[String])>,
+    allow_note_figures: bool,
+) -> String {
     let norm = input.replace("\r\n", "\n");
     let mut sentinel = "ACSLOT".to_string();
     while norm.contains(&sentinel) {
@@ -324,9 +344,210 @@ fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str, &[String])>
         }
     }
 
+    let final_events = finalize_markdown_events(events, ctx, allow_note_figures);
+
     let mut rendered = String::new();
-    html::push_html(&mut rendered, events.into_iter());
+    html::push_html(&mut rendered, final_events.into_iter());
     rendered
+}
+
+fn finalize_markdown_events<'a>(
+    events: Vec<Event<'a>>,
+    ctx: Option<(&Workspace, &str, &[String])>,
+    allow_note_figures: bool,
+) -> Vec<Event<'a>> {
+    let Some((ws, active_thread, _)) = ctx else {
+        return events;
+    };
+    if allow_note_figures {
+        rewrite_note_figure_events(events, ws, active_thread)
+    } else {
+        rewrite_promoted_note_backlinks(events, ws, active_thread)
+    }
+}
+
+fn rewrite_promoted_note_backlinks<'a>(
+    events: Vec<Event<'a>>,
+    ws: &Workspace,
+    active_thread: &str,
+) -> Vec<Event<'a>> {
+    let Some(td) = ws.threads.get(active_thread) else {
+        return events;
+    };
+    let mut out = Vec::with_capacity(events.len());
+    let mut prev_promoted = false;
+    for ev in events {
+        if prev_promoted
+            && let Event::Code(ref code) = ev
+            && let Some(fname) = code.strip_prefix("notes/")
+            && td.notes.iter().any(|n| n.slug == fname)
+        {
+            let href = format!(
+                "/t/{}/notes?file={}",
+                escape_html(active_thread),
+                percent_encode_asset_segment(fname)
+            );
+            let html = format!(
+                r#"<a class="wikilink wikilink-note" href="{href}"><code>notes/{}</code></a>"#,
+                escape_html(fname)
+            );
+            out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
+            prev_promoted = false;
+            continue;
+        }
+        prev_promoted = matches!(&ev, Event::Text(t) if t.ends_with("Promoted from "));
+        out.push(ev);
+    }
+    out
+}
+
+fn percent_encode_asset_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn validate_note_figure_rel(dest: &str) -> Option<&str> {
+    let rel = dest
+        .trim()
+        .strip_prefix("./")
+        .unwrap_or(dest.trim())
+        .strip_prefix("figures/")?;
+    if rel.is_empty()
+        || rel.contains("..")
+        || rel.contains('%')
+        || rel.contains('\\')
+        || rel.contains('?')
+        || rel.contains('#')
+        || rel.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    Some(rel)
+}
+
+fn render_note_figure_html(
+    ws: &Workspace,
+    active_thread: &str,
+    rel: &str,
+    caption: &str,
+) -> String {
+    let ext = std::path::Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let allowed = matches!(ext.as_str(), "svg" | "png" | "html");
+    let exists = allowed
+        && ws
+            .threads
+            .get(active_thread)
+            .and_then(|td| crate::workspace::safe_join(&td.dir.join("notes/figures"), rel).ok())
+            .is_some_and(|p| p.is_file());
+    let rel_esc = escape_html(rel);
+    if !exists {
+        return format!(
+            r#"<div class="lab-fig-missing">Figure not found: <code>notes/figures/{rel_esc}</code></div>"#
+        );
+    }
+    let cap_text = if caption.trim().is_empty() {
+        rel
+    } else {
+        caption.trim()
+    };
+    let cap_esc = escape_html(cap_text);
+    let url = format!(
+        "/t/{}/notes/asset/{}",
+        escape_html(active_thread),
+        rel.split('/')
+            .map(percent_encode_asset_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    );
+    let url_esc = escape_html(&url);
+    if ext == "html" {
+        format!(
+            r#"<figure class="lab-inline-fig" data-fig-rel="{rel_esc}" data-fig-kind="html"><div class="lab-inline-fig-bar"><span class="lab-inline-fig-cap">{cap_esc}</span><code>notes/figures/{rel_esc}</code><button type="button" class="ctrl-sm lab-pop-fig-btn" data-pop-fig="{rel_esc}">Side Bench</button></div><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" class="lab-fig-frame" src="{url_esc}" title="{cap_esc}"></iframe></figure>"#
+        )
+    } else {
+        format!(
+            r#"<figure class="lab-inline-fig" data-fig-rel="{rel_esc}" data-fig-kind="static"><div class="lab-inline-fig-bar"><span class="lab-inline-fig-cap">{cap_esc}</span><code>notes/figures/{rel_esc}</code><button type="button" class="ctrl-sm lab-pop-fig-btn" data-pop-fig="{rel_esc}">Inspect</button></div><img class="lab-inline-img" src="{url_esc}" alt="{cap_esc}" /></figure>"#
+        )
+    }
+}
+
+fn rewrite_note_figure_events<'a>(
+    events: Vec<Event<'a>>,
+    ws: &Workspace,
+    active_thread: &str,
+) -> Vec<Event<'a>> {
+    let td_opt = ws.threads.get(active_thread);
+    let mut out = Vec::with_capacity(events.len());
+    let mut iter = events.into_iter();
+    while let Some(ev) = iter.next() {
+        if let Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) = ev
+        {
+            let clean = dest_url
+                .trim()
+                .strip_prefix("./")
+                .unwrap_or(dest_url.trim());
+            let mapped = if let Some(td) = td_opt
+                && !clean.contains('/')
+                && td.notes.iter().any(|n| n.slug == clean)
+            {
+                format!(
+                    "/t/{}/notes?file={}",
+                    escape_html(active_thread),
+                    percent_encode_asset_segment(clean)
+                )
+            } else {
+                dest_url.to_string()
+            };
+            out.push(Event::Start(Tag::Link {
+                link_type,
+                dest_url: CowStr::Boxed(mapped.into_boxed_str()),
+                title,
+                id,
+            }));
+            continue;
+        }
+        if let Event::Start(Tag::Image { ref dest_url, .. }) = ev
+            && let Some(rel) = validate_note_figure_rel(dest_url)
+        {
+            let rel_owned = rel.to_string();
+            let mut caption = String::new();
+            let mut depth = 1usize;
+            for inner in iter.by_ref() {
+                match inner {
+                    Event::Start(Tag::Image { .. }) => depth += 1,
+                    Event::End(TagEnd::Image) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    Event::Text(t) | Event::Code(t) => caption.push_str(&t),
+                    _ => {}
+                }
+            }
+            let html = render_note_figure_html(ws, active_thread, &rel_owned, &caption);
+            out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
+            continue;
+        }
+        out.push(ev);
+    }
+    out
 }
 
 fn is_valid_wikilink_target(target: &str) -> bool {
@@ -611,7 +832,7 @@ fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
     if path
         .strip_prefix("/t/")
         .and_then(|r| r.split_once('/'))
-        .is_some_and(|(_, rest)| rest.starts_with("pdf/"))
+        .is_some_and(|(_, rest)| rest.starts_with("pdf/") || rest.starts_with("notes/asset/"))
     {
         return Some(format!("{prefix}{}{frag}", &path[1..]));
     }

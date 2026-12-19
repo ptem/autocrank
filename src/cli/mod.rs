@@ -1,6 +1,7 @@
 pub(crate) mod cards;
 pub(crate) mod cards_extract;
 pub(crate) mod cook;
+pub(crate) mod crystallize;
 pub(crate) mod doctor;
 pub(crate) mod manuscript;
 pub(crate) mod manuscript_audit;

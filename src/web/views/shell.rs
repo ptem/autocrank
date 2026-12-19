@@ -402,7 +402,7 @@ pub fn page_shell(
         </select>
         {new_thread_pop}
         <nav class="nav" aria-label="Main navigation">
-          <a href="/t/{slug_esc}" class="{wb_cls}"{wb_cur}>Workbench</a>
+          {lab_nav}
           <a href="{board_href}" data-nav="board" class="{gr_cls}"{gr_cur}>Board</a>
           <a href="{ledger_href}" class="{led_cls}"{led_cur}>Conventions</a>
           <a href="{lib_href}" class="{lib_cls}"{lib_cur}>Library</a>
@@ -436,18 +436,23 @@ pub fn page_shell(
         slug_esc = slug_esc,
         active_tab_esc = escape_html(active_tab),
         thread_opts = thread_opts,
-        wb_cls = if active_tab == "workbench" {
+        lab_nav = if mode.static_omits_notes() {
+            String::new()
+        } else {
+            let lab_cls = if active_tab == "lab" { "active" } else { "" };
+            let lab_cur = if active_tab == "lab" {
+                r#" aria-current="page""#
+            } else {
+                ""
+            };
+            format!(r#"<a href="/t/{slug_esc}/notes" class="{lab_cls}"{lab_cur}>Lab</a>"#)
+        },
+        gr_cls = if matches!(active_tab, "graph" | "workbench") {
             "active"
         } else {
             ""
         },
-        wb_cur = if active_tab == "workbench" {
-            r#" aria-current="page""#
-        } else {
-            ""
-        },
-        gr_cls = if active_tab == "graph" { "active" } else { "" },
-        gr_cur = if active_tab == "graph" {
+        gr_cur = if matches!(active_tab, "graph" | "workbench") {
             r#" aria-current="page""#
         } else {
             ""
@@ -909,8 +914,13 @@ pub(super) fn render_left_rail(req: LeftRailReq<'_>) -> String {
         mode,
     );
 
+    let visible_notes: Vec<_> = td
+        .notes
+        .iter()
+        .filter(|n| !mode.static_omits_notes() || n.is_manuscript())
+        .collect();
     let mut note_items = String::new();
-    for n in &td.notes {
+    for n in &visible_notes {
         let is_act = active_note == Some(n.slug.as_str());
         let act_cls = if is_act { " active" } else { "" };
         note_items.push_str(&format!(
@@ -921,7 +931,7 @@ pub(super) fn render_left_rail(req: LeftRailReq<'_>) -> String {
             f = escape_html(&n.slug),
         ));
     }
-    if note_items.is_empty() {
+    if note_items.is_empty() && !mode.static_omits_notes() {
         note_items.push_str(r#"<div class="small muted" style="padding:4px">No notes yet.</div>"#);
     }
 
@@ -987,6 +997,18 @@ pub(super) fn render_left_rail(req: LeftRailReq<'_>) -> String {
         r#" data-live-rail="1""#
     };
 
+    let notes_section_html = if mode.static_omits_notes() && visible_notes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="rail-section" style="border-bottom:0">
+    <div class="rail-head"><span>Notes &amp; scratch</span></div>
+    <div class="rail-list">{note_items}</div>
+    {new_note_form}
+  </div>"#
+        )
+    };
+
     format!(
         r#"<aside class="left-rail"{live_rail_attr}>
   <div class="rail-section">
@@ -999,11 +1021,7 @@ pub(super) fn render_left_rail(req: LeftRailReq<'_>) -> String {
     {new_claim_form}
   </div>
   {dead_section_html}
-  <div class="rail-section" style="border-bottom:0">
-    <div class="rail-head"><span>Notes &amp; scratch</span></div>
-    <div class="rail-list">{note_items}</div>
-    {new_note_form}
-  </div>
+  {notes_section_html}
 </aside>"#,
         card_cnt = ordered_ids.len(),
     )

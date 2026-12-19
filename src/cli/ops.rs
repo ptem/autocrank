@@ -666,6 +666,7 @@ pub(crate) fn run_export_command(
     cli_root: Option<PathBuf>,
     out: Option<PathBuf>,
     include_pdfs: bool,
+    include_notes: bool,
     gerby: Option<PathBuf>,
     manuscript: Option<String>,
     verified_only: bool,
@@ -703,7 +704,8 @@ pub(crate) fn run_export_command(
         return Ok(());
     }
     let out = out.ok_or_else(|| anyhow!("either --out or --gerby must be provided"))?;
-    let stats = crate::export::export_static_site(&root, &out, include_pdfs)?;
+    let stats =
+        crate::export::export_static_site_with_opts(&root, &out, include_pdfs, include_notes)?;
     println!(
         "Exported static bundle to {} ({} page(s), {} asset(s), {} PDF(s))",
         out.display(),

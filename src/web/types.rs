@@ -6,7 +6,10 @@
 pub enum AccessMode {
     LocalEdit,
     ReadOnly,
-    StaticExport { include_pdfs: bool },
+    StaticExport {
+        include_pdfs: bool,
+        include_notes: bool,
+    },
 }
 
 impl AccessMode {
@@ -22,7 +25,18 @@ impl AccessMode {
         matches!(
             self,
             AccessMode::StaticExport {
-                include_pdfs: false
+                include_pdfs: false,
+                ..
+            }
+        )
+    }
+
+    pub fn static_omits_notes(self) -> bool {
+        matches!(
+            self,
+            AccessMode::StaticExport {
+                include_notes: false,
+                ..
             }
         )
     }
@@ -219,9 +233,17 @@ impl<'a> PageChrome<'a> {
         Self::new(AccessMode::LocalEdit, csrf_token, sync_indicator)
     }
 
+    #[cfg(test)]
     pub const fn static_export(include_pdfs: bool) -> Self {
+        Self::static_export_with_notes(include_pdfs, false)
+    }
+
+    pub const fn static_export_with_notes(include_pdfs: bool, include_notes: bool) -> Self {
         Self::new(
-            AccessMode::StaticExport { include_pdfs },
+            AccessMode::StaticExport {
+                include_pdfs,
+                include_notes,
+            },
             "",
             crate::sync::SyncNavIndicator::Clean,
         )
@@ -308,4 +330,47 @@ pub(crate) fn etag_matches(if_none_match: &str, etag: &str) -> bool {
     if_none_match
         .split(',')
         .any(|part| part.trim() == "*" || norm(part) == target)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabTouchpointKind {
+    Warning,
+    Card,
+    Notation,
+}
+
+#[derive(Debug, Clone)]
+pub struct LabTouchpointItem {
+    pub kind: LabTouchpointKind,
+    pub key: String,
+    pub label: String,
+    pub meta: String,
+    pub href: String,
+    pub peek_url: Option<String>,
+    pub tone: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct LabAssetItem {
+    pub rel: String,
+    pub ext: String,
+    pub mtime_ms: u64,
+    pub referenced: bool,
+    pub rev_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct LabScriptItem {
+    pub rel: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub preview: String,
+    pub run_cmd: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LabStagedBanner {
+    pub row_count: usize,
+    pub plan_json: String,
+    pub preview_json: Option<String>,
 }

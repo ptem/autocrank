@@ -226,7 +226,7 @@ pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, S
         ""
     };
     let mut vendor = String::new();
-    if active_tab == "workbench" {
+    if matches!(active_tab, "workbench" | "lab") {
         vendor.push_str("\n  <script src=\"/assets/htmx.min.js\" defer></script>");
     }
     if needs_katex {

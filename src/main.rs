@@ -2,6 +2,7 @@ mod audit;
 mod bibtex;
 mod cli;
 mod cook;
+mod crystallize;
 mod digest;
 mod drivers;
 mod export;
@@ -37,6 +38,7 @@ use std::path::PathBuf;
 use crate::cli::ModeArg;
 use crate::cli::cards::{ClaimAction, ConventionAction, RouteAction};
 use crate::cli::cook::CookAction;
+use crate::cli::crystallize::CrystallizeAction;
 use crate::cli::manuscript::ManuscriptAction;
 use crate::cli::ops::HookEventArg;
 use crate::cli::referee::RefereeAction;
@@ -431,6 +433,11 @@ enum Commands {
         #[arg(long)]
         no_fetch_sources: bool,
     },
+    /// Stage, preview, or atomically apply a CrystallizePlan from notes/ into cards/ and checks/
+    Crystallize {
+        #[command(subcommand)]
+        action: CrystallizeAction,
+    },
     /// Export a static offline HTML bundle (--out) or a one-way Gerby / Stacks Project LaTeX + tags fileset (--gerby)
     Export {
         /// Output directory for the static HTML bundle
@@ -439,6 +446,9 @@ enum Commands {
         /// Also bundle local library PDF blobs into the static HTML export (default: omitted; thread notes PDFs are always included)
         #[arg(long)]
         include_pdfs: bool,
+        /// Also export raw Markdown scratch/trails and notes/figures/* into the static HTML export (default: omitted; compiled .tex/.typ notes PDFs are still exported)
+        #[arg(long)]
+        include_notes: bool,
         /// Output directory for a one-way Gerby / Stacks Project LaTeX + append-only tags/tags fileset
         #[arg(long, conflicts_with = "out", required_unless_present = "out")]
         gerby: Option<PathBuf>,
@@ -647,6 +657,13 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             | SourceAction::Attach { force: false, .. }
             | SourceAction::List(_) => Ok(()),
         },
+        Commands::Crystallize { action } => match action {
+            CrystallizeAction::Stage { .. } | CrystallizeAction::Apply { .. } => refuse(
+                "crystallize stage/apply",
+                "unattended cook workers must not stage or apply multi-card crystallize plans",
+            ),
+            CrystallizeAction::Preview { .. } => Ok(()),
+        },
         Commands::Convention { action } => match action {
             ConventionAction::Promote { .. } => refuse(
                 "convention promote",
@@ -854,6 +871,9 @@ async fn main() -> Result<()> {
         }
         Commands::Source { action } => cli::source::run_source_command(cli.root, action).await?,
         Commands::Route { action } => cli::cards::run_route_command(cli.root, action)?,
+        Commands::Crystallize { action } => {
+            cli::crystallize::run_crystallize_command(cli.root, action)?;
+        }
         Commands::Manuscript { action } => {
             cli::manuscript::run_manuscript_command(cli.root, action).await?;
         }
@@ -915,6 +935,7 @@ async fn main() -> Result<()> {
         Commands::Export {
             out,
             include_pdfs,
+            include_notes,
             gerby,
             manuscript,
             verified_only,
@@ -923,6 +944,7 @@ async fn main() -> Result<()> {
                 cli.root,
                 out,
                 include_pdfs,
+                include_notes,
                 gerby,
                 manuscript,
                 verified_only,

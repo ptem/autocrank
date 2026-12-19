@@ -1526,11 +1526,13 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
         "edit error must stay on source page: {loc_err}"
     );
 
-    // 4. Notes page exposes `dead_end` + selection seed promotion
+    // 4. Lab page exposes `dead_end` + single-card crystallization modal (`+ Card`)
     let notes_html = app.get_ok("/t/t1/notes?file=scratch.md").await;
     assert!(notes_html.contains(r#"value="dead_end""#));
-    assert!(notes_html.contains(r#"id="note-promote-seed""#));
+    assert!(notes_html.contains(r#"id="lab-single-modal""#));
+    assert!(notes_html.contains(r#"id="lab-single-stmt""#));
     assert!(notes_html.contains(r#"data-no-dirty="1""#));
+    assert!(notes_html.contains(r#"data-js-submit="1""#));
 
     let resp_seed = app
         .post_form(

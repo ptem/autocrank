@@ -291,7 +291,7 @@ pub async fn new_thread_handler(
         vec![form.import_thread.trim().to_string()]
     };
     match create_thread_with_imports(&state.root, &slug, form.title.trim(), q, mode, imports) {
-        Ok(_) => Redirect::to(&format!("/t/{slug}")).into_response(),
+        Ok(_) => Redirect::to(&format!("/t/{slug}/notes")).into_response(),
         Err(e) => {
             if wants_html(&headers)
                 && let Ok(ws) = Workspace::load(&state.root)

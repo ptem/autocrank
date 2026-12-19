@@ -33,7 +33,16 @@ use std::{fs, sync::Arc};
 pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     if let Some(first) = crate::workspace::default_landing_thread_slug(&ws) {
-        Ok(Redirect::temporary(&format!("/t/{first}")).into_response())
+        let has_cards = ws
+            .threads
+            .get(&first)
+            .is_some_and(|td| !td.claims.is_empty());
+        let dest = if has_cards {
+            format!("/t/{first}/graph")
+        } else {
+            format!("/t/{first}/notes")
+        };
+        Ok(Redirect::temporary(&dest).into_response())
     } else {
         Ok(Html(views::render_empty_workspace_page(
             &ws,

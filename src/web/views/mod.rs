@@ -32,7 +32,7 @@ pub use library::{
     render_library_page_with_catalog,
 };
 pub use manuscript::{ManuscriptViewOpts, render_manuscript_page};
-pub use notes::render_notes_workbench;
+pub use notes::{NotesViewReq, render_notes_workbench};
 pub use premise_peek::render_premise_peek_fragment;
 pub use project_map::{render_project_map_page, render_thread_inspector_drawer};
 pub use settings::{

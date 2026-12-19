@@ -4,9 +4,10 @@ use crate::markdown::{escape_html, note_file_slug, rewrite_html_links};
 use crate::merkle::evaluate_workspace;
 use crate::web::assets;
 use crate::web::views::{
-    ClaimWorkbenchRenderReq, LibraryExportCatalog, LibraryViewOpts, ManuscriptViewOpts, PageChrome,
-    WorkbenchRenderCache, render_claim_workbench_req, render_graph_page, render_ledger_page,
-    render_library_page_with_catalog, render_manuscript_page, render_notes_workbench,
+    ClaimWorkbenchRenderReq, LibraryExportCatalog, LibraryViewOpts, ManuscriptViewOpts,
+    NotesViewReq, PageChrome, WorkbenchRenderCache, render_claim_workbench_req, render_graph_page,
+    render_ledger_page, render_library_page_with_catalog, render_manuscript_page,
+    render_notes_workbench,
 };
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Result, bail};
@@ -20,9 +21,20 @@ pub struct ExportStats {
     pub pdfs: usize,
 }
 
-/// Export a self-contained static read-only HTML bundle that works both directly via
-/// `file://.../index.html` and when hosted under any HTTP subpath (e.g. GitHub Pages).
+/// Test convenience wrapper for exporting without raw Markdown notes (`include_notes = false`).
+#[cfg(test)]
 pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Result<ExportStats> {
+    export_static_site_with_opts(root, out_dir, include_pdfs, false)
+}
+
+/// Export a self-contained static read-only HTML bundle with explicit opt-in flags for
+/// library PDFs (`include_pdfs`) and raw Markdown notes + `notes/figures/*` (`include_notes`).
+pub fn export_static_site_with_opts(
+    root: &Path,
+    out_dir: &Path,
+    include_pdfs: bool,
+    include_notes: bool,
+) -> Result<ExportStats> {
     let ws = Workspace::load(root)?;
     let Some(first_slug) = crate::workspace::default_landing_thread_slug(&ws) else {
         bail!("workspace has no threads to export");
@@ -31,7 +43,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
 
     fs::create_dir_all(out_dir)?;
     let mut stats = ExportStats::default();
-    let chrome = PageChrome::static_export(include_pdfs);
+    let chrome = PageChrome::static_export_with_notes(include_pdfs, include_notes);
     let drivers = DriversFile::default();
 
     // 1. Write bundled offline CSS/JS/brand/KaTeX fonts
@@ -58,7 +70,13 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             auto_fidelity_label: None,
             render_cache: Some(&wb_cache),
         });
-        write_page(out_dir, &format!("t/{slug}"), &index_html, &mut stats)?;
+        write_page_opts(
+            out_dir,
+            &format!("t/{slug}"),
+            &index_html,
+            !include_notes,
+            &mut stats,
+        )?;
 
         for cid in td.claims.keys() {
             let html = render_claim_workbench_req(ClaimWorkbenchRenderReq {
@@ -76,7 +94,13 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 auto_fidelity_label: None,
                 render_cache: Some(&wb_cache),
             });
-            write_page(out_dir, &format!("t/{slug}/c/{cid}"), &html, &mut stats)?;
+            write_page_opts(
+                out_dir,
+                &format!("t/{slug}/c/{cid}"),
+                &html,
+                !include_notes,
+                &mut stats,
+            )?;
         }
 
         let graph_html = render_graph_page(
@@ -87,48 +111,67 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             None,
             chrome.clone(),
         );
-        write_page(out_dir, &format!("t/{slug}/graph"), &graph_html, &mut stats)?;
+        write_page_opts(
+            out_dir,
+            &format!("t/{slug}/graph"),
+            &graph_html,
+            !include_notes,
+            &mut stats,
+        )?;
 
         let ledger_html = render_ledger_page(&ws, td, None, None, chrome.clone());
-        write_page(
+        write_page_opts(
             out_dir,
             &format!("t/{slug}/ledger"),
             &ledger_html,
+            !include_notes,
             &mut stats,
         )?;
 
-        let notes_default_html = render_notes_workbench(
-            &ws,
-            td,
-            &ws_eval,
-            &drivers,
-            None,
-            None,
-            None,
-            None,
-            chrome.clone(),
-        );
-        write_page(
-            out_dir,
-            &format!("t/{slug}/notes"),
-            &notes_default_html,
-            &mut stats,
-        )?;
+        if include_notes {
+            let notes_default_html = render_notes_workbench(NotesViewReq {
+                ws: &ws,
+                td,
+                ws_eval: &ws_eval,
+                drivers: &drivers,
+                selected_file: None,
+                flash: None,
+                flash_err: None,
+                active_job: None,
+                chrome: chrome.clone(),
+            });
+            write_page(
+                out_dir,
+                &format!("t/{slug}/notes"),
+                &notes_default_html,
+                &mut stats,
+            )?;
+            copy_thread_note_figures(td, out_dir, slug, &mut stats)?;
+        }
 
         for n in &td.notes {
-            let nh = render_notes_workbench(
-                &ws,
+            if !include_notes && !n.is_manuscript() {
+                continue;
+            }
+            let nh = render_notes_workbench(NotesViewReq {
+                ws: &ws,
                 td,
-                &ws_eval,
-                &drivers,
-                Some(&n.slug),
-                None,
-                None,
-                None,
-                chrome.clone(),
-            );
+                ws_eval: &ws_eval,
+                drivers: &drivers,
+                selected_file: Some(&n.slug),
+                flash: None,
+                flash_err: None,
+                active_job: None,
+                chrome: chrome.clone(),
+            });
             let ns = note_file_slug(&n.slug);
-            write_page(out_dir, &format!("t/{slug}/notes/{ns}"), &nh, &mut stats)?;
+            write_page_opts(
+                out_dir,
+                &format!("t/{slug}/notes/{ns}"),
+                &nh,
+                !include_notes,
+                &mut stats,
+            )?;
         }
 
         // Copy thread-authored PDFs (compiled notes/*.pdf, card pdf_file/proof_file PDFs; legacy external PDFs only when include_pdfs)
@@ -419,10 +462,130 @@ fn copy_thread_pdfs(
     Ok(())
 }
 
+const EXPORTED_FIG_META_CSP: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">"#;
+
+fn inject_figure_meta_csp(raw_html: &str) -> String {
+    let lower = raw_html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<head") {
+        let start = pos + rel;
+        let after = start + 5;
+        let next_b = lower.as_bytes().get(after).copied().unwrap_or(b' ');
+        pos = after;
+        if !(next_b == b'>' || next_b.is_ascii_whitespace()) {
+            continue;
+        }
+        if let Some(gt) = raw_html[start..].find('>') {
+            let insert_at = start + gt + 1;
+            let mut out = String::with_capacity(raw_html.len() + EXPORTED_FIG_META_CSP.len() + 2);
+            out.push_str(&raw_html[..insert_at]);
+            out.push('\n');
+            out.push_str(EXPORTED_FIG_META_CSP);
+            out.push_str(&raw_html[insert_at..]);
+            return out;
+        }
+    }
+    format!("{EXPORTED_FIG_META_CSP}\n{raw_html}")
+}
+
+fn copy_thread_note_figures(
+    td: &crate::workspace::ThreadData,
+    out_dir: &Path,
+    slug: &str,
+    stats: &mut ExportStats,
+) -> Result<()> {
+    let fig_dir = td.dir.join("notes/figures");
+    if !fig_dir.is_dir() {
+        return Ok(());
+    }
+    let asset_root = out_dir.join("t").join(slug).join("notes/asset");
+    copy_note_figures_rec(&fig_dir, &fig_dir, &asset_root, stats)
+}
+
+fn copy_note_figures_rec(
+    base: &Path,
+    dir: &Path,
+    asset_root: &Path,
+    stats: &mut ExportStats,
+) -> Result<()> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            copy_note_figures_rec(base, &p, asset_root, stats)?;
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(base) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "svg" | "png" | "html") {
+            continue;
+        }
+        fs::create_dir_all(asset_root)?;
+        let dst = safe_join(asset_root, &rel_str)?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if ext == "html" {
+            let raw = fs::read_to_string(&p)?;
+            fs::write(&dst, inject_figure_meta_csp(&raw))?;
+        } else {
+            fs::copy(&p, &dst)?;
+        }
+        stats.assets += 1;
+    }
+    Ok(())
+}
+
+fn strip_omitted_note_backlinks(html: &str) -> String {
+    const PREFIX: &str = r#"<a class="wikilink wikilink-note" href=""#;
+    if !html.contains(PREFIX) {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if let Some(gt) = after.find('>')
+            && let Some(close) = after[gt + 1..].find("</a>")
+        {
+            out.push_str(&after[gt + 1..gt + 1 + close]);
+            rest = &after[gt + 1 + close + 4..];
+        } else {
+            out.push_str(PREFIX);
+            rest = &after[PREFIX.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn write_page(
     out_dir: &Path,
     rel_dir: &str,
     raw_html: &str,
+    stats: &mut ExportStats,
+) -> Result<()> {
+    write_page_opts(out_dir, rel_dir, raw_html, false, stats)
+}
+
+fn write_page_opts(
+    out_dir: &Path,
+    rel_dir: &str,
+    raw_html: &str,
+    strip_note_links: bool,
     stats: &mut ExportStats,
 ) -> Result<()> {
     let clean_dir = rel_dir.trim_matches('/');
@@ -431,7 +594,12 @@ fn write_page(
     } else {
         clean_dir.split('/').count()
     };
-    let rewritten = rewrite_html_links(raw_html, depth);
+    let prepared = if strip_note_links {
+        std::borrow::Cow::Owned(strip_omitted_note_backlinks(raw_html))
+    } else {
+        std::borrow::Cow::Borrowed(raw_html)
+    };
+    let rewritten = rewrite_html_links(&prepared, depth);
     let target_dir = if clean_dir.is_empty() {
         out_dir.to_path_buf()
     } else {
@@ -463,6 +631,16 @@ pub(crate) fn assert_static_export_valid(out_dir: &Path) {
 
     for f in html_files {
         let html = fs::read_to_string(&f).unwrap();
+        let norm_path = f.to_string_lossy().replace('\\', "/");
+        if norm_path.contains("/notes/asset/") {
+            assert!(
+                html.contains(r#"http-equiv="Content-Security-Policy""#)
+                    && html.contains("default-src 'none'"),
+                "exported note figure {} missing offline meta CSP",
+                f.display()
+            );
+            continue;
+        }
         assert!(
             !html.to_ascii_lowercase().contains("method=\"post\""),
             "exported {} contains POST form",
@@ -836,5 +1014,118 @@ mod tests {
                 .is_file()
         );
         assert_static_export_valid(out_with_pdfs.path());
+    }
+
+    #[test]
+    fn static_export_excludes_raw_notes_by_default_and_includes_sandboxed_figures_with_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "lab-exp", "t1", VerificationMode::Informal).unwrap();
+        create_card(dir.path(), "t1", "c1", "Promoted Claim", CardKind::Claim).unwrap();
+        let c1_path = dir.path().join("threads/t1/cards/c1.md");
+        let mut c1_raw = fs::read_to_string(&c1_path).unwrap();
+        c1_raw.push_str("\n## Notes\n\nPromoted from `notes/scratch.md`.\n");
+        fs::write(&c1_path, c1_raw).unwrap();
+
+        fs::write(
+            dir.path().join("threads/t1/notes/scratch.md"),
+            "# Private scratch\n\n![Widget](figures/widget.html)\n![Plot](figures/plot.svg)\n",
+        )
+        .unwrap();
+        create_note(dir.path(), "t1", "paper.tex").unwrap();
+        fs::write(
+            dir.path().join("threads/t1/notes/paper.pdf"),
+            b"%PDF-1.4\ncompiled",
+        )
+        .unwrap();
+        let fig_dir = dir.path().join("threads/t1/notes/figures");
+        fs::create_dir_all(fig_dir.join("sub")).unwrap();
+        fs::write(
+            fig_dir.join("widget.html"),
+            "<!doctype html><html><body><header><h1>W</h1></header><canvas></canvas></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            fig_dir.join("plot.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .unwrap();
+        fs::write(
+            fig_dir.join("sub/nested.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .unwrap();
+        let scripts_dir = dir.path().join("threads/t1/notes/scripts");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::write(scripts_dir.join("private.py"), "SECRET_MARKER_42 = True\n").unwrap();
+        fs::write(
+            dir.path().join("threads/t1/notes/explore-a.md"),
+            "# Trail A\n\nBody.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/notes/scratch.md"),
+            "# Private scratch\n\n↳ Spawned trail: [explore-a.md](explore-a.md)\n\n![Widget](figures/widget.html)\n![Plot](figures/plot.svg)\n![Nested](figures/sub/nested.svg)\n",
+        )
+        .unwrap();
+
+        // 1. Default export (`include_notes = false`): omits raw scratch.md, figures, and scripts,
+        // keeps compiled paper.pdf + paper.tex, strips promoted note link cleanly.
+        let out_default = tempfile::tempdir().unwrap();
+        export_static_site_with_opts(dir.path(), out_default.path(), false, false).unwrap();
+        assert!(
+            !out_default
+                .path()
+                .join("t/t1/notes/scratch.md/index.html")
+                .exists(),
+            "raw scratch.md must be omitted by default"
+        );
+        assert!(
+            !out_default
+                .path()
+                .join("t/t1/notes/asset/widget.html")
+                .exists(),
+            "notes/figures must be omitted by default"
+        );
+        assert!(
+            out_default
+                .path()
+                .join("t/t1/pdf/notes/paper.pdf")
+                .is_file(),
+            "compiled notes/paper.pdf must remain exported by default"
+        );
+        let paper_html =
+            fs::read_to_string(out_default.path().join("t/t1/notes/paper.tex/index.html")).unwrap();
+        assert!(
+            !paper_html.contains("SECRET_MARKER_42"),
+            "default static export must not leak notes/scripts/* source into exported manuscript notes"
+        );
+        assert_static_export_valid(out_default.path());
+
+        // 2. Opt-in `--include-notes`: exports scratch.md, copies nested figures, injects meta CSP
+        //    outside `<header>`, and rewrites relative trail links cleanly.
+        let out_notes = tempfile::tempdir().unwrap();
+        export_static_site_with_opts(dir.path(), out_notes.path(), false, true).unwrap();
+        assert!(
+            out_notes
+                .path()
+                .join("t/t1/notes/scratch.md/index.html")
+                .is_file(),
+            "scratch.md must export with --include-notes"
+        );
+        let exported_widget =
+            fs::read_to_string(out_notes.path().join("t/t1/notes/asset/widget.html")).unwrap();
+        assert!(exported_widget.contains(r#"http-equiv="Content-Security-Policy""#));
+        assert!(
+            !exported_widget.contains("<header>\n<meta http-equiv=\"Content-Security-Policy\""),
+            "meta CSP must not be injected inside <body><header>"
+        );
+        assert!(out_notes.path().join("t/t1/notes/asset/plot.svg").is_file());
+        assert!(
+            out_notes
+                .path()
+                .join("t/t1/notes/asset/sub/nested.svg")
+                .is_file()
+        );
+        assert_static_export_valid(out_notes.path());
     }
 }

@@ -216,6 +216,28 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
             form,
             format!("csrf={csrf}&file=scratch.md&expected_sha256=x&raw_text=x"),
         ),
+        "/t/{thread}/notes/spawn-trail" => (
+            json,
+            r#"{"source_note":"scratch.md","title":"New trail","selected_text":"hi"}"#.into(),
+        ),
+        "/t/{thread}/notes/status" => (
+            json,
+            r#"{"file":"scratch.md","status":"active"}"#.into(),
+        ),
+        "/t/{thread}/notes/asset/revert" => (json, r#"{"rel":"plot.html"}"#.into()),
+        "/t/{thread}/notes/crystallize/single" => (
+            json,
+            r#"{"trail_file":"scratch.md","slug":"c-new","title":"New","statement":"Stmt"}"#
+                .into(),
+        ),
+        "/t/{thread}/notes/crystallize/apply" => (
+            json,
+            r#"{"plan":{"schema":1,"thread":"t1","trail_file":"scratch.md","trail_sha256":"x","rows":[]}}"#
+                .into(),
+        ),
+        "/t/{thread}/notes/crystallize/dismiss" => {
+            (json, r#"{"trail_file":"scratch.md"}"#.into())
+        }
         "/t/{thread}/manuscript/verify" => {
             (form, format!("csrf={csrf}&file=paper.tex&driver=claude"))
         }

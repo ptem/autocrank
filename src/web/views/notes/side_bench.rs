@@ -1,0 +1,731 @@
+use crate::crystallize::list_figure_revisions;
+use crate::markdown::escape_html;
+use crate::merkle::WorkspaceEvaluation;
+use crate::model::{CardKind, EpistemicState, NoteDoc};
+use crate::web::types::{
+    AccessMode, LabAssetItem, LabScriptItem, LabTouchpointItem, LabTouchpointKind,
+    percent_encode_query,
+};
+use crate::workspace::{ThreadData, Workspace};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+const MAX_SCRIPT_PREVIEW_BYTES: usize = 24 * 1024;
+
+pub(super) fn collect_lab_assets(
+    ws: &Workspace,
+    td: &ThreadData,
+    note_raw: &str,
+) -> Vec<LabAssetItem> {
+    let fig_dir = td.dir.join("notes/figures");
+    let mut out = Vec::new();
+    collect_lab_assets_rec(ws, td, &fig_dir, &fig_dir, note_raw, &mut out);
+    out.sort_by(|a, b| b.referenced.cmp(&a.referenced).then(a.rel.cmp(&b.rel)));
+    out
+}
+
+fn collect_lab_assets_rec(
+    ws: &Workspace,
+    td: &ThreadData,
+    base: &Path,
+    dir: &Path,
+    note_raw: &str,
+    out: &mut Vec<LabAssetItem>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_lab_assets_rec(ws, td, base, &p, note_raw, out);
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(rel_p) = p.strip_prefix(base) else {
+            continue;
+        };
+        let rel = rel_p.to_string_lossy().replace('\\', "/");
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "html" | "svg" | "png") {
+            continue;
+        }
+        let Ok(md) = fs::metadata(&p) else {
+            continue;
+        };
+        let mtime_ms = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let needle = format!("figures/{rel}");
+        let referenced = note_raw.contains(&needle);
+        let rev_count = list_figure_revisions(&ws.root, &td.slug, &rel).len();
+        out.push(LabAssetItem {
+            rel,
+            ext,
+            mtime_ms,
+            referenced,
+            rev_count,
+        });
+    }
+}
+
+pub(super) fn collect_lab_scripts(ws: &Workspace, td: &ThreadData) -> Vec<LabScriptItem> {
+    let script_dir = td.dir.join("notes/scripts");
+    let Ok(rd) = fs::read_dir(&script_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let has_direnv = ws.root.join(".direnv").is_dir();
+    let has_flake = ws.root.join("flake.nix").is_file();
+    let mut out = Vec::new();
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let Ok(md) = fs::metadata(&p) else {
+            continue;
+        };
+        let raw_bytes = fs::read(&p).unwrap_or_default();
+        let truncated = raw_bytes.len() > MAX_SCRIPT_PREVIEW_BYTES;
+        let slice = if truncated {
+            &raw_bytes[..MAX_SCRIPT_PREVIEW_BYTES]
+        } else {
+            &raw_bytes
+        };
+        let mut preview = String::from_utf8_lossy(slice).into_owned();
+        if truncated {
+            preview.push_str("\n# ... truncated preview (24 KiB cap) ...");
+        }
+        let rel_from_root = format!("threads/{}/notes/scripts/{name}", td.slug);
+        let run_cmd = build_script_run_cmd(&ext, &rel_from_root, has_direnv, has_flake);
+        out.push(LabScriptItem {
+            rel: name.to_string(),
+            ext,
+            size_bytes: md.len(),
+            preview,
+            run_cmd,
+        });
+    }
+    out
+}
+
+fn build_script_run_cmd(ext: &str, rel_path: &str, has_direnv: bool, has_flake: bool) -> String {
+    let runner = match ext {
+        "py" => "python3",
+        "sage" => "sage",
+        "gp" => "gp -q",
+        "sh" => "bash",
+        "lean" => "lake env lean",
+        _ => "python3",
+    };
+    let base = format!("{runner} {rel_path}");
+    if has_direnv {
+        format!("direnv exec . {base}")
+    } else if has_flake {
+        format!("nix develop --command {base}")
+    } else {
+        base
+    }
+}
+
+pub(super) fn extract_trail_refs(raw: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(end) = raw[i + 2..].find("]]")
+        {
+            let inner = raw[i + 2..i + 2 + end]
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !inner.is_empty() && inner.len() <= 120 {
+                seen.insert(inner.to_string());
+            }
+            i += 2 + end + 2;
+            continue;
+        }
+        i += 1;
+    }
+    for tok in raw.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | ',' | ';' | '.' | '`' | '"' | '\''
+            )
+        });
+        for prefix in ["DEF:", "CLAIM:", "DEAD:", "SRC:"] {
+            if let Some(rest) = clean.strip_prefix(prefix)
+                && !rest.is_empty()
+                && rest.len() <= 120
+            {
+                seen.insert(rest.to_string());
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+pub(super) fn collect_lab_touchpoints(
+    ws: &Workspace,
+    td: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    note_raw: &str,
+) -> Vec<LabTouchpointItem> {
+    let refs = extract_trail_refs(note_raw);
+    if refs.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_cards: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+    for r in &refs {
+        if let Some((sid, ex)) = r.split_once('#') {
+            if ws
+                .library
+                .excerpts
+                .get(sid)
+                .and_then(|m| m.get(ex))
+                .is_some()
+            {
+                seen_excerpts.insert((sid.to_string(), ex.to_string()));
+            }
+            continue;
+        }
+        let (t_slug, c_slug) = match r.split_once('/') {
+            Some((t, c)) => (t, c),
+            None => (td.slug.as_str(), r.as_str()),
+        };
+        if ws.card(t_slug, c_slug).is_some() {
+            seen_cards.insert((t_slug.to_string(), c_slug.to_string()));
+        }
+    }
+
+    // Expand 1-hop Board links: direct deps, targeting dead ends, and cited excerpts.
+    let direct_cards: Vec<(String, String)> = seen_cards.iter().cloned().collect();
+    let mut extra_cards: BTreeSet<(String, String)> = BTreeSet::new();
+    for (t_slug, c_slug) in &direct_cards {
+        if let Some(doc) = ws.card(t_slug, c_slug) {
+            for dep in &doc.frontmatter.deps {
+                let (dt, dc) = dep
+                    .split_once('/')
+                    .unwrap_or((t_slug.as_str(), dep.as_str()));
+                if ws.card(dt, dc).is_some() {
+                    extra_cards.insert((dt.to_string(), dc.to_string()));
+                }
+            }
+            for src in &doc.frontmatter.sources {
+                if let Some((sid, ex)) = src.split_once('#')
+                    && ws
+                        .library
+                        .excerpts
+                        .get(sid)
+                        .and_then(|m| m.get(ex))
+                        .is_some()
+                {
+                    seen_excerpts.insert((sid.to_string(), ex.to_string()));
+                }
+            }
+        }
+        // Any DEAD card in the same thread targeting this card surfaces as a real warning cue.
+        if let Some(t_data) = ws.threads.get(t_slug) {
+            for (other_slug, other_doc) in &t_data.claims {
+                if other_doc.frontmatter.kind == CardKind::DeadEnd
+                    && other_doc
+                        .frontmatter
+                        .targets
+                        .iter()
+                        .any(|tgt| tgt == c_slug || tgt == &format!("{t_slug}/{c_slug}"))
+                {
+                    extra_cards.insert((t_slug.clone(), other_slug.clone()));
+                }
+            }
+        }
+    }
+    seen_cards.extend(extra_cards);
+
+    let mut warnings = Vec::new();
+    let mut cards = Vec::new();
+    let mut notations = Vec::new();
+    let mut dedup: BTreeMap<String, ()> = BTreeMap::new();
+
+    for (t_slug, c_slug) in &seen_cards {
+        let Some(doc) = ws.card(t_slug, c_slug) else {
+            continue;
+        };
+        let key = format!("{t_slug}/{c_slug}");
+        if dedup.insert(key.clone(), ()).is_some() {
+            continue;
+        }
+        let st = ws_eval
+            .threads
+            .get(t_slug)
+            .and_then(|te| te.states.get(c_slug));
+        let status_lbl = st.map(|s| s.label.as_str()).unwrap_or("draft");
+        let href = format!("/t/{}/c/{}", escape_html(t_slug), escape_html(c_slug));
+        let peek = Some(format!(
+            "/t/{}/c/{}/modal",
+            escape_html(t_slug),
+            escape_html(c_slug)
+        ));
+        let is_dead = doc.frontmatter.kind == CardKind::DeadEnd;
+        let is_bad = st.is_some_and(|s| {
+            s.has_failed_check
+                || matches!(
+                    s.state,
+                    EpistemicState::Falsified
+                        | EpistemicState::RefereeGap
+                        | EpistemicState::Stale
+                        | EpistemicState::Cycle
+                )
+        });
+        if is_dead || is_bad {
+            let tone = if is_dead
+                || st.is_some_and(|s| s.has_failed_check || s.state == EpistemicState::Falsified)
+            {
+                "error"
+            } else {
+                "warning"
+            };
+            let meta = if is_dead {
+                "DEAD obstruction".to_string()
+            } else {
+                status_lbl.to_string()
+            };
+            warnings.push(LabTouchpointItem {
+                kind: LabTouchpointKind::Warning,
+                key,
+                label: doc.frontmatter.title.clone(),
+                meta,
+                href,
+                peek_url: peek,
+                tone,
+            });
+        } else {
+            cards.push(LabTouchpointItem {
+                kind: LabTouchpointKind::Card,
+                key,
+                label: doc.frontmatter.title.clone(),
+                meta: format!(
+                    "{} · {status_lbl}",
+                    doc.frontmatter.kind.short_badge().unwrap_or("CLAIM")
+                ),
+                href,
+                peek_url: peek,
+                tone: "muted",
+            });
+        }
+    }
+
+    for (sid, ex) in &seen_excerpts {
+        let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) else {
+            continue;
+        };
+        let key = format!("{sid}#{ex}");
+        let href = format!("/library/{}/e/{}", escape_html(sid), escape_html(ex));
+        let is_suspect = ex_doc.frontmatter.suspect;
+        let has_erratum = ex_doc
+            .notes_section
+            .to_ascii_lowercase()
+            .contains("erratum");
+        if is_suspect || has_erratum {
+            warnings.push(LabTouchpointItem {
+                kind: LabTouchpointKind::Warning,
+                key: key.clone(),
+                label: ex_doc.frontmatter.title.clone(),
+                meta: if is_suspect {
+                    "SUSPECT excerpt".to_string()
+                } else {
+                    "Published erratum noted".to_string()
+                },
+                href,
+                peek_url: None,
+                tone: if is_suspect { "error" } else { "warning" },
+            });
+        } else {
+            notations.push(LabTouchpointItem {
+                kind: LabTouchpointKind::Notation,
+                key: key.clone(),
+                label: ex_doc.frontmatter.title.clone(),
+                meta: format!(
+                    "Notation · {}",
+                    ws.library.effective_excerpt_status(sid, ex).short_label()
+                ),
+                href,
+                peek_url: None,
+                tone: "muted",
+            });
+        }
+    }
+
+    warnings.extend(cards);
+    warnings.extend(notations);
+    warnings
+}
+
+pub(super) struct SideBenchCtx<'a> {
+    pub td: &'a ThreadData,
+    pub active_note: Option<&'a NoteDoc>,
+    pub assets: &'a [LabAssetItem],
+    pub scripts: &'a [LabScriptItem],
+    pub touchpoints: &'a [LabTouchpointItem],
+    pub mode: AccessMode,
+    pub job_stream_html: &'a str,
+    pub manuscript_block: &'a str,
+}
+
+pub(super) fn render_side_bench(ctx: SideBenchCtx<'_>) -> String {
+    let SideBenchCtx {
+        td,
+        active_note,
+        assets,
+        scripts,
+        touchpoints,
+        mode,
+        job_stream_html,
+        manuscript_block,
+    } = ctx;
+    if active_note.is_some_and(NoteDoc::is_manuscript) {
+        return format!(
+            r#"<aside class="right-rail rr-pad" id="lab-side-bench">
+  {job_stream_html}
+  {manuscript_block}
+  <div class="rail-block">
+    <h2>Manuscript note</h2>
+    <div class="small muted">Edit standalone <code>.tex</code> / <code>.typ</code> drafts here, compile PDFs, and run whole-document seam audits.</div>
+  </div>
+</aside>"#
+        );
+    }
+
+    let warn_cnt = touchpoints
+        .iter()
+        .filter(|t| t.kind == LabTouchpointKind::Warning)
+        .count();
+    let fig_cnt = assets.len();
+    let scr_cnt = scripts.len();
+    let tp_cnt = touchpoints.len();
+    let default_tab = if !assets.is_empty() {
+        "figure"
+    } else if !touchpoints.is_empty() {
+        "touchpoints"
+    } else if !scripts.is_empty() {
+        "script"
+    } else {
+        "touchpoints"
+    };
+
+    let fig_panel = render_figure_panel(&td.slug, assets, mode, default_tab == "figure");
+    let scr_panel = render_script_panel(scripts, default_tab == "script");
+    let tp_panel = render_touchpoints_panel(touchpoints, default_tab == "touchpoints");
+
+    let fig_lbl = if fig_cnt > 0 {
+        format!("Figure ({fig_cnt})")
+    } else {
+        "Figure".to_string()
+    };
+    let scr_lbl = if scr_cnt > 0 {
+        format!("Script ({scr_cnt})")
+    } else {
+        "Script".to_string()
+    };
+    let tp_lbl = if warn_cnt > 0 {
+        format!("Touchpoints ({tp_cnt} · {warn_cnt}!)")
+    } else if tp_cnt > 0 {
+        format!("Touchpoints ({tp_cnt})")
+    } else {
+        "Touchpoints".to_string()
+    };
+
+    format!(
+        r#"<aside class="right-rail lab-bench" id="lab-side-bench" data-default-bench="{default_tab}">
+  {job_stream_html}
+  <div class="lab-bench-tabs" role="tablist" aria-label="Side Bench">
+    <button type="button" class="lab-bench-tab{f_act}" role="tab" aria-selected="{f_sel}" data-bench-tab="figure">{fig_lbl}</button>
+    <button type="button" class="lab-bench-tab{s_act}" role="tab" aria-selected="{s_sel}" data-bench-tab="script">{scr_lbl}</button>
+    <button type="button" class="lab-bench-tab{t_act}" role="tab" aria-selected="{t_sel}" data-bench-tab="touchpoints">{tp_lbl}</button>
+  </div>
+  <div class="lab-bench-body">
+    {fig_panel}
+    {scr_panel}
+    {tp_panel}
+  </div>
+</aside>"#,
+        f_act = if default_tab == "figure" {
+            " active"
+        } else {
+            ""
+        },
+        f_sel = if default_tab == "figure" {
+            "true"
+        } else {
+            "false"
+        },
+        s_act = if default_tab == "script" {
+            " active"
+        } else {
+            ""
+        },
+        s_sel = if default_tab == "script" {
+            "true"
+        } else {
+            "false"
+        },
+        t_act = if default_tab == "touchpoints" {
+            " active"
+        } else {
+            ""
+        },
+        t_sel = if default_tab == "touchpoints" {
+            "true"
+        } else {
+            "false"
+        },
+    )
+}
+
+fn asset_url(thread: &str, rel: &str) -> String {
+    let encoded: String = rel
+        .split('/')
+        .map(percent_encode_query)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/t/{}/notes/asset/{encoded}", escape_html(thread))
+}
+
+fn render_figure_panel(
+    thread: &str,
+    assets: &[LabAssetItem],
+    mode: AccessMode,
+    active: bool,
+) -> String {
+    let hidden = if active { "" } else { " hidden" };
+    if assets.is_empty() {
+        return format!(
+            r#"<div class="lab-bench-panel" data-bench-panel="figure"{hidden}>
+  <div class="lab-bench-empty">
+    <div class="small"><strong>No figures in this thread yet.</strong></div>
+    <div class="small muted">Drop <code>.svg</code>, <code>.png</code>, or single-file offline <code>.html</code> plots into <code>notes/figures/</code> and embed with <code>![caption](figures/plot.html)</code>.</div>
+  </div>
+</div>"#
+        );
+    }
+    let first = &assets[0];
+    let first_url = escape_html(&asset_url(thread, &first.rel));
+    let first_rel_esc = escape_html(&first.rel);
+    let stage_media = if first.ext == "html" {
+        format!(
+            r#"<iframe id="lab-fig-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" class="lab-bench-frame" src="{first_url}" title="{first_rel_esc}"></iframe>"#
+        )
+    } else {
+        format!(
+            r#"<img id="lab-fig-img" class="lab-bench-img" src="{first_url}" alt="{first_rel_esc}" />"#
+        )
+    };
+    let revert_btn = if mode.is_read_only() {
+        String::new()
+    } else {
+        let hide_rev = if first.rev_count > 1 { "" } else { " hidden" };
+        format!(
+            r#"<button type="button" id="lab-fig-revert-btn" class="lab-mini-btn" data-lab-revert-fig="{first_rel_esc}"{hide_rev}>Revert</button>"#
+        )
+    };
+
+    let mut ref_list = String::new();
+    let mut other_list = String::new();
+    let mut other_cnt = 0usize;
+    for (idx, item) in assets.iter().enumerate() {
+        let row = format!(
+            r#"<button type="button" class="lab-asset-row{act}" data-lab-select-fig="{rel}" data-fig-ext="{ext}" data-fig-url="{url}" data-fig-revs="{revs}">
+  <span class="truncate">{rel}</span>
+  <span class="mono small muted">{ext}</span>
+</button>"#,
+            act = if idx == 0 { " active" } else { "" },
+            rel = escape_html(&item.rel),
+            ext = escape_html(&item.ext),
+            url = escape_html(&asset_url(thread, &item.rel)),
+            revs = item.rev_count,
+        );
+        if item.referenced {
+            ref_list.push_str(&row);
+        } else {
+            other_cnt += 1;
+            other_list.push_str(&row);
+        }
+    }
+    let list_block = if ref_list.is_empty() {
+        format!(
+            r#"<div class="lab-asset-group">
+  <div class="lab-group-lbl">Files in thread ({other_cnt})</div>
+  <div class="lab-asset-list">{other_list}</div>
+</div>"#
+        )
+    } else if other_list.is_empty() {
+        format!(
+            r#"<div class="lab-asset-group">
+  <div class="lab-group-lbl">Referenced in trail</div>
+  <div class="lab-asset-list">{ref_list}</div>
+</div>"#
+        )
+    } else {
+        format!(
+            r#"<div class="lab-asset-group">
+  <div class="lab-group-lbl">Referenced in trail</div>
+  <div class="lab-asset-list">{ref_list}</div>
+</div>
+<details class="lab-other-assets">
+  <summary class="small muted">Other files in thread ({other_cnt})</summary>
+  <div class="lab-asset-list">{other_list}</div>
+</details>"#
+        )
+    };
+
+    format!(
+        r#"<div class="lab-bench-panel" data-bench-panel="figure"{hidden}>
+  <div class="lab-stage-head">
+    <code id="lab-fig-name" class="truncate">notes/figures/{first_rel_esc}</code>
+    <div class="lab-stage-actions">
+      {revert_btn}
+      <a id="lab-fig-open-raw" class="lab-mini-link" href="{first_url}" target="_blank" rel="noopener">Open</a>
+    </div>
+  </div>
+  <div id="lab-fig-stale-bar" class="lab-fig-stale-bar" hidden>
+    <span>Updated on disk</span>
+    <button type="button" class="lab-mini-btn" id="lab-fig-reload-btn">Reload</button>
+  </div>
+  <div id="lab-fig-stage" class="lab-fig-stage" data-active-fig="{first_rel_esc}" data-active-ext="{ext}">
+    {stage_media}
+  </div>
+  {list_block}
+</div>"#,
+        ext = escape_html(&first.ext),
+    )
+}
+
+fn render_script_panel(scripts: &[LabScriptItem], active: bool) -> String {
+    let hidden = if active { "" } else { " hidden" };
+    if scripts.is_empty() {
+        return format!(
+            r#"<div class="lab-bench-panel" data-bench-panel="script"{hidden}>
+  <div class="lab-bench-empty">
+    <div class="small"><strong>No scripts in <code>notes/scripts/</code> yet.</strong></div>
+    <div class="small muted">Exploratory Python, Sage, or PARI probes placed in <code>notes/scripts/</code> appear here with one-click copy run commands and clean snapshot graduation into <code>checks/</code>.</div>
+  </div>
+</div>"#
+        );
+    }
+    let first = &scripts[0];
+    let mut rows = String::new();
+    for (idx, s) in scripts.iter().enumerate() {
+        rows.push_str(&format!(
+            r#"<button type="button" class="lab-asset-row{act}" data-lab-select-script="{rel}">
+  <span class="truncate">{rel}</span>
+  <span class="mono small muted">{sz} B</span>
+</button>"#,
+            act = if idx == 0 { " active" } else { "" },
+            rel = escape_html(&s.rel),
+            sz = s.size_bytes,
+        ));
+    }
+    format!(
+        r#"<div class="lab-bench-panel" data-bench-panel="script"{hidden}>
+  <div class="lab-stage-head">
+    <code id="lab-script-name" class="truncate">notes/scripts/{name}</code>
+    <button type="button" id="lab-script-copy-cmd" class="lab-mini-btn" data-copy-text="{cmd}">Copy run cmd</button>
+  </div>
+  <div class="lab-script-cmd-line mono small muted truncate" id="lab-script-cmd-preview" title="{cmd}">{cmd}</div>
+  <pre id="lab-script-code" class="lab-script-code"><code>{code}</code></pre>
+  <div class="lab-asset-group">
+    <div class="lab-group-lbl">Scripts in thread ({cnt})</div>
+    <div class="lab-asset-list">{rows}</div>
+  </div>
+</div>"#,
+        name = escape_html(&first.rel),
+        cmd = escape_html(&first.run_cmd),
+        code = escape_html(&first.preview),
+        cnt = scripts.len(),
+    )
+}
+
+fn render_touchpoints_panel(items: &[LabTouchpointItem], active: bool) -> String {
+    let hidden = if active { "" } else { " hidden" };
+    if items.is_empty() {
+        return format!(
+            r#"<div class="lab-bench-panel" data-bench-panel="touchpoints"{hidden}>
+  <div class="lab-bench-empty">
+    <div class="small"><strong>No Board touchpoints yet.</strong></div>
+    <div class="small muted">Reference a card with <code>[[slug]]</code> or cite a library excerpt with <code>SRC:source#slug</code> to surface linked cards, notation lookups, and dead-end warnings here.</div>
+  </div>
+</div>"#
+        );
+    }
+    let mut warn_html = String::new();
+    let mut card_html = String::new();
+    let mut not_html = String::new();
+    for item in items {
+        let peek_attr = item
+            .peek_url
+            .as_deref()
+            .map(|u| format!(r#" data-card-modal="{}""#, escape_html(u)))
+            .unwrap_or_default();
+        let row = format!(
+            r#"<div class="lab-tp-row tone-{tone}">
+  <a class="lab-tp-link" href="{href}"{peek_attr}>
+    <div class="lab-tp-title truncate">{lbl}</div>
+    <div class="lab-tp-meta mono small muted truncate">{key} &middot; {meta}</div>
+  </a>
+</div>"#,
+            tone = item.tone,
+            href = item.href,
+            lbl = escape_html(&item.label),
+            key = escape_html(&item.key),
+            meta = escape_html(&item.meta),
+        );
+        match item.kind {
+            LabTouchpointKind::Warning => warn_html.push_str(&row),
+            LabTouchpointKind::Card => card_html.push_str(&row),
+            LabTouchpointKind::Notation => not_html.push_str(&row),
+        }
+    }
+    let mut sections = String::new();
+    if !warn_html.is_empty() {
+        sections.push_str(&format!(
+            r#"<div class="lab-tp-group"><div class="lab-group-lbl tone-warn">Warnings &amp; dead ends</div>{warn_html}</div>"#
+        ));
+    }
+    if !card_html.is_empty() {
+        sections.push_str(&format!(
+            r#"<div class="lab-tp-group"><div class="lab-group-lbl">Board cards</div>{card_html}</div>"#
+        ));
+    }
+    if !not_html.is_empty() {
+        sections.push_str(&format!(
+            r#"<div class="lab-tp-group"><div class="lab-group-lbl">Notation &amp; sources</div>{not_html}</div>"#
+        ));
+    }
+    format!(
+        r#"<div class="lab-bench-panel" data-bench-panel="touchpoints"{hidden}>{sections}</div>"#
+    )
+}
