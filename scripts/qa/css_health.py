@@ -1,7 +1,6 @@
 """Stdlib-only CSS health ratchets for `assets/app.css`.
 
-Tracks five ratcheted CSS invariants in `scripts/health-baseline.json`:
-  - `loc`: total line count of `assets/app.css`
+Tracks four ratcheted CSS invariants in `scripts/health-baseline.json` (plus informational `loc`):
   - `unused_tokens`: `--*` custom properties declared in `app.css` never read via `var(--*)`
   - `unused_classes`: CSS `.class` selectors never referenced in Rust views/handlers/markdown/export,
     first-party JS, or brand SVGs (excluding KaTeX internals and dynamic runtime prefixes)
@@ -17,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 CSS_CAP_KEYS = (
-    "loc",
     "unused_tokens",
     "unused_classes",
     "far_duplicate_selectors",
@@ -263,7 +261,7 @@ def update_css_baseline(
 
 def print_css_report(css_metrics: dict[str, Any], baseline: dict[str, Any]) -> None:
     caps = baseline.get("css_health", {})
-    print("\nCSS health (`assets/app.css`):")
+    print(f"\nCSS health (`assets/app.css`, {css_metrics.get('loc', 0)} lines):")
     for key in CSS_CAP_KEYS:
         actual = css_metrics.get(key, 0)
         cap = caps.get(key)

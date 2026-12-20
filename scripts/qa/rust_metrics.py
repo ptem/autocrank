@@ -21,6 +21,9 @@ DEFAULT_FUNCTION_CEILINGS: dict[str, int] = {
     "max_cognitive": 80,
     "max_nesting": 6,
 }
+DEFAULT_COUPLING_CEILINGS: dict[str, int] = {
+    "max_file_fanout": 12,
+}
 
 # Keep comparison/compound operators, blanked string/char literals, and numbers intact so
 # `x == "" || y` is never confused with `x = || y`.
@@ -443,6 +446,22 @@ def evaluate_rust_metrics(
             if key not in fns:
                 failures.append(f"STALE BASELINE (nesting): {key} no longer exists (run --update-baseline)")
 
+    coupling_ceilings = baseline.get("coupling_ceilings")
+    if isinstance(coupling_ceilings, dict):
+        max_fanout_def = coupling_ceilings.get(
+            "max_file_fanout", DEFAULT_COUPLING_CEILINGS["max_file_fanout"]
+        )
+        gf_fanout: dict[str, int] = baseline.get("grandfathered_fanout", {})
+        file_fanout: dict[str, int] = rust_metrics["module_graph"].get("file_fanout", {})
+        for rel, fanout in sorted(file_fanout.items()):
+            cap = gf_fanout.get(rel, max_fanout_def)
+            if fanout > cap:
+                kind = "grandfathered cap" if rel in gf_fanout else "default ceiling"
+                failures.append(f"FANOUT: {rel} imports {fanout} crate subsystems (> {cap} {kind})")
+        for rel in sorted(gf_fanout):
+            if rel not in file_fanout:
+                failures.append(f"STALE BASELINE (fanout): {rel} no longer exists (run --update-baseline)")
+
     return failures
 
 
@@ -486,8 +505,27 @@ def update_rust_baseline(
             else:
                 new_gf_nest[key] = nest
 
+    old_cc = old.get("coupling_ceilings")
+    has_old_cc = had_existing_baseline and isinstance(old_cc, dict)
+    coupling_ceilings = dict(DEFAULT_COUPLING_CEILINGS)
+    if has_old_cc:
+        coupling_ceilings.update(old_cc)
+    max_fanout_def = coupling_ceilings["max_file_fanout"]
+    old_gf_fanout: dict[str, int] = old.get("grandfathered_fanout", {}) if has_old_cc else {}
+    new_gf_fanout: dict[str, int] = {}
+    for rel, fanout in sorted(rust_metrics["module_graph"].get("file_fanout", {}).items()):
+        if fanout > max_fanout_def:
+            prev = old_gf_fanout.get(rel, max_fanout_def)
+            if has_old_cc and fanout > prev and not allow_increase:
+                blocked.append(f"fanout {rel}: {fanout} > previous cap {prev}")
+                new_gf_fanout[rel] = prev
+            else:
+                new_gf_fanout[rel] = fanout
+
     return {
         "module_graph": new_mg,
+        "coupling_ceilings": coupling_ceilings,
+        "grandfathered_fanout": new_gf_fanout,
         "function_ceilings": fn_ceilings,
         "grandfathered_cognitive": new_gf_cog,
         "grandfathered_nesting": new_gf_nest,
@@ -496,6 +534,18 @@ def update_rust_baseline(
 
 def print_rust_report(rust_metrics: dict[str, Any], baseline: dict[str, Any]) -> None:
     print_module_graph_report(rust_metrics["module_graph"], baseline)
+
+    mg = rust_metrics["module_graph"]
+    cc = baseline.get("coupling_ceilings", DEFAULT_COUPLING_CEILINGS)
+    gf_fanout: dict[str, int] = baseline.get("grandfathered_fanout", {})
+    file_fanout: dict[str, int] = mg.get("file_fanout", {})
+    top_fanout = sorted(file_fanout.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    print(
+        f"\nCross-subsystem file fan-out ({len(file_fanout)} files; default <= {cc.get('max_file_fanout')}):"
+    )
+    for rel, fanout in top_fanout:
+        cap = gf_fanout.get(rel, cc.get("max_file_fanout", DEFAULT_COUPLING_CEILINGS["max_file_fanout"]))
+        print(f"  {fanout:3d} / {cap:<3d}  {rel}")
 
     fns: dict[str, tuple[int, int]] = rust_metrics["functions"]
     fc = baseline.get("function_ceilings", DEFAULT_FUNCTION_CEILINGS)

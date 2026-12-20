@@ -1,9 +1,10 @@
 """Ratcheted structural health and anti-retreading checks for autocrank.
 
-Stdlib-only. Checks file-size circuit breakers (non-test LOC for `src/`, total LOC for
-`scripts/`; `assets/js/` is uncapped to avoid global-state sprawl), suppression debt
-(`clippy::too_many_lines` and `#[allow(...)]`), and concrete anti-retreading invariants backed
-by `scripts/health-baseline.json`.
+Stdlib-only. Checks structural coupling smells (module DAG/SCC cycles, layer boundaries,
+per-file cross-subsystem fan-out), per-function complexity/nesting ceilings, suppression debt
+(`clippy::too_many_lines` and `#[allow(...)]`), CSS hygiene, and anti-retreading invariants
+backed by `scripts/health-baseline.json`. File line counts are reported for visibility without
+hard LOC gates.
 """
 
 from __future__ import annotations
@@ -39,9 +40,9 @@ BASELINE_PATH = SCRIPTS_DIR / "health-baseline.json"
 TEST_ONLY_PREFIXES = ("src/web/tests/",)
 
 _DEFAULT_CEILINGS: dict[str, int | None] = {
-    "src": 2500,
+    "src": None,
     "assets_js": None,
-    "scripts": 550,
+    "scripts": None,
 }
 
 _TOO_MANY_LINES_RE = re.compile(r"#!?\[expect\([^]]*\bclippy::too_many_lines\b", re.DOTALL)
@@ -298,6 +299,11 @@ def _collect_ratchet_slack(metrics: dict[str, Any], baseline: dict[str, Any]) ->
             actual = mg.get(key, 0)
             if actual < cap:
                 slack.append(f"dag {key}: {actual} < {cap} (-{cap - actual})")
+    file_fanout = mg.get("file_fanout", {})
+    for rel, cap in sorted(baseline.get("grandfathered_fanout", {}).items()):
+        actual = file_fanout.get(rel)
+        if actual is not None and actual < cap:
+            slack.append(f"fanout {rel}: {actual} < {cap} (-{cap - actual})")
     fns = metrics.get("rust_metrics", {}).get("functions", {})
     for key, cap in sorted(baseline.get("grandfathered_cognitive", {}).items()):
         actual = fns.get(key, (cap, 0))[0]

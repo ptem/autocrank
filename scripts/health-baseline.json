@@ -1,8 +1,8 @@
 {
   "default_ceilings": {
-    "src": 2500,
+    "src": null,
     "assets_js": null,
-    "scripts": 550
+    "scripts": null
   },
   "grandfathered_files": {},
   "counts": {
@@ -23,6 +23,7 @@
     "manuscript_scc_count": 0,
     "library_scc_count": 0,
     "web_views_to_state_or_handlers": 0,
+    "domain_to_adapters": 0,
     "pure_leaves": [
       "dag",
       "diff",
@@ -32,6 +33,12 @@
       "subprocess",
       "tex_scan"
     ]
+  },
+  "coupling_ceilings": {
+    "max_file_fanout": 12
+  },
+  "grandfathered_fanout": {
+    "src/cli/ops.rs": 18
   },
   "function_ceilings": {
     "max_cognitive": 80,
@@ -44,11 +51,11 @@
     "src/cli/sync.rs::run_sync_command": 86,
     "src/cook/guard.rs::stage_and_commit_worker_changes": 128,
     "src/drivers/cli.rs::StreamSummarizer::summarize_agy_event": 113,
-    "src/drivers/cli.rs::prepare_cli_invocation": 134,
-    "src/frontier.rs::compute_next_frontier_for": 111,
+    "src/drivers/cli.rs::prepare_cli_invocation": 126,
+    "src/frontier.rs::compute_next_frontier_for": 110,
     "src/harness.rs::collect_stale_post_warnings": 98,
     "src/katex_lint.rs::MathLintState<'a>::handle_control_seq": 96,
-    "src/lean.rs::collect_card_lean_advisories_cached": 113,
+    "src/lean.rs::collect_card_lean_advisories_cached": 112,
     "src/lean.rs::parse_lakefile_src_dirs_from_texts": 82,
     "src/lean.rs::strip_lean_comments": 134,
     "src/manuscript/fences.rs::parse_fenced_manuscript": 87,
@@ -60,7 +67,7 @@
     "src/web/views/manuscript/prose_render.rs::tex_prose_to_markdown_inner": 103,
     "src/workspace/card_doc.rs::rewrite_body_for_kind_change": 105,
     "src/workspace_ops/context.rs::render_card_links_and_doubts_context": 106,
-    "src/workspace_ops/threads.rs::compute_thread_graph": 105
+    "src/workspace_ops/threads.rs::compute_thread_graph": 102
   },
   "grandfathered_nesting": {
     "src/audit.rs::collect_source_blast_radii": 7,
@@ -71,7 +78,6 @@
     "src/web/views/ledger_sym.rs::split_top_level_math_separators": 8
   },
   "css_health": {
-    "loc": 12654,
     "unused_tokens": 0,
     "unused_classes": 0,
     "far_duplicate_selectors": 0,

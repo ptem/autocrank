@@ -28,7 +28,10 @@ DAG_CAP_KEYS = (
     "manuscript_scc_count",
     "library_scc_count",
     "web_views_to_state_or_handlers",
+    "domain_to_adapters",
 )
+_WEB_IMPORTER_ALLOWLIST = frozenset({"main", "cli", "export"})
+_CLI_IMPORTER_ALLOWLIST = frozenset({"main"})
 
 
 def _rel_to_module_parts(rel: str) -> list[str]:
@@ -205,6 +208,9 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
         "library": defaultdict(set),
     }
     web_views_bad: set[tuple[str, str]] = set()
+    domain_adapter_bad: set[tuple[str, str]] = set()
+    file_fanout: dict[str, int] = {}
+    file_fanout_targets: dict[str, list[str]] = {}
 
     for rel, code in rust_code_only.items():
         parts = file_mods.get(rel)
@@ -212,9 +218,11 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
             continue
         src_top = parts[0]
         # Crate roots (`src/main.rs`, `src/lib.rs`) resolve child/self imports from crate root `[]`.
-        resolve_parts = [] if rel in ("src/main.rs", "src/lib.rs") else parts
+        is_crate_root = rel in ("src/main.rs", "src/lib.rs")
+        resolve_parts = [] if is_crate_root else parts
         src_web = _collapse_web_node(parts) if src_top == "web" else None
         src_sub = "::".join(parts[:2]) if src_top in sub_nodes and len(parts) >= 2 else None
+        file_top_deps: set[str] = set()
 
         raw_paths: list[list[str]] = []
         use_spans: list[tuple[int, int]] = []
@@ -247,6 +255,12 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
             dst_top = tgt[0]
             if dst_top != src_top:
                 top_adj[src_top].add(dst_top)
+                if not is_crate_root:
+                    file_top_deps.add(dst_top)
+                if (dst_top == "web" and src_top not in _WEB_IMPORTER_ALLOWLIST) or (
+                    dst_top == "cli" and src_top not in _CLI_IMPORTER_ALLOWLIST
+                ):
+                    domain_adapter_bad.add((src_top, dst_top))
             if src_web is not None and dst_top == "web":
                 dst_web = _collapse_web_node(list(tgt))
                 if dst_web != src_web:
@@ -261,6 +275,11 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
                 dst_sub = "::".join(tgt[:2])
                 if dst_sub != src_sub:
                     sub_adj[src_top][src_sub].add(dst_sub)
+
+        if not is_crate_root:
+            file_fanout[rel] = len(file_top_deps)
+            if file_top_deps:
+                file_fanout_targets[rel] = sorted(file_top_deps)
 
     top_sccs = _tarjan_sccs(top_nodes, top_adj)
     web_sccs = _tarjan_sccs(web_nodes, web_adj)
@@ -280,6 +299,10 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
         "library_scc_count": len(library_sccs),
         "web_views_to_state_or_handlers": len(web_views_bad),
         "web_views_bad_edges": sorted(f"{a} -> {b}" for a, b in web_views_bad),
+        "domain_to_adapters": len(domain_adapter_bad),
+        "domain_to_adapters_edges": sorted(f"{a} -> {b}" for a, b in domain_adapter_bad),
+        "file_fanout": file_fanout,
+        "file_fanout_targets": file_fanout_targets,
     }
 
 
@@ -301,6 +324,8 @@ def evaluate_module_graph(mg: dict[str, Any], baseline: dict[str, Any]) -> list[
                 extra = f" ({mg['manuscript_sccs'][0][:5]})"
             elif key == "library_scc_count" and mg.get("library_sccs"):
                 extra = f" ({mg['library_sccs'][0][:5]})"
+            elif key == "domain_to_adapters" and mg.get("domain_to_adapters_edges"):
+                extra = f" ({', '.join(mg['domain_to_adapters_edges'][:4])})"
             failures.append(f"DAG {key}: {actual} > baseline {cap}{extra}")
     for leaf in mg_cap.get("pure_leaves", []):
         outs = mg["top_outgoing"].get(leaf, [])
