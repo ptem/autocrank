@@ -127,7 +127,7 @@ def seed_stress_workspace(target: Path, ac_bin: Path) -> None:
             }[verdict]
             run_cmd([
                 str(ac_bin), "--root", str(target), "referee", "record", th, cid,
-                "--verdict", verdict, "--reviewer", "driver:claude-code", "--notes", notes,
+                "--verdict", verdict, "--reviewer", "claude-code", "--notes", notes,
             ])
             if state == "verified":
                 write_human_signoff(target, th, cid, "Verified clean.")
@@ -168,7 +168,7 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
             encoding="utf-8",
         )
         for cid in ("cheeger-inequality", "flattening-lemma"):
-            run_cmd([str(ac_bin), "--root", str(alex), "referee", "record", "spectral-gap", cid, "--verdict", "PASS", "--reviewer", "driver:claude-code", "--notes", "Verified."])
+            run_cmd([str(ac_bin), "--root", str(alex), "referee", "record", "spectral-gap", cid, "--verdict", "PASS", "--reviewer", "claude-code", "--notes", "Verified."])
             write_human_signoff(alex, "spectral-gap", cid, "Verified clean.")
 
         run_cmd(["git", "-C", str(alex), "init", "-b", "main"])
@@ -192,7 +192,7 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
     )
     ch_path = sasha_cl / "threads" / "spectral-gap" / "cards" / "cheeger-inequality.md"
     ch_path.write_text(ch_path.read_text(encoding="utf-8") + "\nAdded explicit Fiedler truncation sign convention.\n", encoding="utf-8")
-    run_cmd([str(ac_bin), "--root", str(sasha_cl), "referee", "record", "spectral-gap", "mixing-time-corollary", "--verdict", "PASS", "--reviewer", "driver:claude-code", "--notes", "Verified L^2-to-TV bound."])
+    run_cmd([str(ac_bin), "--root", str(sasha_cl), "referee", "record", "spectral-gap", "mixing-time-corollary", "--verdict", "PASS", "--reviewer", "claude-code", "--notes", "Verified L^2-to-TV bound."])
     (sasha_cl / "conventions.toml").write_text(
         '[symbols.spectral_gap]\nsymbol = "$\\\\lambda_1(\\\\mathcal{L}_G)$"\ndefinition = "First nontrivial eigenvalue of the normalized graph Laplacian."\n',
         encoding="utf-8",

@@ -2,6 +2,7 @@ mod library;
 mod tex;
 
 use super::{emit, run_git, run_git_raw_stdout, stage_and_commit_paths};
+use crate::fsutil::is_lean_project_config_path;
 use crate::merkle::{compute_card_statement_hash, current_check_file_hashes, sha256_bytes};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace};
@@ -194,10 +195,7 @@ pub async fn detect_out_of_scope_branch_paths(
         if path.starts_with(".evidence/")
             || path == "conventions.toml"
             || path.starts_with("library/")
-            || matches!(
-                path.as_str(),
-                "lakefile.toml" | "lakefile.lean" | "lean-toolchain"
-            )
+            || is_lean_project_config_path(&path)
         {
             continue;
         }
@@ -490,14 +488,8 @@ async fn scan_branch_name_status_drift(
             }
             let in_checks_or_formal =
                 |p: &str| p.starts_with(&checks_prefix) || p.starts_with(&formal_prefix);
-            let is_lean_cfg = |p: &str| {
-                matches!(p, "lakefile.toml" | "lakefile.lean" | "lean-toolchain")
-                    || p == format!("threads/{thread}/lakefile.toml")
-                    || p == format!("threads/{thread}/lakefile.lean")
-                    || p == format!("threads/{thread}/lean-toolchain")
-            };
             let is_added = status.starts_with('A');
-            if is_lean_cfg(path1) || is_lean_cfg(primary) {
+            if is_lean_project_config_path(path1) || is_lean_project_config_path(primary) {
                 reasons.push(format!("Lean/Lake configuration `{primary}` was modified"));
             }
             if in_checks_or_formal(path1) || in_checks_or_formal(primary) {
@@ -648,10 +640,8 @@ pub(super) async fn touched_paths_under(
     scope: &str,
 ) -> Result<Vec<String>> {
     let mut touched = std::collections::BTreeSet::new();
-    let out = Command::new("git")
+    let out = crate::git::git_readonly_tokio_cmd(worktree)
         .args(["status", "--porcelain", "-uall", "-z", "--", scope])
-        .current_dir(worktree)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await
         .with_context(|| format!("git status failed while auditing `{scope}`"))?;
@@ -692,52 +682,14 @@ pub(super) async fn revert_rel_path(worktree: &Path, before_sha: &str, rel: &str
     }
 }
 
-/// Ensure an unattended agent subprocess never modified CLI-owned `.evidence/` directly.
-/// Allows ONLY fresh `OpenedTexExact` excerpt receipts written by `autocrank source add-excerpt`
-/// whose corresponding excerpt verbatim body actually matches the fetched `.tex` environment.
+/// Ensure an unattended agent subprocess never modified CLI-owned `.evidence/` directly
+/// (including `.evidence/_excerpts/` receipts; worker-created excerpts must remain `draft`).
 pub(super) async fn verify_no_evidence_tampering(worktree: &Path, before_sha: &str) -> Result<()> {
     let touched = touched_paths_under(worktree, before_sha, ".evidence").await?;
     let mut forbidden = Vec::new();
     for rel in touched {
-        let allowed_tex_receipt = if let Some(rest) = rel.strip_prefix(".evidence/_excerpts/")
-            && let Some((src_id, fname)) = rest.split_once('/')
-            && let Some(ex_slug) = fname.strip_suffix(".json")
-        {
-            let before_existed = run_git(
-                worktree,
-                &["cat-file", "-e", &format!("{before_sha}:{rel}")],
-            )
-            .await
-            .is_ok();
-            if before_existed {
-                false
-            } else if let Ok(raw_rec) = tokio::fs::read_to_string(worktree.join(&rel)).await
-                && let Ok(rec) = serde_json::from_str::<ExcerptVerifyReceipt>(&raw_rec)
-                && rec.method == ExcerptVerifyMethod::OpenedTexExact
-                && rec.source_id == src_id
-                && rec.excerpt_slug == ex_slug
-                && let Ok(ex_raw) = tokio::fs::read_to_string(
-                    worktree.join(format!("library/excerpts/{src_id}/{ex_slug}.md")),
-                )
-                .await
-                && let Ok(ex_doc) = crate::library::parse_excerpt_doc(&ex_raw)
-            {
-                rec.body_hash == crate::library::excerpt_body_hash(&ex_doc.verbatim_body)
-                    && crate::library::excerpt_matches_source_tex(
-                        worktree,
-                        src_id,
-                        &ex_doc.verbatim_body,
-                    )
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if !allowed_tex_receipt {
-            revert_rel_path(worktree, before_sha, &rel).await;
-            forbidden.push(rel);
-        }
+        revert_rel_path(worktree, before_sha, &rel).await;
+        forbidden.push(rel);
     }
     if !forbidden.is_empty() {
         bail!(
@@ -749,7 +701,7 @@ pub(super) async fn verify_no_evidence_tampering(worktree: &Path, before_sha: &s
 }
 
 /// Ensure an unattended agent subprocess never:
-/// - forged `status = "verified"` (checked via real TOML parser, exempting exact `OpenedTex` matches),
+/// - forged `status = "verified"` (worker-added excerpts must stay `draft`),
 /// - tampered with `verbatim_body` on an already-verified excerpt, or
 /// - cleared `suspect = true` on any excerpt.
 pub(super) async fn verify_no_excerpt_self_verification(
@@ -782,34 +734,10 @@ pub(super) async fn verify_no_excerpt_self_verification(
                 bail!("agent violated excerpt guard on `{rel}`: {reason} (reverted and halted)");
             }
             Ok(crate::library::ExcerptTransitionStatus::NewlyVerified) => {
-                let valid_opened_tex = rel
-                    .strip_prefix("library/excerpts/")
-                    .and_then(|r| r.strip_suffix(".md"))
-                    .and_then(|r| r.split_once('/'))
-                    .is_some_and(|(src_id, ex_slug)| {
-                        let rec_path =
-                            worktree.join(format!(".evidence/_excerpts/{src_id}/{ex_slug}.json"));
-                        let rec_ok = std::fs::read_to_string(&rec_path)
-                            .ok()
-                            .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(&s).ok())
-                            .is_some_and(|r| {
-                                r.method == ExcerptVerifyMethod::OpenedTexExact
-                                    && r.body_hash
-                                        == crate::library::excerpt_body_hash(&now_doc.verbatim_body)
-                            });
-                        rec_ok
-                            && crate::library::excerpt_matches_source_tex(
-                                worktree,
-                                src_id,
-                                &now_doc.verbatim_body,
-                            )
-                    });
-                if !valid_opened_tex {
-                    revert_rel_path(worktree, before_sha, &rel).await;
-                    bail!(
-                        "agent attempted to mark excerpt `{rel}` as `status = \"verified\"` without an exact `OpenedTex` theorem match (human-only gate; reverted and halted)"
-                    );
-                }
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent attempted to mark excerpt `{rel}` as `status = \"verified\"` inside an automated worker (worker-added excerpts must remain `draft` for human verification; reverted and halted)"
+                );
             }
             Ok(crate::library::ExcerptTransitionStatus::Allowed) => {}
         }
@@ -994,7 +922,7 @@ pub fn detect_out_of_scope_files(
             if p.is_empty() {
                 return false;
             }
-            if protected_set.contains(p) {
+            if protected_set.contains(p) || is_lean_project_config_path(p) {
                 return true;
             }
             let own_declared =
@@ -1008,8 +936,7 @@ pub fn detect_out_of_scope_files(
                 || p == thread_sources
                 || p == "conventions.toml"
                 || p == "library/index.toml"
-                || p.starts_with("library/excerpts/")
-                || p.starts_with(".evidence/_excerpts/");
+                || p.starts_with("library/excerpts/");
             !in_scope
         })
         .cloned()
@@ -1019,10 +946,8 @@ pub fn detect_out_of_scope_files(
 use crate::git::PorcelainEntry;
 
 async fn list_porcelain_entries(worktree: &Path) -> Result<Vec<PorcelainEntry>> {
-    let out = Command::new("git")
+    let out = crate::git::git_readonly_tokio_cmd(worktree)
         .args(["status", "--porcelain", "-uall", "-z"])
-        .current_dir(worktree)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await
         .context("git status failed in cook worktree")?;
@@ -1049,15 +974,8 @@ fn is_workspace_scoped_stray(p: &str) -> bool {
         || p.starts_with(".evidence/")
         || p.starts_with("library/")
         || p.starts_with("manuscripts/")
-        || matches!(
-            p,
-            "project.toml"
-                | "conventions.toml"
-                | "drivers.toml"
-                | "lakefile.toml"
-                | "lakefile.lean"
-                | "lean-toolchain"
-        )
+        || matches!(p, "project.toml" | "conventions.toml" | "drivers.toml")
+        || is_lean_project_config_path(p)
 }
 
 fn sanitize_worker_declared_thread_rel(thread_dir: &Path, raw_rel: &str) -> Option<String> {

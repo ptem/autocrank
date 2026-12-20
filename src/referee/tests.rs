@@ -933,7 +933,7 @@ fn blind_referee_prompt_omits_derived_state_and_shows_check_diffs_across_prechec
         "t1",
         "c1",
         RefereeVerdict::Gap,
-        "driver:claude-code".into(),
+        "manual-referee".into(),
         "Gaps: explain why n > 0.".into(),
     )
     .unwrap();
@@ -989,7 +989,7 @@ fn blind_referee_prompt_omits_derived_state_and_shows_check_diffs_across_prechec
         "t1",
         "c1",
         RefereeVerdict::Pass,
-        "driver:claude-code".into(),
+        "manual-referee".into(),
         "Looks fine.".into(),
     )
     .unwrap();
@@ -2524,4 +2524,56 @@ fn dead_end_cards_appear_in_develop_prompt_only_never_blind_referee() {
     let ref_prompt = compose_prompt(&ws, "t1", Some("main-thm"), PromptRole::Referee).unwrap();
     assert!(!ref_prompt.contains("Branching Naive Bound"));
     assert!(!ref_prompt.contains("Thread-Wide Dead Idea"));
+}
+
+#[test]
+fn manual_referee_record_rejects_driver_prefix_and_enforces_prechecks_on_pass() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "manual-guard", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Short Stub", CardKind::Claim).unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Short Stub\"\n+++\n\n## Statement\n\n$x = x$.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+    let ws = Workspace::load(root).unwrap();
+
+    // 1. Reserved `driver:` prefix is rejected regardless of verdict.
+    let err_drv = record_manual_referee_pass(
+        &ws,
+        "t1",
+        "c1",
+        RefereeVerdict::Gap,
+        "driver:claude-code".into(),
+        "Attempted spoof.".into(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_drv.contains("driver:"), "{err_drv}");
+
+    // 2. Manual `PASS` on a stub proof fails prechecks, while `GAP` still succeeds.
+    let err_stub = record_manual_referee_pass(
+        &ws,
+        "t1",
+        "c1",
+        RefereeVerdict::Pass,
+        "manual-reviewer".into(),
+        "Looks good.".into(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_stub.contains("pre-check failed"), "{err_stub}");
+
+    assert!(
+        record_manual_referee_pass(
+            &ws,
+            "t1",
+            "c1",
+            RefereeVerdict::Gap,
+            "manual-reviewer".into(),
+            "Stub proof still TODO.".into(),
+        )
+        .is_ok()
+    );
 }

@@ -304,15 +304,9 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
                 };
                 let unchanged = base_rec.as_ref().is_some_and(|b| b == &branch_rec);
                 if !unchanged {
-                    let downgraded_human = base_rec
-                        .as_ref()
-                        .is_some_and(|b| b.method == ExcerptVerifyMethod::HumanVerified);
-                    if downgraded_human || branch_rec.method != ExcerptVerifyMethod::OpenedTexExact
-                    {
-                        findings.push(format!(
-                            "Unauthorized change to excerpt verification receipt `{rel}` (only automatic `OpenedTexExact` receipts may originate from a branch)"
-                        ));
-                    }
+                    findings.push(format!(
+                        "Unauthorized change to excerpt verification receipt `{rel}` on worker branch"
+                    ));
                 }
             }
             Some(

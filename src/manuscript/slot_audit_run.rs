@@ -965,6 +965,18 @@ pub fn record_slot_fidelity(
             "pass `--verdict <VERDICT>` or pipe a fenced `autocrank-fidelity` block on stdin (with or without `--stdin`)"
         );
     };
+    if input
+        .driver
+        .trim()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("driver:"))
+    {
+        bail!(
+            "reviewer prefix `driver:` is reserved for automated manuscript fidelity runs; omit `driver:` for manual records"
+        );
+    }
+    let mut extra = BTreeMap::new();
+    extra.insert("source".into(), serde_json::json!("manual_record"));
     let rec = SlotFidelityRecord {
         card_merkle_hash: fp.card_merkle_hash,
         slot_stmt_sha12: fp.slot_stmt_sha12,
@@ -976,7 +988,7 @@ pub fn record_slot_fidelity(
         model: input.model.map(str::to_string),
         effort: input.effort.map(str::to_string),
         recorded_at: Utc::now(),
-        extra: BTreeMap::new(),
+        extra,
     };
     persist_slot_receipt(&ws.root, &insp.slug, &slot_id, &fp.card_ref, |e| {
         e.record_fidelity(rec.clone())
@@ -1029,6 +1041,18 @@ pub fn record_slot_proof_audit(
             "pass `--verdict <VERDICT>` or pipe a fenced `autocrank-slot-proof` block on stdin (with or without `--stdin`)"
         );
     };
+    if input
+        .driver
+        .trim()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("driver:"))
+    {
+        bail!(
+            "reviewer prefix `driver:` is reserved for automated manuscript proof audit runs; omit `driver:` for manual records"
+        );
+    }
+    let mut extra = BTreeMap::new();
+    extra.insert("source".into(), serde_json::json!("manual_record"));
     let rec = SlotProofAuditRecord {
         card_merkle_hash: fp.card_merkle_hash,
         backing_merkle_hashes: fp.backing_merkle_hashes,
@@ -1042,7 +1066,7 @@ pub fn record_slot_proof_audit(
         model: input.model.map(str::to_string),
         effort: input.effort.map(str::to_string),
         recorded_at: Utc::now(),
-        extra: BTreeMap::new(),
+        extra,
     };
     persist_slot_receipt(&ws.root, &insp.slug, &slot_id, &fp.card_ref, |e| {
         e.record_proof(rec.clone())

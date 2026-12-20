@@ -1,7 +1,6 @@
 use crate::fsutil::safe_join;
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
-use std::process::Command;
 
 /// Normalize a path relative to `base_dir` into a `/`-separated path relative to `ws_root`,
 /// stripping `.` segments and rejecting escapes outside `ws_root`.
@@ -35,9 +34,7 @@ pub fn normalize_repo_rel_path(ws_root: &Path, base_dir: &Path, rel: &str) -> Op
 
 pub(crate) fn git_rev_parse_head(root: &Path) -> Option<String> {
     crate::git::resolve_git_dirs(root)?;
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = crate::git::git_readonly_cmd(root)
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()?;
@@ -49,9 +46,7 @@ pub(crate) fn git_rev_parse_head(root: &Path) -> Option<String> {
 }
 
 pub(crate) fn git_path_in_head(root: &Path, rel_path: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
+    crate::git::git_readonly_cmd(root)
         .args(["cat-file", "-e", &format!("HEAD:./{rel_path}")])
         .output()
         .is_ok_and(|o| o.status.success())
@@ -64,9 +59,7 @@ pub fn git_head_if_file_clean(root: &Path, rel_path: &str) -> Option<String> {
     if !git_path_in_head(root, rel_path) {
         return None;
     }
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let status = crate::git::git_readonly_cmd(root)
         .args([
             "status",
             "--porcelain=v1",
@@ -91,9 +84,7 @@ pub fn git_clean_thread_cards_at_head(
 ) -> Option<(String, BTreeSet<String>)> {
     let head = git_rev_parse_head(root)?;
     let cards_prefix = format!("threads/{thread}/cards/");
-    let tree_out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let tree_out = crate::git::git_readonly_cmd(root)
         .args(["ls-tree", "--name-only", "HEAD", "--", &cards_prefix])
         .output()
         .ok()?;
@@ -112,18 +103,14 @@ pub fn git_clean_thread_cards_at_head(
     if tracked.is_empty() {
         return Some((head, tracked));
     }
-    let repo_prefix = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let repo_prefix = crate::git::git_readonly_cmd(root)
         .args(["rev-parse", "--show-prefix"])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    let st_out = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let st_out = crate::git::git_readonly_cmd(root)
         .args([
             "status",
             "--porcelain=v1",

@@ -299,13 +299,9 @@ async fn check_linked_worktree_before_cleanup(
                 || norm.starts_with("manuscripts/")
                 || matches!(
                     norm.as_str(),
-                    "project.toml"
-                        | "conventions.toml"
-                        | "drivers.toml"
-                        | "lakefile.toml"
-                        | "lakefile.lean"
-                        | "lean-toolchain"
-                );
+                    "project.toml" | "conventions.toml" | "drivers.toml"
+                )
+                || crate::fsutil::is_lean_project_config_path(&norm);
             if is_ws_path {
                 dirty_ws_untracked.push(norm);
             }

@@ -333,9 +333,7 @@ impl GitBatchReader {
         if self.failed {
             return false;
         }
-        let Ok(mut child) = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
+        let Ok(mut child) = git_readonly_cmd(&self.root)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -438,6 +436,26 @@ pub(crate) fn git_readonly_cmd(dir: &Path) -> Command {
     cmd
 }
 
+/// Build an async read-only `git` command in `dir` with hooks, fsmonitor, external diff helpers,
+/// and pagers disabled.
+pub(crate) fn git_readonly_tokio_cmd(dir: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+        "-C",
+    ])
+    .arg(dir)
+    .env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
 /// Result of an async `git` subprocess invocation.
 #[derive(Debug, Clone)]
 pub(crate) struct GitOutput {
@@ -452,8 +470,41 @@ impl GitOutput {
     }
 }
 
+fn is_readonly_git_subcommand(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i];
+        if tok == "-c" || tok == "-C" {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(
+            tok,
+            "status"
+                | "diff"
+                | "show"
+                | "rev-parse"
+                | "ls-files"
+                | "log"
+                | "cat-file"
+                | "merge-base"
+                | "ls-tree"
+                | "rev-list"
+                | "symbolic-ref"
+                | "for-each-ref"
+                | "config"
+        );
+    }
+    false
+}
+
 /// Canonical non-interactive async `git` runner: disables path quoting and terminal prompts,
-/// sets `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` when unset, and enables `kill_on_drop(true)`
+/// disables hooks/fsmonitor/external diff on read-only subcommands, sets
+/// `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` when unset, and enables `kill_on_drop(true)`
 /// whenever a timeout is supplied so cancelled or timed-out subprocesses are never orphaned.
 pub(crate) async fn run_git_raw(
     root: &Path,
@@ -461,8 +512,20 @@ pub(crate) async fn run_git_raw(
     timeout_secs: Option<u64>,
 ) -> anyhow::Result<GitOutput> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["-c", "core.quotePath=false"])
-        .args(args)
+    cmd.args(["-c", "core.quotePath=false"]);
+    if is_readonly_git_subcommand(args) {
+        cmd.args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.pager=cat",
+        ]);
+    }
+    cmd.args(args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(timeout_secs.is_some());

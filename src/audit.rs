@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::lean::STANDARD_LEAN_AXIOMS;
 
@@ -441,9 +440,7 @@ fn probe_git_audit_info(
     cone_threads: &BTreeSet<String>,
     cone_paths: &BTreeSet<String>,
 ) -> GitAuditInfo {
-    let inside = Command::new("git")
-        .arg("-C")
-        .arg(&ws.root)
+    let inside = crate::git::git_readonly_cmd(&ws.root)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output();
     let in_git = inside
@@ -462,9 +459,7 @@ fn probe_git_audit_info(
         };
     }
 
-    let head = Command::new("git")
-        .arg("-C")
-        .arg(&ws.root)
+    let head = crate::git::git_readonly_cmd(&ws.root)
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()
@@ -474,9 +469,7 @@ fn probe_git_audit_info(
     let unborn = head.is_none();
     let short_commit = head.as_deref().map(|s| s[..7.min(s.len())].to_string());
 
-    let prefix = Command::new("git")
-        .arg("-C")
-        .arg(&ws.root)
+    let prefix = crate::git::git_readonly_cmd(&ws.root)
         .args(["rev-parse", "--show-prefix"])
         .output()
         .ok()
@@ -484,9 +477,7 @@ fn probe_git_audit_info(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
-    let status_out = Command::new("git")
-        .arg("-C")
-        .arg(&ws.root)
+    let status_out = crate::git::git_readonly_cmd(&ws.root)
         .args(["status", "--porcelain=v1", "-z", "-uall", "--", "."])
         .output()
         .ok()
@@ -2043,6 +2034,7 @@ mod tests {
     use crate::workspace::{create_thread, init_workspace, lock_card_statement};
     use chrono::Utc;
     use std::fs;
+    use std::process::Command;
     use tempfile::tempdir;
 
     fn run_git(dir: &Path, args: &[&str]) {

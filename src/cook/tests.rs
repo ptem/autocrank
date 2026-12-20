@@ -2095,7 +2095,10 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
     let fake_pdf_err = rt
         .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
         .unwrap_err();
-    assert!(format!("{fake_pdf_err:#}").contains("unbacked `local_pdf`"));
+    assert!(
+        format!("{fake_pdf_err:#}").contains("local_pdf"),
+        "expected worker local_pdf rejection, got: {fake_pdf_err:#}"
+    );
 
     // 2b. Stripping existing `scan_flags` from a pre-existing source is blocked and reverted.
     std::fs::write(
@@ -2324,5 +2327,100 @@ fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() 
         report.reasons.iter().any(|r| r.contains("sib-whole")),
         "editing whole-file shared.tex must trigger sibling drift on sib-whole: {:?}",
         report.reasons
+    );
+}
+
+#[tokio::test]
+async fn cook_guards_catch_nested_formal_lakefile_and_block_worker_opened_tex_certification() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "lake-guard", "t1", VerificationMode::Hybrid).unwrap();
+    crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
+    init_git_repo_and_commit(root, "base");
+    let base_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // 1. Nested `threads/t1/formal/lakefile.toml` added on a branch must trigger integrity drift.
+    std::fs::create_dir_all(root.join("threads/t1/formal")).unwrap();
+    std::fs::write(
+        root.join("threads/t1/formal/lakefile.toml"),
+        "name = \"Hijack\"\n",
+    )
+    .unwrap();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-m", "plant nested lakefile"]);
+    let head_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+    let drift = detect_card_integrity_drift_between(root, &base_sha, &head_sha, "t1", "c1")
+        .await
+        .unwrap();
+    assert!(
+        drift
+            .reasons
+            .iter()
+            .any(|r| r.contains("formal/lakefile.toml")),
+        "nested formal/lakefile.toml must trigger drift: {:?}",
+        drift.reasons
+    );
+
+    // 1b. Pre-exec out-of-scope guard must reject dirty nested `formal/lakefile.lean` and `.evidence/_excerpts/*`.
+    let oos_lake = detect_out_of_scope_files(
+        &[
+            "threads/t1/formal/lakefile.lean".into(),
+            "threads/t1/formal/T.lean".into(),
+        ],
+        "t1",
+        "c1",
+        &[],
+        None,
+        &[],
+    );
+    assert_eq!(
+        oos_lake,
+        vec!["threads/t1/formal/lakefile.lean".to_string()],
+        "detect_out_of_scope_files must flag nested formal/lakefile.lean while allowing formal/T.lean"
+    );
+
+    // 2. Worker-minted `.evidence/_excerpts/` receipt and `status = "verified"` excerpt are rejected.
+    let oos_ex = detect_out_of_scope_files(
+        &[".evidence/_excerpts/fake-src/thm1.json".into()],
+        "t1",
+        "c1",
+        &[],
+        None,
+        &[],
+    );
+    assert_eq!(
+        oos_ex,
+        vec![".evidence/_excerpts/fake-src/thm1.json".to_string()],
+        "detect_out_of_scope_files must reject .evidence/_excerpts/*"
+    );
+    std::fs::create_dir_all(root.join(".evidence/_excerpts/fake-src")).unwrap();
+    std::fs::write(
+        root.join(".evidence/_excerpts/fake-src/thm1.json"),
+        r#"{"source_id":"fake-src","excerpt_slug":"thm1","body_hash":"abc","method":"opened_tex_exact","verified_at":"2026-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let ev_err = verify_no_evidence_tampering(root, &head_sha)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ev_err.contains(".evidence/_excerpts/fake-src/thm1.json"),
+        "expected excerpt receipt rejection, got: {ev_err}"
+    );
+    assert!(!root.join(".evidence/_excerpts/fake-src/thm1.json").exists());
+
+    std::fs::create_dir_all(root.join("library/excerpts/fake-src")).unwrap();
+    std::fs::write(
+        root.join("library/excerpts/fake-src/thm1.md"),
+        "+++\ntitle = \"Forged\"\nlocator = \"Thm 1\"\nstatus = \"verified\"\n+++\n\n## Statement\n\n$1 = 1$.\n",
+    )
+    .unwrap();
+    let ex_err = verify_no_excerpt_self_verification(root, &head_sha)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ex_err.contains("status = \"verified\""),
+        "expected excerpt self-verification rejection, got: {ex_err}"
     );
 }

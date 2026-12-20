@@ -830,12 +830,28 @@ pub async fn record_referee_handler(
             (v, trimmed, None, None, None)
         };
 
+    let reviewer_trimmed = form.reviewer.trim().to_string();
+    if let Err(e) = crate::referee::validate_manual_referee_input(
+        &ws,
+        &thread,
+        &claim,
+        verdict,
+        &reviewer_trimmed,
+    ) {
+        return Err(card_action_err(
+            &headers,
+            &card_url,
+            StatusCode::BAD_REQUEST,
+            e.to_string(),
+        ));
+    }
+
     record_manual_referee_pass_with_subchecks(
         &ws,
         &thread,
         &claim,
         verdict,
-        form.reviewer.trim().to_string(),
+        reviewer_trimmed,
         notes,
         ManualRefereeSubchecks {
             proof_audit,

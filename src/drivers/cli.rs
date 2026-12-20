@@ -181,6 +181,44 @@ pub fn dev_driver_unattended_flag_description(cfg: &DriverConfig) -> Option<&'st
     }
 }
 
+fn apply_gemini_cli_policy(
+    args: &mut Vec<String>,
+    policy_flags: &mut Vec<String>,
+    opts: &InvokeOptions,
+) {
+    if let Some(ref m) = opts.model
+        && !m.trim().is_empty()
+        && !has_cli_flag(args, "-m")
+        && !has_cli_flag(args, "--model")
+    {
+        args.push("-m".into());
+        args.push(m.trim().to_string());
+    }
+    if opts.role == DriverRole::Referee {
+        if !has_cli_flag(args, "--output-format") {
+            args.push("--output-format".into());
+            args.push("json".into());
+            policy_flags.push("json_output".into());
+        }
+        if !has_cli_flag(args, "--approval-mode")
+            && !has_cli_flag(args, "--yolo")
+            && !has_cli_flag(args, "-y")
+        {
+            args.push("--approval-mode".into());
+            args.push("plan".into());
+            policy_flags.push("approval_mode_plan".into());
+        }
+    } else if opts.role == DriverRole::Dev
+        && !has_cli_flag(args, "--approval-mode")
+        && !has_cli_flag(args, "--yolo")
+        && !has_cli_flag(args, "-y")
+    {
+        args.push("--approval-mode".into());
+        args.push("yolo".into());
+        policy_flags.push("approval_mode_yolo".into());
+    }
+}
+
 /// Build the exact CLI argv, environment overrides, warnings, and policy flags for a driver call.
 /// Keeps Claude Code referees locked down (zero tools, strict MCP, no setting sources, short
 /// system prompt, JSON output, `DISABLE_PROMPT_CACHING=1`) while keeping dev/fixer sessions
@@ -262,6 +300,11 @@ pub fn prepare_cli_invocation(
                 DriverRole::Dev => {
                     if !has_cli_flag(&args, "-p") && !has_cli_flag(&args, "--print") {
                         args.push("-p".into());
+                    }
+                    if !has_cli_flag(&args, "--setting-sources") {
+                        args.push("--setting-sources".into());
+                        args.push("user".into());
+                        policy_flags.push("setting_sources_user".into());
                     }
                     if !has_cli_flag(&args, "--strict-mcp-config") {
                         args.push("--strict-mcp-config".into());
@@ -345,29 +388,7 @@ pub fn prepare_cli_invocation(
                 );
             }
         }
-        CliFamily::Gemini => {
-            if let Some(ref m) = opts.model
-                && !m.trim().is_empty()
-                && !has_cli_flag(&args, "-m")
-                && !has_cli_flag(&args, "--model")
-            {
-                args.push("-m".into());
-                args.push(m.trim().to_string());
-            }
-            if opts.role == DriverRole::Referee && !has_cli_flag(&args, "--output-format") {
-                args.push("--output-format".into());
-                args.push("json".into());
-                policy_flags.push("json_output".into());
-            } else if opts.role == DriverRole::Dev
-                && !has_cli_flag(&args, "--approval-mode")
-                && !has_cli_flag(&args, "--yolo")
-                && !has_cli_flag(&args, "-y")
-            {
-                args.push("--approval-mode".into());
-                args.push("yolo".into());
-                policy_flags.push("approval_mode_yolo".into());
-            }
-        }
+        CliFamily::Gemini => apply_gemini_cli_policy(&mut args, &mut policy_flags, opts),
         CliFamily::Agy => {
             // Backward compatibility: older drivers.toml configs used `["agy", "-p"]` with
             // `stdin_prompt = true`, but `agy -p` requires a prompt argument. Strip a bare

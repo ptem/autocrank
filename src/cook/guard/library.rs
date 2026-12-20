@@ -56,8 +56,9 @@ pub(super) async fn verify_library_index_integrity(
             bail!("agent corrupted `library/index.toml` ({e}); reverted and halted");
         }
     };
-    if let Err(reason) =
-        crate::library::validate_library_index_transition(&old_idx, &now_idx, Some(worktree))
+    // Automated workers must never introduce `local_pdf` or `opened_tex` provenance entries
+    // backed by git-ignored `library/blobs/` files (human/host ingestion only).
+    if let Err(reason) = crate::library::validate_library_index_transition(&old_idx, &now_idx, None)
     {
         revert_rel_path(worktree, before_sha, "library/index.toml").await;
         bail!("agent attempted to {reason} (reverted and halted)");

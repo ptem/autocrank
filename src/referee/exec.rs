@@ -833,6 +833,52 @@ pub fn record_manual_referee_pass(
     )
 }
 
+/// Validate manual referee record preconditions (reserved `driver:` reviewer prefix and
+/// deterministic pre-checks before recording a manual `PASS` on a claim).
+pub fn validate_manual_referee_input(
+    ws: &Workspace,
+    thread: &str,
+    claim: &str,
+    verdict: RefereeVerdict,
+    reviewer: &str,
+) -> Result<()> {
+    let reviewer_trimmed = reviewer.trim();
+    if reviewer_trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("driver:"))
+    {
+        bail!(
+            "reviewer prefix `driver:` is reserved for automated blind referee runs (`autocrank referee run`); omit `driver:` for manual records"
+        );
+    }
+    if verdict == RefereeVerdict::Pass {
+        let td = ws
+            .threads
+            .get(thread)
+            .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+        let is_claim = td
+            .claims
+            .get(claim)
+            .is_some_and(|c| c.frontmatter.kind == crate::model::CardKind::Claim);
+        if is_claim {
+            let eval = evaluate_workspace(ws);
+            if let Some(te) = eval.threads.get(thread) {
+                let rep = run_referee_prechecks(ws, td, te, claim);
+                if rep.has_blockers() {
+                    let first = &rep.blockers[0];
+                    bail!(
+                        "refusing to record manual `PASS` on `{thread}/{claim}`: referee pre-check failed with {} blocker(s) ([{}] {})",
+                        rep.blockers.len(),
+                        first.code,
+                        first.message
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn record_manual_referee_pass_with_subchecks(
     ws: &Workspace,
     thread: &str,
@@ -842,6 +888,7 @@ pub fn record_manual_referee_pass_with_subchecks(
     notes: String,
     subchecks: ManualRefereeSubchecks,
 ) -> Result<RecordedRefereeSummary> {
+    validate_manual_referee_input(ws, thread, claim, verdict, &reviewer)?;
     let ManualRefereeSubchecks {
         proof_audit,
         check_audit,

@@ -1790,6 +1790,7 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
     let cook_log_tail = &fs::read_to_string(&shim_log).unwrap()[log_len_before_cook..];
     assert!(
         cook_log_tail.contains("CLI=claude\n")
+            && cook_log_tail.contains("--setting-sources user")
             && cook_log_tail.contains("AUTOCRANK_COOK_WORKER=1\n")
             && cook_log_tail.contains("CLI=agy\n"),
         "expected cook --max-steps 1 on Untested c2 to invoke BOTH hardened claude dev shim and agy referee shim:\n{cook_log_tail}"
@@ -1868,9 +1869,9 @@ fn e2e_audit_dossier_markdown_json_and_strict_gates() {
     let unknown_thread = run_ac(root, &["audit", "--thread", "nope"]);
     assert!(!unknown_thread.status.success());
 
-    // 2. Run bound check + record clean PASS -> `--strict` exits 0 and `--json` is valid JSON!
+    // 2. Run bound check + verify `driver:` reviewer prefix is rejected on manual `referee record`
     assert!(run_ac(root, &["run-check", "main", "c1"]).status.success());
-    let rec = run_ac(
+    let rec_forged = run_ac(
         root,
         &[
             "referee",
@@ -1881,6 +1882,26 @@ fn e2e_audit_dossier_markdown_json_and_strict_gates() {
             "PASS",
             "--reviewer",
             "driver:claude-code",
+            "--notes",
+            "Verified.",
+        ],
+    );
+    assert!(
+        !rec_forged.status.success()
+            && String::from_utf8_lossy(&rec_forged.stderr).contains("driver:"),
+        "manual referee record must reject reserved `driver:` prefix"
+    );
+    let rec = run_ac(
+        root,
+        &[
+            "referee",
+            "record",
+            "main",
+            "c1",
+            "--verdict",
+            "PASS",
+            "--reviewer",
+            "manual-referee",
             "--notes",
             "Verified.",
         ],

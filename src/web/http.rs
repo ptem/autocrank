@@ -116,6 +116,17 @@ pub(crate) fn validate_host_header(
     Ok(())
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Strict localhost security check:
 /// 1. Rejects all POSTs in ReadOnly mode (403).
 /// 2. Validates `Host` header against bound host:port (and any `--allow-host` values).
@@ -163,11 +174,12 @@ pub(crate) fn verify_mutation(
         }
     }
 
+    let expected = state.csrf_token.as_bytes();
     let hdr_tok = headers
         .get("x-autocrank-csrf")
         .and_then(|v| v.to_str().ok());
-    let matched =
-        hdr_tok == Some(state.csrf_token.as_str()) || form_csrf == Some(state.csrf_token.as_str());
+    let matched = hdr_tok.is_some_and(|t| constant_time_eq(t.as_bytes(), expected))
+        || form_csrf.is_some_and(|t| constant_time_eq(t.as_bytes(), expected));
     if !matched {
         return Err((
             StatusCode::FORBIDDEN,

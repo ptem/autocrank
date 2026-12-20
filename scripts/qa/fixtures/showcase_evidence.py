@@ -320,7 +320,7 @@ def seed_evidence_and_history(
 
     run_cmd([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "cheeger-inequality",
-        "--verdict", "PASS", "--reviewer", "driver:claude-code",
+        "--verdict", "PASS", "--reviewer", "claude-code",
         "--notes", "Verified upper cut test function, discrete coarea step, and Cauchy-Schwarz inequality.",
     ])
     _enrich_referee(
@@ -346,7 +346,7 @@ def seed_evidence_and_history(
 
     run_cmd([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "flattening-lemma",
-        "--verdict", "PASS", "--reviewer", "driver:claude-code",
+        "--verdict", "PASS", "--reviewer", "claude-code",
         "--notes", "Verified BSG reduction and Helfgott triple-product contradiction against non-concentration.",
     ])
     fl_md = (sg_cards / "flattening-lemma.md").read_text(encoding="utf-8")
@@ -398,7 +398,7 @@ def seed_evidence_and_history(
 
     run_cmd([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "quasirandom-multiplicity",
-        "--verdict", "PASS", "--reviewer", "driver:claude-code",
+        "--verdict", "PASS", "--reviewer", "claude-code",
         "--notes", "Verified right-regular commutativity, Frobenius lower bound (p-1)/2, and trace drop step.",
     ])
     _enrich_referee(
@@ -419,7 +419,7 @@ def seed_evidence_and_history(
     )
     run_cmd([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "small-prime-constant",
-        "--verdict", "ABSTAIN", "--reviewer", "driver:claude-code", "--notes", abstain_notes,
+        "--verdict", "ABSTAIN", "--reviewer", "claude-code", "--notes", abstain_notes,
     ])
     _enrich_referee(
         target, "spectral-gap", "small-prime-constant",
@@ -432,7 +432,7 @@ def seed_evidence_and_history(
 
     run_cmd([
         str(ac_bin), "--root", str(target), "referee", "record", "character-sums", "weil-kloosterman-bound",
-        "--verdict", "PASS", "--reviewer", "driver:claude-code",
+        "--verdict", "PASS", "--reviewer", "claude-code",
         "--notes", "Verified Weil bound citation and exact numerical checks across p <= 13.",
     ])
     _enrich_referee(
@@ -450,7 +450,7 @@ def seed_evidence_and_history(
 
     run_cmd([
         str(ac_bin), "--root", str(target), "referee", "record", "character-sums", "kloosterman-cancellation",
-        "--verdict", "PASS", "--reviewer", "driver:claude-code",
+        "--verdict", "PASS", "--reviewer", "claude-code",
         "--notes", "Verified Bruhat cell decomposition and reduction to normalized Kloosterman sums.",
     ])
     _enrich_referee(
@@ -473,7 +473,7 @@ def seed_evidence_and_history(
 
     run_cmd([
         str(ac_bin), "--root", str(target), "referee", "record", "random-walks", "l2-to-l1-reduction",
-        "--verdict", "PASS", "--reviewer", "driver:claude-code",
+        "--verdict", "PASS", "--reviewer", "claude-code",
         "--notes", "Elementary Cauchy-Schwarz inequality verified cleanly.",
     ])
     _enrich_referee(
@@ -514,7 +514,7 @@ def seed_evidence_and_history(
     )
     run_cmd([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "mixing-time-corollary",
-        "--verdict", "GAP", "--reviewer", "driver:codex-cli", "--notes", gap_notes,
+        "--verdict", "GAP", "--reviewer", "codex-cli", "--notes", gap_notes,
     ])
     _enrich_referee(
         target, "spectral-gap", "mixing-time-corollary",

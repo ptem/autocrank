@@ -490,6 +490,14 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
         .await;
     assert_eq!(empty_abstain.status(), StatusCode::BAD_REQUEST);
 
+    let reserved_driver = app
+        .post_form(
+            "/t/t1/c/c1/referee",
+            "csrf=test-csrf&verdict=PASS&reviewer=driver:claude-code&notes=Sound.",
+        )
+        .await;
+    assert_eq!(reserved_driver.status(), StatusCode::BAD_REQUEST);
+
     let auto_notes = "VERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: NA\nEXCERPT_COVERAGE: NA\nNOTES: Sound argument.";
     let rec_ok = app
         .post_form(

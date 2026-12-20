@@ -313,6 +313,20 @@ pub fn resolve_git_user_name(root: &Path) -> Option<String> {
     }
 }
 
+/// Returns true when `path` is a Lean/Lake build/toolchain config file at any depth
+/// (including nested `threads/<t>/formal/lakefile.{toml,lean}` or `lake-manifest.json`).
+pub(crate) fn is_lean_project_config_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "lakefile.toml" | "lakefile.lean" | "lake-manifest.json" | "lean-toolchain"
+            )
+        })
+}
+
 pub fn is_valid_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
