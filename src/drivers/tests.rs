@@ -2879,3 +2879,46 @@ fn blind_referee_isolates_env_and_prepends_system_prompt_for_non_claude_clis() {
     assert!(inv.text.contains("GIT_DIR=UNSET\n"));
     assert!(inv.text.contains("GIT_WORK_TREE=UNSET\n"));
 }
+
+#[test]
+fn http_driver_redacts_urls_and_refuses_redirects() {
+    assert_eq!(
+        redact_url_for_display("https://user:secret@api.example.com/v1/chat?api_key=sk-123#frag"),
+        "https://api.example.com/v1/chat"
+    );
+    assert_eq!(
+        redact_url_for_display("http://127.0.0.1:8080/v1?token=abc"),
+        "http://127.0.0.1:8080/v1"
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let client = http_driver_client(Duration::from_secs(5), true).unwrap();
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header("authorization", "Bearer sk-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FOUND,
+            "HTTP driver client must NOT follow redirects (risk of forwarding bearer tokens)"
+        );
+        let _ = srv.await;
+    });
+}

@@ -1953,3 +1953,44 @@ async fn versioned_assets_return_immutable_cache_and_unversioned_return_no_cache
         "/assets/js/boot.js"
     );
 }
+
+#[tokio::test]
+async fn read_only_500_responses_redact_internal_host_paths() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "ro-500", "t1", VerificationMode::Hybrid).unwrap();
+    // Corrupt `project.toml` so workspace loading fails with an error containing the host path.
+    fs::write(dir.path().join("project.toml"), "[[[invalid toml").unwrap();
+    let root_str = dir.path().canonicalize().unwrap().display().to_string();
+
+    let ro_st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::ReadOnly,
+        String::new(),
+        vec![],
+    ));
+    let ro_app = build_router(ro_st);
+    let resp = ro_app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(body, "Internal server error");
+    assert!(
+        !body.contains(&root_str),
+        "read-only 500 response must not leak host path `{root_str}`: {body}"
+    );
+}

@@ -483,8 +483,13 @@ pub async fn note_asset_handler(
         )
             .into_response());
     }
-    let bytes = fs::read(&path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    let bytes = fs::read(&path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::web::http::internal_err_msg(&state, e, "Failed to read figure"),
+        )
+            .into_response()
+    })?;
     if !state.mode.is_read_only() {
         let _lock = state.notes_lock.lock().await;
         let _ = snapshot_figure_revision(&ws.root, &thread, clean, &bytes);

@@ -304,6 +304,18 @@ pub(crate) fn verify_mutation_json(
     verify_mutation(state, headers, form_csrf).map_err(|(code, msg)| json_error(code, msg))
 }
 
+pub(crate) fn internal_err_msg(
+    state: &AppState,
+    err: impl std::fmt::Display,
+    generic: &str,
+) -> String {
+    if state.mode.is_read_only() {
+        generic.to_string()
+    } else {
+        err.to_string()
+    }
+}
+
 /// Full-page GET and HTML form POST workspace loader (fingerprint-cached in `AppState`):
 /// redirects with `303 See Other` to `/sync` while an active Git merge conflict (`MERGE_HEAD`)
 /// breaks workspace TOML/card parsing.
@@ -312,7 +324,11 @@ pub(crate) fn load_ws_cached(state: &AppState) -> Result<Arc<CachedWorkspace>, R
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             Redirect::to("/sync").into_response()
         } else {
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                internal_err_msg(state, e, "Internal server error"),
+            )
+                .into_response()
         }
     })
 }
@@ -337,7 +353,11 @@ pub(crate) fn load_ws_cached_api(state: &AppState) -> Result<Arc<CachedWorkspace
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             merge_conflict_api_response()
         } else {
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                internal_err_msg(state, e, "Internal server error"),
+            )
+                .into_response()
         }
     })
 }
@@ -358,7 +378,11 @@ pub(crate) fn load_ws_json(state: &AppState) -> Result<Workspace, Response> {
         } else {
             json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("workspace load failed: {e:#}"),
+                if state.mode.is_read_only() {
+                    "Internal server error".to_string()
+                } else {
+                    format!("workspace load failed: {e:#}")
+                },
             )
         }
     })
@@ -489,14 +513,14 @@ pub(crate) async fn serve_pdf_file(
     }
     let file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read PDF").into_response(),
     };
     let md = match file.metadata().await {
         Ok(m) if m.is_file() => m,
         Ok(_) => {
             return (StatusCode::FORBIDDEN, "Refusing to serve non-regular PDF").into_response();
         }
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read PDF").into_response(),
     };
     let (secs, nanos) = md
         .modified()

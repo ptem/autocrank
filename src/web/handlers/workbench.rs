@@ -295,7 +295,11 @@ fn render_card_prompt(
             prompt,
         )
             .into_response()),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::web::http::internal_err_msg(state, e, "Failed to compose prompt"),
+        )
+            .into_response()),
     }
 }
 
@@ -392,8 +396,16 @@ pub async fn fidelity_prompt_handler(
     let claim_s = claim.clone();
     let is_ro = state.mode.is_read_only();
     let res = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
-        let ws = Workspace::load(&root)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let ws = Workspace::load(&root).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                if is_ro {
+                    "Internal server error".to_string()
+                } else {
+                    e.to_string()
+                },
+            )
+        })?;
         let Some(td) = ws.threads.get(&thread_s) else {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -416,7 +428,11 @@ pub async fn fidelity_prompt_handler(
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("task failed: {e}"),
+            crate::web::http::internal_err_msg(
+                &state,
+                format!("task failed: {e}"),
+                "Internal server error",
+            ),
         )
             .into_response()
     })?;

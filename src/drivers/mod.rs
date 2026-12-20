@@ -635,13 +635,27 @@ fn is_loopback_http_url(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub(super) fn redact_url_for_display(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => raw.split(['?', '#']).next().unwrap_or(raw).to_string(),
+    }
+}
+
 pub(super) fn http_driver_client(
     request_timeout: Duration,
     bypass_proxy: bool,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(HTTP_DRIVER_CONNECT_TIMEOUT)
-        .timeout(request_timeout);
+        .timeout(request_timeout)
+        .redirect(reqwest::redirect::Policy::none());
     if bypass_proxy {
         builder = builder.no_proxy();
     }
@@ -714,30 +728,38 @@ pub(crate) async fn read_bounded_http_body(
     url_label: &str,
     mut cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<Vec<u8>> {
+    let safe_label = if url_label.contains("://") {
+        redact_url_for_display(url_label)
+    } else {
+        url_label.to_string()
+    };
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
     {
         bail!(
-            "HTTP response body from {url_label} ({len} bytes) exceeds limit ({max_bytes} bytes)"
+            "HTTP response body from {safe_label} ({len} bytes) exceeds limit ({max_bytes} bytes)"
         );
     }
     let mut buf = Vec::new();
     loop {
         let next_chunk = if let Some(ref mut crx) = cancel_rx {
             tokio::select! {
-                res = resp.chunk() => res.with_context(|| format!("failed reading HTTP body from {url_label}"))?,
-                _ = wait_for_cancel(crx) => bail!("HTTP driver request to {url_label} cancelled"),
+                res = resp.chunk() => res
+                    .map_err(reqwest::Error::without_url)
+                    .with_context(|| format!("failed reading HTTP body from {safe_label}"))?,
+                _ = wait_for_cancel(crx) => bail!("HTTP driver request to {safe_label} cancelled"),
             }
         } else {
             resp.chunk()
                 .await
-                .with_context(|| format!("failed reading HTTP body from {url_label}"))?
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| format!("failed reading HTTP body from {safe_label}"))?
         };
         let Some(chunk) = next_chunk else {
             break;
         };
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("HTTP response body from {url_label} exceeded limit ({max_bytes} bytes)");
+            bail!("HTTP response body from {safe_label} exceeded limit ({max_bytes} bytes)");
         }
         buf.extend_from_slice(&chunk);
     }
@@ -749,23 +771,32 @@ async fn send_and_read_text_cancellable(
     url_label: &str,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(reqwest::StatusCode, String)> {
+    let safe_label = if url_label.contains("://") {
+        redact_url_for_display(url_label)
+    } else {
+        url_label.to_string()
+    };
     let mut cancel_rx = cancel_rx;
     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-        bail!("HTTP driver request to {url_label} cancelled");
+        bail!("HTTP driver request to {safe_label} cancelled");
     }
     let resp = if let Some(ref mut crx) = cancel_rx {
         tokio::select! {
-            res = req.send() => res.with_context(|| format!("HTTP request to {url_label} failed"))?,
-            _ = wait_for_cancel(crx) => bail!("HTTP driver request to {url_label} cancelled"),
+            res = req.send() => res
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| format!("HTTP request to {safe_label} failed"))?,
+            _ = wait_for_cancel(crx) => bail!("HTTP driver request to {safe_label} cancelled"),
         }
     } else {
         req.send()
             .await
-            .with_context(|| format!("HTTP request to {url_label} failed"))?
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("HTTP request to {safe_label} failed"))?
     };
     let status = resp.status();
     let bytes =
-        read_bounded_http_body(resp, MAX_HTTP_DRIVER_RESPONSE_BYTES, url_label, cancel_rx).await?;
+        read_bounded_http_body(resp, MAX_HTTP_DRIVER_RESPONSE_BYTES, &safe_label, cancel_rx)
+            .await?;
     let text = String::from_utf8(bytes)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok((status, text))
@@ -933,9 +964,11 @@ async fn invoke_openai_compat_endpoint(
     messages.push(serde_json::json!({ "role": "user", "content": prompt }));
     let body =
         build_openai_compat_request_body(base_url, &eff_model, max_tokens, opts.effort, messages);
-    let (status, text) = send_and_read_text_cancellable(req.json(&body), &url, cancel_rx).await?;
+    let safe_url = redact_url_for_display(&url);
+    let (status, text) =
+        send_and_read_text_cancellable(req.json(&body), &safe_url, cancel_rx).await?;
     if !status.is_success() {
-        bail!("HTTP {status} from {url}: {text}");
+        bail!("HTTP {status} from {safe_url}: {text}");
     }
     let v: serde_json::Value = serde_json::from_str(&text)?;
     let content = v["choices"][0]["message"]["content"]

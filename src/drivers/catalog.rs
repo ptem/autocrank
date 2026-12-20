@@ -544,11 +544,12 @@ async fn probe_openai_compat_catalog(
     default_cooldown: Option<String>,
 ) -> DriverCatalogEntry {
     let is_local = crate::drivers::is_loopback_http_url(&base_url);
+    let display_base_url = crate::drivers::redact_url_for_display(&base_url);
     let auth_status = match api_key_env.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(k) if runnable => format!("API key set (`{k}`)"),
         Some(k) => format!("Missing env `{k}`"),
-        None if runnable => format!("Local server reachable ({base_url})"),
-        None => format!("Local server unreachable ({base_url})"),
+        None if runnable => format!("Local server reachable ({display_base_url})"),
+        None => format!("Local server unreachable ({display_base_url})"),
     };
     let mut models = vec![DriverModelInfo::new(
         model.clone(),

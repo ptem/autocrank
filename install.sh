@@ -43,6 +43,10 @@ detect_target() {
   printf '%s-%s' "$arch_part" "$os_part"
 }
 
+wget_supports_https_only() {
+  wget --help 2>&1 | grep -q -- '--https-only'
+}
+
 download_file() {
   url="$1"
   dest="$2"
@@ -56,7 +60,18 @@ download_file() {
         ;;
     esac
   elif need_cmd wget; then
-    wget -qO "$dest" "$url"
+    case "$url" in
+      https://*)
+        if wget_supports_https_only; then
+          wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" "$url"
+        else
+          wget -qO "$dest" "$url"
+        fi
+        ;;
+      *)
+        wget -qO "$dest" "$url"
+        ;;
+    esac
   else
     die "neither curl nor wget was found on PATH"
   fi
@@ -68,8 +83,13 @@ resolve_latest_tag() {
     effective=$(curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$latest_url") \
       || die "failed to query latest release at ${latest_url}"
   elif need_cmd wget; then
-    effective=$(wget -S -O /dev/null "$latest_url" 2>&1 \
-      | awk 'tolower($1) == "location:" { loc = $2 } END { gsub(/\r/, "", loc); print loc }')
+    if wget_supports_https_only; then
+      effective=$(wget --https-only --secure-protocol=TLSv1_2 -S -O /dev/null "$latest_url" 2>&1 \
+        | awk 'tolower($1) == "location:" { loc = $2 } END { gsub(/\r/, "", loc); print loc }')
+    else
+      effective=$(wget -S -O /dev/null "$latest_url" 2>&1 \
+        | awk 'tolower($1) == "location:" { loc = $2 } END { gsub(/\r/, "", loc); print loc }')
+    fi
     [ -n "$effective" ] || die "failed to query latest release at ${latest_url}"
   else
     die "neither curl nor wget was found on PATH"

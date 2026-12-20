@@ -27,14 +27,24 @@ const MAX_EPRINT_FILES: usize = 2_000;
 
 fn is_safe_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
+    let is_reserved = octets[0] >= 240;
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_benchmark = octets[0] == 198 && (octets[1] & 0b1111_1110) == 18;
+    let is_doc = (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113);
     !(ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
-        || is_cgnat)
+        || is_this_network
+        || is_reserved
+        || is_cgnat
+        || is_benchmark
+        || is_doc)
 }
 
 fn is_safe_public_ip(ip: std::net::IpAddr) -> bool {
@@ -44,14 +54,49 @@ fn is_safe_public_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_safe_public_ipv4(v4);
             }
-            let seg0 = v6.segments()[0];
-            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let segs = v6.segments();
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_siit = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0xffff
+                && segs[5] == 0;
+            let is_ipv4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_doc_v6 = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_benchmark_v6 = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_unique_local
-                || is_link_local)
+                || is_link_local
+                || is_site_local
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_siit
+                || is_ipv4_compat
+                || is_6to4
+                || is_teredo
+                || is_discard
+                || is_doc_v6
+                || is_benchmark_v6)
         }
     }
 }
@@ -577,10 +622,11 @@ pub async fn add_arxiv_source(
     arxiv_id: &str,
     explicit_id: Option<&str>,
 ) -> Result<(String, LibrarySource)> {
-    let lib_dir = root.join("library");
-    let blobs_dir = lib_dir.join("blobs");
+    let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
+    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
+    let excerpts_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/excerpts")?;
     fs::create_dir_all(&blobs_dir)?;
-    fs::create_dir_all(lib_dir.join("excerpts"))?;
+    fs::create_dir_all(&excerpts_dir)?;
 
     let index = load_library_index_strict(root)?;
     let slug = match explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -767,10 +813,11 @@ pub async fn add_local_pdf_with_options(
     if !has_pdf_magic(&bytes) {
         return Err(non_pdf_guidance_error(pdf_src));
     }
-    let lib_dir = root.join("library");
-    let blobs_dir = lib_dir.join("blobs");
+    let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
+    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
+    let excerpts_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/excerpts")?;
     fs::create_dir_all(&blobs_dir)?;
-    fs::create_dir_all(lib_dir.join("excerpts"))?;
+    fs::create_dir_all(&excerpts_dir)?;
 
     let stem = pdf_src
         .file_stem()
@@ -799,11 +846,7 @@ pub async fn add_local_pdf_with_options(
 
     let sha = sha256_bytes(&bytes);
     let pdf_rel = format!("blobs/{slug}.pdf");
-    let lib_c = lib_dir.canonicalize()?;
-    let blobs_c = blobs_dir.canonicalize()?;
-    if !blobs_c.starts_with(&lib_c) {
-        bail!("library/blobs escapes library root");
-    }
+    let blobs_c = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     let dest = blobs_c.join(format!("{slug}.pdf"));
     if dest.symlink_metadata().is_ok() {
         fs::remove_file(&dest)?;
@@ -924,8 +967,7 @@ pub async fn add_url_pdf_with_options(
         url_stem
     };
 
-    let lib_dir = root.join("library");
-    let blobs_dir = lib_dir.join("blobs");
+    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     fs::create_dir_all(&blobs_dir)?;
     let mut index = load_library_index_strict(root)?;
     let slug = match opts.explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1153,16 +1195,11 @@ pub async fn attach_local_pdf(
         _ => true,
     };
 
-    let lib_dir = root.join("library");
-    let blobs_dir = lib_dir.join("blobs");
+    let lib_dir = crate::fsutil::verify_anchored_dir_chain(root, "library")?;
+    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     fs::create_dir_all(&blobs_dir)?;
-    let lib_c = lib_dir.canonicalize()?;
-    let blobs_c = blobs_dir.canonicalize()?;
-    if !blobs_c.starts_with(&lib_c) {
-        bail!("library/blobs escapes library root");
-    }
     let pdf_rel = format!("blobs/{source_id}.pdf");
-    let dest = blobs_c.join(format!("{source_id}.pdf"));
+    let dest = blobs_dir.join(format!("{source_id}.pdf"));
     if dest.symlink_metadata().is_ok() {
         fs::remove_file(&dest)?;
     }
@@ -2084,4 +2121,51 @@ pub fn attach_transcript(root: &Path, source_id: &str, src_path: &Path) -> Resul
         Ok(())
     })?;
     Ok(dest)
+}
+
+#[cfg(test)]
+mod ssrf_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn safe_public_ip_rejects_reserved_v4_and_transition_v6_ranges() {
+        for bad in [
+            "0.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "240.0.0.1",
+            "::1",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2001::1",
+            "2001:db8::1",
+            "2001:2::1",
+            "100::1",
+            "fec0::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!is_safe_public_ip(ip), "expected SSRF block for {bad}");
+        }
+        for good in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            let ip: IpAddr = good.parse().unwrap();
+            assert!(is_safe_public_ip(ip), "expected public IP allowed: {good}");
+        }
+    }
 }

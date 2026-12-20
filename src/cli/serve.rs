@@ -68,6 +68,8 @@ pub(crate) struct ServerEntry {
     pub log_path: Option<PathBuf>,
     #[serde(default)]
     pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_ticks: Option<u64>,
 }
 
 impl ServerEntry {
@@ -84,6 +86,29 @@ impl ServerEntry {
         };
         format!("http://{formatted}:{}", self.port)
     }
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(md) = fs::metadata("/proc/self") {
+            return Some(md.uid());
+        }
+    }
+    Command::new("id")
+        .arg("-u")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        })
 }
 
 pub(crate) fn server_registry_dir() -> PathBuf {
@@ -106,17 +131,91 @@ pub(crate) fn server_registry_dir() -> PathBuf {
             .join("autocrank")
             .join("servers");
     }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime.is_empty()
+    {
+        return PathBuf::from(runtime).join("autocrank").join("servers");
+    }
+    #[cfg(unix)]
+    if let Some(uid) = current_unix_uid() {
+        return std::env::temp_dir().join(format!("autocrank-servers-{uid}"));
+    }
     std::env::temp_dir().join("autocrank-servers")
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {
+    if let Ok(md) = fs::symlink_metadata(dir)
+        && (md.file_type().is_symlink() || !md.is_dir())
+    {
+        bail!(
+            "refusing to use non-directory or symlink state path {}",
+            dir.display()
+        );
+    }
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let md = fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            bail!(
+                "refusing to use non-directory or symlink state path {}",
+                dir.display()
+            );
+        }
+        if let Some(uid) = current_unix_uid()
+            && md.uid() != uid
+        {
+            bail!(
+                "refusing to use state directory {} owned by uid {} (expected {})",
+                dir.display(),
+                md.uid(),
+                uid
+            );
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+        let after =
+            fs::symlink_metadata(dir).with_context(|| format!("verify {}", dir.display()))?;
+        if (after.mode() & 0o077) != 0 {
+            bail!(
+                "state directory {} permissions {:o} are not private (expected 0700)",
+                dir.display(),
+                after.mode() & 0o777
+            );
+        }
     }
     Ok(())
+}
+
+fn open_private_server_log(log_path: &Path) -> Result<fs::File> {
+    if let Ok(md) = fs::symlink_metadata(log_path) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            bail!(
+                "refusing to write server log to symlink or non-regular file {}",
+                log_path.display()
+            );
+        }
+        fs::remove_file(log_path)
+            .with_context(|| format!("remove prior server log {}", log_path.display()))?;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(log_path)
+        .with_context(|| format!("failed opening server log {}", log_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", log_path.display()))?;
+    }
+    Ok(file)
 }
 
 fn entry_file_path(state_dir: &Path, port: u16) -> PathBuf {
@@ -184,16 +283,33 @@ pub(crate) fn cmdline_looks_like_autocrank_serve(argv: &[String]) -> bool {
     !matches!(next_arg, Some("status" | "stop" | "restart"))
 }
 
+fn parse_linux_stat_start_ticks(stat: &str) -> Option<(char, u64)> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    let start_ticks = fields.get(19)?.parse::<u64>().ok()?;
+    Some((state, start_ticks))
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_process_start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (state, start_ticks) = parse_linux_stat_start_ticks(&stat)?;
+    if matches!(state, 'Z' | 'X' | 'x') {
+        return None;
+    }
+    Some(start_ticks)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_linux_process_start_ticks(_pid: u32) -> Option<u64> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn inspect_process_cmdline(pid: u32) -> Option<Vec<String>> {
     // Reject zombie processes (`Z`) so exited servers waiting on reap are treated as dead.
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    if let Some(after_comm) = stat.rsplit_once(')') {
-        let state = after_comm.1.trim_start().chars().next()?;
-        if matches!(state, 'Z' | 'X' | 'x') {
-            return None;
-        }
-    }
+    let _ = read_linux_process_start_ticks(pid)?;
     let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     if raw.is_empty() {
         return None;
@@ -241,6 +357,19 @@ pub(crate) fn is_live_autocrank_server(pid: u32) -> bool {
     inspect_process_cmdline(pid).is_some_and(|argv| cmdline_looks_like_autocrank_serve(&argv))
 }
 
+fn is_live_server_entry(entry: &ServerEntry) -> bool {
+    if !is_live_autocrank_server(entry.pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(expected_ticks) = entry.process_start_ticks
+        && read_linux_process_start_ticks(entry.pid) != Some(expected_ticks)
+    {
+        return false;
+    }
+    true
+}
+
 fn send_unix_signal(pid: u32, sig: &str) -> bool {
     #[cfg(unix)]
     {
@@ -282,7 +411,7 @@ pub(crate) fn list_live_servers_in(state_dir: &Path) -> (Vec<ServerEntry>, usize
             continue;
         }
         match read_entry(&p) {
-            Some(rec) if is_live_autocrank_server(rec.pid) => live.push(rec),
+            Some(rec) if is_live_server_entry(&rec) => live.push(rec),
             _ => {
                 let _ = fs::remove_file(&p);
                 pruned += 1;
@@ -302,7 +431,7 @@ async fn stop_server_entry(state_dir: &Path, entry: &ServerEntry) -> Result<bool
     if entry.pid == std::process::id() {
         bail!("refusing to signal current process (PID {})", entry.pid);
     }
-    if !is_live_autocrank_server(entry.pid) {
+    if !is_live_server_entry(entry) {
         remove_entry_if_matches(state_dir, entry.port, entry.pid, &entry.instance_id);
         return Ok(false);
     }
@@ -310,25 +439,25 @@ async fn stop_server_entry(state_dir: &Path, entry: &ServerEntry) -> Result<bool
     let _ = send_unix_signal(entry.pid, "TERM");
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if !is_live_autocrank_server(entry.pid) {
+        if !is_live_server_entry(entry) {
             remove_entry_if_matches(state_dir, entry.port, entry.pid, &entry.instance_id);
             return Ok(true);
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    if is_live_autocrank_server(entry.pid) {
+    if is_live_server_entry(entry) {
         let _ = send_unix_signal(entry.pid, "KILL");
         let kill_deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < kill_deadline {
-            if !is_live_autocrank_server(entry.pid) {
+            if !is_live_server_entry(entry) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
     remove_entry_if_matches(state_dir, entry.port, entry.pid, &entry.instance_id);
-    if is_live_autocrank_server(entry.pid) {
+    if is_live_server_entry(entry) {
         bail!(
             "timed out stopping autocrank server PID {} on port {}",
             entry.pid,
@@ -360,7 +489,7 @@ async fn bind_with_replace_wait(
     if replace && port != 0 {
         let existing_path = entry_file_path(state_dir, port);
         if let Some(entry) = read_entry(&existing_path) {
-            if is_live_autocrank_server(entry.pid) {
+            if is_live_server_entry(&entry) {
                 println!(
                     "Stopping existing autocrank server on port {} (PID {}, workspace {})...",
                     entry.port,
@@ -406,7 +535,7 @@ pub(crate) fn format_addr_in_use_error(
 ) -> anyhow::Error {
     let alt_port = if port == u16::MAX { 8766 } else { port + 1 };
     if let Some(entry) = read_entry(&entry_file_path(state_dir, port))
-        && is_live_autocrank_server(entry.pid)
+        && is_live_server_entry(&entry)
     {
         return anyhow!(
             "port {port} is already in use by an autocrank server (PID {}, workspace `{}`)\n\
@@ -520,17 +649,7 @@ async fn spawn_background_server(spec: BackgroundSpawnSpec<'_>) -> Result<Server
     } else {
         spec.state_dir.join(format!("server-{instance_id}.log"))
     };
-    let log_out = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&log_path)
-        .with_context(|| format!("failed opening server log {}", log_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
-    }
+    let log_out = open_private_server_log(&log_path)?;
     let log_err = log_out.try_clone()?;
 
     let mut args: Vec<std::ffi::OsString> = vec![
@@ -581,7 +700,7 @@ async fn spawn_background_server(spec: BackgroundSpawnSpec<'_>) -> Result<Server
                 let p = ent.path();
                 if let Some(rec) = read_entry(&p)
                     && rec.instance_id == instance_id
-                    && is_live_autocrank_server(rec.pid)
+                    && is_live_server_entry(&rec)
                 {
                     return Ok(rec);
                 }
@@ -804,6 +923,7 @@ pub(crate) async fn run_serve_command(cli_root: Option<PathBuf>, args: ServeCliA
         background: is_bg,
         log_path,
         instance_id: instance_id.clone(),
+        process_start_ticks: read_linux_process_start_ticks(pid),
     };
     let entry_path = entry_file_path(&state_dir, actual_port);
     crate::fsutil::atomic_write_private_bytes(&entry_path, &serde_json::to_vec_pretty(&entry)?)?;
@@ -891,6 +1011,7 @@ mod tests {
             background: true,
             log_path: None,
             instance_id: "stale-id".into(),
+            process_start_ticks: None,
         };
         let p = entry_file_path(&state_dir, 9876);
         fs::write(&p, serde_json::to_vec(&stale).unwrap()).unwrap();
@@ -928,6 +1049,7 @@ mod tests {
             background: false,
             log_path: None,
             instance_id: "instance-b".into(),
+            process_start_ticks: None,
         };
         fs::write(&p, serde_json::to_vec(&entry_b).unwrap()).unwrap();
 
@@ -953,5 +1075,51 @@ mod tests {
             };
         }
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn parse_linux_stat_start_ticks_handles_parens_and_spaces_in_comm() {
+        let synthetic = "12345 (auto crank (serve)) S 1 12345 12345 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654321 100 50";
+        assert_eq!(
+            parse_linux_stat_start_ticks(synthetic),
+            Some(('S', 987654321))
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let self_ticks = read_linux_process_start_ticks(std::process::id());
+            assert!(self_ticks.is_some_and(|t| t > 0));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_and_log_open_reject_symlinks_and_set_private_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let td = tempfile::tempdir().unwrap();
+        let real_dir = td.path().join("real");
+        ensure_private_dir(&real_dir).unwrap();
+        assert_eq!(
+            fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let sym_dir = td.path().join("sym-dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(ensure_private_dir(&sym_dir).is_err());
+
+        let log_path = real_dir.join("port-8765.log");
+        let f = open_private_server_log(&log_path).unwrap();
+        drop(f);
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let victim = td.path().join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        let sym_log = real_dir.join("sym.log");
+        symlink(&victim, &sym_log).unwrap();
+        assert!(open_private_server_log(&sym_log).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
     }
 }
