@@ -1,34 +1,29 @@
 mod card_doc;
 mod card_edit;
-mod cone;
-mod context;
 mod extract;
+mod git_paths;
 mod init;
-mod refactor;
-mod refactor_rewrite;
-mod thread_ops;
-mod threads;
-mod workspace_context;
 
+pub(crate) use crate::fsutil::{
+    FenceState, is_h2_heading, match_h2_keyword, serialize_toml_frontmatter,
+    write_new_file_exclusive,
+};
+pub use crate::fsutil::{
+    atomic_write_bytes, find_executable, is_valid_slug, safe_join, slugify, unique_slug_in,
+};
 pub use card_doc::*;
 pub use card_edit::*;
-pub use cone::*;
-pub use context::*;
 pub use extract::*;
+pub use git_paths::*;
 pub use init::*;
-pub use refactor::*;
-pub use thread_ops::*;
-pub use threads::*;
-pub use workspace_context::*;
 
 use crate::library::{LibraryData, load_library};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone)]
@@ -91,52 +86,6 @@ pub struct Workspace {
     pub parse_errors: Vec<String>,
 }
 
-/// Atomically write `bytes` to `path` via a unique same-directory `NamedTempFile` and rename.
-/// On Unix, preserves existing file permissions if `path` exists or uses `0o644` for new files
-/// so shared lab workstations and separate-user `--read-only` servers can read workspace artifacts.
-pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        anyhow!(
-            "cannot atomically write path without parent: {}",
-            path.display()
-        )
-    })?;
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    #[cfg(unix)]
-    let target_perms = fs::metadata(path).ok().map(|m| m.permissions());
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".autocrank-tmp-")
-        .tempfile_in(parent)
-        .with_context(|| format!("create temp file in {}", parent.display()))?;
-    tmp.write_all(bytes)
-        .with_context(|| format!("write temp file for {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = target_perms.unwrap_or_else(|| fs::Permissions::from_mode(0o644));
-        let _ = tmp.as_file().set_permissions(perms);
-    }
-    tmp.persist(path)
-        .map_err(|e| anyhow!("persist {}: {}", path.display(), e.error))?;
-    Ok(())
-}
-
-/// Create a brand-new file exclusively (`O_CREAT | O_EXCL`) so concurrent creates cannot clobber
-/// an existing card or note.
-pub(crate) fn write_new_file_exclusive(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("create new file {}", path.display()))?;
-    f.write_all(bytes)
-        .with_context(|| format!("write {}", path.display()))?;
-    Ok(())
-}
-
 /// Read a workspace-relative file at a validated Git revision (`HEAD` or hex OID) using
 /// `--end-of-options` and `./`-prefixed paths so subdirectory workspaces inside monorepos work.
 pub(crate) fn git_show_workspace_file(
@@ -165,63 +114,6 @@ pub(crate) fn git_show_workspace_file(
     }
 }
 
-/// Strictly confine a relative path inside `base` (blocks `..`, root paths, live escaping symlinks,
-/// and dangling leaf or intermediate symlinks).
-pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        bail!("absolute path is not allowed: {rel}");
-    }
-    let mut normal_comps: Vec<&std::ffi::OsStr> = Vec::new();
-    for comp in rel_path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => normal_comps.push(seg),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("path escapes workspace root: {rel}");
-            }
-        }
-    }
-    let base_c = base
-        .canonicalize()
-        .with_context(|| format!("canonicalize base {}", base.display()))?;
-    let mut cur = base_c.clone();
-    let mut missing_tail = false;
-    for seg in normal_comps {
-        cur.push(seg);
-        if missing_tail {
-            continue;
-        }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let target_c = cur.canonicalize().map_err(|_| {
-                        anyhow!("dangling symlink is not allowed inside workspace: {rel}")
-                    })?;
-                    if !target_c.starts_with(&base_c) {
-                        bail!("symlink escapes workspace root: {rel}");
-                    }
-                    cur = target_c;
-                }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                missing_tail = true;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("inspect path component {}", cur.display()));
-            }
-        }
-    }
-    if !cur.starts_with(&base_c) {
-        bail!("path escapes workspace root: {rel}");
-    }
-    Ok(cur)
-}
 fn load_optional_toml<T: serde::de::DeserializeOwned + Default>(
     path: &Path,
     rel_label: &str,
@@ -398,8 +290,7 @@ impl Workspace {
                 // no real card shares that slug and the file parses as a manuscript receipt.
                 if id.starts_with("manuscript-")
                     && !claims.contains_key(&id)
-                    && serde_json::from_str::<crate::manuscript::ManuscriptVerifyReceipt>(&raw)
-                        .is_ok()
+                    && serde_json::from_str::<crate::model::ManuscriptVerifyReceipt>(&raw).is_ok()
                 {
                     continue;
                 }
@@ -605,11 +496,10 @@ impl Workspace {
                 {
                     continue;
                 }
-                let hits = doc
-                    .frontmatter
-                    .targets
-                    .iter()
-                    .any(|raw| crate::merkle::parse_card_ref(tslug, raw) == (thread, card_id));
+                let hits =
+                    doc.frontmatter.targets.iter().any(|raw| {
+                        crate::identifiers::parse_card_ref(tslug, raw) == (thread, card_id)
+                    });
                 if hits {
                     out.push((tslug.as_str(), cid.as_str(), doc));
                 }
@@ -637,11 +527,10 @@ impl Workspace {
                 if tslug == thread && cid == card_id {
                     continue;
                 }
-                let explicit = doc
-                    .frontmatter
-                    .targets
-                    .iter()
-                    .any(|raw| crate::merkle::parse_card_ref(tslug, raw) == (thread, card_id));
+                let explicit =
+                    doc.frontmatter.targets.iter().any(|raw| {
+                        crate::identifiers::parse_card_ref(tslug, raw) == (thread, card_id)
+                    });
                 let thread_wide = tslug == thread && doc.frontmatter.targets.is_empty();
                 if explicit || thread_wide {
                     out.push((tslug.as_str(), cid.as_str(), doc));
@@ -666,16 +555,14 @@ impl Workspace {
                 {
                     continue;
                 }
-                let from_dep = doc
-                    .frontmatter
-                    .deps
-                    .iter()
-                    .any(|raw| crate::merkle::parse_card_ref(tslug, raw) == (thread, card_id));
-                let also_target = doc
-                    .frontmatter
-                    .targets
-                    .iter()
-                    .any(|raw| crate::merkle::parse_card_ref(tslug, raw) == (thread, card_id));
+                let from_dep =
+                    doc.frontmatter.deps.iter().any(|raw| {
+                        crate::identifiers::parse_card_ref(tslug, raw) == (thread, card_id)
+                    });
+                let also_target =
+                    doc.frontmatter.targets.iter().any(|raw| {
+                        crate::identifiers::parse_card_ref(tslug, raw) == (thread, card_id)
+                    });
                 if from_dep && !also_target {
                     out.push((tslug.as_str(), cid.as_str(), doc));
                 }
@@ -868,7 +755,7 @@ pub fn create_dead_end_card(
             if v.is_empty() {
                 continue;
             }
-            let (rt, rc) = crate::merkle::parse_card_ref(thread, v);
+            let (rt, rc) = crate::identifiers::parse_card_ref(thread, v);
             if !is_valid_slug(rt) || !is_valid_slug(rc) {
                 bail!("invalid card reference `{v}`");
             }
@@ -1167,7 +1054,7 @@ pub fn update_claim_link(
                 normalize_card_ref_for_field(thread, claim, field.as_str(), val)
                     .map_err(anyhow::Error::msg)?
             } else {
-                let (dep_t, dep_c) = crate::merkle::parse_card_ref(thread, val);
+                let (dep_t, dep_c) = crate::identifiers::parse_card_ref(thread, val);
                 if dep_t == thread {
                     dep_c.to_string()
                 } else {
@@ -1194,7 +1081,7 @@ pub fn update_claim_link(
         }
         CardLinkField::Conventions => (&mut fm.conventions, val.to_string()),
         CardLinkField::LeanDecls => {
-            if add && !crate::lean::is_valid_lean_decl_name(val) {
+            if add && !crate::identifiers::is_valid_lean_decl_name(val) {
                 bail!("invalid Lean declaration name `{val}`");
             }
             (&mut fm.lean_decls, val.to_string())
@@ -1203,10 +1090,10 @@ pub fn update_claim_link(
     };
     if add {
         if matches!(field, CardLinkField::Deps | CardLinkField::Targets) {
-            let target_ref = crate::merkle::parse_card_ref(thread, &norm_val);
+            let target_ref = crate::identifiers::parse_card_ref(thread, &norm_val);
             if !list
                 .iter()
-                .any(|x| crate::merkle::parse_card_ref(thread, x) == target_ref)
+                .any(|x| crate::identifiers::parse_card_ref(thread, x) == target_ref)
             {
                 list.push(norm_val);
             }
@@ -1222,8 +1109,8 @@ pub fn update_claim_link(
             list.push(norm_val);
         }
     } else if matches!(field, CardLinkField::Deps | CardLinkField::Targets) {
-        let target_ref = crate::merkle::parse_card_ref(thread, val);
-        list.retain(|x| crate::merkle::parse_card_ref(thread, x) != target_ref);
+        let target_ref = crate::identifiers::parse_card_ref(thread, val);
+        list.retain(|x| crate::identifiers::parse_card_ref(thread, x) != target_ref);
     } else if field == CardLinkField::Sources {
         let target_ref = crate::library::parse_source_ref(val);
         list.retain(|x| crate::library::parse_source_ref(x) != target_ref);
@@ -1338,7 +1225,7 @@ pub fn update_route(
     Ok(())
 }
 
-pub(super) fn upsert_convention_file(
+pub(crate) fn upsert_convention_file(
     cpath: &Path,
     key: &str,
     symbol: &str,
@@ -1521,165 +1408,6 @@ pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventi
     Ok(RemoveConventionOutcome { reverted_override })
 }
 
-/// Outcome returned by `record_human_signoff`.
-#[derive(Debug, Clone)]
-pub struct HumanSignoffOutcome {
-    pub short_hash: String,
-    pub signed_by: Option<String>,
-    pub waived_gap: bool,
-}
-
-/// Structured error returned by `record_human_signoff` so CLI and Web enforce identical
-/// sign-off invariants while mapping cleanly to exit errors vs HTTP status codes.
-#[derive(Debug)]
-pub enum HumanSignoffError {
-    NotFound(String),
-    Validation(String),
-    Conflict(String),
-    Internal(anyhow::Error),
-}
-
-impl std::fmt::Display for HumanSignoffError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(m) | Self::Validation(m) | Self::Conflict(m) => f.write_str(m),
-            Self::Internal(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl std::error::Error for HumanSignoffError {}
-
-/// Record human sign-off on `thread/claim`'s current Merkle hash, enforcing uniform override-note,
-/// non-waivable `FAIL`, `GAP` waiver, `ABSTAIN`, modified-check, and `Formal`-mode invariants
-/// across both `autocrank verify` and web `verify_claim_handler`.
-pub fn record_human_signoff(
-    ws: &Workspace,
-    thread: &str,
-    claim: &str,
-    note: &str,
-    waive_gap: bool,
-) -> std::result::Result<HumanSignoffOutcome, HumanSignoffError> {
-    let td = ws
-        .threads
-        .get(thread)
-        .ok_or_else(|| HumanSignoffError::NotFound(format!("unknown thread `{thread}`")))?;
-    let doc = td
-        .claims
-        .get(claim)
-        .ok_or_else(|| HumanSignoffError::NotFound(format!("unknown claim `{thread}/{claim}`")))?;
-    if doc.frontmatter.kind != CardKind::Claim {
-        return Err(HumanSignoffError::Validation(format!(
-            "card `{thread}/{claim}` has `kind = \"{}\"` — only `claim` cards can be human-verified",
-            doc.frontmatter.kind.label()
-        )));
-    }
-    let ws_eval = crate::merkle::evaluate_workspace(ws);
-    let st = ws_eval
-        .card(thread, claim)
-        .ok_or_else(|| HumanSignoffError::NotFound(format!("unknown claim `{thread}/{claim}`")))?;
-    let ev_existing = ws
-        .load_evidence_strict(thread, claim)
-        .map_err(|e| HumanSignoffError::Conflict(e.to_string()))?
-        .unwrap_or_default();
-    let cur_ref = ev_existing
-        .referee
-        .as_ref()
-        .filter(|r| st.matches_receipt_hash(&r.claim_hash));
-
-    // `FAIL` is never waivable or signable on the current revision.
-    if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Fail) {
-        return Err(HumanSignoffError::Validation(
-            "cannot sign off on a FAIL referee verdict; fix the error first".into(),
-        ));
-    }
-
-    let trimmed_note = note.trim();
-    let waived_referee_gap_hash = if waive_gap {
-        match cur_ref {
-            Some(r) if r.verdict == RefereeVerdict::Abstain => {
-                return Err(HumanSignoffError::Validation(
-                    "cannot waive an ABSTAIN verdict with `--waive-gap`; sign off directly with a written note explaining your human verification".into(),
-                ));
-            }
-            Some(r) if r.verdict == RefereeVerdict::Gap => {
-                if trimmed_note.is_empty() {
-                    return Err(HumanSignoffError::Validation(
-                        "a written reason is required to waive an open referee gap".into(),
-                    ));
-                }
-                Some(r.finding_hash())
-            }
-            _ => {
-                return Err(HumanSignoffError::Validation(format!(
-                    "no open referee GAP on current revision `{}` to waive",
-                    st.short_hash
-                )));
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut warnings: Vec<String> = Vec::new();
-    let mut push_warn = |msg: String| {
-        if !warnings.contains(&msg) {
-            warnings.push(msg);
-        }
-    };
-    for te in &st.taint_entries {
-        if waive_gap && te.kind == TaintKind::OpenRefereeGap {
-            continue;
-        }
-        push_warn(te.message.clone());
-    }
-    if waive_gap {
-        push_warn("waived referee gap".into());
-    }
-    if !st.referee_current {
-        push_warn("no current referee pass".into());
-    } else if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Gap) && !waive_gap {
-        push_warn("open referee gap on current hash".into());
-    } else if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
-        push_warn("referee abstained on current hash".into());
-    }
-    if st.has_failed_check {
-        push_warn("failed check present".into());
-    }
-    if st.check_modified_since_referee {
-        push_warn("check script modified since last referee pass".into());
-    }
-    if td.config.mode == VerificationMode::Formal && !st.has_passed_formal {
-        push_warn("formal thread missing passing formal_proof check".into());
-    }
-    if !warnings.is_empty() && trimmed_note.is_empty() {
-        return Err(HumanSignoffError::Validation(format!(
-            "override reason required ({})",
-            warnings.join(", ")
-        )));
-    }
-
-    let signed_by = resolve_git_user_name(&ws.root);
-    ws.update_evidence_strict(thread, claim, |ev| {
-        ev.human_signoff = Some(HumanSignoff {
-            claim_hash: st.merkle_hash.clone(),
-            note: trimmed_note.to_string(),
-            signed_at: chrono::Utc::now(),
-            signed_by: signed_by.clone(),
-            had_override_warnings: warnings,
-            waived_referee_gap_hash,
-        });
-        Ok(())
-    })
-    .map_err(HumanSignoffError::Internal)?;
-
-    Ok(HumanSignoffOutcome {
-        short_hash: st.short_hash.clone(),
-        signed_by,
-        waived_gap: waive_gap,
-    })
-}
-
 /// Lock or unlock a card's canonical statement hash inside CLI-owned `.evidence/<thread>/<card>.json`.
 /// Returns `Ok(Some(statement_hash))` when locked, or `Ok(None)` when unlocked.
 pub fn lock_card_statement(
@@ -1697,7 +1425,7 @@ pub fn lock_card_statement(
         .get(card_id)
         .ok_or_else(|| anyhow!("unknown card `{thread}/{card_id}`"))?;
     let cur_sh =
-        crate::merkle::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
+        crate::model::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
     let card_rel = format!("threads/{thread}/cards/{card_id}.md");
     ws.update_evidence_strict_if_changed(thread, card_id, |ev| {
         if unlock {
@@ -1859,456 +1587,5 @@ pub fn migrate_routes(root: &Path) -> Result<MigrateRoutesOutcome> {
 
     Ok(out)
 }
-#[derive(Debug, Clone)]
-pub struct FromExcerptOutcome {
-    pub slug: String,
-    pub path: PathBuf,
-    pub audited_excerpt: String,
-    pub conventions: Vec<String>,
-    pub sources: Vec<String>,
-    pub warnings: Vec<String>,
-    pub direct_citers: Vec<String>,
-    pub transitive_citers: Vec<String>,
-    pub rewired_citers: Vec<String>,
-    pub locked: bool,
-}
-
-/// Options for promoting a library excerpt into an audit `claim` card.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FromExcerptOptions<'a> {
-    pub explicit_slug: Option<&'a str>,
-    pub explicit_title: Option<&'a str>,
-    pub lock: bool,
-    pub force: bool,
-    pub rewire: bool,
-}
-
-/// Return all active, non-`DeadEnd` cards across the workspace whose `audited_excerpt` points
-/// to `<source_id>#<excerpt_slug>`.
-pub fn find_active_audit_cards(
-    ws: &Workspace,
-    source_id: &str,
-    excerpt_slug: &str,
-) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for (ot_slug, otd) in &ws.threads {
-        for (oc_id, ocdoc) in &otd.claims {
-            if !ocdoc.is_active_work_card() {
-                continue;
-            }
-            if ocdoc
-                .frontmatter
-                .audited_excerpt
-                .as_deref()
-                .is_some_and(|raw| {
-                    let (s, e) = crate::library::parse_source_ref(raw);
-                    s == source_id && e == Some(excerpt_slug)
-                })
-            {
-                out.push((ot_slug.clone(), oc_id.clone()));
-            }
-        }
-    }
-    out
-}
-
-fn collect_excerpt_prereqs_and_conventions(
-    ws: &Workspace,
-    td: &ThreadData,
-    source_id: &str,
-    ex_slug: &str,
-    ex_doc: &ExcerptDoc,
-    canonical_ae: &str,
-    warnings: &mut Vec<String>,
-) -> (Vec<String>, Vec<String>) {
-    let thread = td.slug.as_str();
-    let mut sources_set: BTreeSet<String> = BTreeSet::new();
-    for raw_ctx in &ex_doc.frontmatter.context {
-        let (csid, cex) = crate::library::resolve_excerpt_context_ref(source_id, raw_ctx);
-        if csid == source_id && cex == ex_slug {
-            continue;
-        }
-        if ws
-            .library
-            .excerpts
-            .get(csid)
-            .and_then(|m| m.get(cex))
-            .is_none()
-        {
-            warnings.push(format!(
-                "prerequisite context excerpt `{csid}#{cex}` referenced by `{canonical_ae}` does not exist in `library/excerpts/`"
-            ));
-        }
-        sources_set.insert(format!("{csid}#{cex}"));
-    }
-
-    let mut conv_set: BTreeSet<String> = BTreeSet::new();
-    for v in ws
-        .library
-        .walk_excerpt_bfs([(source_id.to_string(), ex_slug.to_string())], None)
-    {
-        if let Some(cur_ex) = ws
-            .library
-            .excerpts
-            .get(&v.source_id)
-            .and_then(|m| m.get(&v.excerpt_slug))
-        {
-            for ck in &cur_ex.frontmatter.conventions {
-                conv_set.insert(ck.clone());
-            }
-        }
-    }
-
-    for ck in &conv_set {
-        let in_root = ws.conventions.symbols.contains_key(ck);
-        let in_thread = td.conventions.symbols.contains_key(ck);
-        if in_root && in_thread {
-            warnings.push(format!(
-                "convention `{ck}` is shadowed in `threads/{thread}/conventions.toml`; verify notation matches `{canonical_ae}`"
-            ));
-        } else if !in_root && in_thread {
-            warnings.push(format!(
-                "convention `{ck}` referenced by `{canonical_ae}` (or its context) is only defined in `threads/{thread}/conventions.toml`; library excerpts require workspace-root `conventions.toml`"
-            ));
-        } else if !in_root && !in_thread {
-            warnings.push(format!(
-                "convention `{ck}` referenced by `{canonical_ae}` (or its context) is not defined in `conventions.toml`"
-            ));
-        }
-    }
-
-    (
-        sources_set.into_iter().collect(),
-        conv_set.into_iter().collect(),
-    )
-}
-
-fn collect_excerpt_citers(
-    ws: &Workspace,
-    source_id: &str,
-    ex_slug: &str,
-) -> (Vec<String>, Vec<String>) {
-    let mut direct_set: BTreeSet<crate::merkle::CardKey> = BTreeSet::new();
-    let mut trans_set: BTreeSet<crate::merkle::CardKey> = BTreeSet::new();
-    for (ot_slug, otd) in &ws.threads {
-        for (oc_id, ocdoc) in &otd.claims {
-            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
-                || ocdoc.frontmatter.kind == CardKind::DeadEnd
-            {
-                continue;
-            }
-            let seeds: Vec<(String, String)> = ocdoc
-                .frontmatter
-                .sources
-                .iter()
-                .filter_map(|raw| {
-                    let (s, e) = crate::library::parse_source_ref(raw);
-                    e.map(|ex| (s.to_string(), ex.to_string()))
-                })
-                .collect();
-            let direct = seeds.iter().any(|(s, e)| s == source_id && e == ex_slug);
-            if direct {
-                direct_set.insert(crate::merkle::CardKey::new(ot_slug, oc_id));
-                continue;
-            }
-            if ws
-                .library
-                .walk_excerpt_bfs(seeds, None)
-                .iter()
-                .any(|v| v.source_id == source_id && v.excerpt_slug == ex_slug)
-            {
-                trans_set.insert(crate::merkle::CardKey::new(ot_slug, oc_id));
-            }
-        }
-    }
-    let rev_adj = crate::frontier::build_reverse_adjacency(ws);
-    let seed_citers: Vec<crate::merkle::CardKey> =
-        direct_set.iter().chain(trans_set.iter()).cloned().collect();
-    for dk in crate::frontier::collect_downstream_cards(&rev_adj, seed_citers) {
-        if ws.card(&dk.thread, &dk.card).is_some_and(|d| {
-            d.frontmatter.lifecycle == Lifecycle::Active && d.frontmatter.kind != CardKind::DeadEnd
-        }) && !direct_set.contains(&dk)
-        {
-            trans_set.insert(dk);
-        }
-    }
-    (
-        direct_set.into_iter().map(|k| k.to_string()).collect(),
-        trans_set.into_iter().map(|k| k.to_string()).collect(),
-    )
-}
-
-struct PreparedCiterRewire {
-    path: PathBuf,
-    citer: String,
-    dep_ref: String,
-    serialized: String,
-}
-
-fn prepare_citer_rewires(
-    ws: &Workspace,
-    thread: &str,
-    slug: &str,
-    source_id: &str,
-    ex_slug: &str,
-    direct_citers: &[String],
-) -> Result<Vec<PreparedCiterRewire>> {
-    let mut prepared = Vec::new();
-    for citer in direct_citers {
-        let Some((ct, cc)) = citer.split_once('/') else {
-            continue;
-        };
-        if ct == thread && cc == slug {
-            continue;
-        }
-        let Some(ctd) = ws.threads.get(ct) else {
-            bail!("rewire target thread `{ct}` not found");
-        };
-        let citer_path = ctd.dir.join("cards").join(format!("{cc}.md"));
-        let raw = fs::read_to_string(&citer_path)
-            .with_context(|| format!("read rewire citer {}", citer_path.display()))?;
-        let (mut cfm, cbody) = split_frontmatter(&raw)
-            .with_context(|| format!("parse frontmatter of rewire citer `{citer}`"))?;
-        cfm.sources
-            .retain(|x| crate::library::parse_source_ref(x) != (source_id, Some(ex_slug)));
-        let dep_ref = if ct == thread {
-            slug.to_string()
-        } else {
-            format!("{thread}/{slug}")
-        };
-        if !cfm
-            .deps
-            .iter()
-            .any(|x| crate::merkle::parse_card_ref(ct, x) == (thread, slug))
-        {
-            cfm.deps.push(dep_ref.clone());
-        }
-        let serialized = serialize_toml_frontmatter(&cfm, &cbody)?;
-        prepared.push(PreparedCiterRewire {
-            path: citer_path,
-            citer: citer.clone(),
-            dep_ref,
-            serialized,
-        });
-    }
-    Ok(prepared)
-}
-
-/// Create a new `claim` card auditing an ingested `library/excerpts/<source>/<slug>.md` theorem.
-/// Records `audited_excerpt` (separate from `sources` to avoid circular citations and `suspect`
-/// deadlocks), seeds `## Statement` from `ex.verbatim_body`, copies root + transitive context
-/// `conventions` (warning on thread-local shadows), links canonicalized prerequisite `context`
-/// excerpts (excluding the audited excerpt itself) in `sources`, and when `opts.rewire` is set,
-/// rewrites every direct active non-`DeadEnd` citer from `sources` to `deps`.
-pub fn create_card_from_excerpt(
-    root: &Path,
-    thread: &str,
-    excerpt_ref: &str,
-    opts: FromExcerptOptions<'_>,
-) -> Result<FromExcerptOutcome> {
-    if !is_valid_slug(thread) {
-        bail!("invalid thread slug `{thread}`");
-    }
-    let ws = Workspace::load(root)?;
-    let Some(td) = ws.threads.get(thread) else {
-        bail!("unknown thread `{thread}`");
-    };
-
-    let (source_id, ex_opt) = crate::library::parse_source_ref(excerpt_ref);
-    let Some(ex_slug) = ex_opt else {
-        bail!("expected `<source>#<excerpt>` reference, got `{excerpt_ref}`");
-    };
-    let Some(ex_doc) = ws
-        .library
-        .excerpts
-        .get(source_id)
-        .and_then(|m| m.get(ex_slug))
-    else {
-        bail!("unknown library excerpt `{source_id}#{ex_slug}`");
-    };
-
-    let verbatim = ex_doc.verbatim_body.trim();
-    if verbatim.is_empty()
-        || verbatim
-            .to_ascii_lowercase()
-            .contains("transcribe the exact theorem statement")
-    {
-        bail!(
-            "excerpt `{source_id}#{ex_slug}` is empty or still contains the untranscribed starter stub; transcribe the statement before creating an audit card"
-        );
-    }
-
-    let canonical_ae = format!("{source_id}#{ex_slug}");
-
-    if !opts.force {
-        let existing_audits: Vec<String> = find_active_audit_cards(&ws, source_id, ex_slug)
-            .into_iter()
-            .map(|(t, c)| format!("{t}/{c}"))
-            .collect();
-        if !existing_audits.is_empty() {
-            bail!(
-                "excerpt `{canonical_ae}` is already audited by active card(s): {} (pass `--force` to create an additional audit card)",
-                existing_audits.join(", ")
-            );
-        }
-    }
-
-    let mut warnings = Vec::new();
-    let eff_status = ws.library.effective_excerpt_status(source_id, ex_slug);
-    if !eff_status.is_verified() {
-        if opts.lock {
-            warnings.push(format!(
-                "locking statement seeded from unverified (`{}`) excerpt `{canonical_ae}`; confirm the transcription against the source before relying on the lock",
-                eff_status.prompt_tag()
-            ));
-        } else {
-            warnings.push(format!(
-                "excerpt `{canonical_ae}` is currently `{}` (not yet human-verified against the source)",
-                eff_status.prompt_tag()
-            ));
-        }
-    }
-    if ex_doc.frontmatter.suspect {
-        warnings.push(format!(
-            "excerpt `{canonical_ae}` is flagged `suspect`; inspect its `## Notes` and confirm exact hypotheses before finalizing"
-        ));
-    }
-
-    let (sources, conventions) = collect_excerpt_prereqs_and_conventions(
-        &ws,
-        td,
-        source_id,
-        ex_slug,
-        ex_doc,
-        &canonical_ae,
-        &mut warnings,
-    );
-    let (direct_citers, transitive_citers) = collect_excerpt_citers(&ws, source_id, ex_slug);
-
-    let title = opts
-        .explicit_title
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(ex_doc.frontmatter.title.as_str())
-        .to_string();
-
-    let cards_dir = td.dir.join("cards");
-    fs::create_dir_all(&cards_dir)?;
-    let slug = match opts.explicit_slug.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => {
-            if !is_valid_slug(s) {
-                bail!("invalid card slug `{s}`");
-            }
-            s.to_string()
-        }
-        None => unique_slug_in(&cards_dir, ex_slug, ".md"),
-    };
-    let card_path = cards_dir.join(format!("{slug}.md"));
-    if card_path.exists() {
-        bail!("card `{thread}/{slug}` already exists");
-    }
-
-    let fm = ClaimFrontmatter {
-        title,
-        kind: CardKind::Claim,
-        lifecycle: Lifecycle::Active,
-        priority: crate::model::CardPriority::Normal,
-        superseded_by: None,
-        deps: Vec::new(),
-        targets: Vec::new(),
-        revisit_when: None,
-        conventions: conventions.clone(),
-        sources: sources.clone(),
-        audited_excerpt: Some(canonical_ae.clone()),
-        proof_file: None,
-        pdf_file: None,
-        lean_file: None,
-        lean_decls: Vec::new(),
-        checks: Vec::new(),
-    };
-
-    let seeded_stmt = demote_h2_outside_fences(verbatim);
-    let pages_note = ex_doc
-        .frontmatter
-        .display_locator()
-        .map(|loc| format!(" ({loc})"))
-        .unwrap_or_default();
-    let mut notes_body = format!(
-        "Auditing ingested excerpt `{canonical_ae}`{pages_note} (`library/excerpts/{source_id}/{ex_slug}.md`)."
-    );
-    let raw_ex_notes = ex_doc.notes_section.trim();
-    if !raw_ex_notes.is_empty() {
-        let safe_ex_notes = demote_h2_outside_fences(raw_ex_notes);
-        notes_body.push_str(&format!("\n\n### Notes from excerpt\n\n{safe_ex_notes}"));
-    }
-
-    let prepared_rewires = if opts.rewire {
-        prepare_citer_rewires(&ws, thread, &slug, source_id, ex_slug, &direct_citers)?
-    } else {
-        Vec::new()
-    };
-    let rewired_citers: Vec<String> = prepared_rewires.iter().map(|r| r.citer.clone()).collect();
-
-    if opts.rewire && !prepared_rewires.is_empty() {
-        notes_body.push_str("\n\n### Rewired direct citers\n");
-        for r in &prepared_rewires {
-            notes_body.push_str(&format!(
-                "\n- `{}` (swapped `{canonical_ae}` -> `{}`)",
-                r.citer, r.dep_ref
-            ));
-        }
-    } else if !direct_citers.is_empty() {
-        notes_body.push_str("\n\n### Direct citers to rewire after audit\n");
-        for citer in &direct_citers {
-            if let Some((ct, cc)) = citer.split_once('/') {
-                let dep_ref = if ct == thread {
-                    slug.clone()
-                } else {
-                    format!("{thread}/{slug}")
-                };
-                notes_body.push_str(&format!(
-                    "\n- `{citer}`: `autocrank link {ct} {cc} --dep {dep_ref} && autocrank link {ct} {cc} --source {canonical_ae} --unlink`"
-                ));
-            } else {
-                notes_body.push_str(&format!("\n- `{citer}`"));
-            }
-        }
-    }
-    notes_body.push_str("\n\nEdits under `## Notes` do not invalidate the Merkle hash.\n");
-    let body = format!(
-        "\n## Statement\n\n{seeded_stmt}\n\n\
-         ## Proof\n\n\
-         Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
-         ## Notes\n\n\
-         {notes_body}"
-    );
-    let content = serialize_toml_frontmatter(&fm, &body)?;
-    write_new_file_exclusive(&card_path, content.as_bytes())?;
-    for r in &prepared_rewires {
-        atomic_write_bytes(&r.path, r.serialized.as_bytes())
-            .with_context(|| format!("write rewired citer {}", r.path.display()))?;
-    }
-
-    let mut locked = false;
-    if opts.lock {
-        let ws2 = Workspace::load(root)?;
-        lock_card_statement(&ws2, thread, &slug, false)?;
-        locked = true;
-    }
-
-    Ok(FromExcerptOutcome {
-        slug,
-        path: card_path,
-        audited_excerpt: canonical_ae,
-        conventions,
-        sources,
-        warnings,
-        direct_citers,
-        transitive_citers,
-        rewired_citers,
-        locked,
-    })
-}
-
 #[cfg(test)]
 mod tests;

@@ -3,9 +3,8 @@ use super::{
     expand_lakefile_candidates_on_disk, is_valid_lean_decl_name, module_derived_root,
     module_to_rel_lean, resolve_lean_workdir, workspace_rel_path,
 };
-use crate::merkle::sha256_bytes;
+use crate::fsutil::{safe_join, sha256_bytes};
 use crate::model::{CheckKind, CheckSpec};
-use crate::workspace::safe_join;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;

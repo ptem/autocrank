@@ -1,9 +1,11 @@
 use crate::library::{
     SearchOptions, SearchTier, check_human_excerpt_verify_gate, hydrate_local_pdfs_from_paths,
-    hydrate_remote_sources_filtered, load_library, search_library_with_options, set_excerpt_status,
-    verify_all_source_excerpts_with_options,
+    hydrate_remote_sources_filtered, load_library, search_library_with_options,
 };
 use crate::model::{ExcerptDoc, ExcerptStatus};
+use crate::workspace_ops::{
+    set_excerpt_status_and_restamp, verify_all_source_excerpts_and_restamp,
+};
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use std::io::{IsTerminal, Write};
@@ -181,7 +183,7 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
             bail!("Aborted: no excerpts on `{source}` were marked verified.");
         }
         let (n_ex, n_restamp) =
-            verify_all_source_excerpts_with_options(root, &source, args.include_flagged)?;
+            verify_all_source_excerpts_and_restamp(root, &source, args.include_flagged)?;
         println!(
             "Verified {n_ex} excerpt(s) on `{source}` (re-stamped {n_restamp} legacy card receipt(s), zero staling)."
         );
@@ -223,7 +225,7 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
     ) {
         bail!("Aborted: excerpt `{source}#{excerpt}` was NOT marked verified.");
     }
-    set_excerpt_status(root, &source, &excerpt, ExcerptStatus::Verified)?;
+    set_excerpt_status_and_restamp(root, &source, &excerpt, ExcerptStatus::Verified)?;
     println!("Verified excerpt `{source}#{excerpt}`");
     Ok(())
 }

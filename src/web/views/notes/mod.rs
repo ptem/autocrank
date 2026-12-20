@@ -18,7 +18,8 @@ use crate::web::types::{
     LabStagedBanner, LabTouchpointKind, json_for_script, percent_encode_query,
 };
 use crate::web::urls;
-use crate::workspace::{ThreadData, Workspace, extract_open_questions_from_markdown};
+use crate::workspace::{ThreadData, Workspace};
+use crate::workspace_ops::extract_open_questions_from_markdown;
 use crystallize_modal::render_lab_modals;
 use side_bench::{
     SideBenchCtx, collect_lab_assets, collect_lab_scripts, collect_lab_touchpoints,

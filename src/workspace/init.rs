@@ -1,33 +1,9 @@
-use super::is_valid_slug;
+use crate::fsutil::{find_executable, is_valid_slug};
 use crate::model::*;
 use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-
-/// Locate an executable binary on `PATH` without spawning a shell subprocess.
-pub fn find_executable(bin: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(bin);
-        if cand.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(md) = fs::metadata(&cand)
-                    && (md.permissions().mode() & 0o111) != 0
-                {
-                    return Some(cand);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
+use std::path::Path;
 
 /// Pure helper for choosing default `(dev_driver, referee_driver)` from detected CLIs and API keys.
 /// Always prefers subscription CLIs over metered API keys (falling back to API keys only if no CLI
@@ -362,9 +338,6 @@ pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<In
             render_workspace_readme(&opts.name, opts.with_nix),
         )?;
     }
-
-    // Scaffold repo-native instructions, Claude Code + Codex + Antigravity skills, and fast hooks.
-    crate::harness::write_harness_files(root, &opts.name, false)?;
 
     create_thread(
         root,

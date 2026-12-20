@@ -183,6 +183,97 @@ pub fn normalize_doi(input: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+/// Parse a local (`card`) or cross-thread (`other-thread/card`) card reference.
+pub fn parse_card_ref<'a>(default_thread: &'a str, raw: &'a str) -> (&'a str, &'a str) {
+    let trimmed = raw.trim();
+    if let Some((t, c)) = trimmed.split_once('/')
+        && !t.is_empty()
+        && !c.is_empty()
+    {
+        return (t, c);
+    }
+    (default_thread, trimmed)
+}
+
+/// Canonical workspace-wide identifier for a card (`thread/card`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CardKey {
+    pub thread: String,
+    pub card: String,
+}
+
+impl CardKey {
+    pub fn new(thread: impl Into<String>, card: impl Into<String>) -> Self {
+        Self {
+            thread: thread.into(),
+            card: card.into(),
+        }
+    }
+
+    pub fn display_for(&self, current_thread: &str) -> String {
+        if self.thread == current_thread {
+            self.card.clone()
+        } else {
+            format!("{}/{}", self.thread, self.card)
+        }
+    }
+}
+
+impl std::fmt::Display for CardKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.thread, self.card)
+    }
+}
+
+/// Split `"source-id#excerpt-slug"` into `("source-id", Some("excerpt-slug"))`.
+pub fn parse_source_ref(s: &str) -> (&str, Option<&str>) {
+    match s.split_once('#') {
+        Some((src, ex)) if !ex.trim().is_empty() => (src.trim(), Some(ex.trim())),
+        _ => (s.trim(), None),
+    }
+}
+
+/// Validate a Lean declaration identifier stored in `frontmatter.lean_decls`.
+/// Permits Unicode letters/digits (e.g. `λ₁`, `L₂`), `_`, `'`, `.`, and `«...»` guillemet segments,
+/// while rejecting empty segments, whitespace, and control characters.
+pub fn is_valid_lean_decl_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut in_guillemet = false;
+    let mut seg_len = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_control() {
+            return false;
+        }
+        if in_guillemet {
+            if ch == '»' {
+                in_guillemet = false;
+            }
+            seg_len += 1;
+            continue;
+        }
+        if ch == '«' {
+            in_guillemet = true;
+            seg_len += 1;
+            continue;
+        }
+        if ch == '.' {
+            if seg_len == 0 {
+                return false;
+            }
+            seg_len = 0;
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"') {
+            return false;
+        }
+        seg_len += 1;
+    }
+    !in_guillemet && seg_len > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

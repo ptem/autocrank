@@ -793,6 +793,177 @@ impl WorkspaceManuscriptCitations {
     }
 }
 
+struct CitationIndex<'a> {
+    known_keys: BTreeSet<String>,
+    lib_key_map: BTreeMap<String, Vec<String>>,
+    thread_src_map: BTreeMap<String, Vec<String>>,
+    thread_cited_excerpts: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+fn build_citation_index<'a>(
+    bibitems: BTreeSet<String>,
+    bib_paths: &[String],
+    rel_path: &str,
+    is_typst: bool,
+    ws: Option<&'a Workspace>,
+    td: Option<&'a ThreadData>,
+) -> CitationIndex<'a> {
+    let mut known_keys = bibitems;
+    let mut lib_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut thread_src_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if let Some(ws) = ws {
+        for (sid, src) in &ws.library.index.sources {
+            let low = sid.to_ascii_lowercase();
+            known_keys.insert(low.clone());
+            lib_key_map.entry(low).or_default().push(sid.clone());
+            if let Some(ref bib) = src.bibtex {
+                for bk in extract_bibtex_cite_keys(bib) {
+                    let bk_low = bk.to_ascii_lowercase();
+                    known_keys.insert(bk_low.clone());
+                    let entry = lib_key_map.entry(bk_low).or_default();
+                    if !entry.contains(sid) {
+                        entry.push(sid.clone());
+                    }
+                }
+            }
+        }
+        known_keys.extend(collect_local_bib_keys(
+            ws, td, rel_path, bib_paths, is_typst,
+        ));
+    }
+
+    let mut thread_cited_excerpts: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    let thread_iter: Vec<&'a ThreadData> = if let Some(td) = td {
+        vec![td]
+    } else if let Some(ws) = ws {
+        ws.threads.values().collect()
+    } else {
+        Vec::new()
+    };
+    for t in &thread_iter {
+        for sid in t.sources.sources.keys() {
+            let low = sid.to_ascii_lowercase();
+            known_keys.insert(low.clone());
+            let entry = thread_src_map.entry(low).or_default();
+            if !entry.contains(sid) {
+                entry.push(sid.clone());
+            }
+        }
+        for card in t.claims.values() {
+            for raw_src in &card.frontmatter.sources {
+                if let (sid, Some(ex)) = parse_source_ref(raw_src) {
+                    thread_cited_excerpts.entry(sid).or_default().insert(ex);
+                }
+            }
+            if let Some(ref ae) = card.frontmatter.audited_excerpt
+                && let (sid, Some(ex)) = parse_source_ref(ae)
+            {
+                thread_cited_excerpts.entry(sid).or_default().insert(ex);
+            }
+        }
+    }
+
+    CitationIndex {
+        known_keys,
+        lib_key_map,
+        thread_src_map,
+        thread_cited_excerpts,
+    }
+}
+
+fn audit_library_source_citation(
+    ws: &Workspace,
+    sid: &str,
+    lno: usize,
+    key: &str,
+    thread_cited_excerpts: &BTreeMap<&str, BTreeSet<&str>>,
+    reported: &mut BTreeSet<(&'static str, String)>,
+    report: &mut ManuscriptPrecheckReport,
+) {
+    let Some(src) = ws.library.index.sources.get(sid) else {
+        return;
+    };
+    if !src.scan_flags.is_empty() && reported.insert(("flagged", sid.to_string())) {
+        report.warnings.push(ManuscriptPrecheckFinding {
+            code: "flagged_source".into(),
+            message: format!(
+                "Line {lno}: cites `{key}` (`{sid}`) which has {} import scan flag(s): {}",
+                src.scan_flags.len(),
+                src.scan_flags.join("; ")
+            ),
+        });
+    }
+    let ex_map = ws.library.excerpts.get(sid);
+    let ex_total = ex_map.map_or(0, |m| m.len());
+    let mut verified_ex = 0usize;
+    let mut has_suspect = false;
+    let mut has_erratum = false;
+    let mut has_integrity_issue = false;
+    let mut has_thread_draft_ex = false;
+    let td_ex_set = thread_cited_excerpts.get(sid);
+    if let Some(ex_map) = ex_map {
+        for (ex_slug, ex_doc) in ex_map {
+            has_suspect |= ex_doc.frontmatter.suspect;
+            has_erratum |= ex_doc.frontmatter.has_erratum();
+            match ws.library.effective_excerpt_status(sid, ex_slug) {
+                EffectiveExcerptStatus::Verified => verified_ex += 1,
+                EffectiveExcerptStatus::ModifiedAfterVerify
+                | EffectiveExcerptStatus::UnreadableReceipt
+                | EffectiveExcerptStatus::MissingReceipt => {
+                    has_integrity_issue = true;
+                }
+                EffectiveExcerptStatus::Draft | EffectiveExcerptStatus::OcrUnverified => {
+                    has_thread_draft_ex |=
+                        td_ex_set.is_some_and(|set| set.contains(ex_slug.as_str()));
+                }
+                EffectiveExcerptStatus::Missing => {}
+            }
+        }
+    }
+    for (flag, code, desc) in [
+        (has_suspect, "suspect_source_citation", "a suspect-flagged"),
+        (
+            has_erratum,
+            "erratum_source_citation",
+            "a confirmed erratum",
+        ),
+    ] {
+        if flag && reported.insert((code, sid.to_string())) {
+            report.warnings.push(ManuscriptPrecheckFinding {
+                code: code.into(),
+                message: format!(
+                    "Line {lno}: cites `{key}` (`{sid}`) which has {desc} excerpt in Library."
+                ),
+            });
+        }
+    }
+    let unverified_reason = if src.provenance.is_caveat_source() {
+        Some(format!("provenance `{}`", src.provenance.label()))
+    } else if has_integrity_issue {
+        Some("unverified or modified excerpt receipt".to_string())
+    } else if src.provenance.is_tainted() && verified_ex == 0 {
+        Some(format!(
+            "provenance `{}` with 0 verified excerpts",
+            src.provenance.label()
+        ))
+    } else if ex_total > 0 && verified_ex == 0 {
+        Some(format!("0/{ex_total} library excerpts verified"))
+    } else if has_thread_draft_ex {
+        Some("cites a draft/ocr_unverified excerpt in this thread".to_string())
+    } else {
+        None
+    };
+    if let Some(reason) = unverified_reason
+        && reported.insert(("unverified", format!("lib:{sid}")))
+    {
+        report.warnings.push(ManuscriptPrecheckFinding {
+            code: "unverified_source".into(),
+            message: format!("Line {lno}: cites `{key}` (`{sid}`): {reason}."),
+        });
+    }
+}
+
 pub(super) fn check_citations_and_sources(
     raw: &str,
     body: &str,
@@ -814,68 +985,12 @@ pub(super) fn check_citations_and_sources(
         return;
     }
 
-    let mut known_keys: BTreeSet<String> = bibitems;
-    let mut lib_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut thread_src_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-    if let Some(ws) = ws {
-        for (sid, src) in &ws.library.index.sources {
-            let low = sid.to_ascii_lowercase();
-            known_keys.insert(low.clone());
-            lib_key_map.entry(low).or_default().push(sid.clone());
-            if let Some(ref bib) = src.bibtex {
-                for bk in extract_bibtex_cite_keys(bib) {
-                    let bk_low = bk.to_ascii_lowercase();
-                    known_keys.insert(bk_low.clone());
-                    let entry = lib_key_map.entry(bk_low).or_default();
-                    if !entry.contains(sid) {
-                        entry.push(sid.clone());
-                    }
-                }
-            }
-        }
-        known_keys.extend(collect_local_bib_keys(
-            ws, td, rel_path, &bib_paths, is_typst,
-        ));
-    }
-    let mut thread_cited_excerpts: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let thread_iter: Vec<&ThreadData> = if let Some(td) = td {
-        vec![td]
-    } else if let Some(ws) = ws {
-        ws.threads.values().collect()
-    } else {
-        Vec::new()
-    };
-    for t in &thread_iter {
-        for sid in t.sources.sources.keys() {
-            let low = sid.to_ascii_lowercase();
-            known_keys.insert(low.clone());
-            let entry = thread_src_map.entry(low).or_default();
-            if !entry.contains(sid) {
-                entry.push(sid.clone());
-            }
-        }
-        for card in t.claims.values() {
-            for raw_src in &card.frontmatter.sources {
-                let (sid, ex_opt) = parse_source_ref(raw_src);
-                if let Some(ex) = ex_opt {
-                    thread_cited_excerpts.entry(sid).or_default().insert(ex);
-                }
-            }
-            if let Some(ref ae) = card.frontmatter.audited_excerpt {
-                let (sid, ex_opt) = parse_source_ref(ae);
-                if let Some(ex) = ex_opt {
-                    thread_cited_excerpts.entry(sid).or_default().insert(ex);
-                }
-            }
-        }
-    }
-
+    let idx = build_citation_index(bibitems, &bib_paths, rel_path, is_typst, ws, td);
     let mut reported: BTreeSet<(&'static str, String)> = BTreeSet::new();
 
     for (lno, key) in cites {
         let low = key.to_ascii_lowercase();
-        if (ws.is_some() || td.is_some()) && !known_keys.contains(&low) {
+        if (ws.is_some() || td.is_some()) && !idx.known_keys.contains(&low) {
             if reported.insert(("unknown", low)) {
                 report.warnings.push(ManuscriptPrecheckFinding {
                     code: "unknown_citation".into(),
@@ -887,94 +1002,22 @@ pub(super) fn check_citations_and_sources(
             continue;
         }
         if let Some(ws) = ws
-            && let Some(sids) = lib_key_map.get(&low)
+            && let Some(sids) = idx.lib_key_map.get(&low)
         {
             for sid in sids {
-                let Some(src) = ws.library.index.sources.get(sid) else {
-                    continue;
-                };
-                if !src.scan_flags.is_empty() && reported.insert(("flagged", sid.clone())) {
-                    report.warnings.push(ManuscriptPrecheckFinding {
-                        code: "flagged_source".into(),
-                        message: format!(
-                            "Line {lno}: cites `{key}` (`{sid}`) which has {} import scan flag(s): {}",
-                            src.scan_flags.len(),
-                            src.scan_flags.join("; ")
-                        ),
-                    });
-                }
-                let ex_map = ws.library.excerpts.get(sid);
-                let ex_total = ex_map.map_or(0, |m| m.len());
-                let mut verified_ex = 0usize;
-                let mut has_suspect = false;
-                let mut has_erratum = false;
-                let mut has_integrity_issue = false;
-                let mut has_thread_draft_ex = false;
-                let td_ex_set = thread_cited_excerpts.get(sid.as_str());
-                if let Some(ex_map) = ex_map {
-                    for (ex_slug, ex_doc) in ex_map {
-                        has_suspect |= ex_doc.frontmatter.suspect;
-                        has_erratum |= ex_doc.frontmatter.has_erratum();
-                        let st = ws.library.effective_excerpt_status(sid, ex_slug);
-                        match st {
-                            EffectiveExcerptStatus::Verified => verified_ex += 1,
-                            EffectiveExcerptStatus::ModifiedAfterVerify
-                            | EffectiveExcerptStatus::UnreadableReceipt
-                            | EffectiveExcerptStatus::MissingReceipt => {
-                                has_integrity_issue = true;
-                            }
-                            EffectiveExcerptStatus::Draft
-                            | EffectiveExcerptStatus::OcrUnverified => {
-                                has_thread_draft_ex |=
-                                    td_ex_set.is_some_and(|set| set.contains(ex_slug.as_str()));
-                            }
-                            EffectiveExcerptStatus::Missing => {}
-                        }
-                    }
-                }
-                for (flag, code, desc) in [
-                    (has_suspect, "suspect_source_citation", "a suspect-flagged"),
-                    (
-                        has_erratum,
-                        "erratum_source_citation",
-                        "a confirmed erratum",
-                    ),
-                ] {
-                    if flag && reported.insert((code, sid.clone())) {
-                        report.warnings.push(ManuscriptPrecheckFinding {
-                            code: code.into(),
-                            message: format!("Line {lno}: cites `{key}` (`{sid}`) which has {desc} excerpt in Library."),
-                        });
-                    }
-                }
-                let unverified_reason = if src.provenance.is_caveat_source() {
-                    Some(format!("provenance `{}`", src.provenance.label()))
-                } else if has_integrity_issue {
-                    Some("unverified or modified excerpt receipt".to_string())
-                } else if src.provenance.is_tainted() && verified_ex == 0 {
-                    Some(format!(
-                        "provenance `{}` with 0 verified excerpts",
-                        src.provenance.label()
-                    ))
-                } else if ex_total > 0 && verified_ex == 0 {
-                    Some(format!("0/{ex_total} library excerpts verified"))
-                } else if has_thread_draft_ex {
-                    Some("cites a draft/ocr_unverified excerpt in this thread".to_string())
-                } else {
-                    None
-                };
-                if let Some(reason) = unverified_reason
-                    && reported.insert(("unverified", format!("lib:{sid}")))
-                {
-                    report.warnings.push(ManuscriptPrecheckFinding {
-                        code: "unverified_source".into(),
-                        message: format!("Line {lno}: cites `{key}` (`{sid}`): {reason}."),
-                    });
-                }
+                audit_library_source_citation(
+                    ws,
+                    sid,
+                    lno,
+                    &key,
+                    &idx.thread_cited_excerpts,
+                    &mut reported,
+                    report,
+                );
             }
         }
         if let Some(td) = td
-            && let Some(tids) = thread_src_map.get(&low)
+            && let Some(tids) = idx.thread_src_map.get(&low)
         {
             for tid in tids {
                 if let Some(entry) = td.sources.sources.get(tid)

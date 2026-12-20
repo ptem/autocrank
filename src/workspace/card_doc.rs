@@ -1,31 +1,12 @@
 use super::{ThreadData, atomic_write_bytes, read_evidence_strict};
+use crate::fsutil::{
+    FenceState, is_h2_heading, is_valid_slug, match_h2_keyword, serialize_toml_frontmatter,
+    split_toml_frontmatter_raw,
+};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs;
 use std::path::Path;
-
-/// Normalize BOM/CRLF and split a `+++` or `---` TOML frontmatter header from its Markdown body.
-pub(crate) fn split_toml_frontmatter_raw(raw: &str, kind_label: &str) -> Result<(String, String)> {
-    let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let norm = stripped_bom.replace("\r\n", "\n");
-    if norm.is_empty() {
-        bail!("empty {kind_label} file (missing TOML frontmatter)");
-    }
-    let Some((fm_str, body_str, _)) = crate::model::strip_frontmatter_block(&norm)
-        .map_err(|delim| anyhow!("unterminated frontmatter block (missing closing `{delim}`)"))?
-    else {
-        bail!("missing TOML frontmatter in {kind_label} (expected opening `+++` or `---`)");
-    };
-    Ok((fm_str.to_string(), body_str.to_string()))
-}
-
-/// Serialize a TOML frontmatter struct and Markdown body in canonical `+++` format.
-pub(crate) fn serialize_toml_frontmatter<T: serde::Serialize>(
-    fm: &T,
-    body: &str,
-) -> Result<String> {
-    Ok(format!("+++\n{}+++\n{body}", toml::to_string_pretty(fm)?))
-}
 
 /// Split TOML frontmatter delimited by `+++` (canonical) or `---` from markdown body.
 pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
@@ -42,93 +23,6 @@ pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
         }
     })?;
     Ok((fm, body))
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct FenceState {
-    active: Option<(u8, usize)>,
-}
-
-impl FenceState {
-    /// Feed one line and return `true` if this line is inside (or opens/closes) a CommonMark
-    /// fenced code block (` ``` ` or `~~~`, >= 3 fence chars, up to 3 leading spaces).
-    pub(crate) fn step(&mut self, line: &str) -> bool {
-        let bytes = line.as_bytes();
-        let mut indent = 0usize;
-        while indent < bytes.len() && bytes[indent] == b' ' {
-            indent += 1;
-        }
-        if indent <= 3 && indent < bytes.len() {
-            let ch = bytes[indent];
-            if ch == b'`' || ch == b'~' {
-                let run = bytes[indent..].iter().take_while(|&&b| b == ch).count();
-                if run >= 3 {
-                    let after = &line[indent + run..];
-                    match self.active {
-                        None => {
-                            if ch == b'~' || !after.contains('`') {
-                                self.active = Some((ch, run));
-                                return true;
-                            }
-                        }
-                        Some((fch, flen))
-                            if fch == ch && run >= flen && after.trim().is_empty() =>
-                        {
-                            self.active = None;
-                            return true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        self.active.is_some()
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.active.is_some()
-    }
-}
-
-/// Return true if `line` is a CommonMark top-level `## ` heading (at most 3 leading spaces).
-pub(crate) fn is_h2_heading(line: &str) -> bool {
-    let lead_ws = line.len() - line.trim_start().len();
-    lead_ws <= 3 && line[lead_ws..].starts_with("## ")
-}
-
-/// Match a top-level `## <keyword>...` Markdown heading with an ASCII word boundary after the
-/// keyword (allowing EOL, whitespace, `:`, `(`, `-`, etc., while rejecting `## Statements`).
-/// Returns `(prefix_before_keyword, matched_keyword, suffix_after_keyword)`.
-pub(crate) fn match_h2_keyword<'a>(
-    line: &'a str,
-    keywords: &[&str],
-) -> Option<(&'a str, &'a str, &'a str)> {
-    let lead_ws = line.len() - line.trim_start().len();
-    if lead_ws > 3 {
-        return None;
-    }
-    let rest = &line[lead_ws..];
-    let after_hashes = rest.strip_prefix("## ")?;
-    let ws_after = after_hashes.len() - after_hashes.trim_start().len();
-    let title = &after_hashes[ws_after..];
-    let prefix_len = lead_ws + 3 + ws_after;
-    for &kw in keywords {
-        if title.len() >= kw.len()
-            && title.is_char_boundary(kw.len())
-            && title[..kw.len()].eq_ignore_ascii_case(kw)
-        {
-            let suffix = &title[kw.len()..];
-            let boundary_ok = suffix.is_empty()
-                || suffix
-                    .chars()
-                    .next()
-                    .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
-            if boundary_ok {
-                return Some((&line[..prefix_len], &title[..kw.len()], suffix));
-            }
-        }
-    }
-    None
 }
 
 fn primary_heading_keyword(kind: CardKind) -> &'static str {
@@ -271,66 +165,6 @@ pub fn parse_claim_file(raw: &str) -> Result<ClaimDoc> {
     })
 }
 
-pub fn is_valid_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-        && !s.starts_with('-')
-}
-
-/// Derive a clean URL/file-safe slug from a human title (max 48 chars, hyphen-separated).
-pub fn slugify(title: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = true;
-    for ch in title.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_end_matches('-');
-    if trimmed.is_empty() {
-        return "untitled".to_string();
-    }
-    if trimmed.len() <= 48 {
-        return trimmed.to_string();
-    }
-    let cut = &trimmed[..48];
-    match cut.rfind('-') {
-        Some(idx) if idx >= 12 => cut[..idx].to_string(),
-        _ => cut.trim_end_matches('-').to_string(),
-    }
-}
-
-/// Pick a unique slug inside `dir` (checking `<slug><suffix>`), appending `-2`, `-3`, ... on collision
-/// while guaranteeing the resulting slug stays within `is_valid_slug`'s 64-character limit.
-pub fn unique_slug_in(dir: &Path, base: &str, suffix: &str) -> String {
-    let clean = if is_valid_slug(base) {
-        base.to_string()
-    } else {
-        slugify(base)
-    };
-    if !dir.join(format!("{clean}{suffix}")).exists() {
-        return clean;
-    }
-    let capped = if clean.len() > 58 {
-        let cut = clean[..58].trim_end_matches('-');
-        if cut.is_empty() { "card" } else { cut }
-    } else {
-        clean.as_str()
-    };
-    for n in 2..1000 {
-        let cand = format!("{capped}-{n}");
-        if !dir.join(format!("{cand}{suffix}")).exists() {
-            return cand;
-        }
-    }
-    format!("{capped}-new")
-}
 /// True when `proof_section` is empty or contains only the untouched starter template placeholder
 /// written by `create_card(..., CardKind::Claim)`.
 pub fn is_starter_proof_placeholder(proof_section: &str) -> bool {
@@ -359,15 +193,7 @@ pub fn has_substantive_proof(doc: &ClaimDoc) -> bool {
 
 /// Reject ASCII control bytes other than `\n`, `\r`, and `\t` (catches shell-expanded LaTeX
 /// escapes like `\beta` -> `0x08` or `\tau` -> `0x09` if unescaped elsewhere).
-pub fn validate_no_control_bytes(s: &str, field: &str) -> std::result::Result<(), String> {
-    if let Some(ctrl) = s
-        .bytes()
-        .find(|&c| c < 0x20 && !matches!(c, b'\n' | b'\r' | b'\t'))
-    {
-        return Err(format!("{field} contains ASCII control byte 0x{ctrl:02x}"));
-    }
-    Ok(())
-}
+pub use crate::fsutil::validate_no_control_bytes;
 
 /// Normalize a single card reference (`slug` or `other-thread/slug`) for `deps` or `targets`,
 /// rejecting self-references and invalid slugs.
@@ -378,7 +204,7 @@ pub(super) fn normalize_card_ref_for_field(
     raw: &str,
 ) -> std::result::Result<String, String> {
     let val = raw.trim();
-    let (dep_t, dep_c) = crate::merkle::parse_card_ref(thread, val);
+    let (dep_t, dep_c) = crate::identifiers::parse_card_ref(thread, val);
     if dep_t == thread && dep_c == claim {
         return Err(format!("card cannot reference itself in `{field}`"));
     }

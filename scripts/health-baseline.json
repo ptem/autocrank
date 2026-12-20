@@ -4,9 +4,7 @@
     "assets_js": null,
     "scripts": 550
   },
-  "grandfathered_files": {
-    "src/sync.rs": 3041
-  },
+  "grandfathered_files": {},
   "counts": {
     "allow_attrs": 0,
     "duplicate_html_escaper": 0,
@@ -15,18 +13,22 @@
     "js_window_globals": 0,
     "serde_unwrap_default": 3,
     "strict_loader_unwrap_default": 0,
-    "swallowed_run_git": 5,
+    "swallowed_run_git": 0,
     "too_many_lines_expect": 0
   },
   "module_graph": {
-    "top_max_scc_size": 14,
-    "top_scc_count": 2,
+    "top_max_scc_size": 0,
+    "top_scc_count": 0,
     "web_scc_count": 0,
     "web_views_to_state_or_handlers": 0,
     "pure_leaves": [
+      "dag",
+      "diff",
+      "fsutil",
       "git",
       "identifiers",
-      "subprocess"
+      "subprocess",
+      "tex_scan"
     ]
   },
   "function_ceilings": {
@@ -44,37 +46,30 @@
     "src/drivers/cli.rs::StreamSummarizer::summarize_agy_event": 113,
     "src/drivers/cli.rs::prepare_cli_invocation": 134,
     "src/frontier.rs::compute_next_frontier_for": 111,
-    "src/frontier/cones.rs::compute_open_upstream_previews": 97,
     "src/harness.rs::collect_stale_post_warnings": 98,
     "src/katex_lint.rs::MathLintState<'a>::handle_control_seq": 96,
     "src/lean.rs::collect_card_lean_advisories_cached": 113,
     "src/lean.rs::parse_lakefile_src_dirs_from_texts": 82,
     "src/lean.rs::strip_lean_comments": 134,
-    "src/library/mod.rs::load_library": 125,
-    "src/manuscript/citations.rs::check_citations_and_sources": 118,
     "src/manuscript/fences.rs::parse_fenced_manuscript": 87,
-    "src/manuscript/slot_audit.rs::compute_slot_fingerprints_inner": 134,
-    "src/proof_file.rs::mask_typst_comments": 103,
+    "src/refactor/refactor_rewrite.rs::rewrite_manuscript_card_refs": 90,
     "src/referee/prompt.rs::render_check_modified_section": 103,
-    "src/sync.rs::collect_resume_conflicts": 104,
     "src/web/handlers/manuscript/slots.rs::edit_slot_handler": 109,
     "src/web/views/graph/drawer.rs::render_card_preview_drawer": 96,
     "src/web/views/manuscript/gates.rs::render_gates_drawer_inner": 83,
     "src/web/views/manuscript/loom.rs::render_loom_document": 96,
     "src/web/views/manuscript/prose_render.rs::tex_prose_to_markdown_inner": 103,
     "src/workspace/card_doc.rs::rewrite_body_for_kind_change": 105,
-    "src/workspace/context.rs::render_card_links_and_doubts_context": 106,
-    "src/workspace/refactor_rewrite.rs::rewrite_manuscript_card_refs": 90,
-    "src/workspace/threads.rs::compute_thread_graph": 105
+    "src/workspace_ops/context.rs::render_card_links_and_doubts_context": 106,
+    "src/workspace_ops/threads.rs::compute_thread_graph": 105
   },
   "grandfathered_nesting": {
     "src/audit.rs::collect_source_blast_radii": 7,
     "src/drivers/cli.rs::StreamSummarizer::summarize_claude_event": 8,
-    "src/library/tex.rs::strip_tex_labels": 7,
+    "src/refactor/refactor_rewrite.rs::rewrite_manuscript_card_refs": 7,
+    "src/refactor/refactor_rewrite.rs::rewrite_unhashed_wikilinks": 7,
     "src/settings/env.rs::extract_flake_tools": 7,
-    "src/web/views/ledger_sym.rs::split_top_level_math_separators": 8,
-    "src/workspace/refactor_rewrite.rs::rewrite_manuscript_card_refs": 7,
-    "src/workspace/refactor_rewrite.rs::rewrite_unhashed_wikilinks": 7
+    "src/web/views/ledger_sym.rs::split_top_level_math_separators": 8
   },
   "css_health": {
     "loc": 12714,

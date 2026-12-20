@@ -247,9 +247,17 @@ pub(crate) async fn run_doctor_command(cli_root: Option<PathBuf>, probe: bool) -
         }
         println!("\nLive driver probes (zero generation tokens):");
         let drivers = load_drivers_optional_ws(resolved_root.as_deref())?;
-        let catalog =
-            probe_driver_catalog_optional_ws(resolved_root.as_deref(), &drivers, &BTreeMap::new())
-                .await;
+        let ledger_entries = resolved_root
+            .as_deref()
+            .map(|r| crate::ledger::load_run_ledger(r, None))
+            .unwrap_or_default();
+        let catalog = probe_driver_catalog_optional_ws(
+            resolved_root.as_deref(),
+            &drivers,
+            &BTreeMap::new(),
+            &ledger_entries,
+        )
+        .await;
         let mut skipped: Vec<String> = Vec::new();
         for entry in &catalog {
             if !entry.runnable {

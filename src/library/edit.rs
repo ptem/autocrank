@@ -2,10 +2,10 @@ use super::{
     SaveExcerptError, SaveExcerptOutcome, extract_tex_env_by_selector, load_library,
     save_excerpt_raw, split_excerpt_body, split_excerpt_frontmatter,
 };
-use crate::model::{ExcerptStatus, SourceProvenance};
-use crate::workspace::{
-    is_valid_slug, safe_join, serialize_toml_frontmatter, validate_no_control_bytes,
+use crate::fsutil::{
+    is_valid_slug, safe_join, serialize_toml_frontmatter, sha256_bytes, validate_no_control_bytes,
 };
+use crate::model::{ExcerptStatus, SourceProvenance};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -92,7 +92,7 @@ pub fn edit_excerpt_structured(
         )));
     }
     let existing_bytes = fs::read(&path).map_err(|e| SaveExcerptError::Internal(e.into()))?;
-    let cur_sha = crate::merkle::sha256_bytes(&existing_bytes);
+    let cur_sha = sha256_bytes(&existing_bytes);
     if cur_sha != expected_sha256 {
         return Err(SaveExcerptError::Conflict(
             "Excerpt changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering."
@@ -254,7 +254,7 @@ pub fn accept_tex_match_for_excerpt(
         )));
     }
     let existing_bytes = fs::read(&path).map_err(|e| SaveExcerptError::Internal(e.into()))?;
-    let cur_sha = crate::merkle::sha256_bytes(&existing_bytes);
+    let cur_sha = sha256_bytes(&existing_bytes);
     if cur_sha != expected_sha256 {
         return Err(SaveExcerptError::Conflict(
             "Excerpt changed on disk since you opened it. Reload before accepting TeX.".into(),
@@ -299,73 +299,23 @@ pub fn compute_tex_diff_lines(excerpt_verbatim: &str, tex_block: &str) -> Vec<Te
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let m = a.len();
-    let n = b.len();
-    if m.saturating_mul(n) > 40_000 {
-        let mut out = Vec::with_capacity(m + n);
-        for l in a {
-            out.push(TexDiffLine {
-                kind: "del",
-                text: l.to_string(),
-            });
-        }
-        for l in b {
-            out.push(TexDiffLine {
-                kind: "add",
-                text: l.to_string(),
-            });
-        }
-        return out;
-    }
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < m && j < n {
-        if a[i] == b[j] {
-            out.push(TexDiffLine {
+    crate::diff::lcs_line_diff(&a, &b, 40_000)
+        .into_iter()
+        .map(|op| match op {
+            crate::diff::DiffOp::Eq(line, _, _) => TexDiffLine {
                 kind: "eq",
-                text: a[i].to_string(),
-            });
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            out.push(TexDiffLine {
+                text: line.to_string(),
+            },
+            crate::diff::DiffOp::Del(line, _) => TexDiffLine {
                 kind: "del",
-                text: a[i].to_string(),
-            });
-            i += 1;
-        } else {
-            out.push(TexDiffLine {
+                text: line.to_string(),
+            },
+            crate::diff::DiffOp::Add(line, _) => TexDiffLine {
                 kind: "add",
-                text: b[j].to_string(),
-            });
-            j += 1;
-        }
-    }
-    while i < m {
-        out.push(TexDiffLine {
-            kind: "del",
-            text: a[i].to_string(),
-        });
-        i += 1;
-    }
-    while j < n {
-        out.push(TexDiffLine {
-            kind: "add",
-            text: b[j].to_string(),
-        });
-        j += 1;
-    }
-    out
+                text: line.to_string(),
+            },
+        })
+        .collect()
 }
 
 /// Strip leading optional `[Title]` and `\label{...}` from an extracted trusted theorem body

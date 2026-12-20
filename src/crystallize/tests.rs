@@ -1,0 +1,382 @@
+use super::trails::set_trail_status_in_raw;
+use super::validate::contains_forbidden_hashed_token;
+use super::*;
+use crate::model::VerificationMode;
+use crate::workspace::{create_card, init_workspace, lock_card_statement};
+use tempfile::tempdir;
+
+#[test]
+fn parse_and_update_headerless_vim_trail() {
+    let raw = "# Cheeger constant\n\n- [?] Check sqrt(2) factor.\n";
+    let meta = parse_trail_meta("explore-cheeger.md", raw);
+    assert!(!meta.has_frontmatter);
+    assert_eq!(meta.title, "Cheeger constant");
+    assert_eq!(meta.status, TrailStatus::Active);
+
+    let updated = set_trail_status_in_raw("explore-cheeger.md", raw, TrailStatus::Pruned).unwrap();
+    let meta2 = parse_trail_meta("explore-cheeger.md", &updated);
+    assert!(meta2.has_frontmatter);
+    assert_eq!(meta2.status, TrailStatus::Pruned);
+    assert!(updated.contains("# Cheeger constant"));
+}
+
+#[test]
+fn single_card_routing_sends_dead_and_notes_strictly_to_notes() {
+    let snip =
+        "Using DEAD:dead-odd-cycle-raw and notes/scripts/sweep.py we get $\\lambda < -0.95$.";
+    let routed = route_snippet_for_single_card(snip);
+    assert!(!routed.statement.contains("DEAD:"));
+    assert!(!routed.statement.contains("notes/"));
+    assert_eq!(routed.routed_tokens.len(), 2);
+    assert!(
+        routed
+            .notes_lines
+            .iter()
+            .any(|l| l.contains("DEAD:dead-odd-cycle-raw"))
+    );
+    assert!(
+        routed
+            .notes_lines
+            .iter()
+            .any(|l| l.contains("notes/scripts/sweep.py"))
+    );
+}
+
+#[test]
+fn crystallize_rejects_dead_in_deps_notes_import_and_proof_file_split_brain() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(
+        dir.path(),
+        "t1",
+        "dead-one",
+        "Dead route",
+        CardKind::DeadEnd,
+    )
+    .unwrap();
+    create_card(
+        dir.path(),
+        "t1",
+        "claim-pf",
+        "Claim with proof file",
+        CardKind::Claim,
+    )
+    .unwrap();
+
+    // Give `claim-pf` an external proof_file.
+    let pf_card = dir.path().join("threads/t1/cards/claim-pf.md");
+    let pf_raw = fs::read_to_string(&pf_card).unwrap();
+    let updated_pf = pf_raw.replacen("+++\n", "+++\nproof_file = \"notes/p.tex\"\n", 1);
+    fs::write(&pf_card, updated_pf).unwrap();
+
+    // Create trail and bad script importing from `notes/`.
+    let notes_dir = dir.path().join("threads/t1/notes");
+    fs::create_dir_all(notes_dir.join("scripts")).unwrap();
+    fs::write(notes_dir.join("explore-parity.md"), "# Parity\n\nBody.\n").unwrap();
+    fs::write(
+        notes_dir.join("scripts/bad.py"),
+        "from notes.scripts import helper\nassert True\n",
+    )
+    .unwrap();
+
+    let ws = Workspace::load(dir.path()).unwrap();
+    let draft = CrystallizeDraft {
+        thread: "t1".into(),
+        trail_file: "explore-parity.md".into(),
+        triage_ref: None,
+        rows: vec![
+            CrystallizeRow::CreateNew {
+                slug: "lem-bad".into(),
+                title: "Bad lemma".into(),
+                kind: CardKind::Claim,
+                statement: "True statement.".into(),
+                proof: String::new(),
+                notes: String::new(),
+                deps: vec!["dead-one".into()],
+                targets: vec![],
+                sources: vec![],
+                conventions: vec![],
+                line_end: Some(3),
+            },
+            CrystallizeRow::UpdateProof {
+                slug: "claim-pf".into(),
+                proof: "Inline proof.".into(),
+            },
+            CrystallizeRow::AttachCheck {
+                target_slug: "claim-pf".into(),
+                source_script: "notes/scripts/bad.py".into(),
+                dest_name: "bad.py".into(),
+                check_id: "c-bad".into(),
+                kind: CheckKind::Sanity,
+                description: String::new(),
+            },
+        ],
+    };
+    let plan = stage_plan_from_draft(&ws, draft).unwrap();
+    let prev = preview_plan(&ws, &plan, CrystallizeOpts::default()).unwrap();
+    assert!(prev.has_blockers());
+    assert!(prev.rows[0].blockers.iter().any(|b| b.contains("DeadEnd")));
+    assert!(
+        prev.rows[1]
+            .blockers
+            .iter()
+            .any(|b| b.contains("proof_file"))
+    );
+    assert!(prev.rows[2].blockers.iter().any(|b| b.contains("notes/")));
+}
+
+#[test]
+fn crystallize_happy_path_and_locked_guard() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(dir.path(), "t1", "def-a", "Def A", CardKind::Definition).unwrap();
+    create_card(dir.path(), "t1", "claim-locked", "Locked", CardKind::Claim).unwrap();
+    let ws_lock = Workspace::load(dir.path()).unwrap();
+    lock_card_statement(&ws_lock, "t1", "claim-locked", false).unwrap();
+
+    let notes_dir = dir.path().join("threads/t1/notes");
+    fs::create_dir_all(notes_dir.join("scripts")).unwrap();
+    fs::write(notes_dir.join("explore-x.md"), "# Trail X\n\nLine 3.\n").unwrap();
+    fs::write(notes_dir.join("scripts/probe.py"), "assert 1 + 1 == 2\n").unwrap();
+
+    let ws = Workspace::load(dir.path()).unwrap();
+    // Verify statement-locked Definition-dep rewiring is blocked.
+    let lock_plan = stage_plan_from_draft(
+        &ws,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "explore-x.md".into(),
+            triage_ref: None,
+            rows: vec![CrystallizeRow::LinkExisting {
+                slug: "claim-locked".into(),
+                field: "deps".into(),
+                target: "def-a".into(),
+            }],
+        },
+    )
+    .unwrap();
+    let lock_prev = preview_plan(&ws, &lock_plan, CrystallizeOpts::default()).unwrap();
+    assert!(lock_prev.has_blockers());
+    assert!(
+        lock_prev.rows[0]
+            .blockers
+            .iter()
+            .any(|b| b.contains("statement-LOCKED")),
+        "expected statement-LOCKED blocker, got {:?}",
+        lock_prev.rows[0].blockers
+    );
+
+    // Unlocked fresh claim can be linked without starter-proof "notes/" collision.
+    create_card(dir.path(), "t1", "claim-fresh", "Fresh", CardKind::Claim).unwrap();
+    let ws_fresh = Workspace::load(dir.path()).unwrap();
+    let link_plan = stage_plan_from_draft(
+        &ws_fresh,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "explore-x.md".into(),
+            triage_ref: None,
+            rows: vec![CrystallizeRow::LinkExisting {
+                slug: "claim-fresh".into(),
+                field: "deps".into(),
+                target: "def-a".into(),
+            }],
+        },
+    )
+    .unwrap();
+    let link_prev = preview_plan(&ws_fresh, &link_plan, CrystallizeOpts::default()).unwrap();
+    assert!(
+        !link_prev.has_blockers(),
+        "fresh claim LinkExisting should not trip forbidden token: {:?}",
+        link_prev.rows[0].blockers
+    );
+
+    // Happy path: create claim + copy standalone script as sanity probe.
+    let plan = stage_plan_from_draft(
+        &ws,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "explore-x.md".into(),
+            triage_ref: None,
+            rows: vec![
+                CrystallizeRow::CreateNew {
+                    slug: "lem-good".into(),
+                    title: "Good lemma".into(),
+                    kind: CardKind::Claim,
+                    statement: "For all $n \\ge 1$, $n^2 \\ge n$.".into(),
+                    proof: "Direct.".into(),
+                    notes: String::new(),
+                    deps: vec!["def-a".into()],
+                    targets: vec![],
+                    sources: vec![],
+                    conventions: vec![],
+                    line_end: Some(3),
+                },
+                CrystallizeRow::AttachCheck {
+                    target_slug: "lem-good".into(),
+                    source_script: "notes/scripts/probe.py".into(),
+                    dest_name: "probe_good.py".into(),
+                    check_id: "sanity-probe".into(),
+                    kind: CheckKind::Sanity,
+                    description: String::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let receipt = apply_plan(&ws, &plan, CrystallizeOpts::default()).unwrap();
+    assert_eq!(receipt.created_cards, vec!["lem-good"]);
+    assert_eq!(receipt.attached_checks.len(), 1);
+    assert!(receipt.attached_checks[0].needs_adversarial_falsification);
+    assert!(dir.path().join("threads/t1/cards/lem-good.md").is_file());
+    assert!(dir.path().join("threads/t1/checks/probe_good.py").is_file());
+    // Original trail script preserved (copy, never move).
+    assert!(
+        dir.path()
+            .join("threads/t1/notes/scripts/probe.py")
+            .is_file()
+    );
+    let trail_after = fs::read_to_string(notes_dir.join("explore-x.md")).unwrap();
+    assert!(trail_after.contains("↳ On Board: [[lem-good]]"));
+}
+
+#[test]
+fn route_snippet_strips_markdown_note_links_and_blocks_indirect_audited_excerpt_cycle() {
+    let routed = route_snippet_for_single_card(
+        "Bound holds for all $n$. See [trail](notes/explore-foo.md) and threads/t1/notes/scratch.md and (DEAD:dead-bad).",
+    );
+    assert!(
+        !contains_forbidden_hashed_token(&routed.statement),
+        "statement still had forbidden token: {}",
+        routed.statement
+    );
+    assert!(routed.notes_lines.len() >= 2);
+
+    // Indirect audited_excerpt cycle via upstream helper with whitespace around `#`.
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "crys-cyc", "t1", VerificationMode::Informal).unwrap();
+    let (sid, _) = crate::library::add_reference_source(
+        dir.path(),
+        &crate::library::ManualSourceOpts {
+            id: Some("paper"),
+            kind: crate::model::SourceKind::Paper,
+            citation: "Ref Paper",
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    let (ex_slug, _) = crate::library::create_excerpt_with_body(
+        dir.path(),
+        &sid,
+        "Theorem 1",
+        Some("p. 1"),
+        Some(1),
+        crate::model::ExcerptStatus::Verified,
+        Some("Body."),
+    )
+    .unwrap();
+    create_card(dir.path(), "t1", "helper", "Helper", CardKind::Claim).unwrap();
+    fs::write(
+        dir.path().join("threads/t1/cards/auditor.md"),
+        format!(
+            "+++\ntitle = \"Auditor\"\nkind = \"claim\"\ndeps = [\"helper\"]\naudited_excerpt = \"{sid}#{ex_slug}\"\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nP.\n"
+        ),
+    )
+    .unwrap();
+    let ws = Workspace::load(dir.path()).unwrap();
+    let plan = stage_plan_from_draft(
+        &ws,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "scratch.md".into(),
+            triage_ref: None,
+            rows: vec![CrystallizeRow::LinkExisting {
+                slug: "helper".into(),
+                field: "sources".into(),
+                target: format!("{sid} # {ex_slug}"),
+            }],
+        },
+    )
+    .unwrap();
+    let prev = preview_plan(&ws, &plan, CrystallizeOpts::default()).unwrap();
+    assert!(
+        prev.has_blockers(),
+        "indirect audited_excerpt cycle via upstream helper with whitespace must be blocked"
+    );
+}
+
+#[test]
+fn update_trail_meta_preserves_unknown_keys_and_fails_closed() {
+    let raw = "+++\ntitle = \"Old\"\nstatus = \"active\"\ntags = [\"girth\", \"sl2\"]\ntriage_ref = \"notes/triage-x.md\"\n+++\n\nBody text.\n";
+    let updated = update_trail_meta_in_raw(
+        "explore-x.md",
+        raw,
+        TrailMetaPatch {
+            title: Some("New Title".into()),
+            status: Some(TrailStatus::Succeeded),
+            hunch: Some("Check p = 13".into()),
+        },
+    )
+    .unwrap();
+    assert!(updated.contains("title = \"New Title\""));
+    assert!(updated.contains("status = \"succeeded\""));
+    assert!(updated.contains("hunch = \"Check p = 13\""));
+    assert!(updated.contains("triage_ref = \"notes/triage-x.md\""));
+    assert!(updated.contains("girth"));
+    assert!(updated.ends_with("Body text.\n"));
+
+    // Whitespace hunch removes the key without losing unknown keys.
+    let cleared = update_trail_meta_in_raw(
+        "explore-x.md",
+        &updated,
+        TrailMetaPatch {
+            hunch: Some("   ".into()),
+            ..TrailMetaPatch::default()
+        },
+    )
+    .unwrap();
+    assert!(!cleared.contains("hunch ="));
+    assert!(cleared.contains("triage_ref = \"notes/triage-x.md\""));
+
+    // Fail closed on unterminated or invalid TOML.
+    assert!(
+        update_trail_meta_in_raw(
+            "explore-x.md",
+            "+++\ntitle = \"Broken\nBody\n",
+            TrailMetaPatch {
+                status: Some(TrailStatus::Pruned),
+                ..TrailMetaPatch::default()
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        update_trail_meta_in_raw(
+            "explore-x.md",
+            "+++\ntitle = [unclosed\n+++\nBody\n",
+            TrailMetaPatch {
+                status: Some(TrailStatus::Pruned),
+                ..TrailMetaPatch::default()
+            },
+        )
+        .is_err()
+    );
+    // Reject empty title patch.
+    assert!(
+        update_trail_meta_in_raw(
+            "explore-x.md",
+            raw,
+            TrailMetaPatch {
+                title: Some("  ".into()),
+                ..TrailMetaPatch::default()
+            },
+        )
+        .is_err()
+    );
+}

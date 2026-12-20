@@ -1,5 +1,5 @@
 use crate::library::{
-    CreateExcerptOpts, create_excerpt_with_meta, parse_locator_input, set_excerpt_status,
+    CreateExcerptOpts, create_excerpt_with_meta, parse_locator_input,
     set_excerpt_suspect_with_reason,
 };
 use crate::model::ExcerptStatus;
@@ -11,7 +11,9 @@ use crate::web::http::{
 use crate::web::state::AppState;
 use crate::web::types::percent_encode_query;
 use crate::web::views::{self, LibraryViewOpts};
-use crate::workspace::{find_active_audit_cards, is_valid_slug};
+use crate::workspace::is_valid_slug;
+use crate::workspace_ops::find_active_audit_cards;
+use crate::workspace_ops::set_excerpt_status_and_restamp;
 use axum::{
     Form,
     extract::{Path as AxPath, Query, State},
@@ -208,7 +210,7 @@ pub async fn library_excerpt_context_prompt_handler(
         return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
     }
     let ws = load_ws_api(&state)?;
-    let Some(prompt) = crate::workspace::build_excerpt_context_prompt(&ws, &source, &excerpt)
+    let Some(prompt) = crate::workspace_ops::build_excerpt_context_prompt(&ws, &source, &excerpt)
     else {
         return Err((StatusCode::NOT_FOUND, "Excerpt not found").into_response());
     };
@@ -418,11 +420,11 @@ pub async fn library_audit_excerpt_handler(
         return Redirect::to(&format!("/t/{ot}/graph?card={oc}&msg={msg}")).into_response();
     }
     let ex_ref = format!("{source}#{excerpt}");
-    match crate::workspace::create_card_from_excerpt(
+    match crate::workspace_ops::create_card_from_excerpt(
         &state.root,
         &target_thread,
         &ex_ref,
-        crate::workspace::FromExcerptOptions {
+        crate::workspace_ops::FromExcerptOptions {
             rewire: want_rewire,
             ..Default::default()
         },
@@ -617,7 +619,7 @@ pub async fn library_verify_excerpt_handler(
     let src_bg = source.clone();
     let ex_bg = excerpt.clone();
     let res = tokio::task::spawn_blocking(move || {
-        set_excerpt_status(&root_bg, &src_bg, &ex_bg, target_status)
+        set_excerpt_status_and_restamp(&root_bg, &src_bg, &ex_bg, target_status)
     })
     .await;
     let res = match res {

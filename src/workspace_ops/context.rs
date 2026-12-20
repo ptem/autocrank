@@ -1,6 +1,7 @@
-use super::{FenceState, ThreadData, Workspace, resolve_claim_ref, safe_join, split_body_sections};
+use crate::fsutil::{FenceState, safe_join};
 use crate::merkle::{ThreadEvaluation, WorkspaceEvaluation};
 use crate::model::*;
+use crate::workspace::{ThreadData, Workspace, resolve_claim_ref, split_body_sections};
 use anyhow::{Result, anyhow};
 use std::collections::BTreeSet;
 use std::fs;

@@ -1026,7 +1026,7 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
     let rt = tokio::runtime::Runtime::new().unwrap();
 
     // 0. Guardrails: reject `-flag`, current HEAD branch `main`, and worktree containment on `ws_root`
-    assert!(!crate::swarm::is_strictly_inside_autocrank_worktrees(
+    assert!(!crate::worktree::is_strictly_inside_autocrank_worktrees(
         root, root
     ));
     assert!(
@@ -2672,7 +2672,7 @@ fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() 
     // Clean repo: git_head_if_card_cone_clean returns Some(HEAD)
     let ws_clean = crate::workspace::Workspace::load(root).unwrap();
     assert!(
-        crate::workspace::git_head_if_card_cone_clean(&ws_clean, "t1", "sib-frag").is_some(),
+        crate::workspace_ops::git_head_if_card_cone_clean(&ws_clean, "t1", "sib-frag").is_some(),
         "clean repo must report clean cone git head"
     );
 
@@ -2684,7 +2684,7 @@ fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() 
     .unwrap();
     let ws_dirty = crate::workspace::Workspace::load(root).unwrap();
     assert!(
-        crate::workspace::git_head_if_card_cone_clean(&ws_dirty, "t1", "sib-frag").is_none(),
+        crate::workspace_ops::git_head_if_card_cone_clean(&ws_dirty, "t1", "sib-frag").is_none(),
         "dirty TeX \\input file must invalidate git_head_if_card_cone_clean"
     );
     let eval_dirty = crate::merkle::evaluate_workspace(&ws_dirty);

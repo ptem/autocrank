@@ -1541,11 +1541,11 @@ fn fidelity_prompt_isolates_secrets_normalizes_excerpt_h2_and_detects_convention
     )
     .unwrap();
 
-    let created = crate::workspace::create_card_from_excerpt(
+    let created = crate::workspace_ops::create_card_from_excerpt(
         root,
         "t1",
         "paper#thm1",
-        crate::workspace::FromExcerptOptions {
+        crate::workspace_ops::FromExcerptOptions {
             explicit_slug: Some("audit-thm1"),
             ..Default::default()
         },
@@ -1805,7 +1805,7 @@ fn check_failure_history_is_visible_to_dev_context_and_strictly_hidden_from_blin
         );
     }
 
-    let ctx_txt = crate::workspace::render_thread_context(&ws, "t1", Some("c1")).unwrap();
+    let ctx_txt = crate::workspace_ops::render_thread_context(&ws, "t1", Some("c1")).unwrap();
     assert!(
         ctx_txt.contains("#### Prior Check Failures (1)")
             && ctx_txt.contains("secret counterexample n=4")
@@ -1891,7 +1891,7 @@ fn multifile_lean_import_edit_stales_derive_card_and_surfaces_in_referee_check_m
             spec_hash: None,
         },
     );
-    let head_sha = crate::workspace::git_head_if_card_cone_clean(&ws0, "t1", "c1");
+    let head_sha = crate::workspace_ops::git_head_if_card_cone_clean(&ws0, "t1", "c1");
     assert!(head_sha.is_some());
     ev.record_referee_pass_with_context(
         RefereeRecord {
@@ -1978,11 +1978,11 @@ fn audited_excerpt_notes_surface_in_dev_context_but_stay_hidden_from_blind_refer
         "+++\ntitle = \"Theorem 1\"\nstatus = \"verified\"\nsuspect = true\n+++\n\nFor every $x > 0$, $x^2 > 0$.\n\n## Notes\n\nSECRET_EXCERPT_NOTE_DO_NOT_LEAK: check sign typo on page 4.\n",
     )
     .unwrap();
-    crate::workspace::create_card_from_excerpt(
+    crate::workspace_ops::create_card_from_excerpt(
         root,
         "t1",
         "paper#thm1",
-        crate::workspace::FromExcerptOptions {
+        crate::workspace_ops::FromExcerptOptions {
             explicit_slug: Some("audit-thm1"),
             ..Default::default()
         },

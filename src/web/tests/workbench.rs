@@ -1861,11 +1861,11 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
     )
     .unwrap();
     let ex_ref = format!("{sid}#{ex_slug}");
-    let created = crate::workspace::create_card_from_excerpt(
+    let created = crate::workspace_ops::create_card_from_excerpt(
         root,
         "t1",
         &ex_ref,
-        crate::workspace::FromExcerptOptions {
+        crate::workspace_ops::FromExcerptOptions {
             explicit_slug: Some("audit-thm-1"),
             ..Default::default()
         },
@@ -1954,11 +1954,11 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
     )
     .unwrap();
     let ex_ref = format!("{sid}#{ex_slug}");
-    crate::workspace::create_card_from_excerpt(
+    crate::workspace_ops::create_card_from_excerpt(
         root,
         "t1",
         &ex_ref,
-        crate::workspace::FromExcerptOptions {
+        crate::workspace_ops::FromExcerptOptions {
             explicit_slug: Some("c1"),
             ..Default::default()
         },

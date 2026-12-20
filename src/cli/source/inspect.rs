@@ -1,11 +1,12 @@
 use crate::library::{
-    EditExcerptOpts, EffectiveExcerptStatus, LibraryData, closest_tex_env_diff,
-    collect_source_ref_impact, edit_excerpt, format_source_bibtex, list_source_tex_envs,
-    load_library, merge_sources, remove_source_or_excerpt, source_has_local_blob,
+    EditExcerptOpts, EffectiveExcerptStatus, LibraryData, closest_tex_env_diff, edit_excerpt,
+    format_source_bibtex, list_source_tex_envs, load_library, source_has_local_blob,
     split_excerpt_body, transcript_page_coverage,
 };
 use crate::model::{LibrarySource, SourceKind};
-use crate::workspace::{Workspace, build_excerpt_context_prompt};
+use crate::workspace::Workspace;
+use crate::workspace_ops::build_excerpt_context_prompt;
+use crate::workspace_ops::{collect_source_ref_impact, merge_sources, remove_source_or_excerpt};
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use serde::Serialize;

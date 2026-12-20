@@ -485,7 +485,7 @@ async fn typst_notes_render_and_left_rail_percent_encodes_special_filenames() {
             .iter()
             .any(|n| n.slug == "paper.typ" && n.is_typ())
     );
-    let ctx = crate::workspace::render_thread_context(&ws, "t1", None).unwrap();
+    let ctx = crate::workspace_ops::render_thread_context(&ws, "t1", None).unwrap();
     assert!(!ctx.contains("#let x = 1"));
 
     let app = TestApp::local_edit(root);

@@ -966,8 +966,13 @@ pub(super) fn render_referee_panel(
     let summary_html = if let Some(ev) = ctx.td.evidence.get(ctx.card_id) {
         let default_drvs = crate::drivers::DriversFile::default();
         let drvs = ctx.drivers.unwrap_or(&default_drvs);
-        let cur_checks = crate::merkle::current_check_file_hashes(ctx.td, ctx.doc);
-        let sum = crate::audit::summarize_card_referee_audit(ev, ctx.st, &cur_checks, drvs);
+        let empty_hashes = std::collections::BTreeMap::new();
+        let cur_hashes = ctx
+            .st
+            .current_check_file_hashes
+            .as_ref()
+            .unwrap_or(&empty_hashes);
+        let sum = crate::audit::summarize_card_referee_audit(ev, ctx.st, cur_hashes, drvs);
         if sum.attempt_count > 0 {
             let prior = if sum.prior_non_pass_count > 0 {
                 format!(" ({} prior GAP/FAIL)", sum.prior_non_pass_count)

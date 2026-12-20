@@ -4,10 +4,12 @@ mod cli;
 pub use catalog::*;
 pub use cli::*;
 
+pub use crate::model::TokenUsage;
 use crate::model::*;
-use crate::referee::REFEREE_SYSTEM_PROMPT;
 use crate::subprocess::wait_for_cancel;
 use crate::workspace::find_executable;
+
+pub const REFEREE_SYSTEM_PROMPT: &str = "You are a blind, adversarial mathematical referee auditing a single self-contained claim packet. Do NOT attempt to invoke tools, read files, or inspect external context—everything you need is inlined in the user prompt with section line anchors ([S:N], [P:N], [PF:N], [DEP:N], [CONV:N], [EX:N], [CHK:N], [DIFF:N]). Report only concrete mathematical errors, logical gaps, unverified or mismatched excerpts, and deficient or circular check scripts, grounding every CRITICAL_ERRORS and GAPS item in an exact [SECTION:LINE] anchor and verbatim quoted snippet from the packet, and end with the exact fenced `autocrank-verdict` block.";
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -82,34 +84,6 @@ pub fn effective_system_prompt(opts: &InvokeOptions) -> Option<&str> {
         Some(REFEREE_SYSTEM_PROMPT)
     } else {
         None
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TokenUsage {
-    pub input_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub output_tokens: u64,
-}
-
-impl TokenUsage {
-    pub fn is_zero(&self) -> bool {
-        self.input_tokens == 0
-            && self.cache_write_tokens == 0
-            && self.cache_read_tokens == 0
-            && self.output_tokens == 0
-    }
-}
-
-impl std::ops::AddAssign<&TokenUsage> for TokenUsage {
-    fn add_assign(&mut self, rhs: &TokenUsage) {
-        self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
-        self.cache_write_tokens = self
-            .cache_write_tokens
-            .saturating_add(rhs.cache_write_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(rhs.cache_read_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
     }
 }
 

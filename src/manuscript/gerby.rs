@@ -738,7 +738,7 @@ pub fn export_workspace_to_gerby(
     let mut used_in_run: BTreeSet<String> = BTreeSet::new();
     let mut source_ids: BTreeSet<String> = BTreeSet::new();
 
-    let tg = crate::workspace::compute_thread_graph(ws);
+    let tg = crate::workspace_ops::compute_thread_graph(ws);
     let ordered_threads: Vec<String> = tg
         .topo_order
         .into_iter()

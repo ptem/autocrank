@@ -1,7 +1,7 @@
 use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
 use crate::model::{DerivedClaimState, EpistemicState, Lifecycle, TaintCategory};
 use crate::workspace::Workspace;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Workspace-wide, card-only transitive ancestor map derived directly from raw `doc.frontmatter.deps`
 /// across ALL cards regardless of `lifecycle` (matching `compute_hash` so an inactive intermediate
@@ -113,7 +113,6 @@ pub fn compute_open_upstream_previews(
     if n == 0 {
         return BTreeMap::new();
     }
-    let words = n.div_ceil(64);
     let mut is_open_seed = vec![false; n];
     let mut deps_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -145,58 +144,9 @@ pub fn compute_open_upstream_previews(
         }
     }
 
-    let mut q: VecDeque<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
-    let mut topo = Vec::with_capacity(n);
-    while let Some(u) = q.pop_front() {
-        topo.push(u);
-        for &v in &fwd[u] {
-            indeg[v] -= 1;
-            if indeg[v] == 0 {
-                q.push_back(v);
-            }
-        }
-    }
-
-    let mut bits = vec![0u64; n * words];
-    let or_parents = |v: usize, bits: &mut [u64]| -> bool {
-        let mut changed = false;
-        let v_off = v * words;
-        for &u in &deps_idx[v] {
-            if is_open_seed[u] {
-                let (uw, ub) = (u / 64, 1u64 << (u % 64));
-                if bits[v_off + uw] & ub == 0 {
-                    bits[v_off + uw] |= ub;
-                    changed = true;
-                }
-            }
-            let u_off = u * words;
-            for w in 0..words {
-                let next = bits[v_off + w] | bits[u_off + w];
-                if next != bits[v_off + w] {
-                    bits[v_off + w] = next;
-                    changed = true;
-                }
-            }
-        }
-        changed
-    };
-    if topo.len() == n {
-        for &v in &topo {
-            or_parents(v, &mut bits);
-        }
-    } else {
-        loop {
-            let mut changed = false;
-            for v in 0..n {
-                if or_parents(v, &mut bits) {
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
+    let topo = crate::dag::kahn_topo_order(n, &fwd, &indeg);
+    let (bits, words) =
+        crate::dag::compute_bitset_closure(n, &deps_idx, &topo, false, |u| is_open_seed[u]);
 
     let mut out = BTreeMap::new();
     for (i, k) in keys.iter().enumerate() {

@@ -9,96 +9,12 @@ use crate::workspace::{ThreadData, Workspace, safe_join};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
-/// Canonicalize whitespace so minor line-wrap edits don't churn hashes,
-/// while preserving every mathematical token and line-level structure.
-pub(crate) fn canonicalize_text(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub fn sha256_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-pub fn sha256_file(path: &Path) -> Option<String> {
-    fs::read(path).ok().map(|b| sha256_bytes(&b))
-}
-
-/// Canonical SHA-256 of a `claim` card's mathematical statement (`## Statement`),
-/// used by `autocrank lock-statement` to detect unauthorized statement drift.
-/// Internal helper: all callers must use `compute_card_statement_hash` so `CardKind`
-/// changes always break an active lock.
-fn compute_statement_hash(statement: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"autocrank-statement-v1\n");
-    hasher.update(canonicalize_text(statement).as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Kind-bound statement hash for `lock-statement`.
-/// Keeps `CardKind::Claim` byte-for-byte identical to `compute_statement_hash` for backward
-/// compatibility with existing locked claims while ensuring any `kind` flip (`claim ↔ definition`,
-/// `claim ↔ example`, `definition ↔ example`) breaks an active statement lock.
-pub fn compute_card_statement_hash(kind: CardKind, statement: &str) -> String {
-    if kind == CardKind::Claim {
-        return compute_statement_hash(statement);
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(b"autocrank-statement-v1\nKIND:");
-    hasher.update(kind.label().as_bytes());
-    hasher.update(b"\n");
-    hasher.update(canonicalize_text(statement).as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Parse a local (`card`) or cross-thread (`other-thread/card`) card reference.
-pub fn parse_card_ref<'a>(default_thread: &'a str, raw: &'a str) -> (&'a str, &'a str) {
-    let trimmed = raw.trim();
-    if let Some((t, c)) = trimmed.split_once('/')
-        && !t.is_empty()
-        && !c.is_empty()
-    {
-        return (t, c);
-    }
-    (default_thread, trimmed)
-}
-
-/// Canonical workspace-wide identifier for a card (`thread/card`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CardKey {
-    pub thread: String,
-    pub card: String,
-}
-
-impl CardKey {
-    pub fn new(thread: impl Into<String>, card: impl Into<String>) -> Self {
-        Self {
-            thread: thread.into(),
-            card: card.into(),
-        }
-    }
-
-    pub fn display_for(&self, current_thread: &str) -> String {
-        if self.thread == current_thread {
-            self.card.clone()
-        } else {
-            format!("{}/{}", self.thread, self.card)
-        }
-    }
-}
-
-impl std::fmt::Display for CardKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.thread, self.card)
-    }
-}
+pub(crate) use crate::fsutil::canonicalize_text;
+pub use crate::fsutil::{sha256_bytes, sha256_file};
+pub use crate::identifiers::{CardKey, parse_card_ref};
+pub use crate::model::compute_card_statement_hash;
 
 /// Snapshot of on-disk SHA-256 hashes (including transitive local Lean import closures for
 /// `formal_proof` checks) for every check script declared on a card.
@@ -1829,6 +1745,7 @@ mod tests {
         init_workspace, lock_card_statement,
     };
     use chrono::Utc;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
@@ -2124,7 +2041,7 @@ mod tests {
 
         // Verify excerpt side-by-side -> taint clears, canonical Merkle hash stays STABLE,
         // and the legacy referee receipt is re-stamped cleanly without staling!
-        crate::library::set_excerpt_status(
+        crate::workspace_ops::set_excerpt_status_and_restamp(
             dir.path(),
             "old-book",
             &ex_slug,
@@ -4041,7 +3958,13 @@ Formal.
             )
             .unwrap();
         // Verify the excerpt (which calls restamp_legacy_receipts!)
-        crate::library::set_excerpt_status(root, "p1", "e1", ExcerptStatus::Verified).unwrap();
+        crate::workspace_ops::set_excerpt_status_and_restamp(
+            root,
+            "p1",
+            "e1",
+            ExcerptStatus::Verified,
+        )
+        .unwrap();
         let ws_w1 = Workspace::load(root).unwrap();
         let eval_w1 = evaluate_workspace(&ws_w1);
         let st_w1 = eval_w1.card("inf_t", "waived").unwrap();
@@ -4369,11 +4292,11 @@ Formal.
         );
 
         // DeadEnd with audited_excerpt must NOT block creating a real audit card without --force
-        let from_ex = crate::workspace::create_card_from_excerpt(
+        let from_ex = crate::workspace_ops::create_card_from_excerpt(
             root,
             "t1",
             "p1#e1",
-            crate::workspace::FromExcerptOptions {
+            crate::workspace_ops::FromExcerptOptions {
                 explicit_slug: Some("real-audit"),
                 ..Default::default()
             },

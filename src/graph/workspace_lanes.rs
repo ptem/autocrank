@@ -4,7 +4,8 @@ use super::{
 };
 use crate::merkle::{CardKey, WorkspaceEvaluation};
 use crate::model::{CardKind, ClaimDoc, Lifecycle, ThreadStatus};
-use crate::workspace::{ThreadGraph, Workspace};
+use crate::workspace::Workspace;
+use crate::workspace_ops::ThreadGraph;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Optional view controls for the multi-thread `Active threads` board (`/graph`):
@@ -172,7 +173,7 @@ pub(super) fn layout_workspace_lanes(
             continue;
         }
 
-        let progress_label = crate::workspace::summarize_thread(
+        let progress_label = crate::workspace_ops::summarize_thread(
             ctx.ws,
             ctx.ws_eval,
             ctx.tg,

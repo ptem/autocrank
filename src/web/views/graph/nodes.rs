@@ -411,7 +411,7 @@ pub(super) fn collect_board_archived_cards(
     let is_workspace = matches!(scope, GraphScope::Workspace);
     let threads: Vec<(&str, &ThreadData)> = match scope {
         GraphScope::Workspace => {
-            let tg = crate::workspace::compute_thread_graph(ws);
+            let tg = crate::workspace_ops::compute_thread_graph(ws);
             ws_opts
                 .visible_threads(ws, &tg)
                 .into_iter()

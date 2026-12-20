@@ -8,10 +8,11 @@ use super::{
     load_library_index_strict, mutate_library_index, next_unique_pdf_source_slug,
     non_pdf_guidance_error, safe_join_strict_child,
 };
+use crate::fsutil::{
+    atomic_write_bytes, canonicalize_text, is_valid_slug, sha256_bytes, slugify, unique_slug_in,
+};
 use crate::identifiers::{normalize_arxiv_base_id, normalize_arxiv_id, normalize_doi};
-use crate::merkle::sha256_bytes;
 use crate::model::*;
-use crate::workspace::{is_valid_slug, slugify, unique_slug_in};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
@@ -660,7 +661,7 @@ pub async fn add_arxiv_source(
         let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "arXiv PDF").await?;
         if bytes.starts_with(b"%PDF") {
             sha256 = Some(sha256_bytes(&bytes));
-            crate::workspace::atomic_write_bytes(&pdf_path, &bytes)?;
+            atomic_write_bytes(&pdf_path, &bytes)?;
             has_pdf = true;
         }
     }
@@ -1000,7 +1001,7 @@ pub(super) async fn persist_url_pdf_bytes(
     let sha = sha256_bytes(bytes);
     let pdf_rel = format!("blobs/{slug}.pdf");
     let dest = safe_join_strict_child(&blobs_dir, &format!("{slug}.pdf"))?;
-    crate::workspace::atomic_write_bytes(&dest, bytes)?;
+    atomic_write_bytes(&dest, bytes)?;
 
     let text_cache = if opts.scanned {
         remove_local_text_cache(&lib_dir, slug);
@@ -1329,8 +1330,7 @@ pub fn edit_library_source(
         if cit.is_empty() {
             bail!("citation cannot be empty");
         }
-        if crate::merkle::canonicalize_text(&src.citation) != crate::merkle::canonicalize_text(cit)
-        {
+        if canonicalize_text(&src.citation) != canonicalize_text(cit) {
             citation_changed = true;
         }
         src.citation = cit.to_string();
@@ -2072,7 +2072,7 @@ pub fn attach_transcript(root: &Path, source_id: &str, src_path: &Path) -> Resul
             .zip(dest.canonicalize().ok())
             .is_some_and(|(a, b)| a == b);
     if !same_file {
-        crate::workspace::atomic_write_bytes(&dest, text.replace("\r\n", "\n").as_bytes())?;
+        atomic_write_bytes(&dest, text.replace("\r\n", "\n").as_bytes())?;
     }
     mutate_library_index(root, |idx| {
         let Some(saved) = idx.sources.get_mut(source_id) else {

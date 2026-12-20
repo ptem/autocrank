@@ -1,8 +1,4 @@
-use super::{
-    MoveCardsOutcome, ThreadData, Workspace, atomic_write_bytes, compute_thread_graph,
-    create_thread_with_imports, execute_move_cards_with_ws, git_clean_thread_cards_at_head,
-    is_valid_slug, parse_claim_file, plan_move_cards, upsert_convention_file,
-};
+use super::cards::{MoveCardsOutcome, execute_move_cards_with_ws, plan_move_cards};
 use crate::merkle::{
     ThreadEvaluation, WorkspaceEvaluation, compute_card_statement_hash, evaluate_workspace,
     parse_card_ref,
@@ -11,6 +7,11 @@ use crate::model::{
     CardKind, ConventionsFile, EpistemicState, Lifecycle, StatementAction, StatementHistoryEntry,
     ThreadConfig, ThreadStatus, VerificationMode,
 };
+use crate::workspace::{
+    ThreadData, Workspace, atomic_write_bytes, create_thread_with_imports,
+    git_clean_thread_cards_at_head, is_valid_slug, parse_claim_file, upsert_convention_file,
+};
+use crate::workspace_ops::compute_thread_graph;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde::Serialize;

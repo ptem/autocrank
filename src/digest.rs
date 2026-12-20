@@ -12,7 +12,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
     }
 
     let ws_eval = evaluate_workspace(ws);
-    let tg = crate::workspace::compute_thread_graph(ws);
+    let tg = crate::workspace_ops::compute_thread_graph(ws);
     for slug in &tg.topo_order {
         let Some(td) = ws.threads.get(slug) else {
             continue;

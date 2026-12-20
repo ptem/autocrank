@@ -8,10 +8,11 @@ use crate::library::{
     CreateExcerptOpts, EditSourceOpts, EffectiveExcerptStatus, attach_local_pdf, attach_transcript,
     attach_transcript_append, check_human_only_gate, clear_source_scan_flags,
     create_excerpt_with_meta, edit_library_source, extract_tex_env_by_selector, load_library,
-    rename_source, render_pdf_pages, set_excerpt_erratum, set_excerpt_suspect_with_reason,
+    render_pdf_pages, set_excerpt_erratum, set_excerpt_suspect_with_reason,
 };
 use crate::model::{ExcerptStatus, LibrarySource, SourceKind};
 use crate::workspace::Workspace;
+use crate::workspace_ops::rename_source;
 use actions::{
     SourceFetchArgs, SourceSearchArgs, SourceVerifyArgs, run_source_fetch, run_source_search,
     run_source_verify_excerpt,

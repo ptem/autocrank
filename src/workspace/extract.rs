@@ -3,8 +3,8 @@ use super::{
     serialize_toml_frontmatter, slugify, unique_slug_in, update_claim_link,
     write_new_file_exclusive,
 };
+use crate::identifiers::parse_card_ref;
 use crate::library::parse_source_ref;
-use crate::merkle::parse_card_ref;
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -417,9 +417,8 @@ pub fn format_extract_summary(out: &ExtractCardOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{
-        create_card, init_workspace, lock_card_statement, settle_thread, update_claim_link,
-    };
+    use crate::refactor::settle_thread;
+    use crate::workspace::{create_card, init_workspace, lock_card_statement, update_claim_link};
     use tempfile::tempdir;
 
     fn base_opts(source: &str, title: &str, kind: CardKind) -> ExtractCardOptions {

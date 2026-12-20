@@ -532,83 +532,26 @@ pub(super) fn assemble_card_block_body(a: &CardBlockAssembly<'_>) -> String {
 pub fn compute_line_diff(old_text: &str, new_text: &str) -> Vec<DiffLine> {
     let a: Vec<&str> = old_text.lines().collect();
     let b: Vec<&str> = new_text.lines().collect();
-    let m = a.len();
-    let n = b.len();
-
-    if m.saturating_mul(n) > 80_000 {
-        let mut out = Vec::new();
-        for (i, line) in a.iter().enumerate() {
-            out.push(DiffLine {
-                kind: DiffLineKind::Del,
-                line_no: i + 1,
-                text: (*line).to_string(),
-            });
-        }
-        for (j, line) in b.iter().enumerate() {
-            out.push(DiffLine {
-                kind: DiffLineKind::Add,
-                line_no: j + 1,
-                text: (*line).to_string(),
-            });
-        }
-        return out;
-    }
-
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
-    }
-
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < m && j < n {
-        if a[i] == b[j] {
-            out.push(DiffLine {
+    crate::diff::lcs_line_diff(&a, &b, 80_000)
+        .into_iter()
+        .map(|op| match op {
+            crate::diff::DiffOp::Eq(line, _, new_ln) => DiffLine {
                 kind: DiffLineKind::Context,
-                line_no: j + 1,
-                text: a[i].to_string(),
-            });
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            out.push(DiffLine {
+                line_no: new_ln,
+                text: line.to_string(),
+            },
+            crate::diff::DiffOp::Del(line, old_ln) => DiffLine {
                 kind: DiffLineKind::Del,
-                line_no: i + 1,
-                text: a[i].to_string(),
-            });
-            i += 1;
-        } else {
-            out.push(DiffLine {
+                line_no: old_ln,
+                text: line.to_string(),
+            },
+            crate::diff::DiffOp::Add(line, new_ln) => DiffLine {
                 kind: DiffLineKind::Add,
-                line_no: j + 1,
-                text: b[j].to_string(),
-            });
-            j += 1;
-        }
-    }
-    while i < m {
-        out.push(DiffLine {
-            kind: DiffLineKind::Del,
-            line_no: i + 1,
-            text: a[i].to_string(),
-        });
-        i += 1;
-    }
-    while j < n {
-        out.push(DiffLine {
-            kind: DiffLineKind::Add,
-            line_no: j + 1,
-            text: b[j].to_string(),
-        });
-        j += 1;
-    }
-    out
+                line_no: new_ln,
+                text: line.to_string(),
+            },
+        })
+        .collect()
 }
 
 fn split_statement_and_proof_from_tex(body: &str) -> (&str, &str) {

@@ -8,9 +8,8 @@ use super::{
     has_pdf_magic, load_library, resolve_local_pdf_blob, safe_join_strict_child,
     validate_library_subpath, validate_library_tex_dir,
 };
-use crate::merkle::sha256_bytes;
+use crate::fsutil::{atomic_write_bytes, is_valid_slug, sha256_bytes};
 use crate::model::*;
-use crate::workspace::is_valid_slug;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -45,7 +44,7 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         {
             let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "arXiv PDF").await?;
             if bytes.starts_with(b"%PDF") {
-                crate::workspace::atomic_write_bytes(&pdf_path, &bytes)?;
+                atomic_write_bytes(&pdf_path, &bytes)?;
                 has_pdf = true;
             }
         }
@@ -136,7 +135,7 @@ pub async fn hydrate_url_pdf(
         bail!("URL `{trimmed}` did not return a PDF payload (missing `%PDF-` header)");
     }
 
-    crate::workspace::atomic_write_bytes(&dest, &bytes)?;
+    atomic_write_bytes(&dest, &bytes)?;
     if src.provenance == SourceProvenance::ScannedPdf {
         remove_local_text_cache(&lib_dir, slug);
     } else {

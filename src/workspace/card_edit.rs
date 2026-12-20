@@ -4,7 +4,9 @@ use super::{
     serialize_toml_frontmatter, split_body_sections_for_kind, split_frontmatter,
     validate_no_control_bytes,
 };
-use crate::merkle::{canonicalize_text, compute_card_statement_hash, sha256_bytes};
+use crate::fsutil::{canonicalize_text, sha256_bytes};
+use crate::identifiers::parse_card_ref;
+use crate::model::compute_card_statement_hash;
 use crate::model::{CardKind, ClaimFrontmatter, ThreadConfig, ThreadStatus};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -245,11 +247,8 @@ fn normalize_card_refs(
         }
         let norm = normalize_card_ref_for_field(thread, claim, field, val)
             .map_err(CardEditError::BadInput)?;
-        let target_ref = crate::merkle::parse_card_ref(thread, &norm);
-        if !out
-            .iter()
-            .any(|x| crate::merkle::parse_card_ref(thread, x) == target_ref)
-        {
+        let target_ref = parse_card_ref(thread, &norm);
+        if !out.iter().any(|x| parse_card_ref(thread, x) == target_ref) {
             out.push(norm);
         }
     }
@@ -305,7 +304,7 @@ fn normalized_dep_keys(thread: &str, deps: &[String]) -> BTreeSet<(String, Strin
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|s| {
-            let (dt, dc) = crate::merkle::parse_card_ref(thread, s);
+            let (dt, dc) = parse_card_ref(thread, s);
             (dt.to_string(), dc.to_string())
         })
         .collect()

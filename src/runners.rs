@@ -8,7 +8,8 @@ use crate::subprocess::{
     DEFAULT_COMPILE_PDF_TIMEOUT, RunOutcome, StreamCaps, StreamKind, StreamOutcome,
     run_command_bounded, run_command_streaming,
 };
-use crate::workspace::{ThreadData, Workspace, git_head_if_card_cone_clean, safe_join};
+use crate::workspace::{ThreadData, Workspace, safe_join};
+use crate::workspace_ops::git_head_if_card_cone_clean;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::ffi::OsStr;
@@ -1136,13 +1137,85 @@ async fn run_lean_formal_check(
     }))
 }
 
-fn is_typst_compiler_cmd(cmd: &[String]) -> bool {
+pub(crate) fn is_typst_compiler_cmd(cmd: &[String]) -> bool {
     cmd.iter().any(|tok| {
         Path::new(tok)
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("typst") || n.eq_ignore_ascii_case("typst.exe"))
     })
+}
+
+/// Resolve the effective PDF compiler command for `.tex` or `.typ`, honoring a configured
+/// compiler when it matches the target engine and falling back to safe local defaults otherwise.
+pub(crate) fn resolve_pdf_compiler_cmd(
+    configured: Option<Vec<String>>,
+    is_typst: bool,
+) -> Vec<String> {
+    if is_typst {
+        match configured {
+            Some(c) if is_typst_compiler_cmd(&c) => c,
+            _ => vec!["typst".into(), "compile".into()],
+        }
+    } else {
+        match configured {
+            Some(c) if !is_typst_compiler_cmd(&c) => c,
+            _ => vec![
+                "pdflatex".into(),
+                "-no-shell-escape".into(),
+                "-interaction=nonstopmode".into(),
+                "-halt-on-error".into(),
+            ],
+        }
+    }
+}
+
+/// Execute a single bounded compiler or auxiliary tool command under `DEFAULT_COMPILE_PDF_TIMEOUT`.
+pub(crate) async fn run_bounded_compiler_step(
+    cmd: Command,
+    label: &str,
+) -> Result<(bool, Option<i32>, String)> {
+    let outcome = run_command_bounded(cmd, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
+        .await
+        .with_context(|| format!("failed to spawn `{label}`"))?;
+    match outcome {
+        RunOutcome::Completed {
+            status,
+            stdout,
+            stderr,
+        } => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+            Ok((status.success(), status.code(), combined))
+        }
+        RunOutcome::TimedOut => bail!(
+            "`{label}` timed out after {}s",
+            DEFAULT_COMPILE_PDF_TIMEOUT.as_secs()
+        ),
+        RunOutcome::Cancelled => bail!("`{label}` cancelled"),
+    }
+}
+
+/// Execute a single PDF compiler pass with `openout_any=p` and `--` argument guard on Typst.
+pub(crate) async fn run_pdf_compiler_pass(
+    bin: &str,
+    args: &[String],
+    is_typst: bool,
+    dir: &Path,
+    guarded_fname: &Path,
+) -> Result<(bool, Option<i32>, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if is_typst {
+        cmd.arg("--");
+    }
+    cmd.arg(guarded_fname)
+        .current_dir(dir)
+        .env("openout_any", "p");
+    run_bounded_compiler_step(cmd, bin).await
 }
 
 /// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
@@ -1183,96 +1256,32 @@ pub async fn compile_pdf(
         );
     }
     let guarded_fname = Path::new(".").join(fname);
-
-    let configured = ws.resolve_pdf_compiler(thread);
-    let cmd_parts = if ext == "typ" {
-        match configured {
-            Some(c) if is_typst_compiler_cmd(&c) => c,
-            _ => vec!["typst".into(), "compile".into()],
-        }
-    } else {
-        match configured {
-            Some(c) if !is_typst_compiler_cmd(&c) => c,
-            _ => vec![
-                "pdflatex".into(),
-                "-no-shell-escape".into(),
-                "-interaction=nonstopmode".into(),
-                "-halt-on-error".into(),
-            ],
-        }
-    };
+    let is_typst = ext == "typ";
+    let cmd_parts = resolve_pdf_compiler_cmd(ws.resolve_pdf_compiler(thread), is_typst);
     let (bin, args) = cmd_parts
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
-    let is_typst = ext == "typ";
 
-    let mut cmd1 = Command::new(bin);
-    cmd1.args(args);
-    if is_typst {
-        cmd1.arg("--");
-    } else {
-        cmd1.env("openout_any", "p");
-    }
-    cmd1.arg(&guarded_fname).current_dir(parent);
-    let (mut status, mut raw_stdout, mut raw_stderr) =
-        match run_command_bounded(cmd1, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
-            .await
-            .with_context(|| format!("failed to spawn PDF compiler `{bin}`"))?
-        {
-            RunOutcome::Completed {
-                status,
-                stdout,
-                stderr,
-            } => (status, stdout, stderr),
-            RunOutcome::TimedOut => bail!(
-                "PDF compiler `{bin}` timed out after {}s",
-                DEFAULT_COMPILE_PDF_TIMEOUT.as_secs()
-            ),
-            RunOutcome::Cancelled => bail!("PDF compilation cancelled"),
-        };
+    let (mut ok, mut exit_code, mut combined) =
+        run_pdf_compiler_pass(bin, args, is_typst, parent, &guarded_fname).await?;
 
     // Standard second pass for LaTeX cross-references / TOC when requested by pdflatex
-    if status.success() && ext == "tex" {
-        let out_first = String::from_utf8_lossy(&raw_stdout);
-        if out_first.contains("Rerun to get cross-references right")
-            || out_first.contains("Label(s) may have changed")
-        {
-            let mut cmd2 = Command::new(bin);
-            cmd2.args(args)
-                .env("openout_any", "p")
-                .arg(&guarded_fname)
-                .current_dir(parent);
-            match run_command_bounded(cmd2, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
-                .await
-                .with_context(|| format!("failed second pass of `{bin}`"))?
-            {
-                RunOutcome::Completed {
-                    status: st2,
-                    stdout: out2,
-                    stderr: err2,
-                } => {
-                    status = st2;
-                    raw_stdout = out2;
-                    raw_stderr = err2;
-                }
-                RunOutcome::TimedOut => bail!(
-                    "PDF compiler `{bin}` second pass timed out after {}s",
-                    DEFAULT_COMPILE_PDF_TIMEOUT.as_secs()
-                ),
-                RunOutcome::Cancelled => bail!("PDF compilation cancelled"),
-            }
-        }
+    if ok
+        && !is_typst
+        && (combined.contains("Rerun to get cross-references right")
+            || combined.contains("Label(s) may have changed"))
+    {
+        let (ok2, code2, out2) =
+            run_pdf_compiler_pass(bin, args, false, parent, &guarded_fname).await?;
+        ok = ok2;
+        exit_code = code2;
+        combined = out2;
     }
 
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&raw_stdout),
-        String::from_utf8_lossy(&raw_stderr)
-    );
-    if !status.success() {
+    if !ok {
         bail!(
             "PDF compilation failed (exit {:?}):\n{}",
-            status.code(),
+            exit_code,
             tail_string(&combined, 2500)
         );
     }

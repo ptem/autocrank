@@ -82,151 +82,27 @@ pub(super) fn slice_before_end_document(raw: &str) -> &str {
 /// Mask Typst `//...` line comments and nested `/*...*/` block comments with ASCII spaces
 /// while preserving newlines, `%` characters, `"..."` strings, and backtick raw spans.
 fn strip_typst_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = bytes.to_vec();
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                let end_str = bytes[i] == b'"';
-                i += 1;
-                if end_str {
-                    break;
-                }
-            }
-            continue;
-        }
-        if bytes[i] == b'`' {
-            let mut ticks = 0usize;
-            while i + ticks < len && bytes[i + ticks] == b'`' {
-                ticks += 1;
-            }
-            i += ticks;
-            while i < len {
-                if bytes[i] == b'`' {
-                    let mut run = 0usize;
-                    while i + run < len && bytes[i + run] == b'`' {
-                        run += 1;
-                    }
-                    if run >= ticks {
-                        i += ticks;
-                        break;
-                    }
-                    i += run;
-                    continue;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] != b'\n' {
-                        out[i] = b' ';
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    #[expect(
-        clippy::expect_used,
-        reason = "only ASCII comment bytes are replaced with ASCII spaces"
-    )]
-    String::from_utf8(out).expect("strip_typst_comments preserves valid UTF-8")
+    crate::tex_scan::mask_typst(
+        src,
+        crate::tex_scan::TypstMaskOptions {
+            mask_raw_body: false,
+            mask_raw_delims: false,
+            mask_strings: false,
+        },
+    )
 }
 
 /// Mask Typst comments and raw backtick blocks while keeping `"..."` string literals intact
 /// so `#bibliography("...")` paths can be extracted safely.
 pub(super) fn strip_typst_comments_and_raw(src: &str) -> String {
-    let stripped = strip_typst_comments(src);
-    let bytes = stripped.as_bytes();
-    let len = bytes.len();
-    let mut out = bytes.to_vec();
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                let end = bytes[i] == b'"';
-                i += 1;
-                if end {
-                    break;
-                }
-            }
-            continue;
-        }
-        if bytes[i] == b'`' {
-            let mut ticks = 0usize;
-            while i + ticks < len && bytes[i + ticks] == b'`' {
-                ticks += 1;
-            }
-            for b in &mut out[i..i + ticks] {
-                *b = b' ';
-            }
-            i += ticks;
-            while i < len {
-                if bytes[i] == b'`' {
-                    let mut run = 0usize;
-                    while i + run < len && bytes[i + run] == b'`' {
-                        run += 1;
-                    }
-                    if run >= ticks {
-                        for b in &mut out[i..i + ticks] {
-                            *b = b' ';
-                        }
-                        i += ticks;
-                        break;
-                    }
-                }
-                if out[i] != b'\n' {
-                    out[i] = b' ';
-                }
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    #[expect(
-        clippy::expect_used,
-        reason = "only ASCII backtick/raw bytes are replaced with ASCII spaces"
-    )]
-    String::from_utf8(out).expect("strip_typst_comments_and_raw preserves valid UTF-8")
+    crate::tex_scan::mask_typst(
+        src,
+        crate::tex_scan::TypstMaskOptions {
+            mask_raw_body: true,
+            mask_raw_delims: true,
+            mask_strings: false,
+        },
+    )
 }
 
 fn is_slug_byte(b: u8) -> bool {

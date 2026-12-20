@@ -294,22 +294,22 @@ fn describe_agy_model_tier(id: &str) -> Option<String> {
     }
 }
 
-/// Probe configured drivers for live/preset model catalogs, auth/billing status, local `.ledger/`
-/// telemetry (when `ws_root` is `Some`), and any active provider cooldowns. Zero LLM generation tokens are spent.
+/// Probe configured drivers for live/preset model catalogs, auth/billing status, preloaded
+/// `.ledger/` telemetry, and any active provider cooldowns. Zero LLM generation tokens are spent.
 pub async fn probe_driver_catalog(
     ws_root: &Path,
     drivers: &DriversFile,
     cooldowns: &BTreeMap<(String, String), String>,
+    ledger_entries: &[crate::model::RunLedgerEntry],
 ) -> Vec<DriverCatalogEntry> {
-    probe_driver_catalog_optional_ws(Some(ws_root), drivers, cooldowns).await
+    probe_driver_catalog_optional_ws(Some(ws_root), drivers, cooldowns, ledger_entries).await
 }
 
-fn aggregate_ledger_models(ws_root: Option<&Path>) -> BTreeMap<(String, String), LedgerModelAgg> {
-    let ledger_entries = ws_root
-        .map(|r| crate::ledger::load_run_ledger(r, None))
-        .unwrap_or_default();
+fn aggregate_ledger_models(
+    ledger_entries: &[crate::model::RunLedgerEntry],
+) -> BTreeMap<(String, String), LedgerModelAgg> {
     let mut agg_by_driver_model: BTreeMap<(String, String), LedgerModelAgg> = BTreeMap::new();
-    for entry in &ledger_entries {
+    for entry in ledger_entries {
         let Some(ref m) = entry.model else {
             continue;
         };
@@ -741,8 +741,9 @@ pub async fn probe_driver_catalog_optional_ws(
     ws_root: Option<&Path>,
     drivers: &DriversFile,
     cooldowns: &BTreeMap<(String, String), String>,
+    ledger_entries: &[crate::model::RunLedgerEntry],
 ) -> Vec<DriverCatalogEntry> {
-    let agg_by_driver_model = aggregate_ledger_models(ws_root);
+    let agg_by_driver_model = aggregate_ledger_models(ledger_entries);
     let anthropic_key_set = std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
     let ws_root_owned = ws_root.map(Path::to_path_buf);
 

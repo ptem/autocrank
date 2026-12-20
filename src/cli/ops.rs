@@ -11,7 +11,8 @@ use crate::model::{
 };
 use crate::referee::{FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt};
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
-use crate::workspace::{Workspace, render_thread_context};
+use crate::workspace::Workspace;
+use crate::workspace_ops::render_thread_context;
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
 use std::io::{IsTerminal, Read};
@@ -169,7 +170,7 @@ pub(crate) fn run_check_command(
         total_errors += 1;
     }
     let (thread_cfg_errors, thread_cfg_warnings) =
-        crate::workspace::validate_thread_configs(&ws, thread.as_deref());
+        crate::workspace_ops::validate_thread_configs(&ws, thread.as_deref());
     for err in &thread_cfg_errors {
         eprintln!("[ERROR] {err}");
         total_errors += 1;
@@ -518,7 +519,7 @@ pub(crate) fn run_verify_command(
     })?;
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
-    let out = crate::workspace::record_human_signoff(&ws, &thread, &claim, &note, waive_gap)
+    let out = crate::workspace_ops::record_human_signoff(&ws, &thread, &claim, &note, waive_gap)
         .map_err(|e| anyhow!("{e}"))?;
     let by_suffix = out
         .signed_by
@@ -645,7 +646,7 @@ pub(crate) fn run_context_command(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     match thread {
-        None => print!("{}", crate::workspace::render_workspace_context(&ws)),
+        None => print!("{}", crate::workspace_ops::render_workspace_context(&ws)),
         Some(t) => {
             let (resolved_t, resolved_c) = split_thread_card_shorthand(&ws, &t, claim.as_deref());
             print!("{}", render_thread_context(&ws, resolved_t, resolved_c)?);

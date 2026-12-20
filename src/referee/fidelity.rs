@@ -6,8 +6,8 @@ use super::defs::{
 };
 use super::{
     FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, QUOTE_RETRY_MAX_SECS,
-    QUOTE_RETRY_MIN_REMAINING_SECS, extract_last_fenced_verdict_block, is_cancelled,
-    is_empty_finding_field, is_inside_git_work_tree, merge_retry_invocation,
+    QUOTE_RETRY_MIN_REMAINING_SECS, compute_retry_timeout, extract_last_fenced_verdict_block,
+    is_cancelled, is_empty_finding_field, is_inside_git_work_tree, merge_retry_invocation,
     parse_single_verdict_token, parse_verdict_field_header, render_unified_diff,
     resolve_git_commit_oid, truncate_head_and_tail,
 };
@@ -916,7 +916,7 @@ pub fn resolve_fidelity_baseline(
         .claims
         .get(card)
         .ok_or_else(|| anyhow!("unknown card `{thread}/{card}`"))?;
-    let clean_to_git_sha = crate::workspace::git_head_if_card_cone_clean(ws, thread, card);
+    let clean_to_git_sha = crate::workspace_ops::git_head_if_card_cone_clean(ws, thread, card);
     let mut reader = GitBatchReader::new(&ws.root);
 
     match target {
@@ -1315,18 +1315,14 @@ pub async fn execute_fidelity_pass(
                 log_fidelity_ledger("cancelled", &inv);
                 return Ok(FidelityExecResult::Cancelled);
             }
-            let retry_timeout = match opts.step_timeout {
-                Some(total) => {
-                    let rem = total.saturating_sub(started.elapsed());
-                    if rem < Duration::from_secs(QUOTE_RETRY_MIN_REMAINING_SECS) {
-                        log_fidelity_ledger("parse_error", &inv);
-                        bail!(
-                            "fidelity output parse error (insufficient timeout for retry): {parse_err}"
-                        );
-                    }
-                    rem.min(Duration::from_secs(QUOTE_RETRY_MAX_SECS))
-                }
-                None => Duration::from_secs(QUOTE_RETRY_MAX_SECS),
+            let Some(retry_timeout) = compute_retry_timeout(
+                opts.step_timeout,
+                started,
+                QUOTE_RETRY_MIN_REMAINING_SECS,
+                QUOTE_RETRY_MAX_SECS,
+            ) else {
+                log_fidelity_ledger("parse_error", &inv);
+                bail!("fidelity output parse error (insufficient timeout for retry): {parse_err}");
             };
             let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
             let repair_prompt = format!(

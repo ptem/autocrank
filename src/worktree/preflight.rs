@@ -1,5 +1,4 @@
-use super::SwarmManager;
-use super::worktree::run_git_raw;
+use super::ops::run_git_raw;
 use crate::merkle::CardKey;
 use crate::model::CheckKind;
 use crate::workspace::{Workspace, find_executable, safe_join};
@@ -322,19 +321,8 @@ pub struct CommitWorkspaceOutcome {
     pub skipped_tracked: Vec<(String, String)>,
 }
 
-pub(super) fn norm_rel_path(path: &str) -> String {
-    let norm = path.replace('\\', "/");
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in norm.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    parts.join("/")
+pub(crate) fn norm_rel_path(path: &str) -> String {
+    crate::fsutil::normalize_rel_path_lexical(path)
 }
 
 pub(super) fn summarize_paths(paths: &[String], max_show: usize) -> String {
@@ -365,15 +353,15 @@ async fn git_identity_configured(root: &Path) -> bool {
 }
 
 fn collect_target_relevant_paths(ws: &Workspace, th_slug: &str, card_id: &str) -> BTreeSet<String> {
-    crate::workspace::collect_card_cone_paths(
+    crate::workspace_ops::collect_card_cone_paths(
         ws,
         [CardKey::new(th_slug, card_id)],
-        crate::workspace::ConePathOptions {
+        crate::workspace_ops::ConePathOptions {
             include_global_configs: true,
             include_thread_configs: true,
             include_evidence: true,
             include_routes: true,
-            ..crate::workspace::ConePathOptions::default()
+            ..crate::workspace_ops::ConePathOptions::default()
         },
     )
     .paths
@@ -681,19 +669,11 @@ pub async fn inspect_git_preflight(
 
 /// Safely commit allowlisted workspace changes (never sweeping pre-staged blocked files,
 /// never finalizing an in-progress merge, and enforcing structural + identity checks).
-pub async fn commit_workspace_changes_for_swarm(
-    ws_root: &Path,
-    sync_lock: &AsyncMutex<()>,
-    swarm: &SwarmManager,
-) -> Result<CommitWorkspaceOutcome> {
-    commit_workspace_changes_with_message(ws_root, sync_lock, None, swarm, None).await
-}
-
-pub async fn commit_workspace_changes_with_message(
+pub async fn commit_workspace_changes_checked(
     ws_root: &Path,
     sync_lock: &AsyncMutex<()>,
     evidence_lock: Option<&AsyncMutex<()>>,
-    swarm: &SwarmManager,
+    active_swarm_wave_id: Option<&str>,
     custom_message: Option<&str>,
 ) -> Result<CommitWorkspaceOutcome> {
     let _guard = sync_lock.lock().await;
@@ -702,13 +682,8 @@ pub async fn commit_workspace_changes_with_message(
         None => None,
     };
 
-    if let Some(snap) = swarm.snapshot()
-        && snap.active
-    {
-        bail!(
-            "Cannot commit workspace changes while swarm wave `{}` is running.",
-            snap.id
-        );
+    if let Some(wave_id) = active_swarm_wave_id {
+        bail!("Cannot commit workspace changes while swarm wave `{wave_id}` is running.");
     }
 
     let Some(git_dirs) = crate::git::resolve_git_dirs(ws_root) else {

@@ -837,7 +837,7 @@ struct CardGeometry {
 fn collect_scope_cards(
     ws: &Workspace,
     scope: GraphScope<'_>,
-    tg: &crate::workspace::ThreadGraph,
+    tg: &crate::workspace_ops::ThreadGraph,
     ws_opts: &WorkspaceViewOpts,
 ) -> (BTreeSet<CardKey>, BTreeSet<CardKey>, BTreeSet<CardKey>) {
     let mut primary_cards: BTreeSet<CardKey> = BTreeSet::new();
@@ -904,7 +904,7 @@ fn assign_layers_and_positions(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
     scope: GraphScope<'_>,
-    tg: &crate::workspace::ThreadGraph,
+    tg: &crate::workspace_ops::ThreadGraph,
     ws_opts: &WorkspaceViewOpts,
     all_cards: &BTreeSet<CardKey>,
     external_cards: &BTreeSet<CardKey>,
@@ -1713,7 +1713,7 @@ pub fn build_dag_layout_with_opts(
     scope: GraphScope<'_>,
     ws_opts: &WorkspaceViewOpts,
 ) -> DagLayout {
-    let tg = crate::workspace::compute_thread_graph(ws);
+    let tg = crate::workspace_ops::compute_thread_graph(ws);
     let (primary_cards, external_cards, all_cards) = collect_scope_cards(ws, scope, &tg, ws_opts);
 
     let thread_filter = match scope {
@@ -2827,7 +2827,7 @@ mod tests {
             t1_html.contains("/t/t1/ledger") && t1_html.contains("T1 Local Override (2020)"),
             "expected t1 wikilink to follow thread-local override, got: {t1_html}"
         );
-        let t1_ctx = crate::workspace::render_thread_context(&ws, "t1", Some("c1")).unwrap();
+        let t1_ctx = crate::workspace_ops::render_thread_context(&ws, "t1", Some("c1")).unwrap();
         assert!(t1_ctx.contains("T1 Local Override (2020)"));
         assert!(!t1_ctx.contains("Library Shared Paper (2024)"));
 

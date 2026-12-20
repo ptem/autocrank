@@ -1,15 +1,14 @@
 use super::preflight::{norm_rel_path, summarize_paths};
-use crate::cook::worktree_lock;
+use super::worktree_lock;
 use crate::merge::{StructuredFileKind, classify_structured_path_in_repo};
 use crate::model::{StatementAction, StatementHistoryEntry};
 use crate::workspace::Workspace;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use chrono::Utc;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
-pub(super) struct StatementHistoryCommit<'a> {
+pub(crate) struct StatementHistoryCommit<'a> {
     pub from_statement_hash: Option<String>,
     pub to_statement_hash: String,
     pub action: StatementAction,
@@ -18,7 +17,7 @@ pub(super) struct StatementHistoryCommit<'a> {
     pub commit_msg: &'a str,
 }
 
-pub(super) async fn commit_statement_history_entry(
+pub(crate) async fn commit_statement_history_entry(
     ws_post: &Workspace,
     ws_root: &Path,
     thread: &str,
@@ -69,31 +68,10 @@ pub enum LandResult {
     Conflict(String),
 }
 
-pub(super) struct GitOut {
-    pub(super) code: i32,
-    pub(super) stdout: String,
-    pub(super) stderr: String,
-}
+pub(crate) type GitOut = crate::git::GitOutput;
 
-impl GitOut {
-    pub(super) fn success(&self) -> bool {
-        self.code == 0
-    }
-}
-
-pub(super) async fn run_git_raw(dir: &Path, args: &[&str]) -> Result<GitOut> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await
-        .with_context(|| format!("failed to spawn git {args:?}"))?;
-    Ok(GitOut {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-    })
+pub(crate) async fn run_git_raw(dir: &Path, args: &[&str]) -> Result<GitOut> {
+    crate::git::run_git_raw(dir, args, None).await
 }
 
 async fn list_worktrees(ws_root: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
@@ -101,24 +79,7 @@ async fn list_worktrees(ws_root: &Path) -> Result<Vec<(PathBuf, Option<String>)>
     if !out.success() {
         bail!("git worktree list failed: {}", out.stderr.trim());
     }
-    let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
-    let mut cur_path: Option<PathBuf> = None;
-    let mut cur_branch: Option<String> = None;
-    for line in out.stdout.lines() {
-        if line.trim().is_empty() {
-            if let Some(p) = cur_path.take() {
-                entries.push((p, cur_branch.take()));
-            }
-        } else if let Some(rest) = line.strip_prefix("worktree ") {
-            cur_path = Some(PathBuf::from(rest.trim()));
-        } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
-            cur_branch = Some(rest.trim().to_string());
-        }
-    }
-    if let Some(p) = cur_path.take() {
-        entries.push((p, cur_branch.take()));
-    }
-    Ok(entries)
+    Ok(crate::git::parse_worktree_list_porcelain(&out.stdout))
 }
 
 /// Returns true iff `candidate` resolves strictly inside `ws_root/.autocrank-worktrees/`
@@ -134,7 +95,7 @@ pub(crate) fn is_strictly_inside_autocrank_worktrees(ws_root: &Path, candidate: 
     canon_cand.starts_with(&canon_base) && canon_cand != canon_base
 }
 
-pub(super) async fn cleanup_worktree_and_branch(
+pub(crate) async fn cleanup_worktree_and_branch(
     ws_root: &Path,
     branch: Option<&str>,
     worktree: Option<&Path>,
@@ -158,16 +119,20 @@ pub(super) async fn cleanup_worktree_and_branch(
 
     for wt in &candidates {
         if is_strictly_inside_autocrank_worktrees(ws_root, wt) {
-            if let Some(wt_str) = wt.to_str() {
-                let _ =
-                    run_git_raw(ws_root, &["worktree", "remove", "--force", "--", wt_str]).await;
+            if let Some(wt_str) = wt.to_str()
+                && let Err(e) =
+                    run_git_raw(ws_root, &["worktree", "remove", "--force", "--", wt_str]).await
+            {
+                eprintln!("warning: git worktree remove failed for {wt_str}: {e}");
             }
             if wt.exists() && is_strictly_inside_autocrank_worktrees(ws_root, wt) {
                 let _ = tokio::fs::remove_dir_all(wt).await;
             }
         }
     }
-    let _ = run_git_raw(ws_root, &["worktree", "prune"]).await;
+    if let Err(e) = run_git_raw(ws_root, &["worktree", "prune"]).await {
+        eprintln!("warning: git worktree prune failed: {e}");
+    }
     if let Some(br) = branch
         && !br.trim().is_empty()
         && !br.starts_with('-')

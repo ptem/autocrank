@@ -1,6 +1,7 @@
 use super::card_doc::rewrite_body_for_kind_change;
 use super::init::render_project_flake;
 use super::*;
+use crate::workspace_ops::*;
 
 #[test]
 fn heading_after_notes_returns_to_hashed_proof_section() {
@@ -29,6 +30,7 @@ fn slugify_generates_clean_unique_slugs() {
     assert_eq!(slugify("  $K_3(D)$ = 24?  "), "k-3-d-24");
     let dir = tempfile::tempdir().unwrap();
     init_workspace(dir.path(), "demo", "main", VerificationMode::Hybrid).unwrap();
+    crate::harness::write_harness_files(dir.path(), "demo", false).unwrap();
     assert!(dir.path().join("AGENTS.md").is_file());
     assert!(dir.path().join("CLAUDE.md").is_file());
     let (s1, _) =

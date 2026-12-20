@@ -1,4 +1,4 @@
-use crate::drivers::{DriverInvocation, TokenUsage};
+use crate::drivers::DriverInvocation;
 use crate::library::parse_source_ref;
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{
@@ -7,8 +7,8 @@ use crate::model::{
 };
 use crate::workspace::{ThreadData, Workspace};
 use anyhow::Result;
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,57 +24,7 @@ pub fn new_run_id() -> String {
     format!("{}-{seq}-{}", std::process::id(), ms % 1_000_000)
 }
 
-/// Compact, local-only per-invocation run record stored under gitignored `.ledger/runs/*.json`.
-/// Captures raw per-request token counts and outcomes with zero dollar-cost assumptions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunLedgerEntry {
-    pub schema_version: u32,
-    pub run_id: String,
-    pub recorded_at: DateTime<Utc>,
-    /// e.g. `"referee" | "fix" | "develop" | "falsify" | "manuscript_verify"`
-    pub task_type: String,
-    pub role: String,
-    pub thread: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub card: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claim_hash_before: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claim_hash_after: Option<String>,
-    pub driver: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    pub harness: String,
-    #[serde(default)]
-    pub requests: Vec<TokenUsage>,
-    pub wall_ms: u64,
-    pub raw_outcome: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub policy_flags: Vec<String>,
-}
-
-impl RunLedgerEntry {
-    /// True when the invocation completed with a valid parsed outcome (including valid referee
-    /// `GAP`/`FAIL`/`ABSTAIN`, fidelity verdicts, and manuscript `NEEDS_REVISION`), as opposed to
-    /// transport/CLI/parse failures.
-    pub fn is_success_outcome(&self) -> bool {
-        matches!(
-            self.raw_outcome.trim().to_ascii_lowercase().as_str(),
-            "ok" | "pass"
-                | "gap"
-                | "fail"
-                | "abstain"
-                | "unverifiable"
-                | "equivalent"
-                | "stronger"
-                | "weakened"
-                | "different"
-                | "needs_revision"
-        )
-    }
-}
+pub use crate::model::RunLedgerEntry;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LedgerEntryInput<'a> {
@@ -1328,7 +1278,9 @@ pub fn render_stats_table(summary: &LedgerSummary, thread_filter: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CheckReceipt, EvidenceFile, HumanSignoff, RefereeRecord, RefereeVerdict};
+    use crate::model::{
+        CheckReceipt, EvidenceFile, HumanSignoff, RefereeRecord, RefereeVerdict, TokenUsage,
+    };
     use tempfile::tempdir;
 
     #[test]

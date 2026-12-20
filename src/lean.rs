@@ -2,9 +2,11 @@ mod eval_cache;
 pub use eval_cache::LeanEvalCache;
 pub(crate) use eval_cache::extra_lean_fingerprint_roots;
 
-use crate::merkle::{CardKey, parse_card_ref};
+use crate::fsutil::{safe_join, sha256_bytes};
+pub use crate::identifiers::is_valid_lean_decl_name;
+use crate::identifiers::{CardKey, parse_card_ref};
 use crate::model::{CardKind, CheckKind, CheckSpec, ClaimDoc, Lifecycle};
-use crate::workspace::{ThreadData, Workspace, safe_join};
+use crate::workspace::{ThreadData, Workspace};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -77,47 +79,6 @@ pub fn workspace_rel_path(ws_root: &Path, abs_path: &Path) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
-}
-
-/// Validate a Lean declaration identifier stored in `frontmatter.lean_decls`.
-/// Permits Unicode letters/digits (e.g. `λ₁`, `L₂`), `_`, `'`, `.`, and `«...»` guillemet segments,
-/// while rejecting empty segments, whitespace, and control characters.
-pub fn is_valid_lean_decl_name(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let mut in_guillemet = false;
-    let mut seg_len = 0usize;
-    for ch in trimmed.chars() {
-        if ch.is_control() {
-            return false;
-        }
-        if in_guillemet {
-            if ch == '»' {
-                in_guillemet = false;
-            }
-            seg_len += 1;
-            continue;
-        }
-        if ch == '«' {
-            in_guillemet = true;
-            seg_len += 1;
-            continue;
-        }
-        if ch == '.' {
-            if seg_len == 0 {
-                return false;
-            }
-            seg_len = 0;
-            continue;
-        }
-        if ch.is_whitespace() || matches!(ch, ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"') {
-            return false;
-        }
-        seg_len += 1;
-    }
-    !in_guillemet && seg_len > 0
 }
 
 fn is_lean_ident_char(ch: char) -> bool {
@@ -741,7 +702,7 @@ pub fn resolve_git_lean_closure(
     let main_rel = normalize_rel_str(&Path::new("threads").join(thread_slug).join(&spec.path))?;
     let mut reader = crate::git::GitBatchReader::new(ws_root);
     let main_bytes = reader.read_workspace_blob(git_ref, &main_rel)?.to_vec();
-    let main_sha = crate::merkle::sha256_bytes(&main_bytes);
+    let main_sha = sha256_bytes(&main_bytes);
     let main_text = String::from_utf8_lossy(&main_bytes).to_string();
 
     let mut files_by_rel: BTreeMap<String, String> = BTreeMap::new();
@@ -894,7 +855,7 @@ pub fn resolve_git_lean_closure(
                         let h = compute_lean_closure_hash(&main_sha, &import_hashes);
                         return Some((h, files_by_rel));
                     }
-                    let sha = crate::merkle::sha256_bytes(bytes);
+                    let sha = sha256_bytes(bytes);
                     let txt = String::from_utf8_lossy(bytes).into_owned();
                     import_hashes.insert(cand_rel.clone(), sha);
                     files_by_rel.insert(cand_rel, txt.clone());

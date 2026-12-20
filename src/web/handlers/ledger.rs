@@ -1,3 +1,4 @@
+use crate::refactor::promote_convention;
 use crate::web::http::{
     FlashQuery, form_error_response, load_ws, load_ws_cached, require_thread, save_err_response,
     save_ok_response, verify_mutation, verify_mutation_json, wants_json,
@@ -6,7 +7,7 @@ use crate::web::state::AppState;
 use crate::web::types::percent_encode_query;
 use crate::web::views;
 use crate::workspace::{
-    add_convention, add_shared_convention, is_valid_slug, promote_convention, remove_convention,
+    add_convention, add_shared_convention, is_valid_slug, remove_convention,
     remove_shared_convention,
 };
 use axum::{

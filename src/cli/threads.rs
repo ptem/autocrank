@@ -4,11 +4,12 @@ use crate::frontier::compute_next_frontier;
 use crate::library::check_human_only_gate;
 use crate::merkle::evaluate_workspace;
 use crate::model::ThreadStatus;
-use crate::workspace::{
-    ExtractThreadOptions, ThreadEditSpec, ThreadSummary, Workspace, compute_thread_graph,
-    edit_thread_config, extract_thread, merge_thread, reopen_thread, set_thread_parked,
-    settle_thread, summarize_thread, update_thread_exports,
+use crate::refactor::{
+    ExtractThreadOptions, ThreadEditSpec, edit_thread_config, extract_thread, merge_thread,
+    reopen_thread, set_thread_parked, settle_thread, update_thread_exports,
 };
+use crate::workspace::Workspace;
+use crate::workspace_ops::{ThreadSummary, compute_thread_graph, summarize_thread};
 use anyhow::{Result, anyhow, bail};
 use clap::{Subcommand, ValueEnum};
 use std::collections::BTreeMap;

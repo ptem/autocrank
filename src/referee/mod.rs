@@ -20,8 +20,6 @@ pub(super) const MAX_QUOTE_RETRY_CORPUS_BYTES: usize = 24_000;
 pub(super) const QUOTE_RETRY_MAX_SECS: u64 = 90;
 pub(super) const QUOTE_RETRY_MIN_REMAINING_SECS: u64 = 15;
 
-pub const REFEREE_SYSTEM_PROMPT: &str = "You are a blind, adversarial mathematical referee auditing a single self-contained claim packet. Do NOT attempt to invoke tools, read files, or inspect external context—everything you need is inlined in the user prompt with section line anchors ([S:N], [P:N], [PF:N], [DEP:N], [CONV:N], [EX:N], [CHK:N], [DIFF:N]). Report only concrete mathematical errors, logical gaps, unverified or mismatched excerpts, and deficient or circular check scripts, grounding every CRITICAL_ERRORS and GAPS item in an exact [SECTION:LINE] anchor and verbatim quoted snippet from the packet, and end with the exact fenced `autocrank-verdict` block.";
-
 pub const FIDELITY_SYSTEM_PROMPT: &str = "You are a blind mathematical statement-fidelity auditor comparing a BEFORE statement against an AFTER statement (plus linked conventions, definitions, and excerpt context) in a single self-contained packet. Do NOT invoke tools, read files, or inspect proofs or external context. Compare logical strength strictly: EQUIVALENT means BEFORE <=> AFTER under the stated conventions/definitions (cosmetic/notation cleanup only); STRONGER means AFTER => BEFORE strictly (weaker/fewer hypotheses or stronger conclusion); WEAKENED means BEFORE => AFTER strictly (added/narrowed hypotheses, restricted quantifiers/edge cases, or weaker/dropped conclusion — WARNING: adding a hypothesis makes the theorem WEAKENED, NOT STRONGER); DIFFERENT means incomparable claims or changed underlying object/definition semantics; ABSTAIN means logical equivalence cannot be determined from this packet alone. Quote exact [BEFORE:L] and [AFTER:M] lines for every semantic change, and end with the exact fenced `autocrank-fidelity` block.";
 
 const AUDIT_SECTION_ORDER: &[&str] = &["S", "P", "PF", "DEP", "CONV", "EX", "CHK", "DIFF"];
@@ -252,73 +250,14 @@ pub(super) fn render_unified_diff(
 ) -> String {
     let old_lines: Vec<&str> = old_text.lines().collect();
     let new_lines: Vec<&str> = new_text.lines().collect();
-    let n = old_lines.len();
-    let m = new_lines.len();
-
-    let ops: Vec<DiffOp<'_>> = if n.saturating_mul(m) <= 250_000 {
-        let cols = m + 1;
-        let mut dp = vec![0u32; (n + 1) * cols];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                dp[i * cols + j] = if old_lines[i] == new_lines[j] {
-                    dp[(i + 1) * cols + (j + 1)] + 1
-                } else {
-                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
-                };
-            }
-        }
-        let mut out = Vec::with_capacity(n + m);
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < n && j < m {
-            if old_lines[i] == new_lines[j] {
-                out.push(DiffOp::Eq(old_lines[i]));
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-                out.push(DiffOp::Del(old_lines[i]));
-                i += 1;
-            } else {
-                out.push(DiffOp::Add(new_lines[j]));
-                j += 1;
-            }
-        }
-        while i < n {
-            out.push(DiffOp::Del(old_lines[i]));
-            i += 1;
-        }
-        while j < m {
-            out.push(DiffOp::Add(new_lines[j]));
-            j += 1;
-        }
-        out
-    } else {
-        // Large-file fallback: trim common prefix and suffix.
-        let mut pref = 0usize;
-        while pref < n && pref < m && old_lines[pref] == new_lines[pref] {
-            pref += 1;
-        }
-        let mut suff = 0usize;
-        while suff + pref < n
-            && suff + pref < m
-            && old_lines[n - 1 - suff] == new_lines[m - 1 - suff]
-        {
-            suff += 1;
-        }
-        let mut out = Vec::new();
-        for &l in &old_lines[..pref] {
-            out.push(DiffOp::Eq(l));
-        }
-        for &l in &old_lines[pref..n - suff] {
-            out.push(DiffOp::Del(l));
-        }
-        for &l in &new_lines[pref..m - suff] {
-            out.push(DiffOp::Add(l));
-        }
-        for &l in &old_lines[n - suff..] {
-            out.push(DiffOp::Eq(l));
-        }
-        out
-    };
+    let ops: Vec<DiffOp<'_>> = crate::diff::lcs_line_diff(&old_lines, &new_lines, 250_000)
+        .into_iter()
+        .map(|op| match op {
+            crate::diff::DiffOp::Eq(l, _, _) => DiffOp::Eq(l),
+            crate::diff::DiffOp::Del(l, _) => DiffOp::Del(l),
+            crate::diff::DiffOp::Add(l, _) => DiffOp::Add(l),
+        })
+        .collect();
 
     // Group changes into unified hunks with 3 lines of context.
     let context = 3usize;

@@ -5,7 +5,7 @@ use super::{
     resolve_proof_file, scan_tex_control_sequences, skip_ws, split_proof_file_ref_checked,
     tex_between_has_only_labels_or_ws,
 };
-use crate::workspace::safe_join;
+use crate::fsutil::safe_join;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};

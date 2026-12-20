@@ -2,15 +2,17 @@ use crate::cli::{ModeArg, resolve_root};
 use crate::library::{backfill_excerpt_receipts, check_human_only_gate};
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace, restamp_legacy_receipts};
 use crate::model::{CardKind, CardPriority, Lifecycle, RouteEntry, RouteStatus, VerificationMode};
-use crate::workspace::{
-    CardLinkField, DeadEndCardSpec, FromExcerptOptions, InitOptions, MoveCardsOutcome,
-    MoveCardsPlan, Workspace, add_convention, add_route, add_shared_convention,
-    create_card_from_excerpt, create_card_from_title, create_dead_end_card,
-    create_thread_with_imports, execute_move_cards, find_executable, init_workspace_with_options,
-    is_valid_slug, lock_card_statement, migrate_routes, parse_claim_file, plan_move_cards,
-    promote_convention, set_card_kind, set_claim_lifecycle, set_claim_priority, slugify,
-    unique_slug_in, update_claim_link, update_route,
+use crate::refactor::{
+    MoveCardsOutcome, MoveCardsPlan, execute_move_cards, plan_move_cards, promote_convention,
 };
+use crate::workspace::{
+    CardLinkField, DeadEndCardSpec, InitOptions, Workspace, add_convention, add_route,
+    add_shared_convention, create_card_from_title, create_dead_end_card,
+    create_thread_with_imports, find_executable, init_workspace_with_options, is_valid_slug,
+    lock_card_statement, migrate_routes, parse_claim_file, set_card_kind, set_claim_lifecycle,
+    set_claim_priority, slugify, unique_slug_in, update_claim_link, update_route,
+};
+use crate::workspace_ops::{FromExcerptOptions, create_card_from_excerpt};
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use std::io::IsTerminal;
@@ -225,6 +227,8 @@ pub(crate) fn run_init_command(args: InitCliArgs) -> Result<()> {
             init_git: !no_git,
         },
     )?;
+    // Scaffold repo-native instructions, Claude Code + Codex + Antigravity skills, and fast hooks.
+    crate::harness::write_harness_files(&dir, &inferred_name, false)?;
     println!(
         "Initialized autocrank workspace `{inferred_name}` at {} (thread `{thread}`, mode `{}`)",
         dir.display(),

@@ -1,8 +1,7 @@
-mod preflight;
-mod worktree;
-
-pub use preflight::*;
-pub use worktree::*;
+pub use crate::worktree::{
+    CommitWorkspaceOutcome, LandResult, inspect_git_preflight, inspect_targets_env_preflight,
+    land_branch_into_workspace, prune_untouched_swarm_worktrees,
+};
 
 use crate::cook::{
     CookOptions, CookOutcome, CookPhase, CookPhaseCallback, CookRuntimeHooks, CookWorktreeCallback,
@@ -16,18 +15,43 @@ use crate::frontier::{check_card_cookable, compute_card_ancestors, compute_open_
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::{EffortLevel, StatementAction};
 use crate::workspace::{Workspace, is_valid_slug};
+use crate::worktree::{
+    PreflightIssue, StatementHistoryCommit, cleanup_worktree_and_branch,
+    commit_statement_history_entry, commit_workspace_changes_checked, norm_rel_path, run_git_raw,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use preflight::norm_rel_path;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, watch};
-use worktree::{
-    StatementHistoryCommit, cleanup_worktree_and_branch, commit_statement_history_entry,
-    run_git_raw,
-};
+
+pub async fn commit_workspace_changes_for_swarm(
+    ws_root: &Path,
+    sync_lock: &AsyncMutex<()>,
+    swarm: &SwarmManager,
+) -> Result<CommitWorkspaceOutcome> {
+    commit_workspace_changes_with_message(ws_root, sync_lock, None, swarm, None).await
+}
+
+pub async fn commit_workspace_changes_with_message(
+    ws_root: &Path,
+    sync_lock: &AsyncMutex<()>,
+    evidence_lock: Option<&AsyncMutex<()>>,
+    swarm: &SwarmManager,
+    custom_message: Option<&str>,
+) -> Result<CommitWorkspaceOutcome> {
+    let active_wave = swarm.snapshot().filter(|s| s.active).map(|s| s.id);
+    commit_workspace_changes_checked(
+        ws_root,
+        sync_lock,
+        evidence_lock,
+        active_wave.as_deref(),
+        custom_message,
+    )
+    .await
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SwarmTarget {

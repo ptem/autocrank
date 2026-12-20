@@ -21,9 +21,14 @@ pub use scan::*;
 pub use search::*;
 use tex::*;
 
-use crate::merkle::{canonicalize_text, sha256_bytes};
+pub(crate) use crate::fsutil::safe_join_strict_child;
+use crate::fsutil::{
+    FenceState, atomic_write_bytes, canonicalize_text, is_h2_heading, is_valid_slug,
+    match_h2_keyword, resolve_git_user_name, safe_join, serialize_toml_frontmatter, sha256_bytes,
+    slugify, split_toml_frontmatter_raw, unique_slug_in, write_new_file_exclusive,
+};
+pub use crate::identifiers::parse_source_ref;
 use crate::model::*;
-use crate::workspace::{is_valid_slug, safe_join, slugify, unique_slug_in};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
@@ -259,14 +264,6 @@ pub fn excerpt_body_hash(verbatim_body: &str) -> String {
     sha256_bytes(canonicalize_text(verbatim_body).as_bytes())
 }
 
-/// Split `"source-id#excerpt-slug"` into `("source-id", Some("excerpt-slug"))`.
-pub fn parse_source_ref(s: &str) -> (&str, Option<&str>) {
-    match s.split_once('#') {
-        Some((src, ex)) if !ex.trim().is_empty() => (src.trim(), Some(ex.trim())),
-        _ => (s.trim(), None),
-    }
-}
-
 /// Resolve an excerpt `context` entry (`"other-slug"` in same source or `"other-src#slug"`).
 pub fn resolve_excerpt_context_ref<'a>(
     default_source: &'a str,
@@ -287,13 +284,13 @@ pub fn split_excerpt_body(body: &str) -> (String, String) {
     let mut verbatim = Vec::new();
     let mut notes = Vec::new();
     let mut in_notes = false;
-    let mut fence = crate::workspace::FenceState::default();
+    let mut fence = FenceState::default();
     for line in body.lines() {
         if !fence.step(line) {
-            if crate::workspace::match_h2_keyword(line, &["notes"]).is_some() {
+            if match_h2_keyword(line, &["notes"]).is_some() {
                 in_notes = true;
                 continue;
-            } else if in_notes && crate::workspace::is_h2_heading(line) {
+            } else if in_notes && is_h2_heading(line) {
                 in_notes = false;
             }
         }
@@ -322,7 +319,7 @@ pub fn parse_excerpt_doc(raw: &str) -> Result<ExcerptDoc> {
 }
 
 pub fn split_excerpt_frontmatter(raw: &str) -> Result<(ExcerptFrontmatter, String)> {
-    let (fm_str, body) = crate::workspace::split_toml_frontmatter_raw(raw, "excerpt")?;
+    let (fm_str, body) = split_toml_frontmatter_raw(raw, "excerpt")?;
     let fm: ExcerptFrontmatter =
         toml::from_str(&fm_str).context("invalid excerpt frontmatter TOML")?;
     Ok((fm, body))
@@ -356,7 +353,7 @@ pub(crate) fn validate_library_subpath(rel: &str, allowed_dir: &str) -> Result<S
 
 /// Validate that a `tex_dir` path resides strictly inside `library/blobs/...` or `library/tex/...`
 /// (never `library/excerpts`, `library/transcripts`, `library/`, or outside `library/`).
-pub(super) fn validate_library_tex_dir(rel: &str) -> Result<(&'static str, String)> {
+pub(crate) fn validate_library_tex_dir(rel: &str) -> Result<(&'static str, String)> {
     if let Ok(sub) = validate_library_subpath(rel, "blobs") {
         return Ok(("blobs", sub));
     }
@@ -366,22 +363,6 @@ pub(super) fn validate_library_tex_dir(rel: &str) -> Result<(&'static str, Strin
     bail!(
         "invalid library path `{rel}`: tex_dir must reside strictly inside `library/blobs/` or `library/tex/`"
     )
-}
-
-/// Strictly confine `rel_under_dir` to a proper descendant of `dir` (never `dir` itself and never
-/// escaping through symlinks or `..`).
-pub(super) fn safe_join_strict_child(dir: &Path, rel_under_dir: &str) -> Result<PathBuf> {
-    let dir_c = dir
-        .canonicalize()
-        .with_context(|| format!("canonicalize {}", dir.display()))?;
-    let target = safe_join(dir, rel_under_dir)?;
-    if target == dir_c || !target.starts_with(&dir_c) {
-        bail!(
-            "path `{rel_under_dir}` must be strictly inside `{}`",
-            dir.display()
-        );
-    }
-    Ok(target)
 }
 
 /// Strictly load `library/index.toml` for write paths: returns an empty index ONLY when the file
@@ -443,180 +424,214 @@ pub(super) fn next_unique_pdf_source_slug(
     }
 }
 
+fn load_library_index(lib_dir: &Path, data: &mut LibraryData) {
+    let idx_path = lib_dir.join("index.toml");
+    if !idx_path.is_file() {
+        return;
+    }
+    let idx = match fs::read_to_string(&idx_path)
+        .map_err(anyhow::Error::from)
+        .and_then(|s| Ok(toml::from_str::<LibraryIndex>(&s)?))
+    {
+        Ok(idx) => idx,
+        Err(e) => {
+            data.parse_errors.push(format!("library/index.toml: {e}"));
+            return;
+        }
+    };
+    for (slug, src) in idx.sources {
+        if !is_valid_slug(&slug) {
+            data.parse_errors.push(format!(
+                "library/index.toml: invalid source id `{slug}` (must be lowercase slug)"
+            ));
+            continue;
+        }
+        if let Some(ref p) = src.pdf_blob
+            && let Err(e) = validate_library_subpath(p, "blobs")
+        {
+            data.parse_errors
+                .push(format!("library/index.toml [sources.{slug}].pdf_blob: {e}"));
+        }
+        if let Some(ref p) = src.tex_dir
+            && let Err(e) = validate_library_tex_dir(p)
+        {
+            data.parse_errors
+                .push(format!("library/index.toml [sources.{slug}].tex_dir: {e}"));
+        }
+        if let Some(ref p) = src.text_cache
+            && let Err(e) = validate_library_subpath(p, "cache")
+        {
+            data.parse_errors.push(format!(
+                "library/index.toml [sources.{slug}].text_cache: {e}"
+            ));
+        }
+        if let Some(ref p) = src.transcript
+            && let Err(e) = validate_library_subpath(p, "transcripts")
+        {
+            data.parse_errors.push(format!(
+                "library/index.toml [sources.{slug}].transcript: {e}"
+            ));
+        }
+        data.index.sources.insert(slug, src);
+    }
+}
+
+fn load_source_excerpts_dir(
+    dir: &Path,
+    src_id: &str,
+    parse_errors: &mut Vec<String>,
+) -> BTreeMap<String, ExcerptDoc> {
+    let mut map = BTreeMap::new();
+    let Ok(files) = fs::read_dir(dir) else {
+        return map;
+    };
+    for f in files.filter_map(|e| e.ok()) {
+        let Ok(ft) = f.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || ft.is_dir() {
+            continue;
+        }
+        let p = f.path();
+        if !p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            continue;
+        }
+        let slug = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !is_valid_slug(&slug) {
+            parse_errors.push(format!(
+                "library/excerpts/{src_id}/{slug}.md: invalid excerpt slug"
+            ));
+            continue;
+        }
+        match fs::read_to_string(&p)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| parse_excerpt_doc(&raw))
+        {
+            Ok(doc) => {
+                map.insert(slug, doc);
+            }
+            Err(e) => parse_errors.push(format!("library/excerpts/{src_id}/{slug}.md: {e}")),
+        }
+    }
+    map
+}
+
+fn load_library_excerpts(lib_dir: &Path, data: &mut LibraryData) {
+    let ex_root = lib_dir.join("excerpts");
+    let Ok(src_dirs) = (ex_root.is_dir().then(|| fs::read_dir(&ex_root))).transpose() else {
+        return;
+    };
+    let Some(src_dirs) = src_dirs else {
+        return;
+    };
+    for sd in src_dirs.filter_map(|e| e.ok()) {
+        let Ok(sd_ft) = sd.file_type() else {
+            continue;
+        };
+        if sd_ft.is_symlink() || !sd_ft.is_dir() {
+            continue;
+        }
+        let src_id = sd.file_name().to_string_lossy().to_string();
+        if !is_valid_slug(&src_id) {
+            data.parse_errors.push(format!(
+                "library/excerpts/{src_id}: invalid source directory slug"
+            ));
+            continue;
+        }
+        let map = load_source_excerpts_dir(&sd.path(), &src_id, &mut data.parse_errors);
+        if !map.is_empty() {
+            data.excerpts.insert(src_id, map);
+        }
+    }
+}
+
+fn load_source_excerpt_receipts_dir(
+    dir: &Path,
+    src_id: &str,
+    data: &mut LibraryData,
+) -> BTreeMap<String, ExcerptVerifyReceipt> {
+    let mut map = BTreeMap::new();
+    let Ok(files) = fs::read_dir(dir) else {
+        return map;
+    };
+    for f in files.filter_map(|e| e.ok()) {
+        let p = f.path();
+        let Ok(f_meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if f_meta.file_type().is_symlink()
+            || f_meta.file_type().is_dir()
+            || p.extension().and_then(|e| e.to_str()) != Some("json")
+        {
+            continue;
+        }
+        let slug = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !is_valid_slug(&slug) {
+            continue;
+        }
+        match fs::read_to_string(&p)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| Ok(serde_json::from_str::<ExcerptVerifyReceipt>(&raw)?))
+        {
+            Ok(rec) => {
+                map.insert(slug, rec);
+            }
+            Err(e) => {
+                data.invalid_excerpt_receipts
+                    .insert((src_id.to_string(), slug.clone()));
+                data.parse_errors
+                    .push(format!(".evidence/_excerpts/{src_id}/{slug}.json: {e}"));
+            }
+        }
+    }
+    map
+}
+
+fn load_library_excerpt_receipts(root: &Path, data: &mut LibraryData) {
+    let ev_ex_root = root.join(".evidence").join("_excerpts");
+    if !fs::symlink_metadata(&ev_ex_root).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let Ok(src_dirs) = fs::read_dir(&ev_ex_root) else {
+        return;
+    };
+    for sd in src_dirs.filter_map(|e| e.ok()) {
+        let sd_path = sd.path();
+        let Ok(sd_meta) = fs::symlink_metadata(&sd_path) else {
+            continue;
+        };
+        if sd_meta.file_type().is_symlink() || !sd_meta.file_type().is_dir() {
+            continue;
+        }
+        let src_id = sd.file_name().to_string_lossy().to_string();
+        if !is_valid_slug(&src_id) {
+            continue;
+        }
+        let map = load_source_excerpt_receipts_dir(&sd_path, &src_id, data);
+        if !map.is_empty() {
+            data.excerpt_receipts.insert(src_id, map);
+        }
+    }
+}
+
 pub fn load_library(root: &Path) -> LibraryData {
     let mut data = LibraryData::default();
     let lib_dir = root.join("library");
-    let idx_path = lib_dir.join("index.toml");
-    if idx_path.is_file() {
-        match fs::read_to_string(&idx_path)
-            .map_err(anyhow::Error::from)
-            .and_then(|s| Ok(toml::from_str::<LibraryIndex>(&s)?))
-        {
-            Ok(idx) => {
-                for (slug, src) in idx.sources {
-                    if !is_valid_slug(&slug) {
-                        data.parse_errors.push(format!(
-                            "library/index.toml: invalid source id `{slug}` (must be lowercase slug)"
-                        ));
-                        continue;
-                    }
-                    if let Some(ref p) = src.pdf_blob
-                        && let Err(e) = validate_library_subpath(p, "blobs")
-                    {
-                        data.parse_errors
-                            .push(format!("library/index.toml [sources.{slug}].pdf_blob: {e}"));
-                    }
-                    if let Some(ref p) = src.tex_dir
-                        && let Err(e) = validate_library_tex_dir(p)
-                    {
-                        data.parse_errors
-                            .push(format!("library/index.toml [sources.{slug}].tex_dir: {e}"));
-                    }
-                    if let Some(ref p) = src.text_cache
-                        && let Err(e) = validate_library_subpath(p, "cache")
-                    {
-                        data.parse_errors.push(format!(
-                            "library/index.toml [sources.{slug}].text_cache: {e}"
-                        ));
-                    }
-                    if let Some(ref p) = src.transcript
-                        && let Err(e) = validate_library_subpath(p, "transcripts")
-                    {
-                        data.parse_errors.push(format!(
-                            "library/index.toml [sources.{slug}].transcript: {e}"
-                        ));
-                    }
-                    data.index.sources.insert(slug, src);
-                }
-            }
-            Err(e) => data.parse_errors.push(format!("library/index.toml: {e}")),
-        }
-    }
-
-    let ex_root = lib_dir.join("excerpts");
-    if ex_root.is_dir()
-        && let Ok(src_dirs) = fs::read_dir(&ex_root)
-    {
-        for sd in src_dirs.filter_map(|e| e.ok()) {
-            let Ok(sd_ft) = sd.file_type() else {
-                continue;
-            };
-            if sd_ft.is_symlink() || !sd_ft.is_dir() {
-                continue;
-            }
-            let src_id = sd.file_name().to_string_lossy().to_string();
-            if !is_valid_slug(&src_id) {
-                data.parse_errors.push(format!(
-                    "library/excerpts/{src_id}: invalid source directory slug"
-                ));
-                continue;
-            }
-            let mut map = BTreeMap::new();
-            if let Ok(files) = fs::read_dir(sd.path()) {
-                for f in files.filter_map(|e| e.ok()) {
-                    let Ok(ft) = f.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() || ft.is_dir() {
-                        continue;
-                    }
-                    let p = f.path();
-                    if !p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                    {
-                        continue;
-                    }
-                    let slug = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if !is_valid_slug(&slug) {
-                        data.parse_errors.push(format!(
-                            "library/excerpts/{src_id}/{slug}.md: invalid excerpt slug"
-                        ));
-                        continue;
-                    }
-                    match fs::read_to_string(&p)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|raw| parse_excerpt_doc(&raw))
-                    {
-                        Ok(doc) => {
-                            map.insert(slug, doc);
-                        }
-                        Err(e) => data
-                            .parse_errors
-                            .push(format!("library/excerpts/{src_id}/{slug}.md: {e}")),
-                    }
-                }
-            }
-            if !map.is_empty() {
-                data.excerpts.insert(src_id, map);
-            }
-        }
-    }
-
-    let ev_ex_root = root.join(".evidence").join("_excerpts");
-    if fs::symlink_metadata(&ev_ex_root).is_ok_and(|m| m.file_type().is_dir())
-        && let Ok(src_dirs) = fs::read_dir(&ev_ex_root)
-    {
-        for sd in src_dirs.filter_map(|e| e.ok()) {
-            let sd_path = sd.path();
-            let Ok(sd_meta) = fs::symlink_metadata(&sd_path) else {
-                continue;
-            };
-            if sd_meta.file_type().is_symlink() || !sd_meta.file_type().is_dir() {
-                continue;
-            }
-            let src_id = sd.file_name().to_string_lossy().to_string();
-            if !is_valid_slug(&src_id) {
-                continue;
-            }
-            let mut map = BTreeMap::new();
-            if let Ok(files) = fs::read_dir(&sd_path) {
-                for f in files.filter_map(|e| e.ok()) {
-                    let p = f.path();
-                    let Ok(f_meta) = fs::symlink_metadata(&p) else {
-                        continue;
-                    };
-                    if f_meta.file_type().is_symlink()
-                        || f_meta.file_type().is_dir()
-                        || p.extension().and_then(|e| e.to_str()) != Some("json")
-                    {
-                        continue;
-                    }
-                    let slug = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if !is_valid_slug(&slug) {
-                        continue;
-                    }
-                    match fs::read_to_string(&p)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|raw| Ok(serde_json::from_str::<ExcerptVerifyReceipt>(&raw)?))
-                    {
-                        Ok(rec) => {
-                            map.insert(slug, rec);
-                        }
-                        Err(e) => {
-                            data.invalid_excerpt_receipts
-                                .insert((src_id.clone(), slug.clone()));
-                            data.parse_errors
-                                .push(format!(".evidence/_excerpts/{src_id}/{slug}.json: {e}"));
-                        }
-                    }
-                }
-            }
-            if !map.is_empty() {
-                data.excerpt_receipts.insert(src_id, map);
-            }
-        }
-    }
-
+    load_library_index(&lib_dir, &mut data);
+    load_library_excerpts(&lib_dir, &mut data);
+    load_library_excerpt_receipts(root, &mut data);
     data
 }
 
@@ -649,7 +664,7 @@ pub fn write_excerpt_verify_receipt(
     };
     let path = dir.join(format!("{excerpt_slug}.json"));
     let data = serde_json::to_string_pretty(&rec)? + "\n";
-    crate::workspace::atomic_write_bytes(&path, data.as_bytes())?;
+    atomic_write_bytes(&path, data.as_bytes())?;
     Ok(rec)
 }
 
@@ -698,7 +713,7 @@ pub fn backfill_excerpt_receipts(root: &Path) -> Result<usize> {
 pub fn save_library_index(root: &Path, index: &LibraryIndex) -> Result<()> {
     let p = root.join("library").join("index.toml");
     let data = toml::to_string_pretty(index)?;
-    crate::workspace::atomic_write_bytes(&p, data.as_bytes())
+    atomic_write_bytes(&p, data.as_bytes())
 }
 
 /// Read-only resolver for a source's local PDF blob (supporting both regular copies and
@@ -1654,7 +1669,7 @@ pub fn create_excerpt_with_meta(
         };
         rendered_body = append_note_to_excerpt_body(&rendered_body, &bullet);
     }
-    let content = crate::workspace::serialize_toml_frontmatter(&fm, &rendered_body)?;
+    let content = serialize_toml_frontmatter(&fm, &rendered_body)?;
     let base_slug = match explicit_slug.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) if is_valid_slug(s) => s.to_string(),
         Some(s) => bail!("invalid --slug `{s}` (expected lowercase letters, digits, hyphens)"),
@@ -1676,7 +1691,7 @@ pub fn create_excerpt_with_meta(
             format!("{base_slug}-{}", attempt + 1)
         };
         let cand_path = dir.join(format!("{candidate}.md"));
-        match crate::workspace::write_new_file_exclusive(&cand_path, content.as_bytes()) {
+        match write_new_file_exclusive(&cand_path, content.as_bytes()) {
             Ok(()) => {
                 slug = candidate;
                 path = cand_path;
@@ -1699,7 +1714,7 @@ pub fn create_excerpt_with_meta(
         } else {
             (
                 ExcerptVerifyMethod::HumanVerified,
-                crate::workspace::resolve_git_user_name(root),
+                resolve_git_user_name(root),
             )
         };
         write_excerpt_verify_receipt(root, source_id, &slug, &verbatim, method, signed_by)?;
@@ -1727,20 +1742,17 @@ fn collapse_inline_reason(raw: &str) -> String {
 pub(super) fn append_note_to_excerpt_body(body: &str, bullet: &str) -> String {
     let norm = body.replace("\r\n", "\n");
     let mut lines: Vec<&str> = norm.lines().collect();
-    let mut fence = crate::workspace::FenceState::default();
+    let mut fence = FenceState::default();
     let mut last_notes_idx: Option<usize> = None;
     let mut next_h2_idx: Option<usize> = None;
     for (idx, line) in lines.iter().enumerate() {
         if fence.step(line) {
             continue;
         }
-        if crate::workspace::match_h2_keyword(line, &["notes"]).is_some() {
+        if match_h2_keyword(line, &["notes"]).is_some() {
             last_notes_idx = Some(idx);
             next_h2_idx = None;
-        } else if last_notes_idx.is_some()
-            && next_h2_idx.is_none()
-            && crate::workspace::is_h2_heading(line)
-        {
+        } else if last_notes_idx.is_some() && next_h2_idx.is_none() && is_h2_heading(line) {
             next_h2_idx = Some(idx);
         }
     }
@@ -1829,8 +1841,8 @@ pub fn set_excerpt_suspect_with_reason(
     } else {
         body
     };
-    let updated = crate::workspace::serialize_toml_frontmatter(&fm, &updated_body)?;
-    crate::workspace::atomic_write_bytes(&p, updated.as_bytes())?;
+    let updated = serialize_toml_frontmatter(&fm, &updated_body)?;
+    atomic_write_bytes(&p, updated.as_bytes())?;
     Ok(())
 }
 
@@ -1938,7 +1950,7 @@ pub fn save_excerpt_raw(
         )));
     }
     let existing_bytes = fs::read(&path).map_err(|e| SaveExcerptError::Internal(e.into()))?;
-    let cur_sha = crate::merkle::sha256_bytes(&existing_bytes);
+    let cur_sha = sha256_bytes(&existing_bytes);
     if cur_sha != expected_sha256 {
         return Err(SaveExcerptError::Conflict(
             "Excerpt changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering."
@@ -1952,9 +1964,6 @@ pub fn save_excerpt_raw(
             "Cannot verify suspect excerpt; clear suspect flag with a reason or escalate via Audit as claim.".into(),
         ));
     }
-    let pre_eval = crate::workspace::Workspace::load(root)
-        .ok()
-        .map(|w| crate::merkle::evaluate_workspace(&w));
     let matches_tex = excerpt_matches_source_tex(root, source_id, &body);
     let auto_verified = !fm.suspect && fm.status != ExcerptStatus::Verified && matches_tex;
     let need_rewrite_fm = auto_verified || (want_verify && fm.status != ExcerptStatus::Verified);
@@ -1994,9 +2003,9 @@ pub fn save_excerpt_raw(
                 {
                     prev.signed_by
                         .clone()
-                        .or_else(|| crate::workspace::resolve_git_user_name(root))
+                        .or_else(|| resolve_git_user_name(root))
                 }
-                _ => crate::workspace::resolve_git_user_name(root),
+                _ => resolve_git_user_name(root),
             };
             write_excerpt_verify_receipt(
                 root,
@@ -2013,20 +2022,10 @@ pub fn save_excerpt_raw(
         // receipt (`OpenedTexExact` or original `HumanVerified` attribution), while edits to
         // `verbatim_body` or forged `status = "verified"` frontmatter surface cleanly as `MOD`
         // or missing-receipt until explicitly re-verified.
-        crate::workspace::atomic_write_bytes(&path, to_write.as_bytes())
-            .map_err(SaveExcerptError::Internal)?;
+        atomic_write_bytes(&path, to_write.as_bytes()).map_err(SaveExcerptError::Internal)?;
     } else {
-        crate::workspace::atomic_write_bytes(&path, to_write.as_bytes())
-            .map_err(SaveExcerptError::Internal)?;
+        atomic_write_bytes(&path, to_write.as_bytes()).map_err(SaveExcerptError::Internal)?;
         remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
-    }
-
-    if let Some(pre) = pre_eval
-        && let Ok(ws_after) = crate::workspace::Workspace::load(root)
-    {
-        let post = crate::merkle::evaluate_workspace(&ws_after);
-        crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post)
-            .map_err(SaveExcerptError::Internal)?;
     }
 
     Ok(SaveExcerptOutcome {
@@ -2044,9 +2043,6 @@ pub fn set_excerpt_status(
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
-    let pre_eval = crate::workspace::Workspace::load(root)
-        .ok()
-        .map(|w| crate::merkle::evaluate_workspace(&w));
     let p = safe_join(
         &root.join("library").join("excerpts"),
         &format!("{source_id}/{excerpt_slug}.md"),
@@ -2062,7 +2058,7 @@ pub fn set_excerpt_status(
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
     if status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&body);
-        let signer = crate::workspace::resolve_git_user_name(root);
+        let signer = resolve_git_user_name(root);
         write_excerpt_verify_receipt(
             root,
             source_id,
@@ -2071,16 +2067,10 @@ pub fn set_excerpt_status(
             ExcerptVerifyMethod::HumanVerified,
             signer,
         )?;
-        crate::workspace::atomic_write_bytes(&p, updated.as_bytes())?;
+        atomic_write_bytes(&p, updated.as_bytes())?;
     } else {
-        crate::workspace::atomic_write_bytes(&p, updated.as_bytes())?;
+        atomic_write_bytes(&p, updated.as_bytes())?;
         remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
-    }
-    if let Some(pre) = pre_eval
-        && let Ok(ws_after) = crate::workspace::Workspace::load(root)
-    {
-        let post = crate::merkle::evaluate_workspace(&ws_after);
-        crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post)?;
     }
     Ok(())
 }

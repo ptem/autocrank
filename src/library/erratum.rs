@@ -1,5 +1,5 @@
 use super::split_excerpt_frontmatter;
-use crate::workspace::{atomic_write_bytes, is_valid_slug, safe_join, serialize_toml_frontmatter};
+use crate::fsutil::{atomic_write_bytes, is_valid_slug, safe_join, serialize_toml_frontmatter};
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::Path;

@@ -4,9 +4,8 @@ use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, ThreadStatus};
 use crate::web::urls;
-use crate::workspace::{
-    ThreadData, ThreadGraph, Workspace, compute_thread_graph, summarize_thread,
-};
+use crate::workspace::{ThreadData, Workspace};
+use crate::workspace_ops::{ThreadGraph, compute_thread_graph, summarize_thread};
 use std::collections::{BTreeMap, BTreeSet};
 
 const LOCK_ICON_11: &str = r#"<svg class="pm-lock-ic" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>"#;
@@ -272,7 +271,7 @@ pub fn render_workspace_lane_html(
 fn edge_visual_kind(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
-    edge: &crate::workspace::ThreadEdge,
+    edge: &crate::workspace_ops::ThreadEdge,
 ) -> &'static str {
     if edge.imported_cards.is_empty() {
         return "declared";
@@ -543,7 +542,7 @@ struct ProjectMapNodePos {
     h: f64,
 }
 
-fn compact_node_stats(s: &crate::workspace::ThreadSummary) -> String {
+fn compact_node_stats(s: &crate::workspace_ops::ThreadSummary) -> String {
     let mut parts = Vec::new();
     if s.claims_total > 0 {
         parts.push(format!("{}/{} ready", s.claims_ready, s.claims_total));

@@ -156,7 +156,7 @@ pub async fn validate_cook_branch_target(ws_root: &Path, branch: &str) -> Result
                 }
             }
             if linked_worktree.is_none()
-                && crate::swarm::is_strictly_inside_autocrank_worktrees(ws_root, &wt_p)
+                && crate::worktree::is_strictly_inside_autocrank_worktrees(ws_root, &wt_p)
             {
                 linked_worktree = Some(wt_p);
             }
@@ -825,7 +825,7 @@ pub async fn merge_cook_branch(
         }
     }
 
-    let landed_msg = match crate::swarm::land_branch_into_workspace_with_options(
+    let landed_msg = match crate::worktree::land_branch_into_workspace_with_options(
         ws_root,
         &insp.info.branch,
         insp.info.linked_worktree.as_deref(),
@@ -833,8 +833,8 @@ pub async fn merge_cook_branch(
     )
     .await?
     {
-        crate::swarm::LandResult::Landed(msg) => msg,
-        crate::swarm::LandResult::Conflict(reason) => {
+        crate::worktree::LandResult::Landed(msg) => msg,
+        crate::worktree::LandResult::Conflict(reason) => {
             bail!(
                 "merge conflict (workspace left clean, branch `{}` preserved): {reason}",
                 insp.info.branch

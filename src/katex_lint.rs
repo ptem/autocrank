@@ -35,15 +35,7 @@ pub(crate) struct ScannedMathSpan {
     pub(crate) kind: MathDelimiterKind,
 }
 
-pub(crate) fn is_escaped_backslash_parity(bytes: &[u8], idx: usize) -> bool {
-    let mut bs = 0usize;
-    let mut j = idx;
-    while j > 0 && bytes[j - 1] == b'\\' {
-        bs += 1;
-        j -= 1;
-    }
-    bs % 2 == 1
-}
+pub(crate) use crate::tex_scan::is_escaped_by_backslashes as is_escaped_backslash_parity;
 
 /// Parse a CommonMark fenced code opener at line start `pos` (0..=3 leading spaces + >=3 `` ` `` or `~`).
 /// Returns `Some((fence_byte, fence_len, line_end_after_nl))`.

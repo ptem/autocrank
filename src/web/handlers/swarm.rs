@@ -216,7 +216,9 @@ pub async fn swarm_preflight_handler(
         entries
     } else {
         let drivers_cfg = cw.drivers();
-        let probed = probe_driver_catalog(&state.root, &drivers_cfg, &cooldowns).await;
+        let ledger_entries = crate::ledger::load_run_ledger(&state.root, None);
+        let probed =
+            probe_driver_catalog(&state.root, &drivers_cfg, &cooldowns, &ledger_entries).await;
         state.swarm.store_driver_catalog(probed.clone());
         probed
     };

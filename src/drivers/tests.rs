@@ -1275,7 +1275,7 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
     };
     drivers.drivers.insert("claude-code".into(), claude_cfg);
     drivers.drivers.insert("agy-cli".into(), agy_cfg);
-    let catalog = probe_driver_catalog(probe_ws.path(), &drivers, &BTreeMap::new()).await;
+    let catalog = probe_driver_catalog(probe_ws.path(), &drivers, &BTreeMap::new(), &[]).await;
     let c_entry = catalog.iter().find(|e| e.name == "claude-code").unwrap();
     assert!(
         c_entry.auth_ok,
@@ -2108,7 +2108,7 @@ async fn tracked_local_configs_and_workspace_probe_binaries_are_rejected() {
             model_family: None,
         },
     );
-    let catalog = probe_driver_catalog(root, &drivers, &BTreeMap::new()).await;
+    let catalog = probe_driver_catalog(root, &drivers, &BTreeMap::new(), &[]).await;
     assert!(
         !pwn_flag.exists(),
         "read-only driver probe must never execute relative or workspace-contained binaries"
@@ -2628,7 +2628,7 @@ async fn http_drivers_support_loopback_invocation_usage_blank_key_cancel_and_mod
     );
     let cat = tokio::time::timeout(
         Duration::from_secs(4),
-        probe_driver_catalog(dir.path(), &drivers, &BTreeMap::new()),
+        probe_driver_catalog(dir.path(), &drivers, &BTreeMap::new(), &[]),
     )
     .await
     .expect("stalled local /models body must respect 1500ms timeout");
@@ -2698,7 +2698,8 @@ async fn ledger_ok_rate_cache_write_tokens_and_agy_dev_system_prompt() {
             model_family: None,
         },
     );
-    let cat = probe_driver_catalog(root, &drivers, &BTreeMap::new()).await;
+    let ledger_entries = crate::ledger::load_run_ledger(root, None);
+    let cat = probe_driver_catalog(root, &drivers, &BTreeMap::new(), &ledger_entries).await;
     let agy = cat.iter().find(|d| d.name == "agy-cli").unwrap();
     let flash = agy
         .models

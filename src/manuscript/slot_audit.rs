@@ -527,80 +527,172 @@ pub fn compute_all_slot_fingerprints(
     compute_slot_fingerprints_inner(ws, ws_eval, insp, None)
 }
 
-fn compute_slot_fingerprints_inner(
-    ws: &Workspace,
-    ws_eval: &WorkspaceEvaluation,
-    insp: &ManuscriptInspection,
-    target_slot: Option<&str>,
-) -> BTreeMap<String, SlotAuditFingerprints> {
-    let collect_context = target_slot.is_some();
-    let engine = insp.manifest.engine;
-    let preamble_macros =
-        extract_preamble_macro_lines(insp.parsed.preamble.as_deref(), engine, insp);
-    let backing_map = insp.manifest.card_backing_map();
-
-    // First pass: find the canonical paired statement slot for each placed `card_ref` (preferring
-    // Statement/Full over StatementSketch/Summary in document order) so `Proof`-only slots hash the
-    // exact statement proved in the manuscript.
+/// First pass: find the canonical paired statement slot for each placed `card_ref` (preferring
+/// Statement/Full over Sketch/Appendix in document order) so `Proof`-only slots hash the exact
+/// statement proved in the manuscript.
+fn collect_paired_statements(insp: &ManuscriptInspection) -> BTreeMap<String, (u8, String, bool)> {
     let mut paired_stmt_by_card: BTreeMap<String, (u8, String, bool)> = BTreeMap::new();
-    let mut record_paired = |card: &str, mode: CardRenderMode, slot_id: &str| {
+    let mut record_paired = |it: &PaperItem| {
+        let PaperItem::Card {
+            card, mode, slot, ..
+        } = it
+        else {
+            return;
+        };
         let rank = match mode {
             CardRenderMode::Statement | CardRenderMode::Full => 2,
             CardRenderMode::Sketch | CardRenderMode::Appendix => 1,
             CardRenderMode::Proof => return,
         };
-        if let Some(si) = insp.slots.get(slot_id) {
-            let norm_cur = normalize_text(&si.current_statement_tex);
-            let modified = matches!(
-                si.state,
-                CardSyncState::LocalOverride | CardSyncState::LocalConflict
-            ) && (si.raw_wrapper_fallback
-                || norm_cur != normalize_text(&si.fresh_statement_tex));
-            let replace = match paired_stmt_by_card.get(card) {
-                None => true,
-                Some((prev_rank, _, _)) => rank > *prev_rank,
-            };
-            if replace {
-                paired_stmt_by_card.insert(card.to_string(), (rank, norm_cur, modified));
-            }
+        let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
+        let Some(si) = insp.slots.get(&slot_id) else {
+            return;
+        };
+        let norm_cur = normalize_text(&si.current_statement_tex);
+        let modified = matches!(
+            si.state,
+            CardSyncState::LocalOverride | CardSyncState::LocalConflict
+        ) && (si.raw_wrapper_fallback
+            || norm_cur != normalize_text(&si.fresh_statement_tex));
+        let replace = paired_stmt_by_card
+            .get(card)
+            .is_none_or(|(prev_rank, _, _)| rank > *prev_rank);
+        if replace {
+            paired_stmt_by_card.insert(card.clone(), (rank, norm_cur, modified));
         }
     };
     for sec in &insp.manifest.sections {
         for it in &sec.items {
-            if let PaperItem::Card {
-                card, mode, slot, ..
-            } = it
-            {
-                let sid = PaperItem::card_slot_id(card, *mode, slot.as_deref());
-                record_paired(card, *mode, &sid);
-            }
+            record_paired(it);
         }
         for sub in &sec.subsections {
             for it in &sub.items {
-                if let PaperItem::Card {
-                    card, mode, slot, ..
-                } = it
-                {
-                    let sid = PaperItem::card_slot_id(card, *mode, slot.as_deref());
-                    record_paired(card, *mode, &sid);
+                record_paired(it);
+            }
+        }
+    }
+    paired_stmt_by_card
+}
+
+struct FingerprintWalker<'a> {
+    ws: &'a Workspace,
+    ws_eval: &'a WorkspaceEvaluation,
+    insp: &'a ManuscriptInspection,
+    target_slot: Option<&'a str>,
+    preamble_macros: Vec<String>,
+    backing_map: BTreeMap<String, Vec<String>>,
+    paired_stmt_by_card: BTreeMap<String, (u8, String, bool)>,
+    defs_hasher: Sha256,
+    setup_blocks: Vec<(String, String)>,
+    placed_statements: Vec<(String, String, String)>,
+    out: BTreeMap<String, SlotAuditFingerprints>,
+}
+
+impl<'a> FingerprintWalker<'a> {
+    fn collect_context(&self) -> bool {
+        self.target_slot.is_some()
+    }
+
+    fn resolve_paired_statement(
+        &self,
+        card: &str,
+        mode: CardRenderMode,
+        want_emit: bool,
+        card_doc: Option<&crate::model::ClaimDoc>,
+        slot_insp: Option<&super::sync::CardSlotInspection>,
+    ) -> (String, bool) {
+        match mode {
+            CardRenderMode::Proof => {
+                if !want_emit {
+                    return (String::new(), false);
                 }
+                if let Some((_, txt, modified)) = self.paired_stmt_by_card.get(card) {
+                    (txt.clone(), *modified)
+                } else {
+                    let fallback = card_doc
+                        .map(|d| normalize_text(&d.statement_section))
+                        .unwrap_or_default();
+                    (fallback, false)
+                }
+            }
+            _ => {
+                let cur = slot_insp
+                    .map(|s| normalize_text(&s.current_statement_tex))
+                    .unwrap_or_default();
+                (cur, false)
             }
         }
     }
 
-    // Second pass: walk document order accumulating incremental SHA-256 over `setup = true` prose
-    // blocks and preceding `DEF` slots (plus prompt context vectors when targeting a single slot).
-    let mut out = BTreeMap::new();
-    let mut defs_hasher = init_preceding_defs_hasher(&preamble_macros);
-    let mut setup_blocks: Vec<(String, String)> = Vec::new();
-    let mut placed_statements: Vec<(String, String, String)> = Vec::new();
-    let mut found_target = false;
+    fn emit_card_fingerprint(
+        &mut self,
+        card: &str,
+        slot_id: &str,
+        slot_insp: Option<&super::sync::CardSlotInspection>,
+        paired_statement_text: &str,
+        paired_statement_modified: bool,
+    ) {
+        let (th, cid) = parse_card_ref("", card);
+        let preceding_defs_sha12 = finalize_sha12(&self.defs_hasher);
+        let card_merkle_hash = self
+            .ws_eval
+            .card(th, cid)
+            .map(|s| s.merkle_hash.clone())
+            .unwrap_or_default();
 
-    let mut visit_item = |item: &PaperItem| -> bool {
+        let mut backing_merkle_hashes = BTreeMap::new();
+        if let Some(backings) = self.backing_map.get(card) {
+            for b in backings {
+                let (bt, bc) = parse_card_ref("", b);
+                let bh = self
+                    .ws_eval
+                    .card(bt, bc)
+                    .map(|s| s.merkle_hash.clone())
+                    .unwrap_or_default();
+                backing_merkle_hashes.insert(b.clone(), bh);
+            }
+        }
+
+        let current_proof_norm = slot_insp
+            .map(|s| normalize_text(&s.current_proof_tex))
+            .unwrap_or_default();
+
+        let (fp_macros, fp_setup, fp_placed) = if self.collect_context() {
+            (
+                self.preamble_macros.clone(),
+                std::mem::take(&mut self.setup_blocks),
+                std::mem::take(&mut self.placed_statements),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
+        let fp = SlotAuditFingerprints {
+            card_ref: card.to_string(),
+            card_merkle_hash,
+            backing_merkle_hashes,
+            slot_stmt_sha12: sha12_str(paired_statement_text),
+            slot_proof_sha12: sha12_str(&current_proof_norm),
+            preceding_defs_sha12,
+            paired_statement_text: if self.collect_context() {
+                paired_statement_text.to_string()
+            } else {
+                String::new()
+            },
+            preamble_macros: fp_macros,
+            preceding_setup_blocks: fp_setup,
+            preceding_placed_statements: fp_placed,
+            paired_statement_modified,
+        };
+        self.out.insert(slot_id.to_string(), fp);
+    }
+
+    fn visit_item(&mut self, item: &PaperItem) -> bool {
         match item {
             PaperItem::Prose { prose, setup, .. } => {
                 if *setup {
-                    let text = insp
+                    let text = self
+                        .insp
                         .parsed
                         .prose_blocks
                         .get(prose)
@@ -608,9 +700,9 @@ fn compute_slot_fingerprints_inner(
                         .unwrap_or_default();
                     if !text.is_empty() {
                         let label = format!("prose:{prose}");
-                        update_preceding_defs_hasher(&mut defs_hasher, &label, &text);
-                        if collect_context {
-                            setup_blocks.push((label, text));
+                        update_preceding_defs_hasher(&mut self.defs_hasher, &label, &text);
+                        if self.collect_context() {
+                            self.setup_blocks.push((label, text));
                         }
                     }
                 }
@@ -621,85 +713,21 @@ fn compute_slot_fingerprints_inner(
             } => {
                 let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
                 let (th, cid) = parse_card_ref("", card);
-                let card_doc = ws.card(th, cid);
-                let slot_insp = insp.slots.get(&slot_id);
-                let want_emit = target_slot.is_none_or(|t| t == slot_id);
-
-                let (paired_statement_text, paired_statement_modified) = match mode {
-                    CardRenderMode::Proof => {
-                        if want_emit {
-                            if let Some((_, txt, modified)) = paired_stmt_by_card.get(card) {
-                                (txt.clone(), *modified)
-                            } else {
-                                let fallback = card_doc
-                                    .map(|d| normalize_text(&d.statement_section))
-                                    .unwrap_or_default();
-                                (fallback, false)
-                            }
-                        } else {
-                            (String::new(), false)
-                        }
-                    }
-                    _ => {
-                        let cur = slot_insp
-                            .map(|s| normalize_text(&s.current_statement_tex))
-                            .unwrap_or_default();
-                        (cur, false)
-                    }
-                };
+                let card_doc = self.ws.card(th, cid);
+                let slot_insp = self.insp.slots.get(&slot_id);
+                let want_emit = self.target_slot.is_none_or(|t| t == slot_id);
+                let (paired_statement_text, paired_statement_modified) =
+                    self.resolve_paired_statement(card, *mode, want_emit, card_doc, slot_insp);
 
                 if want_emit {
-                    let preceding_defs_sha12 = finalize_sha12(&defs_hasher);
-                    let card_merkle_hash = ws_eval
-                        .card(th, cid)
-                        .map(|s| s.merkle_hash.clone())
-                        .unwrap_or_default();
-
-                    let mut backing_merkle_hashes = BTreeMap::new();
-                    if let Some(backings) = backing_map.get(card) {
-                        for b in backings {
-                            let (bt, bc) = parse_card_ref("", b);
-                            let bh = ws_eval
-                                .card(bt, bc)
-                                .map(|s| s.merkle_hash.clone())
-                                .unwrap_or_default();
-                            backing_merkle_hashes.insert(b.clone(), bh);
-                        }
-                    }
-
-                    let current_proof_norm = slot_insp
-                        .map(|s| normalize_text(&s.current_proof_tex))
-                        .unwrap_or_default();
-
-                    let (fp_macros, fp_setup, fp_placed) = if target_slot.is_some() {
-                        (
-                            preamble_macros.clone(),
-                            std::mem::take(&mut setup_blocks),
-                            std::mem::take(&mut placed_statements),
-                        )
-                    } else {
-                        (Vec::new(), Vec::new(), Vec::new())
-                    };
-
-                    let fp = SlotAuditFingerprints {
-                        card_ref: card.clone(),
-                        card_merkle_hash,
-                        backing_merkle_hashes,
-                        slot_stmt_sha12: sha12_str(&paired_statement_text),
-                        slot_proof_sha12: sha12_str(&current_proof_norm),
-                        preceding_defs_sha12,
-                        paired_statement_text: if target_slot.is_some() {
-                            paired_statement_text.clone()
-                        } else {
-                            String::new()
-                        },
-                        preamble_macros: fp_macros,
-                        preceding_setup_blocks: fp_setup,
-                        preceding_placed_statements: fp_placed,
+                    self.emit_card_fingerprint(
+                        card,
+                        &slot_id,
+                        slot_insp,
+                        &paired_statement_text,
                         paired_statement_modified,
-                    };
-                    out.insert(slot_id.clone(), fp);
-                    if target_slot.is_some() {
+                    );
+                    if self.target_slot.is_some() {
                         return true;
                     }
                 }
@@ -709,64 +737,86 @@ fn compute_slot_fingerprints_inner(
                     if card_doc.is_some_and(|d| d.frontmatter.kind == CardKind::Definition) {
                         let label = format!("def:{slot_id}");
                         update_preceding_defs_hasher(
-                            &mut defs_hasher,
+                            &mut self.defs_hasher,
                             &label,
                             &paired_statement_text,
                         );
-                        if collect_context {
-                            setup_blocks.push((label, paired_statement_text.clone()));
+                        if self.collect_context() {
+                            self.setup_blocks
+                                .push((label, paired_statement_text.clone()));
                         }
                     }
-                    if collect_context {
-                        let heading = slot_insp
-                            .map(|s| {
-                                let num = if s.display_number.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" {}", s.display_number)
-                                };
-                                if s.effective_title.is_empty() {
-                                    format!("{}{num}", s.env_label)
-                                } else {
-                                    format!("{}{num} ({})", s.env_label, s.effective_title)
-                                }
-                            })
-                            .unwrap_or_else(|| slot_id.clone());
-                        placed_statements.push((slot_id, heading, paired_statement_text));
+                    if self.collect_context() {
+                        let heading = format_placed_slot_heading(slot_insp, &slot_id);
+                        self.placed_statements
+                            .push((slot_id, heading, paired_statement_text));
                     }
                 }
                 false
             }
         }
+    }
+}
+
+fn format_placed_slot_heading(
+    slot_insp: Option<&super::sync::CardSlotInspection>,
+    slot_id: &str,
+) -> String {
+    slot_insp
+        .map(|s| {
+            let num = if s.display_number.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", s.display_number)
+            };
+            if s.effective_title.is_empty() {
+                format!("{}{num}", s.env_label)
+            } else {
+                format!("{}{num} ({})", s.env_label, s.effective_title)
+            }
+        })
+        .unwrap_or_else(|| slot_id.to_string())
+}
+
+fn compute_slot_fingerprints_inner(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    insp: &ManuscriptInspection,
+    target_slot: Option<&str>,
+) -> BTreeMap<String, SlotAuditFingerprints> {
+    let preamble_macros =
+        extract_preamble_macro_lines(insp.parsed.preamble.as_deref(), insp.manifest.engine, insp);
+    let defs_hasher = init_preceding_defs_hasher(&preamble_macros);
+    let mut walker = FingerprintWalker {
+        ws,
+        ws_eval,
+        insp,
+        target_slot,
+        preamble_macros,
+        backing_map: insp.manifest.card_backing_map(),
+        paired_stmt_by_card: collect_paired_statements(insp),
+        defs_hasher,
+        setup_blocks: Vec::new(),
+        placed_statements: Vec::new(),
+        out: BTreeMap::new(),
     };
 
-    for sec in &insp.manifest.sections {
+    'outer: for sec in &insp.manifest.sections {
         for it in &sec.items {
-            if visit_item(it) {
-                found_target = true;
-                break;
+            if walker.visit_item(it) {
+                break 'outer;
             }
-        }
-        if found_target {
-            break;
         }
         for sub in &sec.subsections {
             for it in &sub.items {
-                if visit_item(it) {
-                    found_target = true;
-                    break;
+                if walker.visit_item(it) {
+                    break 'outer;
                 }
             }
-            if found_target {
-                break;
-            }
-        }
-        if found_target {
-            break;
         }
     }
 
-    out
+    walker.out
 }
 
 pub fn slot_mode_has_statement(mode: CardRenderMode) -> bool {

@@ -1,0 +1,96 @@
+//! Pure leaf graph algorithms (Kahn topological sort and dense `u64` bitset transitive closure).
+//!
+//! Leaf module: zero imports from any other `crate::*` module.
+
+use std::collections::VecDeque;
+
+/// Compute Kahn topological order for a directed graph with `n` vertices and outgoing adjacency
+/// `fwd` (`u -> v`) plus initial in-degrees `indeg`.
+/// Returns all `n` vertices iff the graph is a DAG; otherwise returns only the acyclic prefix.
+pub fn kahn_topo_order(n: usize, fwd: &[Vec<usize>], indeg: &[usize]) -> Vec<usize> {
+    let mut rem = indeg.to_vec();
+    let mut q: VecDeque<usize> = (0..n).filter(|&i| rem[i] == 0).collect();
+    let mut topo = Vec::with_capacity(n);
+    while let Some(u) = q.pop_front() {
+        topo.push(u);
+        for &v in &fwd[u] {
+            rem[v] -= 1;
+            if rem[v] == 0 {
+                q.push_back(v);
+            }
+        }
+    }
+    topo
+}
+
+/// Propagate dense `u64` bitsets along `neighbors` (`O(E * N / 64)` single pass when `topo.len() == n`,
+/// cycle-safe fixed-point fallback otherwise).
+///
+/// For each vertex `v` and each `u in neighbors[v]`, sets `u` in `bits[v]` when `include_seed(u)`
+/// is true and ORs `bits[u]` into `bits[v]`. Set `reverse_topo = true` when `neighbors` points
+/// forward (`fwd`, downstream closure) and `false` when `neighbors` points backward (`deps`, upstream closure).
+pub fn compute_bitset_closure(
+    n: usize,
+    neighbors: &[Vec<usize>],
+    topo: &[usize],
+    reverse_topo: bool,
+    include_seed: impl Fn(usize) -> bool,
+) -> (Vec<u64>, usize) {
+    let words = n.div_ceil(64);
+    let mut bits = vec![0u64; n * words];
+    let step = |v: usize, bits: &mut [u64]| -> bool {
+        let mut changed = false;
+        let v_off = v * words;
+        for &u in &neighbors[v] {
+            if include_seed(u) {
+                let (uw, ub) = (u / 64, 1u64 << (u % 64));
+                if bits[v_off + uw] & ub == 0 {
+                    bits[v_off + uw] |= ub;
+                    changed = true;
+                }
+            }
+            let u_off = u * words;
+            for w in 0..words {
+                let next = bits[v_off + w] | bits[u_off + w];
+                if next != bits[v_off + w] {
+                    bits[v_off + w] = next;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    };
+
+    if topo.len() == n {
+        if reverse_topo {
+            for &v in topo.iter().rev() {
+                step(v, &mut bits);
+            }
+        } else {
+            for &v in topo {
+                step(v, &mut bits);
+            }
+        }
+    } else {
+        loop {
+            let mut changed = false;
+            if reverse_topo {
+                for v in (0..n).rev() {
+                    if step(v, &mut bits) {
+                        changed = true;
+                    }
+                }
+            } else {
+                for v in 0..n {
+                    if step(v, &mut bits) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    (bits, words)
+}

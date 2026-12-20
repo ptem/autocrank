@@ -3,8 +3,11 @@ use super::{
     save_library_index, split_excerpt_body, split_excerpt_frontmatter,
     write_excerpt_verify_receipt,
 };
+use crate::fsutil::{
+    atomic_write_bytes, is_valid_slug, resolve_git_user_name, safe_join,
+    serialize_toml_frontmatter, sha256_bytes,
+};
 use crate::model::*;
-use crate::workspace::{is_valid_slug, safe_join};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -93,10 +96,7 @@ pub fn verify_all_source_excerpts_with_options(
     if !lib.index.sources.contains_key(source_id) {
         bail!("unknown library source `{source_id}`");
     }
-    let pre_eval = crate::workspace::Workspace::load(root)
-        .ok()
-        .map(|w| crate::merkle::evaluate_workspace(&w));
-    let signer = crate::workspace::resolve_git_user_name(root);
+    let signer = resolve_git_user_name(root);
     let mut verified_count = 0usize;
     if let Some(ex_map) = lib.excerpts.get(source_id) {
         for (ex_slug, ex_doc) in ex_map {
@@ -128,20 +128,12 @@ pub fn verify_all_source_excerpts_with_options(
                 signer.clone(),
             )?;
             fm.status = ExcerptStatus::Verified;
-            let updated = crate::workspace::serialize_toml_frontmatter(&fm, &body)?;
-            crate::workspace::atomic_write_bytes(&p, updated.as_bytes())?;
+            let updated = serialize_toml_frontmatter(&fm, &body)?;
+            atomic_write_bytes(&p, updated.as_bytes())?;
             verified_count += 1;
         }
     }
-    let mut restamped = 0usize;
-    if verified_count > 0
-        && let Some(pre) = pre_eval
-        && let Ok(ws_after) = crate::workspace::Workspace::load(root)
-    {
-        let post = crate::merkle::evaluate_workspace(&ws_after);
-        restamped = crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post)?;
-    }
-    Ok((verified_count, restamped))
+    Ok((verified_count, 0))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -237,7 +229,7 @@ pub fn commit_verified_excerpts(
             )));
         }
         let bytes = fs::read(&path).map_err(|e| BatchVerifyError::Internal(e.into()))?;
-        let raw_sha = crate::merkle::sha256_bytes(&bytes);
+        let raw_sha = sha256_bytes(&bytes);
         let raw = String::from_utf8(bytes)
             .map_err(|e| BatchVerifyError::Internal(anyhow::anyhow!("invalid UTF-8: {e}")))?;
         let (fm, body) = split_excerpt_frontmatter(&raw)
@@ -300,10 +292,7 @@ pub fn commit_verified_excerpts(
         )));
     }
 
-    let pre_eval = crate::workspace::Workspace::load(root)
-        .ok()
-        .map(|w| crate::merkle::evaluate_workspace(&w));
-    let signer = crate::workspace::resolve_git_user_name(root);
+    let signer = resolve_git_user_name(root);
     let mut verified = Vec::new();
     let mut reverted = Vec::new();
 
@@ -322,18 +311,18 @@ pub fn commit_verified_excerpts(
                 )
                 .map_err(BatchVerifyError::Internal)?;
                 p.fm.status = ExcerptStatus::Verified;
-                let updated = crate::workspace::serialize_toml_frontmatter(&p.fm, &p.body)
+                let updated = serialize_toml_frontmatter(&p.fm, &p.body)
                     .map_err(BatchVerifyError::Internal)?;
-                crate::workspace::atomic_write_bytes(&p.path, updated.as_bytes())
+                atomic_write_bytes(&p.path, updated.as_bytes())
                     .map_err(BatchVerifyError::Internal)?;
                 verified.push(ex_ref);
             }
             BatchVerifyAction::RevertDraft => {
                 // Crash-safe order: frontmatter `status = "draft"` first, then remove receipt.
                 p.fm.status = ExcerptStatus::Draft;
-                let updated = crate::workspace::serialize_toml_frontmatter(&p.fm, &p.body)
+                let updated = serialize_toml_frontmatter(&p.fm, &p.body)
                     .map_err(BatchVerifyError::Internal)?;
-                crate::workspace::atomic_write_bytes(&p.path, updated.as_bytes())
+                atomic_write_bytes(&p.path, updated.as_bytes())
                     .map_err(BatchVerifyError::Internal)?;
                 remove_excerpt_verify_receipt(root, &p.source, &p.excerpt);
                 reverted.push(ex_ref);
@@ -341,19 +330,9 @@ pub fn commit_verified_excerpts(
         }
     }
 
-    let mut restamped_cards = 0usize;
-    if (!verified.is_empty() || !reverted.is_empty())
-        && let Some(pre) = pre_eval
-        && let Ok(ws_after) = crate::workspace::Workspace::load(root)
-    {
-        let post = crate::merkle::evaluate_workspace(&ws_after);
-        restamped_cards = crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post)
-            .map_err(BatchVerifyError::Internal)?;
-    }
-
     Ok(BatchVerifyOutcome {
         verified,
         reverted,
-        restamped_cards,
+        restamped_cards: 0,
     })
 }

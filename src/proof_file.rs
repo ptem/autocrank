@@ -1,6 +1,5 @@
 mod cache;
-use crate::merkle::{canonicalize_text, sha256_bytes};
-use crate::workspace::safe_join;
+use crate::fsutil::{canonicalize_text, safe_join, sha256_bytes};
 pub use cache::ProofFileCache;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -444,15 +443,7 @@ fn strip_typst_proof_wrapper(masked_proof: &str) -> String {
 // TeX masking, label extraction, proof pairing, and transitive macro closure
 // ============================================================================
 
-pub(crate) fn is_escaped_by_backslashes(bytes: &[u8], idx: usize) -> bool {
-    let mut backslashes = 0usize;
-    let mut j = idx;
-    while j > 0 && bytes[j - 1] == b'\\' {
-        backslashes += 1;
-        j -= 1;
-    }
-    backslashes % 2 == 1
-}
+pub(crate) use crate::tex_scan::is_escaped_by_backslashes;
 
 fn try_mask_tex_verb(src: &str, i: usize, out: &mut [u8]) -> Option<usize> {
     let bytes = src.as_bytes();
@@ -1076,124 +1067,14 @@ fn scan_tex_control_sequences(masked: &str) -> Vec<String> {
 /// Mask Typst line comments (`//`), nested block comments (`/* ... */`), raw blocks (`` `...` ``),
 /// and double-quoted string interiors with ASCII spaces while preserving byte length and `\n`.
 pub(crate) fn mask_typst_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = bytes.to_vec();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        // Line comment `// ... \n`
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        // Nested block comment `/* ... */`
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] != b'\n' {
-                        out[i] = b' ';
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Raw backtick spans (inline `` `...` `` or fenced ```` ```...``` ````)
-        if bytes[i] == b'`' {
-            let mut ticks = 0usize;
-            while i + ticks < len && bytes[i + ticks] == b'`' {
-                ticks += 1;
-            }
-            let body_start = i + ticks;
-            let mut k = body_start;
-            let mut found_end = len;
-            while k < len {
-                if bytes[k] == b'`' {
-                    let mut close_ticks = 0usize;
-                    while k + close_ticks < len && bytes[k + close_ticks] == b'`' {
-                        close_ticks += 1;
-                    }
-                    if close_ticks >= ticks {
-                        found_end = k;
-                        k += close_ticks;
-                        break;
-                    }
-                    k += close_ticks;
-                } else {
-                    k += 1;
-                }
-            }
-            for b in &mut out[body_start..found_end] {
-                if *b != b'\n' {
-                    *b = b' ';
-                }
-            }
-            i = k;
-            continue;
-        }
-        // String literal `"..."`: only mask when closed before a blank line (`\n\n`) or EOF so
-        // an unmatched smart quote `"` in Typst markup prose never swallows subsequent labels/defs.
-        if bytes[i] == b'"' && !is_escaped_by_backslashes(bytes, i) {
-            let mut k = i + 1;
-            let mut closed = None;
-            while k < len {
-                if bytes[k] == b'\\' && k + 1 < len {
-                    k += 2;
-                    continue;
-                }
-                if bytes[k] == b'"' {
-                    closed = Some(k);
-                    break;
-                }
-                if bytes[k] == b'\n' {
-                    let mut p = k + 1;
-                    while p < len && matches!(bytes[p], b' ' | b'\t' | b'\r') {
-                        p += 1;
-                    }
-                    if p < len && bytes[p] == b'\n' {
-                        break;
-                    }
-                }
-                k += 1;
-            }
-            if let Some(close_idx) = closed {
-                for b in &mut out[i + 1..close_idx] {
-                    if *b != b'\n' {
-                        *b = b' ';
-                    }
-                }
-                i = close_idx + 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        i += 1;
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "only ASCII comment bytes are replaced with ASCII spaces"
-    )]
-    String::from_utf8(out).expect("mask_typst_comments preserves valid UTF-8")
+    crate::tex_scan::mask_typst(
+        src,
+        crate::tex_scan::TypstMaskOptions {
+            mask_raw_body: true,
+            mask_raw_delims: false,
+            mask_strings: true,
+        },
+    )
 }
 
 /// Build a same-length delimiter-matching mask over `mask_typst_comments` output: masks interior

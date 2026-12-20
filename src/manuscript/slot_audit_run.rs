@@ -5,10 +5,7 @@ use super::slot_audit::{
     resolve_slot_id, save_manuscript_slot_receipts, slot_mode_has_proof, slot_mode_has_statement,
 };
 use super::sync::ManuscriptInspection;
-use crate::drivers::{
-    DriverConfig, DriverInvocation, DriverRole, InvokeOptions,
-    invoke_driver_with_options_streaming, is_cook_worker_env,
-};
+use crate::drivers::{DriverConfig, DriverInvocation, is_cook_worker_env};
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, ClaimDoc, EffortLevel, is_none_like};
 use crate::referee::defs::collect_transitive_defs_workspace;
@@ -656,10 +653,6 @@ pub fn parse_slot_proof_output(text: &str) -> Result<ParsedSlotProofOutput> {
     })
 }
 
-fn is_cancelled(cancel_rx: &Option<watch::Receiver<bool>>) -> bool {
-    cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
-}
-
 fn persist_slot_receipt(
     root: &Path,
     slug: &str,
@@ -682,41 +675,20 @@ async fn invoke_slot_audit_driver(
     timeout_label: &str,
     opts: &SlotAuditExecOptions<'_>,
 ) -> Result<Option<DriverInvocation>> {
-    if is_cancelled(&opts.cancel_rx) {
-        return Ok(None);
-    }
-    let invoke_opts = InvokeOptions {
-        role: DriverRole::Referee,
+    crate::referee::invoke_blind_referee_once(crate::referee::BlindAuditInvokeParams {
+        driver_name: opts.driver_name,
+        driver: opts.driver,
+        prompt,
+        system_prompt,
+        cwd: opts.ws_root,
         model: opts.model.clone(),
-        effort: Some(opts.effort),
-        no_session_persistence: true,
-        cook_worker: true,
-        system_prompt: Some(system_prompt.into()),
-    };
-    let timeout = opts.step_timeout.unwrap_or(Duration::from_secs(900));
-    let inv_res = tokio::time::timeout(
-        timeout,
-        invoke_driver_with_options_streaming(
-            opts.driver,
-            prompt,
-            opts.ws_root,
-            &invoke_opts,
-            opts.log_tx,
-            opts.cancel_rx.clone(),
-        ),
-    )
-    .await;
-    if is_cancelled(&opts.cancel_rx) {
-        return Ok(None);
-    }
-    let inv = inv_res.map_err(|_| {
-        anyhow!(
-            "{timeout_label} referee `{}` timed out after {}s",
-            opts.driver_name,
-            timeout.as_secs()
-        )
-    })??;
-    Ok(Some(inv))
+        effort: opts.effort,
+        step_timeout: opts.step_timeout,
+        timeout_label,
+        log_tx: opts.log_tx,
+        cancel_rx: opts.cancel_rx.clone(),
+    })
+    .await
 }
 
 fn non_empty_override(opt: Option<&str>, fallback: String) -> String {
@@ -1060,7 +1032,8 @@ mod tests {
     };
     use crate::merkle::evaluate_workspace;
     use crate::model::VerificationMode;
-    use crate::workspace::{create_thread, execute_move_cards, init_workspace, plan_move_cards};
+    use crate::refactor::{execute_move_cards, plan_move_cards};
+    use crate::workspace::{create_thread, init_workspace};
     use tempfile::tempdir;
 
     #[test]

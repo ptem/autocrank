@@ -256,15 +256,7 @@ async fn run_cook_bound_check(
     }
 }
 
-/// Process-wide mutex serializing `git worktree add`, `worktree remove`, and `worktree prune`
-/// so concurrent Cook/Swarm workers never race inside `.git/worktrees/*/commondir`.
-///
-/// Global lock hierarchy (strict partial order, never reversed):
-/// `sync_lock` -> `evidence_lock` -> `worktree_lock()`.
-pub(crate) fn worktree_lock() -> &'static tokio::sync::Mutex<()> {
-    static WORKTREE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    WORKTREE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
+pub(crate) use crate::worktree::worktree_lock;
 
 /// Callback fired right after `git worktree add` succeeds so callers (like Swarm) can record
 /// the linked worktree path and `base_sha` before any worker step runs or fails.
@@ -489,7 +481,7 @@ async fn prepare_cook_worktree(
             .map(|f| (f.thread, f.card))
             .collect()
     };
-    let env_pre = crate::swarm::inspect_targets_env_preflight(&ws_pre, &pre_targets);
+    let env_pre = crate::worktree::inspect_targets_env_preflight(&ws_pre, &pre_targets);
     if !env_pre.ok {
         let details: Vec<String> = env_pre
             .blockers
@@ -501,7 +493,7 @@ async fn prepare_cook_worktree(
             .collect();
         bail!("environment preflight failed: {}", details.join(" | "));
     }
-    let git_pre = crate::swarm::inspect_git_preflight(&ws_pre, &pre_targets).await;
+    let git_pre = crate::worktree::inspect_git_preflight(&ws_pre, &pre_targets).await;
     if !git_pre.blockers.is_empty() {
         let details: Vec<String> = git_pre
             .blockers
@@ -1914,15 +1906,32 @@ async fn cleanup_if_untouched_worktree(
     {
         return;
     }
-    if let Some(wt_str) = wt_dir.to_str() {
-        let _ = run_git(ws_root, &["worktree", "remove", "--force", "--", wt_str]).await;
+    let mut warnings = Vec::new();
+    if let Some(wt_str) = wt_dir.to_str()
+        && let Err(e) = run_git(ws_root, &["worktree", "remove", "--force", "--", wt_str]).await
+    {
+        warnings.push(format!("worktree remove: {e}"));
     }
-    let _ = run_git(ws_root, &["worktree", "prune"]).await;
-    let _ = run_git(ws_root, &["branch", "-D", "--", branch]).await;
-    emit(
-        log_tx,
-        format!("[cook] cleaned up untouched worktree and empty branch `{branch}`."),
-    );
+    if let Err(e) = run_git(ws_root, &["worktree", "prune"]).await {
+        warnings.push(format!("worktree prune: {e}"));
+    }
+    if let Err(e) = run_git(ws_root, &["branch", "-D", "--", branch]).await {
+        warnings.push(format!("branch -D `{branch}`: {e}"));
+    }
+    if warnings.is_empty() {
+        emit(
+            log_tx,
+            format!("[cook] cleaned up untouched worktree and empty branch `{branch}`."),
+        );
+    } else {
+        emit(
+            log_tx,
+            format!(
+                "[cook] warning: partial cleanup of untouched worktree `{branch}`: {}",
+                warnings.join("; ")
+            ),
+        );
+    }
 }
 
 #[cfg(test)]

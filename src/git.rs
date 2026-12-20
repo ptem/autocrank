@@ -379,6 +379,74 @@ impl Drop for GitBatchReader {
     }
 }
 
+/// Result of an async `git` subprocess invocation.
+#[derive(Debug, Clone)]
+pub(crate) struct GitOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl GitOutput {
+    pub(crate) fn success(&self) -> bool {
+        self.code == 0
+    }
+}
+
+/// Canonical non-interactive async `git` runner: disables path quoting and terminal prompts,
+/// sets `GIT_SSH_COMMAND="ssh -o BatchMode=yes"` when unset, and enables `kill_on_drop(true)`
+/// whenever a timeout is supplied so cancelled or timed-out subprocesses are never orphaned.
+pub(crate) async fn run_git_raw(
+    root: &Path,
+    args: &[&str],
+    timeout_secs: Option<u64>,
+) -> anyhow::Result<GitOutput> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["-c", "core.quotePath=false"])
+        .args(args)
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(timeout_secs.is_some());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let fut = cmd.output();
+    let out = match timeout_secs {
+        Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), fut)
+            .await
+            .map_err(|_| anyhow::anyhow!("git {} timed out after {secs}s", args.join(" ")))?,
+        None => fut.await,
+    };
+    let out = anyhow::Context::with_context(out, || format!("failed to spawn git {args:?}"))?;
+    Ok(GitOutput {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    })
+}
+
+/// Parse `git worktree list --porcelain` output into `(worktree_path, optional_local_branch)`.
+pub(crate) fn parse_worktree_list_porcelain(stdout: &str) -> Vec<(PathBuf, Option<String>)> {
+    let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch: Option<String> = None;
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            if let Some(p) = cur_path.take() {
+                entries.push((p, cur_branch.take()));
+            }
+        } else if let Some(rest) = line.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(rest.trim()));
+        } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
+            cur_branch = Some(rest.trim().to_string());
+        }
+    }
+    if let Some(p) = cur_path {
+        entries.push((p, cur_branch));
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

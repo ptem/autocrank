@@ -35,7 +35,7 @@ pub fn export_static_site_with_opts(
     include_notes: bool,
 ) -> Result<ExportStats> {
     let ws = Workspace::load(root)?;
-    let Some(first_slug) = crate::workspace::default_landing_thread_slug(&ws) else {
+    let Some(first_slug) = crate::workspace_ops::default_landing_thread_slug(&ws) else {
         bail!("workspace has no threads to export");
     };
     let active_thread = &ws.threads[&first_slug];

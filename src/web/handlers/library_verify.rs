@@ -1,11 +1,14 @@
 use crate::library::{
-    BatchVerifyError, BatchVerifyItem, SaveExcerptError, StructuredExcerptEdit,
-    accept_tex_match_for_excerpt, commit_verified_excerpts, edit_excerpt_structured,
-    excerpt_body_hash, load_library,
+    BatchVerifyError, BatchVerifyItem, SaveExcerptError, StructuredExcerptEdit, excerpt_body_hash,
+    load_library,
 };
 use crate::web::http::{json_error, verify_mutation};
 use crate::web::state::AppState;
 use crate::workspace::is_valid_slug;
+use crate::workspace_ops::{
+    accept_tex_match_and_restamp, commit_verified_excerpts_and_restamp,
+    edit_excerpt_structured_and_restamp,
+};
 use axum::{
     Json,
     extract::{Path as AxPath, State},
@@ -67,7 +70,14 @@ pub async fn library_edit_excerpt_handler(
         conventions: payload.conventions,
     };
     let res = tokio::task::spawn_blocking(move || {
-        let out = edit_excerpt_structured(&root, &src_bg, &ex_bg, &sha, &fields, want_verify)?;
+        let out = edit_excerpt_structured_and_restamp(
+            &root,
+            &src_bg,
+            &ex_bg,
+            &sha,
+            &fields,
+            want_verify,
+        )?;
         let lib = load_library(&root);
         let doc = lib.excerpts.get(&src_bg).and_then(|m| m.get(&ex_bg));
         let new_raw_sha = doc
@@ -133,7 +143,7 @@ pub async fn library_accept_tex_handler(
     let sha = payload.expected_sha256;
     let sel = payload.selector;
     let res = tokio::task::spawn_blocking(move || {
-        accept_tex_match_for_excerpt(&root, &src_bg, &ex_bg, &sha, &sel)
+        accept_tex_match_and_restamp(&root, &src_bg, &ex_bg, &sha, &sel)
     })
     .await;
     match res {
@@ -176,7 +186,9 @@ pub async fn library_verify_commit_handler(
     let _ev_guard = state.evidence_lock.lock().await;
     let root = state.root.clone();
     let items = payload.items;
-    let res = tokio::task::spawn_blocking(move || commit_verified_excerpts(&root, &items)).await;
+    let res =
+        tokio::task::spawn_blocking(move || commit_verified_excerpts_and_restamp(&root, &items))
+            .await;
     match res {
         Ok(Ok(out)) => axum::Json(serde_json::json!({
             "ok": true,

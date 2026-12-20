@@ -20,7 +20,7 @@ _USE_STMT_RE = re.compile(
 _INLINE_PATH_RE = re.compile(r"(::)?\b([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+)")
 _AS_ALIAS_RE = re.compile(r"\s+as\s+")
 
-DEFAULT_PURE_LEAVES: list[str] = ["git", "identifiers", "subprocess"]
+DEFAULT_PURE_LEAVES: list[str] = ["dag", "diff", "fsutil", "git", "identifiers", "subprocess", "tex_scan"]
 DAG_CAP_KEYS = (
     "top_max_scc_size",
     "top_scc_count",

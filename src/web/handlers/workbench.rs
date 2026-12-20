@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
-    if let Some(first) = crate::workspace::default_landing_thread_slug(&ws) {
+    if let Some(first) = crate::workspace_ops::default_landing_thread_slug(&ws) {
         let has_cards = ws
             .threads
             .get(&first)

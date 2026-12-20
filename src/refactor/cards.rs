@@ -2,10 +2,7 @@ use super::refactor_rewrite::{
     WikilinkRewriteCtx, rewrite_card_notes_section, rewrite_manuscript_card_refs, rewrite_ref_list,
     rewrite_unhashed_wikilinks,
 };
-use super::{
-    Workspace, atomic_write_bytes, is_valid_slug, promote_convention, safe_join,
-    serialize_toml_frontmatter, split_frontmatter, write_thread_config,
-};
+use super::thread_ops::{promote_convention, write_thread_config};
 use crate::library::parse_source_ref;
 use crate::manuscript::{PaperItem, list_manuscripts, load_paper_manifest};
 use crate::merkle::{
@@ -13,6 +10,10 @@ use crate::merkle::{
 };
 use crate::model::{CheckKind, ThreadStatus};
 use crate::proof_file::{proof_file_path_str, resolve_proof_file};
+use crate::workspace::{
+    ThreadData, Workspace, atomic_write_bytes, is_valid_slug, safe_join,
+    serialize_toml_frontmatter, split_frontmatter,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -158,8 +159,8 @@ fn conventions_match(a: &crate::model::Convention, b: &crate::model::Convention)
 }
 
 fn check_moved_files(
-    src_td: &super::ThreadData,
-    dst_td: Option<&super::ThreadData>,
+    src_td: &ThreadData,
+    dst_td: Option<&ThreadData>,
     src_thread: &str,
     dst_thread: &str,
     moved_set: &BTreeSet<String>,
@@ -237,8 +238,8 @@ fn check_moved_files(
 
 fn plan_conventions_and_sources(
     ws: &Workspace,
-    src_td: &super::ThreadData,
-    dst_td: Option<&super::ThreadData>,
+    src_td: &ThreadData,
+    dst_td: Option<&ThreadData>,
     src_thread: &str,
     dst_thread: &str,
     moved_set: &BTreeSet<String>,
@@ -812,10 +813,10 @@ mod tests {
     };
     use crate::markdown::render_markdown_for_card;
     use crate::model::{CardKind, EpistemicState, RefereeRecord, RefereeVerdict, VerificationMode};
+    use crate::refactor::{ExtractThreadOptions, extract_thread, merge_thread, settle_thread};
     use crate::workspace::{
-        CardLinkField, ExtractThreadOptions, InitOptions, add_convention, add_shared_convention,
-        create_card_from_title, create_thread_with_imports, extract_thread,
-        init_workspace_with_options, merge_thread, settle_thread, update_claim_link,
+        CardLinkField, InitOptions, add_convention, add_shared_convention, create_card_from_title,
+        create_thread_with_imports, init_workspace_with_options, update_claim_link,
     };
     use chrono::Utc;
     use tempfile::tempdir;

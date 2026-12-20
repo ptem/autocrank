@@ -888,7 +888,7 @@ pub async fn verify_claim_handler(
     let note_bg = form.note;
     let card_url = format!("/t/{thread}/c/{claim}");
     let out = tokio::task::spawn_blocking(move || {
-        crate::workspace::record_human_signoff(&ws, &thread_bg, &claim_bg, &note_bg, waive_gap)
+        crate::workspace_ops::record_human_signoff(&ws, &thread_bg, &claim_bg, &note_bg, waive_gap)
     })
     .await
     .map_err(|e| {
@@ -900,16 +900,16 @@ pub async fn verify_claim_handler(
         )
     })?
     .map_err(|err| match err {
-        crate::workspace::HumanSignoffError::NotFound(m) => {
+        crate::workspace_ops::HumanSignoffError::NotFound(m) => {
             card_action_err(&headers, &card_url, StatusCode::NOT_FOUND, m)
         }
-        crate::workspace::HumanSignoffError::Validation(m) => {
+        crate::workspace_ops::HumanSignoffError::Validation(m) => {
             card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, m)
         }
-        crate::workspace::HumanSignoffError::Conflict(m) => {
+        crate::workspace_ops::HumanSignoffError::Conflict(m) => {
             card_action_err(&headers, &card_url, StatusCode::CONFLICT, m)
         }
-        crate::workspace::HumanSignoffError::Internal(e) => card_action_err(
+        crate::workspace_ops::HumanSignoffError::Internal(e) => card_action_err(
             &headers,
             &card_url,
             StatusCode::INTERNAL_SERVER_ERROR,

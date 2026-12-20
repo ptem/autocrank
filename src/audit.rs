@@ -3,8 +3,7 @@ use crate::frontier::{build_reverse_adjacency, collect_downstream_cards};
 use crate::library::{EffectiveExcerptStatus, parse_source_ref};
 use crate::merge::scan_workspace_conflict_markers;
 use crate::merkle::{
-    CardKey, WorkspaceEvaluation, current_check_file_hashes, is_check_receipt_current_for_state,
-    parse_card_ref, sha256_file,
+    CardKey, WorkspaceEvaluation, is_check_receipt_current_for_state, parse_card_ref, sha256_file,
 };
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace, safe_join};
@@ -1040,7 +1039,7 @@ fn collect_integrity_and_parse_errors(
             }
         }
     }
-    for err in crate::workspace::validate_thread_configs(ws, thread_filter).0 {
+    for err in crate::workspace_ops::validate_thread_configs(ws, thread_filter).0 {
         integrity_set.insert(sanitize_audit_text(ws, &err));
     }
 
@@ -1374,8 +1373,12 @@ fn collect_claim_audit_summaries(
         }
 
         if let Some(ev) = ev_opt {
-            let cur_check_hashes = current_check_file_hashes(td, doc);
-            let ref_sum = summarize_card_referee_audit(ev, st, &cur_check_hashes, drivers);
+            let empty_hashes = BTreeMap::new();
+            let cur_hashes = st
+                .current_check_file_hashes
+                .as_ref()
+                .unwrap_or(&empty_hashes);
+            let ref_sum = summarize_card_referee_audit(ev, st, cur_hashes, drivers);
 
             if st.referee_gap_waived
                 && let Some(ref hs) = ev.human_signoff
@@ -1631,7 +1634,7 @@ pub fn build_audit_report(
     }
 
     let in_scope_threads = thread_filter.map_or_else(
-        || crate::workspace::non_parked_thread_slugs(ws),
+        || crate::workspace_ops::non_parked_thread_slugs(ws),
         |tf| [tf.to_string()].into_iter().collect(),
     );
 
@@ -1647,17 +1650,17 @@ pub fn build_audit_report(
         }
     }
 
-    let cone = crate::workspace::collect_card_cone_paths(
+    let cone = crate::workspace_ops::collect_card_cone_paths(
         ws,
         in_scope_active.iter().cloned(),
-        crate::workspace::ConePathOptions {
+        crate::workspace_ops::ConePathOptions {
             include_formal_thread_configs: true,
             include_evidence: true,
             include_transcripts: true,
             skip_dead_end_expansion: true,
             only_existing_deps: true,
             skip_audited_excerpt: true,
-            ..crate::workspace::ConePathOptions::default()
+            ..crate::workspace_ops::ConePathOptions::default()
         },
     );
     let (cone_cards, cone_paths) = (cone.cards, cone.paths);
@@ -2027,7 +2030,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::merkle::evaluate_workspace;
+    use crate::merkle::{current_check_file_hashes, evaluate_workspace};
     use crate::workspace::{create_thread, init_workspace, lock_card_statement};
     use chrono::Utc;
     use std::fs;

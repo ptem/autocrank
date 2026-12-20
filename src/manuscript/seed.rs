@@ -6,7 +6,8 @@ use super::model::{
 use super::sync::{CardSyncAction, sync_manuscript_files};
 use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, Lifecycle};
-use crate::workspace::{ConePathOptions, Workspace, collect_card_cone_paths};
+use crate::workspace::Workspace;
+use crate::workspace_ops::{ConePathOptions, collect_card_cone_paths};
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};

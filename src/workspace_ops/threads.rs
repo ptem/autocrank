@@ -1,6 +1,6 @@
-use super::Workspace;
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, Lifecycle, ThreadStatus, VerificationMode};
+use crate::workspace::Workspace;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -608,12 +608,15 @@ mod tests {
     use crate::frontier::{FrontierReason, compute_next_frontier};
     use crate::merkle::evaluate_workspace;
     use crate::model::{RefereeRecord, RefereeVerdict};
-    use crate::workspace::{
-        CardLinkField, InitOptions, ThreadEditSpec, create_card_from_title,
-        create_thread_with_imports, edit_thread_config, init_workspace_with_options,
-        render_thread_context, render_workspace_context, reopen_thread, set_thread_parked,
-        settle_thread, update_claim_link, update_thread_exports,
+    use crate::refactor::{
+        ThreadEditSpec, edit_thread_config, reopen_thread, set_thread_parked, settle_thread,
+        update_thread_exports,
     };
+    use crate::workspace::{
+        CardLinkField, InitOptions, create_card_from_title, create_thread_with_imports,
+        init_workspace_with_options, update_claim_link,
+    };
+    use crate::workspace_ops::{render_thread_context, render_workspace_context};
     use chrono::Utc;
     use std::fs;
     use tempfile::tempdir;

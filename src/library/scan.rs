@@ -3,8 +3,8 @@ use super::{
     MAX_TRANSCRIPT_BYTES, mutate_library_index, resolve_local_pdf_blob, safe_join_strict_child,
     validate_library_subpath, validate_library_tex_dir,
 };
+use crate::fsutil::{is_valid_slug, slugify};
 use crate::model::LibrarySource;
-use crate::workspace::{is_valid_slug, slugify};
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::fs;

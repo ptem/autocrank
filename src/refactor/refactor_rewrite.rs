@@ -1,10 +1,9 @@
-use super::atomic_write_bytes;
-use super::card_doc::{FenceState, is_h2_heading, match_h2_keyword};
 use crate::katex_lint::{
     advance_code_or_fence, is_escaped_backslash_parity, scan_markdown_math_spans,
 };
 use crate::manuscript::{PaperItem, load_paper_manifest, manuscript_dir, save_paper_manifest};
 use crate::merkle::parse_card_ref;
+use crate::workspace::{FenceState, atomic_write_bytes, is_h2_heading, match_h2_keyword};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

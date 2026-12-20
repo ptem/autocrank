@@ -1,6 +1,7 @@
-use super::{Workspace, compute_thread_graph, summarize_thread};
+use super::{compute_thread_graph, summarize_thread};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::ThreadStatus;
+use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn first_nonempty_compact_line(text: &str, max_chars: usize) -> Option<String> {

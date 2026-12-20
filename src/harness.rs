@@ -1286,7 +1286,7 @@ fn collect_post_edit_feedback(ws_root: &Path, edited_rel: &Path) -> (Vec<String>
 
     let ws_eval = evaluate_workspace(&ws);
     errs.extend(ws_eval.diagnostics.clone());
-    let (tc_errs, tc_warns) = crate::workspace::validate_thread_configs(&ws, None);
+    let (tc_errs, tc_warns) = crate::workspace_ops::validate_thread_configs(&ws, None);
     errs.extend(tc_errs);
     if is_thread_toml_path(edited_rel) {
         warnings.extend(tc_warns);
@@ -1559,8 +1559,9 @@ mod tests {
     fn harness_files_are_scaffolded_valid_json_and_idempotent() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "demo-proj", "main", VerificationMode::Hybrid).unwrap();
+        write_harness_files(dir.path(), "demo-proj", false).unwrap();
 
-        // init_workspace already writes all harness files
+        // write_harness_files scaffolds all harness files
         for rel in [
             "AGENTS.md",
             "CLAUDE.md",

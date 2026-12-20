@@ -83,6 +83,87 @@ pub(super) fn is_cancelled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
     cancel_rx.is_some_and(|rx| *rx.borrow())
 }
 
+/// Compute remaining timeout for a single repair retry, returning `None` when the remaining step
+/// budget is below `min_rem_secs`.
+pub(super) fn compute_retry_timeout(
+    step_timeout: Option<Duration>,
+    started: Instant,
+    min_rem_secs: u64,
+    max_secs: u64,
+) -> Option<Duration> {
+    match step_timeout {
+        Some(total) => {
+            let rem = total.saturating_sub(started.elapsed());
+            if rem < Duration::from_secs(min_rem_secs) {
+                None
+            } else {
+                Some(rem.min(Duration::from_secs(max_secs)))
+            }
+        }
+        None => Some(Duration::from_secs(max_secs)),
+    }
+}
+
+/// Parameters for a single-shot blind referee driver invocation (shared by manuscript slot audits
+/// and whole-manuscript seam audits).
+pub(crate) struct BlindAuditInvokeParams<'a> {
+    pub driver_name: &'a str,
+    pub driver: &'a DriverConfig,
+    pub prompt: &'a str,
+    pub system_prompt: &'a str,
+    pub cwd: &'a Path,
+    pub model: Option<String>,
+    pub effort: EffortLevel,
+    pub step_timeout: Option<Duration>,
+    pub timeout_label: &'a str,
+    pub log_tx: Option<&'a broadcast::Sender<String>>,
+    pub cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+/// Run a single blind referee call (`DriverRole::Referee`, `no_session_persistence: true`,
+/// `cook_worker: true`) with uniform timeout and cancellation handling. Returns `Ok(None)` when
+/// cancelled before or during the driver invocation.
+pub(crate) async fn invoke_blind_referee_once(
+    params: BlindAuditInvokeParams<'_>,
+) -> Result<Option<DriverInvocation>> {
+    if is_cancelled(params.cancel_rx.as_ref()) {
+        return Ok(None);
+    }
+    let invoke_opts = InvokeOptions {
+        role: DriverRole::Referee,
+        model: params.model,
+        effort: Some(params.effort),
+        no_session_persistence: true,
+        cook_worker: true,
+        system_prompt: Some(params.system_prompt.into()),
+    };
+    let timeout = params.step_timeout.unwrap_or(Duration::from_secs(900));
+    let inv_res = tokio::time::timeout(
+        timeout,
+        invoke_driver_with_options_streaming(
+            params.driver,
+            params.prompt,
+            params.cwd,
+            &invoke_opts,
+            params.log_tx,
+            params.cancel_rx.clone(),
+        ),
+    )
+    .await;
+    if is_cancelled(params.cancel_rx.as_ref()) {
+        return Ok(None);
+    }
+    let inv = inv_res.map_err(|_| {
+        anyhow!(
+            "{} referee `{}` timed out after {}s",
+            params.timeout_label,
+            params.driver_name,
+            timeout.as_secs()
+        )
+    })??;
+    Ok(Some(inv))
+}
+
 pub(super) fn merge_retry_invocation(base: &mut DriverInvocation, retry: DriverInvocation) {
     base.requests.extend(retry.requests);
     base.wall_ms += retry.wall_ms;
@@ -168,24 +249,22 @@ pub async fn invoke_referee_with_retry_streaming(
                 error: "referee cancelled".into(),
             });
         }
-        let retry_timeout = match step_timeout {
-            Some(total) => {
-                let rem = total.saturating_sub(started.elapsed());
-                if rem < Duration::from_secs(QUOTE_RETRY_MIN_REMAINING_SECS) {
-                    inv.policy_flags.push("quote_retry_skipped_timeout".into());
-                    return Ok(RefereeInvokeResult::Parsed {
-                        verdict: parsed1.verdict,
-                        notes: parsed1.notes,
-                        unanchored_quote: true,
-                        proof_audit: parsed1.proof_audit,
-                        check_audit: parsed1.check_audit,
-                        excerpt_coverage: parsed1.excerpt_coverage,
-                        invocation: inv,
-                    });
-                }
-                rem.min(Duration::from_secs(QUOTE_RETRY_MAX_SECS))
-            }
-            None => Duration::from_secs(QUOTE_RETRY_MAX_SECS),
+        let Some(retry_timeout) = compute_retry_timeout(
+            step_timeout,
+            started,
+            QUOTE_RETRY_MIN_REMAINING_SECS,
+            QUOTE_RETRY_MAX_SECS,
+        ) else {
+            inv.policy_flags.push("quote_retry_skipped_timeout".into());
+            return Ok(RefereeInvokeResult::Parsed {
+                verdict: parsed1.verdict,
+                notes: parsed1.notes,
+                unanchored_quote: true,
+                proof_audit: parsed1.proof_audit,
+                check_audit: parsed1.check_audit,
+                excerpt_coverage: parsed1.excerpt_coverage,
+                invocation: inv,
+            });
         };
 
         let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
@@ -300,20 +379,15 @@ pub async fn invoke_referee_with_retry_streaming(
             error: "referee cancelled".into(),
         });
     }
-    let parse_retry_timeout = match step_timeout {
-        Some(total) => {
-            let rem = total.saturating_sub(started.elapsed());
-            if rem < Duration::from_secs(5) {
-                inv.policy_flags.push("parse_retry_failed".into());
-                let raw_text = inv.text.clone();
-                return Ok(RefereeInvokeResult::ParseFailed {
-                    raw_text,
-                    invocation: inv,
-                });
-            }
-            rem.min(Duration::from_secs(QUOTE_RETRY_MAX_SECS))
-        }
-        None => Duration::from_secs(QUOTE_RETRY_MAX_SECS),
+    let Some(parse_retry_timeout) =
+        compute_retry_timeout(step_timeout, started, 5, QUOTE_RETRY_MAX_SECS)
+    else {
+        inv.policy_flags.push("parse_retry_failed".into());
+        let raw_text = inv.text.clone();
+        return Ok(RefereeInvokeResult::ParseFailed {
+            raw_text,
+            invocation: inv,
+        });
     };
 
     let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
@@ -492,7 +566,7 @@ pub(super) fn snapshot_target(
     let precheck = run_referee_prechecks(ws, td, eval, claim);
     let statement_hash =
         crate::merkle::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
-    let git_sha = crate::workspace::git_head_if_card_cone_clean(ws, thread, claim);
+    let git_sha = crate::workspace_ops::git_head_if_card_cone_clean(ws, thread, claim);
     let snapshot = RefereeTargetSnapshot {
         thread: thread.to_string(),
         claim: claim.to_string(),

@@ -666,7 +666,7 @@ fn search_anchored_text(content: &str, tier: &'static str, src_id: &str, st: &mu
     } else {
         "start".to_string()
     };
-    let mut fence = crate::workspace::FenceState::default();
+    let mut fence = crate::fsutil::FenceState::default();
     let is_transcript = tier == "transcript";
     let ascii_rare = content.is_ascii().then_some(()).and(st.rare_ascii_byte);
     for (idx, line) in content.lines().enumerate() {
