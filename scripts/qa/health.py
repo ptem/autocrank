@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from qa import REPO_ROOT, SCRIPTS_DIR
+from qa.css_health import (
+    collect_css_metrics,
+    evaluate_css_metrics,
+    print_css_report,
+    update_css_baseline,
+)
 from qa.js_health import scan_js_tree, strip_js_comments_and_strings
 from qa.rust_lexer import (
     prod_line_count,
@@ -85,6 +91,7 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         "serde_unwrap_default": [],
         "duplicate_html_escaper": [],
         "duplicate_js_globals": [],
+        "js_unused_exports": [],
         "js_window_globals": [],
     }
 
@@ -102,7 +109,7 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
             if first:
                 expect_lints[first] += 1
 
-        if any(rel.startswith(pref) for pref in TEST_ONLY_PREFIXES):
+        if any(rel.startswith(pref) for pref in TEST_ONLY_PREFIXES) or rel.endswith("/tests.rs"):
             continue
 
         prod, spans = strip_rust_tests_with_spans(raw)
@@ -151,6 +158,7 @@ def collect_metrics(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         "file_locs": file_locs,
         "raw_locs": raw_locs,
         "rust_metrics": collect_rust_metrics(rust_code_only),
+        "css_health": collect_css_metrics(repo_root),
         "hits": hits,
         "counts": {k: len(v) for k, v in hits.items()},
         "test_fn_counts": test_fn_counts,
@@ -196,6 +204,8 @@ def evaluate_baseline(
 
     if "rust_metrics" in metrics:
         failures.extend(evaluate_rust_metrics(metrics["rust_metrics"], baseline))
+    if "css_health" in metrics:
+        failures.extend(evaluate_css_metrics(metrics["css_health"], baseline))
 
     return failures
 
@@ -258,9 +268,52 @@ def update_baseline_file(
         )
         blocked.extend(rust_blocked)
         updated.update(rust_updated)
+    if "css_health" in metrics:
+        css_updated, css_blocked = update_css_baseline(
+            metrics["css_health"],
+            old,
+            had_existing_baseline=had_existing_baseline,
+            allow_increase=allow_increase,
+        )
+        blocked.extend(css_blocked)
+        updated["css_health"] = css_updated
     if not blocked:
         baseline_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
     return updated, blocked
+
+
+def _collect_ratchet_slack(metrics: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
+    slack: list[str] = []
+    for rel, cap in sorted(baseline.get("grandfathered_files", {}).items()):
+        actual = metrics["file_locs"].get(rel)
+        if actual is not None and actual < cap:
+            slack.append(f"file {rel}: {actual} < {cap} (-{cap - actual})")
+    for key, cap in sorted(baseline.get("counts", {}).items()):
+        actual = metrics["counts"].get(key, 0)
+        if actual < cap:
+            slack.append(f"count {key}: {actual} < {cap} (-{cap - actual})")
+    mg = metrics.get("rust_metrics", {}).get("module_graph", {})
+    for key, cap in sorted(baseline.get("module_graph", {}).items()):
+        if isinstance(cap, int):
+            actual = mg.get(key, 0)
+            if actual < cap:
+                slack.append(f"dag {key}: {actual} < {cap} (-{cap - actual})")
+    fns = metrics.get("rust_metrics", {}).get("functions", {})
+    for key, cap in sorted(baseline.get("grandfathered_cognitive", {}).items()):
+        actual = fns.get(key, (cap, 0))[0]
+        if actual < cap:
+            slack.append(f"cognitive {key}: {actual} < {cap} (-{cap - actual})")
+    for key, cap in sorted(baseline.get("grandfathered_nesting", {}).items()):
+        actual = fns.get(key, (0, cap))[1]
+        if actual < cap:
+            slack.append(f"nesting {key}: {actual} < {cap} (-{cap - actual})")
+    css = metrics.get("css_health", {})
+    for key, cap in sorted(baseline.get("css_health", {}).items()):
+        if isinstance(cap, int):
+            actual = css.get(key, 0)
+            if actual < cap:
+                slack.append(f"css {key}: {actual} < {cap} (-{cap - actual})")
+    return slack
 
 
 def print_report(metrics: dict[str, Any], baseline: dict[str, Any]) -> None:
@@ -283,10 +336,21 @@ def print_report(metrics: dict[str, Any], baseline: dict[str, Any]) -> None:
     for key, cap in sorted(baseline.get("counts", {}).items()):
         actual = metrics["counts"].get(key, 0)
         mark = "OK" if actual <= cap else "FAIL"
-        print(f"  [{mark:4s}] {key:30s} {actual:3d} / {cap:<3d}")
+        slack = f" (slack -{cap - actual})" if actual < cap else ""
+        print(f"  [{mark:4s}] {key:30s} {actual:3d} / {cap:<3d}{slack}")
 
     if "rust_metrics" in metrics:
         print_rust_report(metrics["rust_metrics"], baseline)
+    if "css_health" in metrics:
+        print_css_report(metrics["css_health"], baseline)
+
+    slack_items = _collect_ratchet_slack(metrics, baseline)
+    if slack_items:
+        print(f"\nRatchet slack ({len(slack_items)} caps can be tightened via --update-baseline):")
+        for item in slack_items[:15]:
+            print(f"  - {item}")
+        if len(slack_items) > 15:
+            print(f"  ... and {len(slack_items) - 15} more")
 
     print("\n#[expect(...)] breakdown across src/:")
     for lint, cnt in metrics["expect_lints"].items():

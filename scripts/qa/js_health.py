@@ -305,8 +305,10 @@ def scan_js_tree(
     raw_locs: dict[str, int],
     hits: dict[str, list[str]],
 ) -> None:
-    """Scan `assets/js/*.js` for LOC, duplicate globals/exports, and stray `window.*` writes."""
+    """Scan `assets/js/*.js` for LOC, duplicate globals/exports, unused exports, and stray `window.*` writes."""
     js_defs: dict[str, list[str]] = defaultdict(list)
+    ns_exports: dict[str, str] = {}
+    stripped_js_files: list[str] = []
     js_dir = repo_root / "assets" / "js"
     if not js_dir.is_dir():
         return
@@ -318,6 +320,7 @@ def scan_js_tree(
         file_locs[rel] = loc
         raw_locs[rel] = loc
         stripped = strip_js_comments_and_strings(raw)
+        stripped_js_files.append(stripped)
 
         local_fn_names = set(_JS_ANY_FN_DECL_RE.findall(stripped))
         seen_in_file: set[str] = set()
@@ -331,10 +334,14 @@ def scan_js_tree(
             record_def(m.group(1), m.start())
         for m in _JS_NS_EXPORT_DIRECT_RE.finditer(stripped):
             if not _preceded_by_dot(stripped, m.start()):
-                record_def("Autocrank." + m.group(1), m.start())
+                prop = m.group(1)
+                record_def("Autocrank." + prop, m.start())
+                ns_exports.setdefault(prop, f"{rel}:{_line_of(stripped, m.start())}")
         for m in _JS_NS_EXPORT_IDENT_RE.finditer(stripped):
             if not _preceded_by_dot(stripped, m.start()) and m.group(2) in local_fn_names:
-                record_def("Autocrank." + m.group(1), m.start())
+                prop = m.group(1)
+                record_def("Autocrank." + prop, m.start())
+                ns_exports.setdefault(prop, f"{rel}:{_line_of(stripped, m.start())}")
 
         seen_win_hits: set[tuple[int, str]] = set()
 
@@ -365,3 +372,20 @@ def scan_js_tree(
     for sym, locs in sorted(js_defs.items()):
         if len(locs) > 1:
             hits["duplicate_js_globals"].append(f"{sym} ({', '.join(locs)})")
+
+    if ns_exports and "js_unused_exports" in hits:
+        ref_blobs = list(stripped_js_files)
+        web_dir = repo_root / "src" / "web"
+        if web_dir.is_dir():
+            for rp in sorted(web_dir.rglob("*.rs")):
+                if "src/web/tests/" in rp.relative_to(repo_root).as_posix():
+                    continue
+                ref_blobs.append(rp.read_text(encoding="utf-8", errors="replace"))
+        exp_rs = repo_root / "src" / "export.rs"
+        if exp_rs.is_file():
+            ref_blobs.append(exp_rs.read_text(encoding="utf-8", errors="replace"))
+        combined = "\n".join(ref_blobs)
+        for prop, loc in sorted(ns_exports.items()):
+            pat = re.compile(rf"\bAutocrank\s*(?:\?\.|\.)\s*{re.escape(prop)}\b(?!\s*=(?!=))")
+            if not pat.search(combined):
+                hits["js_unused_exports"].append(f"Autocrank.{prop} ({loc})")

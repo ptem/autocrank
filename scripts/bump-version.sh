@@ -109,9 +109,15 @@ bump_to() {
   ' "$CARGO_TOML" > "$tmp"
   mv "$tmp" "$CARGO_TOML"
 
-  sed -i -E "s/AUTOCRANK_VERSION=v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/AUTOCRANK_VERSION=v${next_ver}/g" "$GETTING_STARTED"
-  sed -i -E "s/AUTOCRANK_VERSION: v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/AUTOCRANK_VERSION: v${next_ver}/g" "$SHARING_DOC"
-  sed -i -E "s#/ptem/autocrank/v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/install\.sh#/ptem/autocrank/v${next_ver}/install.sh#g" "$SHARING_DOC"
+  tmp="$(mktemp)"
+  sed -E "s/AUTOCRANK_VERSION=v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/AUTOCRANK_VERSION=v${next_ver}/g" "$GETTING_STARTED" > "$tmp"
+  mv "$tmp" "$GETTING_STARTED"
+  tmp="$(mktemp)"
+  sed -E \
+    -e "s/AUTOCRANK_VERSION: v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/AUTOCRANK_VERSION: v${next_ver}/g" \
+    -e "s#/ptem/autocrank/v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?/install\.sh#/ptem/autocrank/v${next_ver}/install.sh#g" \
+    "$SHARING_DOC" > "$tmp"
+  mv "$tmp" "$SHARING_DOC"
 
   if command -v cargo >/dev/null 2>&1; then
     (cd "$ROOT" && cargo update --offline -p autocrank >/dev/null)

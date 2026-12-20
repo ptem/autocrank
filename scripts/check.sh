@@ -6,14 +6,43 @@ cd "$ROOT"
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/check.sh [--fast [test_filter...] | --qa | --release]
+Usage: ./scripts/check.sh [--low-power] [--light [test_filter...] | --fast [test_filter...] | --visual [visual-qa args...] | --qa | --release]
 
 Modes:
-  (default)             Core offline CI: fmt + clippy + cargo test + repo-health
-  --fast, -f [args...]  Tight iteration loop: cargo test --offline --bin autocrank [args...]
-  --qa                  Pre-push QA: core CI + symlinked-TMPDIR tests + visual-qa --fast --interactive
-  --release             Full release gate: core CI + symlinked-TMPDIR tests + full visual-qa + nix flake check
+  (default)              Core offline CI: fmt + clippy + cargo test (symlinked TMPDIR) + repo-health
+  --light, -l [args...]  Hardware-friendly iteration loop (low CPU/IO, 2 jobs):
+                         fmt + cargo check --all-targets (or targeted unit tests if args given) + repo-health
+  --fast, -f [args...]   Tight iteration loop: cargo test --offline --bin autocrank [args...]
+  --visual [args...]     Targeted visual QA: python3 ./scripts/visual-qa.py [args...]
+  --qa                   Pre-push QA: core CI + visual-qa --fast --interactive
+  --release              Full release gate: core CI + full visual-qa + nix flake check
+
+Modifiers / environment:
+  --low-power            Cap Cargo/test concurrency (AUTOCRANK_JOBS, default 2) and run at low CPU/IO priority
+  AUTOCRANK_LOW_POWER=1  Same as --low-power for every invocation
+  AUTOCRANK_JOBS=N       Override job/thread cap used by --light and --low-power (default: 2)
 EOF
+}
+
+apply_low_power() {
+  local jobs="${AUTOCRANK_JOBS:-2}"
+  export AUTOCRANK_LOW_POWER=1
+  export CARGO_BUILD_JOBS="$jobs"
+  export RUST_TEST_THREADS="$jobs"
+  export RAYON_NUM_THREADS="$jobs"
+  if [[ -z "${AUTOCRANK_CHECK_THROTTLED:-}" ]]; then
+    local prefix=()
+    if command -v ionice >/dev/null 2>&1 && ionice -c 2 -n 7 true 2>/dev/null; then
+      prefix+=(ionice -c 2 -n 7)
+    fi
+    if command -v nice >/dev/null 2>&1 && nice -n 15 true 2>/dev/null; then
+      prefix+=(nice -n 15)
+    fi
+    if [[ "${#prefix[@]}" -gt 0 ]]; then
+      exec env AUTOCRANK_CHECK_THROTTLED=1 "${prefix[@]}" "$ROOT/scripts/check.sh" "$@"
+    fi
+    export AUTOCRANK_CHECK_THROTTLED=1
+  fi
 }
 
 has_chromium() {
@@ -38,10 +67,14 @@ maybe_enter_nix() {
   if ! command -v cargo >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
     need=1
   fi
-  if [[ "$shell_ref" == "$ROOT#qa" ]] && ! has_chromium; then
+  if [[ "$shell_ref" == "$ROOT#qa" ]] && { ! has_chromium || ! command -v pdftoppm >/dev/null 2>&1; }; then
     need=1
   fi
   if [[ "$need" -eq 1 ]]; then
+    if [[ -z "${AUTOCRANK_CHECK_IN_DIRENV:-}" ]] && command -v direnv >/dev/null 2>&1 && [[ -d "$ROOT/.direnv" ]]; then
+      echo "==> Entering cached direnv shell..."
+      exec env AUTOCRANK_CHECK_IN_DIRENV=1 direnv exec "$ROOT" "$ROOT/scripts/check.sh" "$@"
+    fi
     echo "==> Entering nix develop $shell_ref..."
     exec env AUTOCRANK_CHECK_IN_NIX=1 nix develop "$shell_ref" --command "$ROOT/scripts/check.sh" "$@"
   fi
@@ -54,15 +87,7 @@ run_core_ci() {
   echo "==> [2/4] cargo clippy --offline --all-targets -- -D warnings"
   cargo clippy --offline --all-targets -- -D warnings
 
-  echo "==> [3/4] cargo test --offline (unit + HTML/security invariants + E2E workflows)"
-  cargo test --offline
-
-  echo "==> [4/4] python3 ./scripts/repo-health.py"
-  python3 ./scripts/repo-health.py
-}
-
-run_symlinked_tests() {
-  echo "==> [qa] cargo test --offline under symlinked TMPDIR"
+  echo "==> [3/4] cargo test --offline (symlinked TMPDIR: unit + HTML/security + E2E)"
   (
     real_tmp="$(mktemp -d)"
     sym_tmp="${real_tmp}-sym"
@@ -70,24 +95,63 @@ run_symlinked_tests() {
     ln -s "$real_tmp" "$sym_tmp"
     TMPDIR="$sym_tmp" cargo test --offline
   )
+
+  echo "==> [4/4] python3 ./scripts/repo-health.py"
+  python3 ./scripts/repo-health.py
 }
+
+run_light_ci() {
+  echo "==> [light 1/3] cargo fmt --check (jobs=${CARGO_BUILD_JOBS:-2})"
+  cargo fmt --check
+
+  if [[ $# -gt 0 ]]; then
+    echo "==> [light 2/3] cargo test --offline --bin autocrank $*"
+    cargo test --offline --bin autocrank "$@"
+  else
+    echo "==> [light 2/3] cargo check --offline --all-targets"
+    cargo check --offline --all-targets
+  fi
+
+  echo "==> [light 3/3] python3 ./scripts/repo-health.py"
+  python3 ./scripts/repo-health.py
+}
+
+if [[ "${1:-}" == "--low-power" ]]; then
+  shift
+  apply_low_power "$@"
+elif [[ "${AUTOCRANK_LOW_POWER:-0}" == "1" ]]; then
+  apply_low_power "$@"
+fi
 
 case "${1:-}" in
   -h|--help)
     usage
     exit 0
     ;;
+  -l|--light)
+    apply_low_power "$@"
+    maybe_enter_nix "$ROOT" "$@"
+    shift
+    run_light_ci "$@"
+    echo "OK: light iteration checks passed."
+    exit 0
+    ;;
   -f|--fast)
+    maybe_enter_nix "$ROOT" "$@"
     shift
     echo "==> [fast] cargo test --offline --bin autocrank $*"
     cargo test --offline --bin autocrank "$@"
     echo "OK: fast unit checks passed."
     exit 0
     ;;
+  --visual)
+    maybe_enter_nix "$ROOT#qa" "$@"
+    shift
+    exec python3 ./scripts/visual-qa.py "$@"
+    ;;
   --qa)
     maybe_enter_nix "$ROOT#qa" "$@"
     run_core_ci
-    run_symlinked_tests
     echo "==> [qa] python3 ./scripts/visual-qa.py --fast --interactive"
     python3 ./scripts/visual-qa.py --fast --interactive
     echo "OK: local QA passed. (Run ./scripts/cli-contract-check.sh after driver or prompt changes.)"
@@ -98,7 +162,6 @@ case "${1:-}" in
     echo "==> [release] ./scripts/bump-version.sh --check"
     "$ROOT/scripts/bump-version.sh" --check
     run_core_ci
-    run_symlinked_tests
     echo "==> [release] python3 ./scripts/visual-qa.py (full viewport/theme/Balmer/interactive matrix)"
     python3 ./scripts/visual-qa.py
     if command -v nix >/dev/null 2>&1 && [[ -f "$ROOT/flake.nix" ]]; then

@@ -10,9 +10,22 @@ SCENARIO="showcase"
 ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: ./scripts/seed-demo.sh [--scenario showcase|hostile] [target_dir]
+
+Seeds the reproducible spectral-expansion showcase (or hostile QA fixture) into
+target_dir (default: /tmp/autocrank-demo).
+EOF
+      exit 0
+      ;;
     --scenario|--kind)
       SCENARIO="${2:-showcase}"
       shift 2
+      ;;
+    -*)
+      echo "error: unknown flag '$1' (run with --help)" >&2
+      exit 2
       ;;
     *)
       TARGET="$1"

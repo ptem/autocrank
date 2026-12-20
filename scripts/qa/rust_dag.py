@@ -331,7 +331,12 @@ def print_module_graph_report(mg: dict[str, Any], baseline: dict[str, Any]) -> N
         cap = mg_cap.get(key)
         cap_s = str(cap) if cap is not None else "-"
         mark = "OK" if (cap is None or actual <= cap) else "FAIL"
-        print(f"  [{mark:4s}] {key:32s} {actual:3d} / {cap_s}")
+        slack = f" (slack -{cap - actual})" if (cap is not None and actual < cap) else ""
+        print(f"  [{mark:4s}] {key:32s} {actual:3d} / {cap_s}{slack}")
     leaves = mg_cap.get("pure_leaves", DEFAULT_PURE_LEAVES)
     leaf_status = [f"{lf}({len(mg['top_outgoing'].get(lf, []))})" for lf in leaves]
     print(f"  Pure leaves (outgoing deps): {', '.join(leaf_status)}")
+    if mg.get("top_sccs"):
+        print("  Top-level SCCs:")
+        for idx, scc in enumerate(mg["top_sccs"], 1):
+            print(f"    SCC #{idx} ({len(scc)}): {', '.join(scc)}")

@@ -5,16 +5,17 @@
     "scripts": 550
   },
   "grandfathered_files": {
-    "src/sync.rs": 3042
+    "src/sync.rs": 3041
   },
   "counts": {
     "allow_attrs": 0,
     "duplicate_html_escaper": 0,
     "duplicate_js_globals": 0,
+    "js_unused_exports": 0,
     "js_window_globals": 0,
-    "serde_unwrap_default": 6,
+    "serde_unwrap_default": 3,
     "strict_loader_unwrap_default": 0,
-    "swallowed_run_git": 8,
+    "swallowed_run_git": 5,
     "too_many_lines_expect": 0
   },
   "module_graph": {
@@ -60,7 +61,7 @@
     "src/web/views/graph/drawer.rs::render_card_preview_drawer": 96,
     "src/web/views/manuscript/gates.rs::render_gates_drawer_inner": 83,
     "src/web/views/manuscript/loom.rs::render_loom_document": 96,
-    "src/web/views/manuscript/prose_render.rs::tex_prose_to_markdown_inner": 140,
+    "src/web/views/manuscript/prose_render.rs::tex_prose_to_markdown_inner": 103,
     "src/workspace/card_doc.rs::rewrite_body_for_kind_change": 105,
     "src/workspace/context.rs::render_card_links_and_doubts_context": 106,
     "src/workspace/refactor_rewrite.rs::rewrite_manuscript_card_refs": 90,
@@ -70,10 +71,16 @@
     "src/audit.rs::collect_source_blast_radii": 7,
     "src/drivers/cli.rs::StreamSummarizer::summarize_claude_event": 8,
     "src/library/tex.rs::strip_tex_labels": 7,
-    "src/markdown.rs::render_markdown_inner": 8,
     "src/settings/env.rs::extract_flake_tools": 7,
     "src/web/views/ledger_sym.rs::split_top_level_math_separators": 8,
     "src/workspace/refactor_rewrite.rs::rewrite_manuscript_card_refs": 7,
     "src/workspace/refactor_rewrite.rs::rewrite_unhashed_wikilinks": 7
+  },
+  "css_health": {
+    "loc": 12714,
+    "unused_tokens": 0,
+    "unused_classes": 8,
+    "far_duplicate_selectors": 9,
+    "important_count": 13
   }
 }
