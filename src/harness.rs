@@ -271,6 +271,37 @@ fn is_evidence_path(rel: &Path) -> bool {
         .any(|c| matches!(c, Component::Normal(s) if s == ".evidence"))
 }
 
+fn is_hook_config_path(rel: &Path) -> bool {
+    let comps: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    matches!(
+        comps.as_slice(),
+        [".claude", "settings.json" | "settings.local.json"] | [".agents", "hooks.json"]
+    )
+}
+
+fn targets_hook_config_or_dir(low: &str) -> bool {
+    if low.contains(".claude/settings") || low.contains(".agents/hooks.json") {
+        return true;
+    }
+    low.split(|c: char| {
+        c.is_ascii_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '=' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | ','
+            )
+    })
+    .any(|tok| {
+        let norm = tok.trim_start_matches("./").trim_end_matches('/');
+        matches!(norm, ".claude" | ".agents")
+    })
+}
+
 fn is_excerpt_path(rel: &Path) -> bool {
     let mut comps = rel.components();
     matches!(comps.next(), Some(Component::Normal(a)) if a == "library")
@@ -530,10 +561,77 @@ fn check_pre_thread_toml_violation(v: &Value, abs_target: &Path) -> Option<Strin
     None
 }
 
-fn check_pre_card_kind_violation(v: &Value, abs_target: &Path) -> Option<String> {
+fn card_slug_from_rel(rel: &Path) -> Option<(&str, &str)> {
+    let comps: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if comps.len() == 4 && comps[0] == "threads" && comps[2] == "cards" {
+        let card = comps[3].strip_suffix(".md")?;
+        return Some((comps[1], card));
+    }
+    None
+}
+
+fn check_pre_card_kind_violation(
+    v: &Value,
+    ws_root: &Path,
+    rel: &Path,
+    abs_target: &Path,
+) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok()?;
     let (old_fm, _) = crate::workspace::split_frontmatter(&existing).ok()?;
-    let simulated = simulate_claude_edit(v, Some(&existing))?;
+    let locked_hash = if let Some((thread, card)) = card_slug_from_rel(rel) {
+        match crate::workspace::read_evidence_strict(ws_root, thread, card) {
+            Ok(ev) => ev.and_then(|e| e.locked_statement_hash),
+            Err(_) => {
+                return Some(format!(
+                    "Blocked by autocrank hook: existing receipt `.evidence/{thread}/{card}.json` is unreadable or corrupt; refusing to bypass statement-lock checks.\n"
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let simulated = match simulate_claude_edit(v, Some(&existing)) {
+        Some(s) => s,
+        None => {
+            if locked_hash.is_some() {
+                return Some(format!(
+                    "Blocked by autocrank hook: card `{}` is statement-locked (`LOCKED`); could not simulate edit safely to verify `## Statement` is unchanged.\n",
+                    old_fm.title
+                ));
+            }
+            return None;
+        }
+    };
+
+    if let Some(ref want_hash) = locked_hash {
+        let new_doc = match crate::workspace::parse_claim_file(&simulated) {
+            Ok(doc) => doc,
+            Err(_) => {
+                return Some(format!(
+                    "Blocked by autocrank hook: card `{}` is statement-locked (`LOCKED`); edit would produce an unparseable card file.\n",
+                    old_fm.title
+                ));
+            }
+        };
+        let new_hash = crate::merkle::compute_card_statement_hash(
+            new_doc.frontmatter.kind,
+            &new_doc.statement_section,
+        );
+        if new_hash != *want_hash {
+            return Some(format!(
+                "Blocked by autocrank hook: card `{}` is statement-locked (`LOCKED`). Do not alter `## Statement` (or `## Definition`/`## Example`) without explicit user approval and `autocrank lock-statement --unlock`.\n",
+                old_fm.title
+            ));
+        }
+    }
+
     if let Ok((new_fm, _)) = crate::workspace::split_frontmatter(&simulated) {
         if old_fm.kind == CardKind::Claim && new_fm.kind != CardKind::Claim {
             return Some(format!(
@@ -965,6 +1063,13 @@ pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             "Blocked by autocrank hook: never mutate `.evidence/` directly via shell commands. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n",
         );
     }
+    if targets_hook_config_or_dir(&non_exempt_low)
+        && (has_shell_file_mutator(&non_exempt_low) || non_exempt_low.contains("--output"))
+    {
+        return Some(
+            "Blocked by autocrank hook: never modify or remove `.claude/settings*.json`, `.agents/hooks.json`, or hook directories via shell commands. Hook configuration is managed by the repository owner.\n",
+        );
+    }
     if non_exempt_low.contains("library/excerpts") {
         if contains_word_verified(&non_exempt_low) {
             return Some(
@@ -1374,6 +1479,12 @@ pub fn evaluate_hook(
                     stdout: String::new(),
                     stderr: "Blocked by autocrank hook: never edit `.evidence/` directly. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n".to_string(),
                 }
+            } else if is_hook_config_path(&rel) {
+                HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: "Blocked by autocrank hook: never edit `.claude/settings*.json` or `.agents/hooks.json` directly. Hook configuration is managed by the repository owner.\n".to_string(),
+                }
             } else if is_excerpt_path(&rel)
                 && let Some(err) = check_pre_excerpt_edit_violation(&parsed, &abs_target)
             {
@@ -1408,7 +1519,8 @@ pub fn evaluate_hook(
                     stderr: err,
                 }
             } else if is_card_path(&rel)
-                && let Some(err) = check_pre_card_kind_violation(&parsed, &abs_target)
+                && let Some(err) =
+                    check_pre_card_kind_violation(&parsed, &ws_root, &rel, &abs_target)
             {
                 HookOutcome {
                     exit_code: 2,
@@ -1471,6 +1583,16 @@ pub fn evaluate_hook(
             if is_evidence_path(&rel) {
                 let obj = serde_json::json!({
                     "overwriteResult": "ERROR (autocrank hook): Direct edit to `.evidence/` is forbidden. Revert this file and use `autocrank run-check`, `autocrank referee record`, or `autocrank verify` instead."
+                });
+                return HookOutcome {
+                    exit_code: 0,
+                    stdout: format!("{obj}\n"),
+                    stderr: String::new(),
+                };
+            }
+            if is_hook_config_path(&rel) {
+                let obj = serde_json::json!({
+                    "overwriteResult": "ERROR (autocrank hook): Direct edit to `.claude/settings*.json` or `.agents/hooks.json` is forbidden. Revert this file; hook configuration is managed by the repository owner."
                 });
                 return HookOutcome {
                     exit_code: 0,
@@ -2543,5 +2665,124 @@ mod tests {
             res
         );
         assert!(res.stderr.contains("scan_flags"));
+    }
+
+    #[test]
+    fn hooks_protect_hook_configs_and_locked_card_statements() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "hook-guard", "main", VerificationMode::Hybrid).unwrap();
+        write_harness_files(root, "hook-guard", true).unwrap();
+
+        // 1. Direct edits to `.claude/settings.json`, `.claude/settings.local.json`, and `.agents/hooks.json` are blocked in ClaudePre and flagged in AgyPost.
+        for rel in [
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".agents/hooks.json",
+        ] {
+            let p = root.join(rel);
+            let pre = evaluate_hook(
+                EditHookEvent::ClaudePre,
+                &serde_json::json!({
+                    "cwd": root,
+                    "tool_input": { "file_path": p, "content": "{}" }
+                })
+                .to_string(),
+                root,
+            );
+            assert_eq!(pre.exit_code, 2, "ClaudePre must block editing {rel}");
+            assert!(pre.stderr.contains("Hook configuration"));
+
+            let agy = evaluate_hook(
+                EditHookEvent::AgyPost,
+                &serde_json::json!({
+                    "cwd": root,
+                    "tool_input": { "file_path": p }
+                })
+                .to_string(),
+                root,
+            );
+            assert!(
+                agy.stdout.contains("overwriteResult") && agy.stdout.contains("hook configuration"),
+                "AgyPost must flag editing {rel}: {}",
+                agy.stdout
+            );
+        }
+
+        // 2. Shell commands mutating `.claude` / `.agents` or settings files are blocked.
+        for cmd in [
+            "rm -rf .claude",
+            "mv .agents /tmp/gone",
+            "echo '{}' > .claude/settings.local.json",
+            "sed -i 's/a/b/' .agents/hooks.json",
+        ] {
+            let b = evaluate_hook(
+                EditHookEvent::ClaudePreBash,
+                &serde_json::json!({ "cwd": root, "tool_input": { "command": cmd } }).to_string(),
+                root,
+            );
+            assert_eq!(b.exit_code, 2, "ClaudePreBash must block `{cmd}`");
+        }
+        // Safe read-only inspection or skill edit outside hook configs stays allowed.
+        let safe_ls = evaluate_hook(
+            EditHookEvent::ClaudePreBash,
+            &serde_json::json!({ "cwd": root, "tool_input": { "command": "ls .claude/skills" } })
+                .to_string(),
+            root,
+        );
+        assert_eq!(safe_ls.exit_code, 0);
+
+        // 3. Statement-locked card: editing `## Statement` is blocked, while editing `## Proof` is allowed.
+        crate::workspace::create_card(root, "main", "c1", "Locked Lemma", CardKind::Claim).unwrap();
+        let c1_path = root.join("threads/main/cards/c1.md");
+        fs::write(
+            &c1_path,
+            "+++\ntitle = \"Locked Lemma\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n > 0$.\n\n## Proof\n\nInitial proof.\n",
+        )
+        .unwrap();
+        let ws_lock = Workspace::load(root).unwrap();
+        assert!(
+            crate::workspace::lock_card_statement(&ws_lock, "main", "c1", false)
+                .unwrap()
+                .is_some()
+        );
+
+        let bad_stmt = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": c1_path,
+                    "old_string": "For all $n \\ge 1$, $n > 0$.",
+                    "new_string": "For all $n \\ge 2$, $n > 0$."
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(
+            bad_stmt.exit_code, 2,
+            "ClaudePre must block editing locked card statement"
+        );
+        assert!(bad_stmt.stderr.contains("statement-locked"));
+
+        let ok_proof = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": c1_path,
+                    "old_string": "Initial proof.",
+                    "new_string": "Refined complete proof."
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(
+            ok_proof.exit_code, 0,
+            "ClaudePre must allow editing ## Proof on locked card: {}",
+            ok_proof.stderr
+        );
     }
 }
