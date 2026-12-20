@@ -372,11 +372,14 @@ pub fn attach_transcript_append(
         .with_context(|| format!("transcript `{}` must be valid UTF-8", src_path.display()))?
         .replace("\r\n", "\n");
 
-    let lib_dir = root.join("library");
-    let tr_dir = lib_dir.join("transcripts");
+    let tr_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/transcripts")?;
     fs::create_dir_all(&tr_dir)?;
     let tr_rel = format!("transcripts/{source_id}.md");
-    let dest = safe_join_strict_child(&tr_dir, &format!("{source_id}.md"))?;
+    let dest = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        "library/transcripts",
+        &format!("{source_id}.md"),
+    )?;
 
     let mut combined = if dest.is_file() {
         fs::read_to_string(&dest)?.replace("\r\n", "\n")

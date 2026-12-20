@@ -494,9 +494,15 @@ fn inject_figure_meta_csp(raw_html: &str) -> String {
         pos += ws_len;
         let rem = &raw_html[pos..];
         if let Some(after_comment) = rem.strip_prefix("<!--") {
+            if after_comment.starts_with('>') || after_comment.starts_with("->") {
+                break;
+            }
             let Some(end) = after_comment.find("-->") else {
                 break;
             };
+            if after_comment[..end].contains("--!>") {
+                break;
+            }
             pos += 4 + end + 3;
             continue;
         }
@@ -1278,6 +1284,19 @@ mod tests {
                 .starts_with(r#"<meta http-equiv="Content-Security-Policy""#),
             "must not inject inside <title><head>, got: {injected3}"
         );
+
+        // HTML5 abruptly-closed (`<!-->`) and bang-closed (`--!>`) comments must not trick
+        // the prologue scanner into injecting meta CSP after an implicit `<body>`.
+        for tricky in [
+            r#"<!doctype html><!--><img src="x"><!-- --><html><head></head></html>"#,
+            r#"<!doctype html><!-- a --!><img src="x"><!-- --><html><head></head></html>"#,
+        ] {
+            let out = inject_figure_meta_csp(tricky);
+            assert!(
+                out.find("Content-Security-Policy").unwrap() < out.find("<img").unwrap(),
+                "meta CSP must land before tricky HTML5 comment payload: {out}"
+            );
+        }
     }
 
     #[test]

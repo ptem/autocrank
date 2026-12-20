@@ -279,10 +279,13 @@ fn is_hook_config_path(rel: &Path) -> bool {
             _ => None,
         })
         .collect();
-    matches!(
-        comps.as_slice(),
-        [".claude", "settings.json" | "settings.local.json"] | [".agents", "hooks.json"]
-    )
+    if comps.len() != 2 {
+        return false;
+    }
+    (comps[0].eq_ignore_ascii_case(".claude")
+        && (comps[1].eq_ignore_ascii_case("settings.json")
+            || comps[1].eq_ignore_ascii_case("settings.local.json")))
+        || (comps[0].eq_ignore_ascii_case(".agents") && comps[1].eq_ignore_ascii_case("hooks.json"))
 }
 
 fn targets_hook_config_or_dir(low: &str) -> bool {
@@ -298,7 +301,24 @@ fn targets_hook_config_or_dir(low: &str) -> bool {
     })
     .any(|tok| {
         let norm = tok.trim_start_matches("./").trim_end_matches('/');
-        matches!(norm, ".claude" | ".agents")
+        if matches!(norm, ".claude" | ".agents")
+            || norm.ends_with("/.claude")
+            || norm.ends_with("/.agents")
+        {
+            return true;
+        }
+        for marker in [".claude/", ".agents/"] {
+            if let Some((_, sub)) = norm.split_once(marker)
+                && (!sub.starts_with("skills/")
+                    || sub.contains(['*', '?', '['])
+                    || Path::new(sub)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+            {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -570,8 +590,13 @@ fn card_slug_from_rel(rel: &Path) -> Option<(&str, &str)> {
         })
         .collect();
     if comps.len() == 4 && comps[0] == "threads" && comps[2] == "cards" {
-        let card = comps[3].strip_suffix(".md")?;
-        return Some((comps[1], card));
+        let fname = comps[3];
+        if fname.len() > 3 && fname.is_char_boundary(fname.len() - 3) {
+            let (stem, ext) = fname.split_at(fname.len() - 3);
+            if ext.eq_ignore_ascii_case(".md") {
+                return Some((comps[1], stem));
+            }
+        }
     }
     None
 }
@@ -2674,11 +2699,13 @@ mod tests {
         init_workspace(root, "hook-guard", "main", VerificationMode::Hybrid).unwrap();
         write_harness_files(root, "hook-guard", true).unwrap();
 
-        // 1. Direct edits to `.claude/settings.json`, `.claude/settings.local.json`, and `.agents/hooks.json` are blocked in ClaudePre and flagged in AgyPost.
+        // 1. Direct edits to `.claude/settings.json`, `.claude/settings.local.json`, and `.agents/hooks.json` (including case variants) are blocked in ClaudePre and flagged in AgyPost.
         for rel in [
             ".claude/settings.json",
+            ".claude/Settings.json",
             ".claude/settings.local.json",
             ".agents/hooks.json",
+            ".agents/HOOKS.JSON",
         ] {
             let p = root.join(rel);
             let pre = evaluate_hook(
@@ -2709,9 +2736,15 @@ mod tests {
             );
         }
 
-        // 2. Shell commands mutating `.claude` / `.agents` or settings files are blocked.
+        // 2. Shell commands mutating `.claude` / `.agents` (including globs & qualified paths) or settings files are blocked.
         for cmd in [
             "rm -rf .claude",
+            "rm -rf .claude/*",
+            "rm -f .claude/*.json",
+            "rm -f .agents/*.json",
+            "rm -rf \"$PWD/.claude\"",
+            "rm -rf /tmp/repo/.claude",
+            "mv repo/.agents /tmp/gone",
             "mv .agents /tmp/gone",
             "echo '{}' > .claude/settings.local.json",
             "sed -i 's/a/b/' .agents/hooks.json",
@@ -2783,6 +2816,11 @@ mod tests {
             ok_proof.exit_code, 0,
             "ClaudePre must allow editing ## Proof on locked card: {}",
             ok_proof.stderr
+        );
+        assert_eq!(
+            card_slug_from_rel(Path::new("threads/main/cards/c1.MD")),
+            Some(("main", "c1")),
+            "card_slug_from_rel must handle uppercase .MD consistently with is_card_path"
         );
     }
 }

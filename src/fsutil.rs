@@ -509,7 +509,9 @@ fn scan_html_tag_attr_url(html: &str, low: &str, tag: &str, attr: &str) -> Optio
         let mut ap = 0usize;
         while let Some(ar) = tag_low[ap..].find(attr) {
             let a_idx = ap + ar;
-            let prev_ok = a_idx == 0 || tag_low.as_bytes()[a_idx - 1].is_ascii_whitespace();
+            let prev_ok = a_idx == 0
+                || tag_low.as_bytes()[a_idx - 1].is_ascii_whitespace()
+                || matches!(tag_low.as_bytes()[a_idx - 1], b'/' | b'"' | b'\'');
             let after_attr = tag_orig[a_idx + attr.len()..].trim_start();
             ap = a_idx + attr.len();
             if prev_ok
@@ -531,10 +533,11 @@ fn scan_keyword_external_url(html: &str, low: &str, kw: &str) -> Option<(usize, 
         let start = pos + rel;
         pos = start + kw.len();
         let after = html[pos..].trim_start();
-        let after_url = after
-            .strip_prefix("url(")
-            .or_else(|| after.strip_prefix("URL("))
-            .unwrap_or(after);
+        let after_url = if after.len() >= 4 && after.as_bytes()[..4].eq_ignore_ascii_case(b"url(") {
+            &after[4..]
+        } else {
+            after
+        };
         if let Some(val) = read_attr_or_quoted_value(after_url)
             && is_blocked_external_url(val)
         {
@@ -556,7 +559,10 @@ fn scan_call_external_url(html: &str, low: &str, kw: &str) -> Option<(usize, Str
         if !prev_ok {
             continue;
         }
-        let window_end = (pos + 240).min(html.len());
+        let mut window_end = (pos + 240).min(html.len());
+        while window_end > pos && !html.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
         let slice = &html[pos..window_end];
         let upto_close = slice.split(')').next().unwrap_or(slice);
         for (i, ch) in upto_close.char_indices() {
@@ -736,17 +742,25 @@ pub(crate) fn find_unsafe_static_svg(svg: &str) -> Option<String> {
             }
         }
         if rest.starts_with('!') {
-            let decl_low = rest.to_ascii_lowercase();
-            if decl_low.starts_with("!entity") {
+            let Some(end) = find_html_tag_end(rest) else {
+                return Some("unterminated XML declaration".into());
+            };
+            let decl = &rest[..end];
+            let decl_low = decl.to_ascii_lowercase();
+            if decl_low.starts_with("!entity") || decl_low.contains("<!entity") {
                 return Some("`<!ENTITY>` declaration".into());
             }
-            match find_html_tag_end(rest) {
-                Some(end) => {
-                    i = lt + 1 + end + 1;
-                    continue;
-                }
-                None => return Some("unterminated XML declaration".into()),
+            if decl.contains('[') {
+                return Some("XML internal DTD subset".into());
             }
+            if !decl_low.starts_with("!doctype") {
+                return Some("disallowed XML `<!` declaration".into());
+            }
+            if decl_low.contains("system") || find_blocked_external_resource(decl).is_some() {
+                return Some("external DTD declaration".into());
+            }
+            i = lt + 1 + end + 1;
+            continue;
         }
         let Some(gt_rel) = find_html_tag_end(rest) else {
             return Some("unterminated SVG tag".into());
@@ -1089,6 +1103,31 @@ mod tests {
         let hit = find_blocked_external_resource(html)
             .expect("must detect external script after quoted > in attribute");
         assert_eq!(hit.1, "https://evil.example/x.js");
+
+        // HTML5 attribute delimiters (`/`, `"`, `'`) and mixed-case CSS `Url(...)`.
+        for (label, payload) in [
+            (
+                "slash sep",
+                r#"<script/src="https://evil.example/a.js"></script>"#,
+            ),
+            (
+                "adjacent attr",
+                r#"<script data-a="1"src="https://evil.example/b.js"></script>"#,
+            ),
+            (
+                "mixed-case css url",
+                r#"<style>@import Url("https://evil.example/c.css");</style>"#,
+            ),
+        ] {
+            assert!(
+                find_blocked_external_resource(payload).is_some(),
+                "must detect external resource for `{label}`"
+            );
+        }
+
+        // Multi-byte UTF-8 across the 240-byte scan window must never panic.
+        let utf8_math = format!("fetch(a{})", "α".repeat(130));
+        assert_eq!(find_blocked_external_resource(&utf8_math), None);
     }
 
     #[test]
@@ -1121,6 +1160,14 @@ mod tests {
             (
                 "foreignObject",
                 r#"<svg><foreignObject><div>hi</div></foreignObject></svg>"#,
+            ),
+            (
+                "internal dtd entity",
+                r#"<!DOCTYPE svg [ <!ENTITY x "<script xmlns='http://www.w3.org/2000/svg'>alert(1)</script>"> ]><svg xmlns="http://www.w3.org/2000/svg">&x;</svg>"#,
+            ),
+            (
+                "external dtd system",
+                r#"<!DOCTYPE svg SYSTEM "https://evil.example/x.dtd"><svg/>"#,
             ),
         ] {
             assert!(

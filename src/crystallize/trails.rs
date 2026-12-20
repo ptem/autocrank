@@ -2,7 +2,7 @@ use super::validate::contains_forbidden_hashed_token;
 use crate::merkle::sha256_bytes;
 use crate::model::strip_frontmatter_block;
 use crate::workspace::{
-    FenceState, atomic_write_bytes, demote_h2_outside_fences, is_valid_slug, safe_join,
+    FenceState, atomic_write_bytes, demote_h2_outside_fences, is_valid_slug,
     sanitize_flat_note_name, serialize_toml_frontmatter, slugify, unique_slug_in,
     write_new_file_exclusive,
 };
@@ -238,9 +238,10 @@ pub fn spawn_trail_from_note(root: &Path, args: SpawnTrailArgs<'_>) -> Result<(S
     if clean_title.is_empty() {
         bail!("trail title cannot be empty");
     }
-    let notes_dir = root.join("threads").join(thread).join("notes");
+    let notes_sub = format!("threads/{thread}/notes");
+    let notes_dir = crate::fsutil::verify_anchored_dir_chain(root, &notes_sub)?;
     fs::create_dir_all(&notes_dir)?;
-    let src_path = safe_join(&notes_dir, &src_name)?;
+    let src_path = crate::fsutil::safe_join_strict_child_anchored(root, &notes_sub, &src_name)?;
     if !src_path.is_file() {
         bail!("source note `notes/{src_name}` not found");
     }
@@ -276,7 +277,7 @@ pub fn spawn_trail_from_note(root: &Path, args: SpawnTrailArgs<'_>) -> Result<(S
     };
     let unique = unique_slug_in(&notes_dir, &prefixed, ".md");
     let trail_file = format!("{unique}.md");
-    let trail_path = notes_dir.join(&trail_file);
+    let trail_path = crate::fsutil::safe_join_strict_child_anchored(root, &notes_sub, &trail_file)?;
 
     let snippet = selected_text.replace("\r\n", "\n");
     let trimmed_snip = snippet.trim();
