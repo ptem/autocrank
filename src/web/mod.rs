@@ -781,6 +781,8 @@ pub async fn serve_on_listener(
         allowed_hosts,
     ));
 
+    let shutdown_state = Arc::clone(&state);
+    let wait_state = Arc::clone(&state);
     let app = build_router(state);
     {
         use std::io::Write;
@@ -839,9 +841,26 @@ pub async fn serve_on_listener(
         }
         let _ = stdout.flush();
     }
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let mut serve_fut = Box::pin(std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_state.begin_shutdown();
+        }),
+    ));
+    let mut shutdown_rx = wait_state.shutdown_rx();
+    let serve_res = tokio::select! {
+        res = &mut serve_fut => res,
+        () = crate::subprocess::wait_for_cancel(&mut shutdown_rx) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), &mut serve_fut).await {
+                Ok(res) => res,
+                Err(_) => Ok(()),
+            }
+        }
+    };
+    let _ = wait_state
+        .wait_for_bg_tasks(std::time::Duration::from_secs(2))
+        .await;
+    serve_res?;
     Ok(())
 }
 

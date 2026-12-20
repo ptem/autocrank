@@ -15,7 +15,7 @@ pub use structure::structure_manuscript_handler;
 
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, FormatFormFields, ManuscriptEngine,
-    ManuscriptStartPreset, SeedTarget, compile_manuscript_pdf, compute_slot_diff_hunks,
+    ManuscriptStartPreset, SeedTarget, compile_manuscript_pdf_cancellable, compute_slot_diff_hunks,
     create_manuscript_with_options, export_manuscript_to_gerby_with_backing, inspect_manuscript,
     list_manuscripts, load_paper_manifest, manuscript_dir, parse_compile_error_summary,
     parse_fenced_manuscript, parse_format_config_fields, read_optional_file,
@@ -848,7 +848,7 @@ pub async fn compile_manuscript_handler(
     };
     let ws = &cw.ws;
     let ws_eval = cw.eval();
-    match compile_manuscript_pdf(ws, &slug).await {
+    match compile_manuscript_pdf_cancellable(ws, &slug, Some(state.shutdown_rx())).await {
         Ok((pdf_path, log_tail)) => {
             let pdf_version = fs::metadata(&pdf_path)
                 .and_then(|m| m.modified())

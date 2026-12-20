@@ -8,7 +8,7 @@ use crate::referee::{
     parse_referee_output_detailed, prepare_fidelity_pass, prepare_referee_pass,
     record_manual_referee_pass_with_subchecks,
 };
-use crate::runners::run_bound_check_with_lock;
+use crate::runners::{BoundCheckOptions, BoundCheckOutcome, run_bound_check_with_options};
 use crate::web::http::{
     card_action_err, card_action_ok, form_error_response, load_ws, require_thread, verify_mutation,
     wants_async_or_json,
@@ -709,16 +709,20 @@ pub async fn run_check_handler(
             .get(&thread_bg)
             .and_then(|t| t.claims.get(&claim_bg))
             .is_some_and(|c| c.frontmatter.kind == CardKind::DeadEnd);
-        match run_bound_check_with_lock(
+        match run_bound_check_with_options(
             &ws,
             &thread_bg,
             &claim_bg,
             &check_bg,
+            BoundCheckOptions {
+                cancel_rx: Some(state_bg.shutdown_rx()),
+                ..BoundCheckOptions::default()
+            },
             Some(&state_bg.evidence_lock),
         )
         .await
         {
-            Ok(rec) => {
+            Ok(BoundCheckOutcome::Completed(rec)) => {
                 let status_lbl = if is_dead_end && rec.kind == CheckKind::Falsification {
                     if !rec.passed { "CX WITNESS" } else { "NO CX" }
                 } else if rec.passed {
@@ -753,6 +757,16 @@ pub async fn run_check_handler(
                     }
                 }
                 append_job_line(&state_bg, &jid_bg, format!("[done] passed={}", rec.passed));
+            }
+            Ok(BoundCheckOutcome::Cancelled) => {
+                append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+            }
+            Ok(BoundCheckOutcome::TimedOut(dur)) => {
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!("[error] check timed out after {}s", dur.as_secs()),
+                );
             }
             Err(e) => {
                 append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}"));
@@ -893,45 +907,58 @@ pub async fn verify_claim_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let _guard = state.evidence_lock.lock().await;
-    let ws = load_ws(&state)?;
     let waive_gap = form
         .waive_gap
         .as_deref()
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    let root_bg = state.root.clone();
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
     let note_bg = form.note;
     let card_url = format!("/t/{thread}/c/{claim}");
-    let out = tokio::task::spawn_blocking(move || {
-        crate::workspace_ops::record_human_signoff(&ws, &thread_bg, &claim_bg, &note_bg, waive_gap)
-    })
-    .await
-    .map_err(|e| {
-        card_action_err(
-            &headers,
-            &card_url,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("task failed: {e}"),
-        )
-    })?
-    .map_err(|err| match err {
-        crate::workspace_ops::HumanSignoffError::NotFound(m) => {
-            card_action_err(&headers, &card_url, StatusCode::NOT_FOUND, m)
-        }
-        crate::workspace_ops::HumanSignoffError::Validation(m) => {
-            card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, m)
-        }
-        crate::workspace_ops::HumanSignoffError::Conflict(m) => {
-            card_action_err(&headers, &card_url, StatusCode::CONFLICT, m)
-        }
-        crate::workspace_ops::HumanSignoffError::Internal(e) => card_action_err(
-            &headers,
-            &card_url,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            e.to_string(),
-        ),
-    })?;
+    let out = state
+        .run_evidence_blocking(move || {
+            let ws = Workspace::load(&root_bg)
+                .map_err(|e| (true, crate::workspace_ops::HumanSignoffError::Internal(e)))?;
+            crate::workspace_ops::record_human_signoff(
+                &ws, &thread_bg, &claim_bg, &note_bg, waive_gap,
+            )
+            .map_err(|err| (false, err))
+        })
+        .await
+        .map_err(|e| {
+            card_action_err(
+                &headers,
+                &card_url,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            )
+        })?
+        .map_err(|(ws_load_err, err)| {
+            if ws_load_err
+                && !state.mode.is_read_only()
+                && crate::git::is_git_merge_in_progress(&state.root)
+            {
+                return axum::response::Redirect::to("/sync").into_response();
+            }
+            match err {
+                crate::workspace_ops::HumanSignoffError::NotFound(m) => {
+                    card_action_err(&headers, &card_url, StatusCode::NOT_FOUND, m)
+                }
+                crate::workspace_ops::HumanSignoffError::Validation(m) => {
+                    card_action_err(&headers, &card_url, StatusCode::BAD_REQUEST, m)
+                }
+                crate::workspace_ops::HumanSignoffError::Conflict(m) => {
+                    card_action_err(&headers, &card_url, StatusCode::CONFLICT, m)
+                }
+                crate::workspace_ops::HumanSignoffError::Internal(e) => card_action_err(
+                    &headers,
+                    &card_url,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                ),
+            }
+        })?;
     let (msg_enc, msg_plain) = if out.waived_gap {
         (
             "Human%20sign-off%20recorded%20(referee%20gap%20waived)",

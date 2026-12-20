@@ -51,6 +51,55 @@ pub(crate) async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+/// Race-free counter for active background tasks owned by a server instance.
+/// Uses `watch::channel(0usize)` so `wait_zero` never hits a `Notify` lost-wakeup window.
+#[derive(Clone)]
+pub(crate) struct ActiveTaskTracker {
+    tx: watch::Sender<usize>,
+}
+
+/// RAII token decrementing an `ActiveTaskTracker` on drop.
+pub(crate) struct BgTaskGuard {
+    tx: watch::Sender<usize>,
+}
+
+impl Drop for BgTaskGuard {
+    fn drop(&mut self) {
+        self.tx.send_modify(|n| {
+            *n = n.saturating_sub(1);
+        });
+    }
+}
+
+impl ActiveTaskTracker {
+    pub(crate) fn new() -> Self {
+        let (tx, _) = watch::channel(0usize);
+        Self { tx }
+    }
+
+    pub(crate) fn track(&self) -> BgTaskGuard {
+        self.tx.send_modify(|n| {
+            *n = n.saturating_add(1);
+        });
+        BgTaskGuard {
+            tx: self.tx.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        *self.tx.borrow()
+    }
+
+    /// Wait up to `timeout` for all tracked background tasks to finish.
+    pub(crate) async fn wait_zero(&self, timeout: Duration) -> bool {
+        let mut rx = self.tx.subscribe();
+        tokio::time::timeout(timeout, rx.wait_for(|&n| n == 0))
+            .await
+            .is_ok_and(|res| res.is_ok())
+    }
+}
+
 /// RAII teardown guard for a spawned process group and its auxiliary I/O tasks.
 /// If dropped while still armed (for example, on outer `tokio::time::timeout` cancellation),
 /// it aborts all tracked reader/writer tasks (releasing any `broadcast::Sender` clones so
@@ -876,5 +925,26 @@ mod tests {
         let _ = tx.send(true);
         let res = handle.await.unwrap();
         assert!(matches!(res, StreamOutcome::Cancelled), "got {res:?}");
+    }
+
+    #[tokio::test]
+    async fn active_task_tracker_waits_without_lost_wakeup() {
+        let tracker = ActiveTaskTracker::new();
+        assert_eq!(tracker.active_count(), 0);
+        assert!(tracker.wait_zero(Duration::from_millis(50)).await);
+
+        let g1 = tracker.track();
+        let g2 = tracker.track();
+        assert_eq!(tracker.active_count(), 2);
+        assert!(!tracker.wait_zero(Duration::from_millis(20)).await);
+
+        let t_bg = tracker.clone();
+        let waiter = tokio::spawn(async move { t_bg.wait_zero(Duration::from_secs(2)).await });
+        drop(g1);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(tracker.active_count(), 1);
+        drop(g2);
+        assert!(waiter.await.unwrap());
+        assert_eq!(tracker.active_count(), 0);
     }
 }

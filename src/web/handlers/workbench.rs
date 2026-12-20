@@ -539,22 +539,25 @@ pub async fn lock_statement_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response());
     }
-    let _guard = state.evidence_lock.lock().await;
-    let ws = load_ws(&state)?;
     let unlock = form.op.trim().eq_ignore_ascii_case("unlock");
+    let root_bg = state.root.clone();
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        lock_card_statement(&ws, &thread_bg, &claim_bg, unlock)
-    })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("task failed: {e}"),
-        )
-            .into_response()
-    })?;
+    let res = state
+        .run_evidence_blocking(move || {
+            let ws =
+                crate::workspace::Workspace::load(&root_bg).map_err(|e| (true, e.to_string()))?;
+            lock_card_statement(&ws, &thread_bg, &claim_bg, unlock)
+                .map_err(|e| (false, e.to_string()))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            )
+                .into_response()
+        })?;
     match res {
         Ok(opt) => {
             let locked = opt.is_some();
@@ -570,11 +573,18 @@ pub async fn lock_statement_handler(
                 serde_json::json!({ "ok": true, "locked": locked, "message": msg }),
             ))
         }
-        Err(e) => Err(card_action_err(
+        Err((true, msg)) => {
+            if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
+                Err(Redirect::to("/sync").into_response())
+            } else {
+                Err((StatusCode::INTERNAL_SERVER_ERROR, msg).into_response())
+            }
+        }
+        Err((false, msg)) => Err(card_action_err(
             &headers,
             &urls::card_url(&thread, &claim),
             StatusCode::BAD_REQUEST,
-            e.to_string(),
+            msg,
         )),
     }
 }
@@ -892,13 +902,12 @@ pub async fn edit_claim_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid thread or claim slug");
     }
-    let _guard = state.evidence_lock.lock().await;
     let root = state.root.clone();
     let t_bg = thread.clone();
     let c_bg = claim.clone();
-    let res =
-        tokio::task::spawn_blocking(move || edit_card_structured(&root, &t_bg, &c_bg, &payload))
-            .await;
+    let res = state
+        .run_evidence_blocking(move || edit_card_structured(&root, &t_bg, &c_bg, &payload))
+        .await;
     match res {
         Ok(Ok(out)) => axum::Json(serde_json::json!({
             "ok": true,

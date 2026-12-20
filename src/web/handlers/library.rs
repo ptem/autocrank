@@ -516,15 +516,15 @@ pub async fn library_suspect_excerpt_handler(
             );
         }
     };
-    let _ev_guard = state.evidence_lock.lock().await;
     let root_bg = state.root.clone();
     let src_bg = source.clone();
     let ex_bg = excerpt.clone();
     let reason_bg = form.reason.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        set_excerpt_suspect_with_reason(&root_bg, &src_bg, &ex_bg, flag, reason_bg.as_deref())
-    })
-    .await;
+    let res = state
+        .run_evidence_blocking(move || {
+            set_excerpt_suspect_with_reason(&root_bg, &src_bg, &ex_bg, flag, reason_bg.as_deref())
+        })
+        .await;
     let res = match res {
         Ok(r) => r,
         Err(e) => {
@@ -614,14 +614,14 @@ pub async fn library_verify_excerpt_handler(
             );
         }
     };
-    let _ev_guard = state.evidence_lock.lock().await;
     let root_bg = state.root.clone();
     let src_bg = source.clone();
     let ex_bg = excerpt.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        set_excerpt_status_and_restamp(&root_bg, &src_bg, &ex_bg, target_status)
-    })
-    .await;
+    let res = state
+        .run_evidence_blocking(move || {
+            set_excerpt_status_and_restamp(&root_bg, &src_bg, &ex_bg, target_status)
+        })
+        .await;
     let res = match res {
         Ok(r) => r,
         Err(e) => {

@@ -824,6 +824,23 @@ pub async fn run_bound_check_with_lock(
     Ok(receipt)
 }
 
+/// Like `run_bound_check_with_lock`, honoring `BoundCheckOptions` (including cancellation).
+pub(crate) async fn run_bound_check_with_options(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    check_id: &str,
+    opts: BoundCheckOptions,
+    evidence_lock: Option<&tokio::sync::Mutex<()>>,
+) -> Result<BoundCheckOutcome> {
+    let outcome =
+        execute_bound_check_with_options(ws, thread_slug, claim_id, check_id, opts).await?;
+    if let BoundCheckOutcome::Completed(ref receipt) = outcome {
+        persist_check_receipt_with_lock(ws, thread_slug, claim_id, receipt, evidence_lock).await?;
+    }
+    Ok(outcome)
+}
+
 struct LeanCheckResult {
     passed: bool,
     exit_code: i32,
@@ -1279,8 +1296,9 @@ pub(crate) fn resolve_pdf_compiler_cmd(
 pub(crate) async fn run_bounded_compiler_step(
     cmd: Command,
     label: &str,
+    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, Option<i32>, String)> {
-    let outcome = run_command_bounded(cmd, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
+    let outcome = run_command_bounded(cmd, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), cancel_rx)
         .await
         .with_context(|| format!("failed to spawn `{label}`"))?;
     match outcome {
@@ -1312,6 +1330,7 @@ pub(crate) async fn run_pdf_compiler_pass(
     is_typst: bool,
     dir: &Path,
     guarded_fname: &Path,
+    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, Option<i32>, String)> {
     let eff_args = if is_typst {
         args.to_vec()
@@ -1326,7 +1345,7 @@ pub(crate) async fn run_pdf_compiler_pass(
     cmd.arg(guarded_fname).current_dir(dir);
     apply_scrubbed_env(&mut cmd, RunnerEnvProfile::PdfCompiler, None)?;
     cmd.env("openout_any", "p").env("openin_any", "p");
-    let (ok, code, mut combined) = run_bounded_compiler_step(cmd, bin).await?;
+    let (ok, code, mut combined) = run_bounded_compiler_step(cmd, bin, cancel_rx).await?;
     if !ok
         && !is_typst
         && (combined.contains("openin_any")
@@ -1345,6 +1364,15 @@ pub async fn compile_pdf(
     ws: &Workspace,
     thread_slug: &str,
     rel_source: &str,
+) -> Result<(PathBuf, String)> {
+    compile_pdf_cancellable(ws, thread_slug, rel_source, None).await
+}
+
+pub(crate) async fn compile_pdf_cancellable(
+    ws: &Workspace,
+    thread_slug: &str,
+    rel_source: &str,
+    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(PathBuf, String)> {
     let thread = ws
         .threads
@@ -1385,8 +1413,15 @@ pub async fn compile_pdf(
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
 
-    let (mut ok, mut exit_code, mut combined) =
-        run_pdf_compiler_pass(bin, args, is_typst, parent, &guarded_fname).await?;
+    let (mut ok, mut exit_code, mut combined) = run_pdf_compiler_pass(
+        bin,
+        args,
+        is_typst,
+        parent,
+        &guarded_fname,
+        cancel_rx.clone(),
+    )
+    .await?;
 
     // Standard second pass for LaTeX cross-references / TOC when requested by pdflatex
     if ok
@@ -1395,7 +1430,7 @@ pub async fn compile_pdf(
             || combined.contains("Label(s) may have changed"))
     {
         let (ok2, code2, out2) =
-            run_pdf_compiler_pass(bin, args, false, parent, &guarded_fname).await?;
+            run_pdf_compiler_pass(bin, args, false, parent, &guarded_fname, cancel_rx).await?;
         ok = ok2;
         exit_code = code2;
         combined = out2;
@@ -3168,6 +3203,7 @@ Formalized in Lean.
             false,
             root,
             Path::new("./draft.tex"),
+            None,
         )
         .await
         .unwrap();

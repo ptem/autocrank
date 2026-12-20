@@ -241,6 +241,14 @@ fn aux_needs_bibtex(dir: &Path, stem: &str) -> bool {
 /// Compile `manuscripts/<slug>/paper.tex` (or `paper.typ`) to `paper.pdf` with `-no-shell-escape`,
 /// `openout_any=p`, and automatic wrapper-aware `bibtex` + multi-pass cross-referencing when cited.
 pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathBuf, String)> {
+    compile_manuscript_pdf_cancellable(ws, slug, None).await
+}
+
+pub(crate) async fn compile_manuscript_pdf_cancellable(
+    ws: &Workspace,
+    slug: &str,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(PathBuf, String)> {
     let manifest = load_paper_manifest(&ws.root, slug)?;
     let dir = manuscript_dir(&ws.root, slug)?;
     let src_name = manifest.engine.source_filename();
@@ -265,7 +273,7 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
     let guarded_fname = Path::new(".").join(src_name);
 
     let (mut ok, mut exit_code, mut combined) =
-        run_pdf_compiler_pass(bin, args, is_typst, &dir, &guarded_fname).await?;
+        run_pdf_compiler_pass(bin, args, is_typst, &dir, &guarded_fname, cancel_rx.clone()).await?;
 
     if ok && !is_typst {
         let stem = Path::new(src_name)
@@ -284,7 +292,8 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
                 bc.args(bib_args).arg(stem).current_dir(&dir);
                 apply_scrubbed_env(&mut bc, RunnerEnvProfile::PdfCompiler, None)?;
                 bc.env("openout_any", "p").env("openin_any", "p");
-                let (bok, bcode, bout) = run_bounded_compiler_step(bc, bib_bin).await?;
+                let (bok, bcode, bout) =
+                    run_bounded_compiler_step(bc, bib_bin, cancel_rx.clone()).await?;
                 combined.push('\n');
                 combined.push_str(&bout);
                 if !bok {
@@ -296,8 +305,15 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
                 }
                 // Two pdflatex passes to resolve bibliography + cross-references.
                 for _ in 0..2 {
-                    let (pok, pcode, pout) =
-                        run_pdf_compiler_pass(bin, args, false, &dir, &guarded_fname).await?;
+                    let (pok, pcode, pout) = run_pdf_compiler_pass(
+                        bin,
+                        args,
+                        false,
+                        &dir,
+                        &guarded_fname,
+                        cancel_rx.clone(),
+                    )
+                    .await?;
                     ok = pok;
                     exit_code = pcode;
                     combined = pout;
@@ -310,7 +326,7 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
             || combined.contains("Label(s) may have changed")
         {
             let (pok, pcode, pout) =
-                run_pdf_compiler_pass(bin, args, false, &dir, &guarded_fname).await?;
+                run_pdf_compiler_pass(bin, args, false, &dir, &guarded_fname, cancel_rx).await?;
             ok = pok;
             exit_code = pcode;
             combined = pout;

@@ -169,18 +169,41 @@ pub async fn sync_check_handler(
     if let Err(e) = verify_mutation(&state, &headers, form.csrf.as_deref()) {
         return e.into_response();
     }
-    let _guard = state.sync_lock.lock().await;
-    let probe = crate::sync::probe_upstream(&state.root).await;
-    *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
+    let state_bg = Arc::clone(&state);
     let is_async = headers
         .get("x-autocrank-async")
         .and_then(|v| v.to_str().ok())
         == Some("1");
-    if !is_async {
-        let mut rep_guard = state.last_sync.lock().unwrap_or_else(|e| e.into_inner());
-        if rep_guard.as_ref().is_some_and(|r| r.ok) {
-            *rep_guard = None;
-        }
+    if let Err(e) = state
+        .run_detached(async move {
+            let _guard = state_bg.sync_lock.lock().await;
+            let probe = crate::sync::probe_upstream(&state_bg.root).await;
+            *state_bg
+                .last_probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(probe);
+            if !is_async {
+                let mut rep_guard = state_bg.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+                if rep_guard.as_ref().is_some_and(|r| r.ok) {
+                    *rep_guard = None;
+                }
+            }
+        })
+        .await
+    {
+        return if is_async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            )
+                .into_response()
+        } else {
+            Redirect::to(&sync_redirect_url(
+                form.t.as_deref(),
+                Some(&format!("Error: task failed: {e}")),
+            ))
+            .into_response()
+        };
     }
     if is_async {
         (StatusCode::OK, "ok").into_response()
@@ -215,98 +238,124 @@ pub async fn sync_run_handler(
         )
             .into_response();
     }
-    let _guard = state.sync_lock.lock().await;
     let opts = crate::sync::SyncOptions {
         allow_broken_lock: form.allow_broken_lock.is_some(),
         pull_default_into_branch: true,
         pull_only: form.pull_only.is_some(),
         skip_source_fetch: false,
     };
-    let report =
-        match crate::sync::run_sync_with_lock(&state.root, &opts, Some(&state.evidence_lock)).await
-        {
-            Ok(crate::sync::SyncOutcome::Synced {
-                branch,
-                committed_message,
-                pushed,
-                auto_resolved,
-                skipped_files,
-                warnings,
-                changelog,
-            }) => {
-                let st_now = crate::sync::get_sync_status(&state.root).await;
-                if st_now.has_origin {
-                    let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
-                    *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(crate::sync::UpstreamProbe {
-                            ok: true,
-                            transport: tr.clone(),
-                            summary: format!("{tr} ready"),
-                            detail: None,
-                            hint: None,
-                            checked_unix: Utc::now().timestamp(),
-                        });
-                }
-                views::SyncWebReport {
-                    ok: true,
-                    headline: format!(
-                        "Synced branch `{branch}` ({}).",
-                        if pushed {
-                            "pushed to origin"
-                        } else {
-                            "local merge only"
-                        }
-                    ),
+    let state_bg = Arc::clone(&state);
+    if let Err(e) = state
+        .run_detached(async move {
+            let _guard = state_bg.sync_lock.lock().await;
+            let report = match crate::sync::run_sync_with_lock(
+                &state_bg.root,
+                &opts,
+                Some(&state_bg.evidence_lock),
+            )
+            .await
+            {
+                Ok(crate::sync::SyncOutcome::Synced {
+                    branch,
                     committed_message,
+                    pushed,
                     auto_resolved,
+                    skipped_files,
                     warnings,
-                    skipped_files,
-                    changelog: *changelog,
+                    changelog,
+                }) => {
+                    let st_now = crate::sync::get_sync_status(&state_bg.root).await;
+                    if st_now.has_origin {
+                        let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+                        *state_bg
+                            .last_probe
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(crate::sync::UpstreamProbe {
+                                ok: true,
+                                transport: tr.clone(),
+                                summary: format!("{tr} ready"),
+                                detail: None,
+                                hint: None,
+                                checked_unix: Utc::now().timestamp(),
+                            });
+                    }
+                    views::SyncWebReport {
+                        ok: true,
+                        headline: format!(
+                            "Synced branch `{branch}` ({}).",
+                            if pushed {
+                                "pushed to origin"
+                            } else {
+                                "local merge only"
+                            }
+                        ),
+                        committed_message,
+                        auto_resolved,
+                        warnings,
+                        skipped_files,
+                        changelog: *changelog,
+                    }
                 }
-            }
-            Ok(crate::sync::SyncOutcome::Conflicts {
-                branch,
-                auto_resolved,
-                conflicts,
-                skipped_files,
-            }) => {
-                let st_now = crate::sync::get_sync_status(&state.root).await;
-                if st_now.has_origin {
-                    let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
-                    *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(crate::sync::UpstreamProbe {
-                            ok: true,
-                            transport: tr.clone(),
-                            summary: format!("{tr} ready"),
-                            detail: None,
-                            hint: None,
-                            checked_unix: Utc::now().timestamp(),
-                        });
-                }
-                views::SyncWebReport {
-                    ok: false,
-                    headline: format!(
-                        "Sync paused on `{branch}`: {} conflict(s) need resolution below.",
-                        conflicts.len()
-                    ),
-                    committed_message: None,
+                Ok(crate::sync::SyncOutcome::Conflicts {
+                    branch,
                     auto_resolved,
-                    warnings: Vec::new(),
+                    conflicts,
                     skipped_files,
-                    changelog: crate::sync::SyncChangelog::default(),
+                }) => {
+                    let st_now = crate::sync::get_sync_status(&state_bg.root).await;
+                    if st_now.has_origin {
+                        let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+                        *state_bg
+                            .last_probe
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(crate::sync::UpstreamProbe {
+                                ok: true,
+                                transport: tr.clone(),
+                                summary: format!("{tr} ready"),
+                                detail: None,
+                                hint: None,
+                                checked_unix: Utc::now().timestamp(),
+                            });
+                    }
+                    views::SyncWebReport {
+                        ok: false,
+                        headline: format!(
+                            "Sync paused on `{branch}`: {} conflict(s) need resolution below.",
+                            conflicts.len()
+                        ),
+                        committed_message: None,
+                        auto_resolved,
+                        warnings: Vec::new(),
+                        skipped_files,
+                        changelog: crate::sync::SyncChangelog::default(),
+                    }
                 }
-            }
-            Err(e) => views::SyncWebReport {
-                ok: false,
-                headline: e.to_string(),
-                committed_message: None,
-                auto_resolved: Vec::new(),
-                warnings: Vec::new(),
-                skipped_files: Vec::new(),
-                changelog: crate::sync::SyncChangelog::default(),
-            },
-        };
-    *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+                Err(e) => views::SyncWebReport {
+                    ok: false,
+                    headline: e.to_string(),
+                    committed_message: None,
+                    auto_resolved: Vec::new(),
+                    warnings: Vec::new(),
+                    skipped_files: Vec::new(),
+                    changelog: crate::sync::SyncChangelog::default(),
+                },
+            };
+            *state_bg.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        })
+        .await
+    {
+        *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(views::SyncWebReport {
+            ok: false,
+            headline: format!("Sync task failed: {e}"),
+            committed_message: None,
+            auto_resolved: Vec::new(),
+            warnings: Vec::new(),
+            skipped_files: Vec::new(),
+            changelog: crate::sync::SyncChangelog::default(),
+        });
+    }
     Redirect::to(&sync_redirect_url(form.t.as_deref(), None)).into_response()
 }
 
@@ -340,57 +389,73 @@ pub async fn sync_commit_handler(
         if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed)
+            Some(trimmed.to_string())
         }
     };
-    let report = match crate::swarm::commit_workspace_changes_with_message(
-        &state.root,
-        &state.sync_lock,
-        Some(&state.evidence_lock),
-        &state.swarm,
-        custom_opt,
-    )
-    .await
+    let state_bg = Arc::clone(&state);
+    if let Err(e) = state
+        .run_detached(async move {
+            let report = match crate::swarm::commit_workspace_changes_with_message(
+                &state_bg.root,
+                &state_bg.sync_lock,
+                Some(&state_bg.evidence_lock),
+                &state_bg.swarm,
+                custom_opt.as_deref(),
+            )
+            .await
+            {
+                Ok(outcome) if outcome.committed => {
+                    let sha_part = outcome
+                        .commit_sha
+                        .as_deref()
+                        .map(|s| format!(" ({s})"))
+                        .unwrap_or_default();
+                    views::SyncWebReport {
+                        ok: true,
+                        headline: format!(
+                            "Committed {} local file(s){sha_part}.",
+                            outcome.files_committed.len()
+                        ),
+                        committed_message: outcome.commit_message,
+                        auto_resolved: Vec::new(),
+                        warnings: Vec::new(),
+                        skipped_files: outcome.skipped_tracked,
+                        changelog: crate::sync::SyncChangelog::default(),
+                    }
+                }
+                Ok(outcome) => views::SyncWebReport {
+                    ok: true,
+                    headline: "Working tree is already clean; nothing to commit.".into(),
+                    committed_message: None,
+                    auto_resolved: Vec::new(),
+                    warnings: Vec::new(),
+                    skipped_files: outcome.skipped_tracked,
+                    changelog: crate::sync::SyncChangelog::default(),
+                },
+                Err(e) => views::SyncWebReport {
+                    ok: false,
+                    headline: e.to_string(),
+                    committed_message: None,
+                    auto_resolved: Vec::new(),
+                    warnings: Vec::new(),
+                    skipped_files: Vec::new(),
+                    changelog: crate::sync::SyncChangelog::default(),
+                },
+            };
+            *state_bg.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        })
+        .await
     {
-        Ok(outcome) if outcome.committed => {
-            let sha_part = outcome
-                .commit_sha
-                .as_deref()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_default();
-            views::SyncWebReport {
-                ok: true,
-                headline: format!(
-                    "Committed {} local file(s){sha_part}.",
-                    outcome.files_committed.len()
-                ),
-                committed_message: outcome.commit_message,
-                auto_resolved: Vec::new(),
-                warnings: Vec::new(),
-                skipped_files: outcome.skipped_tracked,
-                changelog: crate::sync::SyncChangelog::default(),
-            }
-        }
-        Ok(outcome) => views::SyncWebReport {
-            ok: true,
-            headline: "Working tree is already clean; nothing to commit.".into(),
-            committed_message: None,
-            auto_resolved: Vec::new(),
-            warnings: Vec::new(),
-            skipped_files: outcome.skipped_tracked,
-            changelog: crate::sync::SyncChangelog::default(),
-        },
-        Err(e) => views::SyncWebReport {
+        *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(views::SyncWebReport {
             ok: false,
-            headline: e.to_string(),
+            headline: format!("Sync task failed: {e}"),
             committed_message: None,
             auto_resolved: Vec::new(),
             warnings: Vec::new(),
             skipped_files: Vec::new(),
             changelog: crate::sync::SyncChangelog::default(),
-        },
-    };
-    *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        });
+    }
     Redirect::to(&sync_redirect_url(form.t.as_deref(), None)).into_response()
 }
 
@@ -418,18 +483,32 @@ pub async fn sync_resolve_handler(
         )
             .into_response();
     }
-    let _guard = state.sync_lock.lock().await;
-    let _ev_guard = state.evidence_lock.lock().await;
     let side = match form.side.trim().to_ascii_lowercase().as_str() {
         "mine" | "ours" => crate::sync::ConflictSide::Mine,
         "theirs" | "remote" => crate::sync::ConflictSide::Theirs,
         _ => return (StatusCode::BAD_REQUEST, "Invalid side").into_response(),
     };
-    match crate::sync::resolve_sync_conflict(&state.root, form.path.trim(), side).await {
-        Ok(msg) => Redirect::to(&sync_redirect_url(form.t.as_deref(), Some(&msg))).into_response(),
-        Err(e) => Redirect::to(&sync_redirect_url(
+    let state_bg = Arc::clone(&state);
+    let path_bg = form.path.trim().to_string();
+    match state
+        .run_detached(async move {
+            let _guard = state_bg.sync_lock.lock().await;
+            let _ev_guard = state_bg.evidence_lock.lock().await;
+            crate::sync::resolve_sync_conflict(&state_bg.root, &path_bg, side).await
+        })
+        .await
+    {
+        Ok(Ok(msg)) => {
+            Redirect::to(&sync_redirect_url(form.t.as_deref(), Some(&msg))).into_response()
+        }
+        Ok(Err(e)) => Redirect::to(&sync_redirect_url(
             form.t.as_deref(),
             Some(&format!("Error: {e}")),
+        ))
+        .into_response(),
+        Err(e) => Redirect::to(&sync_redirect_url(
+            form.t.as_deref(),
+            Some(&format!("Error: task failed: {e}")),
         ))
         .into_response(),
     }
@@ -457,16 +536,30 @@ pub async fn sync_abort_handler(
         )
             .into_response();
     }
-    let _guard = state.sync_lock.lock().await;
-    let _ev_guard = state.evidence_lock.lock().await;
-    match crate::sync::abort_sync(&state.root).await {
-        Ok(msg) => {
-            *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let state_bg = Arc::clone(&state);
+    match state
+        .run_detached(async move {
+            let _guard = state_bg.sync_lock.lock().await;
+            let _ev_guard = state_bg.evidence_lock.lock().await;
+            let res = crate::sync::abort_sync(&state_bg.root).await;
+            if res.is_ok() {
+                *state_bg.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            res
+        })
+        .await
+    {
+        Ok(Ok(msg)) => {
             Redirect::to(&sync_redirect_url(form.t.as_deref(), Some(&msg))).into_response()
         }
-        Err(e) => Redirect::to(&sync_redirect_url(
+        Ok(Err(e)) => Redirect::to(&sync_redirect_url(
             form.t.as_deref(),
             Some(&format!("Error: {e}")),
+        ))
+        .into_response(),
+        Err(e) => Redirect::to(&sync_redirect_url(
+            form.t.as_deref(),
+            Some(&format!("Error: task failed: {e}")),
         ))
         .into_response(),
     }

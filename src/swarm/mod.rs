@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, watch};
 
+#[cfg(test)]
 pub async fn commit_workspace_changes_for_swarm(
     ws_root: &Path,
     sync_lock: &AsyncMutex<()>,
@@ -365,6 +366,8 @@ pub struct SwarmManager {
     current: Mutex<Option<SwarmRunInternal>>,
     cooldowns: Mutex<BTreeMap<(String, String), ProviderCooldown>>,
     catalog_cache: Mutex<Option<(std::time::Instant, Vec<crate::drivers::DriverCatalogEntry>)>>,
+    shutdown_rx: watch::Receiver<bool>,
+    bg_tasks: crate::subprocess::ActiveTaskTracker,
 }
 
 impl Default for SwarmManager {
@@ -375,10 +378,43 @@ impl Default for SwarmManager {
 
 impl SwarmManager {
     pub fn new() -> Self {
+        let (_tx, shutdown_rx) = watch::channel(false);
+        Self::with_lifecycle(shutdown_rx, crate::subprocess::ActiveTaskTracker::new())
+    }
+
+    pub(crate) fn with_lifecycle(
+        shutdown_rx: watch::Receiver<bool>,
+        bg_tasks: crate::subprocess::ActiveTaskTracker,
+    ) -> Self {
         Self {
             current: Mutex::new(None),
             cooldowns: Mutex::new(BTreeMap::new()),
             catalog_cache: Mutex::new(None),
+            shutdown_rx,
+            bg_tasks,
+        }
+    }
+
+    /// Cancel any active swarm wave during graceful server shutdown.
+    pub(crate) fn begin_shutdown(&self) {
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut run) = *guard else {
+            return;
+        };
+        if !run.active {
+            return;
+        }
+        run.cancelled = true;
+        let _ = run.cancel_tx.send(true);
+        for c in &mut run.cards {
+            if c.phase == SwarmCardPhase::Queued {
+                c.phase = SwarmCardPhase::Cancelled;
+                c.summary = "Cancelled by server shutdown".into();
+                c.push_log("[swarm] cancelled by server shutdown.".into());
+                c.close_log_stream_if_done();
+            } else if c.phase.is_active() {
+                c.push_log("[swarm] server shutting down; halting worker...".into());
+            }
         }
     }
 
@@ -1247,6 +1283,9 @@ impl SwarmManager {
 
         let initial_snap = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            if *self.shutdown_rx.borrow() {
+                bail!("Server is shutting down; cannot start a new swarm wave.");
+            }
             if let Some(ref existing) = *guard {
                 if existing.active {
                     bail!("A swarm wave (`{}`) is already running.", existing.id);
@@ -1315,8 +1354,10 @@ impl SwarmManager {
         let mgr = Arc::clone(self);
         let sem = Arc::new(Semaphore::new(concurrency));
         let run_id_bg = run_id.clone();
+        let wave_bg_guard = self.bg_tasks.track();
 
         tokio::spawn(async move {
+            let _wave_bg_guard = wave_bg_guard;
             // Safely sweep any previously orphaned zero-commit, clean swarm worktrees under
             // `sync_lock` before launching workers so pruning never races with merges or setup.
             {
@@ -1565,7 +1606,7 @@ impl SwarmManager {
             effort,
             step_timeout: Some(std::time::Duration::from_secs(300)),
             log_tx: Some(&fid_tx),
-            cancel_rx: None,
+            cancel_rx: Some(self.shutdown_rx.clone()),
             evidence_lock: None,
             persist_evidence: false,
         };

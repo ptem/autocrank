@@ -2,7 +2,7 @@ use crate::drivers::{apply_cooldowns_to_catalog, probe_driver_catalog};
 use crate::frontier::check_card_cookable;
 use crate::model::EffortLevel;
 use crate::swarm::{
-    SwarmConfig, SwarmTarget, commit_workspace_changes_for_swarm, inspect_git_preflight,
+    SwarmConfig, SwarmTarget, commit_workspace_changes_with_message, inspect_git_preflight,
     inspect_targets_env_preflight,
 };
 use crate::web::http::{json_error, load_ws_cached_api, verify_mutation_json};
@@ -254,9 +254,26 @@ pub async fn swarm_commit_workspace_handler(
     if let Err(resp) = verify_mutation_json(&state, &headers, None) {
         return resp;
     }
-    match commit_workspace_changes_for_swarm(&state.root, &state.sync_lock, &state.swarm).await {
-        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    let state_bg = Arc::clone(&state);
+    match state
+        .run_detached(async move {
+            commit_workspace_changes_with_message(
+                &state_bg.root,
+                &state_bg.sync_lock,
+                Some(&state_bg.evidence_lock),
+                &state_bg.swarm,
+                None,
+            )
+            .await
+        })
+        .await
+    {
+        Ok(Ok(outcome)) => (StatusCode::OK, Json(outcome)).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
     }
 }
 
@@ -298,20 +315,25 @@ pub async fn swarm_land_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&card) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid thread or card slug");
     }
+    let state_bg = Arc::clone(&state);
     match state
-        .swarm
-        .land_card(
-            &state.root,
-            &state.sync_lock,
-            &state.evidence_lock,
-            &run_id,
-            &thread,
-            &card,
-        )
+        .run_detached(async move {
+            state_bg
+                .swarm
+                .land_card(
+                    &state_bg.root,
+                    &state_bg.sync_lock,
+                    &state_bg.evidence_lock,
+                    &run_id,
+                    &thread,
+                    &card,
+                )
+                .await
+        })
         .await
     {
-        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
-        Err(e) => (
+        Ok(Ok(snap)) => (StatusCode::OK, Json(snap)).into_response(),
+        Ok(Err(e)) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "error": e.to_string(),
@@ -319,6 +341,10 @@ pub async fn swarm_land_handler(
             })),
         )
             .into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
     }
 }
 
@@ -401,13 +427,22 @@ pub async fn swarm_discard_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&card) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid thread or card slug");
     }
+    let state_bg = Arc::clone(&state);
     match state
-        .swarm
-        .discard_card(&state.root, &state.sync_lock, &run_id, &thread, &card)
+        .run_detached(async move {
+            state_bg
+                .swarm
+                .discard_card(&state_bg.root, &state_bg.sync_lock, &run_id, &thread, &card)
+                .await
+        })
         .await
     {
-        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Ok(snap)) => (StatusCode::OK, Json(snap)).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        ),
     }
 }
 
@@ -422,5 +457,5 @@ pub async fn swarm_stream_handler(
     else {
         return (StatusCode::NOT_FOUND, "Swarm card stream not found").into_response();
     };
-    super::jobs::stream_broadcast_logs(history, rx_opt, is_done)
+    super::jobs::stream_broadcast_logs(history, rx_opt, is_done, state.shutdown_rx())
 }

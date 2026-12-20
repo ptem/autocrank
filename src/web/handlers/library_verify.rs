@@ -53,7 +53,6 @@ pub async fn library_edit_excerpt_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid source or excerpt slug");
     }
-    let _ev_guard = state.evidence_lock.lock().await;
     let root = state.root.clone();
     let src_bg = source.clone();
     let ex_bg = excerpt.clone();
@@ -69,27 +68,28 @@ pub async fn library_edit_excerpt_handler(
         context: payload.context,
         conventions: payload.conventions,
     };
-    let res = tokio::task::spawn_blocking(move || {
-        let out = edit_excerpt_structured_and_restamp(
-            &root,
-            &src_bg,
-            &ex_bg,
-            &sha,
-            &fields,
-            want_verify,
-        )?;
-        let lib = load_library(&root);
-        let doc = lib.excerpts.get(&src_bg).and_then(|m| m.get(&ex_bg));
-        let new_raw_sha = doc
-            .map(|d| crate::merkle::sha256_bytes(d.raw_text.as_bytes()))
-            .unwrap_or_default();
-        let new_body_hash = doc
-            .map(|d| excerpt_body_hash(&d.verbatim_body))
-            .unwrap_or_default();
-        let eff_status = lib.effective_excerpt_status(&src_bg, &ex_bg).prompt_tag();
-        Ok::<_, SaveExcerptError>((out, new_raw_sha, new_body_hash, eff_status))
-    })
-    .await;
+    let res = state
+        .run_evidence_blocking(move || {
+            let out = edit_excerpt_structured_and_restamp(
+                &root,
+                &src_bg,
+                &ex_bg,
+                &sha,
+                &fields,
+                want_verify,
+            )?;
+            let lib = load_library(&root);
+            let doc = lib.excerpts.get(&src_bg).and_then(|m| m.get(&ex_bg));
+            let new_raw_sha = doc
+                .map(|d| crate::merkle::sha256_bytes(d.raw_text.as_bytes()))
+                .unwrap_or_default();
+            let new_body_hash = doc
+                .map(|d| excerpt_body_hash(&d.verbatim_body))
+                .unwrap_or_default();
+            let eff_status = lib.effective_excerpt_status(&src_bg, &ex_bg).prompt_tag();
+            Ok::<_, SaveExcerptError>((out, new_raw_sha, new_body_hash, eff_status))
+        })
+        .await;
 
     match res {
         Ok(Ok((out, raw_sha256, body_hash, effective_status))) => axum::Json(serde_json::json!({
@@ -136,16 +136,16 @@ pub async fn library_accept_tex_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid source or excerpt slug");
     }
-    let _ev_guard = state.evidence_lock.lock().await;
     let root = state.root.clone();
     let src_bg = source.clone();
     let ex_bg = excerpt.clone();
     let sha = payload.expected_sha256;
     let sel = payload.selector;
-    let res = tokio::task::spawn_blocking(move || {
-        accept_tex_match_and_restamp(&root, &src_bg, &ex_bg, &sha, &sel)
-    })
-    .await;
+    let res = state
+        .run_evidence_blocking(move || {
+            accept_tex_match_and_restamp(&root, &src_bg, &ex_bg, &sha, &sel)
+        })
+        .await;
     match res {
         Ok(Ok(out)) => axum::Json(serde_json::json!({
             "ok": true,
@@ -183,12 +183,11 @@ pub async fn library_verify_commit_handler(
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
         return json_error(code, msg);
     }
-    let _ev_guard = state.evidence_lock.lock().await;
     let root = state.root.clone();
     let items = payload.items;
-    let res =
-        tokio::task::spawn_blocking(move || commit_verified_excerpts_and_restamp(&root, &items))
-            .await;
+    let res = state
+        .run_evidence_blocking(move || commit_verified_excerpts_and_restamp(&root, &items))
+        .await;
     match res {
         Ok(Ok(out)) => axum::Json(serde_json::json!({
             "ok": true,

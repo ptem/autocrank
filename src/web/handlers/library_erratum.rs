@@ -81,22 +81,22 @@ pub async fn library_erratum_excerpt_handler(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    let _ev_guard = state.evidence_lock.lock().await;
     let root_bg = state.root.clone();
     let src_bg = source.clone();
     let ex_bg = excerpt.clone();
     let note_bg = note_opt.map(str::to_string);
     let sup_bg = sup_opt.map(str::to_string);
-    let res = tokio::task::spawn_blocking(move || {
-        set_excerpt_erratum(
-            &root_bg,
-            &src_bg,
-            &ex_bg,
-            note_bg.as_deref(),
-            sup_bg.as_deref(),
-        )
-    })
-    .await;
+    let res = state
+        .run_evidence_blocking(move || {
+            set_excerpt_erratum(
+                &root_bg,
+                &src_bg,
+                &ex_bg,
+                note_bg.as_deref(),
+                sup_bg.as_deref(),
+            )
+        })
+        .await;
     let res = match res {
         Ok(r) => r,
         Err(e) => {

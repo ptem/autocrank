@@ -16,15 +16,31 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 
+async fn send_sse_line_or_shutdown(
+    mpsc_tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    line: String,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = crate::subprocess::wait_for_cancel(shutdown_rx) => false,
+        res = mpsc_tx.send(Ok(Event::default().data(line))) => res.is_ok(),
+    }
+}
+
 pub(crate) fn stream_broadcast_logs(
     history: Vec<String>,
     rx_opt: Option<tokio::sync::broadcast::Receiver<String>>,
     is_done: bool,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Response {
     let (mpsc_tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
     tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
         for line in history {
-            if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
+            if !send_sse_line_or_shutdown(&mpsc_tx, &mut shutdown_rx, line).await {
                 return;
             }
         }
@@ -37,16 +53,17 @@ pub(crate) fn stream_broadcast_logs(
         loop {
             tokio::select! {
                 biased;
+                () = crate::subprocess::wait_for_cancel(&mut shutdown_rx) => break,
                 () = mpsc_tx.closed() => break,
                 msg = rx.recv() => match msg {
                     Ok(line) => {
-                        if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
+                        if !send_sse_line_or_shutdown(&mpsc_tx, &mut shutdown_rx, line).await {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         let note = format!("[stream] ... skipped {skipped} log line(s) ...");
-                        if mpsc_tx.send(Ok(Event::default().data(note))).await.is_err() {
+                        if !send_sse_line_or_shutdown(&mpsc_tx, &mut shutdown_rx, note).await {
                             break;
                         }
                     }
@@ -81,7 +98,7 @@ pub async fn stream_job_handler(
         }
     };
     let is_done = rx_opt.is_none();
-    stream_broadcast_logs(history, rx_opt, is_done)
+    stream_broadcast_logs(history, rx_opt, is_done, state.shutdown_rx())
 }
 
 pub async fn cancel_job_handler(

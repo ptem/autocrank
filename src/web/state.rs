@@ -27,6 +27,7 @@ pub(crate) type JobStore = (VecDeque<String>, HashMap<String, JobRecord>);
 pub(crate) struct JobFinishGuard {
     state: Arc<AppState>,
     job_id: String,
+    _bg_guard: crate::subprocess::BgTaskGuard,
 }
 
 impl Drop for JobFinishGuard {
@@ -225,6 +226,8 @@ pub struct AppState {
     pub swarm: Arc<crate::swarm::SwarmManager>,
     pub last_sync: Mutex<Option<SyncWebReport>>,
     pub last_probe: Mutex<Option<crate::sync::UpstreamProbe>>,
+    shutdown_tx: watch::Sender<bool>,
+    bg_tasks: crate::subprocess::ActiveTaskTracker,
     workspace_cache: Mutex<Option<Arc<CachedWorkspace>>>,
     sync_indicator_cache: Mutex<Option<(String, String, crate::sync::SyncNavIndicator)>>,
 }
@@ -236,6 +239,8 @@ impl AppState {
         csrf_token: String,
         allowed_hosts: Vec<String>,
     ) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let bg_tasks = crate::subprocess::ActiveTaskTracker::new();
         Self {
             root,
             mode,
@@ -250,12 +255,76 @@ impl AppState {
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_jobs: Mutex::new(HashMap::new()),
             active_referees: Mutex::new(HashMap::new()),
-            swarm: Arc::new(crate::swarm::SwarmManager::new()),
+            swarm: Arc::new(crate::swarm::SwarmManager::with_lifecycle(
+                shutdown_rx,
+                bg_tasks.clone(),
+            )),
             last_sync: Mutex::new(None),
             last_probe: Mutex::new(None),
+            shutdown_tx,
+            bg_tasks,
             workspace_cache: Mutex::new(None),
             sync_indicator_cache: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Initiate graceful server shutdown: close all SSE streams, signal all cancellable jobs,
+    /// and cancel any active swarm wave.
+    pub(crate) fn begin_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        {
+            let guard = lock_jobs(self);
+            for id in &guard.0 {
+                if let Some(rec) = guard.1.get(id)
+                    && rec.tx.is_some()
+                    && let Some(ref cancel_tx) = rec.cancel_tx
+                {
+                    let _ = cancel_tx.send(true);
+                }
+            }
+        }
+        self.swarm.begin_shutdown();
+    }
+
+    pub(crate) async fn wait_for_bg_tasks(&self, timeout: std::time::Duration) -> bool {
+        self.bg_tasks.wait_zero(timeout).await
+    }
+
+    /// Run an async mutation on a detached, shutdown-tracked Tokio task so client disconnects
+    /// never drop held `sync_lock`/`evidence_lock` guards while Git or disk writes are in flight.
+    pub(crate) async fn run_detached<T, Fut>(&self, fut: Fut) -> Result<T, tokio::task::JoinError>
+    where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
+        let bg_guard = self.bg_tasks.track();
+        tokio::spawn(async move {
+            let _bg_guard = bg_guard;
+            fut.await
+        })
+        .await
+    }
+
+    /// Run a blocking `.evidence/` or card/excerpt mutation inside a detached task that owns
+    /// `evidence_lock` across the entire `spawn_blocking` call.
+    pub(crate) async fn run_evidence_blocking<T, F>(
+        &self,
+        f: F,
+    ) -> Result<T, tokio::task::JoinError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let ev_lock = Arc::clone(&self.evidence_lock);
+        self.run_detached(async move {
+            let _ev_guard = ev_lock.lock().await;
+            tokio::task::spawn_blocking(f).await
+        })
+        .await?
     }
 
     pub(crate) fn invalidate_workspace_cache(&self) {
@@ -439,8 +508,14 @@ fn insert_job_record(
     cancel_tx: Option<watch::Sender<bool>>,
 ) -> JobFinishGuard {
     let (tx, _) = broadcast::channel::<String>(256);
+    let bg_guard = state.bg_tasks.track();
     {
         let mut guard = lock_jobs(state);
+        if *state.shutdown_tx.borrow()
+            && let Some(ref ctx) = cancel_tx
+        {
+            let _ = ctx.send(true);
+        }
         let (ref mut order, ref mut map) = *guard;
         while order.len() >= MAX_JOBS_RETAINED {
             if let Some(pos) = order
@@ -469,6 +544,7 @@ fn insert_job_record(
     JobFinishGuard {
         state: Arc::clone(state),
         job_id,
+        _bg_guard: bg_guard,
     }
 }
 
@@ -557,5 +633,82 @@ mod tests {
             "active job must not be evicted while finished jobs exist"
         );
         assert!(guard.1["active-job"].cancel_tx.is_some());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_jobs_terminates_backpressured_sse_and_detached_locks_survive_drop() {
+        use http_body_util::BodyExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(
+            dir.path().to_path_buf(),
+            AccessMode::LocalEdit,
+            "tok".into(),
+            vec!["127.0.0.1".into()],
+        ));
+
+        // 1. Detached lock survives client future cancellation until inner work completes.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let st_det = Arc::clone(&state);
+        let req_fut = tokio::spawn(async move {
+            st_det
+                .run_evidence_blocking(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.blocking_recv();
+                })
+                .await
+        });
+        started_rx.await.unwrap();
+        // Simulate HTTP client disconnect by aborting the outer request future.
+        req_fut.abort();
+        let _ = req_fut.await;
+        // `evidence_lock` MUST still be held by the detached blocking task!
+        assert!(
+            state.evidence_lock.try_lock().is_err(),
+            "evidence_lock must remain held after caller future drops"
+        );
+        let _ = release_tx.send(());
+        assert!(
+            state
+                .wait_for_bg_tasks(std::time::Duration::from_secs(2))
+                .await,
+            "detached task must finish cleanly once released"
+        );
+        assert!(state.evidence_lock.try_lock().is_ok());
+
+        // 2. Backpressured SSE stream (>256 lines unread) terminates promptly on begin_shutdown().
+        let (_job_guard, rx_before) = register_cancellable_job(&state, "live-1".into());
+        let (btx, brx) = broadcast::channel::<String>(16);
+        let history: Vec<String> = (0..400).map(|i| format!("line-{i}")).collect();
+        let resp = crate::web::handlers::jobs::stream_broadcast_logs(
+            history,
+            Some(brx),
+            false,
+            state.shutdown_rx(),
+        );
+        // Yield so the SSE producer fills the 256-slot mpsc buffer and blocks on send().
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        state.begin_shutdown();
+        assert!(
+            *rx_before.borrow(),
+            "begin_shutdown must cancel active jobs"
+        );
+        drop(btx);
+        // Drain the response body and confirm EOF arrives promptly (never hangs).
+        let collected = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resp.into_body().collect(),
+        )
+        .await
+        .expect("backpressured SSE stream must close promptly on shutdown")
+        .unwrap();
+        assert!(!collected.to_bytes().is_empty());
+
+        // 3. Post-shutdown TOCTOU guard: jobs registered after begin_shutdown start pre-cancelled.
+        let (_post_guard, rx_after) = register_cancellable_job(&state, "post-shutdown".into());
+        assert!(
+            *rx_after.borrow(),
+            "jobs registered after begin_shutdown must start pre-cancelled"
+        );
     }
 }
