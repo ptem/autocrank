@@ -38,9 +38,13 @@ async fn security_headers_middleware(
         return err.into_response();
     }
 
-    let is_read_only_preview = req.uri().path().ends_with("/api/preview")
-        || req.uri().path().ends_with("/api/preview-md")
-        || req.uri().path().ends_with("/preview-tex");
+    let path = req.uri().path();
+    let is_ms_preview_tex = path
+        .strip_prefix("/manuscript/")
+        .and_then(|s| s.strip_suffix("/preview-tex"))
+        .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'));
+    let is_read_only_preview =
+        path.ends_with("/api/preview") || path.ends_with("/api/preview-md") || is_ms_preview_tex;
     let is_mutating = !matches!(*req.method(), Method::GET | Method::HEAD) && !is_read_only_preview;
     let mut resp = next.run(req).await;
     if is_mutating && !resp.status().is_client_error() {

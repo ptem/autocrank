@@ -593,6 +593,10 @@
       var wantStmt = mode !== "proof" && stmtTex && stmtTex.trim();
       var wantProof = mode !== "statement" && proofTex && proofTex.trim();
       if (!wantStmt && !wantProof) {
+        if (pane._msPrevTimer) {
+          clearTimeout(pane._msPrevTimer);
+          pane._msPrevTimer = null;
+        }
         pane._msPrevSeq = (pane._msPrevSeq || 0) + 1;
         pane.innerHTML = '<div class="small muted">Empty wording.</div>';
         if (isCanonical) pane.dataset.msCanonDone = "1";

@@ -423,7 +423,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
     Ok(())
 }
 
-async fn apply_cli_post_add_overrides(
+fn apply_cli_post_add_overrides(
     root: &Path,
     slug: &str,
     mut entry: crate::model::LibrarySource,
@@ -488,7 +488,7 @@ async fn add_single_cli_target(
                     Ok(())
                 })?;
             }
-            entry = apply_cli_post_add_overrides(root, &slug, entry, args).await?;
+            entry = apply_cli_post_add_overrides(root, &slug, entry, args)?;
             if !args.json {
                 println!(
                     "Added arXiv source `{slug}` [{}] — {}",
@@ -547,7 +547,7 @@ async fn add_single_cli_target(
                 args.unrefereed,
             )
             .await?;
-            entry = apply_cli_post_add_overrides(root, &slug, entry, args).await?;
+            entry = apply_cli_post_add_overrides(root, &slug, entry, args)?;
             if !args.json {
                 println!(
                     "Added DOI source `{slug}` [{}, {}] — {}",
