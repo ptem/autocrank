@@ -971,15 +971,23 @@ fn cassettes_replay_claude_and_agy_wire_traces() {
 }
 
 #[cfg(unix)]
+fn shim_invoke_opts(role: DriverRole, model: &str, effort: EffortLevel) -> InvokeOptions {
+    InvokeOptions {
+        role,
+        model: Some(model.into()),
+        effort: Some(effort),
+        no_session_persistence: role == DriverRole::Referee,
+        cook_worker: role == DriverRole::Dev,
+        system_prompt: None,
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
-async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
-    let shim_dir = fixtures_dir().join("cli-shims");
-    let claude_shim = shim_dir.join("claude");
-    let agy_shim = shim_dir.join("agy");
+async fn claude_shim_executes_referee_and_dev_streaming_with_expected_env() {
+    let claude_shim = fixtures_dir().join("cli-shims").join("claude");
     let tmp = tempfile::tempdir().unwrap();
     let log_file = tmp.path().join("shim.log");
-
-    // 1. claude referee + dev through POSIX shim (enforces -p, --verbose on stream-json, etc.)
     let claude_ok_dir = tmp.path().join("claude-ok");
     std::fs::create_dir_all(&claude_ok_dir).unwrap();
     let claude_ok = make_scenario_shim_wrapper(
@@ -994,14 +1002,8 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
         stdin_prompt: true,
         model_family: None,
     };
-    let ref_opts = InvokeOptions {
-        role: DriverRole::Referee,
-        model: Some("sonnet".into()),
-        effort: Some(EffortLevel::High),
-        no_session_persistence: true,
-        cook_worker: false,
-        system_prompt: None,
-    };
+
+    let ref_opts = shim_invoke_opts(DriverRole::Referee, "sonnet", EffortLevel::High);
     let claude_ref_inv = invoke_driver_with_options_streaming(
         &claude_cfg,
         "audit this claim",
@@ -1017,14 +1019,7 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
     assert_eq!(claude_ref_inv.requests.len(), 1);
 
     let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(64);
-    let dev_opts = InvokeOptions {
-        role: DriverRole::Dev,
-        model: Some("sonnet".into()),
-        effort: Some(EffortLevel::Medium),
-        no_session_persistence: false,
-        cook_worker: true,
-        system_prompt: None,
-    };
+    let dev_opts = shim_invoke_opts(DriverRole::Dev, "sonnet", EffortLevel::Medium);
     let claude_dev_inv = invoke_driver_with_options_streaming(
         &claude_cfg,
         "develop proof",
@@ -1045,7 +1040,28 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
         "expected live claude stream logs: {dev_logs:?}"
     );
 
-    // 2. agy referee (with baked-effort slug guard!) + dev through POSIX shim
+    let log_txt = std::fs::read_to_string(&log_file).unwrap();
+    let blocks: Vec<&str> = log_txt
+        .split("---\n")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .collect();
+    assert_eq!(blocks.len(), 2, "expected 2 claude shim blocks:\n{log_txt}");
+    assert!(blocks[0].contains("CLI=claude\n"));
+    assert!(blocks[0].contains("DISABLE_PROMPT_CACHING=1\n"));
+    assert!(blocks[0].contains("OUTPUT_FORMAT=json\n"));
+    assert!(blocks[1].contains("CLI=claude\n"));
+    assert!(blocks[1].contains("DISABLE_PROMPT_CACHING=\n"));
+    assert!(blocks[1].contains("AUTOCRANK_COOK_WORKER=1\n"));
+    assert!(blocks[1].contains("OUTPUT_FORMAT=stream-json\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_shim_executes_referee_baked_effort_and_dev_streaming() {
+    let agy_shim = fixtures_dir().join("cli-shims").join("agy");
+    let tmp = tempfile::tempdir().unwrap();
+    let log_file = tmp.path().join("shim.log");
     let agy_ok_dir = tmp.path().join("agy-ok");
     std::fs::create_dir_all(&agy_ok_dir).unwrap();
     let agy_ok = make_scenario_shim_wrapper(&agy_ok_dir, "agy", &agy_shim, "ok", Some(&log_file));
@@ -1060,14 +1076,12 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
         stdin_prompt: true,
         model_family: None,
     };
-    let agy_ref_opts = InvokeOptions {
-        role: DriverRole::Referee,
-        model: Some("gemini-3.1-pro-high".into()),
-        effort: Some(EffortLevel::High),
-        no_session_persistence: true,
-        cook_worker: false,
-        system_prompt: None,
-    };
+
+    let agy_ref_opts = shim_invoke_opts(
+        DriverRole::Referee,
+        "gemini-3.1-pro-high",
+        EffortLevel::High,
+    );
     let agy_ref_inv = invoke_driver_with_options_streaming(
         &agy_cfg,
         "audit this claim",
@@ -1082,14 +1096,7 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
     assert_eq!(av, RefereeVerdict::Pass);
 
     let (atx, mut arx) = tokio::sync::broadcast::channel::<String>(64);
-    let agy_dev_opts = InvokeOptions {
-        role: DriverRole::Dev,
-        model: Some("claude-sonnet-4-6".into()),
-        effort: Some(EffortLevel::Medium),
-        no_session_persistence: false,
-        cook_worker: true,
-        system_prompt: None,
-    };
+    let agy_dev_opts = shim_invoke_opts(DriverRole::Dev, "claude-sonnet-4-6", EffortLevel::Medium);
     let agy_dev_inv = invoke_driver_with_options_streaming(
         &agy_cfg,
         "develop proof",
@@ -1116,31 +1123,25 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
         .map(str::trim)
         .filter(|b| !b.is_empty())
         .collect();
-    assert_eq!(
-        blocks.len(),
-        4,
-        "expected 4 distinct shim invocation blocks, got {}:\n{log_txt}",
-        blocks.len()
-    );
-    // Block 0: Claude Referee
-    assert!(blocks[0].contains("CLI=claude\n"));
-    assert!(blocks[0].contains("DISABLE_PROMPT_CACHING=1\n"));
-    assert!(blocks[0].contains("OUTPUT_FORMAT=json\n"));
-    // Block 1: Claude Dev
-    assert!(blocks[1].contains("CLI=claude\n"));
-    assert!(blocks[1].contains("DISABLE_PROMPT_CACHING=\n"));
+    assert_eq!(blocks.len(), 2, "expected 2 agy shim blocks:\n{log_txt}");
+    assert!(blocks[0].contains("CLI=agy\n"));
+    assert!(blocks[0].contains("STDIN_NDJSON_OK=1"));
+    assert!(blocks[0].contains("MODEL=gemini-3.1-pro-high\nHAS_EFFORT=0\n"));
+    assert!(blocks[1].contains("CLI=agy\n"));
     assert!(blocks[1].contains("AUTOCRANK_COOK_WORKER=1\n"));
-    assert!(blocks[1].contains("OUTPUT_FORMAT=stream-json\n"));
-    // Block 2: agy Referee (baked effort slug -> HAS_EFFORT=0)
-    assert!(blocks[2].contains("CLI=agy\n"));
-    assert!(blocks[2].contains("STDIN_NDJSON_OK=1"));
-    assert!(blocks[2].contains("MODEL=gemini-3.1-pro-high\nHAS_EFFORT=0\n"));
-    // Block 3: agy Dev (non-baked effort slug -> HAS_EFFORT=1, cook worker env set)
-    assert!(blocks[3].contains("CLI=agy\n"));
-    assert!(blocks[3].contains("AUTOCRANK_COOK_WORKER=1\n"));
-    assert!(blocks[3].contains("MODEL=claude-sonnet-4-6\nHAS_EFFORT=1\n"));
+    assert!(blocks[1].contains("MODEL=claude-sonnet-4-6\nHAS_EFFORT=1\n"));
+}
 
-    // 3. Quota / JSON error classification through shims
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_shims_classify_quota_and_rate_limit_json_errors() {
+    let shim_dir = fixtures_dir().join("cli-shims");
+    let claude_shim = shim_dir.join("claude");
+    let agy_shim = shim_dir.join("agy");
+    let tmp = tempfile::tempdir().unwrap();
+    let ref_opts = shim_invoke_opts(DriverRole::Referee, "sonnet", EffortLevel::High);
+    let agy_dev_opts = shim_invoke_opts(DriverRole::Dev, "claude-sonnet-4-6", EffortLevel::Medium);
+
     let agy_quota_dir = tmp.path().join("agy-quota");
     std::fs::create_dir_all(&agy_quota_dir).unwrap();
     let agy_quota = make_scenario_shim_wrapper(&agy_quota_dir, "agy", &agy_shim, "quota", None);
@@ -1208,11 +1209,17 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
     let claude_q_classified = classify_driver_error(&format!("{claude_q_err:#}"));
     assert_eq!(claude_q_classified.kind, ProviderFailureKind::QuotaExceeded);
     assert_eq!(claude_q_classified.retry_after_secs, Some(90));
+}
 
-    // 4. Hang + cancel kills shim promptly
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_shim_cancellation_kills_hung_process_promptly() {
+    let agy_shim = fixtures_dir().join("cli-shims").join("agy");
+    let tmp = tempfile::tempdir().unwrap();
     let agy_hang_dir = tmp.path().join("agy-hang");
     std::fs::create_dir_all(&agy_hang_dir).unwrap();
     let agy_hang = make_scenario_shim_wrapper(&agy_hang_dir, "agy", &agy_shim, "hang", None);
+    let agy_dev_opts = shim_invoke_opts(DriverRole::Dev, "claude-sonnet-4-6", EffortLevel::Medium);
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let cancel_handle = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1245,14 +1252,52 @@ async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
         "hung shim should be killed immediately on cancel (took {:?})",
         t0.elapsed()
     );
+}
 
-    // 5. probe_driver_catalog resolves both shims cleanly when binaries live outside ws_root
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_driver_catalog_resolves_claude_and_agy_shims_outside_workspace() {
+    let shim_dir = fixtures_dir().join("cli-shims");
+    let tmp = tempfile::tempdir().unwrap();
+    let claude_ok_dir = tmp.path().join("claude-ok");
+    let agy_ok_dir = tmp.path().join("agy-ok");
+    std::fs::create_dir_all(&claude_ok_dir).unwrap();
+    std::fs::create_dir_all(&agy_ok_dir).unwrap();
+    let claude_ok = make_scenario_shim_wrapper(
+        &claude_ok_dir,
+        "claude",
+        &shim_dir.join("claude"),
+        "ok",
+        None,
+    );
+    let agy_ok = make_scenario_shim_wrapper(&agy_ok_dir, "agy", &shim_dir.join("agy"), "ok", None);
+
     let probe_ws = tempfile::tempdir().unwrap();
     let mut drivers = DriversFile {
         drivers: BTreeMap::new(),
     };
-    drivers.drivers.insert("claude-code".into(), claude_cfg);
-    drivers.drivers.insert("agy-cli".into(), agy_cfg);
+    drivers.drivers.insert(
+        "claude-code".into(),
+        DriverConfig::Cli {
+            cmd: vec![claude_ok.to_string_lossy().to_string(), "-p".into()],
+            stdin_prompt: true,
+            model_family: None,
+        },
+    );
+    drivers.drivers.insert(
+        "agy-cli".into(),
+        DriverConfig::Cli {
+            cmd: vec![
+                agy_ok.to_string_lossy().to_string(),
+                "--input-format".into(),
+                "stream-json".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+            ],
+            stdin_prompt: true,
+            model_family: None,
+        },
+    );
     let catalog = probe_driver_catalog(probe_ws.path(), &drivers, &BTreeMap::new(), &[]).await;
     let c_entry = catalog.iter().find(|e| e.name == "claude-code").unwrap();
     assert!(

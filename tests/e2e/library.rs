@@ -1,0 +1,702 @@
+use super::common::*;
+use std::fs;
+use std::io::Write;
+use std::process::Stdio;
+use tempfile::tempdir;
+
+#[test]
+fn e2e_non_arxiv_library_sources_transcript_and_locators() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = ac_raw_cmd(root)
+        .args([
+            "init",
+            "--name",
+            "nonarxiv-e2e",
+            "--thread",
+            "main",
+            "--mode",
+            "informal",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // 1. Add manual book reference via unified `source add`
+    let add_book = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            "--kind",
+            "book",
+            "--id",
+            "hartshorne",
+            "--citation",
+            "R. Hartshorne, Algebraic Geometry, Springer (1977)",
+            "--doi",
+            "10.1007/978-1-4757-3849-0",
+        ],
+    );
+    assert!(
+        add_book.status.success(),
+        "source add book failed:\n{}",
+        String::from_utf8_lossy(&add_book.stderr)
+    );
+
+    // 2. Import a local .bib file via `source add refs.bib`
+    let bib_path = root.join("refs.bib");
+    fs::write(
+        &bib_path,
+        "@article{Serre1955,\n  author = {Serre, Jean-Pierre},\n  title = {Faisceaux alg{\\'e}briques coh{\\'e}rents},\n  journal = {Ann. of Math.},\n  year = {1955}\n}\n",
+    )
+    .unwrap();
+    let add_bib = run_ac(root, &["source", "add", bib_path.to_str().unwrap()]);
+    assert!(
+        add_bib.status.success(),
+        "source add .bib failed:\n{}",
+        String::from_utf8_lossy(&add_bib.stderr)
+    );
+
+    // 3. Add grouped Stacks / Kerodon / Mathlib references
+    for target in [
+        "stacks:004Z",
+        "kerodon:0003",
+        "mathlib:Mathlib.Data.Nat.Prime#Nat.prime_def_lt",
+    ] {
+        let out = run_ac(root, &["source", "add", target]);
+        assert!(
+            out.status.success(),
+            "source add {target} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. Reject non-PDF slide deck with concrete guidance
+    let pptx = root.join("talk.pptx");
+    fs::write(&pptx, b"PK\x03\x04slide deck").unwrap();
+    let bad_pptx = run_ac(root, &["source", "add", pptx.to_str().unwrap()]);
+    assert!(!bad_pptx.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_pptx.stderr);
+    assert!(
+        bad_err.contains(".pptx")
+            && bad_err.contains("soffice")
+            && bad_err.contains("attach-transcript"),
+        "expected conversion/transcript guidance, got:\n{bad_err}"
+    );
+
+    // 5. Add a local PDF with `--scanned` override -> sets scanned_pdf provenance
+    let scan_pdf = root.join("scan.pdf");
+    fs::write(&scan_pdf, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+    let add_scan = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            scan_pdf.to_str().unwrap(),
+            "--scanned",
+            "--id",
+            "scan1",
+            "--citation",
+            "Handwritten Seminar Notes (2025)",
+        ],
+    );
+    assert!(
+        add_scan.status.success(),
+        "source add --scanned failed:\n{}",
+        String::from_utf8_lossy(&add_scan.stderr)
+    );
+    let idx_raw = fs::read_to_string(root.join("library/index.toml")).unwrap();
+    assert!(idx_raw.contains("provenance = \"scanned_pdf\""));
+
+    // 6. Attach tracked transcript + search finds Tier 3 transcript hit
+    let tr_file = root.join("notes_tr.md");
+    fs::write(
+        &tr_file,
+        "=== SLIDE 7 ===\nCohomology vanishes on affine Noetherian schemes.\n",
+    )
+    .unwrap();
+    let att_tr = run_ac(
+        root,
+        &[
+            "source",
+            "attach-transcript",
+            "hartshorne",
+            tr_file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        att_tr.status.success(),
+        "attach-transcript failed:\n{}",
+        String::from_utf8_lossy(&att_tr.stderr)
+    );
+    let srch = run_ac(root, &["source", "search", "affine Noetherian"]);
+    assert!(srch.status.success());
+    let srch_out = String::from_utf8_lossy(&srch.stdout);
+    assert!(
+        srch_out.contains("[transcript]") && srch_out.contains("slide 7"),
+        "expected transcript hit in source search:\n{srch_out}"
+    );
+
+    // 7. Add excerpt with arbitrary `--locator`
+    let mut ex_child = ac_cmd(root)
+        .args([
+            "source",
+            "add-excerpt",
+            "hartshorne",
+            "Theorem II.5.1",
+            "--locator",
+            "§II.5, p. 112",
+            "--stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ex_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Coherent sheaves on affine schemes.\n")
+        .unwrap();
+    let ex_out = ex_child.wait_with_output().unwrap();
+    assert!(
+        ex_out.status.success(),
+        "add-excerpt --locator failed:\n{}",
+        String::from_utf8_lossy(&ex_out.stderr)
+    );
+    let ex_md =
+        fs::read_to_string(root.join("library/excerpts/hartshorne/theorem-ii-5-1.md")).unwrap();
+    assert!(ex_md.contains("locator = \"§II.5, p. 112\""));
+
+    // 8. `source fetch` cleanly skips non-PDF external_ref sources without failing
+    let fetch = run_ac(root, &["source", "fetch"]);
+    assert!(
+        fetch.status.success(),
+        "source fetch failed on non-PDF sources:\n{}",
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+}
+
+#[test]
+fn e2e_cli_unknown_filters_dedup_check_errors_bib_transcript_and_fetch_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    let init = ac_raw_cmd(root)
+        .args([
+            "init",
+            "--name",
+            "cli-check",
+            "--thread",
+            "t1",
+            "--mode",
+            "informal",
+            "--no-nix",
+            "--no-git",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init failed:\n{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        run_ac(root, &["new-thread", "Thread Two", "--slug", "t2"])
+            .status
+            .success()
+    );
+
+    // 1. Unknown `--thread` on check/status/digest and unknown `--source` on `source search` exit non-zero.
+    for argv in [
+        &["check", "--thread", "nonexistent"][..],
+        &["status", "--thread", "nonexistent"][..],
+        &["digest", "--thread", "nonexistent"][..],
+    ] {
+        let out = run_ac(root, argv);
+        assert!(
+            !out.status.success(),
+            "{argv:?} must fail on unknown thread"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown thread `nonexistent`"),
+            "expected unknown thread message for {argv:?}, got: {stderr}"
+        );
+    }
+    let bad_src_search = run_ac(
+        root,
+        &["source", "search", "foo", "--source", "nonexistent"],
+    );
+    assert!(!bad_src_search.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_src_search.stderr).contains("unknown source `nonexistent`")
+    );
+
+    // 2. Multi-thread workspace with 1 broken root `conventions.toml` reports 1 error (not N+1).
+    fs::write(root.join("conventions.toml"), "[symbols\nBROKEN = = =\n").unwrap();
+    let chk_global = run_ac(root, &["check"]);
+    assert!(!chk_global.status.success());
+    let stderr_global = String::from_utf8_lossy(&chk_global.stderr);
+    assert!(
+        stderr_global.contains("check failed with 1 structural error(s)"),
+        "global parse error must not multiply per thread, got:\n{stderr_global}"
+    );
+    fs::remove_file(root.join("conventions.toml")).unwrap();
+
+    // 3. 2-card dependency cycle reports each cyclic card once (not double-counted).
+    fs::write(
+        root.join("threads/t1/cards/a.md"),
+        "+++\ntitle = \"A\"\ndeps = [\"b\"]\n+++\n\n## Statement\nA.\n\n## Proof\nBy B.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/b.md"),
+        "+++\ntitle = \"B\"\ndeps = [\"a\"]\n+++\n\n## Statement\nB.\n\n## Proof\nBy A.\n",
+    )
+    .unwrap();
+    let chk_cyc = run_ac(root, &["check"]);
+    assert!(!chk_cyc.status.success());
+    let stderr_cyc = String::from_utf8_lossy(&chk_cyc.stderr);
+    assert!(
+        stderr_cyc.contains("check failed with 2 structural error(s)"),
+        "2-card cycle must report 2 errors (not 4), got:\n{stderr_cyc}"
+    );
+    fs::remove_file(root.join("threads/t1/cards/a.md")).unwrap();
+    fs::remove_file(root.join("threads/t1/cards/b.md")).unwrap();
+
+    // 4. Multi-entry `.bib` with `--transcript` fails before importing.
+    let bib = root.join("multi.bib");
+    let tr = root.join("tr.md");
+    fs::write(
+        &bib,
+        "@article{a1, author={A}, title={One}, year={2020}}\n@article{a2, author={B}, title={Two}, year={2021}}\n",
+    )
+    .unwrap();
+    fs::write(&tr, "# Transcript\n").unwrap();
+    let bib_out = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            bib.to_str().unwrap(),
+            "--transcript",
+            tr.to_str().unwrap(),
+        ],
+    );
+    assert!(!bib_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bib_out.stderr).contains("single-entry `.bib`"),
+        "got: {}",
+        String::from_utf8_lossy(&bib_out.stderr)
+    );
+    assert!(
+        !root.join("library/index.toml").exists()
+            || !fs::read_to_string(root.join("library/index.toml"))
+                .unwrap()
+                .contains("a1"),
+        "multi-entry .bib rejection must not import partial entries"
+    );
+
+    // 5. `source fetch` exits non-zero when a remote PDF download fails (blocked loopback URL, offline).
+    fs::create_dir_all(root.join("library")).unwrap();
+    fs::write(
+        root.join("library/index.toml"),
+        "[sources.bad-dl]\ncitation = \"Bad DL\"\nprovenance = \"local_pdf\"\nkind = \"pdf\"\npdf_url = \"https://127.0.0.1:1/paper.pdf\"\npdf_blob = \"blobs/bad-dl.pdf\"\n",
+    )
+    .unwrap();
+    let fetch_out = run_ac(root, &["source", "fetch"]);
+    assert!(
+        !fetch_out.status.success(),
+        "source fetch must exit non-zero on download failure"
+    );
+    assert!(
+        String::from_utf8_lossy(&fetch_out.stderr).contains("1 source download(s) failed"),
+        "got: {}",
+        String::from_utf8_lossy(&fetch_out.stderr)
+    );
+
+    // 6. 0-thread workspace with broken `library/index.toml` fails `autocrank check`.
+    fs::remove_dir_all(root.join("threads/t1")).unwrap();
+    fs::remove_dir_all(root.join("threads/t2")).unwrap();
+    fs::write(root.join("library/index.toml"), "[sources\nBROKEN = = =\n").unwrap();
+    let chk_zero = run_ac(root, &["check"]);
+    assert!(
+        !chk_zero.status.success(),
+        "0-thread workspace with broken library/index.toml must fail check"
+    );
+}
+
+fn seed_opened_tex_ax1_files(root: &std::path::Path) {
+    fs::create_dir_all(root.join("library/blobs/ax1-src")).unwrap();
+    fs::write(
+        root.join("library/blobs/ax1-src/main.tex"),
+        r"\newtheorem{theorem}{Theorem}
+\begin{theorem}\label{thm:gap}
+Every Ramanujan $k$-regular graph satisfies $\lambda_2 \le 2\sqrt{k-1}$.
+\end{theorem}
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("library/index.toml"),
+        r#"[sources.ax1]
+citation = "Lubotzky et al., Ramanujan Graphs (1988)"
+provenance = "opened_tex"
+kind = "arxiv"
+arxiv_id = "2412.04241v1"
+tex_dir = "blobs/ax1-src"
+
+[sources.dup-src]
+citation = "Duplicate entry"
+provenance = "external_ref"
+kind = "paper"
+doi = "10.1234/dup"
+"#,
+    )
+    .unwrap();
+}
+
+fn seed_opened_tex_ax1_workspace(root: &std::path::Path) {
+    let init = ac_raw_cmd(root)
+        .args([
+            "init", "--name", "cli-v2", "--thread", "main", "--mode", "informal", "--no-nix",
+            "--no-git",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    seed_opened_tex_ax1_files(root);
+}
+
+#[test]
+fn e2e_source_list_and_attach_local_pdf_cli() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).unwrap();
+    let init = ac_raw_cmd(&root)
+        .args([
+            "init", "--name", "src-att", "--thread", "main", "--mode", "informal", "--no-nix",
+            "--no-git",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    assert!(
+        run_ac(
+            &root,
+            &[
+                "source",
+                "add",
+                "--id",
+                "ref1",
+                "--kind",
+                "paper",
+                "--citation",
+                "Reference One (2025)",
+            ],
+        )
+        .status
+        .success()
+    );
+    let src_list = run_ac(&root, &["source", "list"]);
+    assert!(src_list.status.success());
+    assert!(String::from_utf8_lossy(&src_list.stdout).contains("ref1"));
+
+    let local_pdf = tmp.path().join("ref1.pdf");
+    fs::write(&local_pdf, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+    let attach = run_ac(
+        &root,
+        &["source", "attach", "ref1", local_pdf.to_str().unwrap()],
+    );
+    assert!(
+        attach.status.success(),
+        "source attach failed:\n{}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+    assert!(String::from_utf8_lossy(&attach.stdout).contains("Attached `ref1`"));
+    assert!(root.join("library/blobs/ref1.pdf").is_file());
+}
+
+#[test]
+fn e2e_source_add_dry_run_tex_envs_from_tex_and_edit_excerpt() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let init = ac_raw_cmd(root)
+        .args([
+            "init", "--name", "cli-dry", "--thread", "main", "--mode", "informal", "--no-nix",
+            "--no-git",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let dry = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            "--citation",
+            "Serre, Local Fields (1979)",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(dry.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json[0]["action"], "add");
+    assert!(!root.join("library/index.toml").exists());
+
+    seed_opened_tex_ax1_files(root);
+
+    let show_envs = run_ac(root, &["source", "show", "ax1", "--tex-envs", "--json"]);
+    assert!(show_envs.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&show_envs.stdout).unwrap();
+    assert_eq!(show_json["tex_envs"][0]["label"], "thm:gap");
+
+    let add_ex = run_ac(
+        root,
+        &[
+            "source",
+            "add-excerpt",
+            "ax1",
+            "Ramanujan spectral bound",
+            "--slug",
+            "ramanujan-gap",
+            "--from-tex",
+            "thm:gap",
+            "--note",
+            "Check normalization of adjacency matrix.",
+        ],
+    );
+    assert!(add_ex.status.success());
+    assert!(String::from_utf8_lossy(&add_ex.stdout).contains("[verified: OpenedTexExact]"));
+
+    let ed_note = run_ac(
+        root,
+        &[
+            "source",
+            "edit-excerpt",
+            "ax1",
+            "ramanujan-gap",
+            "--locator",
+            "Theorem 1.1",
+            "--append-note",
+            "Uses unnormalized adjacency.",
+        ],
+    );
+    assert!(ed_note.status.success());
+    assert!(String::from_utf8_lossy(&ed_note.stdout).contains("receipt preserved"));
+
+    let show_ex = run_ac(root, &["source", "show", "ax1#ramanujan-gap", "--diff"]);
+    assert!(show_ex.status.success());
+    assert!(String::from_utf8_lossy(&show_ex.stdout).contains("EXACT match"));
+}
+
+#[test]
+fn e2e_source_list_search_and_transcript_append_cli() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_opened_tex_ax1_workspace(root);
+
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "add-excerpt",
+                "ax1",
+                "Ramanujan spectral bound",
+                "--slug",
+                "ramanujan-gap",
+                "--from-tex",
+                "thm:gap",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "new-card",
+                "main",
+                "Spectral application",
+                "--slug",
+                "app1",
+                "--source",
+                "ax1#ramanujan-gap",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let list_json = run_ac(
+        root,
+        &["source", "list", "--format", "json", "--thread", "main"],
+    );
+    assert!(list_json.status.success());
+    let list_val: serde_json::Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    assert_eq!(list_val.as_array().unwrap().len(), 1);
+    assert_eq!(list_val[0]["id"], "ax1");
+
+    let list_bib = run_ac(root, &["source", "list", "--format", "bibtex"]);
+    assert!(list_bib.status.success());
+    assert!(String::from_utf8_lossy(&list_bib.stdout).contains("@misc{ax1,"));
+
+    let srch_meta = run_ac(
+        root,
+        &["source", "search", "Lubotzky", "--tier", "meta", "--json"],
+    );
+    assert!(srch_meta.status.success());
+    let srch_val: serde_json::Value = serde_json::from_slice(&srch_meta.stdout).unwrap();
+    assert_eq!(srch_val["hits"][0]["tier"], "meta");
+    assert_eq!(srch_val["hits"][0]["source_id"], "ax1");
+
+    let s1 = root.join("slice1.md");
+    let s2 = root.join("slice2.md");
+    fs::write(&s1, "First slice content.\n").unwrap();
+    fs::write(&s2, "Second slice content.\n").unwrap();
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "attach-transcript",
+                "ax1",
+                s1.to_str().unwrap(),
+                "--append",
+                "--pages",
+                "1-5",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "attach-transcript",
+                "ax1",
+                s2.to_str().unwrap(),
+                "--append",
+                "--pages",
+                "6-10",
+            ],
+        )
+        .status
+        .success()
+    );
+    let tr_body = fs::read_to_string(root.join("library/transcripts/ax1.md")).unwrap();
+    assert!(tr_body.contains("=== PAGE 1-5 ===") && tr_body.contains("=== PAGE 6-10 ==="));
+}
+
+#[test]
+fn e2e_source_merge_rename_remove_guard_and_rewire_excerpt_cli() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_opened_tex_ax1_workspace(root);
+
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "add-excerpt",
+                "ax1",
+                "Ramanujan spectral bound",
+                "--slug",
+                "ramanujan-gap",
+                "--from-tex",
+                "thm:gap",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "new-card",
+                "main",
+                "Spectral application",
+                "--slug",
+                "app1",
+                "--source",
+                "ax1#ramanujan-gap",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let mrg = run_ac(root, &["source", "merge", "dup-src", "ax1", "--json"]);
+    assert!(mrg.status.success());
+    let idx_after_merge = fs::read_to_string(root.join("library/index.toml")).unwrap();
+    assert!(!idx_after_merge.contains("[sources.dup-src]"));
+    assert!(idx_after_merge.contains("10.1234/dup"));
+
+    let ren = run_ac(root, &["source", "edit", "ax1", "--rename", "lps88"]);
+    assert!(ren.status.success());
+    assert!(
+        root.join("library/excerpts/lps88/ramanujan-gap.md")
+            .is_file()
+    );
+    assert!(
+        root.join(".evidence/_excerpts/lps88/ramanujan-gap.json")
+            .is_file()
+    );
+    let app1_raw = fs::read_to_string(root.join("threads/main/cards/app1.md")).unwrap();
+    assert!(app1_raw.contains("lps88#ramanujan-gap"));
+
+    let rm_refused = run_ac(root, &["source", "remove", "lps88#ramanujan-gap"]);
+    assert!(!rm_refused.status.success());
+    assert!(String::from_utf8_lossy(&rm_refused.stderr).contains("refusing to remove"));
+
+    assert!(
+        run_ac(
+            root,
+            &[
+                "card",
+                "from-excerpt",
+                "main",
+                "lps88#ramanujan-gap",
+                "--slug",
+                "audit-gap",
+            ],
+        )
+        .status
+        .success()
+    );
+    let rew_dry = run_ac(
+        root,
+        &["card", "rewire-excerpt", "main/audit-gap", "--dry-run"],
+    );
+    assert!(rew_dry.status.success());
+    assert!(String::from_utf8_lossy(&rew_dry.stdout).contains("main/app1"));
+
+    let rew = run_ac(root, &["card", "rewire-excerpt", "main/audit-gap"]);
+    assert!(rew.status.success());
+    let app1_rewired = fs::read_to_string(root.join("threads/main/cards/app1.md")).unwrap();
+    assert!(app1_rewired.contains("audit-gap") && !app1_rewired.contains("lps88#ramanujan-gap"));
+
+    let urls = run_ac(root, &["source", "verify-excerpt", "--print-urls"]);
+    assert!(urls.status.success());
+    let ctx = run_ac(root, &["context"]);
+    assert!(ctx.status.success());
+    assert!(String::from_utf8_lossy(&ctx.stdout).contains("Library: 1 source(s), 1 excerpt(s)"));
+}

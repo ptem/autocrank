@@ -1849,27 +1849,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn all_four_mergers_are_commutative_and_cover_extra_referee_and_toml_edges() {
-        let t0 = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let t1 = t0 + Duration::seconds(10);
-
-        // 1. `merge_evidence_3way`: tied-timestamp check receipts (including duration_ms-only diff),
-        //    tied-timestamp referee passes, all-stale referee passes, precheck supersession,
-        //    dual-failure check_failure_history backfill, and `extra` 3-way merge + conflict.
-        let mut chk_a = mk_check("c1", "H1", "F1", true, 0);
-        chk_a.ran_at = t0;
-        chk_a.duration_ms = 15;
-        let mut chk_b = chk_a.clone();
-        chk_b.duration_ms = 99;
-        let mut chk_fail_a = mk_check("c2", "H1", "F2", false, 0);
-        chk_fail_a.ran_at = t0;
-        chk_fail_a.stderr_tail = "err-a".into();
-        let mut chk_fail_b = mk_check("c2", "H1", "F2", false, 0);
-        chk_fail_b.ran_at = t0;
-        chk_fail_b.stderr_tail = "err-b".into();
-
-        let mk_ref = |hash: &str, verdict: RefereeVerdict, reviewer: &str, ts| RefereeRecord {
+    fn mk_test_referee_record(
+        hash: &str,
+        verdict: RefereeVerdict,
+        reviewer: &str,
+        ts: chrono::DateTime<chrono::Utc>,
+    ) -> RefereeRecord {
+        RefereeRecord {
             claim_hash: hash.into(),
             verdict,
             reviewer: reviewer.into(),
@@ -1884,12 +1870,35 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             check_file_hashes: BTreeMap::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn evidence_3way_merge_is_commutative_supersedes_precheck_and_conflicts_on_extra() {
+        let t0 = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let t1 = t0 + Duration::seconds(10);
+
+        let mut chk_a = mk_check("c1", "H1", "F1", true, 0);
+        chk_a.ran_at = t0;
+        chk_a.duration_ms = 15;
+        let mut chk_b = chk_a.clone();
+        chk_b.duration_ms = 99;
+        let mut chk_fail_a = mk_check("c2", "H1", "F2", false, 0);
+        chk_fail_a.ran_at = t0;
+        chk_fail_a.stderr_tail = "err-a".into();
+        let mut chk_fail_b = mk_check("c2", "H1", "F2", false, 0);
+        chk_fail_b.ran_at = t0;
+        chk_fail_b.stderr_tail = "err-b".into();
 
         let mut ev_o = EvidenceFile::default();
-        ev_o.checks.insert("c1".into(), chk_a.clone());
+        ev_o.checks.insert("c1".into(), chk_a);
         ev_o.checks.insert("c2".into(), chk_fail_a);
-        ev_o.referee = Some(mk_ref("H_OLD_A", RefereeVerdict::Pass, "alpha", t0));
+        ev_o.referee = Some(mk_test_referee_record(
+            "H_OLD_A",
+            RefereeVerdict::Pass,
+            "alpha",
+            t0,
+        ));
         ev_o.extra.insert("only_o".into(), serde_json::json!(1));
         ev_o.human_signoff = Some(HumanSignoff {
             claim_hash: "H1".into(),
@@ -1901,9 +1910,14 @@ mod tests {
         });
 
         let mut ev_t = EvidenceFile::default();
-        ev_t.checks.insert("c1".into(), chk_b.clone());
+        ev_t.checks.insert("c1".into(), chk_b);
         ev_t.checks.insert("c2".into(), chk_fail_b);
-        ev_t.referee = Some(mk_ref("H_OLD_B", RefereeVerdict::Gap, "beta", t0));
+        ev_t.referee = Some(mk_test_referee_record(
+            "H_OLD_B",
+            RefereeVerdict::Gap,
+            "beta",
+            t0,
+        ));
         ev_t.extra.insert("only_t".into(), serde_json::json!(2));
         ev_t.human_signoff = Some(HumanSignoff {
             claim_hash: "H1".into(),
@@ -1951,7 +1965,7 @@ mod tests {
 
         // Precheck superseded by real pass on same revision.
         let pre_ev = EvidenceFile {
-            referee: Some(mk_ref(
+            referee: Some(mk_test_referee_record(
                 "H1",
                 RefereeVerdict::Gap,
                 crate::model::PRECHECK_REVIEWER_ID,
@@ -1960,7 +1974,12 @@ mod tests {
             ..Default::default()
         };
         let real_ev = EvidenceFile {
-            referee: Some(mk_ref("H1", RefereeVerdict::Pass, "claude-ref", t0)),
+            referee: Some(mk_test_referee_record(
+                "H1",
+                RefereeVerdict::Pass,
+                "claude-ref",
+                t0,
+            )),
             ..Default::default()
         };
         let MergeOutcome::Clean(sup_ab) = merge_evidence_3way(
@@ -1996,8 +2015,11 @@ mod tests {
             ),
             MergeOutcome::Conflict { .. }
         ));
+    }
 
-        // 2. `merge_manuscript_3way`: `extra` forward-compat merge + conflict + tied-timestamp commutativity.
+    #[test]
+    fn manuscript_3way_merge_is_commutative_and_conflicts_on_extra() {
+        let t0 = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let mk_ms = |hash: &str, reviewer: &str, extra_k: &str, extra_v: i64| {
             let mut extra = BTreeMap::new();
             extra.insert(extra_k.into(), serde_json::json!(extra_v));
@@ -2034,8 +2056,11 @@ mod tests {
             merge_manuscript_3way(None, Some(&ms_cx_a), Some(&ms_cx_b), Some("M1")),
             MergeOutcome::Conflict { .. }
         ));
+    }
 
-        // 3. `merge_excerpt_receipt_3way`: HumanVerified beats OpenedTexExact + tied stale commutativity + extra conflict.
+    #[test]
+    fn excerpt_receipt_3way_merge_prefers_human_verified_and_conflicts_on_extra() {
+        let t0 = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let mk_ex =
             |hash: &str, method: ExcerptVerifyMethod, signed: Option<&str>| ExcerptVerifyReceipt {
                 source_id: "p1".into(),
@@ -2069,8 +2094,10 @@ mod tests {
             merge_excerpt_receipt_3way(None, Some(&ex_cx_o), Some(&ex_cx_t), Some("E1")),
             MergeOutcome::Conflict { .. }
         ));
+    }
 
-        // 4. `merge_toml_table_3way`: commutativity + clean delete + modify/delete conflict + top-level conflict.
+    #[test]
+    fn toml_table_3way_merge_is_commutative_and_flags_modify_delete_or_top_level_conflicts() {
         let base_toml = "[symbols]\na = { latex = \"A\" }\nb = { latex = \"B\" }\n";
         let ours_toml = "[symbols]\na = { latex = \"A\" }\nc = { latex = \"C\" }\n";
         let theirs_toml =
