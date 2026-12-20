@@ -1,6 +1,9 @@
 use super::bib::export_manuscript_bib;
 use super::model::{ManuscriptEngine, load_paper_manifest, manuscript_dir};
-use crate::runners::{resolve_pdf_compiler_cmd, run_bounded_compiler_step, run_pdf_compiler_pass};
+use crate::runners::{
+    RunnerEnvProfile, apply_scrubbed_env, resolve_pdf_compiler_cmd, run_bounded_compiler_step,
+    run_pdf_compiler_pass,
+};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsStr;
@@ -255,6 +258,7 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
 
     let is_typst = manifest.engine == ManuscriptEngine::Typst;
     let cmd_parts = resolve_pdf_compiler_cmd(ws.config.pdf_compiler.clone(), is_typst);
+    crate::settings::verify_or_require_pdf_compiler_trust(&ws.root, &cmd_parts, is_typst)?;
     let (bin, args) = cmd_parts
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
@@ -277,10 +281,9 @@ pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathB
             let bib_cmd_parts = derive_bibtex_command(&cmd_parts);
             if let Some((bib_bin, bib_args)) = bib_cmd_parts.split_first() {
                 let mut bc = Command::new(bib_bin);
-                bc.args(bib_args)
-                    .arg(stem)
-                    .current_dir(&dir)
-                    .env("openout_any", "p");
+                bc.args(bib_args).arg(stem).current_dir(&dir);
+                apply_scrubbed_env(&mut bc, RunnerEnvProfile::PdfCompiler, None)?;
+                bc.env("openout_any", "p").env("openin_any", "p");
                 let (bok, bcode, bout) = run_bounded_compiler_step(bc, bib_bin).await?;
                 combined.push('\n');
                 combined.push_str(&bout);

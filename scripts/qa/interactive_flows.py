@@ -446,11 +446,11 @@ def _suite_f_hostile_fixture(
     failures: list[str],
 ) -> None:
     """Suite F: Fail-closed browser smoke pass over the separate `--scenario hostile` fixture."""
-    hostile_dir = tmp_dir / "hostile-ws"
-    seed_hostile_workspace(hostile_dir, Path(ac_bin))
+    hostile_dir, srv_tmp = tmp_dir / "hostile-ws", tmp_dir / "srv-hostile"
+    seed_hostile_workspace(hostile_dir, Path(ac_bin), xdg_config_home=srv_tmp / "xdg-config")
     srv_proc: subprocess.Popen[str] | None = None
     try:
-        srv_proc, h_url = start_isolated_server(ac_bin, hostile_dir, repo_root, tmp_dir / "srv-hostile")
+        srv_proc, h_url = start_isolated_server(ac_bin, hostile_dir, repo_root, srv_tmp)
         checks: dict[str, dict[str, bool]] = {}
         pages = [
             ("corrupt", "/t/t1/c/corrupt-card"),

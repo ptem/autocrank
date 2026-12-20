@@ -824,6 +824,25 @@ async fn lab_script_run_sentinel_dedup_semaphore_and_board_cards_drawer() {
     assert!(static_board.contains("../../../t/t1/c/c-old/index.html"));
 
     // 4. Child lines starting with `[done]`/`[error]` are prefixed so they never spoof SSE termination
+    if !crate::runners::bwrap_sandbox_available() {
+        let r_blocked = app
+            .post_json("/t/t1/notes/scripts/run", r#"{"rel":"spoof.sh"}"#)
+            .await;
+        assert_eq!(
+            r_blocked.status(),
+            StatusCode::FORBIDDEN,
+            "Lab script execution must fail closed when bwrap is unavailable"
+        );
+        crate::settings::save_local_settings(
+            root,
+            crate::settings::SettingsScope::Repo,
+            &crate::settings::LocalSettingsFile {
+                allow_unsandboxed_lab_scripts: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
     let r_spoof = app
         .post_json("/t/t1/notes/scripts/run", r#"{"rel":"spoof.sh"}"#)
         .await;

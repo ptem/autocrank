@@ -625,9 +625,9 @@ async fn manuscript_slot_audits_modal_and_async_streaming() {
     let root = dir.path();
     seed_two_thread_ws(root);
 
-    // Register POSIX stub drivers in local drivers.toml so tests run cleanly in pure Nix sandboxes.
-    std::fs::write(
-        root.join("drivers.toml"),
+    // Register POSIX stub drivers in out-of-repo machine config so tests run cleanly in pure Nix sandboxes.
+    crate::test_support::write_repo_drivers(
+        root,
         r#"[drivers.stub-fid]
 kind = "cli"
 cmd = ["sh", "-c", "cat >/dev/null; printf '```autocrank-fidelity\nVERDICT: EQUIVALENT\nCHANGES: none\nABSTAIN_REASON: none\nSUMMARY: Equivalent statement.\n```\n'"]
@@ -638,8 +638,7 @@ kind = "cli"
 cmd = ["sh", "-c", "cat >/dev/null; printf '```autocrank-slot-proof\nVERDICT: PASS\nFINDINGS: none\nABSTAIN_REASON: none\nSUMMARY: Sound proof.\n```\n'"]
 stdin_prompt = true
 "#,
-    )
-    .unwrap();
+    );
 
     let app = TestApp::local_edit(root);
     let ro_app = TestApp::read_only(root);

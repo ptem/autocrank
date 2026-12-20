@@ -27,7 +27,7 @@ stdin_prompt = true
         dev_path.display(),
         ref_path.display(),
     );
-    fs::write(root.join("drivers.toml"), drivers_toml).unwrap();
+    crate::test_support::write_repo_drivers(root, &drivers_toml);
 }
 
 #[tokio::test]
@@ -492,14 +492,13 @@ async fn preflight_blocks_missing_runner_and_wave_halts_on_provider_quota_cooldo
             count_file.display()
         ),
     );
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.mock-429]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             drv_429.display()
         ),
-    )
-    .unwrap();
+    );
 
     init_git_repo_and_commit(root, "init");
 
@@ -1138,16 +1137,15 @@ async fn swarm_second_opinion_cooldown_attributes_to_second_opinion_not_primary(
         &so_429,
         "#!/bin/sh\ncat >/dev/null\necho 'HTTP 429 rate limit exceeded: quota exhausted' >&2\nexit 1\n",
     );
-    std::fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.mock-dev]\nkind = \"cli\"\ncmd = [\"{}\"]\n\n[drivers.mock-ref]\nkind = \"cli\"\ncmd = [\"{}\"]\n\n[drivers.mock-so]\nkind = \"cli\"\ncmd = [\"{}\"]\n",
             dev_sh.display(),
             ref_sh.display(),
             so_429.display(),
         ),
-    )
-    .unwrap();
+    );
     init_git_repo_and_commit(root, "init");
 
     let mgr = Arc::new(SwarmManager::new());
@@ -1252,14 +1250,13 @@ async fn swarm_review_required_fidelity_check_stamps_accepted_revision_on_land()
         &shim,
         "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-fidelity\\nVERDICT: WEAKENED\\nCHANGES: [BEFORE:1] \"n \\\\ge 1\" vs [AFTER:1] \"n \\\\ge 2\" — dropped n=1\\nABSTAIN_REASON: none\\nSUMMARY: Weakened domain to n >= 2.\\n```\\n'\n",
     );
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.mock-fid]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             shim.display()
         ),
-    )
-    .unwrap();
+    );
 
     let mgr = Arc::new(SwarmManager::new());
     let (log_tx, _rx) = broadcast::channel::<String>(32);

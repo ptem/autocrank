@@ -293,6 +293,8 @@ pub struct SaveLocalSettingsForm {
     #[serde(default)]
     pub allow_unattended_workers: String,
     #[serde(default)]
+    pub allow_unsandboxed_lab_scripts: Option<String>,
+    #[serde(default)]
     pub manuscript_char_cap: String,
 }
 
@@ -325,7 +327,10 @@ fn parse_palette(
     Ok((!c.is_empty()).then_some(c))
 }
 
-fn parse_local_settings_form(form: &SaveLocalSettingsForm) -> Result<LocalSettingsFile, String> {
+fn parse_local_settings_form(
+    form: &SaveLocalSettingsForm,
+    existing: &LocalSettingsFile,
+) -> Result<LocalSettingsFile, String> {
     if form.reset == "1" {
         return Ok(LocalSettingsFile::default());
     }
@@ -390,6 +395,10 @@ fn parse_local_settings_form(form: &SaveLocalSettingsForm) -> Result<LocalSettin
         board_group_sources: parse_tristate_bool(&form.board_group_sources),
         board_preview_default_open: parse_tristate_bool(&form.board_preview_default_open),
         allow_unattended_workers: parse_tristate_bool(&form.allow_unattended_workers),
+        allow_unsandboxed_lab_scripts: match form.allow_unsandboxed_lab_scripts.as_deref() {
+            Some(raw) => parse_tristate_bool(raw),
+            None => existing.allow_unsandboxed_lab_scripts,
+        },
         manuscript_char_cap: crate::settings::parse_manuscript_char_cap_input(
             &form.manuscript_char_cap,
         )?,
@@ -420,14 +429,6 @@ pub async fn save_local_settings_handler(
         )
     };
 
-    if scope == SettingsScope::Repo
-        && crate::drivers::is_git_tracked_file(&state.root, ".autocrank/local.toml")
-    {
-        return err(
-            StatusCode::CONFLICT,
-            "`.autocrank/local.toml` is tracked by Git; untrack it with `git rm --cached .autocrank/local.toml` before saving repo overrides.",
-        );
-    }
     let target_path = match scope {
         SettingsScope::Global => match user_settings_path() {
             Some(p) => p,
@@ -438,16 +439,27 @@ pub async fn save_local_settings_handler(
                 );
             }
         },
-        SettingsScope::Repo => repo_settings_path(&state.root),
+        SettingsScope::Repo => match repo_settings_path(&state.root) {
+            Some(p) => p,
+            None => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not determine ~/.config/autocrank/repos path.",
+                );
+            }
+        },
     };
-    if let Err(e) = load_local_settings_file_strict(&target_path) {
-        return err(
-            StatusCode::CONFLICT,
-            &format!("Refusing to overwrite malformed settings file: {e}"),
-        );
-    }
+    let existing_cfg = match load_local_settings_file_strict(&target_path) {
+        Ok(c) => c,
+        Err(e) => {
+            return err(
+                StatusCode::CONFLICT,
+                &format!("Refusing to overwrite malformed settings file: {e}"),
+            );
+        }
+    };
 
-    let cfg = match parse_local_settings_form(&form) {
+    let cfg = match parse_local_settings_form(&form, &existing_cfg) {
         Ok(c) => c,
         Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
     };
@@ -730,7 +742,18 @@ pub async fn save_workspace_settings_handler(
         None
     } else {
         match parse_command_vec(&form.pdf_compiler) {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                if !crate::runners::is_typst_compiler_cmd(&v)
+                    && let Some((bin, rest)) = v.split_first()
+                    && let Err(e) = crate::runners::sanitize_tex_compiler_args(bin, rest)
+                {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        &format!("Invalid PDF compiler command: {e}"),
+                    );
+                }
+                Some(v)
+            }
             Err(e) => {
                 return err(
                     StatusCode::BAD_REQUEST,
@@ -746,6 +769,7 @@ pub async fn save_workspace_settings_handler(
             Err(e) => return err(StatusCode::BAD_REQUEST, &e),
         };
 
+    let pdf_compiler_changed = pdf_compiler != ws.config.pdf_compiler;
     let mut cfg = ws.config.clone();
     cfg.name = name.to_string();
     cfg.description = form.description.trim().to_string();
@@ -759,6 +783,14 @@ pub async fn save_workspace_settings_handler(
 
     match save_project_config(&state.root, &cfg) {
         Ok(()) => {
+            if pdf_compiler_changed && let Some(ref comp) = cfg.pdf_compiler {
+                let is_typst = crate::runners::is_typst_compiler_cmd(comp);
+                if crate::settings::classify_pdf_compiler(comp, is_typst)
+                    == crate::settings::CommandTrustClass::RequiresTrust
+                {
+                    let _ = crate::settings::record_trusted_pdf_compiler(&state.root, comp);
+                }
+            }
             let msg = "Saved project.toml.";
             let payload = if wants_json(&headers) {
                 let eff = resolve_effective_settings(
@@ -824,12 +856,14 @@ pub async fn save_runner_handler(
         );
     }
     let mut cfg = ws.config.clone();
-    if form.op == "remove" {
+    let saved_runner = if form.op == "remove" {
         cfg.runners.remove(&ext);
+        None
     } else {
         match parse_command_vec(&form.cmd) {
             Ok(v) => {
-                cfg.runners.insert(ext.clone(), v);
+                cfg.runners.insert(ext.clone(), v.clone());
+                Some(v)
             }
             Err(e) => {
                 return err(
@@ -838,10 +872,18 @@ pub async fn save_runner_handler(
                 );
             }
         }
-    }
+    };
 
     match save_project_config(&state.root, &cfg) {
         Ok(()) => {
+            if let Some(ref v) = saved_runner {
+                let is_formal = crate::settings::is_formal_lean_runner_key(&ws, &ext);
+                if crate::settings::classify_runner_command(&ext, v, is_formal)
+                    == crate::settings::CommandTrustClass::RequiresTrust
+                {
+                    let _ = crate::settings::record_trusted_runner(&state.root, &ext, v);
+                }
+            }
             let msg = if form.op == "remove" {
                 format!("Removed `.{ext}` runner from project.toml.")
             } else {

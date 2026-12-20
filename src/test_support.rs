@@ -47,3 +47,15 @@ pub fn write_exec_script(path: &Path, content: &str) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
+
+/// Write a per-repository `drivers.toml` into the out-of-repo machine config directory for `root`.
+pub fn write_repo_drivers(root: &Path, content: &str) {
+    let path = crate::drivers::repo_drivers_path(root).expect("repo drivers path");
+    crate::fsutil::atomic_write_private_bytes(&path, content.as_bytes()).unwrap();
+}
+
+/// Approve all custom `[runners]` and `pdf_compiler` commands currently declared in `root`.
+pub fn approve_workspace_trust(root: &Path) {
+    let ws = crate::workspace::Workspace::load(root).unwrap();
+    crate::settings::approve_workspace_commands(&ws).unwrap();
+}

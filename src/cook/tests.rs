@@ -431,17 +431,16 @@ fn cook_allows_check_only_fix_and_halts_aba_oscillation_before_redundant_referee
             rc = ref_counter.display()
         ),
     );
-    std::fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.dev-chk]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n[drivers.ref-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n[drivers.dev-aba]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n[drivers.ref-gap]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             dev1.display(),
             ref_pass.display(),
             dev_aba.display(),
             ref_gap.display(),
         ),
-    )
-    .unwrap();
+    );
 
     let out1 = rt
         .block_on(run_cook_with_hooks(
@@ -563,9 +562,9 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
         "#!/bin/sh\ncat >/dev/null\necho 'HTTP 429 rate limit exceeded: quota exhausted' >&2\nexit 1\n",
     );
 
-    std::fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.dev-fix]\nkind = \"cli\"\ncmd = [\"{}\"]\n\n[drivers.ref-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nmodel_family = \"anthropic\"\n\n[drivers.so-gap]\nkind = \"cli\"\ncmd = [\"{}\"]\nmodel_family = \"openai\"\n\n[drivers.so-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nmodel_family = \"openai\"\n\n[drivers.so-429]\nkind = \"cli\"\ncmd = [\"{}\"]\nmodel_family = \"openai\"\n",
             dev_fix.display(),
             ref_pass.display(),
@@ -573,8 +572,7 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
             so_pass.display(),
             so_429.display(),
         ),
-    )
-    .unwrap();
+    );
 
     // 1. Clean first-try card with zero prior GAP/FAIL -> skips second opinion completely.
     let out_clean = rt
@@ -786,15 +784,14 @@ fn cook_halts_immediately_on_referee_abstain_without_retrying() {
             ref_count.display()
         ),
     );
-    std::fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.dev-mock]\nkind = \"cli\"\ncmd = [\"{}\"]\n\n[drivers.ref-abstain]\nkind = \"cli\"\ncmd = [\"{}\"]\n",
             dev_bin.display(),
             ref_bin.display()
         ),
-    )
-    .unwrap();
+    );
 
     let out = rt
         .block_on(run_cook_with_hooks(
@@ -1384,15 +1381,14 @@ fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
     );
     let dev_script = root.join("mock_dev.sh");
     write_exec_script(&dev_script, "#!/bin/sh\ncat >/dev/null\nexit 0\n");
-    std::fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.dev-noop]\nkind = \"cli\"\ncmd = [\"sh\", \"{}\"]\n\n[drivers.ref-pass]\nkind = \"cli\"\ncmd = [\"sh\", \"{}\"]\n",
             dev_script.display(),
             ref_script.display()
         ),
-    )
-    .unwrap();
+    );
 
     init_git_repo_and_commit(root, "seed cone");
 
@@ -1785,9 +1781,9 @@ fn cook_worker_deleting_or_corrupting_target_card_returns_error_without_panic() 
         "#!/bin/sh\ncat >/dev/null\nprintf '+++\\ntitle = [broken\\n+++\\n' > threads/t1/cards/c1.md\n",
     );
     write_exec_script(&ref_script, "#!/bin/sh\ncat >/dev/null\necho ok\n");
-    std::fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.mock-del]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n\
              [drivers.mock-corrupt]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n\
              [drivers.mock-ref]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
@@ -1795,8 +1791,7 @@ fn cook_worker_deleting_or_corrupting_target_card_returns_error_without_panic() 
             corrupt_script.display(),
             ref_script.display(),
         ),
-    )
-    .unwrap();
+    );
     std::fs::write(
         root.join(".gitignore"),
         "drivers.toml\nmock_del.sh\nmock_corrupt.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
@@ -1904,9 +1899,9 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
             ref_counter.display()
         ),
     );
-    std::fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.noop-dev]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n\
              [drivers.ref-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n\
              [drivers.ref-mixed]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
@@ -1914,8 +1909,7 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
             ref_pass.display(),
             ref_c1_pass_c2_gap.display(),
         ),
-    )
-    .unwrap();
+    );
     std::fs::write(
         root.join(".gitignore"),
         "drivers.toml\nmock_dev.sh\nmock_ref_pass.sh\nmock_ref_mixed.sh\nref_calls.log\n.autocrank-worktrees/\n",
@@ -2187,14 +2181,13 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
     // 6. Failing `falsification` check halts cook immediately with `CookPhase::Falsified`.
     let noop_dev = root.join("mock_dev.sh");
     write_exec_script(&noop_dev, "#!/bin/sh\ncat >/dev/null\n");
-    std::fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.noop]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             noop_dev.display()
         ),
-    )
-    .unwrap();
+    );
     std::fs::write(
         root.join(".gitignore"),
         "drivers.toml\nmock_dev.sh\n.autocrank-worktrees/\n",

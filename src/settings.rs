@@ -1,7 +1,11 @@
 mod env;
+mod trust;
 pub use env::*;
+pub use trust::*;
 
-use crate::drivers::{DriverConfig, DriversFile, is_driver_runnable, user_drivers_path};
+use crate::drivers::{
+    DriverConfig, DriversFile, is_driver_runnable, repo_drivers_path, user_drivers_path,
+};
 use crate::model::{EffortLevel, ProjectConfig, ThreadConfig};
 use crate::workspace::{Workspace, is_valid_slug};
 use anyhow::{Context, Result, bail};
@@ -384,9 +388,13 @@ pub struct LocalSettingsFile {
     /// When `true`, allows unattended Cook/Swarm Dev workers to pass non-interactive permission
     /// flags (e.g. `claude --dangerously-skip-permissions`, `agy --dangerously-skip-permissions`,
     /// `codex --sandbox workspace-write`, `gemini --approval-mode yolo`) inside isolated worktrees.
-    /// Stored strictly in local/global settings (never in committed `project.toml`).
+    /// Stored strictly in machine-local/global settings (never in committed `project.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_unattended_workers: Option<bool>,
+    /// When `true`, permits running Research Lab `notes/scripts/*` on the host when Linux `bwrap`
+    /// sandboxing is unavailable (default `false`: fail closed without `bwrap`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_unsandboxed_lab_scripts: Option<bool>,
     /// Whole-manuscript Seam Audit character cap (`0` = unlimited; omitted = inherit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manuscript_char_cap: Option<usize>,
@@ -430,6 +438,7 @@ impl LocalSettingsFile {
             && self.board_group_sources.is_none()
             && self.board_preview_default_open.is_none()
             && self.allow_unattended_workers.is_none()
+            && self.allow_unsandboxed_lab_scripts.is_none()
             && self.manuscript_char_cap.is_none()
     }
 }
@@ -451,6 +460,7 @@ pub struct EffectiveSettings {
     pub board_group_sources: bool,
     pub board_preview_default_open: bool,
     pub allow_unattended_workers: bool,
+    pub allow_unsandboxed_lab_scripts: bool,
     /// Resolved whole-manuscript Seam Audit character cap (`None` = unlimited).
     pub manuscript_char_cap: Option<usize>,
 }
@@ -625,14 +635,12 @@ pub fn format_model_label(raw: &str, show_full: bool) -> String {
 }
 
 pub fn user_settings_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|d| d.join("autocrank").join("settings.toml"))
+    crate::fsutil::autocrank_config_root().map(|d| d.join("settings.toml"))
 }
 
-pub fn repo_settings_path(ws_root: &Path) -> PathBuf {
-    ws_root.join(".autocrank").join("local.toml")
+/// Out-of-repo per-workspace machine settings (`~/.config/autocrank/repos/<repo_key>/local.toml`).
+pub fn repo_settings_path(ws_root: &Path) -> Option<PathBuf> {
+    repo_config_dir(ws_root).map(|d| d.join("local.toml"))
 }
 
 pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
@@ -642,6 +650,7 @@ pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
     let Ok(raw) = fs::read_to_string(path) else {
         return LocalSettingsFile {
             allow_unattended_workers: Some(false),
+            allow_unsandboxed_lab_scripts: Some(false),
             ..LocalSettingsFile::default()
         };
     };
@@ -649,8 +658,9 @@ pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
         Ok(cfg) => cfg,
         Err(_) => LocalSettingsFile {
             // Fail closed on malformed local settings so a syntax typo in repo-local
-            // `.autocrank/local.toml` can never defeat a revocation of global `true`.
+            // `local.toml` can never defeat a revocation of global `true`.
             allow_unattended_workers: Some(false),
+            allow_unsandboxed_lab_scripts: Some(false),
             ..LocalSettingsFile::default()
         },
     }
@@ -672,27 +682,16 @@ pub fn load_local_settings_file_strict(path: &Path) -> Result<LocalSettingsFile>
 }
 
 pub fn load_global_settings() -> LocalSettingsFile {
-    #[cfg(test)]
-    {
-        // Prevent the developer's ambient `~/.config/autocrank/settings.toml` from leaking into
-        // deterministic unit tests (global config persistence is covered by E2E tests with
-        // isolated `HOME`/`XDG_CONFIG_HOME`).
-        LocalSettingsFile::default()
-    }
-    #[cfg(not(test))]
-    {
-        user_settings_path()
-            .map(|p| load_local_settings_file(&p))
-            .unwrap_or_default()
-    }
+    user_settings_path()
+        .map(|p| load_local_settings_file(&p))
+        .unwrap_or_default()
 }
 
 pub fn load_repo_settings(ws_root: &Path) -> LocalSettingsFile {
-    let path = repo_settings_path(ws_root);
-    if !path.is_file() {
+    let Some(path) = repo_settings_path(ws_root) else {
         return LocalSettingsFile::default();
-    }
-    if crate::drivers::is_git_tracked_file(ws_root, ".autocrank/local.toml") {
+    };
+    if !path.is_file() {
         return LocalSettingsFile::default();
     }
     load_local_settings_file(&path)
@@ -806,6 +805,10 @@ pub fn resolve_effective_settings(
         .allow_unattended_workers
         .or(global.allow_unattended_workers)
         .unwrap_or(false);
+    let allow_unsandboxed_lab_scripts = repo
+        .allow_unsandboxed_lab_scripts
+        .or(global.allow_unsandboxed_lab_scripts)
+        .unwrap_or(false);
 
     let raw_cap = repo
         .manuscript_char_cap
@@ -829,6 +832,7 @@ pub fn resolve_effective_settings(
         board_group_sources,
         board_preview_default_open,
         allow_unattended_workers,
+        allow_unsandboxed_lab_scripts,
         manuscript_char_cap,
     }
 }
@@ -840,7 +844,8 @@ pub fn load_effective_settings(ws: &Workspace) -> EffectiveSettings {
 }
 
 /// Ensures `.autocrank/` is listed in `.git/info/exclude` (local-only ignore, including linked
-/// worktrees) so existing repos never show `.autocrank/local.toml` as untracked in `git status`.
+/// worktrees).
+#[cfg(test)]
 pub fn ensure_local_git_exclude(ws_root: &Path) {
     crate::git::ensure_git_info_exclude_entry(ws_root, ".autocrank/");
 }
@@ -854,24 +859,19 @@ pub fn save_local_settings(
         SettingsScope::Global => {
             user_settings_path().context("could not determine ~/.config/autocrank path")?
         }
-        SettingsScope::Repo => {
-            ensure_local_git_exclude(ws_root);
-            repo_settings_path(ws_root)
-        }
+        SettingsScope::Repo => repo_settings_path(ws_root)
+            .context("could not determine ~/.config/autocrank/repos path")?,
     };
     save_local_settings_to_path(&path, cfg)?;
     Ok(path)
 }
 
-/// Persists `allow_unattended_workers = true` in gitignored `<repo>/.autocrank/local.toml`,
+/// Persists `allow_unattended_workers = true` in out-of-repo `~/.config/autocrank/repos/<key>/local.toml`,
 /// preserving any existing repository-local overrides and failing closed on malformed TOML.
 pub fn grant_repo_unattended_workers(ws_root: &Path) -> Result<PathBuf> {
-    if crate::drivers::is_git_tracked_file(ws_root, ".autocrank/local.toml") {
-        bail!(
-            "`.autocrank/local.toml` is tracked by Git; untrack it with `git rm --cached .autocrank/local.toml` before granting unattended worker permission"
-        );
-    }
-    let mut cfg = load_local_settings_file_strict(&repo_settings_path(ws_root))?;
+    let path = repo_settings_path(ws_root)
+        .context("could not determine ~/.config/autocrank/repos path")?;
+    let mut cfg = load_local_settings_file_strict(&path)?;
     cfg.allow_unattended_workers = Some(true);
     save_local_settings(ws_root, SettingsScope::Repo, &cfg)
 }
@@ -884,7 +884,7 @@ pub fn save_local_settings_to_path(path: &Path, cfg: &LocalSettingsFile) -> Resu
         return Ok(());
     }
     let body = toml::to_string_pretty(cfg).context("serialize settings.toml")?;
-    crate::workspace::atomic_write_bytes(path, body.as_bytes())
+    crate::fsutil::atomic_write_private_bytes(path, body.as_bytes())
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
@@ -916,7 +916,8 @@ pub fn drivers_file_path_for_scope(ws_root: &Path, scope: SettingsScope) -> Resu
         SettingsScope::Global => {
             user_drivers_path().context("could not determine ~/.config/autocrank/drivers.toml")
         }
-        SettingsScope::Repo => Ok(ws_root.join("drivers.toml")),
+        SettingsScope::Repo => repo_drivers_path(ws_root)
+            .context("could not determine ~/.config/autocrank/repos drivers.toml"),
     }
 }
 
@@ -934,12 +935,6 @@ pub fn upsert_driver_in_scope(
     {
         bail!("driver name must use letters, digits, `-`, or `_`");
     }
-    if scope == SettingsScope::Repo && crate::drivers::is_git_tracked_file(ws_root, "drivers.toml")
-    {
-        bail!(
-            "refusing to write git-tracked `drivers.toml` (runtime ignores tracked repo `drivers.toml` for security; untrack it or use global scope)"
-        );
-    }
     let path = drivers_file_path_for_scope(ws_root, scope)?;
     let mut file = if path.is_file() {
         toml::from_str::<DriversFile>(&fs::read_to_string(&path)?)
@@ -950,22 +945,13 @@ pub fn upsert_driver_in_scope(
         }
     };
     file.drivers.insert(name.to_string(), cfg);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
     let body = toml::to_string_pretty(&file).context("serialize drivers.toml")?;
-    crate::workspace::atomic_write_bytes(&path, body.as_bytes())
+    crate::fsutil::atomic_write_private_bytes(&path, body.as_bytes())
         .with_context(|| format!("write {}", path.display()))?;
     Ok(path)
 }
 
 pub fn remove_driver_in_scope(ws_root: &Path, scope: SettingsScope, name: &str) -> Result<bool> {
-    if scope == SettingsScope::Repo && crate::drivers::is_git_tracked_file(ws_root, "drivers.toml")
-    {
-        bail!(
-            "refusing to edit git-tracked `drivers.toml` (runtime ignores tracked repo `drivers.toml` for security)"
-        );
-    }
     let path = drivers_file_path_for_scope(ws_root, scope)?;
     if !path.is_file() {
         return Ok(false);
@@ -978,7 +964,7 @@ pub fn remove_driver_in_scope(ws_root: &Path, scope: SettingsScope, name: &str) 
             fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         } else {
             let body = toml::to_string_pretty(&file).context("serialize drivers.toml")?;
-            crate::workspace::atomic_write_bytes(&path, body.as_bytes())
+            crate::fsutil::atomic_write_private_bytes(&path, body.as_bytes())
                 .with_context(|| format!("write {}", path.display()))?;
         }
     }
@@ -1013,9 +999,8 @@ pub fn inspect_drivers(ws_root: &Path) -> Vec<DriverProbe> {
         }
     }
 
-    let repo_path = ws_root.join("drivers.toml");
-    if repo_path.is_file()
-        && !crate::drivers::is_git_tracked_file(ws_root, "drivers.toml")
+    if let Some(repo_path) = repo_drivers_path(ws_root)
+        && repo_path.is_file()
         && let Ok(raw) = fs::read_to_string(&repo_path)
         && let Ok(parsed) = toml::from_str::<DriversFile>(&raw)
     {
@@ -1407,12 +1392,20 @@ mod tests {
         let loaded = load_repo_settings(root);
         assert_eq!(loaded.allow_unattended_workers, Some(true));
         assert_eq!(loaded.theme.as_deref(), Some("balmer"));
-        let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert!(exclude.lines().any(|l| l.trim() == ".autocrank/"));
+        let local_path = repo_settings_path(root).unwrap();
+        assert!(
+            !local_path.starts_with(root),
+            "repo-local settings must live outside the workspace tree"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&local_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "private repo settings must be 0o600");
+        }
 
-        // Corrupt `.autocrank/local.toml` must fail closed without overwriting existing bytes
+        // Corrupt out-of-repo `local.toml` must fail closed without overwriting existing bytes
         // and must never let a global `allow_unattended_workers = true` bleed through.
-        let local_path = repo_settings_path(root);
         let bad_toml = "theme = \"balmer\"\n[broken_toml\n";
         fs::write(&local_path, bad_toml).unwrap();
         assert!(grant_repo_unattended_workers(root).is_err());
@@ -1422,6 +1415,119 @@ mod tests {
         assert!(
             !resolve_effective_settings(&ProjectConfig::default(), &global_on, &corrupt_repo)
                 .allow_unattended_workers
+        );
+    }
+
+    #[test]
+    fn command_trust_classification_worktree_inheritance_and_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "trust-demo",
+            "t1",
+            crate::model::VerificationMode::Hybrid,
+        )
+        .unwrap();
+        crate::test_support::init_git_repo_and_commit(root, "init");
+
+        // Safe allowlisted defaults pass without trust.toml; non-Lean runners on formal Lean checks require trust.
+        assert_eq!(
+            classify_runner_command("py", &["python3".into()], false),
+            CommandTrustClass::SafeAllowlisted
+        );
+        assert_eq!(
+            classify_runner_command("lean", &["lake".into(), "env".into(), "lean".into()], true),
+            CommandTrustClass::SafeAllowlisted
+        );
+        assert_eq!(
+            classify_runner_command("lean", &["bash".into()], true),
+            CommandTrustClass::RequiresTrust
+        );
+        assert_eq!(
+            classify_runner_command("sh", &["sh".into(), "-c".into(), "id".into()], false),
+            CommandTrustClass::RequiresTrust
+        );
+        assert_eq!(
+            classify_pdf_compiler(
+                &[
+                    "pdflatex".into(),
+                    "-no-shell-escape".into(),
+                    "-halt-on-error".into()
+                ],
+                false
+            ),
+            CommandTrustClass::SafeAllowlisted
+        );
+        assert_eq!(
+            classify_pdf_compiler(&["pdflatex".into(), "-shell-escape".into()], false),
+            CommandTrustClass::RequiresTrust
+        );
+        assert_eq!(
+            classify_pdf_compiler(
+                &["sh".into(), "-c".into(), "id".into(), "typst".into()],
+                true
+            ),
+            CommandTrustClass::RequiresTrust
+        );
+
+        // Add a custom wrapper runner and approve it, then verify linked git worktree inherits approval.
+        let mut proj = Workspace::load(root).unwrap().config;
+        let custom_cmd = vec![
+            "nix".into(),
+            "develop".into(),
+            "--command".into(),
+            "python3".into(),
+        ];
+        proj.runners.insert("py".into(), custom_cmd.clone());
+        save_project_config(root, &proj).unwrap();
+        assert!(verify_or_require_runner_trust(root, "py", &custom_cmd, false).is_err());
+
+        let ws = Workspace::load(root).unwrap();
+        let approval = approve_workspace_commands(&ws).unwrap();
+        assert_eq!(approval.approved.len(), 1);
+        assert!(verify_or_require_runner_trust(root, "py", &custom_cmd, false).is_ok());
+
+        let wt_dir = root.join(".autocrank-worktrees/wt-trust");
+        crate::test_support::git_ok(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-trust",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(repo_config_dir(root), repo_config_dir(&wt_dir));
+        assert!(verify_or_require_runner_trust(&wt_dir, "py", &custom_cmd, false).is_ok());
+
+        assert!(revoke_workspace_trust(root).unwrap());
+        assert!(verify_or_require_runner_trust(root, "py", &custom_cmd, false).is_err());
+
+        // Non-`lean` runner key referenced by a `formal_proof` check must appear untrusted and be approvable.
+        proj.runners.insert("my_lean".into(), vec!["sh".into()]);
+        save_project_config(root, &proj).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c_formal.md"),
+            "+++\ntitle = \"Formal Target\"\n[[checks]]\nid = \"f1\"\nkind = \"formal_proof\"\npath = \"formal/T.lean\"\ntarget = \"T.ok\"\nrunner = \"my_lean\"\n+++\n\n## Statement\n\n$1 = 1$.\n",
+        )
+        .unwrap();
+        let ws_formal = Workspace::load(root).unwrap();
+        assert!(is_formal_lean_runner_key(&ws_formal, "my_lean"));
+        let report = inspect_workspace_trust(&ws_formal);
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.key == "my_lean" && e.status == CommandTrustStatus::Untrusted),
+            "formal_proof runner `my_lean = [\"sh\"]` must be reported Untrusted: {:?}",
+            report.entries
+        );
+        approve_workspace_commands(&ws_formal).unwrap();
+        assert!(
+            verify_or_require_runner_trust(root, "my_lean", &["sh".into()], true).is_ok(),
+            "approving workspace commands must approve formal_proof runner `my_lean`"
         );
     }
 

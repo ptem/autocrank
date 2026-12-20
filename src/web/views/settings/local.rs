@@ -26,7 +26,7 @@ fn scope_subtitle(scope: SettingsScope) -> String {
             )
         }
         SettingsScope::Repo => {
-            "Overrides global defaults for this repository (<code>.autocrank/local.toml</code>, gitignored). Changes save automatically.".to_string()
+            "Overrides global defaults for this repository (<code>~/.config/autocrank/repos/…/local.toml</code>, stored outside the repo). Changes save automatically.".to_string()
         }
     }
 }
@@ -397,7 +397,7 @@ fn render_configured_drivers_block(
     let scope_str = scope.as_str();
     let expected_scope_lbl = if is_repo { "this repo" } else { "global" };
     let drv_target_file = if is_repo {
-        "drivers.toml (gitignored)"
+        "~/.config/autocrank/repos/…/drivers.toml"
     } else {
         "~/.config/autocrank/drivers.toml"
     };

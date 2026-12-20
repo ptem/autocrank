@@ -271,7 +271,7 @@ def build_isolated_env(repo_root: Path, tmp_dir: Path) -> dict[str, str]:
     for tool in (
         "git", "sh", "bash", "cat", "dirname", "basename", "readlink",
         "sleep", "env", "python3", "pdftoppm", "pdfinfo", "pdftotext",
-        "lean", "lake",
+        "lean", "lake", "bwrap",
     ):
         resolved = shutil.which(tool)
         if resolved and not (qa_bin / tool).exists():

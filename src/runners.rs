@@ -698,12 +698,19 @@ pub async fn execute_bound_check_with_options(
             let cmd_parts = ws.resolve_runner(thread, &runner_key).ok_or_else(|| {
                 anyhow!("no runner configured for `{runner_key}` in project.toml or thread.toml")
             })?;
+            crate::settings::verify_or_require_runner_trust(
+                &ws.root,
+                &runner_key,
+                &cmd_parts,
+                false,
+            )?;
             let (bin, args) = cmd_parts
                 .split_first()
                 .ok_or_else(|| anyhow!("empty runner command for `{runner_key}`"))?;
 
             let mut cmd = Command::new(bin);
             cmd.args(args).arg(&check_path).current_dir(&thread.dir);
+            apply_scrubbed_env(&mut cmd, RunnerEnvProfile::CheckScript, None)?;
             if opts.cook_worker {
                 cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
             }
@@ -875,6 +882,7 @@ async fn run_lean_formal_check(
     let cmd_parts = ws
         .resolve_runner(thread, runner_key)
         .unwrap_or_else(|| vec!["lake".into(), "env".into(), "lean".into()]);
+    crate::settings::verify_or_require_runner_trust(&ws.root, runner_key, &cmd_parts, true)?;
     let (bin, args) = cmd_parts
         .split_first()
         .ok_or_else(|| anyhow!("empty Lean runner command"))?;
@@ -927,6 +935,7 @@ async fn run_lean_formal_check(
             .args(lake_prefix_args)
             .args(["build", module])
             .current_dir(&workdir);
+        apply_scrubbed_env(&mut build_cmd, RunnerEnvProfile::LeanFormal, None)?;
         if cook_worker {
             build_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
         }
@@ -972,6 +981,7 @@ async fn run_lean_formal_check(
     }
     let mut lean_cmd = Command::new(bin);
     lean_cmd.args(args).arg("--stdin").current_dir(&workdir);
+    apply_scrubbed_env(&mut lean_cmd, RunnerEnvProfile::LeanFormal, None)?;
     if cook_worker {
         lean_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
     }
@@ -1085,6 +1095,7 @@ async fn run_lean_formal_check(
         lc_args.extend(["env", "leanchecker", "--fresh", module.as_str()]);
         let mut lc_cmd = Command::new(lb);
         lc_cmd.args(&lc_args).current_dir(&workdir);
+        apply_scrubbed_env(&mut lc_cmd, RunnerEnvProfile::LeanFormal, None)?;
         if cook_worker {
             lc_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
         }
@@ -1153,13 +1164,91 @@ async fn run_lean_formal_check(
     }))
 }
 
+fn is_typst_exe_token(tok: &str) -> bool {
+    Path::new(tok)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("typst") || n.eq_ignore_ascii_case("typst.exe"))
+}
+
+fn is_shell_binary(tok: &str) -> bool {
+    Path::new(tok)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            matches!(
+                n.to_ascii_lowercase().as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "fish"
+                    | "ksh"
+                    | "cmd"
+                    | "cmd.exe"
+                    | "powershell"
+                    | "pwsh"
+            )
+        })
+}
+
 pub(crate) fn is_typst_compiler_cmd(cmd: &[String]) -> bool {
-    cmd.iter().any(|tok| {
-        Path::new(tok)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("typst") || n.eq_ignore_ascii_case("typst.exe"))
-    })
+    let Some(first) = cmd.first() else {
+        return false;
+    };
+    if is_typst_exe_token(first) {
+        return true;
+    }
+    if is_shell_binary(first) {
+        return false;
+    }
+    cmd.iter().skip(1).any(|tok| is_typst_exe_token(tok))
+}
+
+fn is_known_tex_engine(bin: &str) -> bool {
+    Path::new(bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            matches!(
+                n.to_ascii_lowercase().as_str(),
+                "pdflatex"
+                    | "pdflatex.exe"
+                    | "xelatex"
+                    | "xelatex.exe"
+                    | "lualatex"
+                    | "lualatex.exe"
+                    | "latex"
+                    | "latex.exe"
+            )
+        })
+}
+
+/// Reject shell-escape flags (including TeX Live `getopt_long_only` abbreviated prefixes) on TeX
+/// engines and ensure `-no-shell-escape` is explicitly appended at the end of the argument list.
+pub(crate) fn sanitize_tex_compiler_args(bin: &str, args: &[String]) -> Result<Vec<String>> {
+    for arg in args {
+        let low = arg.trim().to_ascii_lowercase();
+        let flag = low.split('=').next().unwrap_or(low.as_str());
+        if let Some(bare) = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-'))
+            && (bare == "shell"
+                || bare.starts_with("shell-")
+                || bare == "enable"
+                || bare.starts_with("enable-w")
+                || bare.starts_with("enable-pipes"))
+        {
+            bail!("refusing TeX compiler flag `{arg}`: shell escape is disabled in autocrank");
+        }
+    }
+    let mut out = args.to_vec();
+    let has_tex_engine = is_known_tex_engine(bin) || out.iter().any(|t| is_known_tex_engine(t));
+    if has_tex_engine
+        && !out
+            .iter()
+            .any(|a| matches!(a.as_str(), "-no-shell-escape" | "--no-shell-escape"))
+    {
+        out.push("-no-shell-escape".into());
+    }
+    Ok(out)
 }
 
 /// Resolve the effective PDF compiler command for `.tex` or `.typ`, honoring a configured
@@ -1215,7 +1304,8 @@ pub(crate) async fn run_bounded_compiler_step(
     }
 }
 
-/// Execute a single PDF compiler pass with `openout_any=p` and `--` argument guard on Typst.
+/// Execute a single PDF compiler pass with scrubbed env, `openin_any=p`, `openout_any=p`,
+/// `-no-shell-escape` enforcement on TeX engines, and `--` argument guard on Typst.
 pub(crate) async fn run_pdf_compiler_pass(
     bin: &str,
     args: &[String],
@@ -1223,15 +1313,31 @@ pub(crate) async fn run_pdf_compiler_pass(
     dir: &Path,
     guarded_fname: &Path,
 ) -> Result<(bool, Option<i32>, String)> {
+    let eff_args = if is_typst {
+        args.to_vec()
+    } else {
+        sanitize_tex_compiler_args(bin, args)?
+    };
     let mut cmd = Command::new(bin);
-    cmd.args(args);
+    cmd.args(&eff_args);
     if is_typst {
         cmd.arg("--");
     }
-    cmd.arg(guarded_fname)
-        .current_dir(dir)
-        .env("openout_any", "p");
-    run_bounded_compiler_step(cmd, bin).await
+    cmd.arg(guarded_fname).current_dir(dir);
+    apply_scrubbed_env(&mut cmd, RunnerEnvProfile::PdfCompiler, None)?;
+    cmd.env("openout_any", "p").env("openin_any", "p");
+    let (ok, code, mut combined) = run_bounded_compiler_step(cmd, bin).await?;
+    if !ok
+        && !is_typst
+        && (combined.contains("openin_any")
+            || combined.contains("I can't find file `../")
+            || combined.contains("Not reading from"))
+    {
+        combined.push_str(
+            "\n[autocrank] Note: TeX compilation enforces `openin_any=p` (parent-directory `../` and absolute host file includes are blocked for security).\n",
+        );
+    }
+    Ok((ok, code, combined))
 }
 
 /// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
@@ -1274,6 +1380,7 @@ pub async fn compile_pdf(
     let guarded_fname = Path::new(".").join(fname);
     let is_typst = ext == "typ";
     let cmd_parts = resolve_pdf_compiler_cmd(ws.resolve_pdf_compiler(thread), is_typst);
+    crate::settings::verify_or_require_pdf_compiler_trust(&ws.root, &cmd_parts, is_typst)?;
     let (bin, args) = cmd_parts
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
@@ -1336,10 +1443,131 @@ const LAB_ENV_ALLOWLIST: &[&str] = &[
     "GP_DATA_DIR",
 ];
 
+const CHECK_EXTRA_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "DOT_SAGE",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "NIX_PATH",
+    "NIX_PROFILES",
+    "NIX_CONF_DIR",
+    "NIX_REMOTE",
+    "USER",
+];
+
+const LEAN_EXTRA_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "ELAN_HOME",
+    "ELAN_TOOLCHAIN",
+    "LEAN_PATH",
+    "LEAN_SRC_PATH",
+    "LAKE_HOME",
+    "LAKE_CACHE_DIR",
+    "CC",
+    "CXX",
+    "C_INCLUDE_PATH",
+    "LIBRARY_PATH",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+];
+
+const PDF_EXTRA_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_PATH",
+    "TYPST_PACKAGE_CACHE_PATH",
+    "TYPST_FONT_PATHS",
+    "TEXINPUTS",
+    "BIBINPUTS",
+    "BSTINPUTS",
+    "OSFONTDIR",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunnerEnvProfile {
+    LabScript,
+    CheckScript,
+    LeanFormal,
+    PdfCompiler,
+}
+
+/// Clear the subprocess environment and forward only profile-appropriate non-secret toolchain
+/// variables, scrubbing API keys, tokens, and agent sockets from all checks, Lean builds, and compilers.
+pub(crate) fn apply_scrubbed_env(
+    cmd: &mut Command,
+    profile: RunnerEnvProfile,
+    ephemeral_tmp: Option<&Path>,
+) -> Result<()> {
+    cmd.env_clear();
+    for key in LAB_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    match profile {
+        RunnerEnvProfile::LabScript => {
+            let run_tmp_canon =
+                ephemeral_tmp.ok_or_else(|| anyhow!("LabScript profile requires ephemeral_tmp"))?;
+            let tmp_dir = run_tmp_canon.join("tmp");
+            let home_dir = run_tmp_canon.join("home");
+            let mpl_dir = run_tmp_canon.join("mpl");
+            let cache_dir = run_tmp_canon.join("cache");
+            for d in [&tmp_dir, &home_dir, &mpl_dir, &cache_dir] {
+                std::fs::create_dir_all(d)?;
+            }
+            cmd.env("TMPDIR", &tmp_dir)
+                .env("HOME", &home_dir)
+                .env("MPLCONFIGDIR", &mpl_dir)
+                .env("XDG_CACHE_HOME", &cache_dir)
+                .env("PYTHONUNBUFFERED", "1")
+                .env("MPLBACKEND", "Agg");
+        }
+        RunnerEnvProfile::CheckScript => {
+            for key in CHECK_EXTRA_ENV_ALLOWLIST {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+        }
+        RunnerEnvProfile::LeanFormal => {
+            for key in CHECK_EXTRA_ENV_ALLOWLIST
+                .iter()
+                .chain(LEAN_EXTRA_ENV_ALLOWLIST.iter())
+            {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+        }
+        RunnerEnvProfile::PdfCompiler => {
+            for key in CHECK_EXTRA_ENV_ALLOWLIST
+                .iter()
+                .chain(PDF_EXTRA_ENV_ALLOWLIST.iter())
+            {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+            for (k, v) in std::env::vars_os() {
+                if let Some(ks) = k.to_str()
+                    && ks.starts_with("TEXMF")
+                {
+                    cmd.env(k, v);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct LabScriptRunOpts {
     pub timeout: Duration,
     pub cancel_rx: Option<watch::Receiver<bool>>,
+    /// Explicit programmatic opt-in (primarily for unit tests in non-userns build sandboxes or macOS).
+    pub allow_unsandboxed: bool,
 }
 
 impl Default for LabScriptRunOpts {
@@ -1347,6 +1575,7 @@ impl Default for LabScriptRunOpts {
         Self {
             timeout: DEFAULT_LAB_SCRIPT_TIMEOUT,
             cancel_rx: None,
+            allow_unsandboxed: false,
         }
     }
 }
@@ -1511,35 +1740,127 @@ pub fn resolve_lab_script_path(
     })
 }
 
-/// Probe Linux `bwrap` once with the exact runtime flags and process-group setup.
+#[cfg(target_os = "linux")]
+fn push_bwrap_base_args(args: &mut Vec<std::ffi::OsString>) {
+    for a in [
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/var/tmp",
+        "--tmpfs",
+        "/home",
+        "--tmpfs",
+        "/run",
+    ] {
+        args.push(a.into());
+    }
+    if Path::new("/root").is_dir() {
+        args.push("--tmpfs".into());
+        args.push("/root".into());
+    }
+    // Preserve NixOS `/run/current-system` binaries without exposing `/run/user/$UID/bus` or docker sockets.
+    if Path::new("/run/current-system").exists() {
+        args.push("--ro-bind".into());
+        args.push("/run/current-system".into());
+        args.push("/run/current-system".into());
+    }
+    // Mask `/var/run` only when it is a real directory (not a symlink to `/run`).
+    if let Ok(md) = std::fs::symlink_metadata("/var/run")
+        && md.is_dir()
+        && !md.file_type().is_symlink()
+    {
+        args.push("--tmpfs".into());
+        args.push("/var/run".into());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_bwrap_toolchain_ro_binds(bin: &str) -> Vec<PathBuf> {
+    let home_canon = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|p| p.canonicalize().ok());
+    let mut cands: Vec<PathBuf> = Vec::new();
+    let bin_path = Path::new(bin);
+    if bin_path.is_absolute() {
+        if let Some(parent) = bin_path.parent() {
+            cands.push(parent.to_path_buf());
+        }
+    } else if let Some(found) = crate::workspace::find_executable(bin)
+        && let Some(parent) = found.parent()
+    {
+        cands.push(parent.to_path_buf());
+    }
+    for env_key in ["VIRTUAL_ENV", "CONDA_PREFIX", "SAGE_ROOT"] {
+        if let Some(val) = std::env::var_os(env_key)
+            && !val.is_empty()
+        {
+            cands.push(PathBuf::from(val));
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in cands {
+        if !raw.is_dir() {
+            continue;
+        }
+        let is_masked_tree = raw.starts_with("/home/")
+            || raw.starts_with("/root/")
+            || raw.starts_with("/tmp/")
+            || raw.starts_with("/var/tmp/");
+        if !is_masked_tree {
+            continue;
+        }
+        let canon = raw.canonicalize().unwrap_or_else(|_| raw.clone());
+        // Never re-expose `$HOME` itself, `/home`, `/root`, or `/tmp`.
+        if home_canon.as_ref().is_some_and(|h| h == &canon)
+            || matches!(
+                canon.to_str(),
+                Some("/home" | "/root" | "/tmp" | "/var/tmp")
+            )
+        {
+            continue;
+        }
+        if !out.contains(&raw) {
+            out.push(raw);
+        }
+    }
+    out
+}
+
+/// Probe Linux `bwrap` once with the exact hardened runtime flags and process-group setup.
 pub fn bwrap_sandbox_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAILABLE.get_or_init(|| {
             use std::os::unix::process::CommandExt;
+            let mut bwrap_args = Vec::new();
+            push_bwrap_base_args(&mut bwrap_args);
+            bwrap_args.push("--".into());
+            bwrap_args.push("/bin/sh".into());
+            bwrap_args.push("-c".into());
+            bwrap_args.push(":".into());
             let mut cmd = std::process::Command::new("bwrap");
-            cmd.args([
-                "--unshare-net",
-                "--unshare-pid",
-                "--die-with-parent",
-                "--new-session",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--tmpfs",
-                "/tmp",
-                "--",
-                "true",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0);
+            cmd.args(&bwrap_args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0);
             cmd.status().is_ok_and(|s| s.success())
         })
     }
@@ -1580,31 +1901,8 @@ fn prepare_safe_notes_and_figures(
     Ok((ws_root_canon, notes_canon, figures_canon))
 }
 
-fn apply_lab_script_env(cmd: &mut Command, run_tmp_canon: &Path) -> Result<()> {
-    let tmp_dir = run_tmp_canon.join("tmp");
-    let home_dir = run_tmp_canon.join("home");
-    let mpl_dir = run_tmp_canon.join("mpl");
-    let cache_dir = run_tmp_canon.join("cache");
-    for d in [&tmp_dir, &home_dir, &mpl_dir, &cache_dir] {
-        std::fs::create_dir_all(d)?;
-    }
-    cmd.env_clear();
-    for key in LAB_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("TMPDIR", &tmp_dir)
-        .env("HOME", &home_dir)
-        .env("MPLCONFIGDIR", &mpl_dir)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .env("PYTHONUNBUFFERED", "1")
-        .env("MPLBACKEND", "Agg");
-    Ok(())
-}
-
 /// Execute an exploratory Lab script under `notes/scripts/` with bounded streaming pipes,
-/// stripped non-secret environment, optional Linux `bwrap` isolation, and cancellation.
+/// stripped non-secret environment, fail-closed Linux `bwrap` isolation, and cancellation.
 pub async fn run_lab_script<F>(
     ws: &Workspace,
     td: &ThreadData,
@@ -1627,40 +1925,50 @@ where
         .runner_cmd
         .split_first()
         .ok_or_else(|| anyhow!("empty runner command"))?;
+    let ext = resolved
+        .script_canon
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    crate::settings::verify_or_require_runner_trust(&ws.root, &ext, &resolved.runner_cmd, false)?;
 
     let sandboxed = bwrap_sandbox_available();
+    if !sandboxed
+        && !opts.allow_unsandboxed
+        && !crate::settings::load_effective_settings(ws).allow_unsandboxed_lab_scripts
+    {
+        bail!(
+            "refusing to run Lab script unsandboxed (`bwrap` sandbox is unavailable on this host); install `bubblewrap` on Linux or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml` (or per-repo local settings)"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     let mut cmd = if sandboxed {
+        let mut bwrap_args = Vec::new();
+        push_bwrap_base_args(&mut bwrap_args);
+        for dir in collect_bwrap_toolchain_ro_binds(bin) {
+            bwrap_args.push("--ro-bind".into());
+            bwrap_args.push(dir.clone().into_os_string());
+            bwrap_args.push(dir.into_os_string());
+        }
         let mut c = Command::new("bwrap");
-        c.args([
-            "--unshare-net",
-            "--unshare-pid",
-            "--die-with-parent",
-            "--new-session",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-            "/tmp",
-            "--ro-bind",
-        ])
-        .arg(&ws_root_canon)
-        .arg(&ws_root_canon)
-        .arg("--bind")
-        .arg(&figures_canon)
-        .arg(&figures_canon)
-        .arg("--bind")
-        .arg(&run_tmp_canon)
-        .arg(&run_tmp_canon)
-        .arg("--chdir")
-        .arg(&notes_canon)
-        .arg("--")
-        .arg(bin)
-        .args(args)
-        .arg(&resolved.script_canon);
+        c.args(&bwrap_args)
+            .arg("--ro-bind")
+            .arg(&ws_root_canon)
+            .arg(&ws_root_canon)
+            .arg("--bind")
+            .arg(&figures_canon)
+            .arg(&figures_canon)
+            .arg("--bind")
+            .arg(&run_tmp_canon)
+            .arg(&run_tmp_canon)
+            .arg("--chdir")
+            .arg(&notes_canon)
+            .arg("--")
+            .arg(bin)
+            .args(args)
+            .arg(&resolved.script_canon);
         c
     } else {
         let mut c = Command::new(bin);
@@ -1669,7 +1977,15 @@ where
             .current_dir(&notes_canon);
         c
     };
-    apply_lab_script_env(&mut cmd, &run_tmp_canon)?;
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let mut c = Command::new(bin);
+        c.args(args)
+            .arg(&resolved.script_canon)
+            .current_dir(&notes_canon);
+        c
+    };
+    apply_scrubbed_env(&mut cmd, RunnerEnvProfile::LabScript, Some(&run_tmp_canon))?;
 
     let stream_outcome = run_command_streaming(
         cmd,
@@ -2003,6 +2319,17 @@ Formal.
         let ws = Workspace::load(root).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
 
+        // Untrusted custom Lean runner must be blocked before explicit workspace trust approval.
+        let err_untrusted = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "forge"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_untrusted.contains("untrusted custom runner"),
+            "expected untrusted custom runner error, got: {err_untrusted}"
+        );
+        crate::test_support::approve_workspace_trust(root);
+
         // Forge attempt: must fail on sorryAx AND record REAL signature (@Real.thm : True), NOT forged Goldbach
         let r_forge = rt
             .block_on(execute_bound_check(&ws, "t1", "c1", "forge"))
@@ -2238,6 +2565,7 @@ Formal.
             ),
         )
         .unwrap();
+        crate::test_support::approve_workspace_trust(root);
         std::fs::write(
             root.join("threads/t1/cards/c1.md"),
             "+++\ntitle = \"Claim 1\"\n\n[[checks]]\nid = \"hang_to\"\nkind = \"falsification\"\npath = \"checks/hang_to.sh\"\nrunner = \"sh\"\n\n[[checks]]\nid = \"hang_can\"\nkind = \"falsification\"\npath = \"checks/hang_can.sh\"\nrunner = \"sh\"\n\n[[checks]]\nid = \"big_lean\"\nkind = \"formal_proof\"\npath = \"formal/Big.lean\"\ntarget = \"big_ok\"\nrunner = \"lean_big\"\n\n[[checks]]\nid = \"early_lean\"\nkind = \"formal_proof\"\npath = \"formal/Big.lean\"\ntarget = \"big_ok\"\nrunner = \"lean_early\"\n+++\n\n## Statement\n\nTrue.\n\n## Proof\n\nTrivial.\n",
@@ -2491,6 +2819,15 @@ Formal.
         );
         std::fs::write(root.join("project.toml"), &proj_tex).unwrap();
         let ws_tex = Workspace::load(root).unwrap();
+        let err_untrusted = rt
+            .block_on(compile_pdf(&ws_tex, "t1", "notes/draft.tex#thm:main"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_untrusted.contains("untrusted custom pdf_compiler"),
+            "{err_untrusted}"
+        );
+        crate::test_support::approve_workspace_trust(root);
         let (pdf_path, _) = rt
             .block_on(compile_pdf(&ws_tex, "t1", "notes/draft.tex#thm:main"))
             .unwrap();
@@ -2510,6 +2847,7 @@ Formal.
             mock_wrap.display()
         );
         std::fs::write(root.join("project.toml"), proj_typ).unwrap();
+        crate::test_support::approve_workspace_trust(root);
         let ws_typ = Workspace::load(root).unwrap();
         let (typ_pdf, _) = rt
             .block_on(compile_pdf(&ws_typ, "t1", "notes/draft.typ"))
@@ -2523,6 +2861,7 @@ Formal.
             mock_nopdf.display()
         );
         std::fs::write(root.join("project.toml"), proj_no).unwrap();
+        crate::test_support::approve_workspace_trust(root);
         let ws_no = Workspace::load(root).unwrap();
         let err_no = rt
             .block_on(compile_pdf(&ws_no, "t1", "notes/draft.tex"))
@@ -2568,6 +2907,7 @@ Formal.
             mock_lake.display()
         );
         std::fs::write(root.join("project.toml"), proj).unwrap();
+        crate::test_support::approve_workspace_trust(root);
 
         let card_md = r#"+++
 title = "Fresh Checker Card"
@@ -2712,13 +3052,28 @@ Formalized in Lean.
         let resolved = resolve_lab_script_path(&ws, td, "./probe.sh").unwrap();
         assert_eq!(resolved.norm_rel, "probe.sh");
 
+        if !bwrap_sandbox_available() {
+            // Fail closed by default when `bwrap` is unavailable.
+            let err = run_lab_script(&ws, td, &resolved, LabScriptRunOpts::default(), |_, _| {})
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("refusing to run Lab script unsandboxed"),
+                "expected fail-closed sandbox refusal, got: {err}"
+            );
+        }
+
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let lines_cb = std::sync::Arc::clone(&lines);
         let report = run_lab_script(
             &ws,
             td,
             &resolved,
-            LabScriptRunOpts::default(),
+            LabScriptRunOpts {
+                allow_unsandboxed: !bwrap_sandbox_available(),
+                ..LabScriptRunOpts::default()
+            },
             move |tag, line| {
                 lines_cb.lock().unwrap().push(format!("{tag}:{line}"));
             },
@@ -2749,6 +3104,77 @@ Formalized in Lean.
         assert!(
             prepare_safe_notes_and_figures(&ws, td).is_err(),
             "internal symlink notes/figures -> . must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tex_hardening_rejects_shell_escape_and_sets_openin_any_and_scrubbed_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(
+            !is_typst_compiler_cmd(&["sh".into(), "-c".into(), "echo pwn".into(), "typst".into()]),
+            "shell wrapper containing typst token must not classify as typst compiler"
+        );
+        assert!(sanitize_tex_compiler_args("pdflatex", &["-shell-escape".into()]).is_err());
+        assert!(sanitize_tex_compiler_args("xelatex", &["--shell-restricted".into()]).is_err());
+        assert!(sanitize_tex_compiler_args("pdflatex", &["-shell-e".into()]).is_err());
+        assert!(sanitize_tex_compiler_args("pdflatex", &["--shell-r".into()]).is_err());
+        assert!(sanitize_tex_compiler_args("pdflatex", &["-enable-w".into()]).is_err());
+        let sanitized = sanitize_tex_compiler_args("pdflatex", &["-halt-on-error".into()]).unwrap();
+        assert_eq!(
+            sanitized.last().map(String::as_str),
+            Some("-no-shell-escape")
+        );
+        let wrapped = sanitize_tex_compiler_args(
+            "nix",
+            &[
+                "develop".into(),
+                "--command".into(),
+                "pdflatex".into(),
+                "-halt-on-error".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped,
+            vec![
+                "develop",
+                "--command",
+                "pdflatex",
+                "-halt-on-error",
+                "-no-shell-escape",
+            ]
+        );
+        assert!(
+            CHECK_EXTRA_ENV_ALLOWLIST.contains(&"HOME")
+                && CHECK_EXTRA_ENV_ALLOWLIST.contains(&"DOT_SAGE"),
+            "CheckScript profile must forward HOME and DOT_SAGE for sage/nix wrappers"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mock = root.join("mock-tex");
+        std::fs::write(
+            &mock,
+            "#!/bin/sh\nprintf 'openin=%s openout=%s key=%s\\n' \"$openin_any\" \"$openout_any\" \"${ANTHROPIC_API_KEY:-}\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ok, _, out) = run_pdf_compiler_pass(
+            mock.to_str().unwrap(),
+            &[],
+            false,
+            root,
+            Path::new("./draft.tex"),
+        )
+        .await
+        .unwrap();
+        assert!(ok, "{out}");
+        assert!(
+            out.contains("openin=p openout=p key=\n"),
+            "expected openin_any=p, openout_any=p, and scrubbed secrets, got: {out}"
         );
     }
 }

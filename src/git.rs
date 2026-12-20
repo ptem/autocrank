@@ -16,9 +16,10 @@ use std::sync::Mutex;
 pub(crate) struct GitDirs {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
+    pub worktree_root: PathBuf,
 }
 
-/// Pure-Rust zero-subprocess resolution of `(git_dir, common_dir)` walking upward from `start`.
+/// Pure-Rust zero-subprocess resolution of `(git_dir, common_dir, worktree_root)` walking upward from `start`.
 /// Supports standard repositories, linked Git worktrees, submodules, and workspace subdirectories.
 pub(crate) fn resolve_git_dirs(start: &Path) -> Option<GitDirs> {
     let mut cur = if start.is_absolute() {
@@ -34,6 +35,7 @@ pub(crate) fn resolve_git_dirs(start: &Path) -> Option<GitDirs> {
             return Some(GitDirs {
                 git_dir: dot_git.clone(),
                 common_dir: dot_git,
+                worktree_root: cur,
             });
         }
         if dot_git.is_file() {
@@ -68,11 +70,48 @@ pub(crate) fn resolve_git_dirs(start: &Path) -> Option<GitDirs> {
             return Some(GitDirs {
                 git_dir,
                 common_dir,
+                worktree_root: cur,
             });
         }
         if !cur.pop() {
             return None;
         }
+    }
+}
+
+/// Stable machine-local repository identity for keying out-of-repo config (`~/.config/autocrank/repos/<key>`).
+/// Inside Git (including linked Cook/Swarm worktrees), keys by canonical `common_dir` plus the
+/// workspace's relative path inside the worktree so linked worktrees inherit the main checkout's
+/// local settings, drivers, and trust approvals while monorepo subdirectories stay distinct.
+pub(crate) fn repo_identity_string(ws_root: &Path) -> String {
+    let ws_canon = ws_root
+        .canonicalize()
+        .unwrap_or_else(|_| ws_root.to_path_buf());
+    if let Some(dirs) = resolve_git_dirs(&ws_canon) {
+        let common_canon = dirs.common_dir.canonicalize().unwrap_or(dirs.common_dir);
+        let wt_canon = dirs
+            .worktree_root
+            .canonicalize()
+            .unwrap_or(dirs.worktree_root);
+        let rel = ws_canon
+            .strip_prefix(&wt_canon)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty());
+        if common_canon.file_name().is_some_and(|n| n == ".git")
+            && let Some(main_root) = common_canon.parent()
+        {
+            let target = match rel {
+                Some(r) => main_root.join(r),
+                None => main_root.to_path_buf(),
+            };
+            return format!("ws:{}", target.display());
+        }
+        let rel_str = rel
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!("git:{}\0{rel_str}", common_canon.display())
+    } else {
+        format!("ws:{}", ws_canon.display())
     }
 }
 
@@ -377,6 +416,26 @@ impl Drop for GitBatchReader {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Build a synchronous read-only `git` command in `dir` with hooks, fsmonitor, external diff
+/// helpers, and pagers disabled so inspecting untrusted repositories never runs repo-configured hooks.
+pub(crate) fn git_readonly_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+        "-C",
+    ])
+    .arg(dir)
+    .env("GIT_TERMINAL_PROMPT", "0");
+    cmd
 }
 
 /// Result of an async `git` subprocess invocation.

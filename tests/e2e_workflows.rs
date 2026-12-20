@@ -47,6 +47,12 @@ fn ac_raw_cmd(root: &Path) -> Command {
     cmd
 }
 
+fn write_e2e_drivers(root: &Path, content: &str) {
+    let dir = root.join(".xdg/autocrank");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("drivers.toml"), content).unwrap();
+}
+
 fn ac_cmd(root: &Path) -> Command {
     let mut cmd = ac_raw_cmd(root);
     cmd.arg("--root").arg(root);
@@ -365,15 +371,14 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         &mock_pass,
         "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: All steps and hypotheses verified.\n```\nEOF\n",
     );
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    write_e2e_drivers(
+        root,
+        &format!(
             "[drivers.mock-bad]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.mock-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             mock_bad.display(),
             mock_pass.display()
         ),
-    )
-    .unwrap();
+    );
 
     // Contradictory PASS with non-empty CRITICAL_ERRORS must deterministically demote to FAIL
     let ref_bad = run_ac(
@@ -546,15 +551,14 @@ fn e2e_manuscript_precheck_verify_and_staleness_workflow() {
         &mock_pass,
         "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-manuscript-verdict\nVERDICT: PASS\nMUST_FIX:\n- none\nIGNORABLE:\n- Minor wording tweak in Section 1.\nSUMMARY: Self-contained and logically sound.\n```\nEOF\n",
     );
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    write_e2e_drivers(
+        root,
+        &format!(
             "[drivers.ms-demote]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ms-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             mock_demote.display(),
             mock_pass.display()
         ),
-    )
-    .unwrap();
+    );
 
     // Contradictory PASS with MUST_FIX demotes to NEEDS_REVISION and exits non-zero
     let v_dem = run_ac(
@@ -653,16 +657,15 @@ fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
         &ref_ok,
         "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Clean proof.\n```\nEOF\n",
     );
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    write_e2e_drivers(
+        root,
+        &format!(
             "[drivers.dev-ok]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.dev-tamper]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ref-ok]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             dev_ok.display(),
             dev_tamper.display(),
             ref_ok.display()
         ),
-    )
-    .unwrap();
+    );
 
     run_git(root, &["init", "-b", "main"]);
     run_git(root, &["add", "-A"]);
@@ -1063,15 +1066,14 @@ fn e2e_cook_stagnation_circuit_breaker_stops_early() {
         &ref_gap,
         "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: GAP\nCRITICAL_ERRORS:\n- none\nGAPS:\n- Missing justification for edge case.\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Still has a gap.\n```\nEOF\n",
     );
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    write_e2e_drivers(
+        root,
+        &format!(
             "[drivers.dev-noop]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ref-gap]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             dev_noop.display(),
             ref_gap.display()
         ),
-    )
-    .unwrap();
+    );
 
     run_git(root, &["init", "-b", "main"]);
     run_git(root, &["add", "-A"]);
@@ -1522,15 +1524,14 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
         &ref_ok,
         "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: PASS\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nUNUSED_HYPOTHESES: none\nSUMMARY: Clean proof.\n```\nEOF\n",
     );
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    write_e2e_drivers(
+        root,
+        &format!(
             "[drivers.dev-worker]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ref-ok]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             dev_worker.display(),
             ref_ok.display()
         ),
-    )
-    .unwrap();
+    );
 
     run_git(root, &["init", "-b", "main"]);
     run_git(root, &["add", "-A"]);
@@ -1791,18 +1792,30 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
         cook_log_tail.contains("CLI=claude\n")
             && cook_log_tail.contains("AUTOCRANK_COOK_WORKER=1\n")
             && cook_log_tail.contains("CLI=agy\n"),
-        "expected cook --max-steps 1 on Untested c2 to invoke BOTH claude dev shim and agy referee shim:\n{cook_log_tail}"
+        "expected cook --max-steps 1 on Untested c2 to invoke BOTH hardened claude dev shim and agy referee shim:\n{cook_log_tail}"
     );
-    let local_toml = fs::read_to_string(root.join(".autocrank/local.toml")).unwrap();
+    assert!(
+        !root.join(".autocrank/local.toml").exists(),
+        "consent must persist outside the workspace tree"
+    );
+    let repos_dir = root.join(".xdg/autocrank/repos");
+    let local_toml_path = fs::read_dir(&repos_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("local.toml"))
+        .find(|p| p.is_file())
+        .expect("expected out-of-repo local.toml under XDG_CONFIG_HOME/autocrank/repos/");
+    let local_toml = fs::read_to_string(&local_toml_path).unwrap();
     assert!(
         local_toml.contains("allow_unattended_workers = true"),
-        "expected persisted consent in .autocrank/local.toml:\n{local_toml}"
+        "expected persisted consent in out-of-repo local.toml:\n{local_toml}"
     );
-    let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-    assert!(
-        exclude.lines().any(|l| l.trim() == ".autocrank/"),
-        "expected .autocrank/ in .git/info/exclude:\n{exclude}"
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&local_toml_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "out-of-repo local.toml must be 0o600");
+    }
 }
 
 #[cfg(unix)]
@@ -2691,7 +2704,7 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
 
     fs::write(
         root.join("threads/main/cards/leaf.md"),
-        "+++\ntitle = \"Leaf Lemma\"\nsources = [\"hartshorne\"]\n+++\n\n## Statement\n\n$1 + 1 = 2$.\n\n## Proof\n\nDirect computation.\n",
+        "+++\ntitle = \"Leaf Lemma\"\nsources = [\"hartshorne\"]\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, the sum $1 + 1 = 2$ holds.\n\n## Proof\n\nBy direct arithmetic computation from the Peano successor axioms, $1 + 1 = 2$.\n",
     )
     .unwrap();
 
@@ -3205,6 +3218,22 @@ fn e2e_cli_export_digest_harness_source_compile_sync_and_cook_merge() {
         "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n",
     )
     .unwrap();
+    // Untrusted custom pdf_compiler is blocked before `autocrank trust approve`.
+    let blocked = run_ac(&root, &["compile-pdf", "main", "notes/draft.tex"]);
+    assert!(
+        !blocked.status.success()
+            && String::from_utf8_lossy(&blocked.stderr).contains("untrusted custom pdf_compiler"),
+        "expected untrusted pdf_compiler refusal, got:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&blocked.stdout),
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    let approved = run_ac(&root, &["trust", "approve"]);
+    assert!(
+        approved.status.success(),
+        "trust approve failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&approved.stdout),
+        String::from_utf8_lossy(&approved.stderr)
+    );
     let compiled = run_ac(&root, &["compile-pdf", "main", "notes/draft.tex"]);
     assert!(
         compiled.status.success(),

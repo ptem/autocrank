@@ -58,6 +58,96 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Ensure `dir` exists with owner-only `0o700` permissions on Unix.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path` with owner-only `0o600` file permissions (and `0o700` parent
+/// directory) set on the temporary file before persisting, for private user config and state files.
+pub(crate) fn atomic_write_private_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        anyhow!(
+            "cannot atomically write path without parent: {}",
+            path.display()
+        )
+    })?;
+    ensure_private_dir(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".autocrank-tmp-")
+        .tempfile_in(parent)
+        .with_context(|| format!("create temp file in {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 temp file for {}", path.display()))?;
+    }
+    tmp.write_all(bytes)
+        .with_context(|| format!("write temp file for {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| anyhow!("persist {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+/// Root directory for user-global autocrank config (`~/.config/autocrank`).
+/// Honors `AUTOCRANK_CONFIG_DIR` first; in unit tests (`#[cfg(test)]`), stays isolated from the
+/// developer's ambient `~/.config` unless `AUTOCRANK_CONFIG_DIR` is explicitly set.
+pub(crate) fn autocrank_config_root() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("AUTOCRANK_CONFIG_DIR")
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .map(|d| d.join("autocrank"))
+    }
+}
+
+fn repo_config_base_dir() -> Option<PathBuf> {
+    if let Some(root) = autocrank_config_root() {
+        return Some(root);
+    }
+    #[cfg(test)]
+    {
+        let dir = std::env::temp_dir().join(format!("autocrank-test-cfg-{}", std::process::id()));
+        (!dir.as_os_str().is_empty()).then_some(dir)
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+/// Root directory for out-of-repo per-workspace machine config (`~/.config/autocrank/repos/<key>`).
+/// In unit tests (`#[cfg(test)]`), falls back to a process-private directory under `temp_dir()` so
+/// parallel tests and pure Nix builds (`HOME=/homeless-shelter`) stay isolated and writable.
+pub(crate) fn repo_config_dir_from_identity(identity: &str) -> Option<PathBuf> {
+    let base = repo_config_base_dir()?;
+    let digest = sha256_bytes(identity.as_bytes());
+    Some(base.join("repos").join(&digest[..32]))
+}
+
 /// Create a brand-new file exclusively (`O_CREAT | O_EXCL`) so concurrent creates cannot clobber
 /// an existing card or note.
 pub(crate) fn write_new_file_exclusive(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -199,7 +289,13 @@ pub fn find_executable(bin: &str) -> Option<PathBuf> {
 /// `user.name` is unset/empty (never blocks sign-off).
 pub fn resolve_git_user_name(root: &Path) -> Option<String> {
     let out = Command::new("git")
-        .arg("-C")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
         .arg(root)
         .args(["config", "--get", "user.name"])
         .output()

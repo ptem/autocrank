@@ -1,7 +1,7 @@
 use crate::cli::resolve_root;
 use crate::web::types::AccessMode;
 use crate::web::{serve_on_listener, validate_serve_bind_policy};
-use crate::workspace::{Workspace, atomic_write_bytes, find_executable};
+use crate::workspace::{Workspace, find_executable};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use clap::Subcommand;
@@ -806,7 +806,7 @@ pub(crate) async fn run_serve_command(cli_root: Option<PathBuf>, args: ServeCliA
         instance_id: instance_id.clone(),
     };
     let entry_path = entry_file_path(&state_dir, actual_port);
-    atomic_write_bytes(&entry_path, &serde_json::to_vec_pretty(&entry)?)?;
+    crate::fsutil::atomic_write_private_bytes(&entry_path, &serde_json::to_vec_pretty(&entry)?)?;
     let _guard = ServerRegistrationGuard {
         state_dir,
         port: actual_port,

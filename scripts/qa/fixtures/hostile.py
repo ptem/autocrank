@@ -10,6 +10,8 @@ Never used for marketing/docs screenshots. Exercises:
 
 from __future__ import annotations
 
+import hashlib
+import os
 import shutil
 import textwrap
 from pathlib import Path
@@ -17,7 +19,11 @@ from pathlib import Path
 from qa.fixtures.common import git_commit, hermetic_env, run_cmd
 
 
-def seed_hostile_workspace(target: Path, ac_bin: Path) -> None:
+def seed_hostile_workspace(
+    target: Path,
+    ac_bin: Path,
+    xdg_config_home: Path | None = None,
+) -> None:
     if target.exists():
         shutil.rmtree(target)
 
@@ -158,8 +164,14 @@ def seed_hostile_workspace(target: Path, ac_bin: Path) -> None:
         run_cmd(["git", "-C", str(target), "add", "-A"])
         git_commit(target, "Seed hostile QA fixture", date="2026-04-09T17:00:00Z")
 
-    # Deliberate low-contrast dual custom theme in untracked `.autocrank/local.toml`
-    local_dir = target / ".autocrank"
+    # Deliberate low-contrast dual custom theme in out-of-repo machine config (`repos/<key>/local.toml`).
+    cfg_root = (
+        xdg_config_home
+        if xdg_config_home is not None
+        else Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    )
+    repo_key = hashlib.sha256(f"ws:{target.resolve()}".encode("utf-8")).hexdigest()[:32]
+    local_dir = cfg_root / "autocrank" / "repos" / repo_key
     local_dir.mkdir(parents=True, exist_ok=True)
     (local_dir / "local.toml").write_text(
         textwrap.dedent("""\

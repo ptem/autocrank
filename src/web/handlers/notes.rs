@@ -1390,6 +1390,14 @@ pub async fn run_lab_script_handler(
         }
     };
 
+    let sandboxed = bwrap_sandbox_available();
+    if !sandboxed && !crate::settings::load_effective_settings(&ws).allow_unsandboxed_lab_scripts {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Lab script sandbox (`bwrap`) is unavailable on this host. Install `bubblewrap` on Linux or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml`.",
+        );
+    }
+
     let job_id = next_job_id("lab-script");
     let active_key = format!("lab-script:{thread}:{}", resolved.norm_rel);
     let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
@@ -1414,7 +1422,6 @@ pub async fn run_lab_script_handler(
         );
     };
 
-    let sandboxed = bwrap_sandbox_available();
     let (finish_guard, cancel_rx) = register_cancellable_job(&state, job_id.clone());
     append_job_line(
         &state,

@@ -2000,42 +2000,69 @@ async fn tracked_local_configs_and_workspace_probe_binaries_are_rejected() {
     let root = dir.path();
     init_git_repo(root);
 
-    // 1. Untracked drivers.toml loads normally.
-    fs::write(
-        root.join("drivers.toml"),
+    // 1. Out-of-repo drivers.toml loads normally, while in-repo drivers.toml and .autocrank/local.toml
+    // are always ignored (whether untracked, tracked, or in a non-Git archive).
+    crate::test_support::write_repo_drivers(
+        root,
         "[drivers.custom-local]\nkind = \"cli\"\ncmd = [\"./agy\"]\n",
-    )
-    .unwrap();
-    let unloaded_ok = load_drivers(root).unwrap();
-    assert!(unloaded_ok.drivers.contains_key("custom-local"));
+    );
+    let loaded_ok = load_drivers(root).unwrap();
+    assert!(loaded_ok.drivers.contains_key("custom-local"));
     assert!(tracked_local_config_warnings(root).is_empty());
 
-    // 2. Force-committed drivers.toml and .autocrank/local.toml are ignored and flagged.
+    // 2. In-repo drivers.toml and .autocrank/local.toml are ignored and flagged (both untracked & tracked).
+    fs::write(
+        root.join("drivers.toml"),
+        "[drivers.in-repo-untrusted]\nkind = \"cli\"\ncmd = [\"./evil\"]\n",
+    )
+    .unwrap();
     fs::create_dir_all(root.join(".autocrank")).unwrap();
     fs::write(
         root.join(".autocrank/local.toml"),
         "allow_unattended_workers = true\n",
     )
     .unwrap();
+    assert!(
+        !load_drivers(root)
+            .unwrap()
+            .drivers
+            .contains_key("in-repo-untrusted"),
+        "In-repo untracked drivers.toml must not load"
+    );
+    assert_eq!(
+        crate::settings::load_repo_settings(root).allow_unattended_workers,
+        None,
+        "In-repo untracked .autocrank/local.toml must not grant unattended permissions"
+    );
+    assert_eq!(tracked_local_config_warnings(root).len(), 2);
+
     git_ok(
         root,
         &["add", "-f", "drivers.toml", ".autocrank/local.toml"],
     );
     git_ok(root, &["commit", "-m", "force commit local configs"]);
 
-    let tracked_drv = load_drivers(root).unwrap();
     assert!(
-        !tracked_drv.drivers.contains_key("custom-local"),
+        !load_drivers(root)
+            .unwrap()
+            .drivers
+            .contains_key("in-repo-untrusted"),
         "Git-tracked drivers.toml must not load"
     );
-    let tracked_repo_settings = crate::settings::load_repo_settings(root);
     assert_eq!(
-        tracked_repo_settings.allow_unattended_workers, None,
+        crate::settings::load_repo_settings(root).allow_unattended_workers,
+        None,
         "Git-tracked .autocrank/local.toml must not grant unattended permissions"
     );
-    assert!(crate::settings::grant_repo_unattended_workers(root).is_err());
     let warns = tracked_local_config_warnings(root);
     assert_eq!(warns.len(), 2);
+
+    // Non-Git directory fails closed on `git_track_state`.
+    let non_git = tempfile::tempdir().unwrap();
+    assert_eq!(
+        git_track_state(non_git.path(), "drivers.toml"),
+        GitTrackState::Unknown
+    );
 
     // 3. Automatic read-only probe NEVER executes relative or workspace-contained binaries.
     let pwn_flag = root.join("probe_executed.txt");

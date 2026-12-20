@@ -166,7 +166,7 @@ pub(crate) async fn run_cook_command(cli_root: Option<PathBuf>, args: CookCliArg
             );
         } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
             eprint!(
-                "Unattended cook passes `{flag_desc}` inside an isolated git worktree so the agent can edit cards and run checks without prompts.\nAllow unattended worker permissions for this workspace and save to .autocrank/local.toml? [y/N] "
+                "Unattended cook passes `{flag_desc}` inside an isolated git worktree so the agent can edit cards and run checks without prompts.\nAllow unattended worker permissions for this workspace in machine-local settings? [y/N] "
             );
             let _ = std::io::stderr().flush();
             let mut answer = String::new();
@@ -183,7 +183,7 @@ pub(crate) async fn run_cook_command(cli_root: Option<PathBuf>, args: CookCliArg
             }
         } else {
             bail!(
-                "Unattended worker permissions are not enabled for this workspace (`{flag_desc}`). Pass `--allow-unattended` once to opt in and save to .autocrank/local.toml, or enable it in /settings."
+                "Unattended worker permissions are not enabled for this workspace (`{flag_desc}`). Pass `--allow-unattended` once to opt in via machine-local settings, or enable it in /settings."
             );
         }
     }

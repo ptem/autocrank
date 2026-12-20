@@ -1423,11 +1423,10 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
     )
     .unwrap();
     // Deterministic POSIX stub driver so Swarm/Cook modal renders in pure Nix sandboxes too
-    std::fs::write(
-        root.join("drivers.toml"),
+    crate::test_support::write_repo_drivers(
+        root,
         "[drivers.sh-stub]\nkind = \"cli\"\ncmd = [\"sh\"]\n",
-    )
-    .unwrap();
+    );
 
     let app = TestApp::local_edit(root);
 

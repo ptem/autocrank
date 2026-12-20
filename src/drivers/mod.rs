@@ -430,46 +430,69 @@ impl Default for DriversFile {
 }
 
 pub fn user_drivers_path() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        // Isolate deterministic unit tests from the developer's ambient `~/.config/autocrank/drivers.toml`.
-        None
-    }
-    #[cfg(not(test))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|d| d.join("autocrank").join("drivers.toml"))
-    }
+    crate::fsutil::autocrank_config_root().map(|d| d.join("drivers.toml"))
 }
 
-/// Returns true iff `rel` is currently tracked in Git's index for `ws_root`.
-/// Used to refuse force-committed local config files (`drivers.toml`, `.autocrank/local.toml`)
-/// from untrusted cloned repositories.
-pub fn is_git_tracked_file(ws_root: &Path, rel: &str) -> bool {
+/// Out-of-repo per-workspace drivers file (`~/.config/autocrank/repos/<repo_key>/drivers.toml`).
+pub fn repo_drivers_path(ws_root: &Path) -> Option<PathBuf> {
+    let identity = crate::git::repo_identity_string(ws_root);
+    crate::fsutil::repo_config_dir_from_identity(&identity).map(|d| d.join("drivers.toml"))
+}
+
+/// Three-state Git index tracking classification that fails closed (`Unknown`) outside Git
+/// repositories (e.g. unpacked GitHub archives) or when `git` fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitTrackState {
+    Tracked,
+    Untracked,
+    Unknown,
+}
+
+pub fn git_track_state(ws_root: &Path, rel: &str) -> GitTrackState {
     if crate::git::resolve_git_dirs(ws_root).is_none() {
-        return false;
+        return GitTrackState::Unknown;
     }
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(ws_root)
+    let out = crate::git::git_readonly_cmd(ws_root)
         .args(["ls-files", "--error-unmatch", "--", rel])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|st| st.success())
+        .status();
+    match out {
+        Ok(st) if st.success() => GitTrackState::Tracked,
+        Ok(st) if st.code() == Some(1) => GitTrackState::Untracked,
+        _ => GitTrackState::Unknown,
+    }
 }
 
-/// Surface explicit warnings when local-only config files are tracked by Git.
+/// Surface explicit warnings when legacy in-repo local config files (`drivers.toml`,
+/// `.autocrank/local.toml`) are present inside the workspace tree and ignored for safety.
 pub fn tracked_local_config_warnings(ws_root: &Path) -> Vec<String> {
     let mut warns = Vec::new();
+    let dest_dir =
+        crate::fsutil::repo_config_dir_from_identity(&crate::git::repo_identity_string(ws_root));
+    let dest_hint = dest_dir
+        .as_ref()
+        .map(|d| {
+            format!(
+                " Move your personal overrides to `{}` (or configure them in Settings).",
+                d.display()
+            )
+        })
+        .unwrap_or_else(|| {
+            " Configure personal overrides in Settings or under `~/.config/autocrank/repos/`."
+                .into()
+        });
     for rel in ["drivers.toml", ".autocrank/local.toml"] {
-        if is_git_tracked_file(ws_root, rel) {
-            warns.push(format!(
-                "`{rel}` is tracked by Git and was ignored for safety; untrack it with `git rm --cached {rel}` if it is your own local config"
-            ));
+        if ws_root.join(rel).is_file() {
+            match git_track_state(ws_root, rel) {
+                GitTrackState::Tracked => warns.push(format!(
+                    "`{rel}` is tracked by Git and was ignored for safety; untrack it with `git rm --cached {rel}`.{dest_hint}"
+                )),
+                GitTrackState::Untracked | GitTrackState::Unknown => warns.push(format!(
+                    "In-repo `{rel}` is ignored for safety (repo-local machine config now lives outside the workspace tree).{dest_hint}"
+                )),
+            }
         }
     }
     warns
@@ -514,13 +537,13 @@ pub fn load_drivers_optional_ws(ws_root: Option<&Path>) -> Result<DriversFile> {
             .with_context(|| format!("parse {}", p.display()))?;
         cfg.drivers.extend(user_cfg.drivers);
     }
-    if let Some(root) = ws_root {
-        let local = root.join("drivers.toml");
-        if local.is_file() && !is_git_tracked_file(root, "drivers.toml") {
-            let local_cfg: DriversFile = toml::from_str(&fs::read_to_string(&local)?)
-                .with_context(|| format!("parse {}", local.display()))?;
-            cfg.drivers.extend(local_cfg.drivers);
-        }
+    if let Some(root) = ws_root
+        && let Some(local) = repo_drivers_path(root)
+        && local.is_file()
+    {
+        let local_cfg: DriversFile = toml::from_str(&fs::read_to_string(&local)?)
+            .with_context(|| format!("parse {}", local.display()))?;
+        cfg.drivers.extend(local_cfg.drivers);
     }
     Ok(cfg)
 }

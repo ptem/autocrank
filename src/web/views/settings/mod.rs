@@ -65,6 +65,9 @@ pub fn repo_override_keys(cfg: &LocalSettingsFile) -> Vec<&'static str> {
     if cfg.allow_unattended_workers.is_some() {
         out.push("allow_unattended_workers");
     }
+    if cfg.allow_unsandboxed_lab_scripts.is_some() {
+        out.push("allow_unsandboxed_lab_scripts");
+    }
     if cfg.manuscript_char_cap.is_some() {
         out.push("manuscript_char_cap");
     }

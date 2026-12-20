@@ -114,14 +114,13 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     // Configure a runnable mock CLI driver
     let mock_sh = root.join("mock_cli.sh");
     crate::test_support::write_exec_script(&mock_sh, "#!/bin/sh\necho ok\n");
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.stub]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             mock_sh.display()
         ),
-    )
-    .unwrap();
+    );
     fs::write(
         root.join(".gitignore"),
         "drivers.toml\nmock_cli.sh\n.autocrank-worktrees/\n",
@@ -274,14 +273,13 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
     // Point `claude-code` at our POSIX demo shim so it is runnable offline
     let claude_shim =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-shims/claude");
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.claude-code]\nkind = \"cli\"\ncmd = [\"{}\", \"-p\"]\nstdin_prompt = true\n",
             claude_shim.display()
         ),
-    )
-    .unwrap();
+    );
 
     let canon = root.canonicalize().unwrap();
     let app = TestApp::local_edit_with_csrf(root, "tok");
@@ -417,11 +415,10 @@ async fn board_cook_non_frontier_toolbar_scope_and_preflight() {
     ws0.save_evidence("t1", "leaf-abst", &ev_abst).unwrap();
 
     // Configure runnable stub CLI driver and initialize git repo with clean commit
-    fs::write(
-        root.join("drivers.toml"),
+    crate::test_support::write_repo_drivers(
+        root,
         "[drivers.stub]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n",
-    )
-    .unwrap();
+    );
     git_init_and_commit(root);
 
     // Make top-nf dirty on disk so preflight reports per-card dirty path for non-frontier top-nf
@@ -616,14 +613,13 @@ async fn web_guards_block_empty_referee_driver_and_sync_during_active_swarm() {
     // `/sync/*` 409 rejection during an active Swarm wave.
     let mock_sh = root.join("mock_hang.sh");
     crate::test_support::write_exec_script(&mock_sh, "#!/bin/sh\nsleep 15\n");
-    fs::write(
-        root.join("drivers.toml"),
-        format!(
+    crate::test_support::write_repo_drivers(
+        root,
+        &format!(
             "[drivers.stub]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
             mock_sh.display()
         ),
-    )
-    .unwrap();
+    );
     fs::write(
         root.join(".gitignore"),
         "drivers.toml\nmock_hang.sh\n.autocrank-worktrees/\n",

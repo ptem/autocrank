@@ -605,11 +605,10 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
     let root = dir.path();
     init_workspace(root, "so-demo", "t1", VerificationMode::Hybrid).unwrap();
     create_card(root, "t1", "c1", "Second opinion target", CardKind::Claim).unwrap();
-    fs::write(
-        root.join("drivers.toml"),
+    crate::test_support::write_repo_drivers(
+        root,
         "[drivers.sh-a]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n\n[drivers.sh-b]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n",
-    )
-    .unwrap();
+    );
 
     let ws = Workspace::load(root).unwrap();
     let h = evaluate_workspace(&ws).threads["t1"].states["c1"]
@@ -879,11 +878,10 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
 
     // 4. Swarm modal includes hidden-by-default second-opinion controls when frontier is non-empty
     //    (write a local runnable `sh` driver so the test does not depend on ambient CLIs in CI/Nix sandboxes).
-    fs::write(
-        root.join("drivers.toml"),
+    crate::test_support::write_repo_drivers(
+        root,
         "[drivers.stub]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n",
-    )
-    .unwrap();
+    );
     fs::write(
         root.join("threads/t1/cards/c2.md"),
         "+++\ntitle = \"Open Frontier Claim\"\n+++\n\n## Statement\n\nFor all $k \\ge 1$, $k + 1 > k$.\n\n## Proof\n\nDraft proof pending referee.\n",
@@ -2254,11 +2252,10 @@ async fn job_cancel_endpoint_cancels_running_referee_and_enforces_states() {
         "+++\ntitle = \"Slow Claim\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying by $n$ gives $n^2 \\ge n$.\n",
     )
     .unwrap();
-    std::fs::write(
-        root.join("drivers.toml"),
+    crate::test_support::write_repo_drivers(
+        root,
         "[drivers.slow]\nkind = \"cli\"\ncmd = [\"sh\", \"-c\", \"sleep 30\"]\nstdin_prompt = true\n",
-    )
-    .unwrap();
+    );
     let app = TestApp::local_edit(root);
 
     // Unknown job -> 404

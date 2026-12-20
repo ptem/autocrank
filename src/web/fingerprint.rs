@@ -124,6 +124,16 @@ pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
         "user-drivers:".hash(&mut hasher);
         hash_file_metadata(&md, &mut hasher);
     }
+    if let Some(repo_cfg_dir) = crate::settings::repo_config_dir(root) {
+        for name in ["local.toml", "drivers.toml", "trust.toml"] {
+            let p = repo_cfg_dir.join(name);
+            if let Ok(md) = fs::symlink_metadata(&p) {
+                "repo-cfg:".hash(&mut hasher);
+                name.hash(&mut hasher);
+                hash_file_metadata(&md, &mut hasher);
+            }
+        }
+    }
     for sub in [
         "threads",
         "formal",

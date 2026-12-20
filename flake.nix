@@ -49,6 +49,7 @@
           pythonEnv = pkgs.python3.withPackages (ps: map (p: ps.${p}) pyPkgs);
           toolPkgs =
             [ self.packages.${system}.default pkgs.git pkgs.poppler-utils ]
+            ++ (pkgs.lib.optional pkgs.stdenv.isLinux pkgs.bubblewrap)
             ++ (pkgs.lib.optional needPython pythonEnv)
             ++ (pkgs.lib.optional (has "pari") pkgs.pari)
             ++ (pkgs.lib.optional (has "sage") pkgs.sage)
@@ -176,7 +177,7 @@
               pkgs.poppler-utils
               pkgs.lean4
               pkgs.watchexec
-            ] ++ linuxDevPkgs ++ pkgs.lib.optionals isLinux [ pkgs.chromium ];
+            ] ++ linuxDevPkgs ++ pkgs.lib.optionals isLinux [ pkgs.chromium pkgs.bubblewrap ];
             shellHook = ''
               if [ -t 1 ] && [ -t 2 ]; then
                 echo "autocrank QA shell ready (run ./scripts/check.sh [--fast] or python3 ./scripts/visual-qa.py [--fast])" >&2

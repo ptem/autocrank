@@ -54,6 +54,7 @@ use crate::cli::referee::RefereeAction;
 use crate::cli::serve::{ServeAction, ServeCliArgs};
 use crate::cli::source::SourceAction;
 use crate::cli::threads::ThreadAction;
+use crate::cli::trust::TrustAction;
 use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env};
 
 #[derive(Parser)]
@@ -330,7 +331,7 @@ enum Commands {
         /// Reasoning effort for second-opinion referee steps: low | medium | high | max
         #[arg(long, requires = "second_opinion_driver")]
         second_opinion_effort: Option<String>,
-        /// Grant one-time workspace consent for unattended worker tool permissions (saved to .autocrank/local.toml)
+        /// Grant one-time workspace consent for unattended worker tool permissions (saved in machine-local repo settings)
         #[arg(long)]
         allow_unattended: bool,
     },
@@ -474,6 +475,11 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Inspect, approve, or revoke machine-local trust for custom project.toml/thread.toml commands
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
     /// Execute a deterministic agent-harness hook (reads JSON payload on stdin)
     Hook {
         /// Event handler: claude-pre-edit | claude-pre-bash | claude-post-edit | agy-post-edit
@@ -514,6 +520,13 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             "upgrade",
             "workers must not self-update the autocrank binary",
         ),
+        Commands::Trust { action } => match action {
+            TrustAction::Show { .. } => Ok(()),
+            TrustAction::Approve | TrustAction::Revoke => refuse(
+                "trust",
+                "workers must not approve or revoke machine-local command trust",
+            ),
+        },
         Commands::SetupHarness { .. } => refuse(
             "setup-harness",
             "workers must not modify harness hooks or configs",
@@ -972,6 +985,7 @@ async fn main() -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Commands::Trust { action } => cli::trust::run_trust_command(cli.root, action)?,
         Commands::Stats { thread, json } => cli::ops::run_stats_command(cli.root, thread, json)?,
         Commands::Audit {
             thread,

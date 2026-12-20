@@ -37,7 +37,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
         assert!(!html.contains("/api/version"));
     }
 
-    // 2. Save repo-scoped local overrides -> writes gitignored .autocrank/local.toml and reflects on workbench HTML
+    // 2. Save repo-scoped local overrides -> writes out-of-repo local.toml and reflects on workbench HTML
     let r_local = app
         .post_form(
             "/settings/local",
@@ -45,7 +45,9 @@ async fn settings_routes_and_right_rail_tabs_work() {
         )
         .await;
     assert_eq!(r_local.status(), StatusCode::SEE_OTHER);
-    assert!(root.join(".autocrank/local.toml").is_file());
+    let repo_local_path = crate::settings::repo_settings_path(root).unwrap();
+    assert!(repo_local_path.is_file());
+    assert!(!root.join(".autocrank/local.toml").exists());
     let local_saved = crate::settings::load_repo_settings(root);
     assert_eq!(local_saved.theme.as_deref(), Some("custom"));
     assert_eq!(local_saved.show_full_model_slugs, Some(true));
@@ -348,11 +350,10 @@ async fn settings_driver_persists_model_family_preserves_fields_and_invalidates_
     let root = dir.path();
     init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
     // Seed a custom CLI driver with stdin_prompt = false so we can verify updates preserve it.
-    fs::write(
-        root.join("drivers.toml"),
+    crate::test_support::write_repo_drivers(
+        root,
         "[drivers.my-proxy]\nkind = \"cli\"\ncmd = [\"sh\", \"-c\", \"echo ok\"]\nstdin_prompt = false\n",
-    )
-    .unwrap();
+    );
 
     let app = TestApp::local_edit_with_csrf(root, "tok");
     app.state.swarm.store_driver_catalog(Vec::new());
@@ -413,6 +414,7 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
         "--".into(),
     ]);
     fs::write(&thread_toml_path, toml::to_string_pretty(&tc).unwrap()).unwrap();
+    crate::test_support::approve_workspace_trust(root);
     fs::write(
         root.join("threads/t1/notes/paper.tex"),
         "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n",
@@ -439,7 +441,7 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
     assert_eq!(bad_fm.status(), StatusCode::BAD_REQUEST);
     assert_eq!(fs::read_to_string(&card_path).unwrap(), orig_raw);
 
-    let updated_raw = format!("{orig_raw}\nExtra proof line.\n");
+    let updated_raw = "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, the inequality $n^2 \\ge n$ holds.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ yields $n^2 \\ge n$. Extra proof line.\n".to_string();
     let save_ok = app
         .post_json(
             "/t/t1/c/c1/edit",
@@ -914,29 +916,48 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
     assert_eq!(balmer_json["effective"]["theme"], "balmer");
     assert!(balmer_json["effective"]["custom_theme"].is_null());
 
-    // 3. Fail-closed on malformed .autocrank/local.toml (refuses to overwrite)
-    fs::write(root.join(".autocrank/local.toml"), "theme = [broken").unwrap();
+    // 3. Fail-closed on malformed out-of-repo local.toml (refuses to overwrite)
+    let repo_local = crate::settings::repo_settings_path(root).unwrap();
+    fs::create_dir_all(repo_local.parent().unwrap()).unwrap();
+    fs::write(&repo_local, "theme = [broken").unwrap();
     let r_malformed = app
         .post_form_json("/settings/local", "thread=t1&scope=repo&theme=default")
         .await;
     assert_eq!(r_malformed.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        fs::read_to_string(root.join(".autocrank/local.toml")).unwrap(),
-        "theme = [broken"
-    );
-    fs::remove_file(root.join(".autocrank/local.toml")).unwrap();
+    assert_eq!(fs::read_to_string(&repo_local).unwrap(), "theme = [broken");
+    fs::remove_file(&repo_local).unwrap();
 
-    // 4. JSON POST /settings/workspace and /settings/thread persist and return JSON
+    // 4. JSON POST /settings/workspace and /settings/thread persist and return JSON.
+    // Saving unrelated workspace settings must NOT auto-trust an untrusted committed `pdf_compiler`.
+    let mut pre_proj = Workspace::load(root).unwrap().config;
+    pre_proj.pdf_compiler = Some(vec!["sh".into(), "-c".into(), "echo untrusted".into()]);
+    crate::settings::save_project_config(root, &pre_proj).unwrap();
     let r_ws = app
         .post_form_json(
             "/settings/workspace",
-            "thread=t1&name=Updated+WS&description=Desc&theme=balmer&default_dev_effort=high&default_referee_effort=max",
+            "thread=t1&name=Updated+WS&description=Desc&theme=balmer&default_dev_effort=high&default_referee_effort=max&pdf_compiler=sh+-c+'echo+untrusted'",
         )
         .await;
     assert_eq!(r_ws.status(), StatusCode::OK);
     let ws_json = TestApp::body_json(r_ws).await;
     assert_eq!(ws_json["ok"], true);
     assert_eq!(ws_json["effective"]["theme"], "balmer");
+    assert!(
+        crate::settings::verify_or_require_pdf_compiler_trust(
+            root,
+            &["sh".into(), "-c".into(), "echo untrusted".into()],
+            false,
+        )
+        .is_err(),
+        "saving unrelated workspace settings must not auto-trust unchanged committed pdf_compiler"
+    );
+    let r_ws_bad_tex = app
+        .post_form_json(
+            "/settings/workspace",
+            "thread=t1&name=Updated+WS&description=Desc&theme=balmer&default_dev_effort=high&default_referee_effort=max&pdf_compiler=pdflatex+-shell-e",
+        )
+        .await;
+    assert_eq!(r_ws_bad_tex.status(), StatusCode::BAD_REQUEST);
 
     let r_th = app
         .post_form_json(
@@ -946,7 +967,7 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
         .await;
     assert_eq!(r_th.status(), StatusCode::OK);
 
-    // 5. Fail-closed on Git-tracked .autocrank/local.toml (blocks both save and reset=1)
+    // 5. Git-tracked in-repo `.autocrank/local.toml` is ignored and never mutated by repo settings saves
     crate::test_support::init_git_repo(root);
     fs::create_dir_all(root.join(".autocrank")).unwrap();
     fs::write(root.join(".autocrank/local.toml"), "theme = \"balmer\"\n").unwrap();
@@ -954,8 +975,11 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
     let r_tracked_reset = app
         .post_form_json("/settings/local", "thread=t1&scope=repo&reset=1")
         .await;
-    assert_eq!(r_tracked_reset.status(), StatusCode::CONFLICT);
-    assert!(root.join(".autocrank/local.toml").is_file());
+    assert_eq!(r_tracked_reset.status(), StatusCode::OK);
+    assert_eq!(
+        fs::read_to_string(root.join(".autocrank/local.toml")).unwrap(),
+        "theme = \"balmer\"\n"
+    );
 
     // 6. Merge conflict returns 409 Conflict on /settings/overlay (never 303 -> /sync HTML)
     fs::write(
