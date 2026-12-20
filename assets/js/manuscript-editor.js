@@ -230,6 +230,7 @@
             var reuseBody = wasTypeset && prevBody && nextBody
               && prevBody.getAttribute("data-ms-body-sig") === nextBody.getAttribute("data-ms-body-sig");
             if (wasFocused) fEl.classList.add("is-focused");
+            cleanupSubtreeObservers(lEl);
             lEl.replaceWith(fEl);
             if (reuseBody) {
               prevBody.hidden = false;
@@ -245,6 +246,7 @@
             if (lEl.classList.contains("is-editing")) continue;
             var sameProse = lEl.getAttribute("data-ms-block-sig") === fEl.getAttribute("data-ms-block-sig");
             if (sameProse) continue;
+            cleanupSubtreeObservers(lEl);
             lEl.replaceWith(fEl);
             if (wasTypeset) typesetBlockMath(fEl);
             else needReobserve = true;
@@ -305,6 +307,35 @@
       return map;
     }
 
+    function cleanupSubtreeObservers(root, preserveSet) {
+      if (!root) return;
+      var skip = preserveSet || null;
+      function isSkipped(node) {
+        if (!skip || !node) return false;
+        for (var i = 0; i < skip.length; i++) {
+          if (skip[i] === node || (skip[i].contains && skip[i].contains(node))) return true;
+        }
+        return false;
+      }
+      if (root._msWidthObs && !isSkipped(root)) {
+        try { root._msWidthObs.disconnect(); } catch (_) {}
+        root._msWidthObs = null;
+      }
+      if (root.querySelectorAll) {
+        root.querySelectorAll("[data-ms-slot-drawer], .ms-inbeat-drawer").forEach(function (el) {
+          if (el._msWidthObs && !isSkipped(el)) {
+            try { el._msWidthObs.disconnect(); } catch (_) {}
+            el._msWidthObs = null;
+          }
+        });
+        root.querySelectorAll("textarea").forEach(function (ta) {
+          if (ta.__acHlCtrl && !isSkipped(ta)) {
+            try { ta.__acHlCtrl.destroy(); } catch (_) {}
+          }
+        });
+      }
+    }
+
     function applyCenterPartial(centerEl, centerHtml) {
       if (!centerEl || typeof centerHtml !== "string") return false;
       if (tryPatchCenterInPlace(centerEl, centerHtml)) return true;
@@ -312,9 +343,13 @@
       // Full structural swap: preserve Split PDF live iframe stage and active editors if present!
       var prevBodies = captureRenderedBodies(document.getElementById("ms-paper-doc"));
       var prevEditors = Object.create(null);
+      var preservedHosts = [];
       centerEl.querySelectorAll(".ms-card-slab.is-editing[data-ms-slot]").forEach(function (sl) {
         var host = sl.querySelector(".ms-slab-editor-host");
-        if (host) prevEditors[sl.getAttribute("data-ms-slot")] = host;
+        if (host) {
+          prevEditors[sl.getAttribute("data-ms-slot")] = host;
+          preservedHosts.push(host);
+        }
       });
       var oldPdfStage = document.getElementById("ms-pdf-stage");
       var oldPdfHasFrame = !!(oldPdfStage && oldPdfStage.querySelector("iframe.pdf-frame"));
@@ -322,6 +357,7 @@
         oldPdfStage.parentNode.removeChild(oldPdfStage);
       }
       disconnectLayoutResizeObserver();
+      cleanupSubtreeObservers(centerEl, preservedHosts);
       centerEl.innerHTML = centerHtml;
       observeLayoutResize();
       if (oldPdfHasFrame) {
@@ -717,7 +753,7 @@
       ta.value = ta.defaultValue;
       ta.classList.remove("is-editing");
       var sh = document.getElementById("ms-shell");
-      window.Autocrank.dirty = !!(sh && sh.querySelector(".is-editing"));
+      window.Autocrank.dirtyScope("manuscript", !!(sh && sh.querySelector(".is-editing")));
       return true;
     }
 
@@ -727,7 +763,7 @@
       var dirty = ta.value !== ta.defaultValue;
       ta.classList.toggle("is-editing", dirty);
       var sh = document.getElementById("ms-shell");
-      window.Autocrank.dirty = dirty || !!(sh && sh.querySelector(".is-editing"));
+      window.Autocrank.dirtyScope("manuscript", dirty || !!(sh && sh.querySelector(".is-editing")));
     });
 
     document.addEventListener("click", function (ev) {
@@ -1014,111 +1050,85 @@
     }
 
     var activeResize = null;
-    function finishResize() {
-      if (!activeResize) return;
-      var st = activeResize;
-      activeResize = null;
-      shell.classList.remove("is-dragging", "is-resizing-pane");
-      if (st.handle) {
-        st.handle.classList.remove("is-active");
-        try { st.handle.releasePointerCapture(st.pointerId); } catch (_) {}
-      }
-      persistLayout();
-      syncPaneWidths();
-    }
-
-    shell.addEventListener("pointerdown", function (ev) {
-      if (ev.button !== 0 || !ev.target || !ev.target.closest) return;
-      var edHandle = ev.target.closest("[data-ms-resize-editor]");
-      var pinHandle = ev.target.closest("[data-ms-resize-pin]");
-      var splitHandle = ev.target.closest("[data-ms-resize-split]");
-      if (!edHandle && !pinHandle && !splitHandle) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-
-      var handle = edHandle || pinHandle || splitHandle;
-      handle.classList.add("is-active");
-      shell.classList.add("is-dragging", "is-resizing-pane");
-      try { handle.setPointerCapture(ev.pointerId); } catch (_) {}
-
-      if (edHandle) {
-        var canvas = document.getElementById("ms-loom-canvas");
-        var scroller = document.getElementById("ms-paper-scroll");
-        var pane = shell.querySelector(".ms-loom-pane");
-        var curW = canvas ? canvas.getBoundingClientRect().width : 804;
-        var padR = scroller ? (parseFloat(scroller.style.paddingRight) || 0) : 0;
-        var paneW = (pane && pane.clientWidth) || window.innerWidth || 1280;
-        activeResize = {
-          kind: "editor",
-          side: edHandle.getAttribute("data-ms-resize-editor"),
-          handle: handle,
-          pointerId: ev.pointerId,
-          startX: ev.clientX,
-          startW: curW,
-          centered: padR === 0 && curW < paneW - 16
-        };
-      } else if (pinHandle) {
-        var dock = document.getElementById("ms-float-dock");
-        activeResize = {
-          kind: "pin",
-          handle: handle,
-          pointerId: ev.pointerId,
-          startX: ev.clientX,
-          startW: dock ? dock.getBoundingClientRect().width : pinWidthPx
-        };
-      } else {
-        var stage = document.getElementById("ms-paper-stage");
-        activeResize = {
-          kind: "split",
-          handle: handle,
-          pointerId: ev.pointerId,
-          stageRect: stage ? stage.getBoundingClientRect() : { left: 0, width: window.innerWidth || 1280 }
-        };
-      }
-    });
-
-    window.addEventListener("pointermove", function (ev) {
-      if (!activeResize) return;
-      var pane = shell.querySelector(".ms-loom-pane");
-      var paneW = (pane && pane.clientWidth) || window.innerWidth || 1280;
-      if (activeResize.kind === "editor") {
-        var dx = ev.clientX - activeResize.startX;
-        var sign = activeResize.side === "left" ? -1 : 1;
-        var mult = activeResize.centered ? 2 : 1;
-        var maxEd = Math.max(540, paneW - 12);
-        var nextW = Math.round(Math.min(maxEd, Math.max(480, activeResize.startW + dx * sign * mult)));
-        editorWidthPref = nextW >= maxEd - 18 ? "full" : String(nextW);
-        syncPaneWidths();
-      } else if (activeResize.kind === "pin") {
-        var dxPin = activeResize.startX - ev.clientX;
-        var maxPin = Math.max(360, Math.floor(paneW * 0.82));
-        pinWidthPx = Math.round(Math.min(maxPin, Math.max(260, activeResize.startW + dxPin)));
-        syncPaneWidths();
-      } else if (activeResize.kind === "split") {
-        var r = activeResize.stageRect;
-        if (r.width > 0) {
-          var pct = ((ev.clientX - r.left) / r.width) * 100;
-          splitPct = Math.min(80, Math.max(20, pct));
-          syncPaneWidths();
+    window.Autocrank.dom.bindDragHandle(shell, {
+      selector: "[data-ms-resize-editor], [data-ms-resize-pin], [data-ms-resize-split]",
+      draggingClass: "is-active",
+      canStart: function (ev) { return ev.button === 0; },
+      onStart: function (ev, handle) {
+        ev.stopPropagation();
+        shell.classList.add("is-dragging", "is-resizing-pane");
+        if (handle.hasAttribute("data-ms-resize-editor")) {
+          var canvas = document.getElementById("ms-loom-canvas");
+          var scroller = document.getElementById("ms-paper-scroll");
+          var pane = shell.querySelector(".ms-loom-pane");
+          var curW = canvas ? canvas.getBoundingClientRect().width : 804;
+          var padR = scroller ? (parseFloat(scroller.style.paddingRight) || 0) : 0;
+          var paneW = (pane && pane.clientWidth) || window.innerWidth || 1280;
+          activeResize = {
+            kind: "editor",
+            side: handle.getAttribute("data-ms-resize-editor"),
+            startX: ev.clientX,
+            startW: curW,
+            centered: padR === 0 && curW < paneW - 16
+          };
+        } else if (handle.hasAttribute("data-ms-resize-pin")) {
+          var dock = document.getElementById("ms-float-dock");
+          activeResize = {
+            kind: "pin",
+            startX: ev.clientX,
+            startW: dock ? dock.getBoundingClientRect().width : pinWidthPx
+          };
+        } else {
+          var stage = document.getElementById("ms-paper-stage");
+          activeResize = {
+            kind: "split",
+            stageRect: stage ? stage.getBoundingClientRect() : { left: 0, width: window.innerWidth || 1280 }
+          };
         }
-      }
-    });
-
-    window.addEventListener("pointerup", finishResize);
-    window.addEventListener("pointercancel", finishResize);
-
-    shell.addEventListener("dblclick", function (ev) {
-      if (!ev.target || !ev.target.closest) return;
-      if (ev.target.closest("[data-ms-resize-editor]")) {
-        editorWidthPref = "page";
+      },
+      onMove: function (ev) {
+        if (!activeResize) return;
+        var pane = shell.querySelector(".ms-loom-pane");
+        var paneW = (pane && pane.clientWidth) || window.innerWidth || 1280;
+        if (activeResize.kind === "editor") {
+          var dx = ev.clientX - activeResize.startX;
+          var sign = activeResize.side === "left" ? -1 : 1;
+          var mult = activeResize.centered ? 2 : 1;
+          var maxEd = Math.max(540, paneW - 12);
+          var nextW = Math.round(Math.min(maxEd, Math.max(480, activeResize.startW + dx * sign * mult)));
+          editorWidthPref = nextW >= maxEd - 18 ? "full" : String(nextW);
+          syncPaneWidths();
+        } else if (activeResize.kind === "pin") {
+          var dxPin = activeResize.startX - ev.clientX;
+          var maxPin = Math.max(360, Math.floor(paneW * 0.82));
+          pinWidthPx = Math.round(Math.min(maxPin, Math.max(260, activeResize.startW + dxPin)));
+          syncPaneWidths();
+        } else if (activeResize.kind === "split") {
+          var r = activeResize.stageRect;
+          if (r.width > 0) {
+            var pct = ((ev.clientX - r.left) / r.width) * 100;
+            splitPct = Math.min(80, Math.max(20, pct));
+            syncPaneWidths();
+          }
+        }
+      },
+      onEnd: function () {
+        if (!activeResize) return;
+        activeResize = null;
+        shell.classList.remove("is-dragging", "is-resizing-pane");
         persistLayout();
         syncPaneWidths();
-      } else if (ev.target.closest("[data-ms-resize-pin]")) {
-        pinWidthPx = DEFAULT_PIN_W;
-        persistLayout();
-        syncPaneWidths();
-      } else if (ev.target.closest("[data-ms-resize-split]")) {
-        splitPct = 50;
+      },
+      onReset: function (_ev, handle) {
+        if (handle.hasAttribute("data-ms-resize-editor")) {
+          editorWidthPref = "page";
+        } else if (handle.hasAttribute("data-ms-resize-pin")) {
+          pinWidthPx = DEFAULT_PIN_W;
+        } else if (handle.hasAttribute("data-ms-resize-split")) {
+          splitPct = 50;
+        } else {
+          return;
+        }
         persistLayout();
         syncPaneWidths();
       }

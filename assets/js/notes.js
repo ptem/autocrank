@@ -107,7 +107,7 @@
     if (!url || !pv) return;
     var seq = ++previewSeq;
     state.mathPending = true;
-    dom.postForm(url, { raw_text: editor.value }, { headers: { "X-Autocrank-Csrf": dom.csrf() } })
+    dom.postForm(url, { raw_text: editor.value })
       .then(function (res) {
         if (seq !== previewSeq || !pv.isConnected) return;
         if (!res.ok) {
@@ -911,7 +911,7 @@
             ensureIndex: ensureAcIndex,
             onAfterInsert: function (_ta, k) {
               if (k === "math" || k === "question") {
-                window.Autocrank.dirty = true;
+                window.Autocrank.dirtyScope("notes", true);
                 triggerPreviewRefresh();
               }
             }
@@ -959,7 +959,7 @@
           editor.value = nextRaw;
           if (editor.__acHlSync) editor.__acHlSync();
         }
-        window.Autocrank.dirty = false;
+        window.Autocrank.dirtyScope("notes", false);
         ackVersion();
         triggerPreviewRefresh();
         return { ok: true, sha256: res.data.sha256 };
@@ -992,7 +992,7 @@
         if (editor && typeof res.body.raw_text === "string") {
           editor.value = res.body.raw_text;
           if (editor.__acHlSync) editor.__acHlSync();
-          window.Autocrank.dirty = false;
+          window.Autocrank.dirtyScope("notes", false);
         }
         if (res.body.sha256) {
           state.noteSha = res.body.sha256;
@@ -1112,7 +1112,7 @@
         if (editor && typeof res.body.raw_text === "string") {
           editor.value = res.body.raw_text;
           if (editor.__acHlSync) editor.__acHlSync();
-          window.Autocrank.dirty = false;
+          window.Autocrank.dirtyScope("notes", false);
         }
         if (res.body.sha256) {
           state.noteSha = res.body.sha256;
@@ -1152,7 +1152,7 @@
         if (res.ok && res.data && res.data.sha256) {
           state.noteSha = res.data.sha256;
           if (shaInput) shaInput.value = res.data.sha256;
-          window.Autocrank.dirty = false;
+          window.Autocrank.dirtyScope("notes", false);
           ackVersion();
           return "saved";
         }
@@ -1645,7 +1645,7 @@
     btn.disabled = true;
     if (msgEl) msgEl.innerHTML = '<span class="muted">Compiling...</span>';
     if (window.Autocrank.busyStart) window.Autocrank.busyStart();
-    dom.postForm(url, { source: src }, { headers: { "X-Autocrank-Csrf": dom.csrf() } })
+    dom.postForm(url, { source: src })
       .then(function (res) {
         btn.disabled = false;
         if (window.Autocrank.busyEnd) window.Autocrank.busyEnd();
@@ -1724,7 +1724,7 @@
         if (targetTa && typeof window.Autocrank.insertTextareaText === "function") {
           window.Autocrank.insertTextareaText(targetTa, targetTa.selectionStart, targetTa.selectionEnd, md);
           if (targetTa === editor) {
-            window.Autocrank.dirty = true;
+            window.Autocrank.dirtyScope("notes", true);
             triggerPreviewRefresh();
           }
         } else if (editor) {
@@ -1787,7 +1787,7 @@
 
   // ---------- Elevated Hover Peeks ([data-peek-url]) ----------
   var peekPop = null;
-  var peekCache = Object.create(null);
+  var peekCache = dom.createLruCache(32);
   var peekOpenTimer = null;
   var peekCloseTimer = null;
   var peekAnchor = null;
@@ -1849,15 +1849,15 @@
       if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(peekPop);
       positionPeek(anchor);
     }
-    if (Object.prototype.hasOwnProperty.call(peekCache, url)) {
-      mountPeek(peekCache[url]);
+    if (peekCache.has(url)) {
+      mountPeek(peekCache.get(url));
       return;
     }
     fetch(url, { cache: "no-store" })
       .then(function (r) { return r.ok ? r.text() : null; })
       .then(function (html) {
         if (!html) return;
-        peekCache[url] = html;
+        peekCache.set(url, html);
         mountPeek(html);
       })
       .catch(function () {});
@@ -2065,7 +2065,7 @@
     if (editor) {
       editor.value = receipt.updated_trail_raw;
       if (editor.__acHlSync) editor.__acHlSync();
-      window.Autocrank.dirty = false;
+      window.Autocrank.dirtyScope("notes", false);
       triggerPreviewRefresh();
     }
     if (receipt.updated_trail_sha256) {
@@ -2180,7 +2180,7 @@
           }
           return;
         }
-        window.Autocrank.dirty = false;
+        window.Autocrank.dirtyScope("notes", false);
         if (res.body && res.body.url) window.location = res.body.url;
       }).catch(function () {
         if (btn) btn.disabled = false;
@@ -2439,7 +2439,7 @@
   }
   if (conflictTake) {
     conflictTake.addEventListener("click", function () {
-      window.Autocrank.dirty = false;
+      window.Autocrank.dirtyScope("notes", false);
       location.reload();
     });
   }
@@ -2458,7 +2458,7 @@
   var syncDismissBtn = document.getElementById("lab-sync-dismiss-btn");
   if (syncReloadBtn) {
     syncReloadBtn.addEventListener("click", function () {
-      window.Autocrank.dirty = false;
+      window.Autocrank.dirtyScope("notes", false);
       if (typeof window.reloadPreservingScroll === "function") window.reloadPreservingScroll();
       else location.reload();
     });
@@ -2613,7 +2613,7 @@
 
   document.addEventListener("autocrank:card-mutated", function () {
     state.acIndex = null;
-    peekCache = Object.create(null);
+    peekCache.clear();
     refreshLabTouchpoints();
   });
 

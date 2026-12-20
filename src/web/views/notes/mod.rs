@@ -371,7 +371,7 @@ fn render_manuscript_note_main(
         )
     } else {
         format!(
-            r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col" data-save-form="1" data-inline-save="1">
+            r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col" data-save-form="1" data-inline-save="1" data-dirty-scope="notes">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
   <input type="hidden" name="expected_sha256" value="{raw_sha}" />
@@ -544,7 +544,7 @@ fn render_markdown_note_main(ctx: MarkdownMainCtx<'_>) -> (String, String) {
             ""
         };
         format!(
-            r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="preview" data-save-form="1" data-inline-save="1">
+            r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="preview" data-save-form="1" data-inline-save="1" data-dirty-scope="notes">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
   <input type="hidden" name="expected_sha256" id="lab-expected-sha" value="{raw_sha}" />

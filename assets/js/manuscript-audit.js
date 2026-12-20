@@ -884,7 +884,7 @@
           oldDrawer.hidden = true;
         }
         if (body) body.hidden = false;
-        window.Autocrank.dirty = !!shell.querySelector(".is-editing");
+        window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
         redrawLoom();
         return;
       }
@@ -900,7 +900,7 @@
         if (host) host.hidden = false;
         if (drawer) drawer.hidden = false;
         if (body) body.hidden = true;
-        window.Autocrank.dirty = true;
+        window.Autocrank.dirtyScope("manuscript", true);
         if (drawer) {
           observeEditorWidth(drawer);
           growDrawerTextareas(drawer);
@@ -1038,7 +1038,7 @@
         var sec = wrap.closest(".ms-sec-block");
         var body = sec && sec.querySelector(":scope > .ms-sec-body");
         if (body) body.hidden = false;
-        window.Autocrank.dirty = !!shell.querySelector(".is-editing");
+        window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
         var b = bridge();
         if (b && typeof b.applyPartial === "function" && res.body.partial) {
           b.applyPartial(res.body.partial, null, null);
@@ -1120,7 +1120,7 @@
           var nextOpen = ed.hidden;
           ed.hidden = !nextOpen;
           hdr.classList.toggle("is-editing", nextOpen);
-          window.Autocrank.dirty = !!shell.querySelector(".is-editing");
+          window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
         }
         return;
       }
@@ -1129,7 +1129,7 @@
         var edC = document.getElementById("ms-meta-editor");
         if (edC) edC.hidden = true;
         if (hdrC) hdrC.classList.remove("is-editing");
-        window.Autocrank.dirty = !!shell.querySelector(".is-editing");
+        window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
         return;
       }
       var saveMeta = target.closest("[data-ms-save-meta]");
@@ -1300,7 +1300,7 @@
               hdrBtn.textContent = opening ? "Done § TeX" : "Section TeX";
             }
             if (opening) wrap.querySelectorAll("textarea.ms-tex-ta").forEach(autoGrow);
-            window.Autocrank.dirty = !!shell.querySelector(".is-editing");
+            window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
             redrawLoom();
           }
         }

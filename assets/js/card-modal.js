@@ -488,7 +488,7 @@
     var msg = btn.parentElement && btn.parentElement.querySelector(".cm-pdf-msg");
     btn.disabled = true;
     if (msg) msg.textContent = "Compiling...";
-    domApi().postForm(url, { source: src }, { headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" } })
+    domApi().postForm(url, { source: src })
       .then(function (res) {
         btn.disabled = false;
         if (msg) msg.innerHTML = res.text || (res.ok ? "Compiled" : "Compile failed");
@@ -562,62 +562,48 @@
       if (dlg.open) dlg.close();
     });
 
-    var backdropDown = false;
-    dlg.addEventListener("pointerdown", function (ev) {
-      backdropDown = ev.target === dlg;
-      var sash = ev.target && ev.target.closest && ev.target.closest("#cm-sash");
-      if (sash && !sash.classList.contains("is-static")) {
-        ev.preventDefault();
+    domApi().bindDialog(dlg, {
+      onBackdropClose: function () { attemptCloseModal(dlg); }
+    });
+
+    domApi().bindDragHandle(dlg, {
+      selector: "#cm-sash",
+      draggingClass: "is-dragging",
+      canStart: function (_ev, sash) { return !sash.classList.contains("is-static"); },
+      onStart: function () {
         var ed = editorApi();
         if (ed && ed.closePicker) ed.closePicker(false);
         var grid = dlg.querySelector("#cm-grid");
-        if (!grid) return;
-        sash.classList.add("is-dragging");
-        if (sash.setPointerCapture) sash.setPointerCapture(ev.pointerId);
-        sashDrag = { gridRect: grid.getBoundingClientRect() };
+        sashDrag = grid ? { gridRect: grid.getBoundingClientRect() } : null;
+      },
+      onMove: function (ev) {
+        if (!sashDrag) return;
+        var r = sashDrag.gridRect;
+        var minRight = 280;
+        var maxRight = Math.max(minRight, Math.round(r.width - 321));
+        rightW = Math.round(Math.min(maxRight, Math.max(minRight, r.right - ev.clientX)));
+        var grid = dlg.querySelector("#cm-grid");
+        if (grid) grid.style.setProperty("--cm-right-w", rightW + "px");
+      },
+      onEnd: function () {
+        if (!sashDrag) return;
+        sashDrag = null;
+        try { localStorage.setItem(SASH_STORAGE_KEY, String(rightW)); } catch (_) {}
+        var ed = editorApi();
+        if (ed && ed.autoGrowAll) ed.autoGrowAll();
+      },
+      canReset: function (_ev, sash) { return !sash.classList.contains("is-static"); },
+      onReset: function () {
+        rightW = DEFAULT_RIGHT_W;
+        try { localStorage.setItem(SASH_STORAGE_KEY, String(rightW)); } catch (_) {}
+        applySashWidth(dlg);
+        var ed = editorApi();
+        if (ed && ed.autoGrowAll) ed.autoGrowAll();
+        showToast("Reset panel width to " + DEFAULT_RIGHT_W + "px");
       }
-    });
-
-    dlg.addEventListener("pointermove", function (ev) {
-      if (!sashDrag) return;
-      var r = sashDrag.gridRect;
-      var minRight = 280;
-      var maxRight = Math.max(minRight, Math.round(r.width - 321));
-      rightW = Math.round(Math.min(maxRight, Math.max(minRight, r.right - ev.clientX)));
-      var grid = dlg.querySelector("#cm-grid");
-      if (grid) grid.style.setProperty("--cm-right-w", rightW + "px");
-    });
-
-    function finishSashDrag() {
-      if (!sashDrag) return;
-      sashDrag = null;
-      var sash = dlg.querySelector("#cm-sash");
-      if (sash) sash.classList.remove("is-dragging");
-      try { localStorage.setItem(SASH_STORAGE_KEY, String(rightW)); } catch (_) {}
-      var ed = editorApi();
-      if (ed && ed.autoGrowAll) ed.autoGrowAll();
-    }
-    dlg.addEventListener("pointerup", finishSashDrag);
-    dlg.addEventListener("pointercancel", finishSashDrag);
-
-    dlg.addEventListener("dblclick", function (ev) {
-      var sash = ev.target && ev.target.closest && ev.target.closest("#cm-sash");
-      if (!sash || sash.classList.contains("is-static")) return;
-      rightW = DEFAULT_RIGHT_W;
-      try { localStorage.setItem(SASH_STORAGE_KEY, String(rightW)); } catch (_) {}
-      applySashWidth(dlg);
-      var ed = editorApi();
-      if (ed && ed.autoGrowAll) ed.autoGrowAll();
-      showToast("Reset panel width to " + DEFAULT_RIGHT_W + "px");
     });
 
     dlg.addEventListener("click", function (ev) {
-      var hitBackdrop = backdropDown && ev.target === dlg;
-      backdropDown = false;
-      if (hitBackdrop) {
-        attemptCloseModal(dlg);
-        return;
-      }
       var el = ev.target && ev.target.closest && ev.target.closest("button, a");
       if (!el || el.disabled) return;
 

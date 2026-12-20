@@ -534,7 +534,7 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     format!(
         r#"<div class="conv-panel" data-conv-panel="edit" hidden>
   <div id="conv-edit-banner" class="conv-warn-strip" hidden></div>
-  <form method="post" action="/t/{slug}/conventions/save" id="conv-edit-form" class="form-stack conv-form" data-save-form="1" data-inline-save="1">
+  <form method="post" action="/t/{slug}/conventions/save" id="conv-edit-form" class="form-stack conv-form" data-save-form="1" data-inline-save="1" data-dirty-scope="ledger">
     <input type="hidden" name="csrf" value="{csrf}" />
     <input type="hidden" name="scope" id="conv-edit-scope" value="shared" />
     <input type="hidden" name="key" id="conv-edit-key" value="" />
@@ -568,7 +568,7 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
   </form>
 </div>
 <div class="conv-panel" data-conv-panel="new" hidden>
-  <form method="post" action="/t/{slug}/conventions/save" id="conv-new-form" class="form-stack conv-form" data-save-form="1" data-inline-save="1">
+  <form method="post" action="/t/{slug}/conventions/save" id="conv-new-form" class="form-stack conv-form" data-save-form="1" data-inline-save="1" data-dirty-scope="ledger">
     <input type="hidden" name="csrf" value="{csrf}" />
     <div class="conv-form-title">New convention</div>
     <div class="conv-form-row2">

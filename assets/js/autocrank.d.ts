@@ -28,6 +28,14 @@ interface AutocrankJobStreamHandle {
   appender: AutocrankLogAppender | null;
 }
 
+interface AutocrankLruCache<K = string, V = unknown> {
+  has(key: K): boolean;
+  get(key: K): V | undefined;
+  set(key: K, val: V): void;
+  delete(key: K): boolean;
+  clear(): void;
+}
+
 interface AutocrankDomKit {
   esc(s: unknown): string;
   byId(id: string): HTMLElement | null;
@@ -43,16 +51,20 @@ interface AutocrankDomKit {
     opts?: { onBackdropClose?: (ev: MouseEvent) => void; onClose?: (ev: Event) => void }
   ): void;
   bindDragHandle(
-    handle: HTMLElement | null,
+    target: HTMLElement | Document | null,
     opts: {
+      selector?: string;
+      useWindow?: boolean;
       draggingClass?: string;
-      canStart?: (ev: PointerEvent) => boolean;
-      onStart?: (ev: PointerEvent) => void;
-      onMove?: (ev: PointerEvent) => void;
-      onEnd?: (ev: PointerEvent) => void;
-      onReset?: (ev: MouseEvent) => void;
+      canStart?: (ev: PointerEvent, handle: HTMLElement) => boolean;
+      onStart?: (ev: PointerEvent, handle: HTMLElement) => void;
+      onMove?: (ev: PointerEvent, handle: HTMLElement) => void;
+      onEnd?: (ev: PointerEvent, handle: HTMLElement) => void;
+      canReset?: (ev: MouseEvent, handle: HTMLElement) => boolean;
+      onReset?: (ev: MouseEvent, handle: HTMLElement) => void;
     }
   ): void;
+  createLruCache<K = string, V = unknown>(maxEntries?: number): AutocrankLruCache<K, V>;
   csrf(): string;
   csrfHeaders(token?: string | null, extra?: Record<string, string>): Record<string, string>;
   extractHttpError(status: number, parsed: unknown, rawText: string): string;
@@ -97,10 +109,9 @@ interface AutocrankGlobal {
   macros?: Record<string, string>;
   csrf?: string;
   dirty?: boolean;
-  dirtyScope?: {
-    set(key: string, isDirty: boolean): void;
-    clear(key: string): void;
-  };
+  dirtyScope?: (key: string, isDirty: boolean) => void;
+  clearAllDirtyScopes?: () => void;
+  pendingReload?: boolean;
   jobES?: EventSource | null;
   jobRedirectTimer?: number | null;
   dom: AutocrankDomKit;
@@ -111,8 +122,22 @@ interface AutocrankGlobal {
     opts?: { atTop?: boolean; eagerCount?: number; eagerMargin?: number; rootMargin?: string; onTypeset?: (el: Element) => void }
   ): void;
   copyText(btn: HTMLElement | null, text: string, copiedLabel?: string, ms?: number): Promise<void>;
+  parseJsonResponse?: <T = Record<string, unknown>>(r: Response) => Promise<AutocrankJsonResult<T>>;
+  fmtElapsed?: (ms: number) => string;
+  ensureLiveChip?: (sw: Element | null, stageCode?: string) => void;
   toast?: (msg: string, isError?: boolean) => void;
   reloadPreservingScroll?: () => void;
+  switchThread?: (sel: HTMLSelectElement) => void;
+  syncLibraryThread?: () => void;
+  busyStart?: () => void;
+  busyEnd?: () => void;
+  busyNav?: () => void;
+  openCardModal?: (cardRef: string, opts?: Record<string, unknown>) => void;
+  openRefereeReportModal?: (dlg: HTMLDialogElement | null, data: Record<string, unknown>, initialTarget?: string) => void;
+  openSettingsOverlay?: (opts?: Record<string, unknown>) => void;
+  boardSaveRestore?: () => void;
+  softRefreshLab?: () => boolean;
+  attachMdHighlight?: (el: HTMLTextAreaElement, opts?: Record<string, unknown>) => { destroy(): void; sync(): void; setMode(m: string): void; syncMetrics(): void } | null;
   initJobLiveStream?: (
     preEl?: HTMLElement | null,
     opts?: Record<string, unknown>
@@ -124,6 +149,9 @@ interface AutocrankGlobal {
   mdHighlight?: {
     attach(el: HTMLTextAreaElement, opts?: Record<string, unknown>): { destroy(): void; sync(): void };
   };
+  board?: Record<string, unknown>;
+  lib?: Record<string, unknown>;
+  _cm?: Record<string, unknown>;
   [key: string]: unknown;
 }
 

@@ -538,7 +538,7 @@
     if (prBtn) prBtn.addEventListener("click", function () {
       var f = document.getElementById("conv-promote-form");
       var k = document.getElementById("conv-promote-key");
-      if (f && k) { k.value = cur.key; window.Autocrank.dirty = false; f.submit(); }
+      if (f && k) { k.value = cur.key; window.Autocrank.clearAllDirtyScopes(); f.submit(); }
     });
     var revBtn = document.getElementById("conv-revert-btn");
     if (revBtn) revBtn.addEventListener("click", function () {
@@ -558,7 +558,7 @@
     var f = document.getElementById("conv-delete-form");
     var sc = document.getElementById("conv-del-scope");
     var k = document.getElementById("conv-del-key");
-    if (f && sc && k) { sc.value = scope; k.value = key; window.Autocrank.dirty = false; f.submit(); }
+    if (f && sc && k) { sc.value = scope; k.value = key; window.Autocrank.clearAllDirtyScopes(); f.submit(); }
   }
 
   function parseMacroInput(raw) {
@@ -581,16 +581,12 @@
     var extra = parseMacroInput(macEl && macEl.value), symHtml = '<span class="conv-live-sym">' + esc(sym).replace(/\r?\n/g, "<br>") + '</span> ';
     var fallback = function () { outEl.innerHTML = symHtml + esc(def); renderMath(outEl, extra); };
     if (readOnly || !def || typeof fetch !== "function" || !window.Autocrank.csrf) { fallback(); return; }
-    var seq = ++pvSeq, body = new URLSearchParams();
-    body.set("raw_text", def);
-    fetch("/t/" + encodeURIComponent(threadSlug) + "/api/preview-md", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "X-Autocrank-Csrf": window.Autocrank.csrf },
-      body: body.toString(), cache: "no-store"
-    }).then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
-      .then(function (html) {
+    var seq = ++pvSeq;
+    window.Autocrank.dom.postForm("/t/" + encodeURIComponent(threadSlug) + "/api/preview-md", { raw_text: def })
+      .then(function (res) {
         if (seq !== pvSeq) return;
-        outEl.innerHTML = symHtml + '<div class="conv-live-def">' + html + "</div>";
+        if (!res.ok) { fallback(); return; }
+        outEl.innerHTML = symHtml + '<div class="conv-live-def">' + res.text + "</div>";
         renderMath(outEl, extra);
       }).catch(function () { if (seq === pvSeq) fallback(); });
   }
@@ -783,7 +779,7 @@
     if (!window.Autocrank.dirty) return true;
     if (state.tab !== "edit" && state.tab !== "new") return true;
     if (!window.confirm(msg)) return false;
-    window.Autocrank.dirty = false;
+    window.Autocrank.dirtyScope("ledger", false);
     return true;
   }
 
@@ -796,7 +792,7 @@
     if ((tab === "edit" || tab === "new") && readOnly) return;
     if (tab === state.tab) return;
     if (!confirmDiscardConvEdits("You have unsaved convention edits. Discard them and switch tabs?")) return;
-    if (tab !== "edit" && tab !== "new") window.Autocrank.dirty = false;
+    if (tab !== "edit" && tab !== "new") window.Autocrank.dirtyScope("ledger", false);
     state.tab = tab;
     state.armedAction = null;
     if (tab !== "edit") state.editTarget = "effective";
@@ -907,7 +903,7 @@
   // Guard SSE auto-reload whenever editing any input/textarea in Edit or New forms
   ["conv-edit-form", "conv-new-form"].forEach(function (fid) {
     var f = document.getElementById(fid);
-    if (f) f.addEventListener("input", function () { window.Autocrank.dirty = true; });
+    if (f) f.addEventListener("input", function () { window.Autocrank.dirtyScope("ledger", true); });
   });
 
   var editCancel = document.getElementById("conv-edit-cancel");

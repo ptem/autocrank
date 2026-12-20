@@ -212,7 +212,7 @@
     var toolsHtml = mdEd
       ? mdEd.renderToolbarHtml({ tools: ["macro", "slash", "math", "question"] })
       : "";
-    return '<form method="post" action="' + esc(actionUrl) + '" data-save-form="1" data-js-submit="1" class="lib-inline-ed lib-hash-editor" data-he-mode="' + esc(mode) + '" data-he-exkey="' + esc(k) + '" data-stop="1">'
+    return '<form method="post" action="' + esc(actionUrl) + '" data-save-form="1" data-js-submit="1" data-dirty-scope="library" class="lib-inline-ed lib-hash-editor" data-he-mode="' + esc(mode) + '" data-he-exkey="' + esc(k) + '" data-stop="1">'
       + (drifted ? '<div class="lib-notice-bar err"><span><strong>File changed on disk:</strong> Reload to avoid clobbering.</span><button type="button" class="lib-txt-link err" data-reload-draft="' + esc(k) + '">Reload disk</button></div>' : "")
       + '<div class="lib-ed-row-2">'
       + '<div><div class="lib-ed-lbl"><span>Locator</span></div><input class="ctrl-xs" id="lib-he-loc" name="locator" data-draft-field="locator" data-draft-ex="' + esc(k) + '" value="' + esc(draft.locator) + '" /></div>'
@@ -276,7 +276,7 @@
         var noteTools = window.Autocrank.mdEditor
           ? window.Autocrank.mdEditor.renderToolbarHtml({ tools: ["link", "macro", "math", "question"] })
           : "";
-        noteHtml = '<form method="post" action="/library/' + esc(encodeURIComponent(src.id)) + "/e/" + esc(encodeURIComponent(ex.slug)) + '/edit" data-save-form="1" data-js-submit="1" class="lib-note-ed" data-note-form="' + esc(k) + '" data-stop="1">'
+        noteHtml = '<form method="post" action="/library/' + esc(encodeURIComponent(src.id)) + "/e/" + esc(encodeURIComponent(ex.slug)) + '/edit" data-save-form="1" data-js-submit="1" data-dirty-scope="library" class="lib-note-ed" data-note-form="' + esc(k) + '" data-stop="1">'
           + '<div class="lib-ed-lbl"><span>Note <span class="t-ok">&middot; safe to edit anytime</span></span>' + noteTools + "</div>"
           + '<textarea class="lib-ed-ta sm" id="lib-quick-note-ta" name="notes" placeholder="Notes, errata, or [? open questions]…">' + esc(ex.notes_text || "") + "</textarea>"
           + '<div class="lib-ed-foot"><span class="subtle">Cmd/Ctrl+Enter saves · Esc cancels</span>'
@@ -940,6 +940,7 @@
 
   function openDialogEl(dlg) {
     if (!dlg) return;
+    if (dom.bindDialog) dom.bindDialog(dlg, { onBackdropClose: function () { closeDialogEl(dlg); } });
     if (document.activeElement && document.activeElement !== document.body) triggerStack.push(document.activeElement);
     if (typeof dlg.showModal === "function") { if (!dlg.open) dlg.showModal(); }
     else dlg.setAttribute("open", "");
@@ -1729,7 +1730,7 @@
     };
     dom.postJson(form.getAttribute("action"), payload).then(function (res) {
       if (res.ok && res.body && res.body.ok) {
-        window.Autocrank.dirty = false;
+        window.Autocrank.dirtyScope("library", false);
         st.editingFullKey = null; st.activeDraft = null;
         if (alsoStage && L.canStageExcerpt(src, ex).ok) {
           st.stagedMap.set(k, { body_hash: res.body.body_hash, raw_sha256: res.body.raw_sha256, action: "verify" });
@@ -1760,7 +1761,7 @@
       verify: false
     }).then(function (res) {
       if (res.ok && res.body && res.body.ok) {
-        window.Autocrank.dirty = false;
+        window.Autocrank.dirtyScope("library", false);
         st.editingNoteKey = null;
         L.showToast("Saved note");
         L.fetchSnapshotState({ force: true });

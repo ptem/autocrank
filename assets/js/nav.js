@@ -122,7 +122,7 @@ window.Autocrank.switchThread = function (sel) {
       if (curOpt) sel.value = curOpt.value;
       return;
     }
-    window.Autocrank.dirty = false;
+    window.Autocrank.clearAllDirtyScopes();
   }
 
   if (!isStatic) {
@@ -376,7 +376,7 @@ document.addEventListener("DOMContentLoaded", function () {
         ev.preventDefault();
         return;
       }
-      window.Autocrank.dirty = false;
+      window.Autocrank.clearAllDirtyScopes();
     }
 
     if (
@@ -418,7 +418,7 @@ document.addEventListener("DOMContentLoaded", function () {
         try { history.pushState(null, "", lastHref); } catch (_) {}
         return;
       }
-      window.Autocrank.dirty = false;
+      window.Autocrank.clearAllDirtyScopes();
     }
     lastPathSearch = nextPathSearch;
     lastHref = location.href;

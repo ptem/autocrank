@@ -798,7 +798,7 @@
       var savedPh = parseInt(localStorage.getItem("autocrank_board_preview_h") || "", 10);
       if (!isNaN(savedPh) && savedPh >= 120 && savedPh <= 460) previewH = savedPh;
     } catch (e) {}
-    var previewCache = Object.create(null);
+    var previewCache = window.Autocrank.dom.createLruCache(32);
     var previewLoadedId = null;
 
     var footerTabsEl = document.getElementById("cb-footer-tabs");
@@ -901,10 +901,11 @@
       if (!previewDrawer || !id || !DATA.nodes[id]) return;
       var url = previewUrlForNode(id, DATA.nodes[id]);
       if (!url) return;
-      if (previewLoadedId === id && previewCache[id] && !previewDrawer.querySelector(".pm-inline-drawer")) return;
-      if (previewCache[id]) {
+      if (previewLoadedId === id && previewCache.has(id) && !previewDrawer.querySelector(".pm-inline-drawer")) return;
+      var cachedPreview = previewCache.get(id);
+      if (cachedPreview) {
         previewLoadedId = id;
-        previewDrawer.innerHTML = previewCache[id];
+        previewDrawer.innerHTML = cachedPreview;
         if (typeof renderAutocrankMath === "function") renderAutocrankMath(previewDrawer);
         return;
       }
@@ -913,7 +914,7 @@
       fetch(url, { cache: "no-store" })
         .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
         .then(function (html) {
-          previewCache[id] = html;
+          previewCache.set(id, html);
           if (previewLoadedId !== id || !previewOpen) return;
           previewDrawer.innerHTML = html;
           if (typeof renderAutocrankMath === "function") renderAutocrankMath(previewDrawer);

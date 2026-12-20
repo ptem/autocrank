@@ -225,34 +225,73 @@
     }
   }
 
-  function bindDragHandle(handle, opts) {
-    if (!handle || !opts) return;
-    var active = false;
+  function createLruCache(maxEntries) {
+    var cap = typeof maxEntries === "number" && maxEntries > 0 ? maxEntries : 32;
+    var map = new Map();
+    return {
+      has: function (key) { return map.has(key); },
+      get: function (key) {
+        if (!map.has(key)) return undefined;
+        var val = map.get(key);
+        map.delete(key);
+        map.set(key, val);
+        return val;
+      },
+      set: function (key, val) {
+        if (map.has(key)) map.delete(key);
+        else if (map.size >= cap) {
+          var oldest = map.keys().next().value;
+          if (oldest !== undefined) map.delete(oldest);
+        }
+        map.set(key, val);
+      },
+      delete: function (key) { return map.delete(key); },
+      clear: function () { map.clear(); }
+    };
+  }
+
+  function bindDragHandle(target, opts) {
+    if (!target || !opts) return;
+    var activeHandle = null;
     var dragClass = opts.draggingClass || "is-dragging";
-    handle.addEventListener("pointerdown", function (ev) {
-      if (typeof opts.canStart === "function" && !opts.canStart(ev)) return;
-      active = true;
+    var sel = opts.selector || null;
+    var moveTarget = sel || opts.useWindow ? window : target;
+
+    function resolveHandle(ev) {
+      if (!sel) return target;
+      return ev.target && ev.target.closest ? ev.target.closest(sel) : null;
+    }
+
+    target.addEventListener("pointerdown", function (ev) {
+      var handle = resolveHandle(ev);
+      if (!handle) return;
+      if (typeof opts.canStart === "function" && !opts.canStart(ev, handle)) return;
+      activeHandle = handle;
       handle.classList.add(dragClass);
       try { if (handle.setPointerCapture) handle.setPointerCapture(ev.pointerId); } catch (_) {}
       ev.preventDefault();
-      if (typeof opts.onStart === "function") opts.onStart(ev);
+      if (typeof opts.onStart === "function") opts.onStart(ev, handle);
     });
-    handle.addEventListener("pointermove", function (ev) {
-      if (!active) return;
-      if (typeof opts.onMove === "function") opts.onMove(ev);
+    moveTarget.addEventListener("pointermove", function (ev) {
+      if (!activeHandle) return;
+      if (typeof opts.onMove === "function") opts.onMove(ev, activeHandle);
     });
     function finish(ev) {
-      if (!active) return;
-      active = false;
+      if (!activeHandle) return;
+      var handle = activeHandle;
+      activeHandle = null;
       handle.classList.remove(dragClass);
       try { if (handle.releasePointerCapture && ev && ev.pointerId != null) handle.releasePointerCapture(ev.pointerId); } catch (_) {}
-      if (typeof opts.onEnd === "function") opts.onEnd(ev);
+      if (typeof opts.onEnd === "function") opts.onEnd(ev, handle);
     }
-    handle.addEventListener("pointerup", finish);
-    handle.addEventListener("pointercancel", finish);
+    moveTarget.addEventListener("pointerup", finish);
+    moveTarget.addEventListener("pointercancel", finish);
     if (typeof opts.onReset === "function") {
-      handle.addEventListener("dblclick", function (ev) {
-        opts.onReset(ev);
+      target.addEventListener("dblclick", function (ev) {
+        var handle = resolveHandle(ev);
+        if (!handle) return;
+        if (typeof opts.canReset === "function" && !opts.canReset(ev, handle)) return;
+        opts.onReset(ev, handle);
       });
     }
   }
@@ -313,6 +352,7 @@
     copyText: copyText,
     bindDialog: bindDialog,
     bindDragHandle: bindDragHandle,
+    createLruCache: createLruCache,
     csrf: csrf,
     csrfHeaders: csrfHeaders,
     extractHttpError: extractHttpError,

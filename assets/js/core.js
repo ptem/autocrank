@@ -44,7 +44,7 @@ function renderAutocrankMath(root, extraMacros) {
     return;
   }
   var scopeMacros = isScope ? readScopeMacros(target) : null;
-  var macros = scopeMacros ? Object.assign({}, scopeMacros, extraMacros || {}) : (extraMacros ? Object.assign({}, window.Autocrank.macros || {}, extraMacros) : (window.Autocrank.macros || {}));
+  var macros = Object.assign({}, scopeMacros || window.Autocrank.macros || {}, extraMacros || {});
   var skippedDetails = [];
   if (target.querySelectorAll) {
     target.querySelectorAll("details:not([open])").forEach(function (d) {
@@ -58,7 +58,7 @@ function renderAutocrankMath(root, extraMacros) {
     window.renderMathInElement(target, {
       delimiters: txt.indexOf("\\begin{") === -1 ? KATEX_DELIMS_FAST : KATEX_DELIMS_FULL,
       ignoredClasses: ["diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? ["ac-math-skip", "katex"] : ["ac-math-skip", "katex", "katex-macro-scope"]),
-      macros: macros, throwOnError: false, errorColor: "var(--error)"
+      macros: macros, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false, errorColor: "var(--error)"
     });
   } catch (_) {}
   for (var i = 0; i < skippedDetails.length; i++) skippedDetails[i].classList.remove("ac-math-skip");
@@ -127,21 +127,27 @@ function initDragSashes() {
     } catch (_) {
       setRailWidth(sp.side, sp.defW, false);
     }
-    sash.addEventListener("pointerdown", function (ev) {
-      if (ev.button !== 0) return;
-      ev.preventDefault();
-      try { if (sash.setPointerCapture) sash.setPointerCapture(ev.pointerId); } catch (_) {}
-      sash.classList.add("is-active");
-      shell.classList.add("is-dragging");
-      var attr = sp.side === "right" ? "data-hide-right" : "data-hide-left";
-      var wasCollapsed = shell.hasAttribute(attr);
-      var startX = ev.clientX;
-      var startW = wasCollapsed ? 0 : rail.getBoundingClientRect().width;
-      var moved = false;
-      function onMove(e) {
-        var dx = (e.clientX - startX) * sp.dir;
-        if (Math.abs(dx) > 3) moved = true;
-        var rawW = startW + dx;
+    var dragState = null;
+    window.Autocrank.dom.bindDragHandle(sash, {
+      draggingClass: "is-active",
+      useWindow: true,
+      canStart: function (ev) { return ev.button === 0; },
+      onStart: function (ev) {
+        shell.classList.add("is-dragging");
+        var attr = sp.side === "right" ? "data-hide-right" : "data-hide-left";
+        var wasCollapsed = shell.hasAttribute(attr);
+        dragState = {
+          wasCollapsed: wasCollapsed,
+          startX: ev.clientX,
+          startW: wasCollapsed ? 0 : rail.getBoundingClientRect().width,
+          moved: false
+        };
+      },
+      onMove: function (e) {
+        if (!dragState) return;
+        var dx = (e.clientX - dragState.startX) * sp.dir;
+        if (Math.abs(dx) > 3) dragState.moved = true;
+        var rawW = dragState.startW + dx;
         if (rawW < 120) {
           applyRailState(sp.side, true, true);
           if (tip) tip.textContent = "collapsed";
@@ -152,27 +158,21 @@ function initDragSashes() {
           setRailWidth(sp.side, clamped, true);
           if (tip) tip.textContent = clamped + "px";
         }
-      }
-      function onUp(e) {
-        try { if (sash.releasePointerCapture && e && e.pointerId != null) sash.releasePointerCapture(e.pointerId); } catch (_) {}
-        sash.classList.remove("is-active");
+      },
+      onEnd: function () {
         shell.classList.remove("is-dragging");
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        if (!moved && wasCollapsed) {
+        var st = dragState;
+        dragState = null;
+        if (st && !st.moved && st.wasCollapsed) {
           applyRailState(sp.side, false, true);
           setRailWidth(sp.side, lastW, true);
         }
+      },
+      onReset: function () {
+        lastW = sp.defW;
+        applyRailState(sp.side, false, true);
+        setRailWidth(sp.side, sp.defW, true);
       }
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    });
-    sash.addEventListener("dblclick", function () {
-      lastW = sp.defW;
-      applyRailState(sp.side, false, true);
-      setRailWidth(sp.side, sp.defW, true);
     });
   });
 }
@@ -371,8 +371,7 @@ function reloadPreservingScroll() {
 window.Autocrank.reloadPreservingScroll = reloadPreservingScroll;
 
 window.Autocrank.toast = function (msg, isErr) {
-  var existing = document.querySelector("#cm-toast, #lib-toast, #ms-toast, #ac-global-toast");
-  var host = existing;
+  var host = document.querySelector("#cm-toast, #lib-toast, #ac-global-toast");
   if (!host) {
     host = document.createElement("div");
     host.id = "ac-global-toast";
@@ -383,11 +382,12 @@ window.Autocrank.toast = function (msg, isErr) {
   }
   host.textContent = String(msg || "");
   host.classList.toggle("is-err", !!isErr);
-  host.classList.add("is-show");
+  host.classList.add("show");
   host.hidden = false;
   clearTimeout(host._acToastTimer);
   host._acToastTimer = setTimeout(function () {
-    host.classList.remove("is-show");
+    host.classList.remove("show");
+    if (host.id === "lib-toast") host.hidden = true;
   }, isErr ? 4500 : 2600);
 };
 
@@ -405,12 +405,17 @@ Object.defineProperty(window.Autocrank, "dirty", {
   },
   set: function (v) {
     _acLegacyDirty = !!v;
+    if (!v) _acDirtyScopes = Object.create(null);
   }
 });
 window.Autocrank.dirtyScope = function (id, isDirty) {
   if (!id) return;
   if (isDirty) _acDirtyScopes[id] = true;
   else delete _acDirtyScopes[id];
+};
+window.Autocrank.clearAllDirtyScopes = function () {
+  _acLegacyDirty = false;
+  _acDirtyScopes = Object.create(null);
 };
 window.addEventListener("beforeunload", function (e) {
   if (window.Autocrank.dirty) {
@@ -490,7 +495,7 @@ function submitInlineSaveForm(form, submitter) {
       form.dataset.inlineSaving = "0";
       if (typeof window.Autocrank.busyEnd === "function") window.Autocrank.busyEnd();
       if (res.ok && res.body && res.body.ok && res.body.redirect) {
-        window.Autocrank.dirty = false;
+        window.Autocrank.clearAllDirtyScopes();
         if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
         var nextUrl = new URL(res.body.redirect, location.href);
         if (nextUrl.origin === location.origin && nextUrl.pathname === location.pathname && nextUrl.search === location.search) {
@@ -523,7 +528,7 @@ document.addEventListener("input", function (e) {
     if (e.target.closest("[data-no-dirty]")) return;
     var f = e.target.closest("form[method='post']");
     if (f && !f.hasAttribute("data-no-dirty")) {
-      window.Autocrank.dirty = true;
+      window.Autocrank.dirtyScope(f.getAttribute("data-dirty-scope") || "core-form", true);
     }
   }
 });
@@ -546,7 +551,7 @@ document.addEventListener("submit", function (e) {
     return;
   }
   if (form.getAttribute("data-save-form") === "1") {
-    window.Autocrank.dirty = false;
+    window.Autocrank.clearAllDirtyScopes();
     return;
   }
   if (
@@ -559,7 +564,7 @@ document.addEventListener("submit", function (e) {
       return;
     }
   }
-  window.Autocrank.dirty = false;
+  window.Autocrank.clearAllDirtyScopes();
 });
 
 document.addEventListener("keydown", function (e) {
@@ -582,7 +587,7 @@ document.addEventListener("keydown", function (e) {
       e.preventDefault();
       if (typeof form.requestSubmit === "function") form.requestSubmit();
       else {
-        window.Autocrank.dirty = false;
+        window.Autocrank.clearAllDirtyScopes();
         if (typeof window.Autocrank.busyNav === "function") window.Autocrank.busyNav();
         form.submit();
       }

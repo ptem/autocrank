@@ -867,7 +867,7 @@
         if (res.ok && res.body) {
           if (res.body.source_sha256) ctx.setSourceSha(res.body.source_sha256);
           if (res.body.history) ctx.syncHistory(res.body.history);
-          window.Autocrank.dirty = !!shell.querySelector('.is-editing:not([data-ms-prose-id="' + CSS.escape(proseId) + '"])');
+          window.Autocrank.dirtyScope("manuscript", !!shell.querySelector('.is-editing:not([data-ms-prose-id="' + CSS.escape(proseId) + '"])'));
           ctx.ackVersion();
           if (stEl) stEl.textContent = "saved";
           var ren = blk.querySelector(".ms-prose-rendered");
@@ -884,7 +884,7 @@
             var wrap = blk.querySelector(".ms-prose-edit-wrap");
             if (row) row.hidden = false;
             if (wrap) wrap.hidden = true;
-            window.Autocrank.dirty = !!shell.querySelector(".is-editing");
+            window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
             ctx.redrawBrackets();
           }
         } else {
@@ -911,7 +911,7 @@
       var wrap = blk.querySelector(".ms-prose-edit-wrap");
       if (row) row.hidden = false;
       if (wrap) wrap.hidden = true;
-      window.Autocrank.dirty = !!shell.querySelector(".is-editing");
+      window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));
       var editBtn = blk.querySelector('button[data-ms-open-prose]');
       if (editBtn) editBtn.focus();
       ctx.redrawBrackets();
@@ -923,7 +923,7 @@
         ta._msBound = true;
         var pid = ta.getAttribute("data-ms-prose-ta");
         ta.addEventListener("input", function () {
-          window.Autocrank.dirty = true;
+          window.Autocrank.dirtyScope("manuscript", true);
           ta.style.height = "auto";
           ta.style.height = Math.max(66, ta.scrollHeight + 4) + "px";
           if (ta.__acHlCtrl && typeof ta.__acHlCtrl.syncMetrics === "function") {
@@ -1455,7 +1455,7 @@
     window.Autocrank.pendingReload = false;
     var liveRawTa = document.getElementById("ms-raw-source-ta");
     if (!liveRawTa || !liveRawTa.classList.contains("is-editing")) ui.rawEditing = false;
-    window.Autocrank.dirty = !!(ui.rawEditing || shell.querySelector(".is-editing"));
+    window.Autocrank.dirtyScope("manuscript", !!(ui.rawEditing || shell.querySelector(".is-editing")));
     if (focusSecId) openSection(focusSecId);
     ensureInitialSelection();
     applyUiState();

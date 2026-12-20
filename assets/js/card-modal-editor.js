@@ -22,20 +22,12 @@
 
   function syncGlobalDirty(st) {
     var isDirty = !!(editMode && draft && st && analyzeChanges(st).dirty);
-    if (typeof window.Autocrank.dirtyScope === "function") {
-      window.Autocrank.dirtyScope("card-modal", isDirty);
-      editorSetDirty = isDirty;
-    } else if (isDirty) {
-      window.Autocrank.dirty = true;
-      editorSetDirty = true;
-    } else if (editorSetDirty) {
-      window.Autocrank.dirty = false;
-      editorSetDirty = false;
-    }
+    window.Autocrank.dirtyScope("card-modal", isDirty);
+    editorSetDirty = isDirty;
   }
 
   function cm() { return window.Autocrank._cm || {}; }
-  function esc(s) { return cm().escHtml ? cm().escHtml(s) : String(s || ""); }
+  function esc(s) { return window.Autocrank.dom.esc(s); }
   function canon(s) { return String(s || "").replace(/\r\n/g, "\n").trim().replace(/\s+/g, " "); }
 
   function countUnquotedBrackets(line) {
@@ -504,7 +496,7 @@
       }
       body = { raw_text: md, deps: JSON.stringify(draft.deps || []) };
     }
-    cm().domApi().postForm(url, body, { headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" } })
+    cm().domApi().postForm(url, body)
       .then(function (res) {
         if (seq !== previewSeq || !draft || !pv.isConnected) return;
         if (res.ok && res.text) {

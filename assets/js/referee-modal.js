@@ -20,6 +20,10 @@
             { left: "$$", right: "$$", display: true },
             { left: "$", right: "$", display: false }
           ],
+          macros: Object.assign({}, window.Autocrank.macros || {}),
+          trust: false,
+          maxSize: 20,
+          maxExpand: 500,
           throwOnError: false
         });
       } catch (_) {}
@@ -170,12 +174,7 @@
     if (closeBtn) {
       closeBtn.onclick = function () { if (dlg.open) dlg.close(); };
     }
-    if (!dlg.__autocrankBackdropBound) {
-      dlg.__autocrankBackdropBound = true;
-      dlg.addEventListener("click", function (ev) {
-        if (ev.target === dlg && dlg.open) dlg.close();
-      });
-    }
+    window.Autocrank.dom.bindDialog(dlg);
     renderTab(activeTarget);
     if (!dlg.open && typeof dlg.showModal === "function") dlg.showModal();
   }

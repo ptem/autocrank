@@ -224,6 +224,7 @@
         });
     });
 
+    window.Autocrank.dom.bindDialog(dlg);
     if (typeof dlg.showModal === "function") dlg.showModal();
   }
 
