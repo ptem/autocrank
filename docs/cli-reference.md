@@ -126,7 +126,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 
 | Command | What it does |
 | --- | --- |
-| `autocrank serve [--host 127.0.0.1] [--port 8765] [--read-only] [--allow-host <host>] [--replace] [--background \| -d]` | Run the local offline HTMX + KaTeX web workbench in the foreground (`Ctrl+C` to stop) or detached in the background (`--background` / `-d`, printing URL, PID, and log path). Pass `--replace` to stop a tracked server on that port before starting; repeat `--allow-host` for reverse-proxy domains. |
+| `autocrank serve [--host 127.0.0.1] [--port 8765] [--read-only] [--allow-host <host>] [--replace] [--background \| -d]` | Run the local offline KaTeX web workbench in the foreground (`Ctrl+C` to stop) or detached in the background (`--background` / `-d`, printing URL, PID, and log path). Pass `--replace` to stop a tracked server on that port before starting; repeat `--allow-host` for reverse-proxy domains. |
 | `autocrank serve status [--json]` | List running `autocrank serve` instances (URL, PID, workspace, start time, log path) and prune stale entries. Works from any directory. |
 | `autocrank serve stop [--port <port> \| --all]` | Verify process identity and gracefully stop a tracked `autocrank serve` instance (or all instances with `--all`). |
 | `autocrank serve restart [--port <port>]` | Stop a running `autocrank serve` instance and relaunch it in the background with its saved flags and workspace. |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducibly regenerate all 18 `docs/images/*.png` screenshots from the showcase fixtures.
+"""Reproducibly regenerate all 19 `docs/images/*.png` screenshots from the showcase fixtures.
 
 Run inside `nix develop .#qa`:
     python3 ./scripts/capture-docs-screenshots.py [--only stats-share,cards-workbench-anatomy]
@@ -116,7 +116,7 @@ def main() -> int:
     try:
         chrome_proc, cdp = launch_chromium(chromium_bin, tmp_dir / "chrome-profile", timeout=20.0)
 
-        # 1. Core showcase screenshots (14 images)
+        # 1. Core showcase screenshots (16 images)
         # Note: Loaded card/dead-end/excerpt previews carry `.cb-preview-math-col.prose`;
         # collapsed paper-stack previews use `.cb-stack-prev-list` without `.prose`.
         showcase_shots: list[dict[str, Any]] = [
@@ -200,6 +200,16 @@ def main() -> int:
             {
                 "name": "conventions-ledger",
                 "path": "/t/spectral-gap/ledger",
+            },
+            {
+                "name": "research-lab",
+                "path": "/t/spectral-gap/notes?file=explore-twisted-cayley.md",
+                "after_js": (
+                    "document.querySelector('[data-mode-btn=\"preview\"]')?.click();"
+                    "document.querySelector('[data-open-bench=\"script\"]')?.click();"
+                ),
+                "ready_js": "document.querySelector('#split-ws[data-view-mode=\"preview\"]') !== null && document.querySelectorAll('#note-preview-body .katex').length >= 1 && document.querySelector('#lab-staged-banner:not([hidden])') !== null && document.querySelector('#lab-side-bench [data-bench-tab=\"script\"][aria-selected=\"true\"]') !== null && !document.querySelector('.lab-shell')?.hasAttribute('data-hide-right')",
+                "extra_wait_s": 0.4,
             },
             {
                 "name": "dead-ends-board",

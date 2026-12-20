@@ -111,7 +111,7 @@ threads/<thread>/
   cards/                             # atomic cards (kind = claim | definition | example | dead_end)
   checks/                            # Python / Sage / Lean 4 scripts bound to cards
   formal/                            # optional Lean 4 files (hybrid and formal modes)
-  notes/scratch.md                   # free-form scratchpad outside the Merkle hash
+  notes/                             # Research Lab: scratch.md, explore-*.md trails, figures/, scripts/
 .evidence/                           # CLI-owned JSON receipts & statement locks (never edit by hand)
 ```
 

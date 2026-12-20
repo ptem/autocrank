@@ -207,16 +207,16 @@ To share a portable verification summary with collaborators or enforce clean gre
 
 ## 4. Static offline HTML bundle (zero server)
 
-Export the entire workspace (all threads, cards including `DEAD` cards, interactive single-thread, workspace-wide, and Project Map Crank Boards with `Dead ends (D)` overlays, resolved `[[slug]]` wiki-links, two-pane Conventions Index of Notation, scratch notes, library excerpts, workspace manuscripts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
+Export the entire workspace (all threads, cards including `DEAD` cards, interactive single-thread, workspace-wide, and Project Map Crank Boards with `Dead ends (D)` overlays, resolved `[[slug]]` wiki-links, two-pane Conventions Index of Notation, library excerpts, workspace manuscripts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
 
 ```bash
 autocrank export --out ./site
 ```
 
-Pass `--include-pdfs` if you also want local PDF blobs from `library/blobs/` embedded in the bundle:
+Pass `--include-pdfs` to embed local library PDF blobs from `library/blobs/`, and pass `--include-notes` to include raw Markdown Research Lab trails and `notes/figures/*` (with CSP-sandboxed interactive HTML figures; compiled `.tex`/`.typ` thread PDFs always export):
 
 ```bash
-autocrank export --out ./site --include-pdfs
+autocrank export --out ./site --include-pdfs --include-notes
 ```
 
 For book-scale projects better published as a Stacks Project or Kerodon site, export a one-way Gerby chapter tree and append-only 4-character `tags/tags` ledger via `autocrank export --gerby ./gerby-out [--manuscript <slug>] [--verified-only]`.
