@@ -6,7 +6,7 @@ use super::{
     MAX_BIBTEX_FETCH_BYTES, MAX_TRANSCRIPT_BYTES, has_pdf_magic, is_kerodon_source, is_kerodon_url,
     is_mathlib_docs_url, is_mathlib_source, is_stacks_source, is_stacks_url, load_library,
     load_library_index_strict, mutate_library_index, next_unique_pdf_source_slug,
-    non_pdf_guidance_error, safe_join_strict_child,
+    non_pdf_guidance_error, parse_grouped_ref_target, safe_join_strict_child,
 };
 use crate::fsutil::{
     atomic_write_bytes, canonicalize_text, is_valid_slug, sha256_bytes, slugify, unique_slug_in,
@@ -18,6 +18,111 @@ use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs};
 use tokio::process::Command;
+
+/// Shared source-target classification for both CLI (`allow_local_paths = true`) and Web
+/// (`allow_local_paths = false`, never stating server-local filesystem paths).
+#[derive(Debug, Clone)]
+pub enum SourceTarget {
+    Empty,
+    LocalPath(PathBuf),
+    InlineBibtex(String),
+    Arxiv {
+        id: String,
+        base_id: String,
+        doi: Option<String>,
+    },
+    GroupedRef {
+        spec: GroupedRefTarget,
+        label: &'static str,
+        locator: String,
+    },
+    Doi(String),
+    UrlPdf(String),
+    Unknown,
+}
+
+pub fn classify_source_target(raw: &str, allow_local_paths: bool) -> SourceTarget {
+    if allow_local_paths {
+        let local_path = PathBuf::from(raw);
+        if local_path.exists() {
+            return SourceTarget::LocalPath(local_path);
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SourceTarget::Empty;
+    }
+    if !allow_local_paths && crate::bibtex::looks_like_bibtex(trimmed) {
+        return SourceTarget::InlineBibtex(trimmed.to_string());
+    }
+    if let Some(id) = normalize_arxiv_id(trimmed) {
+        let base_id = normalize_arxiv_base_id(&id).unwrap_or_else(|| id.clone());
+        let doi = normalize_doi(trimmed);
+        return SourceTarget::Arxiv { id, base_id, doi };
+    }
+    if let Some((spec, label, locator)) = parse_grouped_ref_target(trimmed) {
+        return SourceTarget::GroupedRef {
+            spec,
+            label,
+            locator,
+        };
+    }
+    if let Some(doi) = normalize_doi(trimmed) {
+        return SourceTarget::Doi(doi);
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return SourceTarget::UrlPdf(trimmed.to_string());
+    }
+    SourceTarget::Unknown
+}
+
+pub(super) async fn download_arxiv_pdf_if_available(
+    client: &reqwest::Client,
+    arxiv_id: &str,
+    pdf_path: &Path,
+) -> Result<Option<String>> {
+    let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
+    if let Ok(resp) = client.get(&pdf_url).send().await
+        && resp.status().is_success()
+    {
+        let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "arXiv PDF").await?;
+        if bytes.starts_with(b"%PDF") {
+            let sha = sha256_bytes(&bytes);
+            atomic_write_bytes(pdf_path, &bytes)?;
+            return Ok(Some(sha));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) async fn download_arxiv_eprint_if_available(
+    client: &reqwest::Client,
+    arxiv_id: &str,
+    tex_dir: &Path,
+) -> Result<bool> {
+    let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
+    if let Ok(resp) = client.get(&eprint_url).send().await
+        && resp.status().is_success()
+    {
+        let bytes = read_bounded_bytes(resp, MAX_EPRINT_FETCH_BYTES, "arXiv e-print").await?;
+        return unpack_arxiv_eprint_safe(&bytes, tex_dir).await;
+    }
+    Ok(false)
+}
+
+pub(super) async fn sync_pdf_text_cache(
+    lib_dir: &Path,
+    slug: &str,
+    pdf_path: &Path,
+    is_scanned: bool,
+) -> Option<String> {
+    if is_scanned {
+        remove_local_text_cache(lib_dir, slug);
+        None
+    } else {
+        try_extract_pdf_pages(lib_dir, slug, pdf_path).await
+    }
+}
 
 const MAX_ARXIV_XML_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const MAX_PDF_FETCH_BYTES: u64 = 150 * 1024 * 1024;
@@ -677,19 +782,8 @@ pub async fn add_arxiv_source(
         "library/blobs",
         &format!("{slug}.pdf"),
     )?;
-    let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
-    let mut sha256 = None;
-    let mut has_pdf = false;
-    if let Ok(resp) = client.get(&pdf_url).send().await
-        && resp.status().is_success()
-    {
-        let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "arXiv PDF").await?;
-        if bytes.starts_with(b"%PDF") {
-            sha256 = Some(sha256_bytes(&bytes));
-            atomic_write_bytes(&pdf_path, &bytes)?;
-            has_pdf = true;
-        }
-    }
+    let sha256 = download_arxiv_pdf_if_available(&client, arxiv_id, &pdf_path).await?;
+    let has_pdf = sha256.is_some();
 
     // 3. Raw TeX e-print download & safe unpack
     let tex_rel = format!("blobs/{slug}-src");
@@ -698,24 +792,18 @@ pub async fn add_arxiv_source(
         "library/blobs",
         &format!("{slug}-src"),
     )?;
-    let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
-    let mut has_tex = false;
-    if let Ok(resp) = client.get(&eprint_url).send().await
-        && resp.status().is_success()
-    {
-        let bytes = read_bounded_bytes(resp, MAX_EPRINT_FETCH_BYTES, "arXiv e-print").await?;
-        has_tex = unpack_arxiv_eprint_safe(&bytes, &tex_dir).await?;
-    }
+    let has_tex = download_arxiv_eprint_if_available(&client, arxiv_id, &tex_dir).await?;
 
     if !metadata_ok && !has_pdf && !has_tex {
         bail!("failed to reach arXiv for `{arxiv_id}` (offline or rate-limited)");
     }
 
     // Extract page text cache if born-digital PDF and no TeX
-    let mut text_cache = None;
-    if has_pdf && !has_tex {
-        text_cache = try_extract_pdf_pages(&lib_dir, &slug, &pdf_path).await;
-    }
+    let text_cache = if has_pdf && !has_tex {
+        sync_pdf_text_cache(&lib_dir, &slug, &pdf_path, false).await
+    } else {
+        None
+    };
 
     let provenance = if has_tex {
         SourceProvenance::OpenedTex

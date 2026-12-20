@@ -291,23 +291,19 @@ pub fn edit_excerpt(
     }
 
     let mut new_body = if let Some(b_raw) = opts.body {
-        let b = b_raw.trim();
-        if b.is_empty() {
-            bail!("excerpt body cannot be empty");
-        }
-        if let Some(ctrl) = b
-            .bytes()
-            .find(|&c| c < 0x20 && !matches!(c, b'\n' | b'\r' | b'\t'))
-        {
-            bail!(
-                "excerpt body contains ASCII control byte 0x{ctrl:02x}; pass `--stdin <<'EOF'` instead"
-            );
-        }
-        if old_notes.trim().is_empty() {
-            format!("\n{b}\n")
-        } else {
-            format!("\n{b}\n\n## Notes\n\n{}\n", old_notes.trim())
-        }
+        super::edit::build_and_verify_body(b_raw, &old_notes).map_err(|e| match e {
+            super::SaveExcerptError::BadInput(msg) => {
+                if msg.contains("control byte") {
+                    anyhow::anyhow!("{msg}; pass `--stdin <<'EOF'` instead")
+                } else {
+                    anyhow::anyhow!("{msg}")
+                }
+            }
+            super::SaveExcerptError::Conflict(msg) | super::SaveExcerptError::NotFound(msg) => {
+                anyhow::anyhow!("{msg}")
+            }
+            super::SaveExcerptError::Internal(err) => err,
+        })?
     } else {
         old_body
     };

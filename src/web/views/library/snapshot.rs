@@ -1,13 +1,11 @@
-use super::meta::{
-    assign_canonical_ref_codes, extract_latest_suspect_reason, has_doubt_marker, is_stub_excerpt,
-    parse_rosetta_for_source, parse_source_meta, strip_suspect_bullet_from_notes,
-};
 use crate::library::{
-    EffectiveExcerptStatus, IndexedTexEnvs, MAX_TRANSCRIPT_BYTES, TexDiffLine,
-    cached_pdf_page_count, clean_tex_env_inner, compute_tex_diff_lines, excerpt_body_hash,
-    excerpt_canonical_url, is_formatting_only_tex_diff, list_source_tex_envs_for_source,
-    parse_scan_flag, parse_source_ref, parse_transcript_page_coverage, pdftoppm_available,
-    resolve_excerpt_context_ref, resolve_local_pdf_blob,
+    EffectiveExcerptStatus, IndexedTexEnvs, MAX_TRANSCRIPT_BYTES, ParsedSourceMeta, TexDiffLine,
+    cached_pdf_page_count, clean_tex_env_inner, compute_canonical_ref_codes,
+    compute_tex_diff_lines, excerpt_body_hash, excerpt_canonical_url,
+    extract_latest_suspect_reason, has_doubt_marker, is_formatting_only_tex_diff, is_stub_excerpt,
+    list_source_tex_envs_for_source, parse_rosetta_for_source, parse_scan_flag, parse_source_meta,
+    parse_source_ref, parse_transcript_page_coverage, pdftoppm_available,
+    resolve_excerpt_context_ref, resolve_local_pdf_blob, strip_suspect_bullet_from_notes,
 };
 use crate::manuscript::WorkspaceManuscriptCitations;
 use crate::markdown::{render_markdown_in_workspace, rewrite_html_links};
@@ -725,7 +723,15 @@ fn build_library_snapshot_inner(
         sources.push(item);
         surnames_per_source.push(surnames);
     }
-    assign_canonical_ref_codes(&mut sources, &surnames_per_source);
+    let ref_inputs: Vec<(&str, &str, &[String])> = sources
+        .iter()
+        .zip(surnames_per_source.iter())
+        .map(|(src, surnames)| (src.id.as_str(), src.year.as_str(), surnames.as_slice()))
+        .collect();
+    let ref_codes = compute_canonical_ref_codes(&ref_inputs);
+    for (src, code) in sources.iter_mut().zip(ref_codes) {
+        src.ref_code = code;
+    }
     for cv in &conventions {
         let (km_k, km_v) = cv
             .katex_macro
@@ -932,7 +938,7 @@ fn build_source_notation_maps(
     ws: &Workspace,
     active_thread: &ThreadData,
     sid: &str,
-    meta: &super::meta::ParsedSourceMeta,
+    meta: &ParsedSourceMeta,
     cited_convs: &BTreeSet<String>,
     rw: &dyn Fn(String) -> String,
 ) -> Vec<SourceNotationMapItem> {

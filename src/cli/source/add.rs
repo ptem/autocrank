@@ -1,10 +1,10 @@
 use super::{apply_source_metadata_overrides, print_source_scan_warnings};
-use crate::identifiers::{normalize_arxiv_base_id, normalize_arxiv_id, normalize_doi};
+use crate::identifiers::{normalize_arxiv_base_id, normalize_doi};
 use crate::library::{
-    ManualSourceOpts, PdfAddOptions, add_arxiv_source, add_doi_source,
+    ManualSourceOpts, PdfAddOptions, SourceTarget, add_arxiv_source, add_doi_source,
     add_grouped_reference_excerpt, add_local_pdf_with_options, add_reference_source,
-    add_url_pdf_with_options, attach_transcript, collect_pdf_files, import_bibtex_str,
-    load_library, mutate_library_index, parse_grouped_ref_target,
+    add_url_pdf_with_options, attach_transcript, classify_source_target, collect_pdf_files,
+    import_bibtex_str, load_library, mutate_library_index,
 };
 use crate::model::{SourceKind, SourceProvenance};
 use anyhow::{Result, anyhow, bail};
@@ -64,105 +64,110 @@ fn preview_source_add(root: &Path, args: &SourceAddArgs) -> Result<()> {
         });
     } else {
         for target in &args.targets {
-            let p = PathBuf::from(target);
-            if p.exists() {
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
-                {
-                    items.push(AddPlanItem {
-                        target: target.clone(),
-                        action: "import_bibtex".into(),
-                        kind: "bibtex".into(),
-                        existing_slug: None,
-                    });
-                } else {
-                    let existing = if p.is_file() {
-                        std::fs::read(&p).ok().and_then(|b| {
-                            let sha = crate::merkle::sha256_bytes(&b);
-                            lib.index
-                                .sources
-                                .iter()
-                                .find(|(_, s)| s.sha256.as_deref() == Some(sha.as_str()))
-                                .map(|(k, _)| k.clone())
-                        })
+            match classify_source_target(target, true) {
+                SourceTarget::LocalPath(p) => {
+                    if p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
+                    {
+                        items.push(AddPlanItem {
+                            target: target.clone(),
+                            action: "import_bibtex".into(),
+                            kind: "bibtex".into(),
+                            existing_slug: None,
+                        });
                     } else {
-                        None
-                    };
+                        let existing = if p.is_file() {
+                            std::fs::read(&p).ok().and_then(|b| {
+                                let sha = crate::merkle::sha256_bytes(&b);
+                                lib.index
+                                    .sources
+                                    .iter()
+                                    .find(|(_, s)| s.sha256.as_deref() == Some(sha.as_str()))
+                                    .map(|(k, _)| k.clone())
+                            })
+                        } else {
+                            None
+                        };
+                        items.push(AddPlanItem {
+                            target: target.clone(),
+                            action: if existing.is_some() {
+                                "skip_duplicate".into()
+                            } else {
+                                "add_local_pdf".into()
+                            },
+                            kind: if p.is_dir() { "pdf_dir" } else { "local_pdf" }.into(),
+                            existing_slug: existing,
+                        });
+                    }
+                }
+                SourceTarget::Arxiv { base_id, .. } => {
+                    let existing = lib
+                        .index
+                        .sources
+                        .iter()
+                        .find(|(_, s)| {
+                            s.arxiv_id
+                                .as_deref()
+                                .and_then(normalize_arxiv_base_id)
+                                .as_deref()
+                                == Some(base_id.as_str())
+                        })
+                        .map(|(k, _)| k.clone());
                     items.push(AddPlanItem {
                         target: target.clone(),
                         action: if existing.is_some() {
-                            "skip_duplicate".into()
+                            "duplicate_arxiv".into()
                         } else {
-                            "add_local_pdf".into()
+                            "add_arxiv".into()
                         },
-                        kind: if p.is_dir() { "pdf_dir" } else { "local_pdf" }.into(),
+                        kind: "arxiv".into(),
                         existing_slug: existing,
                     });
                 }
-            } else if let Some(ax_base) = normalize_arxiv_base_id(target) {
-                let existing = lib
-                    .index
-                    .sources
-                    .iter()
-                    .find(|(_, s)| {
-                        s.arxiv_id
-                            .as_deref()
-                            .and_then(normalize_arxiv_base_id)
-                            .as_deref()
-                            == Some(ax_base.as_str())
-                    })
-                    .map(|(k, _)| k.clone());
-                items.push(AddPlanItem {
-                    target: target.clone(),
-                    action: if existing.is_some() {
-                        "duplicate_arxiv".into()
-                    } else {
-                        "add_arxiv".into()
-                    },
-                    kind: "arxiv".into(),
-                    existing_slug: existing,
-                });
-            } else if parse_grouped_ref_target(target).is_some() {
-                items.push(AddPlanItem {
-                    target: target.clone(),
-                    action: "add_grouped_ref".into(),
-                    kind: "grouped_ref".into(),
-                    existing_slug: None,
-                });
-            } else if let Some(d) = normalize_doi(target) {
-                let existing = lib
-                    .index
-                    .sources
-                    .iter()
-                    .find(|(_, s)| s.doi.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&d)))
-                    .map(|(k, _)| k.clone());
-                items.push(AddPlanItem {
-                    target: target.clone(),
-                    action: if existing.is_some() {
-                        "duplicate_doi".into()
-                    } else {
-                        "add_doi".into()
-                    },
-                    kind: "doi".into(),
-                    existing_slug: existing,
-                });
-            } else if target.trim().starts_with("https://") || target.trim().starts_with("http://")
-            {
-                items.push(AddPlanItem {
-                    target: target.clone(),
-                    action: "add_url_pdf".into(),
-                    kind: "url_pdf".into(),
-                    existing_slug: None,
-                });
-            } else {
-                items.push(AddPlanItem {
-                    target: target.clone(),
-                    action: "add_local_pdf".into(),
-                    kind: "local_pdf".into(),
-                    existing_slug: None,
-                });
+                SourceTarget::GroupedRef { .. } => {
+                    items.push(AddPlanItem {
+                        target: target.clone(),
+                        action: "add_grouped_ref".into(),
+                        kind: "grouped_ref".into(),
+                        existing_slug: None,
+                    });
+                }
+                SourceTarget::Doi(d) => {
+                    let existing = lib
+                        .index
+                        .sources
+                        .iter()
+                        .find(|(_, s)| s.doi.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&d)))
+                        .map(|(k, _)| k.clone());
+                    items.push(AddPlanItem {
+                        target: target.clone(),
+                        action: if existing.is_some() {
+                            "duplicate_doi".into()
+                        } else {
+                            "add_doi".into()
+                        },
+                        kind: "doi".into(),
+                        existing_slug: existing,
+                    });
+                }
+                SourceTarget::UrlPdf(_) => {
+                    items.push(AddPlanItem {
+                        target: target.clone(),
+                        action: "add_url_pdf".into(),
+                        kind: "url_pdf".into(),
+                        existing_slug: None,
+                    });
+                }
+                SourceTarget::Empty | SourceTarget::InlineBibtex(_) | SourceTarget::Unknown => {
+                    items.push(AddPlanItem {
+                        target: target.clone(),
+                        action: "add_local_pdf".into(),
+                        kind: "local_pdf".into(),
+                        existing_slug: None,
+                    });
+                }
             }
         }
     }
@@ -396,23 +401,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
             );
         }
         if args.json {
-            let after = load_library(root);
-            let added: Vec<serde_json::Value> = after
-                .index
-                .sources
-                .iter()
-                .filter(|(k, _)| !before_slugs.contains(*k))
-                .map(|(k, s)| {
-                    serde_json::json!({
-                        "id": k,
-                        "citation": s.citation,
-                        "kind": s.effective_kind().label(),
-                        "provenance": s.provenance.label(),
-                        "scan_flags": s.scan_flags,
-                    })
-                })
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&added)?);
+            print_source_add_json(root, &before_slugs)?;
         }
         return Ok(());
     }
@@ -426,13 +415,55 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
         );
     }
     for target in &args.targets {
-        let local_path = PathBuf::from(target);
-        if local_path.exists() {
-            run_source_add_local_path(root, &local_path, parsed_kind, &args).await?;
-        } else if let Some(arxiv_id) = normalize_arxiv_id(target) {
+        add_single_cli_target(root, target, parsed_kind, &args).await?;
+    }
+    if args.json {
+        print_source_add_json(root, &before_slugs)?;
+    }
+    Ok(())
+}
+
+async fn apply_cli_post_add_overrides(
+    root: &Path,
+    slug: &str,
+    mut entry: crate::model::LibrarySource,
+    args: &SourceAddArgs,
+) -> Result<crate::model::LibrarySource> {
+    if let Some(updated) = apply_source_metadata_overrides(
+        root,
+        slug,
+        args.url.as_deref(),
+        args.identifier.as_deref(),
+        args.note.as_deref(),
+    )? {
+        entry = updated;
+    }
+    if let Some(ref tr) = args.transcript {
+        attach_transcript(root, slug, tr)?;
+        if let Some(reloaded) = load_library(root).index.sources.get(slug).cloned() {
+            entry = reloaded;
+        }
+    }
+    Ok(entry)
+}
+
+async fn add_single_cli_target(
+    root: &Path,
+    target: &str,
+    parsed_kind: Option<SourceKind>,
+    args: &SourceAddArgs,
+) -> Result<()> {
+    match classify_source_target(target, true) {
+        SourceTarget::LocalPath(local_path) => {
+            run_source_add_local_path(root, &local_path, parsed_kind, args).await?;
+        }
+        SourceTarget::Arxiv {
+            id: arxiv_id,
+            doi: target_doi,
+            ..
+        } => {
             let (slug, mut entry) = add_arxiv_source(root, &arxiv_id, args.id.as_deref()).await?;
-            let arxiv_doi =
-                normalize_doi(target).or_else(|| args.doi.as_deref().and_then(normalize_doi));
+            let arxiv_doi = target_doi.or_else(|| args.doi.as_deref().and_then(normalize_doi));
             if arxiv_doi.is_some()
                 || args.citation.is_some()
                 || parsed_kind.is_some()
@@ -457,21 +488,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                     Ok(())
                 })?;
             }
-            if let Some(updated) = apply_source_metadata_overrides(
-                root,
-                &slug,
-                args.url.as_deref(),
-                args.identifier.as_deref(),
-                args.note.as_deref(),
-            )? {
-                entry = updated;
-            }
-            if let Some(ref tr) = args.transcript {
-                attach_transcript(root, &slug, tr)?;
-                if let Some(reloaded) = load_library(root).index.sources.get(&slug).cloned() {
-                    entry = reloaded;
-                }
-            }
+            entry = apply_cli_post_add_overrides(root, &slug, entry, args).await?;
             if !args.json {
                 println!(
                     "Added arXiv source `{slug}` [{}] — {}",
@@ -480,7 +497,12 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 );
             }
             print_source_scan_warnings(&slug, &entry.scan_flags);
-        } else if let Some((grouped, label, loc)) = parse_grouped_ref_target(target) {
+        }
+        SourceTarget::GroupedRef {
+            spec: grouped,
+            label,
+            locator: loc,
+        } => {
             let mut out = add_grouped_reference_excerpt(
                 root,
                 &grouped,
@@ -514,7 +536,8 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                     );
                 }
             }
-        } else if normalize_doi(target).is_some() {
+        }
+        SourceTarget::Doi(_) => {
             let (slug, mut entry) = add_doi_source(
                 root,
                 target,
@@ -524,21 +547,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 args.unrefereed,
             )
             .await?;
-            if let Some(updated) = apply_source_metadata_overrides(
-                root,
-                &slug,
-                args.url.as_deref(),
-                args.identifier.as_deref(),
-                args.note.as_deref(),
-            )? {
-                entry = updated;
-            }
-            if let Some(ref tr) = args.transcript {
-                attach_transcript(root, &slug, tr)?;
-                if let Some(reloaded) = load_library(root).index.sources.get(&slug).cloned() {
-                    entry = reloaded;
-                }
-            }
+            entry = apply_cli_post_add_overrides(root, &slug, entry, args).await?;
             if !args.json {
                 println!(
                     "Added DOI source `{slug}` [{}, {}] — {}",
@@ -548,7 +557,8 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 );
             }
             print_source_scan_warnings(&slug, &entry.scan_flags);
-        } else if target.trim().starts_with("https://") || target.trim().starts_with("http://") {
+        }
+        SourceTarget::UrlPdf(_) => {
             let (slug, entry) = add_url_pdf_with_options(
                 root,
                 target,
@@ -575,7 +585,9 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
                 );
             }
             print_source_scan_warnings(&slug, &entry.scan_flags);
-        } else {
+        }
+        SourceTarget::Empty | SourceTarget::InlineBibtex(_) | SourceTarget::Unknown => {
+            let local_path = PathBuf::from(target);
             let (slug, entry) = add_local_pdf_with_options(
                 root,
                 &local_path,
@@ -603,9 +615,6 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
             }
             print_source_scan_warnings(&slug, &entry.scan_flags);
         }
-    }
-    if args.json {
-        print_source_add_json(root, &before_slugs)?;
     }
     Ok(())
 }

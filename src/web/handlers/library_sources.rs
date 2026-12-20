@@ -1,8 +1,8 @@
 use super::library::append_thread_param;
 use crate::library::{
-    EditSourceOpts, ManualSourceOpts, PdfAddOptions, add_arxiv_source, add_doi_source,
-    add_grouped_reference_excerpt, add_reference_source, add_url_pdf_with_options,
-    edit_library_source, import_bibtex_str, parse_grouped_ref_target,
+    EditSourceOpts, ManualSourceOpts, PdfAddOptions, SourceTarget, add_arxiv_source,
+    add_doi_source, add_grouped_reference_excerpt, add_reference_source, add_url_pdf_with_options,
+    classify_source_target, edit_library_source, import_bibtex_str,
 };
 use crate::model::SourceKind;
 use crate::web::http::{json_error, verify_mutation, wants_json};
@@ -138,40 +138,41 @@ async fn handle_quick_source_target(
             redirect_added(slug, msg_q, flagged, t_opt, root)
         }
     };
-    let target = raw_target.trim();
-    if target.is_empty() {
-        return err_out(
+    match classify_source_target(raw_target, false) {
+        SourceTarget::Empty => err_out(
             "Enter an arXiv ID, DOI, Stacks/Kerodon/Mathlib reference, PDF URL, or BibTeX entry.",
-        );
-    }
-    if crate::bibtex::looks_like_bibtex(target) {
-        return format_bibtex_import_response(root, target, false, t_opt, json_mode);
-    }
-    if let Some(aid) = crate::identifiers::normalize_arxiv_id(target) {
-        return match add_arxiv_source(root, &aid, None).await {
-            Ok((slug, src)) => {
-                if let Some(d) = crate::identifiers::normalize_doi(target)
-                    && let Err(e) = crate::library::mutate_library_index(root, |idx| {
-                        if let Some(s) = idx.sources.get_mut(&slug) {
-                            s.doi = Some(d);
-                        }
-                        Ok(())
-                    })
-                {
-                    return err_out(&e.to_string());
+        ),
+        SourceTarget::InlineBibtex(bib) => {
+            format_bibtex_import_response(root, &bib, false, t_opt, json_mode)
+        }
+        SourceTarget::Arxiv { id: aid, doi, .. } => {
+            match add_arxiv_source(root, &aid, None).await {
+                Ok((slug, src)) => {
+                    if let Some(d) = doi
+                        && let Err(e) = crate::library::mutate_library_index(root, |idx| {
+                            if let Some(s) = idx.sources.get_mut(&slug) {
+                                s.doi = Some(d);
+                            }
+                            Ok(())
+                        })
+                    {
+                        return err_out(&e.to_string());
+                    }
+                    ok_src(
+                        &slug,
+                        "Added arXiv source",
+                        "Added%20arXiv%20source",
+                        !src.scan_flags.is_empty(),
+                    )
                 }
-                ok_src(
-                    &slug,
-                    "Added arXiv source",
-                    "Added%20arXiv%20source",
-                    !src.scan_flags.is_empty(),
-                )
+                Err(e) => err_out(&e.to_string()),
             }
-            Err(e) => err_out(&e.to_string()),
-        };
-    }
-    if let Some((grouped, label, loc)) = parse_grouped_ref_target(target) {
-        return match add_grouped_reference_excerpt(root, &grouped, None, None, None) {
+        }
+        SourceTarget::GroupedRef {
+            spec: grouped,
+            label,
+            locator: loc,
+        } => match add_grouped_reference_excerpt(root, &grouped, None, None, None) {
             Ok(out) => {
                 let verb = if out.reused_excerpt {
                     "Opened"
@@ -206,33 +207,33 @@ async fn handle_quick_source_target(
                 Redirect::to(&url).into_response()
             }
             Err(e) => err_out(&e.to_string()),
-        };
+        },
+        SourceTarget::Doi(_) => {
+            match add_doi_source(root, raw_target.trim(), None, None, None, false).await {
+                Ok((slug, src)) => ok_src(
+                    &slug,
+                    "Added DOI source",
+                    "Added%20DOI%20source",
+                    !src.scan_flags.is_empty(),
+                ),
+                Err(e) => err_out(&e.to_string()),
+            }
+        }
+        SourceTarget::UrlPdf(url) => {
+            match add_url_pdf_with_options(root, &url, &PdfAddOptions::default()).await {
+                Ok((slug, src)) => ok_src(
+                    &slug,
+                    "Added PDF source",
+                    "Added%20PDF%20source",
+                    !src.scan_flags.is_empty(),
+                ),
+                Err(e) => err_out(&e.to_string()),
+            }
+        }
+        SourceTarget::LocalPath(_) | SourceTarget::Unknown => err_out(
+            "Unrecognized target. Enter an arXiv ID, DOI (`10.xxxx/...`), `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, direct PDF URL, or paste BibTeX (`@...`). For manual books or notes switch to Manual reference in `+ Add source`.",
+        ),
     }
-    if crate::identifiers::normalize_doi(target).is_some() {
-        return match add_doi_source(root, target, None, None, None, false).await {
-            Ok((slug, src)) => ok_src(
-                &slug,
-                "Added DOI source",
-                "Added%20DOI%20source",
-                !src.scan_flags.is_empty(),
-            ),
-            Err(e) => err_out(&e.to_string()),
-        };
-    }
-    if target.starts_with("https://") || target.starts_with("http://") {
-        return match add_url_pdf_with_options(root, target, &PdfAddOptions::default()).await {
-            Ok((slug, src)) => ok_src(
-                &slug,
-                "Added PDF source",
-                "Added%20PDF%20source",
-                !src.scan_flags.is_empty(),
-            ),
-            Err(e) => err_out(&e.to_string()),
-        };
-    }
-    err_out(
-        "Unrecognized target. Enter an arXiv ID, DOI (`10.xxxx/...`), `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, direct PDF URL, or paste BibTeX (`@...`). For manual books or notes switch to Manual reference in `+ Add source`.",
-    )
 }
 
 #[derive(Deserialize, Default)]

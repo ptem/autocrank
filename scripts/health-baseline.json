@@ -47,7 +47,6 @@
   "grandfathered_cognitive": {
     "src/audit.rs::collect_claim_audit_summaries": 110,
     "src/bibtex.rs::clean_tex_text": 127,
-    "src/cli/source/add.rs::run_source_add": 123,
     "src/cli/sync.rs::run_sync_command": 86,
     "src/cook/guard.rs::stage_and_commit_worker_changes": 128,
     "src/drivers/cli.rs::StreamSummarizer::summarize_agy_event": 113,

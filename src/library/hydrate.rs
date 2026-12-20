@@ -1,9 +1,9 @@
 use super::ingest::{
-    LibraryHttpPolicy, MAX_EPRINT_FETCH_BYTES, MAX_PDF_FETCH_BYTES, attach_local_pdf,
-    build_safe_library_http_client, collect_pdf_files, is_safe_public_https_url,
-    read_bounded_bytes, remove_local_text_cache, unpack_arxiv_eprint_safe,
+    LibraryHttpPolicy, MAX_PDF_FETCH_BYTES, attach_local_pdf, build_safe_library_http_client,
+    collect_pdf_files, download_arxiv_eprint_if_available, download_arxiv_pdf_if_available,
+    is_safe_public_https_url, read_bounded_bytes, sync_pdf_text_cache,
 };
-use super::scan::{dir_has_tex_files, scan_source_artifacts, try_extract_pdf_pages};
+use super::scan::{dir_has_tex_files, scan_source_artifacts};
 use super::{
     has_pdf_magic, load_library, resolve_local_pdf_blob, validate_library_subpath,
     validate_library_tex_dir,
@@ -41,16 +41,9 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
     let pdf_path = crate::fsutil::safe_join_strict_child_anchored(root, "library/blobs", &pdf_sub)?;
     let mut has_pdf = pdf_path.is_file();
     if !has_pdf {
-        let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
-        if let Ok(resp) = client.get(&pdf_url).send().await
-            && resp.status().is_success()
-        {
-            let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "arXiv PDF").await?;
-            if bytes.starts_with(b"%PDF") {
-                atomic_write_bytes(&pdf_path, &bytes)?;
-                has_pdf = true;
-            }
-        }
+        has_pdf = download_arxiv_pdf_if_available(&client, &arxiv_id, &pdf_path)
+            .await?
+            .is_some();
     }
 
     let tex_rel = src
@@ -64,24 +57,20 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
     let tex_dir = crate::fsutil::safe_join_strict_child_anchored(root, &tex_root_rel, &tex_sub)?;
     let mut has_tex = tex_dir.is_dir() && dir_has_tex_files(&tex_dir);
     if !has_tex && src.tex_dir.is_some() {
-        let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
-        if let Ok(resp) = client.get(&eprint_url).send().await
-            && resp.status().is_success()
-        {
-            let bytes = read_bounded_bytes(resp, MAX_EPRINT_FETCH_BYTES, "arXiv e-print").await?;
-            has_tex = unpack_arxiv_eprint_safe(&bytes, &tex_dir).await?;
-        }
+        has_tex = download_arxiv_eprint_if_available(&client, &arxiv_id, &tex_dir).await?;
     }
 
     if !has_pdf && !has_tex {
         bail!("failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable)");
     }
     if has_pdf && !has_tex {
-        if src.provenance == SourceProvenance::ScannedPdf {
-            remove_local_text_cache(&lib_dir, slug);
-        } else {
-            let _ = try_extract_pdf_pages(&lib_dir, slug, &pdf_path).await;
-        }
+        let _ = sync_pdf_text_cache(
+            &lib_dir,
+            slug,
+            &pdf_path,
+            src.provenance == SourceProvenance::ScannedPdf,
+        )
+        .await;
     }
     let flags = scan_source_artifacts(root, slug, src, None).await;
     for f in flags {
@@ -140,11 +129,13 @@ pub async fn hydrate_url_pdf(
     }
 
     atomic_write_bytes(&dest, &bytes)?;
-    if src.provenance == SourceProvenance::ScannedPdf {
-        remove_local_text_cache(&lib_dir, slug);
-    } else {
-        let _ = try_extract_pdf_pages(&lib_dir, slug, &dest).await;
-    }
+    let _ = sync_pdf_text_cache(
+        &lib_dir,
+        slug,
+        &dest,
+        src.provenance == SourceProvenance::ScannedPdf,
+    )
+    .await;
 
     let flags = scan_source_artifacts(root, slug, src, Some(&bytes)).await;
     for f in flags {

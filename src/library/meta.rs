@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 /// Parsed bibliographic display metadata for a library source.
 #[derive(Debug, Clone)]
-pub(super) struct ParsedSourceMeta {
+pub struct ParsedSourceMeta {
     pub title: String,
     pub authors: String,
     pub year: String,
@@ -14,7 +14,7 @@ pub(super) struct ParsedSourceMeta {
 
 /// One scoped notation mapping entry parsed for a specific source.
 #[derive(Debug, Clone)]
-pub(super) struct ScopedNotationMatch {
+pub struct ScopedNotationMatch {
     pub expr: String,
     pub where_label: String,
     pub diverges: bool,
@@ -23,7 +23,7 @@ pub(super) struct ScopedNotationMatch {
 
 /// Parse cleaned display title, formatted authors, publication year, cite key, and author surnames
 /// from BibTeX (when present) or the fallback citation string.
-pub(super) fn parse_source_meta(sid: &str, src: &LibrarySource) -> ParsedSourceMeta {
+pub fn parse_source_meta(sid: &str, src: &LibrarySource) -> ParsedSourceMeta {
     let citation = src.citation.trim();
     let mut title = citation.to_string();
     let mut authors = String::new();
@@ -106,7 +106,7 @@ pub(super) fn parse_source_meta(sid: &str, src: &LibrarySource) -> ParsedSourceM
 
 /// Extract a publication year (`1800..=2099`), ignoring digits inside `arXiv:YYMM.NNNNN`,
 /// DOIs, ISBNs, and URLs, and preferring parenthesized `(YYYY)` dates.
-pub(super) fn extract_publication_year(raw: &str) -> Option<String> {
+pub fn extract_publication_year(raw: &str) -> Option<String> {
     let scrubbed = scrub_non_year_identifiers(raw);
     let bytes = scrubbed.as_bytes();
 
@@ -462,37 +462,36 @@ fn strip_trailing_paren_url(title: &str) -> String {
     trimmed.to_string()
 }
 
-/// Assign crisp, unique AMS-style `<= 6`-char ref codes (`BG08`, `De80`, `He08`, `LPS88`, `SP`, `ML4`)
-/// across all sources in deterministic order, disambiguating collisions with `a`, `b`, `c`.
-pub(super) fn assign_canonical_ref_codes(
-    sources: &mut [super::snapshot::SourceIndexItem],
-    surnames_per_source: &[Vec<String>],
-) {
-    let mut bases: Vec<String> = Vec::with_capacity(sources.len());
+/// Compute crisp, unique AMS-style `<= 6`-char ref codes (`BG08`, `De80`, `He08`, `LPS88`, `SP`, `ML4`)
+/// across `(id, year, surnames)` tuples in deterministic order, disambiguating collisions with `a`, `b`, `c`.
+pub fn compute_canonical_ref_codes(inputs: &[(&str, &str, &[String])]) -> Vec<String> {
+    let mut bases: Vec<String> = Vec::with_capacity(inputs.len());
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
 
-    for (src, surnames) in sources.iter().zip(surnames_per_source.iter()) {
-        let base = compute_base_ref_code(src, surnames);
+    for &(id, year, surnames) in inputs {
+        let base = compute_base_ref_code(id, year, surnames);
         *counts.entry(base.clone()).or_default() += 1;
         bases.push(base);
     }
 
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    for (src, base) in sources.iter_mut().zip(bases) {
+    let mut out = Vec::with_capacity(inputs.len());
+    for base in bases {
         let total = counts.get(&base).copied().unwrap_or(1);
         if total <= 1 {
-            src.ref_code = base;
+            out.push(base);
         } else {
             let idx = seen.entry(base.clone()).or_default();
             let suffix = (b'a' + ((*idx).min(25) as u8)) as char;
             *idx += 1;
-            src.ref_code = format!("{base}{suffix}");
+            out.push(format!("{base}{suffix}"));
         }
     }
+    out
 }
 
-fn compute_base_ref_code(src: &super::snapshot::SourceIndexItem, surnames: &[String]) -> String {
-    let id_lower = src.id.to_ascii_lowercase();
+fn compute_base_ref_code(id: &str, year: &str, surnames: &[String]) -> String {
+    let id_lower = id.to_ascii_lowercase();
     if id_lower == "stacks-project" || id_lower.starts_with("stacks-") {
         return "SP".to_string();
     }
@@ -513,7 +512,7 @@ fn compute_base_ref_code(src: &super::snapshot::SourceIndexItem, surnames: &[Str
         }
     }
 
-    let yy = two_digit_year(&src.year, &src.id);
+    let yy = two_digit_year(year, id);
 
     // Filter out corporate filler tokens like `Authors`/`Community` when deriving surname initials.
     let clean_surnames: Vec<&str> = surnames
@@ -547,8 +546,7 @@ fn compute_base_ref_code(src: &super::snapshot::SourceIndexItem, surnames: &[Str
     }
 
     // Fallback from slug words (skipping year tokens & stopwords).
-    let tokens: Vec<&str> = src
-        .id
+    let tokens: Vec<&str> = id
         .split(['-', '_'])
         .filter(|t| !t.is_empty() && !(t.len() == 4 && t.bytes().all(|b| b.is_ascii_digit())))
         .collect();
@@ -572,7 +570,7 @@ fn compute_base_ref_code(src: &super::snapshot::SourceIndexItem, surnames: &[Str
         }
     }
 
-    src.id.chars().take(6).collect()
+    id.chars().take(6).collect()
 }
 
 fn two_digit_year(year: &str, sid: &str) -> String {
@@ -633,7 +631,7 @@ use crate::library::unwrap_tex_env_for_display;
 
 /// Remove the `- Suspect (...): <reason>` line already surfaced in `suspect_reason` from
 /// display `notes_html` so Verify/Preview/Reader never print the same sentence twice.
-pub(super) fn strip_suspect_bullet_from_notes(notes: &str, suspect_reason: Option<&str>) -> String {
+pub fn strip_suspect_bullet_from_notes(notes: &str, suspect_reason: Option<&str>) -> String {
     let Some(reason) = suspect_reason.map(str::trim).filter(|s| !s.is_empty()) else {
         return notes.trim().to_string();
     };
@@ -659,7 +657,7 @@ pub(super) fn strip_suspect_bullet_from_notes(notes: &str, suspect_reason: Optio
 
 /// Parse a potentially multi-paper semicolon-separated `source_notation` string and extract
 /// only the concise clause applying to `(sid, cite_key, authors, year)` (if any).
-pub(super) fn parse_rosetta_for_source(
+pub fn parse_rosetta_for_source(
     symbol: &str,
     source_notation: &str,
     sid: &str,
@@ -874,7 +872,7 @@ fn expressions_match(workspace_sym: &str, source_expr: &str) -> bool {
     src_parts.iter().all(|sp| ws_parts.contains(sp))
 }
 
-pub(super) fn extract_latest_suspect_reason(notes: &str) -> Option<String> {
+pub fn extract_latest_suspect_reason(notes: &str) -> Option<String> {
     let mut found: Option<String> = None;
     for line in notes.lines() {
         let trimmed = line.trim();
@@ -894,7 +892,7 @@ pub(super) fn extract_latest_suspect_reason(notes: &str) -> Option<String> {
     found
 }
 
-pub(super) fn has_doubt_marker(text: &str) -> bool {
+pub fn has_doubt_marker(text: &str) -> bool {
     let mut rest = text;
     while let Some(pos) = rest.find("[?") {
         let after = &rest[pos + 2..];
@@ -908,7 +906,7 @@ pub(super) fn has_doubt_marker(text: &str) -> bool {
     false
 }
 
-pub(super) fn is_stub_excerpt(doc: &ExcerptDoc) -> bool {
+pub fn is_stub_excerpt(doc: &ExcerptDoc) -> bool {
     let v = doc.verbatim_body.trim();
     v.is_empty()
         || v.to_ascii_lowercase()

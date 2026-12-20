@@ -36,7 +36,7 @@ fn check_no_control_bytes(s: &str, field: &str) -> std::result::Result<(), SaveE
     validate_no_control_bytes(s, field).map_err(SaveExcerptError::BadInput)
 }
 
-fn build_and_verify_body(
+pub(super) fn build_and_verify_body(
     verbatim_raw: &str,
     notes_raw: &str,
 ) -> std::result::Result<String, SaveExcerptError> {
