@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -262,6 +263,39 @@ def verify_view(
     return geom, page_fail
 
 
+_BWRAP_SANDBOX_OK: bool | None = None
+
+
+def _bwrap_can_sandbox() -> bool:
+    """Return True when Linux `bwrap` can create the isolated Lab script namespace."""
+    global _BWRAP_SANDBOX_OK
+    if _BWRAP_SANDBOX_OK is not None:
+        return _BWRAP_SANDBOX_OK
+    bwrap = shutil.which("bwrap")
+    if not bwrap or not sys.platform.startswith("linux"):
+        _BWRAP_SANDBOX_OK = False
+        return False
+    try:
+        res = subprocess.run(
+            [
+                bwrap,
+                "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+                "--unshare-cgroup-try", "--die-with-parent", "--new-session",
+                "--cap-drop", "ALL", "--ro-bind", "/", "/", "--dev", "/dev",
+                "--proc", "/proc", "--tmpfs", "/tmp", "--", "/bin/sh", "-c", ":",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+        _BWRAP_SANDBOX_OK = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        _BWRAP_SANDBOX_OK = False
+    return _BWRAP_SANDBOX_OK
+
+
 def build_isolated_env(repo_root: Path, tmp_dir: Path) -> dict[str, str]:
     """Isolate an ephemeral autocrank server from host HOME, API keys, and real agent CLIs."""
     qa_home = tmp_dir / "home"
@@ -276,10 +310,16 @@ def build_isolated_env(repo_root: Path, tmp_dir: Path) -> dict[str, str]:
         resolved = shutil.which(tool)
         if resolved and not (qa_bin / tool).exists():
             (qa_bin / tool).symlink_to(resolved)
+    xdg_cfg = tmp_dir / "xdg-config"
+    if not _bwrap_can_sandbox():
+        ac_cfg = xdg_cfg / "autocrank" / "settings.toml"
+        if not ac_cfg.exists():
+            ac_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ac_cfg.write_text("allow_unsandboxed_lab_scripts = true\n", encoding="utf-8")
     shim_dir = repo_root / "tests" / "fixtures" / "cli-shims"
     srv_env = os.environ.copy()
     srv_env["HOME"] = str(qa_home)
-    srv_env["XDG_CONFIG_HOME"] = str(tmp_dir / "xdg-config")
+    srv_env["XDG_CONFIG_HOME"] = str(xdg_cfg)
     srv_env["PATH"] = f"{shim_dir}{os.pathsep}{qa_bin}"
     for k in (
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",

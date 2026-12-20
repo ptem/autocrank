@@ -234,17 +234,15 @@ pub(crate) async fn run_doctor_command(cli_root: Option<PathBuf>, probe: bool) -
 
     let mut has_nix_flake = false;
     let resolved_root = resolve_root(cli_root).ok();
-    if let Some(ref root) = resolved_root
-        && let Ok(ws) = Workspace::load(root)
-    {
-        has_nix_flake = print_workspace_driver_checks(root, &ws, &rec_ref);
+    if let Some(ref root) = resolved_root {
+        if let Ok(ws) = Workspace::load(root) {
+            has_nix_flake = print_workspace_driver_checks(root, &ws, &rec_ref);
+        }
+        for w in crate::drivers::tracked_local_config_warnings(root) {
+            println!("  [warn]    {w}");
+        }
     }
     if probe {
-        if let Some(ref root) = resolved_root {
-            for w in crate::drivers::tracked_local_config_warnings(root) {
-                println!("  [warn]    {w}");
-            }
-        }
         println!("\nLive driver probes (zero generation tokens):");
         let drivers = load_drivers_optional_ws(resolved_root.as_deref())?;
         let ledger_entries = resolved_root

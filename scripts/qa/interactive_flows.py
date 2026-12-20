@@ -482,7 +482,7 @@ def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failu
             })()""",
         return_by_value=False,
     )
-    created_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0) is not None
+    created_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
     created_ok = created_loaded and wait_until(
         cdp,
         "document.querySelector('#conv-index-root .conv-entry[data-conv-key=\"qa_tmp_del\"]') !== null",
@@ -503,7 +503,7 @@ def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failu
     ) or {}
     cdp.clear_events()
     eval_js(cdp, "document.getElementById('conv-del-btn')?.click()", return_by_value=False)
-    deleted_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0) is not None
+    deleted_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
     deleted_ok = deleted_loaded and wait_until(
         cdp,
         "document.querySelector('#conv-index-root .conv-entry') !== null && document.querySelector('#conv-index-root .conv-entry[data-conv-key=\"qa_tmp_del\"]') === null",

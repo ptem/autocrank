@@ -261,7 +261,7 @@ pub fn verify_or_require_pdf_compiler_trust(
         return Ok(());
     }
     bail!(
-        "refusing to execute untrusted custom pdf_compiler (`{}`) from project.toml/thread.toml; inspect with `autocrank trust show` and approve with `autocrank trust approve` (or save it in Settings)",
+        "refusing to execute untrusted custom pdf_compiler (`{}`) from project.toml/thread.toml; inspect with `autocrank trust show` and approve with `autocrank trust approve`",
         argv.join(" ")
     );
 }

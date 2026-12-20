@@ -1251,7 +1251,7 @@ pub async fn run_lab_script_handler(
     if !sandboxed && !crate::settings::load_effective_settings(&ws).allow_unsandboxed_lab_scripts {
         return json_error(
             StatusCode::FORBIDDEN,
-            "Lab script sandbox (`bwrap`) is unavailable on this host. Install `bubblewrap` on Linux or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml`.",
+            "Lab script sandbox (`bwrap`) is unavailable on this host. Install `bubblewrap` on Linux, enable \"Unsandboxed Research Lab scripts\" in Settings -> Drivers & Sync, or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml`.",
         );
     }
 

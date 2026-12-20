@@ -1072,3 +1072,52 @@ async fn manuscript_char_cap_persists_in_local_and_workspace_settings_and_valida
     let ws = Workspace::load(root).unwrap();
     assert_eq!(ws.config.manuscript_char_cap, Some(0));
 }
+
+#[tokio::test]
+async fn settings_lab_unsandboxed_toggle_renders_and_persists() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "trust-settings", "t1", VerificationMode::Informal).unwrap();
+
+    let app = TestApp::local_edit(root);
+
+    // 1. Drivers & Sync renders the Unsandboxed Research Lab scripts toggle and persists it.
+    let drv_html = app
+        .get_ok("/settings?t=t1&section=drivers&scope=repo")
+        .await;
+    assert!(drv_html.contains(r#"name="allow_unsandboxed_lab_scripts""#));
+    assert!(drv_html.contains("Unsandboxed Research Lab scripts"));
+
+    let r_allow = app
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=drivers&allow_unsandboxed_lab_scripts=1",
+        )
+        .await;
+    assert_eq!(r_allow.status(), StatusCode::OK);
+    let j_allow = TestApp::body_json(r_allow).await;
+    assert!(
+        j_allow["overridden_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "allow_unsandboxed_lab_scripts")
+    );
+    assert_eq!(
+        crate::settings::load_repo_settings(root).allow_unsandboxed_lab_scripts,
+        Some(true)
+    );
+
+    // 2. Switching back to inherit clears the repo override.
+    let r_inh = app
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=drivers&allow_unsandboxed_lab_scripts=inherit",
+        )
+        .await;
+    assert_eq!(r_inh.status(), StatusCode::OK);
+    assert_eq!(
+        crate::settings::load_repo_settings(root).allow_unsandboxed_lab_scripts,
+        None
+    );
+}

@@ -916,7 +916,7 @@
       if (swarmConsentBox) {
         swarmConsentBox.hidden = !needsConsent;
         if (needsConsent && swarmConsentDetail) {
-          swarmConsentDetail.textContent = "Passes `" + unattendedFlag + "`. Saved locally in .autocrank/local.toml (not committed); revoke anytime in Settings.";
+          swarmConsentDetail.textContent = "Passes `" + unattendedFlag + "`. Saved in your out-of-repo machine config for this repository (never committed); revoke anytime in Settings.";
         }
       }
 

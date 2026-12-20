@@ -609,6 +609,81 @@ pub(super) struct LocalRenderCtx<'a> {
     pub csrf: &'a str,
 }
 
+fn build_driver_select_opts(
+    drivers: &[DriverProbe],
+    scope: SettingsScope,
+    selected: Option<&str>,
+    inherited: Option<&str>,
+) -> String {
+    let inherit_lbl = match (scope, inherited) {
+        (SettingsScope::Repo, Some(d)) => format!("Inherit ({d})"),
+        (SettingsScope::Repo, None) => "Inherit (none)".to_string(),
+        (SettingsScope::Global, Some(d)) => format!("Workspace default ({d})"),
+        (SettingsScope::Global, None) => "Workspace default".to_string(),
+    };
+    let mut opts = format!(
+        r#"<option value=""{}>{}</option>"#,
+        if selected.is_none() { " selected" } else { "" },
+        escape_html(&inherit_lbl)
+    );
+    let mut found_selected = selected.is_none();
+    for d in drivers {
+        let is_sel = selected == Some(d.name.as_str());
+        if is_sel {
+            found_selected = true;
+        }
+        let sel = if is_sel { " selected" } else { "" };
+        opts.push_str(&format!(
+            r#"<option value="{n}"{sel}>{n} ({st})</option>"#,
+            n = escape_html(&d.name),
+            st = escape_html(&d.status_label)
+        ));
+    }
+    if !found_selected && let Some(sel_name) = selected {
+        opts.push_str(&format!(
+            r#"<option value="{n}" selected>{n} (configured)</option>"#,
+            n = escape_html(sel_name)
+        ));
+    }
+    opts
+}
+
+fn build_effort_radios(
+    field: &str,
+    is_repo: bool,
+    active_val: Option<EffortLevel>,
+    inh_val: EffortLevel,
+) -> String {
+    let mut r = String::new();
+    let inh_lbl = if is_repo {
+        format!("Inherit ({})", fmt_effort(inh_val))
+    } else {
+        format!("Workspace ({})", fmt_effort(inh_val))
+    };
+    r.push_str(&radio_opt(
+        field,
+        "inherit",
+        &inh_lbl,
+        active_val.is_none(),
+        LOCAL_FORM_ID,
+    ));
+    for ef in [
+        EffortLevel::Low,
+        EffortLevel::Medium,
+        EffortLevel::High,
+        EffortLevel::Max,
+    ] {
+        r.push_str(&radio_opt(
+            field,
+            ef.as_str(),
+            fmt_effort(ef),
+            active_val == Some(ef),
+            LOCAL_FORM_ID,
+        ));
+    }
+    format!(r#"<div class="settings-radio-group">{r}</div>"#)
+}
+
 pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: bool) -> String {
     let LocalRenderCtx {
         ws,
@@ -627,39 +702,6 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
     let hidden = if is_active { "" } else { " hidden" };
     let is_repo = scope == SettingsScope::Repo;
 
-    let build_driver_opts = |selected: Option<&str>, inherited: Option<&str>| -> String {
-        let inherit_lbl = match (scope, inherited) {
-            (SettingsScope::Repo, Some(d)) => format!("Inherit ({d})"),
-            (SettingsScope::Repo, None) => "Inherit (none)".to_string(),
-            (SettingsScope::Global, Some(d)) => format!("Workspace default ({d})"),
-            (SettingsScope::Global, None) => "Workspace default".to_string(),
-        };
-        let mut opts = format!(
-            r#"<option value=""{}>{}</option>"#,
-            if selected.is_none() { " selected" } else { "" },
-            escape_html(&inherit_lbl)
-        );
-        let mut found_selected = selected.is_none();
-        for d in drivers {
-            let is_sel = selected == Some(d.name.as_str());
-            if is_sel {
-                found_selected = true;
-            }
-            let sel = if is_sel { " selected" } else { "" };
-            opts.push_str(&format!(
-                r#"<option value="{n}"{sel}>{n} ({st})</option>"#,
-                n = escape_html(&d.name),
-                st = escape_html(&d.status_label)
-            ));
-        }
-        if !found_selected && let Some(sel_name) = selected {
-            opts.push_str(&format!(
-                r#"<option value="{n}" selected>{n} (configured)</option>"#,
-                n = escape_html(sel_name)
-            ));
-        }
-        opts
-    };
     let dev_inh = if is_repo {
         inherited_for_repo.default_dev_driver.as_deref()
     } else {
@@ -672,43 +714,23 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
     };
     let dev_sel = format!(
         r#"<select class="settings-select" name="default_dev_driver" form="settings-local-form" aria-label="Default dev / cook driver">{}</select>"#,
-        build_driver_opts(active_cfg.default_dev_driver.as_deref(), dev_inh)
+        build_driver_select_opts(
+            drivers,
+            scope,
+            active_cfg.default_dev_driver.as_deref(),
+            dev_inh
+        )
     );
     let ref_sel = format!(
         r#"<select class="settings-select" name="default_referee_driver" form="settings-local-form" aria-label="Default blind referee driver">{}</select>"#,
-        build_driver_opts(active_cfg.default_referee_driver.as_deref(), ref_inh)
+        build_driver_select_opts(
+            drivers,
+            scope,
+            active_cfg.default_referee_driver.as_deref(),
+            ref_inh
+        )
     );
 
-    let build_effort = |field: &str, active_val: Option<EffortLevel>, inh_val: EffortLevel| {
-        let mut r = String::new();
-        let inh_lbl = if is_repo {
-            format!("Inherit ({})", fmt_effort(inh_val))
-        } else {
-            format!("Workspace ({})", fmt_effort(inh_val))
-        };
-        r.push_str(&radio_opt(
-            field,
-            "inherit",
-            &inh_lbl,
-            active_val.is_none(),
-            LOCAL_FORM_ID,
-        ));
-        for ef in [
-            EffortLevel::Low,
-            EffortLevel::Medium,
-            EffortLevel::High,
-            EffortLevel::Max,
-        ] {
-            r.push_str(&radio_opt(
-                field,
-                ef.as_str(),
-                fmt_effort(ef),
-                active_val == Some(ef),
-                LOCAL_FORM_ID,
-            ));
-        }
-        format!(r#"<div class="settings-radio-group">{r}</div>"#)
-    };
     let dev_eff_inh = if is_repo {
         inherited_for_repo.default_dev_effort
     } else {
@@ -721,13 +743,15 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
             .default_referee_effort
             .unwrap_or(EffortLevel::High)
     };
-    let dev_eff_ctrl = build_effort(
+    let dev_eff_ctrl = build_effort_radios(
         "default_dev_effort",
+        is_repo,
         active_cfg.default_dev_effort,
         dev_eff_inh,
     );
-    let ref_eff_ctrl = build_effort(
+    let ref_eff_ctrl = build_effort_radios(
         "default_referee_effort",
+        is_repo,
         active_cfg.default_referee_effort,
         ref_eff_inh,
     );
@@ -750,6 +774,24 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
             } else {
                 "Ask first time"
             },
+        ),
+    );
+
+    let lab_unsandboxed_ctrl = tristate_bool_radios(
+        "allow_unsandboxed_lab_scripts",
+        is_repo,
+        active_cfg.allow_unsandboxed_lab_scripts,
+        inherited_for_repo.allow_unsandboxed_lab_scripts,
+        false,
+        (
+            "Inherit (Allowed)",
+            "Inherit (Require bwrap)",
+            if is_repo {
+                "Allow unsandboxed here"
+            } else {
+                "Allow unsandboxed"
+            },
+            "Require Linux bwrap",
         ),
     );
 
@@ -853,6 +895,17 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         "unattended cook worker permissions dangerously skip sandbox yolo headless opt-in",
         "",
     );
+    let r_lab_unsandboxed = render_inline_row(
+        Some("allow_unsandboxed_lab_scripts"),
+        RowOverrideState::for_local(is_repo, repo_cfg.allow_unsandboxed_lab_scripts.is_some()),
+        "Unsandboxed Research Lab scripts",
+        Some(
+            "Lab scripts run inside Linux <code>bwrap</code> when available and fail closed otherwise. Enable this on macOS or Linux hosts without user namespaces to run <code>notes/scripts/</code> unsandboxed. Local only.",
+        ),
+        &lab_unsandboxed_ctrl,
+        "research lab scripts sandbox bwrap bubblewrap unsandboxed macos permissions",
+        "",
+    );
     let r_sync = render_inline_row(
         Some("sync_auto_check_secs"),
         RowOverrideState::for_local(is_repo, repo_cfg.sync_auto_check_secs.is_some()),
@@ -882,6 +935,7 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
     {r_ref_eff}
     {r_cap}
     {r_unatt}
+    {r_lab_unsandboxed}
     {r_sync}
   </div>
 {configured_block}

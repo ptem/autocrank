@@ -169,7 +169,7 @@ main() {
   mkdir -p "$INSTALL_DIR"
   tmpbin=$(mktemp "${INSTALL_DIR}/.autocrank.XXXXXX" 2>/dev/null || printf '%s/.autocrank.tmp.%s' "$INSTALL_DIR" "$$")
   cp "$extracted" "$tmpbin"
-  chmod +x "$tmpbin"
+  chmod 0755 "$tmpbin"
   mv -f "$tmpbin" "${INSTALL_DIR}/autocrank"
   tmpbin=""
 
