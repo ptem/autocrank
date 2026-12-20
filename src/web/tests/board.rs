@@ -1148,6 +1148,7 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(board_js.contains("function ensureNodeInView(el)"));
 
     let core_js = crate::web::assets::app_js("core.js").unwrap();
+    let dom_js = crate::web::assets::app_js("dom.js").unwrap();
     let swarm_strip_js = crate::web::assets::app_js("swarm-strip.js").unwrap();
     let nav_js = crate::web::assets::app_js("nav.js").unwrap();
     let notes_js = crate::web::assets::app_js("notes.js").unwrap();
@@ -1155,7 +1156,7 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(board.contains(r#"src="/assets/js/swarm-strip.js?v="#));
     assert!(core_js.contains("window.Autocrank.ensureLiveChip = function (sw, stageCode)"));
     assert!(core_js.contains("window.Autocrank.jobRedirectTimer"));
-    assert!(core_js.contains("window.Autocrank.jobES = es;"));
+    assert!(dom_js.contains("window.Autocrank.jobES = es;"));
     assert!(
         notes_js.contains("window.Autocrank.applyResponsiveViewMode = applyResponsiveViewMode;")
     );

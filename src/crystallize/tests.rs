@@ -380,3 +380,102 @@ fn update_trail_meta_preserves_unknown_keys_and_fails_closed() {
         .is_err()
     );
 }
+
+#[test]
+fn crystallize_commit_writes_atomically_rolls_back_and_blocks_stale_preconditions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Direct atomic commit rollback: an existing file updated first and a new file created
+    //    second must BOTH be reverted when a third exclusive-create collides with an existing file.
+    let existing = root.join("existing.md");
+    let created = root.join("created.md");
+    let collider = root.join("collider.md");
+    fs::write(&existing, b"original-bytes").unwrap();
+    fs::write(&collider, b"pre-existing-collider").unwrap();
+
+    let writes = vec![
+        (existing.clone(), b"mutated-bytes".to_vec(), false),
+        (created.clone(), b"brand-new-card".to_vec(), true),
+        (collider.clone(), b"should-fail-exclusive".to_vec(), true),
+    ];
+    assert!(
+        commit_writes_atomically(&writes).is_err(),
+        "exclusive create collision must fail atomically"
+    );
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        b"original-bytes",
+        "existing file must roll back to original bytes"
+    );
+    assert!(
+        !created.exists(),
+        "newly created file must be removed on rollback"
+    );
+    assert_eq!(
+        fs::read(&collider).unwrap(),
+        b"pre-existing-collider",
+        "colliding file must remain untouched"
+    );
+
+    // 2. End-to-end stale precondition guard: modifying the trail after staging blocks apply_plan
+    //    without writing any cards.
+    let ws_dir = tempfile::tempdir().unwrap();
+    crate::workspace::init_workspace(
+        ws_dir.path(),
+        "demo",
+        "t1",
+        crate::model::VerificationMode::Hybrid,
+    )
+    .unwrap();
+    let trail_path = ws_dir.path().join("threads/t1/notes/explore-rb.md");
+    fs::write(
+        &trail_path,
+        "+++\ntitle = \"Rollback probe\"\nstatus = \"active\"\n+++\n\nCandidate conjecture.\n",
+    )
+    .unwrap();
+    let ws = crate::workspace::Workspace::load(ws_dir.path()).unwrap();
+    let plan = stage_plan_from_draft(
+        &ws,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "explore-rb.md".into(),
+            triage_ref: None,
+            rows: vec![CrystallizeRow::CreateNew {
+                slug: "fresh-lemma".into(),
+                title: "Fresh lemma".into(),
+                kind: crate::model::CardKind::Claim,
+                statement: "Every finite group has positive order.".into(),
+                proof: String::new(),
+                notes: String::new(),
+                deps: vec![],
+                targets: vec![],
+                sources: vec![],
+                conventions: vec![],
+                line_end: None,
+            }],
+        },
+    )
+    .unwrap();
+
+    // Mutate trail on disk after staging -> precondition sha256 is now stale.
+    fs::write(
+        &trail_path,
+        "+++\ntitle = \"Rollback probe\"\nstatus = \"active\"\n+++\n\nEdited externally!\n",
+    )
+    .unwrap();
+    let ws_after = crate::workspace::Workspace::load(ws_dir.path()).unwrap();
+    let err = apply_plan(&ws_after, &plan, CrystallizeOpts::default())
+        .expect_err("stale trail precondition must block apply_plan");
+    assert!(
+        err.to_string().contains("crystallize blocked"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !ws_dir
+            .path()
+            .join("threads/t1/cards/fresh-lemma.md")
+            .exists(),
+        "blocked apply_plan must not create any card file"
+    );
+}

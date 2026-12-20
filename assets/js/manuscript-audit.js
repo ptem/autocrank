@@ -1421,10 +1421,6 @@
       }
       if (!logEl) return;
       logEl._msStreamed = true;
-      var es = new EventSource("/api/jobs/" + encodeURIComponent(jobId) + "/stream");
-      activeEs = es;
-      window.Autocrank.jobES = es;
-
       function finishJob(refresh) {
         closeStream();
         var cancelBtn = document.getElementById("ms-job-cancel-btn");
@@ -1443,25 +1439,20 @@
         }
       }
 
-      var auditAppender = window.Autocrank.dom.createLogAppender(logEl);
-      es.onmessage = function (ev) {
-        var line = ev.data || "";
-        auditAppender.push(line);
-        if (line.indexOf("[done]") === 0) {
-          auditAppender.flushNow();
+      var stream = window.Autocrank.dom.streamJob(logEl, {
+        streamUrl: "/api/jobs/" + encodeURIComponent(jobId) + "/stream",
+        stickToBottom: false,
+        onDone: function () {
           finishJob(true);
-        } else if (line.indexOf("[error]") === 0) {
-          auditAppender.flushNow();
+        },
+        onError: function (line, hadNoMsg) {
+          if (hadNoMsg && !logEl.textContent.trim()) {
+            logEl.textContent += "[error] Audit stream closed unexpectedly.\n";
+          }
           finishJob(false);
-        }
-      };
-      es.onerror = function () {
-        auditAppender.flushNow();
-        if (!logEl.textContent.trim()) {
-          logEl.textContent += "[error] Audit stream closed unexpectedly.\n";
-        }
-        finishJob(false);
-      };
+        },
+      });
+      activeEs = stream;
     }
 
     function launchAsyncPost(url, params, label) {

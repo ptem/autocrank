@@ -350,7 +350,7 @@ pub fn page_shell(
       <div class="topbar-left">
         <a href="/t/{slug_esc}/graph" class="brand" aria-label="autocrank">{wordmark_svg}</a>
         <span class="vsep"></span>
-        <select aria-label="Select thread" data-active-tab="{active_tab_esc}" data-static-prefix="" onchange="window.Autocrank.switchThread(this)">
+        <select aria-label="Select thread" data-active-tab="{active_tab_esc}" data-static-prefix="" data-switch-thread="1">
           {thread_opts}
         </select>
         {new_thread_pop}
@@ -452,7 +452,7 @@ pub fn page_shell(
         } else {
             r#"<div id="sync-banner" class="sync-banner">
       <span>Workspace changed on disk while editing.</span>
-      <button type="button" onclick="reloadPreservingScroll()">Reload</button>
+      <button type="button" data-reload-page="1">Reload</button>
     </div>"#
         },
         mode_label = match mode {

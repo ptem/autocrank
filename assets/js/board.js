@@ -980,22 +980,14 @@
     }
 
     if (drawerSash && previewDrawer) {
-      var dDrag = false, dStartY = 0, dStartH = 0;
+      var dStartY = 0, dStartH = 0;
       function activeBottomPane() {
         var swarmApi = ctx.getSwarmApi();
         var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
         if (bottomTab === "logs" && swDrawer && !swDrawer.hidden) return swDrawer;
         return previewDrawer;
       }
-      var dPointerId = null;
       function finishDrawerDrag() {
-        if (!dDrag) return;
-        dDrag = false;
-        if (dPointerId !== null && typeof drawerSash.releasePointerCapture === "function") {
-          try { drawerSash.releasePointerCapture(dPointerId); } catch (_) {}
-        }
-        dPointerId = null;
-        drawerSash.classList.remove("is-active");
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
         if (previewH < 90) {
@@ -1012,38 +1004,28 @@
           try { localStorage.setItem("autocrank_board_preview_h", String(previewH)); } catch (e) {}
         }
       }
-      drawerSash.addEventListener("pointerdown", function (ev) {
-        if (ev.button !== 0) return;
-        ev.preventDefault();
-        dDrag = true;
-        dPointerId = ev.pointerId;
-        dStartY = ev.clientY;
-        var pane = activeBottomPane();
-        dStartH = previewOpen ? pane.getBoundingClientRect().height : 0;
-        if (typeof drawerSash.setPointerCapture === "function") {
-          try { drawerSash.setPointerCapture(ev.pointerId); } catch (_) {}
-        }
-        drawerSash.classList.add("is-active");
-        document.body.style.cursor = "row-resize";
-        document.body.style.userSelect = "none";
-        if (!previewOpen) {
-          setPreviewOpen(true);
-        }
-      });
-      drawerSash.addEventListener("pointermove", function (ev) {
-        if (!dDrag) return;
-        var maxH = Math.max(180, Math.min(620, window.innerHeight - 200));
-        var nextH = Math.max(60, Math.min(maxH, dStartH + (dStartY - ev.clientY)));
-        previewH = Math.round(nextH);
-        previewDrawer.style.height = previewH + "px";
-        var swarmApi = ctx.getSwarmApi();
-        var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
-        if (swDrawer) swDrawer.style.height = previewH + "px";
-      });
-      drawerSash.addEventListener("pointerup", finishDrawerDrag);
-      drawerSash.addEventListener("pointercancel", finishDrawerDrag);
-      drawerSash.addEventListener("dblclick", function () {
-        setPreviewOpen(!previewOpen);
+      window.Autocrank.dom.bindDragHandle(drawerSash, {
+        draggingClass: "is-active",
+        canStart: function (ev) { return ev.button === 0; },
+        onStart: function (ev) {
+          dStartY = ev.clientY;
+          var pane = activeBottomPane();
+          dStartH = previewOpen ? pane.getBoundingClientRect().height : 0;
+          document.body.style.cursor = "row-resize";
+          document.body.style.userSelect = "none";
+          if (!previewOpen) setPreviewOpen(true);
+        },
+        onMove: function (ev) {
+          var maxH = Math.max(180, Math.min(620, window.innerHeight - 200));
+          var nextH = Math.max(60, Math.min(maxH, dStartH + (dStartY - ev.clientY)));
+          previewH = Math.round(nextH);
+          previewDrawer.style.height = previewH + "px";
+          var swarmApi = ctx.getSwarmApi();
+          var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
+          if (swDrawer) swDrawer.style.height = previewH + "px";
+        },
+        onEnd: finishDrawerDrag,
+        onReset: function () { setPreviewOpen(!previewOpen); },
       });
     }
 
@@ -1248,33 +1230,30 @@
           var prefix = (det && det.label) ? (det.label + " \u00b7 ") : "";
           refLogStatus.textContent = prefix + "Running\u2026";
         }
-        var refLogAppender = window.Autocrank.dom.createLogAppender(refLogPre, { stickToBottom: true });
-        refLogEs = new EventSource("/api/jobs/" + encodeURIComponent(jid) + "/stream");
-        refLogEs.onmessage = function (ev) {
-          refLogAppender.push(ev.data);
-          if (ev.data.indexOf("[done]") === 0) {
-            refLogAppender.flushNow();
+        var refStream = window.Autocrank.dom.streamJob(refLogPre, {
+          streamUrl: "/api/jobs/" + encodeURIComponent(jid) + "/stream",
+          localOnly: true,
+          stickToBottom: true,
+          onDone: function (_line, wasCancelled) {
             if (refLogCancel) refLogCancel.hidden = true;
-            if (refLogStatus) {
-              refLogStatus.textContent = ev.data.indexOf("[done] cancelled") === 0 ? "Cancelled" : "Finished";
+            if (refLogStatus) refLogStatus.textContent = wasCancelled ? "Cancelled" : "Finished";
+            ctx.markBoardReloadPending();
+            refLogEs = null;
+          },
+          onError: function (line) {
+            if (refLogCancel) refLogCancel.hidden = true;
+            if (line === "[error] stream closed") {
+              if (refLogStatus && refLogStatus.textContent.indexOf("Running") !== -1) {
+                refLogStatus.textContent = "Stream closed";
+              }
+            } else {
+              if (refLogStatus) refLogStatus.textContent = "Failed";
+              ctx.markBoardReloadPending();
             }
-            ctx.markBoardReloadPending();
-            closeRefLogStream();
-          } else if (ev.data.indexOf("[error]") === 0) {
-            refLogAppender.flushNow();
-            if (refLogCancel) refLogCancel.hidden = true;
-            if (refLogStatus) refLogStatus.textContent = "Failed";
-            ctx.markBoardReloadPending();
-            closeRefLogStream();
-          }
-        };
-        refLogEs.onerror = function () {
-          closeRefLogStream();
-          if (refLogCancel) refLogCancel.hidden = true;
-          if (refLogStatus && refLogStatus.textContent.indexOf("Running") !== -1) {
-            refLogStatus.textContent = "Stream closed";
-          }
-        };
+            refLogEs = null;
+          },
+        });
+        refLogEs = refStream;
       }
     }
 
@@ -1309,13 +1288,13 @@
 
     if (refLogModal) {
       if (refLogClose) refLogClose.addEventListener("click", closeRefLogModal);
-      refLogModal.addEventListener("click", function (ev) {
-        if (ev.target === refLogModal) closeRefLogModal();
-      });
-      refLogModal.addEventListener("close", function () {
-        closeRefLogStream();
-        refLogJobId = null;
-        ctx.flushPendingBoardReload();
+      window.Autocrank.dom.bindDialog(refLogModal, {
+        onBackdropClose: closeRefLogModal,
+        onClose: function () {
+          closeRefLogStream();
+          refLogJobId = null;
+          ctx.flushPendingBoardReload();
+        },
       });
     }
 

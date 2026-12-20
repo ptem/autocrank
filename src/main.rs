@@ -32,6 +32,8 @@ mod settings;
 mod subprocess;
 mod swarm;
 mod sync;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod tex_scan;
 mod web;
 mod workspace;

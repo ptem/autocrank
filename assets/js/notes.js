@@ -545,7 +545,6 @@
   var scriptOutLog = document.getElementById("lab-script-out-log");
   var scriptOutCue = document.getElementById("lab-script-out-fig-cue");
   var scriptOutClear = document.getElementById("lab-script-out-clear");
-  var MAX_SCRIPT_DOM_LINES = 600;
 
   function setInlineBarStatus(msg, isOk, isErr) {
     var bar = state.activeInlineBar;
@@ -586,35 +585,23 @@
 
   function closeScriptStream() {
     if (!state.scriptJob) return;
-    var es = state.scriptJob.es;
-    if (es) {
-      try { es.close(); } catch (_) {}
-      if (window.Autocrank.jobES === es) window.Autocrank.jobES = null;
+    var stream = state.scriptJob.stream;
+    if (stream) {
+      try { stream.close(); } catch (_) {}
     }
     state.scriptJob = null;
     setScriptButtonRunning(false);
   }
 
-  function appendScriptLogLine(line) {
-    if (scriptOutLog) {
-      if (!state.scriptJob) {
-        scriptOutLog.textContent += (scriptOutLog.textContent ? "\n" : "") + line;
-        scriptOutLog.scrollTop = scriptOutLog.scrollHeight;
-      } else {
-        var arr = state.scriptJob.lines;
-        arr.push(line);
-        if (arr.length > MAX_SCRIPT_DOM_LINES) {
-          arr.splice(0, arr.length - MAX_SCRIPT_DOM_LINES);
-        }
-        scriptOutLog.textContent = arr.join("\n");
-        scriptOutLog.scrollTop = scriptOutLog.scrollHeight;
-      }
-    }
+  function mirrorInlineScriptLog(line) {
+    if (!state.scriptJob) return;
+    var tail = state.scriptJob.tail;
+    tail.push(line);
+    if (tail.length > 40) tail.shift();
     if (state.activeInlineBar) {
       var barLog = state.activeInlineBar.querySelector(".lab-script-bar-log");
       if (barLog) {
-        var src = state.scriptJob ? state.scriptJob.lines.slice(-40).join("\n") : line;
-        barLog.textContent = src;
+        barLog.textContent = tail.join("\n");
         barLog.scrollTop = barLog.scrollHeight;
       }
     }
@@ -706,13 +693,45 @@
             setScriptButtonRunning(false);
             return;
           }
-          var es = new EventSource(res.body.stream_url);
-          window.Autocrank.jobES = es;
+          var stream = dom.streamJob(scriptOutLog, {
+            streamUrl: res.body.stream_url,
+            stickToBottom: true,
+            onLine: mirrorInlineScriptLog,
+            onDone: function (line) {
+              var summary = line.replace(/^\[done\]\s*/, "");
+              if (state.scriptJob) state.scriptJob.done = true;
+              closeScriptStream();
+              if (scriptOutStatus) {
+                scriptOutStatus.textContent = summary;
+                scriptOutStatus.className = "mono small t-ok";
+              }
+              setInlineBarStatus(summary, true, false);
+              state.activeInlineBar = null;
+              ackVersion();
+              pollLabStatus();
+            },
+            onError: function (line) {
+              var isDisc = line === "[error] stream closed";
+              var summary = isDisc ? "Stream disconnected" : line.replace(/^\[error\]\s*/, "");
+              if (state.scriptJob) state.scriptJob.done = true;
+              closeScriptStream();
+              if (scriptOutStatus) {
+                scriptOutStatus.textContent = summary;
+                scriptOutStatus.className = "mono small t-err";
+              }
+              setInlineBarStatus(summary, false, true);
+              state.activeInlineBar = null;
+              if (!isDisc) {
+                ackVersion();
+                pollLabStatus();
+              }
+            },
+          });
           state.scriptJob = {
             jobId: res.body.job_id,
             cancelUrl: res.body.cancel_url,
-            es: es,
-            lines: [],
+            stream: stream,
+            tail: [],
             done: false,
           };
           setScriptButtonRunning(true);
@@ -721,35 +740,6 @@
             scriptOutStatus.className = "mono small";
           }
           setInlineBarStatus(res.body.sandboxed ? "Running (bwrap)..." : "Running...", false, false);
-          es.onmessage = function (ev) {
-            var line = String(ev.data || "");
-            appendScriptLogLine(line);
-            if (line.indexOf("[done]") === 0 || line.indexOf("[error]") === 0) {
-              var ok = line.indexOf("[done]") === 0;
-              var summary = line.replace(/^\[(done|error)\]\s*/, "");
-              if (state.scriptJob) state.scriptJob.done = true;
-              closeScriptStream();
-              if (scriptOutStatus) {
-                scriptOutStatus.textContent = summary;
-                scriptOutStatus.className = ok ? "mono small t-ok" : "mono small t-err";
-              }
-              setInlineBarStatus(summary, ok, !ok);
-              state.activeInlineBar = null;
-              ackVersion();
-              pollLabStatus();
-            }
-          };
-          es.onerror = function () {
-            if (state.scriptJob && !state.scriptJob.done) {
-              closeScriptStream();
-              if (scriptOutStatus) {
-                scriptOutStatus.textContent = "Stream disconnected";
-                scriptOutStatus.className = "mono small t-err";
-              }
-              setInlineBarStatus("Stream disconnected", false, true);
-              state.activeInlineBar = null;
-            }
-          };
         })
         .catch(function (err) {
           if (scriptOutStatus) {

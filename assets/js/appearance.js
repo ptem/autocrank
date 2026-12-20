@@ -38,18 +38,9 @@
   function decls(pal, indent) {
     return [
       indent + "--live: " + pal.live + ";",
-      indent + "--live-bg: color-mix(in srgb, " + pal.live + " 13%, transparent);",
-      indent + "--primary: " + pal.live + ";",
-      indent + "--link: " + pal.live + ";",
-      indent + "--primary-tint: color-mix(in srgb, " + pal.live + " 16%, transparent);",
-      indent + "--active-row: color-mix(in srgb, " + pal.live + " 12%, transparent);",
       indent + "--success: " + pal.success + ";",
-      indent + "--success-bg: color-mix(in srgb, " + pal.success + " 14%, transparent);",
       indent + "--warning: " + pal.warning + ";",
-      indent + "--warning-bg: color-mix(in srgb, " + pal.warning + " 15%, transparent);",
       indent + "--error: " + pal.error + ";",
-      indent + "--error-bg: color-mix(in srgb, " + pal.error + " 14%, transparent);",
-      indent + "--error-border: color-mix(in srgb, " + pal.error + " 72%, transparent);",
       indent + "--brand-accent: " + pal.brand + ";"
     ].join("\n");
   }

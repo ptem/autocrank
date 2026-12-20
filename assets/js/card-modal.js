@@ -646,9 +646,7 @@
       if (el.hasAttribute("data-cm-copy-text")) {
         ev.preventDefault();
         var txt = el.getAttribute("data-cm-copy-text");
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(txt).then(function () { showToast("Copied " + txt); }).catch(function () {});
-        }
+        dom.copyText(txt).then(function () { showToast("Copied " + txt); }).catch(function () {});
         return;
       }
       if (el.hasAttribute("data-cm-run-check")) {

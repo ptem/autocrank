@@ -692,8 +692,8 @@ fn render_stats_audit_bar(audit_report: Option<&AuditReport>) -> (String, String
         <span class="small muted tabular">{hv}/{total} human-verified &middot; {blocker_lbl} &middot; commit <code>{git}</code> &middot; root <code>{root}</code></span>
       </div>
       <div class="stats-actions">
-        <button type="button" title="Copy Merkle-bound hand-off audit dossier (Markdown)" onclick="copyStatsPayload(this, 'stats-audit-md-payload', true)">Copy Audit Markdown</button>
-        <button type="button" title="Copy Merkle-bound hand-off audit dossier (JSON)" onclick="copyStatsPayload(this, 'stats-audit-json-payload', false)">Copy Audit JSON</button>
+        <button type="button" title="Copy Merkle-bound hand-off audit dossier (Markdown)" data-copy-payload="stats-audit-md-payload" data-copy-unwrap="1">Copy Audit Markdown</button>
+        <button type="button" title="Copy Merkle-bound hand-off audit dossier (JSON)" data-copy-payload="stats-audit-json-payload">Copy Audit JSON</button>
       </div>
     </div>"#,
         hv = rep.counts.tier_2_clean_human_verified,
@@ -900,8 +900,8 @@ pub fn render_stats_page(
         </div>
       </div>
       <div class="stats-actions">
-        <button type="button" title="Copy full Markdown report including advanced metrics" onclick="copyStatsPayload(this, 'stats-md-payload', true)">Copy Markdown</button>
-        <button type="button" title="Copy full JSON snapshot including advanced metrics" onclick="copyStatsPayload(this, 'stats-json-payload', false)">Copy JSON</button>
+        <button type="button" title="Copy full Markdown report including advanced metrics" data-copy-payload="stats-md-payload" data-copy-unwrap="1">Copy Markdown</button>
+        <button type="button" title="Copy full JSON snapshot including advanced metrics" data-copy-payload="stats-json-payload">Copy JSON</button>
       </div>
     </div>
 

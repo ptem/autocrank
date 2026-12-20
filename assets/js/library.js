@@ -204,19 +204,9 @@
   }
 
   function copyText(text, label) {
-    var str = String(text || "");
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      navigator.clipboard.writeText(str).then(function () { L.showToast(label || "Copied"); }).catch(function () { fallbackCopy(str, label); });
-    } else fallbackCopy(str, label);
-  }
-
-  function fallbackCopy(str, label) {
-    try {
-      var ta = document.createElement("textarea");
-      ta.value = str; ta.style.position = "fixed"; ta.style.opacity = "0";
-      document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
-      L.showToast(label || "Copied");
-    } catch (_) { L.showToast("Copy failed"); }
+    window.Autocrank.dom.copyText(text)
+      .then(function () { L.showToast(label || "Copied"); })
+      .catch(function () { L.showToast("Copy failed"); });
   }
 
   function formatBibtexEntry(src) {
@@ -1627,6 +1617,14 @@
     }
     document.addEventListener("pointerup", finishSplitDrag);
     document.addEventListener("pointercancel", finishSplitDrag);
+    document.addEventListener("dblclick", function (ev) {
+      if (ev.target && ev.target.id === "lib-splitter") {
+        L.state.splitPct = 50;
+        var sp = L.byId("lib-split-two");
+        if (sp) sp.style.setProperty("--lib-split-pct", "50%");
+        L.savePref("autocrank_lib_split_pct", 50);
+      }
+    });
 
     document.addEventListener("submit", function (ev) {
       var form = ev.target;

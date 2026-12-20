@@ -3,14 +3,14 @@ use super::{
     render_inline_row,
 };
 use crate::manuscript::{
-    BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperMargins, PaperPreset,
-    ThmNumbering, load_global_manuscript_format, resolve_manuscript_format,
+    ManuscriptFormatConfig, load_global_manuscript_format, resolve_manuscript_format,
 };
 use crate::markdown::escape_html;
 use crate::model::{EffortLevel, VerificationMode};
 use crate::settings::{
     DriverProbe, format_command_vec, inspect_env_tools, inspect_flake_nix, normalize_theme,
 };
+use crate::web::views::ui::render_manuscript_format_selects;
 use crate::workspace::{ThreadData, Workspace};
 
 fn render_manuscript_format_settings_block(ws: &Workspace, slug: &str, csrf: &str) -> String {
@@ -24,137 +24,7 @@ fn render_manuscript_format_settings_block(ws: &Workspace, slug: &str, csrf: &st
                       cfg: &ManuscriptFormatConfig,
                       inh: &crate::manuscript::ResolvedManuscriptFormat|
      -> String {
-        let sel = |cur: Option<&str>, v: &str, lbl: &str| -> String {
-            let s = if cur == Some(v) { " selected" } else { "" };
-            format!(r#"<option value="{v}"{s}>{lbl}</option>"#)
-        };
-        let p_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
-            if cfg.preset.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            escape_html(inh.preset.label()),
-            sel(
-                cfg.preset.map(PaperPreset::as_str),
-                "amsart",
-                "AMS preprint (arXiv)"
-            ),
-            sel(
-                cfg.preset.map(PaperPreset::as_str),
-                "amsjournal",
-                "AMS journal (strict)"
-            ),
-            sel(
-                cfg.preset.map(PaperPreset::as_str),
-                "article",
-                "Standard article"
-            ),
-            sel(
-                cfg.preset.map(PaperPreset::as_str),
-                "custom",
-                "Custom preamble"
-            ),
-        );
-        let f_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
-            if cfg.font_size.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            inh.font_size.as_str(),
-            sel(cfg.font_size.map(PaperFontSize::as_str), "10pt", "10pt"),
-            sel(cfg.font_size.map(PaperFontSize::as_str), "11pt", "11pt"),
-            sel(cfg.font_size.map(PaperFontSize::as_str), "12pt", "12pt"),
-        );
-        let m_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
-            if cfg.margins.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            escape_html(inh.margins.label()),
-            sel(
-                cfg.margins.map(PaperMargins::as_str),
-                "default",
-                "Preset default"
-            ),
-            sel(
-                cfg.margins.map(PaperMargins::as_str),
-                "1in",
-                "1 in (6.5 in text)"
-            ),
-            sel(
-                cfg.margins.map(PaperMargins::as_str),
-                "1.25in",
-                "1.25 in (6.0 in text)"
-            ),
-            sel(
-                cfg.margins.map(PaperMargins::as_str),
-                "0.75in",
-                "0.75 in (7.0 in text)"
-            ),
-        );
-        let e_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}"#,
-            if cfg.eq_numbering.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            inh.eq_numbering.as_str(),
-            sel(
-                cfg.eq_numbering.map(EqNumbering::as_str),
-                "reqno",
-                "Right (reqno)"
-            ),
-            sel(
-                cfg.eq_numbering.map(EqNumbering::as_str),
-                "leqno",
-                "Left (leqno)"
-            ),
-        );
-        let t_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
-            if cfg.thm_numbering.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            inh.thm_numbering.as_str(),
-            sel(
-                cfg.thm_numbering.map(ThmNumbering::as_str),
-                "section",
-                "By section"
-            ),
-            sel(
-                cfg.thm_numbering.map(ThmNumbering::as_str),
-                "subsection",
-                "By subsection"
-            ),
-            sel(
-                cfg.thm_numbering.map(ThmNumbering::as_str),
-                "global",
-                "Global"
-            ),
-        );
-        let b_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
-            if cfg.bib_style.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            inh.bib_style.as_str(),
-            sel(cfg.bib_style.map(BibStyle::as_str), "amsalpha", "amsalpha"),
-            sel(cfg.bib_style.map(BibStyle::as_str), "amsplain", "amsplain"),
-            sel(cfg.bib_style.map(BibStyle::as_str), "alpha", "alpha"),
-            sel(cfg.bib_style.map(BibStyle::as_str), "plain", "plain"),
-        );
-        let extra = escape_html(cfg.extra_preamble.as_deref().unwrap_or(""));
+        let opts = render_manuscript_format_selects(cfg, inh);
         format!(
             r#"<form method="post" action="/settings/manuscript-format" class="settings-stack-row" data-shared-form="manuscript-{scope}" data-no-dirty="1" data-search-item="1" data-search-terms="manuscript paper formatting latex tex header preamble amsart article margins page width font size bibliography equation theorem numbering {scope} project.toml global">
   <input type="hidden" name="csrf" value="{csrf}" />
@@ -177,7 +47,14 @@ fn render_manuscript_format_settings_block(ws: &Workspace, slug: &str, csrf: &st
     <button type="button" data-settings-discard="manuscript-{scope}" hidden>Discard</button>
     <button type="submit">Save {scope} formatting</button>
   </div>
-</form>"#
+</form>"#,
+            p_opts = opts.preset,
+            f_opts = opts.font_size,
+            m_opts = opts.margins,
+            e_opts = opts.eq_numbering,
+            t_opts = opts.thm_numbering,
+            b_opts = opts.bib_style,
+            extra = opts.extra_preamble,
         )
     };
 

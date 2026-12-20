@@ -1,9 +1,7 @@
-use crate::manuscript::{
-    BibStyle, EqNumbering, ManuscriptFormatConfig, PaperFontSize, PaperMargins, PaperPreset,
-    ResolvedManuscriptFormat, ThmNumbering,
-};
+use crate::manuscript::{ManuscriptFormatConfig, ResolvedManuscriptFormat};
 use crate::markdown::escape_html;
 use crate::web::types::AccessMode;
+use crate::web::views::ui::render_manuscript_format_selects;
 
 use crate::workspace::Workspace;
 
@@ -134,141 +132,7 @@ pub(super) fn render_manuscript_dialogs(
     if let (Some(slug), Some(inh)) = (slug, inherited_fmt) {
         let cur = paper_fmt.cloned().unwrap_or_default();
         let slug_esc = escape_html(slug);
-        let sel_opt = |cur_val: Option<&str>, val: &str, lbl: &str| -> String {
-            let sel = if cur_val == Some(val) {
-                " selected"
-            } else {
-                ""
-            };
-            format!(r#"<option value="{val}"{sel}>{lbl}</option>"#)
-        };
-        let preset_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
-            if cur.preset.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            escape_html(inh.preset.label()),
-            sel_opt(
-                cur.preset.map(PaperPreset::as_str),
-                "amsart",
-                "AMS preprint (arXiv)"
-            ),
-            sel_opt(
-                cur.preset.map(PaperPreset::as_str),
-                "amsjournal",
-                "AMS journal (strict)"
-            ),
-            sel_opt(
-                cur.preset.map(PaperPreset::as_str),
-                "article",
-                "Standard article"
-            ),
-            sel_opt(
-                cur.preset.map(PaperPreset::as_str),
-                "custom",
-                "Custom preamble"
-            ),
-        );
-        let fsize_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
-            if cur.font_size.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            inh.font_size.as_str(),
-            sel_opt(cur.font_size.map(PaperFontSize::as_str), "10pt", "10pt"),
-            sel_opt(cur.font_size.map(PaperFontSize::as_str), "11pt", "11pt"),
-            sel_opt(cur.font_size.map(PaperFontSize::as_str), "12pt", "12pt"),
-        );
-        let margin_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
-            if cur.margins.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            escape_html(inh.margins.label()),
-            sel_opt(
-                cur.margins.map(PaperMargins::as_str),
-                "default",
-                "Preset default"
-            ),
-            sel_opt(
-                cur.margins.map(PaperMargins::as_str),
-                "1in",
-                "1 in (6.5 in text)"
-            ),
-            sel_opt(
-                cur.margins.map(PaperMargins::as_str),
-                "1.25in",
-                "1.25 in (6.0 in text)"
-            ),
-            sel_opt(
-                cur.margins.map(PaperMargins::as_str),
-                "0.75in",
-                "0.75 in (7.0 in text)"
-            ),
-        );
-        let eq_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}"#,
-            if cur.eq_numbering.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            inh.eq_numbering.as_str(),
-            sel_opt(
-                cur.eq_numbering.map(EqNumbering::as_str),
-                "reqno",
-                "Right (reqno)"
-            ),
-            sel_opt(
-                cur.eq_numbering.map(EqNumbering::as_str),
-                "leqno",
-                "Left (leqno)"
-            ),
-        );
-        let thm_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}"#,
-            if cur.thm_numbering.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            inh.thm_numbering.as_str(),
-            sel_opt(
-                cur.thm_numbering.map(ThmNumbering::as_str),
-                "section",
-                "By section (1.1)"
-            ),
-            sel_opt(
-                cur.thm_numbering.map(ThmNumbering::as_str),
-                "subsection",
-                "By subsection (1.1.1)"
-            ),
-            sel_opt(
-                cur.thm_numbering.map(ThmNumbering::as_str),
-                "global",
-                "Global (1, 2, 3)"
-            ),
-        );
-        let bib_opts = format!(
-            r#"<option value="inherit"{}>Inherit ({})</option>{}{}{}{}"#,
-            if cur.bib_style.is_none() {
-                " selected"
-            } else {
-                ""
-            },
-            inh.bib_style.as_str(),
-            sel_opt(cur.bib_style.map(BibStyle::as_str), "amsalpha", "amsalpha"),
-            sel_opt(cur.bib_style.map(BibStyle::as_str), "amsplain", "amsplain"),
-            sel_opt(cur.bib_style.map(BibStyle::as_str), "alpha", "alpha"),
-            sel_opt(cur.bib_style.map(BibStyle::as_str), "plain", "plain"),
-        );
-        let extra_val = escape_html(cur.extra_preamble.as_deref().unwrap_or(""));
+        let opts = render_manuscript_format_selects(&cur, inh);
 
         out.push_str(&format!(
             r##"<dialog id="ms-format-dialog" class="confirm-dialog ms-modal-wide" aria-labelledby="ms-format-title">
@@ -304,7 +168,14 @@ pub(super) fn render_manuscript_dialogs(
       <button type="submit" class="btn primary">Save formatting</button>
     </div>
   </form>
-</dialog>"##
+</dialog>"##,
+            preset_opts = opts.preset,
+            fsize_opts = opts.font_size,
+            margin_opts = opts.margins,
+            eq_opts = opts.eq_numbering,
+            thm_opts = opts.thm_numbering,
+            bib_opts = opts.bib_style,
+            extra_val = opts.extra_preamble,
         ));
     }
 

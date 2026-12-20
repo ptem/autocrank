@@ -69,10 +69,10 @@
     "src/web/views/ledger_sym.rs::split_top_level_math_separators": 8
   },
   "css_health": {
-    "loc": 12675,
+    "loc": 12654,
     "unused_tokens": 0,
-    "unused_classes": 4,
-    "far_duplicate_selectors": 9,
+    "unused_classes": 0,
+    "far_duplicate_selectors": 0,
     "important_count": 13
   }
 }

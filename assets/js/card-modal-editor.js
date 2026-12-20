@@ -1015,9 +1015,7 @@
     if (act === "copy-draft" && draft && st) {
       ev.preventDefault();
       var fullMd = editMode === "raw" ? draft.raw : synthesizeRawMd(st, draft);
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(fullMd).then(function () { cm().showToast("Copied full .md draft"); }).catch(function () {});
-      }
+      dom.copyText(fullMd).then(function () { cm().showToast("Copied full .md draft"); }).catch(function () {});
       return true;
     }
     if (act === "reload-disk") {

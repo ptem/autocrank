@@ -187,29 +187,7 @@ function toggleRail(side) {
 }
 
 function writeClipboardText(text) {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    return navigator.clipboard.writeText(text).catch(function () {
-      return fallbackCopyText(text);
-    });
-  }
-  return fallbackCopyText(text);
-}
-
-function fallbackCopyText(text) {
-  return new Promise(function (resolve, reject) {
-    var ta = document.createElement("textarea");
-    ta.value = String(text == null ? "" : text);
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    var ok = false;
-    try { ok = document.execCommand("copy"); } catch (_) {}
-    document.body.removeChild(ta);
-    if (ok) resolve();
-    else reject(new Error("copy failed"));
-  });
+  return window.Autocrank.dom.copyText(text);
 }
 
 function flashButtonLabel(btn, nextLabel, ms) {
@@ -317,6 +295,35 @@ document.addEventListener("click", function (ev) {
       fidBtn.getAttribute("data-fid-ref-id") || "",
       fidBtn.getAttribute("data-fid-err-id") || ""
     );
+    return;
+  }
+  var copyPayloadBtn = ev.target && ev.target.closest && ev.target.closest("[data-copy-payload]");
+  if (copyPayloadBtn) {
+    ev.preventDefault();
+    copyStatsPayload(
+      copyPayloadBtn,
+      copyPayloadBtn.getAttribute("data-copy-payload") || "",
+      copyPayloadBtn.getAttribute("data-copy-unwrap") === "1"
+    );
+    return;
+  }
+  var dismissBtn = ev.target && ev.target.closest && ev.target.closest("[data-dismiss-parent]");
+  if (dismissBtn && dismissBtn.parentElement) {
+    ev.preventDefault();
+    dismissBtn.parentElement.remove();
+    return;
+  }
+  var reloadBtn = ev.target && ev.target.closest && ev.target.closest("[data-reload-page]");
+  if (reloadBtn) {
+    ev.preventDefault();
+    reloadPreservingScroll();
+  }
+});
+
+document.addEventListener("change", function (ev) {
+  var sel = ev.target && ev.target.closest && ev.target.closest("[data-switch-thread]");
+  if (sel && typeof window.Autocrank.switchThread === "function") {
+    window.Autocrank.switchThread(sel);
   }
 });
 
@@ -965,23 +972,18 @@ document.addEventListener("DOMContentLoaded", function () {
           });
       });
     }
-    var firstMsg = true;
-    var appender = window.Autocrank.dom.createLogAppender(pre, { clearOnFirst: clearPlaceholder });
-    var es = new EventSource(streamUrl);
-    if (!cfg.localOnly) window.Autocrank.jobES = es;
-    es.onmessage = function (e) {
-      firstMsg = false;
-      appender.push(e.data);
-      if (e.data.indexOf("[done]") === 0) {
-        appender.flushNow();
-        es.close();
+    var handle = window.Autocrank.dom.streamJob(pre, {
+      streamUrl: streamUrl,
+      clearOnFirst: clearPlaceholder,
+      stickToBottom: false,
+      localOnly: !!cfg.localOnly,
+      onDone: function (line, wasCancelled) {
         if (cancelBtn) cancelBtn.hidden = true;
         if (refBtn) refBtn.hidden = false;
-        var wasCancelled = e.data.indexOf("[done] cancelled") === 0;
         var doneLabel = wasCancelled ? "Cancelled" : "Finished";
         if (typeof cfg.onDone === "function") {
           if (st) st.textContent = doneLabel;
-          cfg.onDone(e.data, wasCancelled);
+          cfg.onDone(line, wasCancelled);
           return;
         }
         if (autoRefresh && redirectUrl) {
@@ -1001,27 +1003,22 @@ document.addEventListener("DOMContentLoaded", function () {
         } else if (st) {
           st.textContent = doneLabel;
         }
-      } else if (e.data.indexOf("[error]") === 0) {
-        appender.flushNow();
+      },
+      onError: function (line, hadNoMsg) {
         if (cancelBtn) cancelBtn.hidden = true;
-        if (st) st.textContent = "Failed";
+        if (hadNoMsg && clearPlaceholder) pre.textContent = "Stream unavailable or expired.\n";
+        if (line === "[error] stream closed") {
+          if (st && (st.textContent === "Running..." || st.textContent === "Running\u2026")) {
+            st.textContent = "Stream closed";
+          }
+        } else if (st) {
+          st.textContent = "Failed";
+        }
         if (refBtn) refBtn.hidden = false;
-        es.close();
-        if (typeof cfg.onError === "function") cfg.onError(e.data);
-      }
-    };
-    es.onerror = function () {
-      appender.flushNow();
-      es.close();
-      if (cancelBtn) cancelBtn.hidden = true;
-      if (firstMsg && clearPlaceholder) pre.textContent = "Stream unavailable or expired.\n";
-      if (st && (st.textContent === "Running..." || st.textContent === "Running\u2026")) {
-        st.textContent = "Stream closed";
-      }
-      if (refBtn) refBtn.hidden = false;
-      if (typeof cfg.onError === "function") cfg.onError("[error] stream closed");
-    };
-    return es;
+        if (typeof cfg.onError === "function") cfg.onError(line);
+      },
+    });
+    return handle ? handle.es : null;
   };
 
   if (document.getElementById("job-live-log") || document.getElementById("note-job-log")) {

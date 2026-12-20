@@ -210,22 +210,21 @@ pub(crate) async fn bounded_gunzip(raw_bytes: &[u8], max_bytes: u64) -> Result<O
         .ok_or_else(|| anyhow!("missing gunzip stdout"))?;
     let input = raw_bytes.to_vec();
     let work = async move {
-        let write_fut = async move {
+        let writer = tokio::spawn(async move {
             let _ = stdin.write_all(&input).await;
             let _ = stdin.shutdown().await;
-        };
-        let read_fut = async move {
-            let mut out = Vec::new();
-            let mut limited = stdout.take(max_bytes.saturating_add(1));
-            limited.read_to_end(&mut out).await?;
-            Ok::<Vec<u8>, std::io::Error>(out)
-        };
-        let ((), read_res) = tokio::join!(write_fut, read_fut);
-        let out = read_res?;
-        if (out.len() as u64) > max_bytes {
+        });
+        let mut out = Vec::new();
+        let mut limited = stdout.take(max_bytes.saturating_add(1));
+        let read_res = limited.read_to_end(&mut out).await;
+        drop(limited);
+        if read_res.is_ok() && (out.len() as u64) > max_bytes {
+            writer.abort();
             let _ = child.kill().await;
             bail!("gzip payload exceeded {max_bytes} byte limit");
         }
+        let _ = writer.await;
+        read_res?;
         let status = child.wait().await?;
         if !status.success() {
             return Ok(None);

@@ -192,18 +192,9 @@ impl ResolvedCustomTheme {
     fn css_declarations(&self, indent: &str) -> String {
         format!(
             "{indent}--live: {live};\n\
-{indent}--live-bg: color-mix(in srgb, {live} 13%, transparent);\n\
-{indent}--primary: {live};\n\
-{indent}--link: {live};\n\
-{indent}--primary-tint: color-mix(in srgb, {live} 16%, transparent);\n\
-{indent}--active-row: color-mix(in srgb, {live} 12%, transparent);\n\
 {indent}--success: {ok};\n\
-{indent}--success-bg: color-mix(in srgb, {ok} 14%, transparent);\n\
 {indent}--warning: {warn};\n\
-{indent}--warning-bg: color-mix(in srgb, {warn} 15%, transparent);\n\
 {indent}--error: {err};\n\
-{indent}--error-bg: color-mix(in srgb, {err} 14%, transparent);\n\
-{indent}--error-border: color-mix(in srgb, {err} 72%, transparent);\n\
 {indent}--brand-accent: {brand};",
             live = self.live,
             ok = self.success,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{git_ok, init_git_repo, write_exec_script};
 
 #[test]
 fn detects_stray_out_of_scope_files_while_allowing_card_and_checks() {
@@ -101,29 +102,9 @@ fn stage_and_commit_excludes_stray_untracked_files_but_commits_in_scope_changes(
     crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
     crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
 
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).to_string()
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "initial"]);
+    init_git_repo(root);
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-m", "initial"]);
 
     let ws0 = Workspace::load(root).unwrap();
     std::fs::write(
@@ -140,7 +121,7 @@ fn stage_and_commit_excludes_stray_untracked_files_but_commits_in_scope_changes(
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (tx, mut rx) = broadcast::channel::<String>(16);
-    let before_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+    let before_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
     rt.block_on(async {
         let ws_post = Workspace::load(root).ok();
         stage_and_commit_worker_changes(WorkerCommitCtx {
@@ -158,7 +139,7 @@ fn stage_and_commit_excludes_stray_untracked_files_but_commits_in_scope_changes(
         .unwrap();
     });
 
-    let committed = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
+    let committed = git_ok(root, &["show", "--name-only", "--pretty=format:", "HEAD"]);
     assert!(
         committed.contains("threads/t1/cards/c1.md"),
         "expected modified card committed, got:\n{committed}"
@@ -192,23 +173,8 @@ fn stage_and_commit_reverts_tracked_stray_and_out_of_scope_renames() {
     crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
     crate::workspace::create_card(root, "t1", "other", "Other", CardKind::Claim).unwrap();
     crate::workspace::create_card(root, "t1", "moved", "Moved", CardKind::Claim).unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).to_string()
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
+    let git = |args: &[&str]| git_ok(root, args);
+    init_git_repo(root);
     git(&["add", "-A"]);
     git(&["commit", "-m", "initial"]);
 
@@ -242,7 +208,7 @@ fn stage_and_commit_reverts_tracked_stray_and_out_of_scope_renames() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (tx, _rx) = broadcast::channel::<String>(16);
-    let before_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+    let before_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
     rt.block_on(async {
         let ws_post = Workspace::load(root).ok();
         stage_and_commit_worker_changes(WorkerCommitCtx {
@@ -260,7 +226,7 @@ fn stage_and_commit_reverts_tracked_stray_and_out_of_scope_renames() {
         .unwrap();
     });
 
-    let committed = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
+    let committed = git_ok(root, &["show", "--name-only", "--pretty=format:", "HEAD"]);
     assert!(committed.contains("threads/t1/cards/c1.md"));
     assert!(committed.contains("threads/t1/formal/Helper.lean"));
     assert!(
@@ -425,14 +391,8 @@ fn cook_allows_check_only_fix_and_halts_aba_oscillation_before_redundant_referee
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
-    std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
     let chk = root.join("threads/t1/checks/c1.sh");
-    std::fs::write(&chk, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&chk, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&chk, "#!/bin/sh\nexit 0\n");
     std::fs::write(
         root.join("threads/t1/cards/c1.md"),
         "+++\ntitle = \"Target\"\n[[checks]]\nid = \"chk1\"\nkind = \"falsification\"\npath = \"checks/c1.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every $n \\ge 1$, $h(n) = n$.\n\n## Proof\n\nState A proof by direct definition.\n",
@@ -1786,23 +1746,8 @@ fn worker_direct_commit_collapses_reverts_out_of_scope_and_drift_flags_def_and_p
     crate::workspace::create_card(root, "t1", "def1", "Base def", CardKind::Definition).unwrap();
     crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
     crate::workspace::create_card(root, "t1", "other", "Other", CardKind::Claim).unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).to_string()
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
+    let git = |args: &[&str]| git_ok(root, args);
+    init_git_repo(root);
     git(&["add", "-A"]);
     git(&["commit", "-m", "initial"]);
 
@@ -1858,7 +1803,7 @@ fn worker_direct_commit_collapses_reverts_out_of_scope_and_drift_flags_def_and_p
         orig_proj,
         "project.toml edit inside worker git commit must be reverted"
     );
-    let committed = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
+    let committed = git_ok(root, &["show", "--name-only", "--pretty=format:", "HEAD"]);
     assert!(committed.contains("threads/t1/cards/c1.md"));
     assert!(!committed.contains("def1.md"));
     assert!(!committed.contains("project.toml"));
@@ -2003,23 +1948,8 @@ fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&forge_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).to_string()
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
+    let git = |args: &[&str]| git_ok(root, args);
+    init_git_repo(root);
     git(&["add", "-A"]);
     git(&["commit", "-m", "initial"]);
 
@@ -2048,7 +1978,7 @@ fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
     // Unset local Git identity -> `stage_and_commit_worker_changes` must propagate Err!
     git(&["config", "user.name", ""]);
     git(&["config", "user.email", ""]);
-    let before_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+    let before_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
     std::fs::write(
         root.join("threads/t1/cards/c1.md"),
         "+++\ntitle = \"Target\"\n+++\n\n## Statement\n\nTarget.\n\n## Proof\n\nEdited proof.\n",

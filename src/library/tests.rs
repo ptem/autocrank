@@ -2220,3 +2220,59 @@ fn p0_verify_all_skips_flagged_search_uses_effective_status_and_evidence_skips_s
         );
     }
 }
+
+#[tokio::test]
+async fn bounded_gunzip_handles_valid_non_gzip_corrupt_and_bombs() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let gzip_bytes = |input: &[u8]| -> Vec<u8> {
+        let mut child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn gzip");
+        child.stdin.as_mut().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "gzip failed");
+        out.stdout
+    };
+
+    // 1. Plain non-gzip bytes return Ok(None) without spawning gunzip.
+    assert!(
+        ingest::bounded_gunzip(b"plain text not gzip", 1024)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Valid gzip payload within cap roundtrips exactly.
+    let payload = b"Theorem 1.1: spectral expansion holds.\n".repeat(16);
+    let gz = gzip_bytes(&payload);
+    let unpacked = ingest::bounded_gunzip(&gz, payload.len() as u64)
+        .await
+        .unwrap()
+        .expect("valid gzip should unpack");
+    assert_eq!(unpacked, payload);
+
+    // 3. Gzip bomb expanding well beyond max_bytes is rejected immediately with byte-cap error.
+    let bomb_raw = vec![0u8; 256 * 1024];
+    let bomb_gz = gzip_bytes(&bomb_raw);
+    let err = ingest::bounded_gunzip(&bomb_gz, 1024)
+        .await
+        .expect_err("gzip bomb must be rejected");
+    assert!(
+        err.to_string().contains("exceeded 1024 byte limit"),
+        "unexpected bomb error: {err}"
+    );
+
+    // 4. Corrupt gzip stream (magic header + garbage) returns Ok(None).
+    let corrupt = [0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
+    assert!(
+        ingest::bounded_gunzip(&corrupt, 1024)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

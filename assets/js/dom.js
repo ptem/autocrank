@@ -173,11 +173,146 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
   }
 
+  function fallbackCopyText(text) {
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement("textarea");
+      ta.value = String(text == null ? "" : text);
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (_) {}
+      document.body.removeChild(ta);
+      if (ok) resolve();
+      else reject(new Error("copy failed"));
+    });
+  }
+
+  function copyText(text) {
+    var str = String(text == null ? "" : text);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      return navigator.clipboard.writeText(str).catch(function () {
+        return fallbackCopyText(str);
+      });
+    }
+    return fallbackCopyText(str);
+  }
+
+  function bindDialog(dlg, opts) {
+    if (!dlg || dlg.dataset.acDialogBound === "1") return;
+    dlg.dataset.acDialogBound = "1";
+    var o = opts || {};
+    var backdropDown = false;
+    dlg.addEventListener("pointerdown", function (ev) {
+      backdropDown = ev.target === dlg;
+    });
+    dlg.addEventListener("click", function (ev) {
+      if (!backdropDown || ev.target !== dlg) {
+        backdropDown = false;
+        return;
+      }
+      backdropDown = false;
+      if (typeof o.onBackdropClose === "function") {
+        o.onBackdropClose(ev);
+      } else if (dlg.open) {
+        dlg.close();
+      }
+    });
+    if (typeof o.onClose === "function") {
+      dlg.addEventListener("close", o.onClose);
+    }
+  }
+
+  function bindDragHandle(handle, opts) {
+    if (!handle || !opts) return;
+    var active = false;
+    var dragClass = opts.draggingClass || "is-dragging";
+    handle.addEventListener("pointerdown", function (ev) {
+      if (typeof opts.canStart === "function" && !opts.canStart(ev)) return;
+      active = true;
+      handle.classList.add(dragClass);
+      try { if (handle.setPointerCapture) handle.setPointerCapture(ev.pointerId); } catch (_) {}
+      ev.preventDefault();
+      if (typeof opts.onStart === "function") opts.onStart(ev);
+    });
+    handle.addEventListener("pointermove", function (ev) {
+      if (!active) return;
+      if (typeof opts.onMove === "function") opts.onMove(ev);
+    });
+    function finish(ev) {
+      if (!active) return;
+      active = false;
+      handle.classList.remove(dragClass);
+      try { if (handle.releasePointerCapture && ev && ev.pointerId != null) handle.releasePointerCapture(ev.pointerId); } catch (_) {}
+      if (typeof opts.onEnd === "function") opts.onEnd(ev);
+    }
+    handle.addEventListener("pointerup", finish);
+    handle.addEventListener("pointercancel", finish);
+    if (typeof opts.onReset === "function") {
+      handle.addEventListener("dblclick", function (ev) {
+        opts.onReset(ev);
+      });
+    }
+  }
+
+  function streamJob(preEl, opts) {
+    var cfg = opts || {};
+    var url = cfg.streamUrl || (preEl && preEl.getAttribute("data-job-stream-url")) || "";
+    if (!url || typeof EventSource !== "function") return null;
+    var appender = preEl
+      ? createLogAppender(preEl, {
+          clearOnFirst: !!cfg.clearOnFirst,
+          stickToBottom: cfg.stickToBottom !== false,
+        })
+      : null;
+    var es = new EventSource(url);
+    if (!cfg.localOnly) window.Autocrank.jobES = es;
+    var closed = false;
+    var firstMsg = true;
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      if (appender) appender.flushNow();
+      try { es.close(); } catch (_) {}
+      if (!cfg.localOnly && window.Autocrank.jobES === es) window.Autocrank.jobES = null;
+    }
+
+    es.onmessage = function (ev) {
+      if (closed) return;
+      firstMsg = false;
+      var line = ev.data == null ? "" : String(ev.data);
+      if (appender) appender.push(line);
+      if (typeof cfg.onLine === "function") cfg.onLine(line);
+      if (line.indexOf("[done]") === 0) {
+        close();
+        var wasCancelled = line.indexOf("[done] cancelled") === 0;
+        if (typeof cfg.onDone === "function") cfg.onDone(line, wasCancelled);
+      } else if (line.indexOf("[error]") === 0) {
+        close();
+        if (typeof cfg.onError === "function") cfg.onError(line, false);
+      }
+    };
+    es.onerror = function () {
+      if (closed) return;
+      var hadNoMsg = firstMsg;
+      close();
+      if (typeof cfg.onError === "function") cfg.onError("[error] stream closed", hadNoMsg);
+    };
+
+    return { es: es, close: close, appender: appender };
+  }
+
   window.Autocrank.dom = {
     esc: esc,
     byId: byId,
     el: el,
     isTypingInput: isTypingInput,
+    copyText: copyText,
+    bindDialog: bindDialog,
+    bindDragHandle: bindDragHandle,
     csrf: csrf,
     csrfHeaders: csrfHeaders,
     extractHttpError: extractHttpError,
@@ -186,6 +321,7 @@
     postJson: postJson,
     postForm: postForm,
     createLogAppender: createLogAppender,
+    streamJob: streamJob,
   };
 
   window.Autocrank.renderMathLazy = function (scroller, blocks, opts) {

@@ -652,13 +652,13 @@ pub fn render_ledger_page(
     let mut flash_html = String::new();
     if let Some(m) = flash.map(str::trim).filter(|s| !s.is_empty()) {
         flash_html.push_str(&format!(
-            r#"<div class="conv-flash" id="conv-flash"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
+            r#"<div class="conv-flash" id="conv-flash"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" data-dismiss-parent="1" aria-label="Dismiss">&times;</button></div>"#,
             escape_html(m)
         ));
     }
     if let Some(e) = err_flash.map(str::trim).filter(|s| !s.is_empty()) {
         flash_html.push_str(&format!(
-            r#"<div class="conv-flash err" id="conv-flash-err" role="alert"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
+            r#"<div class="conv-flash err" id="conv-flash-err" role="alert"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" data-dismiss-parent="1" aria-label="Dismiss">&times;</button></div>"#,
             escape_html(e)
         ));
     }
