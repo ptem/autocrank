@@ -362,6 +362,7 @@ impl GitBatchReader {
     }
 
     fn fetch_uncached(&mut self, spec: &str) -> Option<Vec<u8>> {
+        const MAX_GIT_BATCH_BLOB_BYTES: u64 = 32 * 1024 * 1024;
         if !self.ensure_started() {
             return None;
         }
@@ -382,9 +383,28 @@ impl GitBatchReader {
             return None;
         }
         let mut parts = line.split_whitespace();
-        let _oid = parts.next()?;
-        let obj_type = parts.next()?;
-        let size: usize = parts.next()?.parse().ok()?;
+        let (Some(_oid), Some(obj_type), Some(size_str)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            self.shutdown();
+            self.failed = true;
+            return None;
+        };
+        let Ok(size_u64) = size_str.parse::<u64>() else {
+            self.shutdown();
+            self.failed = true;
+            return None;
+        };
+        if size_u64 > MAX_GIT_BATCH_BLOB_BYTES {
+            // Kill and reap `cat-file --batch` without poisoning `self.failed`, so subsequent
+            // normal-sized reads lazily respawn a clean batch reader without draining gigabytes.
+            self.shutdown();
+            return None;
+        }
+        let Ok(size) = usize::try_from(size_u64) else {
+            self.shutdown();
+            return None;
+        };
         let mut buf = vec![0u8; size];
         if stdout.read_exact(&mut buf).is_err() {
             self.shutdown();
@@ -405,6 +425,7 @@ impl GitBatchReader {
         if let Some((mut child, stdin, stdout)) = self.child.take() {
             drop(stdin);
             drop(stdout);
+            let _ = child.kill();
             let _ = child.wait();
         }
     }
@@ -728,6 +749,12 @@ mod tests {
         assert_eq!(
             reader.read_workspace_blob(&oid, "nested.txt"),
             Some(b"nested-body\n".as_slice())
+        );
+        // After an explicit kill/shutdown (as on oversize blob rejection), reader respawns lazily.
+        reader.shutdown();
+        assert_eq!(
+            reader.read_repo_blob(&oid, "root.txt"),
+            Some(b"root-body\n".as_slice())
         );
 
         // Git ref validation blocks option injection while accepting HEAD and 7..=64 hex OIDs.

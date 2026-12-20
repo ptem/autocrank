@@ -333,27 +333,44 @@ pub async fn render_pdf_pages(
         for pg in first..=last {
             wanted_pages.insert(pg);
         }
-        let out = Command::new("pdftoppm")
-            .args([
-                "-png",
-                "-r",
-                &clamped_dpi.to_string(),
-                "-f",
-                &first.to_string(),
-                "-l",
-                &last.to_string(),
-            ])
-            .arg(&pdf_path)
-            .arg(&prefix)
-            .output()
+        let page_count = u64::from(last.saturating_sub(first).saturating_add(1));
+        let range_timeout = std::time::Duration::from_secs(
+            20u64.saturating_add(page_count.saturating_mul(5)).min(180),
+        );
+        let mut cmd = Command::new("pdftoppm");
+        cmd.args([
+            "-png",
+            "-r",
+            &clamped_dpi.to_string(),
+            "-f",
+            &first.to_string(),
+            "-l",
+            &last.to_string(),
+        ])
+        .arg(&pdf_path)
+        .arg(&prefix);
+        let outcome = crate::subprocess::run_command_bounded(cmd, None, Some(range_timeout), None)
             .await
             .context("failed to run `pdftoppm` (install `poppler-utils` or enter `nix develop`)")?;
-        if !out.status.success() {
-            bail!(
-                "`pdftoppm` failed (exit {:?}): {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        match outcome {
+            crate::subprocess::RunOutcome::Completed { status, stderr, .. } => {
+                if !status.success() {
+                    bail!(
+                        "`pdftoppm` failed (exit {:?}): {}",
+                        status.code(),
+                        String::from_utf8_lossy(&stderr)
+                    );
+                }
+            }
+            crate::subprocess::RunOutcome::TimedOut => {
+                bail!(
+                    "`pdftoppm` timed out after {}s rendering pages {first}-{last}",
+                    range_timeout.as_secs()
+                );
+            }
+            crate::subprocess::RunOutcome::Cancelled => {
+                bail!("`pdftoppm` cancelled rendering pages {first}-{last}");
+            }
         }
     }
 
@@ -499,23 +516,28 @@ pub fn cached_pdf_page_count(path: &Path) -> Option<u32> {
         return *cached;
     }
 
-    let pages = std::process::Command::new("pdfinfo")
-        .arg(path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let txt = String::from_utf8_lossy(&o.stdout);
-            for line in txt.lines() {
-                if let Some(rest) = line.strip_prefix("Pages:")
-                    && let Ok(n) = rest.trim().parse::<u32>()
-                    && n > 0
-                {
-                    return Some(n);
-                }
+    let mut cmd = std::process::Command::new("pdfinfo");
+    cmd.arg(path);
+    let pages = crate::subprocess::run_command_bounded_sync(
+        cmd,
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    )
+    .ok()
+    .flatten()
+    .filter(|(st, _)| st.success())
+    .and_then(|(_, stdout)| {
+        let txt = String::from_utf8_lossy(&stdout);
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("Pages:")
+                && let Ok(n) = rest.trim().parse::<u32>()
+                && n > 0
+            {
+                return Some(n);
             }
-            None
-        });
+        }
+        None
+    });
     if let Ok(mut guard) = cache.lock() {
         if guard.len() > 512 {
             guard.clear();

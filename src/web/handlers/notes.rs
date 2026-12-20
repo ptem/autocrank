@@ -108,7 +108,7 @@ pub async fn pdf_handler(
         )
             .into_response());
     }
-    Ok(serve_pdf_file(&path, &headers, false))
+    Ok(serve_pdf_file(&path, &headers, false).await)
 }
 
 #[derive(Deserialize)]

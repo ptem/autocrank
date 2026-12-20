@@ -98,18 +98,39 @@ pub(super) async fn try_extract_pdf_pages(
     slug: &str,
     pdf_path: &Path,
 ) -> Option<String> {
+    const PDFTOTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    const PDFTOTEXT_MAX_BYTES: usize = 16 * 1024 * 1024;
     if !is_valid_slug(slug) {
         return None;
     }
-    let out = Command::new("pdftotext")
-        .args([pdf_path.to_str()?, "-"])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
+    let mut cmd = Command::new("pdftotext");
+    cmd.args([pdf_path.to_str()?, "-"]);
+    let outcome = crate::subprocess::run_command_bounded_with_policy(
+        cmd,
+        None,
+        Some(PDFTOTEXT_TIMEOUT),
+        None,
+        crate::subprocess::CapturePolicy::HeadOnly {
+            max: PDFTOTEXT_MAX_BYTES,
+        },
+    )
+    .await
+    .ok()?;
+    let crate::subprocess::RunOutcome::Completed { status, stdout, .. } = outcome else {
+        return None;
+    };
+    if !status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let bounded_slice = if stdout.len() >= PDFTOTEXT_MAX_BYTES {
+        match stdout.iter().rposition(|&b| b == b'\x0c') {
+            Some(pos) => &stdout[..pos],
+            None => &stdout[..],
+        }
+    } else {
+        &stdout[..]
+    };
+    let text = String::from_utf8_lossy(bounded_slice);
     let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
     if non_ws < 120 {
         return None;

@@ -571,7 +571,10 @@ async fn probe_openai_compat_catalog(
             if !resp.status().is_success() {
                 return None;
             }
-            resp.json::<serde_json::Value>().await.ok()
+            let bytes = super::read_bounded_http_body(resp, 2 * 1024 * 1024, &url, None)
+                .await
+                .ok()?;
+            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
         };
         if let Ok(Some(v)) = tokio::time::timeout(LOCAL_MODELS_PROBE_TIMEOUT, probe_fut).await
             && let Some(arr) = v.get("data").and_then(|d| d.as_array())

@@ -706,6 +706,44 @@ fn build_openai_compat_request_body(
     body
 }
 
+const MAX_HTTP_DRIVER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) async fn read_bounded_http_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    url_label: &str,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        bail!(
+            "HTTP response body from {url_label} ({len} bytes) exceeds limit ({max_bytes} bytes)"
+        );
+    }
+    let mut buf = Vec::new();
+    loop {
+        let next_chunk = if let Some(ref mut crx) = cancel_rx {
+            tokio::select! {
+                res = resp.chunk() => res.with_context(|| format!("failed reading HTTP body from {url_label}"))?,
+                _ = wait_for_cancel(crx) => bail!("HTTP driver request to {url_label} cancelled"),
+            }
+        } else {
+            resp.chunk()
+                .await
+                .with_context(|| format!("failed reading HTTP body from {url_label}"))?
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("HTTP response body from {url_label} exceeded limit ({max_bytes} bytes)");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn send_and_read_text_cancellable(
     req: reqwest::RequestBuilder,
     url_label: &str,
@@ -726,16 +764,10 @@ async fn send_and_read_text_cancellable(
             .with_context(|| format!("HTTP request to {url_label} failed"))?
     };
     let status = resp.status();
-    let text = if let Some(ref mut crx) = cancel_rx {
-        tokio::select! {
-            res = resp.text() => res.with_context(|| format!("failed reading HTTP body from {url_label}"))?,
-            _ = wait_for_cancel(crx) => bail!("HTTP driver request to {url_label} cancelled"),
-        }
-    } else {
-        resp.text()
-            .await
-            .with_context(|| format!("failed reading HTTP body from {url_label}"))?
-    };
+    let bytes =
+        read_bounded_http_body(resp, MAX_HTTP_DRIVER_RESPONSE_BYTES, url_label, cancel_rx).await?;
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok((status, text))
 }
 

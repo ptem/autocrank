@@ -8,7 +8,101 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 pub(crate) const MAX_JOBS_RETAINED: usize = 50;
 pub(crate) const MAX_JOB_LOG_LINES: usize = 4_000;
 pub(crate) const MAX_JOB_LOG_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_PDF_PAGE_CACHE_ENTRIES: usize = 256;
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct PdfPageCacheInner {
+    dir: Option<tempfile::TempDir>,
+    lru: VecDeque<String>,
+}
+
+/// Per-server owner-only (`0o700`) temporary cache for rendered PDF page PNGs with bounded LRU
+/// eviction. Deleted automatically when `AppState` drops on server exit.
+pub(crate) struct PdfPageCache {
+    max_entries: usize,
+    inner: Mutex<PdfPageCacheInner>,
+}
+
+impl PdfPageCache {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(PdfPageCacheInner {
+                dir: None,
+                lru: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn create_private_tempdir() -> std::io::Result<tempfile::TempDir> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("autocrank-pdf-pages-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder.tempdir()
+    }
+
+    pub(crate) fn ensure_dir(&self) -> std::io::Result<PathBuf> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref td) = guard.dir {
+            return Ok(td.path().to_path_buf());
+        }
+        let td = Self::create_private_tempdir()?;
+        let path = td.path().to_path_buf();
+        guard.dir = Some(td);
+        Ok(path)
+    }
+
+    /// Open a cached PNG under the cache lock so concurrent LRU eviction unlinking the path
+    /// cannot race an active reader on Unix.
+    pub(crate) fn open_cached(&self, key: &str) -> Option<std::fs::File> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = guard.dir.as_ref()?.path().to_path_buf();
+        let path = dir.join(format!("{key}.png"));
+        let md = std::fs::symlink_metadata(&path).ok()?;
+        if md.file_type().is_symlink() || !md.is_file() {
+            return None;
+        }
+        let file = std::fs::File::open(&path).ok()?;
+        if let Some(pos) = guard.lru.iter().position(|k| k == key) {
+            guard.lru.remove(pos);
+        }
+        guard.lru.push_back(key.to_string());
+        Some(file)
+    }
+
+    /// Atomically publish a freshly rendered `tmp_png` into the cache and evict oldest entries
+    /// past `max_entries`.
+    pub(crate) fn commit_rendered(
+        &self,
+        key: &str,
+        tmp_png: &std::path::Path,
+    ) -> std::io::Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.dir.is_none() {
+            guard.dir = Some(Self::create_private_tempdir()?);
+        }
+        let Some(ref td) = guard.dir else {
+            return Err(std::io::Error::other("missing pdf page cache dir"));
+        };
+        let dir = td.path().to_path_buf();
+        let dest = dir.join(format!("{key}.png"));
+        std::fs::rename(tmp_png, &dest)?;
+        if let Some(pos) = guard.lru.iter().position(|k| k == key) {
+            guard.lru.remove(pos);
+        }
+        guard.lru.push_back(key.to_string());
+        while guard.lru.len() > self.max_entries {
+            if let Some(evicted) = guard.lru.pop_front() {
+                let _ = std::fs::remove_file(dir.join(format!("{evicted}.png")));
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn next_job_id(prefix: &str) -> String {
     let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -226,6 +320,7 @@ pub struct AppState {
     pub swarm: Arc<crate::swarm::SwarmManager>,
     pub last_sync: Mutex<Option<SyncWebReport>>,
     pub last_probe: Mutex<Option<crate::sync::UpstreamProbe>>,
+    pub(crate) pdf_page_cache: PdfPageCache,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: crate::subprocess::ActiveTaskTracker,
     workspace_cache: Mutex<Option<Arc<CachedWorkspace>>>,
@@ -261,6 +356,7 @@ impl AppState {
             )),
             last_sync: Mutex::new(None),
             last_probe: Mutex::new(None),
+            pdf_page_cache: PdfPageCache::new(MAX_PDF_PAGE_CACHE_ENTRIES),
             shutdown_tx,
             bg_tasks,
             workspace_cache: Mutex::new(None),
@@ -710,5 +806,84 @@ mod tests {
             *rx_after.borrow(),
             "jobs registered after begin_shutdown must start pre-cancelled"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pdf_page_cache_is_private_lru_safe_and_serve_pdf_streams_and_rejects_symlinks() {
+        use http_body_util::BodyExt;
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        let cache = PdfPageCache::new(2);
+        let dir = cache.ensure_dir().unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "PDF page cache dir must be owner-only 0o700");
+
+        let write_tmp = |name: &str, body: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        cache
+            .commit_rendered("k1", &write_tmp("t1.png", b"png-one"))
+            .unwrap();
+        cache
+            .commit_rendered("k2", &write_tmp("t2.png", b"png-two"))
+            .unwrap();
+        // Open k1 under lock, then touch k2 and insert k3 to evict k1 from disk.
+        let mut opened_k1 = cache.open_cached("k1").expect("k1 hit");
+        let _ = cache.open_cached("k2").expect("k2 hit");
+        cache
+            .commit_rendered("k3", &write_tmp("t3.png", b"png-three"))
+            .unwrap();
+        assert!(
+            cache.open_cached("k1").is_none(),
+            "k1 should be evicted when max_entries=2"
+        );
+        // Existing open fd for k1 must still read cleanly even though path was unlinked.
+        let mut buf = Vec::new();
+        opened_k1.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"png-one");
+        // Duplicate commit of k2 must not duplicate LRU slot or prematurely evict k3.
+        cache
+            .commit_rendered("k2", &write_tmp("t2b.png", b"png-two-b"))
+            .unwrap();
+        assert!(cache.open_cached("k3").is_some());
+        drop(cache);
+        assert!(!dir.exists(), "TempDir cache must clean up on drop");
+
+        // Streaming serve_pdf_file returns exact bytes + Content-Length, honors 304, rejects symlinks.
+        let pdf_dir = tempfile::tempdir().unwrap();
+        let pdf_path = pdf_dir.path().join("sample.pdf");
+        let payload = vec![b'P'; 150_000];
+        std::fs::write(&pdf_path, &payload).unwrap();
+        let resp =
+            crate::web::http::serve_pdf_file(&pdf_path, &axum::http::HeaderMap::new(), true).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("150000")
+        );
+        let etag = resp
+            .headers()
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .clone();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), payload.len());
+
+        let mut cond = axum::http::HeaderMap::new();
+        cond.insert(axum::http::header::IF_NONE_MATCH, etag);
+        let resp_304 = crate::web::http::serve_pdf_file(&pdf_path, &cond, true).await;
+        assert_eq!(resp_304.status(), axum::http::StatusCode::NOT_MODIFIED);
+
+        let link_pdf = pdf_dir.path().join("link.pdf");
+        std::os::unix::fs::symlink(&pdf_path, &link_pdf).unwrap();
+        let resp_link =
+            crate::web::http::serve_pdf_file(&link_pdf, &axum::http::HeaderMap::new(), true).await;
+        assert_eq!(resp_link.status(), axum::http::StatusCode::FORBIDDEN);
     }
 }

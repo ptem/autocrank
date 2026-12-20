@@ -214,7 +214,7 @@ pub async fn manuscript_pdf_handler(
         )
             .into_response());
     }
-    Ok(serve_pdf_file(&pdf, &headers, false))
+    Ok(serve_pdf_file(&pdf, &headers, false).await)
 }
 
 pub async fn manuscript_diff_handler(

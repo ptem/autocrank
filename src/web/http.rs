@@ -430,7 +430,48 @@ pub(crate) fn json_partial_vary<T: serde::Serialize>(payload: T) -> Response {
         .into_response()
 }
 
-pub(crate) fn serve_pdf_file(
+struct FileChunkStream {
+    file: tokio::fs::File,
+    buf: Vec<u8>,
+    remaining: u64,
+}
+
+impl futures_core::Stream for FileChunkStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use tokio::io::AsyncRead;
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        let max_len = (this.buf.len() as u64).min(this.remaining) as usize;
+        let mut read_buf = tokio::io::ReadBuf::new(&mut this.buf[..max_len]);
+        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(e)) => {
+                this.remaining = 0;
+                std::task::Poll::Ready(Some(Err(e)))
+            }
+            std::task::Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    this.remaining = 0;
+                    std::task::Poll::Ready(None)
+                } else {
+                    let bytes = axum::body::Bytes::copy_from_slice(filled);
+                    this.remaining = this.remaining.saturating_sub(bytes.len() as u64);
+                    std::task::Poll::Ready(Some(Ok(bytes)))
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn serve_pdf_file(
     path: &std::path::Path,
     req_headers: &HeaderMap,
     immutable_blob: bool,
@@ -440,47 +481,62 @@ pub(crate) fn serve_pdf_file(
     } else {
         HeaderValue::from_static("private, no-cache")
     };
-    let etag = fs::metadata(path).ok().map(|md| {
-        let (secs, nanos) = md
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs(), d.subsec_nanos()))
-            .unwrap_or((0, 0));
-        format!("W/\"{}-{}-{}\"", md.len(), secs, nanos)
-    });
-    if let Some(ref tag) = etag
-        && req_headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|inm| etag_matches(inm, tag))
+    let Ok(link_md) = fs::symlink_metadata(path) else {
+        return (StatusCode::NOT_FOUND, "PDF not found").into_response();
+    };
+    if link_md.file_type().is_symlink() || !link_md.is_file() {
+        return (StatusCode::FORBIDDEN, "Refusing to serve non-regular PDF").into_response();
+    }
+    let file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let md = match file.metadata().await {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            return (StatusCode::FORBIDDEN, "Refusing to serve non-regular PDF").into_response();
+        }
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let (secs, nanos) = md
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let tag = format!("W/\"{}-{}-{}\"", md.len(), secs, nanos);
+    if req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| etag_matches(inm, &tag))
     {
         let mut hdrs = HeaderMap::new();
         hdrs.insert(header::CACHE_CONTROL, cache_ctrl);
-        if let Ok(v) = HeaderValue::from_str(tag) {
+        if let Ok(v) = HeaderValue::from_str(&tag) {
             hdrs.insert(header::ETAG, v);
         }
         return (StatusCode::NOT_MODIFIED, hdrs).into_response();
     }
-    match fs::read(path) {
-        Ok(bytes) => {
-            let mut hdrs = HeaderMap::new();
-            hdrs.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/pdf"),
-            );
-            hdrs.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("inline"),
-            );
-            hdrs.insert(header::CACHE_CONTROL, cache_ctrl);
-            if let Some(ref tag) = etag
-                && let Ok(v) = HeaderValue::from_str(tag)
-            {
-                hdrs.insert(header::ETAG, v);
-            }
-            (hdrs, bytes).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    hdrs.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
+    hdrs.insert(header::CACHE_CONTROL, cache_ctrl);
+    if let Ok(v) = HeaderValue::from_str(&md.len().to_string()) {
+        hdrs.insert(header::CONTENT_LENGTH, v);
     }
+    if let Ok(v) = HeaderValue::from_str(&tag) {
+        hdrs.insert(header::ETAG, v);
+    }
+    let stream = FileChunkStream {
+        file,
+        buf: vec![0u8; 64 * 1024],
+        remaining: md.len(),
+    };
+    (hdrs, axum::body::Body::from_stream(stream)).into_response()
 }

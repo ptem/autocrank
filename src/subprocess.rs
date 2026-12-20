@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -11,6 +12,190 @@ use tokio::task::AbortHandle;
 pub(crate) const POST_EXIT_PIPE_GRACE: Duration = Duration::from_secs(2);
 /// Default per-pass upper bound for `pdflatex` / `typst compile`.
 pub const DEFAULT_COMPILE_PDF_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default per-stream memory cap for `run_command_bounded` (8 MiB head + 8 MiB tail = 16 MiB).
+pub(crate) const DEFAULT_BOUNDED_HEAD_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_BOUNDED_TAIL_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapturePolicy {
+    /// Keep up to `head` leading bytes and up to `tail` trailing bytes (draining the middle).
+    HeadAndTail { head: usize, tail: usize },
+    /// Keep only the first `max` bytes while draining excess bytes to EOF.
+    HeadOnly { max: usize },
+}
+
+impl Default for CapturePolicy {
+    fn default() -> Self {
+        Self::HeadAndTail {
+            head: DEFAULT_BOUNDED_HEAD_BYTES,
+            tail: DEFAULT_BOUNDED_TAIL_BYTES,
+        }
+    }
+}
+
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    policy: CapturePolicy,
+) -> Vec<u8> {
+    let mut chunk = vec![0u8; 16 * 1024];
+    match policy {
+        CapturePolicy::HeadOnly { max } => {
+            let mut out = Vec::new();
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out.len() < max {
+                            let take = n.min(max - out.len());
+                            out.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        CapturePolicy::HeadAndTail { head, tail } => {
+            let mut head_buf = Vec::new();
+            let mut tail_buf: VecDeque<u8> = VecDeque::new();
+            let mut dropped_middle = false;
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut slice = &chunk[..n];
+                        if head_buf.len() < head {
+                            let take = slice.len().min(head - head_buf.len());
+                            head_buf.extend_from_slice(&slice[..take]);
+                            slice = &slice[take..];
+                        }
+                        if !slice.is_empty() {
+                            if tail == 0 {
+                                dropped_middle = true;
+                                continue;
+                            }
+                            if slice.len() >= tail {
+                                if !tail_buf.is_empty() || slice.len() > tail {
+                                    dropped_middle = true;
+                                }
+                                tail_buf.clear();
+                                tail_buf.extend(&slice[slice.len() - tail..]);
+                            } else {
+                                let total = tail_buf.len() + slice.len();
+                                if total > tail {
+                                    let drop_n = total - tail;
+                                    tail_buf.drain(0..drop_n);
+                                    dropped_middle = true;
+                                }
+                                tail_buf.extend(slice);
+                            }
+                        }
+                    }
+                }
+            }
+            if dropped_middle {
+                head_buf.extend_from_slice(b"\n[autocrank: output truncated]\n");
+            }
+            let (a, b) = tail_buf.as_slices();
+            head_buf.extend_from_slice(a);
+            head_buf.extend_from_slice(b);
+            head_buf
+        }
+    }
+}
+
+/// Synchronous bounded subprocess runner for short utility probes (e.g. `pdfinfo`).
+/// Captures up to `max_stdout_bytes` while draining excess output on a helper thread so the child
+/// never deadlocks on a full pipe or dies from `SIGPIPE`, and kills the child's process group on timeout.
+pub(crate) fn run_command_bounded_sync(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<Option<(ExitStatus, Vec<u8>)>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().context("failed to spawn sync subprocess")?;
+    let pgid = child.id();
+    let stdout = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let reader_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let Some(mut out) = stdout else {
+            let _ = tx.send(Vec::new());
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut scratch = vec![0u8; 8 * 1024];
+        loop {
+            match out.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < max_stdout_bytes {
+                        let take = n.min(max_stdout_bytes - buf.len());
+                        buf.extend_from_slice(&scratch[..take]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_ms = 5u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break None;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(poll_ms).min(rem));
+                poll_ms = (poll_ms * 2).min(25);
+            }
+            Err(_) => break None,
+        }
+    };
+
+    match status {
+        Some(st) => {
+            let grace = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            let captured = match rx.recv_timeout(grace) {
+                Ok(bytes) => {
+                    let _ = reader_handle.join();
+                    bytes
+                }
+                Err(_) => {
+                    // A surviving grandchild kept stdout open after direct child exit; kill its
+                    // process group so the pipe closes promptly and collect whatever was buffered.
+                    kill_process_group_id(pgid);
+                    let bytes = rx
+                        .recv_timeout(Duration::from_millis(250))
+                        .unwrap_or_default();
+                    let _ = reader_handle.join();
+                    bytes
+                }
+            };
+            Ok(Some((st, captured)))
+        }
+        None => {
+            kill_process_group_id(pgid);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = rx.recv_timeout(Duration::from_millis(250));
+            let _ = reader_handle.join();
+            Ok(None)
+        }
+    }
+}
 
 /// Configure a headless child `Command` so it runs in its own Unix process group and is killed
 /// if its future is dropped (do NOT use on mutating `git` commands).
@@ -161,15 +346,40 @@ pub(crate) enum RunOutcome {
 }
 
 /// Spawn a headless child in its own process group with concurrent stdin/stdout/stderr piping,
-/// optional wall-clock timeout, optional `cancel_rx`, and bounded post-exit pipe draining so
-/// orphaned grandchildren never wedge callers or leak descriptors.
+/// optional wall-clock timeout, optional `cancel_rx`, bounded stream capture (16 MiB default),
+/// and bounded post-exit pipe draining so orphaned grandchildren never wedge callers or leak descriptors.
 pub(crate) async fn run_command_bounded(
     cmd: Command,
     stdin_bytes: Option<Vec<u8>>,
     timeout: Option<Duration>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<RunOutcome> {
-    run_command_bounded_with_grace(cmd, stdin_bytes, timeout, cancel_rx, POST_EXIT_PIPE_GRACE).await
+    run_command_bounded_with_policy(
+        cmd,
+        stdin_bytes,
+        timeout,
+        cancel_rx,
+        CapturePolicy::default(),
+    )
+    .await
+}
+
+pub(crate) async fn run_command_bounded_with_policy(
+    cmd: Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    capture_policy: CapturePolicy,
+) -> Result<RunOutcome> {
+    run_command_bounded_with_grace(
+        cmd,
+        stdin_bytes,
+        timeout,
+        cancel_rx,
+        POST_EXIT_PIPE_GRACE,
+        capture_policy,
+    )
+    .await
 }
 
 async fn run_command_bounded_with_grace(
@@ -178,6 +388,7 @@ async fn run_command_bounded_with_grace(
     timeout: Option<Duration>,
     mut cancel_rx: Option<watch::Receiver<bool>>,
     pipe_grace: Duration,
+    capture_policy: CapturePolicy,
 ) -> Result<RunOutcome> {
     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Ok(RunOutcome::Cancelled);
@@ -208,22 +419,14 @@ async fn run_command_bounded_with_grace(
         None
     };
 
-    let stdout_task = child.stdout.take().map(|mut stdout| {
-        let h = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf).await;
-            buf
-        });
+    let stdout_task = child.stdout.take().map(|stdout| {
+        let h = tokio::spawn(read_bounded_stream(stdout, capture_policy));
         guard.track_task(h.abort_handle());
         h
     });
 
-    let stderr_task = child.stderr.take().map(|mut stderr| {
-        let h = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf).await;
-            buf
-        });
+    let stderr_task = child.stderr.take().map(|stderr| {
+        let h = tokio::spawn(read_bounded_stream(stderr, capture_policy));
         guard.track_task(h.abort_handle());
         h
     });
@@ -804,6 +1007,7 @@ mod tests {
             Some(Duration::from_secs(10)),
             None,
             Duration::from_millis(150),
+            CapturePolicy::default(),
         )
         .await
         .unwrap();
@@ -836,6 +1040,7 @@ mod tests {
             Some(Duration::from_secs(10)),
             Some(rx),
             Duration::from_secs(10),
+            CapturePolicy::default(),
         ));
         let gc_drain_pid = wait_for_pid_file(&gc_drain).await;
         let parent_pid = wait_for_pid_file(&parent_file).await;
@@ -946,5 +1151,103 @@ mod tests {
         drop(g2);
         assert!(waiter.await.unwrap());
         assert_eq!(tracker.active_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_capture_policies_and_sync_probe_respect_caps_and_timeouts() {
+        // 1. HeadAndTail truncates oversized middle with newline-framed marker while preserving sentinel.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf 'HEAD-LINE\\n'; i=0; while [ $i -lt 500 ]; do printf '0123456789abcdef'; i=$((i+1)); done; printf '\\nTAIL-SENTINEL\\n'",
+        ]);
+        let outcome = run_command_bounded_with_policy(
+            cmd,
+            None,
+            Some(Duration::from_secs(5)),
+            None,
+            CapturePolicy::HeadAndTail { head: 64, tail: 64 },
+        )
+        .await
+        .unwrap();
+        let RunOutcome::Completed { status, stdout, .. } = outcome else {
+            panic!("expected Completed");
+        };
+        assert!(status.success());
+        let text = String::from_utf8_lossy(&stdout);
+        assert!(text.starts_with("HEAD-LINE\n"), "got: {text:?}");
+        assert!(
+            text.contains("\n[autocrank: output truncated]\n"),
+            "missing newline-framed truncation seam: {text:?}"
+        );
+        assert!(
+            text.lines().any(|l| l.trim() == "TAIL-SENTINEL"),
+            "trailing sentinel line must stay intact: {text:?}"
+        );
+
+        // 2. HeadOnly keeps exact leading bytes and drains excess without pipe stall.
+        let mut cmd_head = Command::new("/bin/sh");
+        cmd_head.args([
+            "-c",
+            "printf 'PAGE1\\fPAGE2\\f'; i=0; while [ $i -lt 1000 ]; do printf 'zzzzzzzzzzzzzzzz'; i=$((i+1)); done",
+        ]);
+        let head_out = run_command_bounded_with_policy(
+            cmd_head,
+            None,
+            Some(Duration::from_secs(5)),
+            None,
+            CapturePolicy::HeadOnly { max: 32 },
+        )
+        .await
+        .unwrap();
+        let RunOutcome::Completed { status, stdout, .. } = head_out else {
+            panic!("expected Completed");
+        };
+        assert!(status.success());
+        assert_eq!(stdout.len(), 32);
+        assert!(stdout.starts_with(b"PAGE1\x0cPAGE2\x0c"));
+
+        // 3. Sync helper captures bounded prefix while draining >cap output without SIGPIPE, and kills hung children.
+        let mut big_sync = std::process::Command::new("/bin/sh");
+        big_sync.args([
+            "-c",
+            "printf 'Pages:          42\\n'; dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'x'",
+        ]);
+        let (st_big, bytes_big) = run_command_bounded_sync(big_sync, Duration::from_secs(5), 256)
+            .unwrap()
+            .expect("should finish before timeout");
+        assert!(
+            st_big.success(),
+            "draining reader must avoid SIGPIPE failure"
+        );
+        assert_eq!(bytes_big.len(), 256);
+        assert!(String::from_utf8_lossy(&bytes_big).starts_with("Pages:          42\n"));
+
+        let mut hung_sync = std::process::Command::new("/bin/sh");
+        hung_sync.args(["-c", "sleep 20"]);
+        let t0 = Instant::now();
+        let timed = run_command_bounded_sync(hung_sync, Duration::from_millis(150), 256).unwrap();
+        assert!(
+            timed.is_none(),
+            "hung sync child must return None on timeout"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(3));
+
+        // 4. Direct child exiting while a background grandchild holds stdout open must still
+        // terminate promptly via process-group kill and preserve captured output.
+        let mut gc_sync = std::process::Command::new("/bin/sh");
+        gc_sync.args(["-c", "printf 'Pages: 7\\n'; sleep 30 &"]);
+        let t1 = Instant::now();
+        let (st_gc, bytes_gc) = run_command_bounded_sync(gc_sync, Duration::from_secs(3), 256)
+            .unwrap()
+            .expect("child exited cleanly");
+        assert!(st_gc.success());
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "grandchild holding stdout stalled sync helper for {:?}",
+            t1.elapsed()
+        );
+        assert!(String::from_utf8_lossy(&bytes_gc).contains("Pages: 7"));
     }
 }
