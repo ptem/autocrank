@@ -103,6 +103,38 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
     }
 }
 
+/// Retry `Command::spawn` briefly on Linux's transient multi-threaded `ETXTBSY` race
+/// (another thread forked while a freshly written script's writable fd was briefly open).
+pub(crate) async fn spawn_tokio_command(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut backoff_ms = 2u64;
+    for attempt in 0..6 {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(32);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+fn spawn_std_command(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let mut backoff_ms = 2u64;
+    for attempt in 0..6 {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(32);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
 /// Synchronous bounded subprocess runner for short utility probes (e.g. `pdfinfo`).
 /// Captures up to `max_stdout_bytes` while draining excess output on a helper thread so the child
 /// never deadlocks on a full pipe or dies from `SIGPIPE`, and kills the child's process group on timeout.
@@ -119,7 +151,7 @@ pub(crate) fn run_command_bounded_sync(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().context("failed to spawn sync subprocess")?;
+    let mut child = spawn_std_command(&mut cmd).context("failed to spawn sync subprocess")?;
     let pgid = child.id();
     let stdout = child.stdout.take();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
@@ -402,7 +434,9 @@ async fn run_command_bounded_with_grace(
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().context("failed to spawn subprocess")?;
+    let mut child = spawn_tokio_command(&mut cmd)
+        .await
+        .context("failed to spawn subprocess")?;
     let mut guard = ProcessGroupGuard::new(&child);
 
     let stdin_task = if let Some(payload) = stdin_bytes {
@@ -714,7 +748,9 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().context("failed to spawn subprocess")?;
+    let mut child = spawn_tokio_command(&mut cmd)
+        .await
+        .context("failed to spawn subprocess")?;
     let mut guard = ProcessGroupGuard::new(&child);
     let on_line = Arc::new(on_line);
     let (limit_tx, mut limit_rx) = watch::channel::<Option<(StreamKind, usize)>>(None);

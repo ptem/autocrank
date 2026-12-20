@@ -464,6 +464,7 @@ def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failu
             })()""",
     ) or {}
     # Create a disposable unused thread-local convention, verify two-click delete arming + submission
+    cdp.clear_events()
     eval_js(
         cdp,
         """(() => {
@@ -481,7 +482,8 @@ def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failu
             })()""",
         return_by_value=False,
     )
-    created_ok = wait_until(
+    created_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0) is not None
+    created_ok = created_loaded and wait_until(
         cdp,
         "document.querySelector('#conv-index-root .conv-entry[data-conv-key=\"qa_tmp_del\"]') !== null",
         timeout=5.0,
@@ -499,10 +501,12 @@ def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failu
               return { before, armed, isOn };
             })()""",
     ) or {}
+    cdp.clear_events()
     eval_js(cdp, "document.getElementById('conv-del-btn')?.click()", return_by_value=False)
-    deleted_ok = wait_until(
+    deleted_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0) is not None
+    deleted_ok = deleted_loaded and wait_until(
         cdp,
-        "document.querySelector('#conv-index-root .conv-entry[data-conv-key=\"qa_tmp_del\"]') === null",
+        "document.querySelector('#conv-index-root .conv-entry') !== null && document.querySelector('#conv-index-root .conv-entry[data-conv-key=\"qa_tmp_del\"]') === null",
         timeout=5.0,
     )
     l_errs = _check_errors(cdp, mut_url, "flow-e-ledger-guards", failures)

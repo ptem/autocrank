@@ -1434,8 +1434,8 @@ pub(super) async fn invoke_cli_driver_streaming(
         bail!("CLI driver `{}` cancelled", prep.bin);
     }
 
-    let mut child = command
-        .spawn()
+    let mut child = crate::subprocess::spawn_tokio_command(&mut command)
+        .await
         .with_context(|| format!("failed to spawn CLI driver `{}`", prep.bin))?;
     let mut pg_guard = ProcessGroupGuard::new(&child);
 
