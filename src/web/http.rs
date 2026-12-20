@@ -197,12 +197,49 @@ pub(crate) fn wants_json(headers: &HeaderMap) -> bool {
         .is_some_and(|s| s.contains("application/json"))
 }
 
+pub(crate) fn wants_async_job(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-autocrank-async")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 pub(crate) fn wants_async_or_json(headers: &HeaderMap) -> bool {
-    wants_json(headers)
-        || headers
-            .get("x-autocrank-async")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v == "1")
+    wants_json(headers) || wants_async_job(headers)
+}
+
+pub(crate) fn job_launch_response(
+    headers: &HeaderMap,
+    redirect_url: &str,
+    job_id: &str,
+    already_running: bool,
+    accept_json: bool,
+    extra: &[(&str, serde_json::Value)],
+) -> Response {
+    let is_async = if accept_json {
+        wants_async_or_json(headers)
+    } else {
+        wants_async_job(headers)
+    };
+    if is_async {
+        let mut obj = serde_json::Map::new();
+        obj.insert("ok".into(), serde_json::Value::Bool(true));
+        obj.insert("job_id".into(), serde_json::Value::String(job_id.into()));
+        obj.insert(
+            "stream_url".into(),
+            serde_json::Value::String(format!("/api/jobs/{job_id}/stream")),
+        );
+        obj.insert(
+            "already_running".into(),
+            serde_json::Value::Bool(already_running),
+        );
+        for (k, v) in extra {
+            obj.insert((*k).into(), v.clone());
+        }
+        axum::Json(serde_json::Value::Object(obj)).into_response()
+    } else {
+        Redirect::to(redirect_url).into_response()
+    }
 }
 
 pub(crate) fn card_action_ok(

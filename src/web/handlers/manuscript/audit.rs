@@ -9,10 +9,12 @@ use crate::manuscript::{
 };
 use crate::markdown::render_markdown_with_math;
 use crate::model::EffortLevel;
-use crate::web::http::{form_error_response, json_error, load_ws_cached_api, verify_mutation};
+use crate::web::http::{
+    form_error_response, job_launch_response, json_error, load_ws_cached_api, verify_mutation,
+    wants_async_job,
+};
 use crate::web::state::{
-    AppState, append_job_line, next_job_id, register_cancellable_job, spawn_job_stream_pump,
-    try_claim_active_job,
+    AppState, JobSlot, append_job_line, spawn_dedup_job, spawn_job_stream_pump,
 };
 use crate::web::types::percent_encode_query;
 use crate::workspace::Workspace;
@@ -20,17 +22,10 @@ use axum::{
     Form, Json,
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use std::sync::Arc;
-
-fn wants_async_job(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-autocrank-async")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
 
 #[derive(Deserialize)]
 pub struct VerifyWorkspaceManuscriptForm {
@@ -81,29 +76,7 @@ pub async fn verify_workspace_manuscript_handler(
         }
     };
     let rel_path = manifest.rel_source_path(&slug);
-    let job_id = next_job_id("manuscript");
     let active_key = format!("manuscript:{WORKSPACE_MANUSCRIPT_NAMESPACE}/{rel_path}");
-    let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
-        Ok(g) => g,
-        Err(existing_job_id) => {
-            if wants_async {
-                return Json(serde_json::json!({
-                    "ok": true,
-                    "job_id": existing_job_id,
-                    "already_running": true,
-                    "kind": "seam",
-                }))
-                .into_response();
-            }
-            return Redirect::to(&format!(
-                "/manuscript/{}?job={existing_job_id}",
-                percent_encode_query(&slug)
-            ))
-            .into_response();
-        }
-    };
-    let (job_guard, cancel_rx) = register_cancellable_job(&state, job_id.clone());
-    let state_bg = state;
     let rel_bg = rel_path;
     let driver_bg = form.driver;
     let model_bg = {
@@ -111,106 +84,107 @@ pub async fn verify_workspace_manuscript_handler(
         (!m.is_empty()).then(|| m.to_string())
     };
     let effort_opt = EffortLevel::parse(&form.effort);
-    let jid_bg = job_id.clone();
 
-    tokio::spawn(async move {
-        let _active_guard = active_guard;
-        let _job_guard = job_guard;
-        if *cancel_rx.borrow() {
-            append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
-            return;
-        }
-        append_job_line(
-            &state_bg,
-            &jid_bg,
-            format!("Starting blind standalone seam audit on `{rel_bg}`..."),
-        );
-        match state_bg.cached_workspace().await {
-            Ok(cw) => {
-                let ws = &cw.ws;
-                let eff = crate::settings::load_effective_settings(ws);
-                let resolved_driver = if driver_bg.trim().is_empty() {
-                    eff.default_referee_driver
-                        .clone()
-                        .unwrap_or_else(|| "claude-code".into())
-                } else {
-                    driver_bg.trim().to_string()
-                };
-                let effort = effort_opt.unwrap_or(eff.default_referee_effort);
-                let (log_tx, pump) = spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
-                let res = verify_manuscript_with_options(
-                    ws,
-                    WORKSPACE_MANUSCRIPT_NAMESPACE,
-                    &rel_bg,
-                    VerifyManuscriptOptions {
-                        driver_name: &resolved_driver,
-                        model_override: model_bg.as_deref(),
-                        effort,
-                        skip_prechecks: false,
-                        evidence_lock: Some(&state_bg.evidence_lock),
-                        log_tx: Some(&log_tx),
-                        cancel_rx: Some(cancel_rx.clone()),
-                    },
-                )
-                .await;
-                drop(log_tx);
-                let _ = pump.await;
-                if *cancel_rx.borrow() {
-                    append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
-                    return;
-                }
-                match res {
-                    Ok((pre, rec, inv)) => {
-                        if let Some(ref inv) = inv {
-                            for w in &inv.warnings {
-                                append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+    let (job_id, already_running) = spawn_dedup_job(
+        &state,
+        "manuscript",
+        JobSlot::Generic { key: active_key },
+        true,
+        None,
+        move |ctx| async move {
+            let state_bg = ctx.state;
+            let jid_bg = ctx.job_id;
+            let Some(cancel_rx) = ctx.cancel_rx else {
+                return;
+            };
+            append_job_line(
+                &state_bg,
+                &jid_bg,
+                format!("Starting blind standalone seam audit on `{rel_bg}`..."),
+            );
+            match state_bg.cached_workspace().await {
+                Ok(cw) => {
+                    let ws = &cw.ws;
+                    let eff = crate::settings::load_effective_settings(ws);
+                    let resolved_driver = if driver_bg.trim().is_empty() {
+                        eff.default_referee_driver
+                            .clone()
+                            .unwrap_or_else(|| "claude-code".into())
+                    } else {
+                        driver_bg.trim().to_string()
+                    };
+                    let effort = effort_opt.unwrap_or(eff.default_referee_effort);
+                    let (log_tx, pump) =
+                        spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
+                    let res = verify_manuscript_with_options(
+                        ws,
+                        WORKSPACE_MANUSCRIPT_NAMESPACE,
+                        &rel_bg,
+                        VerifyManuscriptOptions {
+                            driver_name: &resolved_driver,
+                            model_override: model_bg.as_deref(),
+                            effort,
+                            skip_prechecks: false,
+                            evidence_lock: Some(&state_bg.evidence_lock),
+                            log_tx: Some(&log_tx),
+                            cancel_rx: Some(cancel_rx.clone()),
+                        },
+                    )
+                    .await;
+                    drop(log_tx);
+                    let _ = pump.await;
+                    if *cancel_rx.borrow() {
+                        append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+                        return;
+                    }
+                    match res {
+                        Ok((pre, rec, inv)) => {
+                            if let Some(ref inv) = inv {
+                                for w in &inv.warnings {
+                                    append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+                                }
                             }
-                        }
-                        for w in &pre.warnings {
+                            for w in &pre.warnings {
+                                append_job_line(
+                                    &state_bg,
+                                    &jid_bg,
+                                    format!("[precheck:warn:{}] {}", w.code, w.message),
+                                );
+                            }
                             append_job_line(
                                 &state_bg,
                                 &jid_bg,
-                                format!("[precheck:warn:{}] {}", w.code, w.message),
+                                format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
+                            );
+                            for m in &rec.must_fix {
+                                append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
+                            }
+                            for ig in &rec.ignorable {
+                                append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
+                            }
+                            append_job_line(
+                                &state_bg,
+                                &jid_bg,
+                                format!("[done] verdict={}", rec.verdict),
                             );
                         }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
-                        );
-                        for m in &rec.must_fix {
-                            append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
-                        }
-                        for ig in &rec.ignorable {
-                            append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
-                        }
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!("[done] verdict={}", rec.verdict),
-                        );
+                        Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
                     }
-                    Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
                 }
+                Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
             }
-            Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
-        }
-    });
+        },
+    )
+    .into_parts();
 
-    if wants_async {
-        return Json(serde_json::json!({
-            "ok": true,
-            "job_id": job_id,
-            "already_running": false,
-            "kind": "seam",
-        }))
-        .into_response();
-    }
-    Redirect::to(&format!(
-        "/manuscript/{}?job={job_id}",
-        percent_encode_query(&slug)
-    ))
-    .into_response()
+    job_launch_response(
+        &headers,
+        &format!("/manuscript/{}?job={job_id}", percent_encode_query(&slug)),
+        &job_id,
+        already_running,
+        false,
+        &[("kind", serde_json::json!("seam"))],
+    )
 }
 
 #[derive(Deserialize)]
@@ -282,30 +256,8 @@ async fn run_slot_audit_job(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
-    let job_id = next_job_id(&format!("ms-{}", kind.tag()));
+    let prefix = format!("ms-{}", kind.tag());
     let active_key = format!("ms-slot:{}:{slug}:{slot_id}", kind.tag());
-    let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
-        Ok(g) => g,
-        Err(existing_job_id) => {
-            if wants_async {
-                return Json(serde_json::json!({
-                    "ok": true,
-                    "job_id": existing_job_id,
-                    "slot": slot_id,
-                    "kind": kind.tag(),
-                    "already_running": true,
-                }))
-                .into_response();
-            }
-            return Redirect::to(&format!(
-                "/manuscript/{}?job={existing_job_id}",
-                percent_encode_query(&slug)
-            ))
-            .into_response();
-        }
-    };
-    let (job_guard, cancel_rx) = register_cancellable_job(&state, job_id.clone());
-    let state_bg = state;
     let slug_bg = slug.clone();
     let slot_bg = slot_id.clone();
     let driver_bg = form.driver;
@@ -314,149 +266,153 @@ async fn run_slot_audit_job(
         (!m.is_empty()).then(|| m.to_string())
     };
     let effort_opt = EffortLevel::parse(&form.effort);
-    let jid_bg = job_id.clone();
 
-    tokio::spawn(async move {
-        let _active_guard = active_guard;
-        let _job_guard = job_guard;
-        if *cancel_rx.borrow() {
-            append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
-            return;
-        }
-        append_job_line(
-            &state_bg,
-            &jid_bg,
-            format!("Starting blind {} on `{slot_bg}`...", kind.label()),
-        );
-        let cw = match state_bg.cached_workspace().await {
-            Ok(c) => c,
-            Err(e) => {
-                append_job_line(&state_bg, &jid_bg, format!("[error] workspace load: {e:#}"));
+    let (job_id, already_running) = spawn_dedup_job(
+        &state,
+        &prefix,
+        JobSlot::Generic { key: active_key },
+        true,
+        None,
+        move |ctx| async move {
+            let state_bg = ctx.state;
+            let jid_bg = ctx.job_id;
+            let Some(cancel_rx) = ctx.cancel_rx else {
                 return;
-            }
-        };
-        let ws = &cw.ws;
-        let ws_eval = cw.eval().await;
-        let insp = match inspect_manuscript(ws, &ws_eval, &slug_bg) {
-            Ok(i) => i,
-            Err(e) => {
-                append_job_line(&state_bg, &jid_bg, format!("[error] inspect: {e:#}"));
-                return;
-            }
-        };
-        let eff = crate::settings::load_effective_settings(ws);
-        let resolved_driver = if driver_bg.trim().is_empty() {
-            eff.default_referee_driver
-                .clone()
-                .unwrap_or_else(|| "claude-code".into())
-        } else {
-            driver_bg.trim().to_string()
-        };
-        let drivers = match load_drivers(&ws.root) {
-            Ok(d) => d,
-            Err(e) => {
-                append_job_line(&state_bg, &jid_bg, format!("[error] drivers load: {e:#}"));
-                return;
-            }
-        };
-        let Some(drv_cfg) = drivers.drivers.get(&resolved_driver) else {
+            };
             append_job_line(
                 &state_bg,
                 &jid_bg,
-                format!("[error] unknown driver `{resolved_driver}` in drivers.toml"),
+                format!("Starting blind {} on `{slot_bg}`...", kind.label()),
             );
-            return;
-        };
-        let effort = effort_opt.unwrap_or(eff.default_referee_effort);
-        let (log_tx, pump) = spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
-        let exec_opts = SlotAuditExecOptions {
-            ws_root: &ws.root,
-            driver_name: &resolved_driver,
-            driver: drv_cfg,
-            model: model_bg,
-            effort,
-            step_timeout: None,
-            log_tx: Some(&log_tx),
-            cancel_rx: Some(cancel_rx),
-            evidence_lock: Some(&state_bg.evidence_lock),
-        };
-        enum SlotAuditLogOutcome {
-            Cancelled,
-            Completed {
-                warnings: Vec<String>,
-                verdict: String,
-                meta: String,
-                summary: String,
-            },
-        }
-        let outcome = match kind {
-            SlotAuditKind::Fidelity => {
-                run_slot_fidelity_with_driver(ws, &ws_eval, &insp, &slot_bg, &exec_opts)
-                    .await
-                    .map(|r| match r {
-                        SlotFidelityRunResult::Cancelled => SlotAuditLogOutcome::Cancelled,
-                        SlotFidelityRunResult::Completed(out) => SlotAuditLogOutcome::Completed {
-                            warnings: out.invocation.warnings,
-                            verdict: out.record.verdict.to_string(),
-                            meta: out.record.meta_summary(),
-                            summary: out.record.summary,
-                        },
-                    })
-            }
-            SlotAuditKind::Proof => {
-                run_slot_proof_audit_with_driver(ws, &ws_eval, &insp, &slot_bg, &exec_opts)
-                    .await
-                    .map(|r| match r {
-                        SlotProofRunResult::Cancelled => SlotAuditLogOutcome::Cancelled,
-                        SlotProofRunResult::Completed(out) => SlotAuditLogOutcome::Completed {
-                            warnings: out.invocation.warnings,
-                            verdict: out.record.verdict.to_string(),
-                            meta: out.record.meta_summary(),
-                            summary: out.record.summary,
-                        },
-                    })
-            }
-        };
-        drop(log_tx);
-        let _ = pump.await;
-        match outcome {
-            Ok(SlotAuditLogOutcome::Cancelled) => {
-                append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
-            }
-            Ok(SlotAuditLogOutcome::Completed {
-                warnings,
-                verdict,
-                meta,
-                summary,
-            }) => {
-                for w in &warnings {
-                    append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+            let cw = match state_bg.cached_workspace().await {
+                Ok(c) => c,
+                Err(e) => {
+                    append_job_line(&state_bg, &jid_bg, format!("[error] workspace load: {e:#}"));
+                    return;
                 }
-                append_job_line(&state_bg, &jid_bg, format!("Verdict: {verdict} ({meta})"));
-                if !summary.trim().is_empty() {
-                    append_job_line(&state_bg, &jid_bg, format!("Summary: {}", summary.trim()));
+            };
+            let ws = &cw.ws;
+            let ws_eval = cw.eval().await;
+            let insp = match inspect_manuscript(ws, &ws_eval, &slug_bg) {
+                Ok(i) => i,
+                Err(e) => {
+                    append_job_line(&state_bg, &jid_bg, format!("[error] inspect: {e:#}"));
+                    return;
                 }
-                append_job_line(&state_bg, &jid_bg, format!("[done] verdict={verdict}"));
+            };
+            let eff = crate::settings::load_effective_settings(ws);
+            let resolved_driver = if driver_bg.trim().is_empty() {
+                eff.default_referee_driver
+                    .clone()
+                    .unwrap_or_else(|| "claude-code".into())
+            } else {
+                driver_bg.trim().to_string()
+            };
+            let drivers = match load_drivers(&ws.root) {
+                Ok(d) => d,
+                Err(e) => {
+                    append_job_line(&state_bg, &jid_bg, format!("[error] drivers load: {e:#}"));
+                    return;
+                }
+            };
+            let Some(drv_cfg) = drivers.drivers.get(&resolved_driver) else {
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!("[error] unknown driver `{resolved_driver}` in drivers.toml"),
+                );
+                return;
+            };
+            let effort = effort_opt.unwrap_or(eff.default_referee_effort);
+            let (log_tx, pump) = spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
+            let exec_opts = SlotAuditExecOptions {
+                ws_root: &ws.root,
+                driver_name: &resolved_driver,
+                driver: drv_cfg,
+                model: model_bg,
+                effort,
+                step_timeout: None,
+                log_tx: Some(&log_tx),
+                cancel_rx: Some(cancel_rx),
+                evidence_lock: Some(&state_bg.evidence_lock),
+            };
+            enum SlotAuditLogOutcome {
+                Cancelled,
+                Completed {
+                    warnings: Vec<String>,
+                    verdict: String,
+                    meta: String,
+                    summary: String,
+                },
             }
-            Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}")),
-        }
-    });
+            let outcome = match kind {
+                SlotAuditKind::Fidelity => {
+                    run_slot_fidelity_with_driver(ws, &ws_eval, &insp, &slot_bg, &exec_opts)
+                        .await
+                        .map(|r| match r {
+                            SlotFidelityRunResult::Cancelled => SlotAuditLogOutcome::Cancelled,
+                            SlotFidelityRunResult::Completed(out) => {
+                                SlotAuditLogOutcome::Completed {
+                                    warnings: out.invocation.warnings,
+                                    verdict: out.record.verdict.to_string(),
+                                    meta: out.record.meta_summary(),
+                                    summary: out.record.summary,
+                                }
+                            }
+                        })
+                }
+                SlotAuditKind::Proof => {
+                    run_slot_proof_audit_with_driver(ws, &ws_eval, &insp, &slot_bg, &exec_opts)
+                        .await
+                        .map(|r| match r {
+                            SlotProofRunResult::Cancelled => SlotAuditLogOutcome::Cancelled,
+                            SlotProofRunResult::Completed(out) => SlotAuditLogOutcome::Completed {
+                                warnings: out.invocation.warnings,
+                                verdict: out.record.verdict.to_string(),
+                                meta: out.record.meta_summary(),
+                                summary: out.record.summary,
+                            },
+                        })
+                }
+            };
+            drop(log_tx);
+            let _ = pump.await;
+            match outcome {
+                Ok(SlotAuditLogOutcome::Cancelled) => {
+                    append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+                }
+                Ok(SlotAuditLogOutcome::Completed {
+                    warnings,
+                    verdict,
+                    meta,
+                    summary,
+                }) => {
+                    for w in &warnings {
+                        append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+                    }
+                    append_job_line(&state_bg, &jid_bg, format!("Verdict: {verdict} ({meta})"));
+                    if !summary.trim().is_empty() {
+                        append_job_line(&state_bg, &jid_bg, format!("Summary: {}", summary.trim()));
+                    }
+                    append_job_line(&state_bg, &jid_bg, format!("[done] verdict={verdict}"));
+                }
+                Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}")),
+            }
+        },
+    )
+    .into_parts();
 
-    if wants_async {
-        return Json(serde_json::json!({
-            "ok": true,
-            "job_id": job_id,
-            "slot": slot_id,
-            "kind": kind.tag(),
-            "already_running": false,
-        }))
-        .into_response();
-    }
-    Redirect::to(&format!(
-        "/manuscript/{}?job={job_id}",
-        percent_encode_query(&slug)
-    ))
-    .into_response()
+    job_launch_response(
+        &headers,
+        &format!("/manuscript/{}?job={job_id}", percent_encode_query(&slug)),
+        &job_id,
+        already_running,
+        false,
+        &[
+            ("slot", serde_json::json!(slot_id)),
+            ("kind", serde_json::json!(kind.tag())),
+        ],
+    )
 }
 
 pub async fn slot_fidelity_handler(

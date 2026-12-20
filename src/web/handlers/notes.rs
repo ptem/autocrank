@@ -17,8 +17,8 @@ use crate::web::http::{
     save_err_response, save_ok_response, serve_pdf_file, verify_mutation, wants_json,
 };
 use crate::web::state::{
-    AppState, append_job_line, next_job_id, register_cancellable_job, register_job,
-    try_claim_active_job,
+    AppState, JobSlot, append_job_line, claim_active_slot, next_job_id, spawn_dedup_job,
+    spawn_registered_job,
 };
 use crate::web::types::{etag_matches, percent_encode_query};
 use crate::web::views;
@@ -322,36 +322,27 @@ pub async fn verify_manuscript_handler(
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
     let rel_path = format!("notes/{}", form.file.trim_start_matches("notes/"));
-    let job_id = next_job_id("manuscript");
     let active_key = format!("manuscript:{thread}/{rel_path}");
-    let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
-        Ok(g) => g,
-        Err(existing_job_id) => {
-            let f_enc = percent_encode_query(&form.file);
-            return Redirect::to(&format!(
-                "/t/{thread}/notes?file={f_enc}&job={existing_job_id}"
-            ))
-            .into_response();
-        }
-    };
-    let job_guard = register_job(&state, job_id.clone());
-
-    let state_bg = state;
     let thread_bg = thread.clone();
     let rel_bg = rel_path;
     let driver_bg = form.driver.clone();
-    let jid_bg = job_id.clone();
 
-    tokio::spawn(async move {
-        let _active_guard = active_guard;
-        let _job_guard = job_guard;
-        append_job_line(
-            &state_bg,
-            &jid_bg,
-            format!(
-                "Starting standalone whole-manuscript seam audit on `{thread_bg}/{rel_bg}` via `{driver_bg}`..."
-            ),
-        );
+    let (job_id, _) = spawn_dedup_job(
+        &state,
+        "manuscript",
+        JobSlot::Generic { key: active_key },
+        false,
+        None,
+        move |ctx| async move {
+            let state_bg = ctx.state;
+            let jid_bg = ctx.job_id;
+            append_job_line(
+                &state_bg,
+                &jid_bg,
+                format!(
+                    "Starting standalone whole-manuscript seam audit on `{thread_bg}/{rel_bg}` via `{driver_bg}`..."
+                ),
+            );
         match Workspace::load(&state_bg.root) {
             Ok(ws) => {
                 let eff = crate::settings::load_effective_settings(&ws);
@@ -420,7 +411,9 @@ pub async fn verify_manuscript_handler(
             }
             Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
         }
-    });
+    },
+    )
+    .into_parts();
 
     let f_enc = percent_encode_query(&form.file);
     Redirect::to(&format!("/t/{thread}/notes?file={f_enc}&job={job_id}")).into_response()
@@ -1264,20 +1257,21 @@ pub async fn run_lab_script_handler(
 
     let job_id = next_job_id("lab-script");
     let active_key = format!("lab-script:{thread}:{}", resolved.norm_rel);
-    let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
-        Ok(g) => g,
-        Err(existing_id) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!("notes/scripts/{} is already running", resolved.norm_rel),
-                    "job_id": existing_id,
-                })),
-            )
-                .into_response();
-        }
-    };
+    let active_guard =
+        match claim_active_slot(&state, JobSlot::Generic { key: active_key }, &job_id) {
+            Ok(g) => g,
+            Err(existing_id) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("notes/scripts/{} is already running", resolved.norm_rel),
+                        "job_id": existing_id,
+                    })),
+                )
+                    .into_response();
+            }
+        };
     let Ok(permit) = Arc::clone(&state.lab_script_sem).try_acquire_owned() else {
         drop(active_guard);
         return json_error(
@@ -1286,88 +1280,90 @@ pub async fn run_lab_script_handler(
         );
     };
 
-    let (finish_guard, cancel_rx) = register_cancellable_job(&state, job_id.clone());
-    append_job_line(
-        &state,
-        &job_id,
-        format!(
-            "[autocrank] running notes/scripts/{} ({})",
-            resolved.norm_rel,
-            if sandboxed {
-                "sandbox: bwrap (ro-fs, no-net)"
-            } else {
-                "sandbox: off (env allowlist + limits only)"
-            }
-        ),
+    let initial = format!(
+        "[autocrank] running notes/scripts/{} ({})",
+        resolved.norm_rel,
+        if sandboxed {
+            "sandbox: bwrap (ro-fs, no-net)"
+        } else {
+            "sandbox: off (env allowlist + limits only)"
+        }
     );
-
     let rel_resp = resolved.norm_rel.clone();
-    let st_bg = Arc::clone(&state);
-    let jid_bg = job_id.clone();
     let thread_bg = thread.clone();
-    tokio::spawn(async move {
-        let _permit = permit;
-        let _active_guard = active_guard;
-        let _finish_guard = finish_guard;
-        let Some(td_bg) = ws.threads.get(&thread_bg) else {
-            append_job_line(
-                &st_bg,
-                &jid_bg,
-                format!("[error] unknown thread `{thread_bg}`"),
-            );
-            return;
-        };
-        let st_line = Arc::clone(&st_bg);
-        let jid_line = jid_bg.clone();
-        let res = run_lab_script(
-            &ws,
-            td_bg,
-            &resolved,
-            LabScriptRunOpts {
-                cancel_rx: Some(cancel_rx),
-                ..LabScriptRunOpts::default()
-            },
-            move |stream_tag, line| {
-                // Always prefix child output so raw stdout/stderr can never spoof `[done]` / `[error]`.
-                let prefixed = if stream_tag == "stderr" {
-                    format!("[stderr] {line}")
-                } else {
-                    format!("  {line}")
-                };
-                append_job_line(&st_line, &jid_line, prefixed);
-            },
-        )
-        .await;
+    spawn_registered_job(
+        &state,
+        job_id.clone(),
+        active_guard,
+        true,
+        Some(initial),
+        move |ctx| async move {
+            let _permit = permit;
+            let st_bg = ctx.state;
+            let jid_bg = ctx.job_id;
+            let Some(cancel_rx) = ctx.cancel_rx else {
+                return;
+            };
+            let Some(td_bg) = ws.threads.get(&thread_bg) else {
+                append_job_line(
+                    &st_bg,
+                    &jid_bg,
+                    format!("[error] unknown thread `{thread_bg}`"),
+                );
+                return;
+            };
+            let st_line = Arc::clone(&st_bg);
+            let jid_line = jid_bg.clone();
+            let res = run_lab_script(
+                &ws,
+                td_bg,
+                &resolved,
+                LabScriptRunOpts {
+                    cancel_rx: Some(cancel_rx),
+                    ..LabScriptRunOpts::default()
+                },
+                move |stream_tag, line| {
+                    // Always prefix child output so raw stdout/stderr can never spoof `[done]` / `[error]`.
+                    let prefixed = if stream_tag == "stderr" {
+                        format!("[stderr] {line}")
+                    } else {
+                        format!("  {line}")
+                    };
+                    append_job_line(&st_line, &jid_line, prefixed);
+                },
+            )
+            .await;
 
-        let terminal = match res {
-            Ok(report) => match report.outcome {
-                LabScriptOutcome::Exited(0) => {
-                    let mode_tag = if report.sandboxed { "bwrap" } else { "local" };
-                    format!("[done] exit=0 ({}ms, {mode_tag})", report.duration_ms)
-                }
-                LabScriptOutcome::Exited(code) => {
-                    format!("[error] exit={code} ({}ms)", report.duration_ms)
-                }
-                LabScriptOutcome::TimedOut => {
-                    format!("[error] timed out after {}ms", report.duration_ms)
-                }
-                LabScriptOutcome::Cancelled => {
-                    format!("[error] cancelled ({}ms)", report.duration_ms)
-                }
-                LabScriptOutcome::OutputLimitExceeded {
-                    is_stderr,
-                    limit_bytes,
-                } => {
-                    let stream = if is_stderr { "stderr" } else { "stdout" };
-                    format!(
-                        "[error] {stream} limit exceeded ({limit_bytes} bytes); script terminated"
-                    )
-                }
-            },
-            Err(e) => format!("[error] {e}"),
-        };
-        append_job_line(&st_bg, &jid_bg, terminal);
-    });
+            let terminal = match res {
+                Ok(report) => match report.outcome {
+                    LabScriptOutcome::Exited(0) => {
+                        let mode_tag = if report.sandboxed { "bwrap" } else { "local" };
+                        format!("[done] exit=0 ({}ms, {mode_tag})", report.duration_ms)
+                    }
+                    LabScriptOutcome::Exited(code) => {
+                        format!("[error] exit={code} ({}ms)", report.duration_ms)
+                    }
+                    LabScriptOutcome::TimedOut => {
+                        format!("[error] timed out after {}ms", report.duration_ms)
+                    }
+                    LabScriptOutcome::Cancelled => {
+                        format!("[error] cancelled ({}ms)", report.duration_ms)
+                    }
+                    LabScriptOutcome::OutputLimitExceeded {
+                        is_stderr,
+                        limit_bytes,
+                    } => {
+                        let stream = if is_stderr { "stderr" } else { "stdout" };
+                        format!(
+                            "[error] {stream} limit exceeded ({limit_bytes} bytes); script terminated"
+                        )
+                    }
+                },
+                Err(e) => format!("[error] {e}"),
+            };
+            append_job_line(&st_bg, &jid_bg, terminal);
+        },
+    );
 
     let encoded_jid = percent_encode_query(&job_id);
     (

@@ -153,6 +153,71 @@ impl Drop for ActiveJobKeyGuard {
     }
 }
 
+pub(crate) struct ActiveRefGuard {
+    state: Arc<AppState>,
+    key: String,
+    job_id: String,
+}
+
+impl Drop for ActiveRefGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .active_referees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(&self.key).map(|j| j.job_id.as_str()) == Some(self.job_id.as_str()) {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+pub(crate) enum ActiveDedupGuard {
+    Job { _guard: ActiveJobKeyGuard },
+    Referee { _guard: ActiveRefGuard },
+}
+
+pub(crate) enum JobSlot {
+    Generic {
+        key: String,
+    },
+    Referee {
+        key: String,
+        stage_code: String,
+        model_raw: String,
+    },
+}
+
+pub(crate) struct JobRunCtx {
+    pub state: Arc<AppState>,
+    pub job_id: String,
+    pub cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+impl JobRunCtx {
+    pub(crate) fn log(&self, line: impl Into<String>) {
+        append_job_line(&self.state, &self.job_id, line.into());
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+}
+
+pub(crate) enum DedupLaunch {
+    Started(String),
+    AlreadyRunning(String),
+}
+
+impl DedupLaunch {
+    pub(crate) fn into_parts(self) -> (String, bool) {
+        match self {
+            Self::Started(id) => (id, false),
+            Self::AlreadyRunning(id) => (id, true),
+        }
+    }
+}
+
 type LibrarySnapshotEntry = (
     Arc<crate::web::views::LibraryWorkspaceSnapshot>,
     String,
@@ -658,6 +723,105 @@ pub(crate) fn try_claim_active_job(
         key,
         job_id: new_job_id.to_string(),
     })
+}
+
+pub(crate) fn claim_active_slot(
+    state: &Arc<AppState>,
+    slot: JobSlot,
+    new_job_id: &str,
+) -> Result<ActiveDedupGuard, String> {
+    match slot {
+        JobSlot::Generic { key } => try_claim_active_job(state, key, new_job_id)
+            .map(|g| ActiveDedupGuard::Job { _guard: g }),
+        JobSlot::Referee {
+            key,
+            stage_code,
+            model_raw,
+        } => {
+            let mut active = state
+                .active_referees
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = active.get(&key) {
+                return Err(existing.job_id.clone());
+            }
+            active.insert(
+                key.clone(),
+                ActiveJobInfo::new(new_job_id.to_string(), stage_code, model_raw),
+            );
+            Ok(ActiveDedupGuard::Referee {
+                _guard: ActiveRefGuard {
+                    state: Arc::clone(state),
+                    key,
+                    job_id: new_job_id.to_string(),
+                },
+            })
+        }
+    }
+}
+
+pub(crate) fn spawn_registered_job<F, Fut>(
+    state: &Arc<AppState>,
+    job_id: String,
+    active_guard: ActiveDedupGuard,
+    cancellable: bool,
+    initial_line: Option<String>,
+    run: F,
+) where
+    F: FnOnce(JobRunCtx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (finish_guard, cancel_rx) = if cancellable {
+        let (g, rx) = register_cancellable_job(state, job_id.clone());
+        (g, Some(rx))
+    } else {
+        (register_job(state, job_id.clone()), None)
+    };
+    if let Some(line) = initial_line {
+        append_job_line(state, &job_id, line);
+    }
+    let ctx = JobRunCtx {
+        state: Arc::clone(state),
+        job_id,
+        cancel_rx,
+    };
+    tokio::spawn(async move {
+        let _active_guard = active_guard;
+        let _finish_guard = finish_guard;
+        if ctx.is_cancelled() {
+            ctx.log("[done] cancelled");
+            return;
+        }
+        run(ctx).await;
+    });
+}
+
+pub(crate) fn spawn_dedup_job<F, Fut>(
+    state: &Arc<AppState>,
+    prefix: &str,
+    slot: JobSlot,
+    cancellable: bool,
+    initial_line: Option<String>,
+    run: F,
+) -> DedupLaunch
+where
+    F: FnOnce(JobRunCtx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let job_id = next_job_id(prefix);
+    let active_guard = match claim_active_slot(state, slot, &job_id) {
+        Ok(g) => g,
+        Err(existing_job_id) => return DedupLaunch::AlreadyRunning(existing_job_id),
+    };
+    spawn_registered_job(
+        state,
+        job_id.clone(),
+        active_guard,
+        cancellable,
+        initial_line,
+        run,
+    );
+    DedupLaunch::Started(job_id)
 }
 
 #[cfg(test)]
