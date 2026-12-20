@@ -223,6 +223,242 @@ fn apply_gemini_cli_policy(
 /// Keeps Claude Code referees locked down (zero tools, strict MCP, no setting sources, short
 /// system prompt, JSON output, `DISABLE_PROMPT_CACHING=1`) while keeping dev/fixer sessions
 /// tool-enabled and prompt-cached. Never passes `--bare` (which breaks Pro/Max OAuth subscriptions).
+struct CliInvocationDraft {
+    args: Vec<String>,
+    env_overrides: Vec<(String, String)>,
+    warnings: Vec<String>,
+    policy_flags: Vec<String>,
+    stdin_stream_json: bool,
+}
+
+fn apply_claude_cli_policy(
+    draft: &mut CliInvocationDraft,
+    opts: &InvokeOptions,
+    anthropic_api_key_set: bool,
+) {
+    if anthropic_api_key_set {
+        draft.warnings.push(
+            "ANTHROPIC_API_KEY is exported in this shell — `claude` will bill your Anthropic API key instead of your Claude Pro/Max subscription. Unset ANTHROPIC_API_KEY to use subscription OAuth.".into(),
+        );
+        draft.policy_flags.push("anthropic_api_key_env_set".into());
+    }
+    match opts.role {
+        DriverRole::Referee => {
+            if !has_cli_flag(&draft.args, "-p") && !has_cli_flag(&draft.args, "--print") {
+                draft.args.push("-p".into());
+            }
+            if !has_cli_flag(&draft.args, "--tools") {
+                draft.args.push("--tools".into());
+                draft.args.push(String::new());
+                draft.policy_flags.push("tools_disabled".into());
+            }
+            if !has_cli_flag(&draft.args, "--strict-mcp-config") {
+                draft.args.push("--strict-mcp-config".into());
+                draft.policy_flags.push("strict_mcp".into());
+            }
+            if !has_cli_flag(&draft.args, "--disable-slash-commands") {
+                draft.args.push("--disable-slash-commands".into());
+                draft.policy_flags.push("slash_commands_disabled".into());
+            }
+            if !has_cli_flag(&draft.args, "--setting-sources") {
+                draft.args.push("--setting-sources".into());
+                draft.args.push(String::new());
+                draft.policy_flags.push("setting_sources_empty".into());
+            }
+            if !has_cli_flag(&draft.args, "--system-prompt")
+                && let Some(sp) = effective_system_prompt(opts)
+            {
+                draft.args.push("--system-prompt".into());
+                draft.args.push(sp.into());
+                if opts
+                    .system_prompt
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    draft.policy_flags.push("custom_system_prompt".into());
+                }
+            }
+            if !has_cli_flag(&draft.args, "--output-format") {
+                draft.args.push("--output-format".into());
+                draft.args.push("json".into());
+            }
+            if opts.no_session_persistence && !has_cli_flag(&draft.args, "--no-session-persistence")
+            {
+                draft.args.push("--no-session-persistence".into());
+                draft.policy_flags.push("no_session_persistence".into());
+            }
+            draft
+                .env_overrides
+                .push(("DISABLE_PROMPT_CACHING".into(), "1".into()));
+            draft.policy_flags.push("disable_prompt_caching".into());
+            draft.policy_flags.push("locked_down_referee".into());
+        }
+        DriverRole::Dev => {
+            if !has_cli_flag(&draft.args, "-p") && !has_cli_flag(&draft.args, "--print") {
+                draft.args.push("-p".into());
+            }
+            if !has_cli_flag(&draft.args, "--setting-sources") {
+                draft.args.push("--setting-sources".into());
+                draft.args.push("user".into());
+                draft.policy_flags.push("setting_sources_user".into());
+            }
+            if !has_cli_flag(&draft.args, "--strict-mcp-config") {
+                draft.args.push("--strict-mcp-config".into());
+                draft.policy_flags.push("strict_mcp".into());
+            }
+            if !has_cli_flag(&draft.args, "--dangerously-skip-permissions")
+                && !has_cli_flag(&draft.args, "--permission-mode")
+                && !has_cli_flag(&draft.args, "--allowedTools")
+                && !has_cli_flag(&draft.args, "--allowed-tools")
+            {
+                draft.args.push("--dangerously-skip-permissions".into());
+                draft
+                    .policy_flags
+                    .push("dangerously_skip_permissions".into());
+            }
+            if !has_cli_flag(&draft.args, "--output-format") {
+                draft.args.push("--output-format".into());
+                draft.args.push("stream-json".into());
+                if !has_cli_flag(&draft.args, "--verbose") {
+                    draft.args.push("--verbose".into());
+                }
+            }
+        }
+        DriverRole::Other => {}
+    }
+    if let Some(ref m) = opts.model
+        && !m.trim().is_empty()
+        && !has_cli_flag(&draft.args, "--model")
+    {
+        draft.args.push("--model".into());
+        draft.args.push(m.trim().to_string());
+    }
+    if let Some(e) = opts.effort
+        && !has_cli_flag(&draft.args, "--effort")
+    {
+        draft.args.push("--effort".into());
+        draft.args.push(e.as_str().into());
+    }
+}
+
+fn apply_codex_cli_policy(draft: &mut CliInvocationDraft, opts: &InvokeOptions) {
+    if opts.role == DriverRole::Referee {
+        if !has_cli_flag(&draft.args, "--sandbox") && !has_cli_flag(&draft.args, "-s") {
+            insert_before_trailing_dash(&mut draft.args, &["--sandbox".into(), "read-only".into()]);
+            draft.policy_flags.push("sandbox_read_only".into());
+        }
+        if !has_cli_flag(&draft.args, "--skip-git-repo-check") {
+            insert_before_trailing_dash(&mut draft.args, &["--skip-git-repo-check".into()]);
+            draft.policy_flags.push("skip_git_repo_check".into());
+        }
+    } else if opts.role == DriverRole::Dev
+        && !has_cli_flag(&draft.args, "--sandbox")
+        && !has_cli_flag(&draft.args, "-s")
+        && !has_cli_flag(&draft.args, "--full-auto")
+        && !has_cli_flag(&draft.args, "--dangerously-bypass-approvals-and-sandbox")
+    {
+        insert_before_trailing_dash(
+            &mut draft.args,
+            &["--sandbox".into(), "workspace-write".into()],
+        );
+        draft.policy_flags.push("sandbox_workspace_write".into());
+    }
+    if let Some(ref m) = opts.model
+        && !m.trim().is_empty()
+        && !has_cli_flag(&draft.args, "-m")
+        && !has_cli_flag(&draft.args, "--model")
+    {
+        insert_before_trailing_dash(&mut draft.args, &["-m".into(), m.trim().to_string()]);
+    }
+    if let Some(e) = opts.effort
+        && !draft
+            .args
+            .iter()
+            .any(|a| a.contains("model_reasoning_effort"))
+    {
+        let val = match e {
+            EffortLevel::Low => "low",
+            EffortLevel::Medium => "medium",
+            EffortLevel::High | EffortLevel::Max => "high",
+        };
+        insert_before_trailing_dash(
+            &mut draft.args,
+            &["-c".into(), format!("model_reasoning_effort=\"{val}\"")],
+        );
+    }
+}
+
+fn apply_agy_cli_policy(draft: &mut CliInvocationDraft, stdin_prompt: bool, opts: &InvokeOptions) {
+    // Backward compatibility: older drivers.toml configs used `["agy", "-p"]` with
+    // `stdin_prompt = true`, but `agy -p` requires a prompt argument. Strip a bare
+    // trailing `-p`/`--print`/`--prompt` and switch to documented NDJSON stdin mode.
+    if stdin_prompt
+        && draft
+            .args
+            .last()
+            .is_some_and(|a| matches!(a.as_str(), "-p" | "--print" | "--prompt"))
+    {
+        draft.args.pop();
+    }
+    if stdin_prompt {
+        if !has_cli_flag(&draft.args, "--input-format") {
+            draft.args.push("--input-format".into());
+            draft.args.push("stream-json".into());
+        }
+        if !has_cli_flag(&draft.args, "--output-format") {
+            draft.args.push("--output-format".into());
+            draft.args.push("stream-json".into());
+        }
+        if draft
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--input-format" && w[1] == "stream-json")
+            || draft.args.iter().any(|a| a == "--input-format=stream-json")
+        {
+            draft.stdin_stream_json = true;
+            draft.policy_flags.push("stream_json_io".into());
+        }
+    }
+    match opts.role {
+        DriverRole::Referee => {
+            if !has_cli_flag(&draft.args, "--disable-slash-commands") {
+                draft.args.push("--disable-slash-commands".into());
+                draft.policy_flags.push("slash_commands_disabled".into());
+            }
+            if !has_cli_flag(&draft.args, "--sandbox") {
+                draft.args.push("--sandbox".into());
+                draft.policy_flags.push("sandbox_enabled".into());
+            }
+        }
+        DriverRole::Dev => {
+            if !has_cli_flag(&draft.args, "--dangerously-skip-permissions")
+                && !has_cli_flag(&draft.args, "--mode")
+            {
+                draft.args.push("--dangerously-skip-permissions".into());
+                draft
+                    .policy_flags
+                    .push("dangerously_skip_permissions".into());
+            }
+        }
+        DriverRole::Other => {}
+    }
+    if let Some(ref m) = opts.model
+        && !m.trim().is_empty()
+        && !has_cli_flag(&draft.args, "--model")
+    {
+        draft.args.push("--model".into());
+        draft.args.push(m.trim().to_string());
+    }
+    let effective_model = cli_flag_value(&draft.args, "--model");
+    if let Some(e) = opts.effort
+        && !has_cli_flag(&draft.args, "--effort")
+        && !effective_model.is_some_and(agy_model_disallows_effort_flag)
+    {
+        draft.args.push("--effort".into());
+        draft.args.push(e.as_str().into());
+    }
+}
+
 pub fn prepare_cli_invocation(
     cmd: &[String],
     stdin_prompt: bool,
@@ -233,248 +469,43 @@ pub fn prepare_cli_invocation(
         .split_first()
         .ok_or_else(|| anyhow!("driver CLI command is empty"))?;
     let family = detect_cli_family(bin);
-    let mut args: Vec<String> = base_args.to_vec();
-    let mut env_overrides: Vec<(String, String)> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut policy_flags: Vec<String> = Vec::new();
-    let mut stdin_stream_json = false;
+    let mut draft = CliInvocationDraft {
+        args: base_args.to_vec(),
+        env_overrides: Vec::new(),
+        warnings: Vec::new(),
+        policy_flags: Vec::new(),
+        stdin_stream_json: false,
+    };
 
     match family {
-        CliFamily::Claude => {
-            if anthropic_api_key_set {
-                warnings.push(
-                    "ANTHROPIC_API_KEY is exported in this shell — `claude` will bill your Anthropic API key instead of your Claude Pro/Max subscription. Unset ANTHROPIC_API_KEY to use subscription OAuth.".into(),
-                );
-                policy_flags.push("anthropic_api_key_env_set".into());
-            }
-            match opts.role {
-                DriverRole::Referee => {
-                    if !has_cli_flag(&args, "-p") && !has_cli_flag(&args, "--print") {
-                        args.push("-p".into());
-                    }
-                    if !has_cli_flag(&args, "--tools") {
-                        args.push("--tools".into());
-                        args.push(String::new());
-                        policy_flags.push("tools_disabled".into());
-                    }
-                    if !has_cli_flag(&args, "--strict-mcp-config") {
-                        args.push("--strict-mcp-config".into());
-                        policy_flags.push("strict_mcp".into());
-                    }
-                    if !has_cli_flag(&args, "--disable-slash-commands") {
-                        args.push("--disable-slash-commands".into());
-                        policy_flags.push("slash_commands_disabled".into());
-                    }
-                    if !has_cli_flag(&args, "--setting-sources") {
-                        args.push("--setting-sources".into());
-                        args.push(String::new());
-                        policy_flags.push("setting_sources_empty".into());
-                    }
-                    if !has_cli_flag(&args, "--system-prompt")
-                        && let Some(sp) = effective_system_prompt(opts)
-                    {
-                        args.push("--system-prompt".into());
-                        args.push(sp.into());
-                        if opts
-                            .system_prompt
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            policy_flags.push("custom_system_prompt".into());
-                        }
-                    }
-                    if !has_cli_flag(&args, "--output-format") {
-                        args.push("--output-format".into());
-                        args.push("json".into());
-                    }
-                    if opts.no_session_persistence
-                        && !has_cli_flag(&args, "--no-session-persistence")
-                    {
-                        args.push("--no-session-persistence".into());
-                        policy_flags.push("no_session_persistence".into());
-                    }
-                    env_overrides.push(("DISABLE_PROMPT_CACHING".into(), "1".into()));
-                    policy_flags.push("disable_prompt_caching".into());
-                    policy_flags.push("locked_down_referee".into());
-                }
-                DriverRole::Dev => {
-                    if !has_cli_flag(&args, "-p") && !has_cli_flag(&args, "--print") {
-                        args.push("-p".into());
-                    }
-                    if !has_cli_flag(&args, "--setting-sources") {
-                        args.push("--setting-sources".into());
-                        args.push("user".into());
-                        policy_flags.push("setting_sources_user".into());
-                    }
-                    if !has_cli_flag(&args, "--strict-mcp-config") {
-                        args.push("--strict-mcp-config".into());
-                        policy_flags.push("strict_mcp".into());
-                    }
-                    if !has_cli_flag(&args, "--dangerously-skip-permissions")
-                        && !has_cli_flag(&args, "--permission-mode")
-                        && !has_cli_flag(&args, "--allowedTools")
-                        && !has_cli_flag(&args, "--allowed-tools")
-                    {
-                        args.push("--dangerously-skip-permissions".into());
-                        policy_flags.push("dangerously_skip_permissions".into());
-                    }
-                    if !has_cli_flag(&args, "--output-format") {
-                        args.push("--output-format".into());
-                        args.push("stream-json".into());
-                        if !has_cli_flag(&args, "--verbose") {
-                            args.push("--verbose".into());
-                        }
-                    }
-                }
-                DriverRole::Other => {}
-            }
-            if let Some(ref m) = opts.model
-                && !m.trim().is_empty()
-                && !has_cli_flag(&args, "--model")
-            {
-                args.push("--model".into());
-                args.push(m.trim().to_string());
-            }
-            if let Some(e) = opts.effort
-                && !has_cli_flag(&args, "--effort")
-            {
-                args.push("--effort".into());
-                args.push(e.as_str().into());
-            }
+        CliFamily::Claude => apply_claude_cli_policy(&mut draft, opts, anthropic_api_key_set),
+        CliFamily::Codex => apply_codex_cli_policy(&mut draft, opts),
+        CliFamily::Gemini => {
+            apply_gemini_cli_policy(&mut draft.args, &mut draft.policy_flags, opts)
         }
-        CliFamily::Codex => {
-            if opts.role == DriverRole::Referee {
-                if !has_cli_flag(&args, "--sandbox") && !has_cli_flag(&args, "-s") {
-                    insert_before_trailing_dash(
-                        &mut args,
-                        &["--sandbox".into(), "read-only".into()],
-                    );
-                    policy_flags.push("sandbox_read_only".into());
-                }
-                if !has_cli_flag(&args, "--skip-git-repo-check") {
-                    insert_before_trailing_dash(&mut args, &["--skip-git-repo-check".into()]);
-                    policy_flags.push("skip_git_repo_check".into());
-                }
-            } else if opts.role == DriverRole::Dev
-                && !has_cli_flag(&args, "--sandbox")
-                && !has_cli_flag(&args, "-s")
-                && !has_cli_flag(&args, "--full-auto")
-                && !has_cli_flag(&args, "--dangerously-bypass-approvals-and-sandbox")
-            {
-                insert_before_trailing_dash(
-                    &mut args,
-                    &["--sandbox".into(), "workspace-write".into()],
-                );
-                policy_flags.push("sandbox_workspace_write".into());
-            }
-            if let Some(ref m) = opts.model
-                && !m.trim().is_empty()
-                && !has_cli_flag(&args, "-m")
-                && !has_cli_flag(&args, "--model")
-            {
-                insert_before_trailing_dash(&mut args, &["-m".into(), m.trim().to_string()]);
-            }
-            if let Some(e) = opts.effort
-                && !args.iter().any(|a| a.contains("model_reasoning_effort"))
-            {
-                let val = match e {
-                    EffortLevel::Low => "low",
-                    EffortLevel::Medium => "medium",
-                    EffortLevel::High | EffortLevel::Max => "high",
-                };
-                insert_before_trailing_dash(
-                    &mut args,
-                    &["-c".into(), format!("model_reasoning_effort=\"{val}\"")],
-                );
-            }
-        }
-        CliFamily::Gemini => apply_gemini_cli_policy(&mut args, &mut policy_flags, opts),
-        CliFamily::Agy => {
-            // Backward compatibility: older drivers.toml configs used `["agy", "-p"]` with
-            // `stdin_prompt = true`, but `agy -p` requires a prompt argument. Strip a bare
-            // trailing `-p`/`--print`/`--prompt` and switch to documented NDJSON stdin mode.
-            if stdin_prompt
-                && args
-                    .last()
-                    .is_some_and(|a| matches!(a.as_str(), "-p" | "--print" | "--prompt"))
-            {
-                args.pop();
-            }
-            if stdin_prompt {
-                if !has_cli_flag(&args, "--input-format") {
-                    args.push("--input-format".into());
-                    args.push("stream-json".into());
-                }
-                if !has_cli_flag(&args, "--output-format") {
-                    args.push("--output-format".into());
-                    args.push("stream-json".into());
-                }
-                if args
-                    .windows(2)
-                    .any(|w| w[0] == "--input-format" && w[1] == "stream-json")
-                    || args.iter().any(|a| a == "--input-format=stream-json")
-                {
-                    stdin_stream_json = true;
-                    policy_flags.push("stream_json_io".into());
-                }
-            }
-            match opts.role {
-                DriverRole::Referee => {
-                    if !has_cli_flag(&args, "--disable-slash-commands") {
-                        args.push("--disable-slash-commands".into());
-                        policy_flags.push("slash_commands_disabled".into());
-                    }
-                    if !has_cli_flag(&args, "--sandbox") {
-                        args.push("--sandbox".into());
-                        policy_flags.push("sandbox_enabled".into());
-                    }
-                }
-                DriverRole::Dev => {
-                    if !has_cli_flag(&args, "--dangerously-skip-permissions")
-                        && !has_cli_flag(&args, "--mode")
-                    {
-                        args.push("--dangerously-skip-permissions".into());
-                        policy_flags.push("dangerously_skip_permissions".into());
-                    }
-                }
-                DriverRole::Other => {}
-            }
-            if let Some(ref m) = opts.model
-                && !m.trim().is_empty()
-                && !has_cli_flag(&args, "--model")
-            {
-                args.push("--model".into());
-                args.push(m.trim().to_string());
-            }
-            let effective_model = cli_flag_value(&args, "--model");
-            if let Some(e) = opts.effort
-                && !has_cli_flag(&args, "--effort")
-                && !effective_model.is_some_and(agy_model_disallows_effort_flag)
-            {
-                args.push("--effort".into());
-                args.push(e.as_str().into());
-            }
-        }
+        CliFamily::Agy => apply_agy_cli_policy(&mut draft, stdin_prompt, opts),
         CliFamily::Custom => {}
     }
 
     if opts.cook_worker {
-        env_overrides.push((COOK_WORKER_ENV.into(), "1".into()));
-        policy_flags.push("cook_worker_env".into());
+        draft
+            .env_overrides
+            .push((COOK_WORKER_ENV.into(), "1".into()));
+        draft.policy_flags.push("cook_worker_env".into());
     }
 
-    let expects_json = cli_flag_value(&args, "--output-format")
+    let expects_json = cli_flag_value(&draft.args, "--output-format")
         .is_some_and(|v| v.eq_ignore_ascii_case("json") || v.eq_ignore_ascii_case("stream-json"));
 
     Ok(PreparedCli {
         bin: bin.clone(),
-        args,
-        env_overrides,
+        args: draft.args,
+        env_overrides: draft.env_overrides,
         harness: format!("cli:{family}"),
-        warnings,
-        policy_flags,
+        warnings: draft.warnings,
+        policy_flags: draft.policy_flags,
         stdin_prompt,
-        stdin_stream_json,
+        stdin_stream_json: draft.stdin_stream_json,
         expects_json,
     })
 }
@@ -945,6 +976,158 @@ impl StreamSummarizer {
         Vec::new()
     }
 
+    fn summarize_agy_tool_step(
+        &mut self,
+        su: &serde_json::Value,
+        idx: Option<u64>,
+        idx_tag: &str,
+        state: &str,
+        dur: Option<f64>,
+        out: &mut Vec<String>,
+    ) {
+        let tinfo = su.get("tool_info");
+        let name = su
+            .get("tool_name")
+            .and_then(|s| s.as_str())
+            .or_else(|| tinfo.and_then(|ti| ti.get("name")).and_then(|s| s.as_str()))
+            .unwrap_or("tool");
+        let arg = tinfo
+            .and_then(|ti| ti.get("parameters"))
+            .and_then(extract_brief_tool_arg);
+        let dur_tag = dur.map(|d| format!(" ({d:.1}s)")).unwrap_or_default();
+
+        if state.eq_ignore_ascii_case("ACTIVE") {
+            if idx.is_none_or(|i| self.seen_active_tools.insert(i)) {
+                match arg {
+                    Some(a) => out.push(format!("[agy] {idx_tag}tool {name}: {a}")),
+                    None => out.push(format!("[agy] {idx_tag}tool {name}")),
+                }
+            }
+            return;
+        }
+        if !state.eq_ignore_ascii_case("DONE") {
+            return;
+        }
+        if let Some(err_txt) = tinfo
+            .and_then(|ti| ti.get("error"))
+            .and_then(extract_json_error_text)
+        {
+            out.push(format!(
+                "[agy] {idx_tag}tool {name} ERROR{dur_tag}: {err_txt}"
+            ));
+        } else if let Some(exit_hint) = tinfo
+            .and_then(|ti| ti.get("output"))
+            .and_then(|o| o.as_str())
+            .and_then(nonzero_command_exit_hint)
+        {
+            out.push(format!(
+                "[agy] {idx_tag}tool {name} ({exit_hint}{})",
+                dur.map(|d| format!(", {d:.1}s")).unwrap_or_default()
+            ));
+        } else if idx.is_none_or(|i| !self.seen_active_tools.contains(&i)) {
+            match arg {
+                Some(a) => out.push(format!("[agy] {idx_tag}tool {name}: {a}{dur_tag}")),
+                None => out.push(format!("[agy] {idx_tag}tool {name}{dur_tag}")),
+            }
+        } else if dur.is_some_and(|d| d >= 1.0) {
+            out.push(format!("[agy] {idx_tag}tool {name} done{dur_tag}"));
+        }
+    }
+
+    fn summarize_agy_agent_response(
+        &mut self,
+        su: &serde_json::Value,
+        idx: Option<u64>,
+        idx_tag: &str,
+        state: &str,
+        dur: Option<f64>,
+        out: &mut Vec<String>,
+    ) {
+        let step_key = idx.unwrap_or(0);
+        if let Some(delta) = su.get("text_delta").and_then(|s| s.as_str())
+            && !delta.is_empty()
+        {
+            let buf = self.agent_text_buf.entry(step_key).or_default();
+            for ch in delta.chars() {
+                if buf.len() + ch.len_utf8() > 512 {
+                    break;
+                }
+                buf.push(ch);
+            }
+        }
+        if !state.eq_ignore_ascii_case("DONE") {
+            return;
+        }
+        let buffered = self.agent_text_buf.remove(&step_key);
+        let mut meta = Vec::new();
+        if let Some(d) = dur {
+            meta.push(format!("{d:.1}s"));
+        }
+        if let Some(u) = extract_agy_usage(su) {
+            meta.push(format_usage_compact(&u));
+        }
+        let meta_str = if meta.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", meta.join(", "))
+        };
+        let snippet = buffered
+            .as_deref()
+            .and_then(|s| first_non_empty_line(s, 110))
+            .or_else(|| {
+                su.get("text")
+                    .or_else(|| su.get("response"))
+                    .or_else(|| su.get("content"))
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| first_non_empty_line(s, 110))
+            });
+        match snippet {
+            Some(sn) => out.push(format!("[agy] {idx_tag}reply{meta_str}: {sn}")),
+            None if !meta_str.is_empty() => out.push(format!("[agy] {idx_tag}reply{meta_str}")),
+            None => {}
+        }
+    }
+
+    fn summarize_agy_step_update(&mut self, su: &serde_json::Value, out: &mut Vec<String>) {
+        let idx = su.get("step_index").and_then(|n| n.as_u64());
+        let idx_tag = idx.map(|i| format!("#{i} ")).unwrap_or_default();
+        let state = su.get("state").and_then(|s| s.as_str()).unwrap_or("");
+        let stype = su.get("step_type").and_then(|s| s.as_str()).unwrap_or("");
+        let dur = su.get("duration_seconds").and_then(|d| d.as_f64());
+
+        if let Some(subs) = su
+            .get("subagent_info")
+            .and_then(|si| si.get("subagents"))
+            .and_then(|a| a.as_array())
+        {
+            for sub in subs {
+                let tname = sub
+                    .get("type_name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("subagent");
+                let role = sub.get("role").and_then(|s| s.as_str()).unwrap_or("");
+                let key = (idx.unwrap_or(0), format!("{tname}:{role}"));
+                if self.seen_subagents.insert(key) {
+                    if role.is_empty() {
+                        out.push(format!("[agy] {idx_tag}subagent {tname}"));
+                    } else {
+                        out.push(format!("[agy] {idx_tag}subagent {tname} ({role})"));
+                    }
+                }
+            }
+        }
+
+        let is_tool =
+            stype == "tool" || su.get("tool_name").is_some() || su.get("tool_info").is_some();
+        if is_tool {
+            self.summarize_agy_tool_step(su, idx, &idx_tag, state, dur, out);
+        } else if stype == "agent_response" {
+            self.summarize_agy_agent_response(su, idx, &idx_tag, state, dur, out);
+        } else if let Some(err_txt) = su.get("error").and_then(extract_json_error_text) {
+            out.push(format!("[agy] {idx_tag}error: {err_txt}"));
+        }
+    }
+
     fn summarize_agy_event(&mut self, ev: &str, v: &serde_json::Value) -> Vec<String> {
         let mut out = Vec::new();
         match ev {
@@ -974,134 +1157,8 @@ impl StreamSummarizer {
                 }
             }
             "step_update" => {
-                let Some(su) = v.get("step_update") else {
-                    return out;
-                };
-                let idx = su.get("step_index").and_then(|n| n.as_u64());
-                let idx_tag = idx.map(|i| format!("#{i} ")).unwrap_or_default();
-                let state = su.get("state").and_then(|s| s.as_str()).unwrap_or("");
-                let stype = su.get("step_type").and_then(|s| s.as_str()).unwrap_or("");
-                let dur = su.get("duration_seconds").and_then(|d| d.as_f64());
-
-                if let Some(subs) = su
-                    .get("subagent_info")
-                    .and_then(|si| si.get("subagents"))
-                    .and_then(|a| a.as_array())
-                {
-                    for sub in subs {
-                        let tname = sub
-                            .get("type_name")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("subagent");
-                        let role = sub.get("role").and_then(|s| s.as_str()).unwrap_or("");
-                        let key = (idx.unwrap_or(0), format!("{tname}:{role}"));
-                        if self.seen_subagents.insert(key) {
-                            if role.is_empty() {
-                                out.push(format!("[agy] {idx_tag}subagent {tname}"));
-                            } else {
-                                out.push(format!("[agy] {idx_tag}subagent {tname} ({role})"));
-                            }
-                        }
-                    }
-                }
-
-                let is_tool = stype == "tool"
-                    || su.get("tool_name").is_some()
-                    || su.get("tool_info").is_some();
-                if is_tool {
-                    let tinfo = su.get("tool_info");
-                    let name = su
-                        .get("tool_name")
-                        .and_then(|s| s.as_str())
-                        .or_else(|| tinfo.and_then(|ti| ti.get("name")).and_then(|s| s.as_str()))
-                        .unwrap_or("tool");
-                    let arg = tinfo
-                        .and_then(|ti| ti.get("parameters"))
-                        .and_then(extract_brief_tool_arg);
-                    let dur_tag = dur.map(|d| format!(" ({d:.1}s)")).unwrap_or_default();
-
-                    if state.eq_ignore_ascii_case("ACTIVE") {
-                        if idx.is_none_or(|i| self.seen_active_tools.insert(i)) {
-                            match arg {
-                                Some(a) => out.push(format!("[agy] {idx_tag}tool {name}: {a}")),
-                                None => out.push(format!("[agy] {idx_tag}tool {name}")),
-                            }
-                        }
-                    } else if state.eq_ignore_ascii_case("DONE") {
-                        if let Some(err_txt) = tinfo
-                            .and_then(|ti| ti.get("error"))
-                            .and_then(extract_json_error_text)
-                        {
-                            out.push(format!(
-                                "[agy] {idx_tag}tool {name} ERROR{dur_tag}: {err_txt}"
-                            ));
-                        } else if let Some(exit_hint) = tinfo
-                            .and_then(|ti| ti.get("output"))
-                            .and_then(|o| o.as_str())
-                            .and_then(nonzero_command_exit_hint)
-                        {
-                            out.push(format!(
-                                "[agy] {idx_tag}tool {name} ({exit_hint}{})",
-                                dur.map(|d| format!(", {d:.1}s")).unwrap_or_default()
-                            ));
-                        } else if idx.is_none_or(|i| !self.seen_active_tools.contains(&i)) {
-                            match arg {
-                                Some(a) => {
-                                    out.push(format!("[agy] {idx_tag}tool {name}: {a}{dur_tag}"))
-                                }
-                                None => out.push(format!("[agy] {idx_tag}tool {name}{dur_tag}")),
-                            }
-                        } else if dur.is_some_and(|d| d >= 1.0) {
-                            out.push(format!("[agy] {idx_tag}tool {name} done{dur_tag}"));
-                        }
-                    }
-                } else if stype == "agent_response" {
-                    let step_key = idx.unwrap_or(0);
-                    if let Some(delta) = su.get("text_delta").and_then(|s| s.as_str())
-                        && !delta.is_empty()
-                    {
-                        let buf = self.agent_text_buf.entry(step_key).or_default();
-                        for ch in delta.chars() {
-                            if buf.len() + ch.len_utf8() > 512 {
-                                break;
-                            }
-                            buf.push(ch);
-                        }
-                    }
-                    if state.eq_ignore_ascii_case("DONE") {
-                        let buffered = self.agent_text_buf.remove(&step_key);
-                        let mut meta = Vec::new();
-                        if let Some(d) = dur {
-                            meta.push(format!("{d:.1}s"));
-                        }
-                        if let Some(u) = extract_agy_usage(su) {
-                            meta.push(format_usage_compact(&u));
-                        }
-                        let meta_str = if meta.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", meta.join(", "))
-                        };
-                        let snippet = buffered
-                            .as_deref()
-                            .and_then(|s| first_non_empty_line(s, 110))
-                            .or_else(|| {
-                                su.get("text")
-                                    .or_else(|| su.get("response"))
-                                    .or_else(|| su.get("content"))
-                                    .and_then(|s| s.as_str())
-                                    .and_then(|s| first_non_empty_line(s, 110))
-                            });
-                        match snippet {
-                            Some(sn) => out.push(format!("[agy] {idx_tag}reply{meta_str}: {sn}")),
-                            None if !meta_str.is_empty() => {
-                                out.push(format!("[agy] {idx_tag}reply{meta_str}"))
-                            }
-                            None => {}
-                        }
-                    }
-                } else if let Some(err_txt) = su.get("error").and_then(extract_json_error_text) {
-                    out.push(format!("[agy] {idx_tag}error: {err_txt}"));
+                if let Some(su) = v.get("step_update") {
+                    self.summarize_agy_step_update(su, &mut out);
                 }
             }
             "result" => {
@@ -1137,6 +1194,55 @@ impl StreamSummarizer {
         out
     }
 
+    fn summarize_claude_assistant_items(items: &[serde_json::Value], out: &mut Vec<String>) {
+        for item in items {
+            match item.get("type").and_then(|s| s.as_str()) {
+                Some("tool_use") => {
+                    let name = item.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
+                    match item.get("input").and_then(extract_brief_tool_arg) {
+                        Some(a) => out.push(format!("[claude] tool {name}: {a}")),
+                        None => out.push(format!("[claude] tool {name}")),
+                    }
+                }
+                Some("text") => {
+                    if let Some(line) = item
+                        .get("text")
+                        .and_then(|s| s.as_str())
+                        .and_then(|s| first_non_empty_line(s, 110))
+                    {
+                        out.push(format!("[claude] {line}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn extract_claude_tool_result_error(item: &serde_json::Value) -> Option<String> {
+        if item.get("type").and_then(|s| s.as_str()) != Some("tool_result")
+            || item.get("is_error").and_then(|b| b.as_bool()) != Some(true)
+        {
+            return None;
+        }
+        let msg = item
+            .get("content")
+            .and_then(|c| {
+                c.as_str()
+                    .and_then(|s| first_non_empty_line(s, 120))
+                    .or_else(|| {
+                        c.as_array().and_then(|arr| {
+                            arr.iter().find_map(|x| {
+                                x.get("text")
+                                    .and_then(|t| t.as_str())
+                                    .and_then(|s| first_non_empty_line(s, 120))
+                            })
+                        })
+                    })
+            })
+            .unwrap_or_else(|| "tool failed".into());
+        Some(format!("[claude] tool ERROR: {msg}"))
+    }
+
     fn summarize_claude_event(ty: &str, v: &serde_json::Value) -> Vec<String> {
         let mut out = Vec::new();
         match ty {
@@ -1169,29 +1275,7 @@ impl StreamSummarizer {
                     .and_then(|m| m.get("content"))
                     .and_then(|c| c.as_array())
                 {
-                    for item in items {
-                        match item.get("type").and_then(|s| s.as_str()) {
-                            Some("tool_use") => {
-                                let name =
-                                    item.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
-                                let arg = item.get("input").and_then(extract_brief_tool_arg);
-                                match arg {
-                                    Some(a) => out.push(format!("[claude] tool {name}: {a}")),
-                                    None => out.push(format!("[claude] tool {name}")),
-                                }
-                            }
-                            Some("text") => {
-                                if let Some(line) = item
-                                    .get("text")
-                                    .and_then(|s| s.as_str())
-                                    .and_then(|s| first_non_empty_line(s, 110))
-                                {
-                                    out.push(format!("[claude] {line}"));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    Self::summarize_claude_assistant_items(items, &mut out);
                 }
             }
             "user" => {
@@ -1200,29 +1284,11 @@ impl StreamSummarizer {
                     .and_then(|m| m.get("content"))
                     .and_then(|c| c.as_array())
                 {
-                    for item in items {
-                        if item.get("type").and_then(|s| s.as_str()) == Some("tool_result")
-                            && item.get("is_error").and_then(|b| b.as_bool()) == Some(true)
-                        {
-                            let msg = item
-                                .get("content")
-                                .and_then(|c| {
-                                    c.as_str()
-                                        .and_then(|s| first_non_empty_line(s, 120))
-                                        .or_else(|| {
-                                            c.as_array().and_then(|arr| {
-                                                arr.iter().find_map(|x| {
-                                                    x.get("text")
-                                                        .and_then(|t| t.as_str())
-                                                        .and_then(|s| first_non_empty_line(s, 120))
-                                                })
-                                            })
-                                        })
-                                })
-                                .unwrap_or_else(|| "tool failed".into());
-                            out.push(format!("[claude] tool ERROR: {msg}"));
-                        }
-                    }
+                    out.extend(
+                        items
+                            .iter()
+                            .filter_map(Self::extract_claude_tool_result_error),
+                    );
                 }
             }
             "result" => {

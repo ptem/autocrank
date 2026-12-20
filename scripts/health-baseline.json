@@ -45,13 +45,8 @@
     "max_nesting": 6
   },
   "grandfathered_cognitive": {
-    "src/audit.rs::collect_claim_audit_summaries": 110,
     "src/bibtex.rs::clean_tex_text": 127,
     "src/cli/sync.rs::run_sync_command": 86,
-    "src/cook/guard.rs::stage_and_commit_worker_changes": 128,
-    "src/drivers/cli.rs::StreamSummarizer::summarize_agy_event": 113,
-    "src/drivers/cli.rs::prepare_cli_invocation": 126,
-    "src/frontier.rs::compute_next_frontier_for": 110,
     "src/harness.rs::collect_stale_post_warnings": 98,
     "src/katex_lint.rs::MathLintState<'a>::handle_control_seq": 96,
     "src/lean.rs::collect_card_lean_advisories_cached": 112,
@@ -69,8 +64,6 @@
     "src/workspace_ops/threads.rs::compute_thread_graph": 102
   },
   "grandfathered_nesting": {
-    "src/audit.rs::collect_source_blast_radii": 7,
-    "src/drivers/cli.rs::StreamSummarizer::summarize_claude_event": 8,
     "src/refactor/refactor_rewrite.rs::rewrite_manuscript_card_refs": 7,
     "src/refactor/refactor_rewrite.rs::rewrite_unhashed_wikilinks": 7,
     "src/settings/env.rs::extract_flake_tools": 7,

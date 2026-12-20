@@ -324,6 +324,249 @@ fn is_upstream_tree_ready(
     deps_ok
 }
 
+struct FrontierItemCtx<'a> {
+    ws: &'a Workspace,
+    rev_adj: &'a BTreeMap<CardKey, Vec<CardKey>>,
+    cone: Option<&'a BTreeSet<CardKey>>,
+}
+
+struct ClassifiedFrontierCard {
+    reason: FrontierReason,
+    detail: String,
+    suggested_action: String,
+}
+
+fn build_frontier_item(
+    ctx: &FrontierItemCtx<'_>,
+    t_slug: &str,
+    c_id: &str,
+    doc: &ClaimDoc,
+    st: &DerivedClaimState,
+    classified: ClassifiedFrontierCard,
+) -> FrontierItem {
+    let key = CardKey::new(t_slug, c_id);
+    let ds = collect_downstream_cards(ctx.rev_adj, [key]);
+    let unblocks_count = match ctx.cone {
+        Some(c) => ds.iter().filter(|k| c.contains(*k)).count(),
+        None => ds.len(),
+    };
+    let priority = if doc.frontmatter.priority == crate::model::CardPriority::High
+        || ds.iter().any(|dk| {
+            ctx.cone.is_none_or(|c| c.contains(dk))
+                && ctx.ws.card(&dk.thread, &dk.card).is_some_and(|d| {
+                    d.frontmatter.lifecycle == Lifecycle::Active
+                        && d.frontmatter.kind == CardKind::Claim
+                        && d.frontmatter.priority == crate::model::CardPriority::High
+                })
+        }) {
+        crate::model::CardPriority::High
+    } else {
+        doc.frontmatter.priority
+    };
+    FrontierItem {
+        thread: t_slug.to_string(),
+        card: c_id.to_string(),
+        title: doc.frontmatter.title.clone(),
+        kind: doc.frontmatter.kind,
+        priority,
+        reason: classified.reason,
+        state: st.state,
+        label: st.label.clone(),
+        short_hash: st.short_hash.clone(),
+        unblocks_count,
+        detail: classified.detail,
+        suggested_action: classified.suggested_action,
+    }
+}
+
+fn classify_broken_card(
+    ws: &Workspace,
+    t_slug: &str,
+    c_id: &str,
+    doc: &ClaimDoc,
+    st: &DerivedClaimState,
+) -> Option<ClassifiedFrontierCard> {
+    // Preserve strict precedence: lock > cycle > falsified/failed > missing > dead > inactive > direct broken ref/corrupt.
+    if st.statement_lock_broken {
+        return Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Broken,
+            detail: "statement edited while locked".into(),
+            suggested_action: format!(
+                "revert statement edit or run `autocrank lock-statement {t_slug} {c_id} --unlock`"
+            ),
+        });
+    }
+    if st.state == EpistemicState::Cycle {
+        return Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Broken,
+            detail: "circular dependency in `deps`".into(),
+            suggested_action: "break the cycle in card frontmatter `deps`".into(),
+        });
+    }
+    if st.state == EpistemicState::Falsified || st.has_failed_check {
+        return Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Broken,
+            detail: "failed check or falsified referee verdict".into(),
+            suggested_action: format!(
+                "inspect failure (`autocrank context {t_slug} {c_id}`) and fix or park"
+            ),
+        });
+    }
+    if let Some(mdep) = doc.frontmatter.deps.iter().find_map(|raw| {
+        let (dt, dc) = parse_card_ref(t_slug, raw);
+        let exists = ws
+            .threads
+            .get(dt)
+            .is_some_and(|t| t.claims.contains_key(dc));
+        (!exists).then(|| CardKey::new(dt, dc).display_for(t_slug))
+    }) {
+        return Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Broken,
+            detail: format!("missing upstream dependency `{mdep}`"),
+            suggested_action: format!("create `{mdep}` or fix `deps` on `{t_slug}/{c_id}`"),
+        });
+    }
+    if let Some(ddep) = doc.frontmatter.deps.iter().find_map(|raw| {
+        let (dt, dc) = parse_card_ref(t_slug, raw);
+        ws.card(dt, dc)
+            .is_some_and(|d| d.frontmatter.kind == CardKind::DeadEnd)
+            .then(|| CardKey::new(dt, dc).display_for(t_slug))
+    }) {
+        return Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Broken,
+            detail: format!("depends on DEAD card `{ddep}`"),
+            suggested_action: format!(
+                "replace or remove `{ddep}` from `deps` on `{t_slug}/{c_id}`"
+            ),
+        });
+    }
+    if let Some((idep, ilc)) = doc.frontmatter.deps.iter().find_map(|raw| {
+        let (dt, dc) = parse_card_ref(t_slug, raw);
+        ws.card(dt, dc).and_then(|d| {
+            (d.frontmatter.kind != CardKind::DeadEnd
+                && d.frontmatter.lifecycle != Lifecycle::Active)
+                .then(|| {
+                    (
+                        CardKey::new(dt, dc).display_for(t_slug),
+                        d.frontmatter.lifecycle,
+                    )
+                })
+        })
+    }) {
+        return Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Broken,
+            detail: format!("depends on {ilc} card `{idep}`"),
+            suggested_action: format!(
+                "re-activate `{idep}` or unlink it from `deps` on `{t_slug}/{c_id}`"
+            ),
+        });
+    }
+    if let Some(direct_broken) = st.taint_entries.iter().find(|t| {
+        t.is_direct_broken_ref()
+            || (t.direct
+                && t.category == TaintCategory::Structural
+                && t.kind == TaintKind::CorruptEvidence)
+    }) {
+        return Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Broken,
+            detail: direct_broken.message.clone(),
+            suggested_action: format!("resolve `{}` on `{t_slug}/{c_id}`", direct_broken.message),
+        });
+    }
+    None
+}
+
+fn classify_passed_claim_followup(
+    t_slug: &str,
+    c_id: &str,
+    st: &DerivedClaimState,
+) -> Option<ClassifiedFrontierCard> {
+    if let Some(direct_struct) = st.taint_entries.iter().find(|t| {
+        t.category == TaintCategory::Structural
+            && t.direct
+            && t.kind != TaintKind::AbstainSignoffNoteRequired
+    }) {
+        let reason = match direct_struct.kind {
+            TaintKind::BrokenProofFile
+            | TaintKind::BrokenReference
+            | TaintKind::DeadDep
+            | TaintKind::CorruptEvidence
+            | TaintKind::DuplicateCheckId => FrontierReason::Broken,
+            TaintKind::OpenRefereeGap => FrontierReason::RefereeGap,
+            _ => FrontierReason::Stale,
+        };
+        return Some(ClassifiedFrontierCard {
+            reason,
+            detail: direct_struct.message.clone(),
+            suggested_action: format!(
+                "resolve `{}` on `{t_slug}/{c_id}` and re-verify",
+                direct_struct.message
+            ),
+        });
+    }
+    if st.check_modified_since_referee && !st.has_direct_abstain_note_taint() {
+        return Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Stale,
+            detail: "bound check script modified since last referee pass".into(),
+            suggested_action: format!("re-run checks and blind referee on `{t_slug}/{c_id}`"),
+        });
+    }
+    None
+}
+
+fn classify_open_unblocked_claim(
+    td: &crate::workspace::ThreadData,
+    t_slug: &str,
+    c_id: &str,
+    st: &DerivedClaimState,
+) -> Option<ClassifiedFrontierCard> {
+    match st.state {
+        EpistemicState::RefereeGap => {
+            let ref_rec = td.evidence.get(c_id).and_then(|e| e.referee.as_ref());
+            let detail = match ref_rec {
+                Some(r) if r.is_precheck() => r
+                    .lead_finding(110)
+                    .map(|l| format!("pre-check blocked: {l}"))
+                    .unwrap_or_else(|| "pre-check blocked".into()),
+                Some(r) => r
+                    .lead_finding(110)
+                    .map(|l| format!("referee gap: {l}"))
+                    .unwrap_or_else(|| "open blind-referee gap".into()),
+                None => "open blind-referee gap".into(),
+            };
+            Some(ClassifiedFrontierCard {
+                reason: FrontierReason::RefereeGap,
+                detail,
+                suggested_action: format!(
+                    "expand proof, split helper lemma, or pin verified #excerpt in `{t_slug}/{c_id}`, then re-run checks & blind referee"
+                ),
+            })
+        }
+        EpistemicState::Stale => Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Stale,
+            detail: "evidence staled by edit or upstream change".into(),
+            suggested_action: format!(
+                "re-run `autocrank run-check {t_slug} {c_id}` and blind referee"
+            ),
+        }),
+        EpistemicState::NeedsReferee => Some(ClassifiedFrontierCard {
+            reason: FrontierReason::NeedsReferee,
+            detail: "checks passed; awaiting blind referee".into(),
+            suggested_action: format!(
+                "run `autocrank prompt referee {t_slug} {c_id}` with a blind reviewer"
+            ),
+        }),
+        EpistemicState::Untested => Some(ClassifiedFrontierCard {
+            reason: FrontierReason::Untested,
+            detail: "unblocked leaf with no checks or referee pass yet".into(),
+            suggested_action: format!(
+                "add/run check (`autocrank run-check {t_slug} {c_id}`) and proof"
+            ),
+        }),
+        _ => None,
+    }
+}
+
 /// Cone-aware variant of `compute_next_frontier`. When `target` is `Some`, restricts the frontier
 /// to `collect_upstream_cone(ws, target)` across threads (ignoring `thread_filter` so cross-thread
 /// upstream blockers are never hidden) and ranks ties by in-cone downstream count.
@@ -333,9 +576,13 @@ pub fn compute_next_frontier_for(
     thread_filter: Option<&str>,
     target: Option<&CardKey>,
 ) -> Vec<FrontierItem> {
-    // 1. Build reverse adjacency across the whole workspace for downstream counts and High inheritance.
     let rev_adj = build_reverse_adjacency(ws);
     let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
+    let item_ctx = FrontierItemCtx {
+        ws,
+        rev_adj: &rev_adj,
+        cone: cone.as_ref(),
+    };
 
     let mut ready_memo = BTreeMap::new();
     let mut items = Vec::new();
@@ -347,7 +594,6 @@ pub fn compute_next_frontier_for(
                     continue;
                 }
             } else if td.config.status == ThreadStatus::Parked {
-                // Default workspace-wide frontier skips parked threads unless explicitly queried.
                 continue;
             }
         }
@@ -358,271 +604,51 @@ pub fn compute_next_frontier_for(
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
-            if let Some(ref c) = cone
-                && !c.contains(&key)
-            {
+            if cone.as_ref().is_some_and(|c| !c.contains(&key)) {
                 continue;
             }
             let Some(st) = eval.card(t_slug, c_id) else {
                 continue;
             };
-            // Compute downstream cone lazily ONLY when an item is actually emitted (avoiding
-            // wasted full-DAG BFS traversals on definitions and skipped settled foundation cards).
-            let make_item = |reason: FrontierReason, detail: String, suggested_action: String| {
-                let ds = collect_downstream_cards(&rev_adj, [key.clone()]);
-                let unblocks_count = match cone {
-                    Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
-                    None => ds.len(),
-                };
-                let priority = if doc.frontmatter.priority == crate::model::CardPriority::High
-                    || ds.iter().any(|dk| {
-                        cone.as_ref().is_none_or(|c| c.contains(dk))
-                            && ws.card(&dk.thread, &dk.card).is_some_and(|d| {
-                                d.frontmatter.lifecycle == Lifecycle::Active
-                                    && d.frontmatter.kind == CardKind::Claim
-                                    && d.frontmatter.priority == crate::model::CardPriority::High
-                            })
-                    }) {
-                    crate::model::CardPriority::High
-                } else {
-                    doc.frontmatter.priority
-                };
-                FrontierItem {
-                    thread: t_slug.clone(),
-                    card: c_id.clone(),
-                    title: doc.frontmatter.title.clone(),
-                    kind: doc.frontmatter.kind,
-                    priority,
-                    reason,
-                    state: st.state,
-                    label: st.label.clone(),
-                    short_hash: st.short_hash.clone(),
-                    unblocks_count,
-                    detail,
-                    suggested_action,
-                }
-            };
 
-            // Check broken conditions first (apply to ALL CardKinds including Definition & Example)
-            let missing_dep = doc.frontmatter.deps.iter().find_map(|raw| {
-                let (dt, dc) = parse_card_ref(t_slug, raw);
-                let exists = ws
-                    .threads
-                    .get(dt)
-                    .is_some_and(|t| t.claims.contains_key(dc));
-                if exists {
-                    None
-                } else {
-                    Some(CardKey::new(dt, dc).display_for(t_slug))
-                }
-            });
-            let dead_dep = doc.frontmatter.deps.iter().find_map(|raw| {
-                let (dt, dc) = parse_card_ref(t_slug, raw);
-                let is_dead = ws
-                    .card(dt, dc)
-                    .is_some_and(|d| d.frontmatter.kind == CardKind::DeadEnd);
-                if is_dead {
-                    Some(CardKey::new(dt, dc).display_for(t_slug))
-                } else {
-                    None
-                }
-            });
-            let inactive_dep = doc.frontmatter.deps.iter().find_map(|raw| {
-                let (dt, dc) = parse_card_ref(t_slug, raw);
-                ws.card(dt, dc).and_then(|d| {
-                    (d.frontmatter.kind != CardKind::DeadEnd
-                        && d.frontmatter.lifecycle != Lifecycle::Active)
-                        .then(|| {
-                            (
-                                CardKey::new(dt, dc).display_for(t_slug),
-                                d.frontmatter.lifecycle,
-                            )
-                        })
-                })
-            });
-
-            if st.statement_lock_broken {
-                items.push(make_item(
-                    FrontierReason::Broken,
-                    "statement edited while locked".into(),
-                    format!(
-                        "revert statement edit or run `autocrank lock-statement {t_slug} {c_id} --unlock`"
-                    ),
-                ));
-                continue;
-            }
-            if st.state == EpistemicState::Cycle {
-                items.push(make_item(
-                    FrontierReason::Broken,
-                    "circular dependency in `deps`".into(),
-                    "break the cycle in card frontmatter `deps`".into(),
-                ));
-                continue;
-            }
-            if st.state == EpistemicState::Falsified || st.has_failed_check {
-                items.push(make_item(
-                    FrontierReason::Broken,
-                    "failed check or falsified referee verdict".into(),
-                    format!(
-                        "inspect failure (`autocrank context {t_slug} {c_id}`) and fix or park"
-                    ),
-                ));
-                continue;
-            }
-            if let Some(mdep) = missing_dep {
-                items.push(make_item(
-                    FrontierReason::Broken,
-                    format!("missing upstream dependency `{mdep}`"),
-                    format!("create `{mdep}` or fix `deps` on `{t_slug}/{c_id}`"),
-                ));
-                continue;
-            }
-            if let Some(ddep) = dead_dep {
-                items.push(make_item(
-                    FrontierReason::Broken,
-                    format!("depends on DEAD card `{ddep}`"),
-                    format!("replace or remove `{ddep}` from `deps` on `{t_slug}/{c_id}`"),
-                ));
-                continue;
-            }
-            if let Some((idep, ilc)) = inactive_dep {
-                items.push(make_item(
-                    FrontierReason::Broken,
-                    format!("depends on {ilc} card `{idep}`"),
-                    format!("re-activate `{idep}` or unlink it from `deps` on `{t_slug}/{c_id}`"),
-                ));
-                continue;
-            }
-            // Check direct broken references or corrupt evidence on ALL CardKinds (including DEF/EX)
-            // so a broken Definition or Example never deadlocks downstream claims out of `next`.
-            if let Some(direct_broken) = st.taint_entries.iter().find(|t| {
-                t.is_direct_broken_ref()
-                    || (t.direct
-                        && t.category == TaintCategory::Structural
-                        && t.kind == TaintKind::CorruptEvidence)
-            }) {
-                items.push(make_item(
-                    FrontierReason::Broken,
-                    direct_broken.message.clone(),
-                    format!("resolve `{}` on `{t_slug}/{c_id}`", direct_broken.message),
-                ));
-                continue;
-            }
-
-            // Definitions and Examples do not require proof or referee work once structurally healthy.
-            if doc.frontmatter.kind != CardKind::Claim {
-                continue;
-            }
-
-            // Default workspace-wide frontier skips non-broken claims in settled threads unless
-            // explicitly targeted with `--thread` or `--for`.
-            if settled_default_skip {
-                continue;
-            }
-
-            // Active suspect SRC excerpt pauses this claim and its downstream cone from Frontier/Swarm
-            // until a human resolves or clears `suspect` in Sign-off.
-            if st.has_suspect_taint() {
-                continue;
-            }
-
-            // Already passed/verified claims need agent work ONLY if they carry a direct agent-actionable
-            // structural taint (never `AbstainSignoffNoteRequired`, which belongs in human Sign-off).
-            if matches!(
+            let classified = if let Some(broken) = classify_broken_card(ws, t_slug, c_id, doc, st) {
+                Some(broken)
+            } else if doc.frontmatter.kind != CardKind::Claim
+                || settled_default_skip
+                || st.has_suspect_taint()
+            {
+                None
+            } else if matches!(
                 st.state,
                 EpistemicState::RefereedPass
                     | EpistemicState::FormalProved
                     | EpistemicState::HumanVerified
             ) {
-                if let Some(direct_struct) = st.taint_entries.iter().find(|t| {
-                    t.category == TaintCategory::Structural
-                        && t.direct
-                        && t.kind != TaintKind::AbstainSignoffNoteRequired
-                }) {
-                    let reason = match direct_struct.kind {
-                        TaintKind::BrokenProofFile
-                        | TaintKind::BrokenReference
-                        | TaintKind::DeadDep
-                        | TaintKind::CorruptEvidence
-                        | TaintKind::DuplicateCheckId => FrontierReason::Broken,
-                        TaintKind::OpenRefereeGap => FrontierReason::RefereeGap,
-                        _ => FrontierReason::Stale,
-                    };
-                    items.push(make_item(
-                        reason,
-                        direct_struct.message.clone(),
-                        format!(
-                            "resolve `{}` on `{t_slug}/{c_id}` and re-verify",
-                            direct_struct.message
-                        ),
-                    ));
-                } else if st.check_modified_since_referee && !st.has_direct_abstain_note_taint() {
-                    items.push(make_item(
-                        FrontierReason::Stale,
-                        "bound check script modified since last referee pass".into(),
-                        format!("re-run checks and blind referee on `{t_slug}/{c_id}`"),
-                    ));
-                }
-                continue;
-            }
-
-            // Bottom-up rule: only include open claims whose upstream dependencies are ALL ready.
-            let unblocked = doc.frontmatter.deps.iter().all(|raw| {
-                let (dt, dc) = parse_card_ref(t_slug, raw);
-                let mut visiting = BTreeSet::new();
-                is_upstream_tree_ready(
-                    ws,
-                    eval,
-                    &CardKey::new(dt, dc),
-                    &mut ready_memo,
-                    &mut visiting,
-                )
-            });
-            if !unblocked {
-                continue;
-            }
-
-            let (reason, detail, suggested_action) = match st.state {
-                EpistemicState::RefereeGap => {
-                    let ref_rec = td.evidence.get(c_id).and_then(|e| e.referee.as_ref());
-                    let detail = match ref_rec {
-                        Some(r) if r.is_precheck() => r
-                            .lead_finding(110)
-                            .map(|l| format!("pre-check blocked: {l}"))
-                            .unwrap_or_else(|| "pre-check blocked".into()),
-                        Some(r) => r
-                            .lead_finding(110)
-                            .map(|l| format!("referee gap: {l}"))
-                            .unwrap_or_else(|| "open blind-referee gap".into()),
-                        None => "open blind-referee gap".into(),
-                    };
-                    (
-                        FrontierReason::RefereeGap,
-                        detail,
-                        format!(
-                            "expand proof, split helper lemma, or pin verified #excerpt in `{t_slug}/{c_id}`, then re-run checks & blind referee"
-                        ),
+                classify_passed_claim_followup(t_slug, c_id, st)
+            } else {
+                let unblocked = doc.frontmatter.deps.iter().all(|raw| {
+                    let (dt, dc) = parse_card_ref(t_slug, raw);
+                    let mut visiting = BTreeSet::new();
+                    is_upstream_tree_ready(
+                        ws,
+                        eval,
+                        &CardKey::new(dt, dc),
+                        &mut ready_memo,
+                        &mut visiting,
                     )
+                });
+                if unblocked {
+                    classify_open_unblocked_claim(td, t_slug, c_id, st)
+                } else {
+                    None
                 }
-                EpistemicState::Stale => (
-                    FrontierReason::Stale,
-                    "evidence staled by edit or upstream change".into(),
-                    format!("re-run `autocrank run-check {t_slug} {c_id}` and blind referee"),
-                ),
-                EpistemicState::NeedsReferee => (
-                    FrontierReason::NeedsReferee,
-                    "checks passed; awaiting blind referee".into(),
-                    format!("run `autocrank prompt referee {t_slug} {c_id}` with a blind reviewer"),
-                ),
-                EpistemicState::Untested => (
-                    FrontierReason::Untested,
-                    "unblocked leaf with no checks or referee pass yet".into(),
-                    format!("add/run check (`autocrank run-check {t_slug} {c_id}`) and proof"),
-                ),
-                _ => continue,
             };
 
-            items.push(make_item(reason, detail, suggested_action));
+            if let Some(classified) = classified {
+                items.push(build_frontier_item(
+                    &item_ctx, t_slug, c_id, doc, st, classified,
+                ));
+            }
         }
     }
 

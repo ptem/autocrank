@@ -1010,71 +1010,89 @@ pub(super) struct WorkerCommitCtx<'a> {
     pub log_tx: &'a Option<broadcast::Sender<String>>,
 }
 
-pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) -> Result<bool> {
-    let WorkerCommitCtx {
-        wt_dir,
-        before_sha,
-        thread,
-        claim,
-        role_lbl,
-        commit_msg,
-        fallback_ws,
-        post_ws,
-        log_tx,
-    } = ctx;
-    // Collapse any direct `git commit` created by the worker back into the working tree so
-    // every edit flows through out-of-scope reversion and protected-path guards.
-    let head_now = run_git(wt_dir, &["rev-parse", "HEAD"]).await?;
-    if head_now != before_sha {
-        let is_anc = Command::new("git")
-            .args(["merge-base", "--is-ancestor", before_sha, "HEAD"])
-            .current_dir(wt_dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .status()
-            .await
-            .is_ok_and(|s| s.success());
-        if !is_anc {
-            bail!(
-                "automated {role_lbl} worker rewrote Git history in worktree (HEAD `{head_now}` is not a descendant of `{before_sha}`)"
-            );
-        }
-        emit(
-            log_tx,
-            format!(
-                "[cook] [warn] {role_lbl} step created direct git commit(s) ({}..{}); collapsing through scoped commit filter.",
-                &before_sha[..7.min(before_sha.len())],
-                &head_now[..7.min(head_now.len())]
-            ),
+async fn collapse_worker_direct_commits(ctx: &WorkerCommitCtx<'_>) -> Result<()> {
+    let head_now = run_git(ctx.wt_dir, &["rev-parse", "HEAD"]).await?;
+    if head_now == ctx.before_sha {
+        return Ok(());
+    }
+    let is_anc = Command::new("git")
+        .args(["merge-base", "--is-ancestor", ctx.before_sha, "HEAD"])
+        .current_dir(ctx.wt_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if !is_anc {
+        bail!(
+            "automated {} worker rewrote Git history in worktree (HEAD `{head_now}` is not a descendant of `{}`)",
+            ctx.role_lbl,
+            ctx.before_sha
         );
-        run_git(wt_dir, &["reset", "--mixed", before_sha]).await?;
     }
+    emit(
+        ctx.log_tx,
+        format!(
+            "[cook] [warn] {} step created direct git commit(s) ({}..{}); collapsing through scoped commit filter.",
+            ctx.role_lbl,
+            &ctx.before_sha[..7.min(ctx.before_sha.len())],
+            &head_now[..7.min(head_now.len())]
+        ),
+    );
+    run_git(ctx.wt_dir, &["reset", "--mixed", ctx.before_sha]).await?;
+    Ok(())
+}
 
-    let entries = list_porcelain_entries(wt_dir).await?;
-    if entries.is_empty() {
-        return Ok(false);
+fn insert_protected_lean_closure(
+    ws_root: &Path,
+    td_dir: &Path,
+    rel_file: &str,
+    module_name: Option<&str>,
+    preexisting_own_rels: &std::collections::BTreeSet<String>,
+    protected_set: &mut std::collections::BTreeSet<String>,
+) {
+    if let Ok(abs) = crate::workspace::safe_join(td_dir, rel_file) {
+        let closure = crate::lean::resolve_local_lean_imports(ws_root, td_dir, &abs, module_name);
+        for imp_rel in closure.imports.keys() {
+            if !preexisting_own_rels.contains(imp_rel) {
+                protected_set.insert(imp_rel.clone());
+            }
+        }
     }
-    let post_doc = post_ws
-        .and_then(|ws| ws.threads.get(thread))
-        .and_then(|t| t.claims.get(claim));
-    let fallback_doc = fallback_ws
+}
+
+struct WorkerScopeSpec {
+    check_paths: Vec<String>,
+    proof_file: Option<String>,
+    protected_paths: Vec<String>,
+}
+
+fn collect_worker_scope_spec(ctx: &WorkerCommitCtx<'_>) -> WorkerScopeSpec {
+    let post_doc = ctx
+        .post_ws
+        .and_then(|ws| ws.threads.get(ctx.thread))
+        .and_then(|t| t.claims.get(ctx.claim));
+    let fallback_doc = ctx
+        .fallback_ws
         .threads
-        .get(thread)
-        .and_then(|t| t.claims.get(claim));
-    let thread_dir = wt_dir.join("threads").join(thread);
+        .get(ctx.thread)
+        .and_then(|t| t.claims.get(ctx.claim));
+    let thread_dir = ctx.wt_dir.join("threads").join(ctx.thread);
     let mut check_paths_set = std::collections::BTreeSet::new();
     let mut preexisting_own_rels = std::collections::BTreeSet::new();
     if let Some(fb) = fallback_doc {
         for c in &fb.frontmatter.checks {
             check_paths_set.insert(c.path.clone());
             preexisting_own_rels.insert(format!(
-                "threads/{thread}/{}",
+                "threads/{}/{}",
+                ctx.thread,
                 c.path.trim_start_matches("./")
             ));
         }
         if let Some(fb_pf) = fb.frontmatter.proof_file.as_deref() {
             let phys = crate::proof_file::proof_file_path_str(Some(&thread_dir), fb_pf);
             preexisting_own_rels.insert(format!(
-                "threads/{thread}/{}",
+                "threads/{}/{}",
+                ctx.thread,
                 phys.trim_start_matches("./")
             ));
         }
@@ -1093,124 +1111,92 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
     let fb_pf_phys = fallback_doc
         .and_then(|d| d.frontmatter.proof_file.as_deref())
         .map(|pf| crate::proof_file::proof_file_path_str(Some(&thread_dir), pf).to_string());
-    let proof_file_owned = post_pf_phys.or_else(|| fb_pf_phys.clone());
+    let proof_file = post_pf_phys.or_else(|| fb_pf_phys.clone());
     if let Some(ref fb_pf) = fb_pf_phys
-        && proof_file_owned.as_deref() != Some(fb_pf.as_str())
+        && proof_file.as_deref() != Some(fb_pf.as_str())
     {
         check_paths_set.insert(fb_pf.clone());
     }
-    let proof_file = proof_file_owned.as_deref();
-    let check_paths: Vec<String> = check_paths_set.into_iter().collect();
 
-    let mut all_paths = Vec::new();
-    for e in &entries {
-        all_paths.push(e.path.clone());
-        if let Some(ref op) = e.orig_path {
-            all_paths.push(op.clone());
-        }
-    }
     let mut protected_set = std::collections::BTreeSet::new();
-    protected_set.insert(format!("threads/{thread}/thread.toml"));
-    if let Some(td) = fallback_ws.threads.get(thread) {
+    protected_set.insert(format!("threads/{}/thread.toml", ctx.thread));
+    if let Some(td) = ctx.fallback_ws.threads.get(ctx.thread) {
         for (other_id, other_doc) in &td.claims {
-            if other_id == claim {
+            if other_id == ctx.claim {
                 continue;
             }
             if other_doc.frontmatter.kind != CardKind::DeadEnd {
-                protected_set.insert(format!("threads/{thread}/cards/{other_id}.md"));
+                protected_set.insert(format!("threads/{}/cards/{other_id}.md", ctx.thread));
             }
             for c in &other_doc.frontmatter.checks {
-                let rel = format!("threads/{thread}/{}", c.path.trim_start_matches("./"));
+                let rel = format!("threads/{}/{}", ctx.thread, c.path.trim_start_matches("./"));
                 if !preexisting_own_rels.contains(&rel) {
                     protected_set.insert(rel);
                 }
-                if c.kind == CheckKind::FormalProof
-                    && let Ok(abs) = crate::workspace::safe_join(&td.dir, &c.path)
-                {
-                    let closure = crate::lean::resolve_local_lean_imports(
-                        &fallback_ws.root,
+                if c.kind == CheckKind::FormalProof {
+                    insert_protected_lean_closure(
+                        &ctx.fallback_ws.root,
                         &td.dir,
-                        &abs,
+                        &c.path,
                         c.module.as_deref(),
+                        &preexisting_own_rels,
+                        &mut protected_set,
                     );
-                    for imp_rel in closure.imports.keys() {
-                        if !preexisting_own_rels.contains(imp_rel) {
-                            protected_set.insert(imp_rel.clone());
-                        }
-                    }
                 }
             }
             if let Some(lf) = other_doc.frontmatter.lean_file.as_deref() {
-                let rel = format!("threads/{thread}/{}", lf.trim_start_matches("./"));
+                let rel = format!("threads/{}/{}", ctx.thread, lf.trim_start_matches("./"));
                 if !preexisting_own_rels.contains(&rel) {
                     protected_set.insert(rel);
                 }
-                if let Ok(abs) = crate::workspace::safe_join(&td.dir, lf) {
-                    let closure = crate::lean::resolve_local_lean_imports(
-                        &fallback_ws.root,
-                        &td.dir,
-                        &abs,
-                        None,
-                    );
-                    for imp_rel in closure.imports.keys() {
-                        if !preexisting_own_rels.contains(imp_rel) {
-                            protected_set.insert(imp_rel.clone());
-                        }
-                    }
-                }
+                insert_protected_lean_closure(
+                    &ctx.fallback_ws.root,
+                    &td.dir,
+                    lf,
+                    None,
+                    &preexisting_own_rels,
+                    &mut protected_set,
+                );
             }
             if let Some(pf) = other_doc.frontmatter.proof_file.as_deref() {
                 let phys = crate::proof_file::proof_file_path_str(Some(&thread_dir), pf);
-                let rel = format!("threads/{thread}/{}", phys.trim_start_matches("./"));
+                let rel = format!("threads/{}/{}", ctx.thread, phys.trim_start_matches("./"));
                 if !preexisting_own_rels.contains(&rel) {
                     protected_set.insert(rel);
                 }
             }
         }
     }
-    let protected_paths: Vec<String> = protected_set.into_iter().collect();
-    let cards_prefix = format!("threads/{thread}/cards/");
-    let mut stray: std::collections::BTreeSet<String> = detect_out_of_scope_files(
-        &all_paths,
-        thread,
-        claim,
-        &check_paths,
+    WorkerScopeSpec {
+        check_paths: check_paths_set.into_iter().collect(),
         proof_file,
-        &protected_paths,
-    )
-    .into_iter()
-    .collect();
-    // Allow cook/Swarm workers to log or update second-class `kind = "dead_end"` cards
-    // inside the same thread without tripping out-of-scope reversion, while forbidding any
-    // edit to pre-existing non-DeadEnd sibling cards.
-    stray.retain(|p| {
-        if let Some(rest) = p.strip_prefix(&cards_prefix)
-            && let Some(stem) = rest.strip_suffix(".md")
-            && !rest.contains('/')
-            && !protected_paths.iter().any(|pr| pr == p)
-            && fallback_ws
-                .card(thread, stem)
-                .is_none_or(|d| d.frontmatter.kind == CardKind::DeadEnd)
-            && let Ok(raw) = std::fs::read_to_string(wt_dir.join(p))
-            && let Ok((fm, _)) = crate::workspace::split_frontmatter(&raw)
-            && fm.kind == CardKind::DeadEnd
-        {
-            return false;
-        }
-        true
-    });
+        protected_paths: protected_set.into_iter().collect(),
+    }
+}
 
-    let mut untracked_stray = Vec::new();
-    let mut tracked_stray = std::collections::BTreeSet::new();
-    let mut stray_rename_targets = Vec::new();
-    let mut in_scope_paths = std::collections::BTreeSet::new();
+struct PartitionedWorkerPaths {
+    untracked_stray: Vec<String>,
+    tracked_stray: std::collections::BTreeSet<String>,
+    stray_rename_targets: Vec<String>,
+    in_scope_paths: std::collections::BTreeSet<String>,
+}
 
-    for e in &entries {
+fn partition_worker_porcelain_entries(
+    entries: &[PorcelainEntry],
+    stray: &std::collections::BTreeSet<String>,
+) -> PartitionedWorkerPaths {
+    let mut out = PartitionedWorkerPaths {
+        untracked_stray: Vec::new(),
+        tracked_stray: std::collections::BTreeSet::new(),
+        stray_rename_targets: Vec::new(),
+        in_scope_paths: std::collections::BTreeSet::new(),
+    };
+    for e in entries {
         if e.untracked {
             if stray.contains(&e.path) {
-                untracked_stray.push(e.path.clone());
+                out.untracked_stray.push(e.path.clone());
             } else {
-                in_scope_paths.insert(e.path.clone());
+                out.in_scope_paths.insert(e.path.clone());
             }
             continue;
         }
@@ -1218,30 +1204,35 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
         let orig_stray = e.orig_path.as_ref().is_some_and(|op| stray.contains(op));
         if path_stray || orig_stray {
             if path_stray {
-                tracked_stray.insert(e.path.clone());
+                out.tracked_stray.insert(e.path.clone());
             } else if orig_stray {
-                // Rename/copy from an out-of-scope source into an in-scope destination.
-                stray_rename_targets.push(e.path.clone());
+                out.stray_rename_targets.push(e.path.clone());
             }
             if let Some(ref op) = e.orig_path
                 && orig_stray
             {
-                tracked_stray.insert(op.clone());
+                out.tracked_stray.insert(op.clone());
             }
         } else {
-            in_scope_paths.insert(e.path.clone());
+            out.in_scope_paths.insert(e.path.clone());
             if let Some(ref op) = e.orig_path {
-                in_scope_paths.insert(op.clone());
+                out.in_scope_paths.insert(op.clone());
             }
         }
     }
+    out
+}
 
-    if !untracked_stray.is_empty() {
+async fn revert_stray_worker_paths(
+    ctx: &WorkerCommitCtx<'_>,
+    parts: &PartitionedWorkerPaths,
+) -> Result<()> {
+    if !parts.untracked_stray.is_empty() {
         let mut kept_scratch = Vec::new();
         let mut removed_ws_stray = Vec::new();
-        for p in &untracked_stray {
+        for p in &parts.untracked_stray {
             if is_workspace_scoped_stray(p) {
-                let _ = std::fs::remove_file(wt_dir.join(p));
+                let _ = std::fs::remove_file(ctx.wt_dir.join(p));
                 removed_ws_stray.push(p.as_str());
             } else {
                 kept_scratch.push(p.as_str());
@@ -1249,52 +1240,111 @@ pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) ->
         }
         if !removed_ws_stray.is_empty() {
             emit(
-                log_tx,
+                ctx.log_tx,
                 format!(
-                    "[cook] [warn] {role_lbl} step created out-of-scope workspace file(s); removed: {}",
+                    "[cook] [warn] {} step created out-of-scope workspace file(s); removed: {}",
+                    ctx.role_lbl,
                     removed_ws_stray.join(", ")
                 ),
             );
         }
         if !kept_scratch.is_empty() {
             emit(
-                log_tx,
+                ctx.log_tx,
                 format!(
-                    "[cook] [warn] {role_lbl} step left out-of-scope untracked file(s) unstaged: {}",
+                    "[cook] [warn] {} step left out-of-scope untracked file(s) unstaged: {}",
+                    ctx.role_lbl,
                     kept_scratch.join(", ")
                 ),
             );
         }
     }
-    if !tracked_stray.is_empty() {
-        let stray_list: Vec<&str> = tracked_stray.iter().map(String::as_str).collect();
+    if !parts.tracked_stray.is_empty() {
+        let stray_list: Vec<&str> = parts.tracked_stray.iter().map(String::as_str).collect();
         emit(
-            log_tx,
+            ctx.log_tx,
             format!(
-                "[cook] [warn] {role_lbl} step touched out-of-scope tracked file(s); reverting: {}",
+                "[cook] [warn] {} step touched out-of-scope tracked file(s); reverting: {}",
+                ctx.role_lbl,
                 stray_list.join(", ")
             ),
         );
-        for p in tracked_stray.iter().chain(stray_rename_targets.iter()) {
-            run_git(wt_dir, &["reset", "-q", "HEAD", "--", p]).await?;
+        for p in parts
+            .tracked_stray
+            .iter()
+            .chain(parts.stray_rename_targets.iter())
+        {
+            run_git(ctx.wt_dir, &["reset", "-q", "HEAD", "--", p]).await?;
             let in_head = Command::new("git")
                 .args(["cat-file", "-e", &format!("HEAD:{p}")])
-                .current_dir(wt_dir)
+                .current_dir(ctx.wt_dir)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .output()
                 .await
                 .is_ok_and(|o| o.status.success());
             if in_head {
-                run_git(wt_dir, &["checkout", "HEAD", "--", p]).await?;
-            } else if stray_rename_targets.contains(p) || is_workspace_scoped_stray(p) {
-                let _ = std::fs::remove_file(wt_dir.join(p));
+                run_git(ctx.wt_dir, &["checkout", "HEAD", "--", p]).await?;
+            } else if parts.stray_rename_targets.contains(p) || is_workspace_scoped_stray(p) {
+                let _ = std::fs::remove_file(ctx.wt_dir.join(p));
             }
         }
     }
+    Ok(())
+}
 
-    if !in_scope_paths.is_empty() {
-        let paths: Vec<&str> = in_scope_paths.iter().map(String::as_str).collect();
-        return stage_and_commit_paths(wt_dir, &paths, commit_msg).await;
+pub(super) async fn stage_and_commit_worker_changes(ctx: WorkerCommitCtx<'_>) -> Result<bool> {
+    // Collapse any direct `git commit` created by the worker back into the working tree so
+    // every edit flows through out-of-scope reversion and protected-path guards.
+    collapse_worker_direct_commits(&ctx).await?;
+
+    let entries = list_porcelain_entries(ctx.wt_dir).await?;
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    let scope = collect_worker_scope_spec(&ctx);
+    let mut all_paths = Vec::new();
+    for e in &entries {
+        all_paths.push(e.path.clone());
+        if let Some(ref op) = e.orig_path {
+            all_paths.push(op.clone());
+        }
+    }
+    let mut stray: std::collections::BTreeSet<String> = detect_out_of_scope_files(
+        &all_paths,
+        ctx.thread,
+        ctx.claim,
+        &scope.check_paths,
+        scope.proof_file.as_deref(),
+        &scope.protected_paths,
+    )
+    .into_iter()
+    .collect();
+    // Allow cook/Swarm workers to log or update second-class `kind = "dead_end"` cards
+    // inside the same thread without tripping out-of-scope reversion, while forbidding any
+    // edit to pre-existing non-DeadEnd sibling cards.
+    let cards_prefix = format!("threads/{}/cards/", ctx.thread);
+    stray.retain(|p| {
+        !(p.strip_prefix(&cards_prefix)
+            .and_then(|rest| (!rest.contains('/')).then(|| rest.strip_suffix(".md"))?)
+            .is_some_and(|stem| {
+                !scope.protected_paths.iter().any(|pr| pr == p)
+                    && ctx
+                        .fallback_ws
+                        .card(ctx.thread, stem)
+                        .is_none_or(|d| d.frontmatter.kind == CardKind::DeadEnd)
+                    && std::fs::read_to_string(ctx.wt_dir.join(p))
+                        .ok()
+                        .and_then(|raw| crate::workspace::split_frontmatter(&raw).ok())
+                        .is_some_and(|(fm, _)| fm.kind == CardKind::DeadEnd)
+            }))
+    });
+
+    let parts = partition_worker_porcelain_entries(&entries, &stray);
+    revert_stray_worker_paths(&ctx, &parts).await?;
+
+    if !parts.in_scope_paths.is_empty() {
+        let paths: Vec<&str> = parts.in_scope_paths.iter().map(String::as_str).collect();
+        return stage_and_commit_paths(ctx.wt_dir, &paths, ctx.commit_msg).await;
     }
     Ok(false)
 }

@@ -1182,17 +1182,255 @@ fn collect_integrity_and_parse_errors(
     )
 }
 
+fn non_standard_lean_axioms(axioms: &[String]) -> Vec<&str> {
+    axioms
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !STANDARD_LEAN_AXIOMS.contains(a))
+        .collect()
+}
+
+struct AuditCardCtx<'a> {
+    ws: &'a Workspace,
+    td: &'a crate::workspace::ThreadData,
+    key: &'a CardKey,
+    doc: &'a ClaimDoc,
+    st: &'a DerivedClaimState,
+    ev_opt: Option<&'a EvidenceFile>,
+}
+
+fn record_card_checks_and_failures(
+    ctx: &AuditCardCtx<'_>,
+    checks_summary: &mut AuditChecksSummary,
+) {
+    let AuditCardCtx {
+        ws,
+        td,
+        key,
+        doc,
+        st,
+        ev_opt,
+    } = *ctx;
+    // Check rigor accounting across all active cards with bound checks.
+    // Counterexample witness scripts on `DeadEnd` cards intentionally fail (non-zero exit),
+    // so exclude them from active falsification failure counts (matching `merkle.rs`).
+    for spec in &doc.frontmatter.checks {
+        if crate::model::is_dead_end_cx_witness(doc.frontmatter.kind, spec.kind) {
+            continue;
+        }
+        let bucket = match spec.kind {
+            CheckKind::FormalProof => &mut checks_summary.formal,
+            CheckKind::Falsification => &mut checks_summary.falsification,
+            CheckKind::Sanity => &mut checks_summary.sanity,
+        };
+        bucket.bound += 1;
+        match ev_opt.and_then(|e| e.checks.get(&spec.id)) {
+            Some(rec) if is_check_receipt_current_for_state(td, spec, rec, st) => {
+                if rec.passed {
+                    bucket.passing_current += 1;
+                } else {
+                    bucket.failing_current += 1;
+                }
+                if spec.kind == CheckKind::FormalProof
+                    && let Some(ref axioms) = rec.lean_axioms
+                {
+                    let non_std = non_standard_lean_axioms(axioms);
+                    if !non_std.is_empty() {
+                        checks_summary.non_standard_lean_axioms.push(format!(
+                            "`{key}` ({}): {}",
+                            spec.id,
+                            non_std.join(", ")
+                        ));
+                    }
+                }
+            }
+            _ => {
+                bucket.stale_or_unrun += 1;
+            }
+        }
+    }
+
+    // Preserve check failure / counterexample memory across all active cards.
+    let Some(ev) = ev_opt else {
+        return;
+    };
+    if ev.check_failure_history.is_empty() {
+        return;
+    }
+    checks_summary.recorded_failure_count += ev.check_failure_history.len();
+    for entry in ev.check_failure_history.iter().rev() {
+        let mut raw_excerpt = if !entry.stderr_tail.trim().is_empty() {
+            entry.stderr_tail.trim().to_string()
+        } else if !entry.stdout_tail.trim().is_empty() {
+            entry.stdout_tail.trim().to_string()
+        } else {
+            String::new()
+        };
+        if let Some(ref axioms) = entry.lean_axioms {
+            let non_std = non_standard_lean_axioms(axioms);
+            if !non_std.is_empty() {
+                let ax_note = format!("non-standard axioms: {}", non_std.join(", "));
+                raw_excerpt = if raw_excerpt.is_empty() {
+                    ax_note
+                } else {
+                    format!("{ax_note}; {raw_excerpt}")
+                };
+            }
+        }
+        let sanitized = sanitize_audit_text(ws, &raw_excerpt);
+        let single_line = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+        let excerpt = if single_line.is_empty() {
+            "(no output)".to_string()
+        } else {
+            crate::model::truncate_finding_text(&single_line, 160)
+        };
+        checks_summary
+            .historical_failures
+            .push(AuditCheckFailureItem {
+                card: key.to_string(),
+                check_id: entry.check_id.clone(),
+                kind: entry.kind.label().to_string(),
+                exit_code: entry.exit_code,
+                ran_at: entry.ran_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                same_statement: entry.statement_hash.as_deref() == Some(st.statement_hash.as_str()),
+                excerpt,
+            });
+    }
+}
+
+fn record_claim_tier_and_scrutiny(
+    ctx: &AuditCardCtx<'_>,
+    drivers: &DriversFile,
+    out: &mut ClaimAuditSummaries,
+) {
+    let AuditCardCtx {
+        ws,
+        td,
+        key,
+        doc,
+        st,
+        ev_opt,
+    } = *ctx;
+    let tier = classify_active_claim(td, st, ev_opt);
+    let is_passing_tier = !matches!(tier, ClaimTier::SectionZero { .. });
+    match tier {
+        ClaimTier::SectionZero { reason, detail } => {
+            out.counts.tier_0_blocked_or_open += 1;
+            if st.human_current {
+                out.counts.human_signed_with_flags += 1;
+            }
+            out.open_blockers.push(SectionZeroBlockerItem {
+                card: key.to_string(),
+                title: doc.frontmatter.title.clone(),
+                state: st.label.clone(),
+                reason,
+                detail: sanitize_audit_text(ws, &detail),
+            });
+        }
+        ClaimTier::PassedWithCaveats => {
+            out.counts.tier_1_passed_with_caveats += 1;
+            if st.human_current {
+                out.counts.human_signed_with_flags += 1;
+            }
+        }
+        ClaimTier::CleanHumanVerified => {
+            out.counts.tier_2_clean_human_verified += 1;
+            if st.has_passed_formal {
+                out.counts.human_breakdown.formal_and_human += 1;
+            } else if st.referee_gap_waived {
+                out.counts.human_breakdown.human_gap_waived += 1;
+            } else if st.referee_current
+                && ev_opt
+                    .and_then(|e| e.referee.as_ref())
+                    .is_some_and(|r| r.verdict == RefereeVerdict::Pass && !r.is_precheck())
+            {
+                out.counts.human_breakdown.human_and_referee += 1;
+            } else {
+                out.counts.human_breakdown.human_override += 1;
+            }
+        }
+        ClaimTier::CleanFormalProved => out.counts.tier_3_clean_formal_proved += 1,
+        ClaimTier::CleanRefereedPass => out.counts.tier_4_clean_refereed_pass += 1,
+    }
+
+    let Some(ev) = ev_opt else {
+        return;
+    };
+    let empty_hashes = BTreeMap::new();
+    let cur_hashes = st
+        .current_check_file_hashes
+        .as_ref()
+        .unwrap_or(&empty_hashes);
+    let ref_sum = summarize_card_referee_audit(ev, st, cur_hashes, drivers);
+
+    if st.referee_gap_waived
+        && let Some(ref hs) = ev.human_signoff
+    {
+        let fp_short = hs
+            .waived_referee_gap_hash
+            .as_deref()
+            .map(short_h)
+            .unwrap_or("unknown")
+            .to_string();
+        out.referee_scrutiny.waived_gaps.push(WaivedGapItem {
+            card: key.to_string(),
+            title: doc.frontmatter.title.clone(),
+            finding_hash_short: fp_short,
+            note: hs.note.trim().to_string(),
+            signed_by: hs.signed_by.clone(),
+        });
+    }
+
+    let scrutiny_item = RefereeScrutinyItem {
+        card: key.to_string(),
+        title: doc.frontmatter.title.clone(),
+        state: st.label.clone(),
+        attempts: ref_sum.attempt_count,
+        prior_gaps: ref_sum.prior_gap_count,
+        prior_fails: ref_sum.prior_fail_count,
+        prior_abstains: ref_sum.prior_abstain_count,
+        family_coverage: ref_sum.family_coverage.clone(),
+        unanchored_quote: ref_sum.has_unanchored_current_pass,
+    };
+
+    if ref_sum.has_unanchored_current_pass {
+        out.referee_scrutiny
+            .unanchored_current_passes
+            .push(scrutiny_item.clone());
+    }
+
+    if is_passing_tier && ref_sum.current_pass_count > 0 {
+        if ref_sum.prior_non_pass_count > 0 {
+            out.referee_scrutiny
+                .hard_won_passes
+                .push(scrutiny_item.clone());
+        } else if st.taint_entries.is_empty() {
+            out.referee_scrutiny.clean_first_try_count += 1;
+        }
+        if matches!(
+            ref_sum.family_coverage,
+            FamilyCoverage::SingleFamily { .. } | FamilyCoverage::UnknownFamily
+        ) {
+            out.referee_scrutiny
+                .single_or_unknown_family_passes
+                .push(scrutiny_item);
+        }
+    }
+}
+
 fn collect_claim_audit_summaries(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
     drivers: &DriversFile,
     in_scope_active: &BTreeSet<CardKey>,
 ) -> ClaimAuditSummaries {
-    let mut counts = ClaimTierCounts::default();
-    let mut open_blockers = Vec::new();
-    let mut statement_revisions = Vec::new();
-    let mut referee_scrutiny = RefereeScrutinySummary::default();
-    let mut checks_summary = AuditChecksSummary::default();
+    let mut out = ClaimAuditSummaries {
+        counts: ClaimTierCounts::default(),
+        open_blockers: Vec::new(),
+        statement_revisions: Vec::new(),
+        referee_scrutiny: RefereeScrutinySummary::default(),
+        checks_summary: AuditChecksSummary::default(),
+    };
 
     for key in in_scope_active {
         let td = &ws.threads[&key.thread];
@@ -1203,7 +1441,7 @@ fn collect_claim_audit_summaries(
         if let Some(ev) = ev_opt {
             let transitions = collect_statement_revisions(st, ev);
             if !transitions.is_empty() {
-                statement_revisions.push(StatementRevisionItem {
+                out.statement_revisions.push(StatementRevisionItem {
                     card: key.to_string(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind.label().to_string(),
@@ -1212,236 +1450,89 @@ fn collect_claim_audit_summaries(
             }
         }
 
-        // Check rigor accounting across all active cards with bound checks.
-        // Counterexample witness scripts on `DeadEnd` cards intentionally fail (non-zero exit),
-        // so exclude them from active falsification failure counts (matching `merkle.rs`).
-        for spec in &doc.frontmatter.checks {
-            if crate::model::is_dead_end_cx_witness(doc.frontmatter.kind, spec.kind) {
-                continue;
-            }
-            let bucket = match spec.kind {
-                CheckKind::FormalProof => &mut checks_summary.formal,
-                CheckKind::Falsification => &mut checks_summary.falsification,
-                CheckKind::Sanity => &mut checks_summary.sanity,
-            };
-            bucket.bound += 1;
-            match ev_opt.and_then(|e| e.checks.get(&spec.id)) {
-                Some(rec) if is_check_receipt_current_for_state(td, spec, rec, st) => {
-                    if rec.passed {
-                        bucket.passing_current += 1;
-                    } else {
-                        bucket.failing_current += 1;
-                    }
-                    if spec.kind == CheckKind::FormalProof
-                        && let Some(ref axioms) = rec.lean_axioms
-                    {
-                        let non_std: Vec<&str> = axioms
-                            .iter()
-                            .map(String::as_str)
-                            .filter(|a| !STANDARD_LEAN_AXIOMS.contains(a))
-                            .collect();
-                        if !non_std.is_empty() {
-                            checks_summary.non_standard_lean_axioms.push(format!(
-                                "`{key}` ({}): {}",
-                                spec.id,
-                                non_std.join(", ")
-                            ));
-                        }
-                    }
-                }
-                _ => {
-                    bucket.stale_or_unrun += 1;
-                }
-            }
-        }
-
-        // Preserve check failure / counterexample memory across all active cards (including
-        // definitions, examples, and prior claim failures on dead ends).
-        if let Some(ev) = ev_opt
-            && !ev.check_failure_history.is_empty()
-        {
-            checks_summary.recorded_failure_count += ev.check_failure_history.len();
-            for entry in ev.check_failure_history.iter().rev() {
-                let mut raw_excerpt = if !entry.stderr_tail.trim().is_empty() {
-                    entry.stderr_tail.trim().to_string()
-                } else if !entry.stdout_tail.trim().is_empty() {
-                    entry.stdout_tail.trim().to_string()
-                } else {
-                    String::new()
-                };
-                if let Some(ref axioms) = entry.lean_axioms {
-                    let non_std: Vec<&str> = axioms
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|a| !STANDARD_LEAN_AXIOMS.contains(a))
-                        .collect();
-                    if !non_std.is_empty() {
-                        let ax_note = format!("non-standard axioms: {}", non_std.join(", "));
-                        if raw_excerpt.is_empty() {
-                            raw_excerpt = ax_note;
-                        } else {
-                            raw_excerpt = format!("{ax_note}; {raw_excerpt}");
-                        }
-                    }
-                }
-                let sanitized = sanitize_audit_text(ws, &raw_excerpt);
-                let single_line = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
-                let excerpt = if single_line.is_empty() {
-                    "(no output)".to_string()
-                } else {
-                    crate::model::truncate_finding_text(&single_line, 160)
-                };
-                checks_summary
-                    .historical_failures
-                    .push(AuditCheckFailureItem {
-                        card: key.to_string(),
-                        check_id: entry.check_id.clone(),
-                        kind: entry.kind.label().to_string(),
-                        exit_code: entry.exit_code,
-                        ran_at: entry.ran_at.format("%Y-%m-%d %H:%M UTC").to_string(),
-                        same_statement: entry.statement_hash.as_deref()
-                            == Some(st.statement_hash.as_str()),
-                        excerpt,
-                    });
-            }
-        }
+        let ctx = AuditCardCtx {
+            ws,
+            td,
+            key,
+            doc,
+            st,
+            ev_opt,
+        };
+        record_card_checks_and_failures(&ctx, &mut out.checks_summary);
 
         match doc.frontmatter.kind {
             CardKind::Definition => {
-                counts.active_definitions += 1;
+                out.counts.active_definitions += 1;
                 continue;
             }
             CardKind::Example => {
-                counts.active_examples += 1;
+                out.counts.active_examples += 1;
                 continue;
             }
             CardKind::DeadEnd => {
-                counts.active_dead_ends += 1;
+                out.counts.active_dead_ends += 1;
                 continue;
             }
             CardKind::Claim => {
-                counts.total_active_claims += 1;
+                out.counts.total_active_claims += 1;
             }
         }
 
         if doc.frontmatter.checks.is_empty() {
-            checks_summary.claims_without_checks.push(key.to_string());
+            out.checks_summary
+                .claims_without_checks
+                .push(key.to_string());
         }
-
-        let tier = classify_active_claim(td, st, ev_opt);
-        let is_passing_tier = !matches!(tier, ClaimTier::SectionZero { .. });
-        match tier {
-            ClaimTier::SectionZero { reason, detail } => {
-                counts.tier_0_blocked_or_open += 1;
-                if st.human_current {
-                    counts.human_signed_with_flags += 1;
-                }
-                open_blockers.push(SectionZeroBlockerItem {
-                    card: key.to_string(),
-                    title: doc.frontmatter.title.clone(),
-                    state: st.label.clone(),
-                    reason,
-                    detail: sanitize_audit_text(ws, &detail),
-                });
-            }
-            ClaimTier::PassedWithCaveats => {
-                counts.tier_1_passed_with_caveats += 1;
-                if st.human_current {
-                    counts.human_signed_with_flags += 1;
-                }
-            }
-            ClaimTier::CleanHumanVerified => {
-                counts.tier_2_clean_human_verified += 1;
-                if st.has_passed_formal {
-                    counts.human_breakdown.formal_and_human += 1;
-                } else if st.referee_gap_waived {
-                    counts.human_breakdown.human_gap_waived += 1;
-                } else if st.referee_current
-                    && ev_opt
-                        .and_then(|e| e.referee.as_ref())
-                        .is_some_and(|r| r.verdict == RefereeVerdict::Pass && !r.is_precheck())
-                {
-                    counts.human_breakdown.human_and_referee += 1;
-                } else {
-                    counts.human_breakdown.human_override += 1;
-                }
-            }
-            ClaimTier::CleanFormalProved => {
-                counts.tier_3_clean_formal_proved += 1;
-            }
-            ClaimTier::CleanRefereedPass => {
-                counts.tier_4_clean_refereed_pass += 1;
-            }
-        }
-
-        if let Some(ev) = ev_opt {
-            let empty_hashes = BTreeMap::new();
-            let cur_hashes = st
-                .current_check_file_hashes
-                .as_ref()
-                .unwrap_or(&empty_hashes);
-            let ref_sum = summarize_card_referee_audit(ev, st, cur_hashes, drivers);
-
-            if st.referee_gap_waived
-                && let Some(ref hs) = ev.human_signoff
-            {
-                let fp_short = hs
-                    .waived_referee_gap_hash
-                    .as_deref()
-                    .map(short_h)
-                    .unwrap_or("unknown")
-                    .to_string();
-                referee_scrutiny.waived_gaps.push(WaivedGapItem {
-                    card: key.to_string(),
-                    title: doc.frontmatter.title.clone(),
-                    finding_hash_short: fp_short,
-                    note: hs.note.trim().to_string(),
-                    signed_by: hs.signed_by.clone(),
-                });
-            }
-
-            let scrutiny_item = RefereeScrutinyItem {
-                card: key.to_string(),
-                title: doc.frontmatter.title.clone(),
-                state: st.label.clone(),
-                attempts: ref_sum.attempt_count,
-                prior_gaps: ref_sum.prior_gap_count,
-                prior_fails: ref_sum.prior_fail_count,
-                prior_abstains: ref_sum.prior_abstain_count,
-                family_coverage: ref_sum.family_coverage.clone(),
-                unanchored_quote: ref_sum.has_unanchored_current_pass,
-            };
-
-            if ref_sum.has_unanchored_current_pass {
-                referee_scrutiny
-                    .unanchored_current_passes
-                    .push(scrutiny_item.clone());
-            }
-
-            if is_passing_tier && ref_sum.current_pass_count > 0 {
-                if ref_sum.prior_non_pass_count > 0 {
-                    referee_scrutiny.hard_won_passes.push(scrutiny_item.clone());
-                } else if st.taint_entries.is_empty() {
-                    referee_scrutiny.clean_first_try_count += 1;
-                }
-                if matches!(
-                    ref_sum.family_coverage,
-                    FamilyCoverage::SingleFamily { .. } | FamilyCoverage::UnknownFamily
-                ) {
-                    referee_scrutiny
-                        .single_or_unknown_family_passes
-                        .push(scrutiny_item);
-                }
-            }
-        }
+        record_claim_tier_and_scrutiny(&ctx, drivers, &mut out);
     }
 
-    ClaimAuditSummaries {
-        counts,
-        open_blockers,
-        statement_revisions,
-        referee_scrutiny,
-        checks_summary,
+    out
+}
+
+fn describe_excerpt_audit_status(
+    ws: &Workspace,
+    sid: &str,
+    slug: &str,
+) -> (String, String, String) {
+    let Some(ex) = ws.library.excerpts.get(sid).and_then(|m| m.get(slug)) else {
+        return (
+            "[missing excerpt]".to_string(),
+            "missing".to_string(),
+            "missing".to_string(),
+        );
+    };
+    let title = ex.frontmatter.title.clone();
+    if ex.frontmatter.suspect {
+        return (title, "suspect".to_string(), "suspect".to_string());
+    }
+    if ex.frontmatter.has_erratum() {
+        return (title, "erratum".to_string(), "erratum".to_string());
+    }
+    match ws.library.effective_excerpt_status(sid, slug) {
+        EffectiveExcerptStatus::Verified => {
+            let prov = match ws
+                .library
+                .excerpt_receipts
+                .get(sid)
+                .and_then(|m| m.get(slug))
+            {
+                Some(rec) => match rec.method {
+                    ExcerptVerifyMethod::HumanVerified => rec
+                        .signed_by
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|who| format!("verified (human: {})", who.trim()))
+                        .unwrap_or_else(|| "verified (human)".to_string()),
+                    ExcerptVerifyMethod::OpenedTexExact => "verified (opened_tex)".to_string(),
+                },
+                None => "missing_receipt".to_string(),
+            };
+            (title, "verified".to_string(), prov)
+        }
+        eff => {
+            let tag = eff.prompt_tag().to_string();
+            (title, tag.clone(), tag)
+        }
     }
 }
 
@@ -1509,57 +1600,7 @@ fn collect_source_blast_radii(
         if in_scope_affected.is_empty() {
             continue;
         }
-        let (title, status, provenance_tag) =
-            match ws.library.excerpts.get(&sid).and_then(|m| m.get(&slug)) {
-                None => (
-                    "[missing excerpt]".to_string(),
-                    "missing".to_string(),
-                    "missing".to_string(),
-                ),
-                Some(ex) => {
-                    let title = ex.frontmatter.title.clone();
-                    if ex.frontmatter.suspect {
-                        (title, "suspect".to_string(), "suspect".to_string())
-                    } else if ex.frontmatter.has_erratum() {
-                        (title, "erratum".to_string(), "erratum".to_string())
-                    } else {
-                        match ws.library.effective_excerpt_status(&sid, &slug) {
-                            EffectiveExcerptStatus::Verified => {
-                                let prov = match ws
-                                    .library
-                                    .excerpt_receipts
-                                    .get(&sid)
-                                    .and_then(|m| m.get(&slug))
-                                {
-                                    Some(rec) => match rec.method {
-                                        ExcerptVerifyMethod::HumanVerified => {
-                                            match rec
-                                                .signed_by
-                                                .as_deref()
-                                                .filter(|s| !s.trim().is_empty())
-                                            {
-                                                Some(who) => {
-                                                    format!("verified (human: {})", who.trim())
-                                                }
-                                                None => "verified (human)".to_string(),
-                                            }
-                                        }
-                                        ExcerptVerifyMethod::OpenedTexExact => {
-                                            "verified (opened_tex)".to_string()
-                                        }
-                                    },
-                                    None => "missing_receipt".to_string(),
-                                };
-                                (title, "verified".to_string(), prov)
-                            }
-                            eff => {
-                                let tag = eff.prompt_tag().to_string();
-                                (title, tag.clone(), tag)
-                            }
-                        }
-                    }
-                }
-            };
+        let (title, status, provenance_tag) = describe_excerpt_audit_status(ws, &sid, &slug);
         excerpts.push(ExcerptAuditRow {
             source_id: sid,
             excerpt_slug: slug,
