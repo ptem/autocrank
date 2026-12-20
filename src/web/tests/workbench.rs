@@ -51,18 +51,27 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
     ));
     let app = build_router(st);
 
-    // Link upstream claim and library excerpt using unified `packed` selector
-    for packed in ["deps:base-lemma", "sources:book-1990%23proposition-2"] {
-        let req = Request::builder()
-            .method("POST")
-            .uri("/t/t1/c/main-thm/links")
-            .header("host", "127.0.0.1:8765")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!("csrf=tok&op=add&packed={packed}")))
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    }
+    // Link upstream claim and library excerpt via POST /t/t1/c/main-thm/edit
+    let main_raw = fs::read_to_string(dir.path().join("threads/t1/cards/main-thm.md")).unwrap();
+    let main_sha = crate::merkle::sha256_bytes(main_raw.as_bytes());
+    let link_body = serde_json::json!({
+        "expected_sha256": main_sha,
+        "mode": "sections",
+        "deps": ["base-lemma"],
+        "sources": ["book-1990#proposition-2"],
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/t/t1/c/main-thm/edit")
+        .header("host", "127.0.0.1:8765")
+        .header("x-autocrank-csrf", "tok")
+        .header("accept", "application/json")
+        .header("content-type", "application/json")
+        .body(Body::from(link_body))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 
     // Render main-thm Card Studio Modal and verify blockers + premises + Library excerpt link appear
     let resp = app
@@ -128,8 +137,10 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
         card_id: "main-thm",
         mode: AccessMode::LocalEdit,
         drivers: None,
+        default_referee_driver: None,
         active_jobs: &crate::web::types::CardModalActiveJobs::default(),
         auto_fidelity_label: None,
+        manuscript_slots: 0,
     });
     assert!(
         html_stale.contains("(stale (edited))"),
@@ -150,28 +161,24 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
     ));
     let app = build_router(st);
 
-    // 1. Log a DEAD card targeting c1 via POST /t/t1/cards/new-dead-end and confirm it renders
-    //    both on its own Workbench card page and inside c1's Premises -> Pruned approaches, while
-    //    legacy /t/t1/routes redirects cleanly to /t/t1.
-    let add_req = Request::builder()
-        .method("POST")
-        .uri("/t/t1/cards/new-dead-end")
-        .header("host", "127.0.0.1:8765")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(Body::from(
-            "csrf=tok&title=Direct+sieve&source_card=c1&relation=target&obstruction=Parity+barrier&revisit_when=If+parity+is+broken",
-        ))
-        .unwrap();
-    let add_resp = app.clone().oneshot(add_req).await.unwrap();
-    assert_eq!(add_resp.status(), StatusCode::SEE_OTHER);
-    let dead_loc = add_resp
-        .headers()
-        .get(header::LOCATION)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert!(dead_loc.starts_with("/t/t1/c/direct-sieve"), "{dead_loc}");
+    // 1. Log a DEAD card targeting c1 and confirm it renders both in its Card Studio modal
+    //    and inside c1's Premises -> Pruned approaches, while legacy /t/t1/routes redirects cleanly.
+    let (dead_slug, _) = crate::workspace::create_dead_end_card(
+        dir.path(),
+        "t1",
+        crate::workspace::DeadEndCardSpec {
+            title: "Direct sieve",
+            approach: "",
+            obstruction: "Parity barrier",
+            revisit_when: Some("If parity is broken"),
+            deps: vec![],
+            targets: vec!["c1".into()],
+            explicit_slug: None,
+            notes: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(dead_slug, "direct-sieve");
 
     let dead_resp = app
         .clone()
@@ -485,8 +492,10 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         card_id: "c1",
         mode: AccessMode::LocalEdit,
         drivers: Some(&empty_drivers),
+        default_referee_driver: None,
         active_jobs: &active_jobs,
         auto_fidelity_label: None,
+        manuscript_slots: 0,
     });
     assert!(html_none.contains("Copy blind referee prompt"));
     assert!(html_none.contains("Copy card context"));
@@ -502,8 +511,10 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         card_id: "d1",
         mode: AccessMode::LocalEdit,
         drivers: Some(&empty_drivers),
+        default_referee_driver: None,
         active_jobs: &active_jobs,
         auto_fidelity_label: None,
+        manuscript_slots: 0,
     });
     assert!(html_def.contains("Copy card context"));
     assert!(html_def.contains("/t/t1/c/d1/context-prompt"));
@@ -516,8 +527,10 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         card_id: "c1",
         mode: AccessMode::ReadOnly,
         drivers: Some(&empty_drivers),
+        default_referee_driver: None,
         active_jobs: &active_jobs,
         auto_fidelity_label: None,
+        manuscript_slots: 0,
     });
     assert!(html_ro_claim.contains("Copy card context"));
     assert!(html_ro_claim.contains("Copy blind referee prompt"));
@@ -548,8 +561,10 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         card_id: "c1",
         mode: AccessMode::LocalEdit,
         drivers: Some(&empty_drivers),
+        default_referee_driver: None,
         active_jobs: &active_jobs,
         auto_fidelity_label: None,
+        manuscript_slots: 0,
     });
     assert!(html_some.contains("name=\"driver\""));
     assert!(html_some.contains("local-sh (CLI)"));
@@ -2219,42 +2234,28 @@ async fn workbench_check_failure_memory_empty_output_readonly_export_and_dead_en
     assert!(exp_html.contains("Prior check failures (2)"));
     assert!(!exp_html.contains("<form"));
 
-    // 5. Submitting a dynamically fenced obstruction containing triple backticks + CRLF to
-    // POST /t/t1/cards/new-dead-end creates a valid DEAD card with clean section splitting and 0 KaTeX errors.
+    // 5. Creating a DEAD card with a dynamically fenced obstruction containing triple backticks + CRLF
+    // produces clean section splitting and 0 KaTeX errors.
     let fenced_obs = format!(
         "Check `cx` failed (exit 1).\r\n\r\n{}",
         crate::model::fence_markdown_block("text", "```\r\n## Notes\r\ncx $unclosed_math\r\n```")
     );
-    let body_form = format!(
-        "csrf={}&source_card=c1&relation=target&title=Counterexample+from+cx&approach=Tested&obstruction={}",
-        percent_encode_query(csrf),
-        percent_encode_query(&fenced_obs)
-    );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/cards/new-dead-end")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(body_form))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    let loc = resp
-        .headers()
-        .get(header::LOCATION)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(
-        loc.starts_with("/t/t1/c/counterexample-from-cx"),
-        "loc={loc}"
-    );
+    let (dead_slug, _) = crate::workspace::create_dead_end_card(
+        root,
+        "t1",
+        crate::workspace::DeadEndCardSpec {
+            title: "Counterexample from cx",
+            approach: "Tested",
+            obstruction: &fenced_obs,
+            revisit_when: None,
+            deps: vec![],
+            targets: vec!["c1".into()],
+            explicit_slug: None,
+            notes: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(dead_slug, "counterexample-from-cx");
 
     let ws_after = Workspace::load(root).unwrap();
     let dead_doc = ws_after.card("t1", "counterexample-from-cx").unwrap();
@@ -3021,17 +3022,22 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
         }
     };
 
-    // 1. Inline JSON save contracts for cards, notes, and excerpts (400/409 keep edits; 200 redirects).
+    // 1. Inline JSON edit/save contracts for cards, notes, and excerpts (400/409 keep edits; 200 succeeds).
     let card_path = root.join("threads/t1/cards/c1.md");
     let card_raw = fs::read_to_string(&card_path).unwrap();
     let card_sha = crate::merkle::sha256_bytes(card_raw.as_bytes());
 
-    let bad_fm = post_with_accept(
-        "/t/t1/c/c1/save",
-        format!("csrf=test-csrf&expected_sha256={card_sha}&raw_text=no+frontmatter"),
-        "application/json",
-    )
-    .await;
+    let bad_fm = app
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": card_sha,
+                "mode": "raw",
+                "raw_text": "no frontmatter",
+            })
+            .to_string(),
+        )
+        .await;
     assert_eq!(bad_fm.status(), StatusCode::BAD_REQUEST);
     let bad_fm_json: serde_json::Value =
         serde_json::from_str(&TestApp::body_text(bad_fm).await).unwrap();
@@ -3043,15 +3049,17 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
             .contains("frontmatter")
     );
 
-    let stale_card = post_with_accept(
-        "/t/t1/c/c1/save",
-        format!(
-            "csrf=test-csrf&expected_sha256=deadbeef&raw_text={}",
-            percent_encode_query(&card_raw)
-        ),
-        "application/json",
-    )
-    .await;
+    let stale_card = app
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": "deadbeef",
+                "mode": "raw",
+                "raw_text": card_raw,
+            })
+            .to_string(),
+        )
+        .await;
     assert_eq!(stale_card.status(), StatusCode::CONFLICT);
     let stale_json: serde_json::Value =
         serde_json::from_str(&TestApp::body_text(stale_card).await).unwrap();
@@ -3063,20 +3071,22 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
             .contains("changed on disk")
     );
 
-    let ok_card = post_with_accept(
-        "/t/t1/c/c1/save",
-        format!(
-            "csrf=test-csrf&expected_sha256={card_sha}&raw_text={}",
-            percent_encode_query(&format!("{card_raw}\n% edited\n"))
-        ),
-        "application/json",
-    )
-    .await;
+    let ok_card = app
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": card_sha,
+                "mode": "raw",
+                "raw_text": format!("{card_raw}\n% edited\n"),
+            })
+            .to_string(),
+        )
+        .await;
     assert_eq!(ok_card.status(), StatusCode::OK);
     let ok_json: serde_json::Value =
         serde_json::from_str(&TestApp::body_text(ok_card).await).unwrap();
     assert_eq!(ok_json["ok"].as_bool(), Some(true));
-    assert_eq!(ok_json["redirect"].as_str(), Some("/t/t1/c/c1?msg=Saved"));
+    assert!(ok_json["raw_sha256"].as_str().is_some());
 
     let note_path = root.join("threads/t1/notes/draft.tex");
     let note_raw = fs::read_to_string(&note_path).unwrap();
@@ -3106,35 +3116,29 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
     let ex_path = root.join("library/excerpts/p1/theorem-1.md");
     let ex_raw = fs::read_to_string(&ex_path).unwrap();
     let ex_sha = crate::merkle::sha256_bytes(ex_raw.as_bytes());
-    let stale_ex = post_with_accept(
-        "/library/p1/e/theorem-1/save",
-        format!(
-            "csrf=test-csrf&expected_sha256=stale&raw_text={}",
-            percent_encode_query(&ex_raw)
-        ),
-        "application/json",
-    )
-    .await;
+    let stale_ex = app
+        .post_json(
+            "/library/p1/e/theorem-1/edit",
+            r#"{"expected_sha256":"stale","verbatim":"Every $n \\ge 0$ satisfies $n^2 \\ge 0$.","notes":"","conventions":[]}"#,
+        )
+        .await;
     assert_eq!(stale_ex.status(), StatusCode::CONFLICT);
-    let ok_ex = post_with_accept(
-        "/library/p1/e/theorem-1/save",
-        format!(
-            "csrf=test-csrf&expected_sha256={ex_sha}&verify=1&raw_text={}",
-            percent_encode_query(&ex_raw)
-        ),
-        "application/json",
-    )
-    .await;
+    let ok_ex = app
+        .post_json(
+            "/library/p1/e/theorem-1/edit",
+            &serde_json::json!({
+                "expected_sha256": ex_sha,
+                "verbatim": "Every $n \\ge 0$ satisfies $n^2 \\ge 0$.",
+                "notes": "",
+                "conventions": [],
+            })
+            .to_string(),
+        )
+        .await;
     assert_eq!(ok_ex.status(), StatusCode::OK);
     let ok_ex_json: serde_json::Value =
         serde_json::from_str(&TestApp::body_text(ok_ex).await).unwrap();
     assert_eq!(ok_ex_json["ok"].as_bool(), Some(true));
-    assert!(
-        ok_ex_json["redirect"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Saved%20%26%20verified")
-    );
 
     // 2. Browser form submits (`Accept: text/html`) redirect with `?err=` instead of tearing down shell,
     //    while programmatic submits without `Accept: text/html` preserve raw 400 status codes.
@@ -3249,7 +3253,7 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
         assert!(html.contains("action=\"/threads/new\" class=\"form-stack\" data-no-dirty=\"1\""));
     }
     let notes_html = app.get_ok("/t/t1/notes?file=draft.tex").await;
-    assert!(notes_html.contains("hx-disabled-elt=\"this\""));
+    assert!(notes_html.contains("data-compile-pdf-url=\"/t/t1/compile-pdf\""));
     assert!(notes_html.contains("data-compile-warn-dirty=\"1\""));
     assert!(notes_html.contains("id=\"note-pdf-wrap\""));
     let ledger_html = app.get_ok("/t/t1/ledger").await;
@@ -3486,34 +3490,25 @@ async fn preview_uses_edited_deps_referer_preserves_filter_and_zero_thread_works
     assert!(pv_html.contains(r#"href="/t/t2/c/helper-lemma""#));
     assert!(pv_html.contains(r#"data-cross-thread="1""#));
 
-    // 2. Card save via raw alias `/save` returns JSON ok + redirect.
+    // 2. Card save via `/edit` (raw mode) returns JSON ok + raw_sha256.
     let orig = std::fs::read_to_string(root.join("threads/t1/cards/c1.md")).unwrap();
     let sha = crate::merkle::sha256_bytes(orig.as_bytes());
     let save_resp = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/c/c1/save")
-                .header(header::HOST, &app.host)
-                .header(header::ORIGIN, format!("http://{}", app.host))
-                .header(header::ACCEPT, "application/json")
-                .header("x-autocrank-csrf", &app.state.csrf_token)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!(
-                    "csrf=test-csrf&expected_sha256={sha}&raw_text={}",
-                    percent_encode_query(&orig)
-                )))
-                .unwrap(),
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": sha,
+                "mode": "raw",
+                "raw_text": orig,
+            })
+            .to_string(),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(save_resp.status(), StatusCode::OK);
     let save_json: serde_json::Value =
         serde_json::from_str(&TestApp::body_text(save_resp).await).unwrap();
     assert_eq!(save_json["ok"], true);
-    assert_eq!(save_json["redirect"].as_str(), Some("/t/t1/c/c1?msg=Saved"));
+    assert!(save_json["raw_sha256"].as_str().is_some());
 
     // 3. Zero-thread workspace renders styled page on `/` and redirects secondary pages to `/`.
     let empty_dir = tempdir().unwrap();

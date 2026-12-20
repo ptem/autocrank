@@ -279,7 +279,7 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        ro.post_form(&format!("/library/{sid}/excerpts/verify-all"), "csrf=tok")
+        ro.post_json("/api/library/verify/commit", r#"{"items":[]}"#)
             .await
             .status(),
         StatusCode::NOT_FOUND
@@ -367,20 +367,20 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     let app = build_router(state);
 
     // 1. Vendored asset gets max-age cache; app.css gets ETag + 304 Not Modified
-    let r_htmx = app
+    let r_katex = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/assets/htmx.min.js")
+                .uri("/assets/katex.min.js")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_htmx.status(), StatusCode::OK);
+    assert_eq!(r_katex.status(), StatusCode::OK);
     assert!(
-        r_htmx
+        r_katex
             .headers()
             .get(header::CACHE_CONTROL)
             .unwrap()
@@ -670,23 +670,7 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
         "expected warning/modified source chip"
     );
 
-    // 2. POST /t/t1/api/preview-excerpt strips TOML frontmatter and returns bare HTML.
-    let raw_ex =
-        "+++\ntitle = \"Draft Theorem\"\nstatus = \"draft\"\n+++\n\nHello **math** world.\n";
-    let prev_resp = app
-        .post_form(
-            "/t/t1/api/preview-excerpt",
-            &format!("raw_text={}", percent_encode_query(raw_ex)),
-        )
-        .await;
-    assert_eq!(prev_resp.status(), StatusCode::OK);
-    let prev_html = TestApp::body_text(prev_resp).await;
-    assert!(prev_html.contains("<strong>math</strong>"));
-    assert!(!prev_html.contains("+++"));
-    assert!(!prev_html.contains("status ="));
-    assert!(!prev_html.contains(r#"<div class="prose">"#));
-
-    // 3. Library boot JSON classifies draft-theorem as non-stub draft and empty-stub as stub.
+    // 2. Library boot JSON classifies draft-theorem as non-stub draft and empty-stub as stub.
     let lib_draft_html = app.get_ok("/library/paper/e/draft-theorem").await;
     let draft_boot = extract_library_boot_json(&lib_draft_html);
     let draft_ex = find_boot_excerpt(&draft_boot, "paper", "draft-theorem");
@@ -701,25 +685,20 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
         true
     );
 
-    // 4. Save & Verify updates frontmatter status = "verified", writes receipt, and redirects cleanly.
+    // 3. save_excerpt_raw invariants: Save & Verify writes receipt, notes-only preserves OpenedTexExact,
+    //    verbatim edits without verify leave receipt stale, and plain save cannot forge missing receipts.
     let ex_path = root.join("library/excerpts/paper/draft-theorem.md");
     let sha_now = || crate::merkle::sha256_bytes(&fs::read(&ex_path).unwrap());
-    let save_body = format!(
-        "csrf={}&expected_sha256={}&verify=1&raw_text={}",
-        percent_encode_query(csrf),
-        sha_now(),
-        percent_encode_query(
-            "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"draft\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 \\ge 0$.\n"
-        )
-    );
-    let save_resp = app
-        .post_form("/library/paper/e/draft-theorem/save", &save_body)
-        .await;
-    assert_eq!(save_resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        save_resp.headers().get(header::LOCATION).unwrap(),
-        "/library/paper/e/draft-theorem?msg=Saved%20%26%20verified"
-    );
+    let out_v = crate::library::save_excerpt_raw(
+        root,
+        "paper",
+        "draft-theorem",
+        "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"draft\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 \\ge 0$.\n",
+        &sha_now(),
+        true,
+    )
+    .unwrap();
+    assert!(out_v.verified);
     let lib_after = crate::library::load_library(root);
     assert!(lib_after.is_excerpt_verified("paper", "draft-theorem"));
 
@@ -736,18 +715,8 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     )
     .unwrap();
     let notes_raw = "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"verified\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 \\ge 0$.\n\n## Notes\n\nHelpful human remark.\n";
-    let notes_resp = app
-        .post_form(
-            "/library/paper/e/draft-theorem/save",
-            &format!(
-                "csrf={}&expected_sha256={}&raw_text={}",
-                percent_encode_query(csrf),
-                sha_now(),
-                percent_encode_query(notes_raw)
-            ),
-        )
-        .await;
-    assert_eq!(notes_resp.status(), StatusCode::SEE_OTHER);
+    crate::library::save_excerpt_raw(root, "paper", "draft-theorem", notes_raw, &sha_now(), false)
+        .unwrap();
     let lib_notes = crate::library::load_library(root);
     assert_eq!(
         lib_notes.excerpt_receipts["paper"]["draft-theorem"].method,
@@ -755,22 +724,17 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     );
     assert!(lib_notes.is_excerpt_verified("paper", "draft-theorem"));
 
-    // Plain `Save` (without verify=1) that modifies verbatim_body MUST NOT silently mint a fresh
+    // Plain `Save` (without verify=true) that modifies verbatim_body MUST NOT silently mint a fresh
     // HumanVerified receipt; the existing receipt stays stale (`MOD`) until explicit Save & Verify.
-    let tamper_resp = app
-        .post_form(
-            "/library/paper/e/draft-theorem/save",
-            &format!(
-                "csrf={}&expected_sha256={}&raw_text={}",
-                percent_encode_query(csrf),
-                sha_now(),
-                percent_encode_query(
-                    "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"verified\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 > 0$.\n\n## Notes\n\nHelpful human remark.\n"
-                )
-            ),
-        )
-        .await;
-    assert_eq!(tamper_resp.status(), StatusCode::SEE_OTHER);
+    crate::library::save_excerpt_raw(
+        root,
+        "paper",
+        "draft-theorem",
+        "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"verified\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 > 0$.\n\n## Notes\n\nHelpful human remark.\n",
+        &sha_now(),
+        false,
+    )
+    .unwrap();
     let lib_tampered = crate::library::load_library(root);
     assert!(
         lib_tampered.is_excerpt_receipt_stale("paper", "draft-theorem"),
@@ -787,35 +751,15 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
 
     // Deleting the receipt and hitting plain `Save` with `status = "verified"` MUST NOT forge a receipt.
     crate::library::remove_excerpt_verify_receipt(root, "paper", "draft-theorem");
-    let forge_resp = app
-        .post_form(
-            "/library/paper/e/draft-theorem/save",
-            &format!(
-                "csrf={}&expected_sha256={}&raw_text={}",
-                percent_encode_query(csrf),
-                sha_now(),
-                percent_encode_query(notes_raw)
-            ),
-        )
-        .await;
-    assert_eq!(forge_resp.status(), StatusCode::SEE_OTHER);
+    crate::library::save_excerpt_raw(root, "paper", "draft-theorem", notes_raw, &sha_now(), false)
+        .unwrap();
     let lib_forged = crate::library::load_library(root);
     assert!(lib_forged.has_missing_excerpt_receipt("paper", "draft-theorem"));
     assert!(!lib_forged.is_excerpt_verified("paper", "draft-theorem"));
 
     // Explicit `Save & Verify` restores a fresh HumanVerified receipt cleanly.
-    let reverify_resp = app
-        .post_form(
-            "/library/paper/e/draft-theorem/save",
-            &format!(
-                "csrf={}&expected_sha256={}&raw_text={}&verify=1",
-                percent_encode_query(csrf),
-                sha_now(),
-                percent_encode_query(notes_raw)
-            ),
-        )
-        .await;
-    assert_eq!(reverify_resp.status(), StatusCode::SEE_OTHER);
+    crate::library::save_excerpt_raw(root, "paper", "draft-theorem", notes_raw, &sha_now(), true)
+        .unwrap();
     let lib_reverified = crate::library::load_library(root);
     assert!(lib_reverified.is_excerpt_verified("paper", "draft-theorem"));
     assert_eq!(
@@ -1606,24 +1550,6 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
     assert_eq!(ex_boot["selected_source"], "hartshorne");
     assert_eq!(ex_boot["selected_excerpt"], "theorem-one");
 
-    let resp_vall = app
-        .post_form(
-            "/library/hartshorne/excerpts/verify-all",
-            "csrf=test-csrf&t=t2",
-        )
-        .await;
-    assert_eq!(resp_vall.status(), StatusCode::SEE_OTHER);
-    let vall_loc = resp_vall
-        .headers()
-        .get("location")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(
-        vall_loc.starts_with("/library/hartshorne?msg=Verified") && vall_loc.ends_with("&t=t2"),
-        "verify-all must preserve &t=t2: {vall_loc}"
-    );
-
     // Inherited High priority renders HIGH (not LOW) on Board
     std::fs::write(
         root.join("threads/t2/cards/low-base.md"),
@@ -1982,16 +1908,16 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
     .unwrap();
     let app = TestApp::local_edit(root);
 
-    // 1. Rendered pages expose global `htmx:responseError` handler and `expected_sha256` on notes & excerpts.
+    // 1. Rendered pages expose CSRF-aware HTTP error helpers and `expected_sha256` on notes & excerpts.
     let board_html = app.get_ok("/t/t1/graph").await;
     assert!(board_html.contains(&format!(
         r#"src="{}""#,
         crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
     )));
     assert!(
-        crate::web::assets::app_js("core.js")
+        crate::web::assets::app_js("dom.js")
             .unwrap()
-            .contains("htmx:responseError")
+            .contains("extractHttpError")
     );
     let notes_md_html = app.get_ok("/t/t1/notes?file=scratch.md").await;
     assert!(notes_md_html.contains(r#"name="expected_sha256""#));
@@ -2094,12 +2020,14 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
     // 4. Optimistic locking & non-resurrection on claim, note, and excerpt saves.
     let card_raw = fs::read_to_string(root.join("threads/t1/cards/c1.md")).unwrap();
     let card_missing = app
-        .post_form(
-            "/t/t1/c/deleted-card/save",
-            &format!(
-                "csrf=test-csrf&expected_sha256=deadbeef&raw_text={}",
-                percent_encode_query(&card_raw)
-            ),
+        .post_json(
+            "/t/t1/c/deleted-card/edit",
+            &serde_json::json!({
+                "expected_sha256": "deadbeef",
+                "mode": "raw",
+                "raw_text": card_raw,
+            })
+            .to_string(),
         )
         .await;
     assert_eq!(card_missing.status(), StatusCode::NOT_FOUND);
@@ -2139,25 +2067,17 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
     assert_eq!(note_ok.status(), StatusCode::SEE_OTHER);
     assert_eq!(fs::read_to_string(&note_path).unwrap(), "Updated note");
 
-    let ex_path = root.join("library/excerpts/p1/theorem-1.md");
-    let ex_raw = fs::read_to_string(&ex_path).unwrap();
     let ex_conflict = app
-        .post_form(
-            "/library/p1/e/theorem-1/save",
-            &format!(
-                "csrf=test-csrf&expected_sha256=stale&raw_text={}",
-                percent_encode_query(&ex_raw)
-            ),
+        .post_json(
+            "/library/p1/e/theorem-1/edit",
+            r#"{"expected_sha256":"stale","verbatim":"Every $n \\ge 0$ satisfies $n^2 \\ge 0$.","notes":"","conventions":[]}"#,
         )
         .await;
     assert_eq!(ex_conflict.status(), StatusCode::CONFLICT);
     let ex_missing = app
-        .post_form(
-            "/library/p1/e/missing-ex/save",
-            &format!(
-                "csrf=test-csrf&expected_sha256=stale&raw_text={}",
-                percent_encode_query(&ex_raw)
-            ),
+        .post_json(
+            "/library/p1/e/missing-ex/edit",
+            r#"{"expected_sha256":"stale","verbatim":"x","notes":"","conventions":[]}"#,
         )
         .await;
     assert_eq!(ex_missing.status(), StatusCode::NOT_FOUND);

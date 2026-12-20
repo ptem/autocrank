@@ -194,7 +194,6 @@ pub(crate) fn wants_async_or_json(headers: &HeaderMap) -> bool {
 }
 
 pub(crate) fn card_action_ok(
-    _state: &AppState,
     headers: &HeaderMap,
     redirect_url: &str,
     payload: serde_json::Value,

@@ -180,7 +180,5 @@
     if (!dlg.open && typeof dlg.showModal === "function") dlg.showModal();
   }
 
-  window.Autocrank.formatRefereeReportMarkdown = formatReportMarkdown;
-  window.Autocrank.copyWithFeedback = copyWithFeedback;
   window.Autocrank.openRefereeReportModal = openRefereeReportModal;
 })();

@@ -97,10 +97,54 @@
     return bust ? (base + "?v=" + encodeURIComponent(String(bust))) : base;
   }
 
-  function triggerPreviewRefresh() {
-    if (!editor || !window.htmx) return;
+  var previewDebounce = 0;
+  var previewSeq = 0;
+
+  function runPreviewFetch() {
+    if (!editor) return;
+    var url = editor.getAttribute("data-preview-url");
+    var pv = document.getElementById("note-preview-body");
+    if (!url || !pv) return;
+    var seq = ++previewSeq;
     state.mathPending = true;
-    window.htmx.trigger(editor, "lab-preview-now");
+    dom.postForm(url, { raw_text: editor.value }, { headers: { "X-Autocrank-Csrf": dom.csrf() } })
+      .then(function (res) {
+        if (seq !== previewSeq || !pv.isConnected) return;
+        if (!res.ok) {
+          var box = document.createElement("span");
+          box.className = "small";
+          box.style.color = "var(--error)";
+          box.setAttribute("role", "alert");
+          box.textContent = (res.data && res.data.error) || res.text || ("Preview failed (HTTP " + res.status + ").");
+          pv.replaceChildren(box);
+          return;
+        }
+        var hxTrig = (res.headers && res.headers.get && res.headers.get("HX-Trigger")) || "";
+        if (hxTrig) {
+          try {
+            var trig = JSON.parse(hxTrig);
+            if (trig && Object.prototype.hasOwnProperty.call(trig, "lab-math-warn")) {
+              state.lintWarnings = Array.isArray(trig["lab-math-warn"]) ? trig["lab-math-warn"] : [];
+            }
+          } catch (_) {}
+        }
+        pv.innerHTML = res.text || "";
+        if (typeof window.Autocrank.renderMath === "function") {
+          window.Autocrank.renderMath(pv);
+        }
+        attachPreviewAffordances();
+      })
+      .catch(function () {});
+  }
+
+  function schedulePreviewRefresh() {
+    clearTimeout(previewDebounce);
+    previewDebounce = setTimeout(runPreviewFetch, 250);
+  }
+
+  function triggerPreviewRefresh() {
+    clearTimeout(previewDebounce);
+    runPreviewFetch();
   }
 
   function isBenchOpen() {
@@ -1646,11 +1690,50 @@
     refreshMathErrorBar();
   }
   attachPreviewAffordances();
-  document.body.addEventListener("htmx:afterSwap", function (ev) {
-    if (ev.target && ev.target.id === "note-preview-body") {
-      state.mathPending = true;
-      attachPreviewAffordances();
+  if (editor && editor.getAttribute("data-preview-url")) {
+    editor.addEventListener("input", schedulePreviewRefresh);
+  }
+  document.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("[data-compile-pdf-url]") : null;
+    if (!btn || btn.disabled) return;
+    if (btn.getAttribute("data-compile-warn-dirty") === "1" && window.Autocrank.dirty) {
+      if (!window.confirm("You have unsaved edits in this file. Compiling uses the last saved version on disk. Continue?")) {
+        return;
+      }
     }
+    var url = btn.getAttribute("data-compile-pdf-url");
+    var src = btn.getAttribute("data-compile-pdf-source") || "";
+    var msgEl = document.getElementById("note-pdf-msg");
+    btn.disabled = true;
+    if (msgEl) msgEl.innerHTML = '<span class="muted">Compiling...</span>';
+    if (window.Autocrank.busyStart) window.Autocrank.busyStart();
+    dom.postForm(url, { source: src }, { headers: { "X-Autocrank-Csrf": dom.csrf() } })
+      .then(function (res) {
+        btn.disabled = false;
+        if (window.Autocrank.busyEnd) window.Autocrank.busyEnd();
+        if (!res.ok) {
+          if (msgEl) {
+            var errText = (res.data && res.data.error) || res.text || ("Compile failed (HTTP " + res.status + ").");
+            msgEl.innerHTML = '<span class="small" style="color:var(--error)" role="alert">' + dom.esc(errText) + "</span>";
+          }
+          return;
+        }
+        if (msgEl) msgEl.innerHTML = res.text || "";
+        var hxTrig = (res.headers && res.headers.get && res.headers.get("HX-Trigger")) || "";
+        if (hxTrig) {
+          try {
+            var trig = JSON.parse(hxTrig);
+            if (trig && trig["autocrank:pdf-compiled"]) {
+              document.dispatchEvent(new CustomEvent("autocrank:pdf-compiled", { detail: trig["autocrank:pdf-compiled"] }));
+            }
+          } catch (_) {}
+        }
+      })
+      .catch(function () {
+        btn.disabled = false;
+        if (window.Autocrank.busyEnd) window.Autocrank.busyEnd();
+        if (msgEl) msgEl.innerHTML = '<span class="small" style="color:var(--error)" role="alert">Network error compiling PDF.</span>';
+      });
   });
   document.addEventListener("autocrank:math-rendered", function (ev) {
     var t = ev.detail && ev.detail.target;

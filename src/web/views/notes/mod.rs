@@ -357,12 +357,9 @@ fn render_manuscript_note_main(
     let compile_btn = if mode.is_read_only() {
         String::new()
     } else {
-        let src_rel = format!("notes/{}", note.slug);
-        let vals_json =
-            serde_json::to_string(&serde_json::json!({ "source": src_rel })).unwrap_or_default();
-        let vals_esc = escape_html(&vals_json);
+        let src_rel = escape_html(&format!("notes/{}", note.slug));
         format!(
-            r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#note-pdf-msg" hx-disabled-elt="this" data-compile-pdf-btn="1" data-compile-warn-dirty="1">{compile_label}</button>"##
+            r##"<button type="button" data-compile-pdf-url="/t/{slug}/compile-pdf" data-compile-pdf-source="{src_rel}" data-compile-pdf-btn="1" data-compile-warn-dirty="1">{compile_label}</button>"##
         )
     };
     let editor_col = if mode.is_read_only() {
@@ -566,10 +563,7 @@ fn render_markdown_note_main(ctx: MarkdownMainCtx<'_>) -> (String, String) {
     </div>
     <div class="lab-ed-area-wrap" id="lab-ed-area-wrap">
       <textarea name="raw_text" id="lab-editor" class="code-ed" spellcheck="false"
-        hx-post="/t/{slug}/api/preview-md"
-        hx-trigger="input changed delay:250ms, lab-preview-now"
-        hx-target="#note-preview-body"
-        hx-swap="innerHTML">{raw}</textarea>
+        data-preview-url="/t/{slug}/api/preview-md">{raw}</textarea>
     </div>
     <div id="lab-err-bar" class="lab-err-bar" role="status" hidden>
       <span id="lab-err-loc" class="lab-err-loc mono"></span>

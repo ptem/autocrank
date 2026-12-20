@@ -38,9 +38,8 @@ async fn security_headers_middleware(
         return err.into_response();
     }
 
-    let is_read_only_preview = req.uri().path().ends_with("/api/preview")
-        || req.uri().path().ends_with("/api/preview-md")
-        || req.uri().path().ends_with("/api/preview-excerpt");
+    let is_read_only_preview =
+        req.uri().path().ends_with("/api/preview") || req.uri().path().ends_with("/api/preview-md");
     let is_mutating = !matches!(*req.method(), Method::GET | Method::HEAD) && !is_read_only_preview;
     let mut resp = next.run(req).await;
     if is_mutating {
@@ -127,16 +126,6 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(library::library_new_excerpt_handler),
         ),
         (
-            "/library/{source}/excerpts/verify-all",
-            Method::POST,
-            post(library::library_verify_all_excerpts_handler),
-        ),
-        (
-            "/library/{source}/e/{excerpt}/save",
-            Method::POST,
-            post(library::library_save_excerpt_handler),
-        ),
-        (
             "/library/{source}/e/{excerpt}/edit",
             Method::POST,
             post(library_verify::library_edit_excerpt_handler),
@@ -177,11 +166,6 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(workbench::new_claim_handler),
         ),
         (
-            "/t/{thread}/cards/new-dead-end",
-            Method::POST,
-            post(workbench::new_dead_end_handler),
-        ),
-        (
             "/t/{thread}/notes/new",
             Method::POST,
             post(notes::new_note_handler),
@@ -200,11 +184,6 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             "/t/{thread}/conventions/promote",
             Method::POST,
             post(ledger::promote_convention_handler),
-        ),
-        (
-            "/t/{thread}/c/{claim}/save",
-            Method::POST,
-            post(workbench::save_claim_handler),
         ),
         (
             "/t/{thread}/c/{claim}/edit",
@@ -230,11 +209,6 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             "/t/{thread}/c/{claim}/lock-statement",
             Method::POST,
             post(workbench::lock_statement_handler),
-        ),
-        (
-            "/t/{thread}/c/{claim}/links",
-            Method::POST,
-            post(workbench::update_claim_links_handler),
         ),
         (
             "/t/{thread}/c/{claim}/run-check",
@@ -327,11 +301,6 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             "/t/{thread}/api/preview-md",
             Method::POST,
             post(workbench_jobs::preview_md_handler),
-        ),
-        (
-            "/t/{thread}/api/preview-excerpt",
-            Method::POST,
-            post(workbench_jobs::preview_excerpt_handler),
         ),
         (
             "/api/jobs/{job_id}/stream",
@@ -719,17 +688,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/favicon.svg", get(assets::serve_favicon_svg))
         .route("/apple-touch-icon.png", get(assets::serve_apple_touch_icon))
         .route("/assets/favicon-32.png", get(assets::serve_favicon_png))
-        .route("/assets/wordmark.svg", get(assets::serve_wordmark_svg))
         .route("/assets/icon.svg", get(assets::serve_icon_svg))
-        .route("/assets/spinner.svg", get(assets::serve_spinner_svg))
-        .route(
-            "/assets/spinner-compact.svg",
-            get(assets::serve_spinner_compact_svg),
-        )
-        .route("/assets/swarm-icon.svg", get(assets::serve_swarm_icon_svg))
         .route("/assets/app.css", get(assets::serve_app_css))
         .route("/assets/js/{name}", get(assets::serve_app_js))
-        .route("/assets/htmx.min.js", get(assets::serve_htmx))
         .route("/assets/katex.min.js", get(assets::serve_katex_js))
         .route("/assets/katex.min.css", get(assets::serve_katex_css))
         .route(

@@ -337,7 +337,6 @@
     if (text.endsWith("\n")) out += "\u200b";
     return out;
   }
-  window.Autocrank.highlightMarkdownToml = highlightMarkdownToml;
 
   // ---- Strict-metric backdrop attachment ----
   var SYNC_PROPS = [

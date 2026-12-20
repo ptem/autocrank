@@ -301,7 +301,6 @@ pub fn export_static_site_with_opts(
 
 fn render_static_redirect_page(title: &str, target_raw: &str, css_href: &str) -> String {
     let target = escape_html(target_raw);
-    let target_js = crate::web::types::json_for_script(&target_raw);
     let title_esc = escape_html(title);
     let css_esc = escape_html(css_href);
     format!(
@@ -315,7 +314,6 @@ fn render_static_redirect_page(title: &str, target_raw: &str, css_href: &str) ->
 </head>
 <body style="padding:36px">
   <p>Opening <a href="{target}">{title_esc}</a>&hellip;</p>
-  <script>location.replace({target_js});</script>
 </body>
 </html>
 "#
@@ -333,10 +331,8 @@ fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
         ("favicon.svg", assets::FAVICON_SVG),
         ("apple-touch-icon.png", assets::APPLE_TOUCH_ICON),
         ("assets/favicon-32.png", assets::FAVICON_PNG),
-        ("assets/wordmark.svg", assets::WORDMARK_SVG),
         ("assets/icon.svg", assets::ICON_SVG),
         ("assets/app.css", assets::APP_CSS.as_bytes()),
-        ("assets/htmx.min.js", assets::HTMX_JS),
         ("assets/katex.min.js", assets::KATEX_JS),
         ("assets/katex.min.css", assets::KATEX_CSS),
         ("assets/auto-render.min.js", assets::KATEX_AUTORENDER_JS),
@@ -345,7 +341,21 @@ fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
         fs::write(out_dir.join(rel), bytes)?;
         stats.assets += 1;
     }
+    const EDIT_ONLY_JS: &[&str] = &[
+        "textarea-ac.js",
+        "md-highlight.js",
+        "card-modal.js",
+        "card-modal-editor.js",
+        "swarm-strip.js",
+        "cook-pan.js",
+        "board-swarm.js",
+        "settings.js",
+        "sync.js",
+    ];
     for (name, src) in assets::APP_JS_FILES {
+        if EDIT_ONLY_JS.contains(name) {
+            continue;
+        }
         fs::write(js_dir.join(name), src.as_bytes())?;
         stats.assets += 1;
     }
@@ -634,6 +644,22 @@ pub(crate) fn assert_static_export_valid(out_dir: &Path) {
             "exported {} still includes global /api/swarm/status poller",
             f.display()
         );
+        let lower_html = html.to_ascii_lowercase();
+        let mut srest = lower_html.as_str();
+        while let Some(idx) = srest.find("<script") {
+            let after = &srest[idx + "<script".len()..];
+            let next_ch = after.as_bytes().first().copied();
+            if matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+                let tag_end = after.find('>').unwrap_or(after.len());
+                let attrs = &after[..tag_end];
+                assert!(
+                    attrs.contains("src=") || attrs.contains("type=\"application/json\""),
+                    "exported {} contains executable inline <script{attrs}>",
+                    f.display()
+                );
+            }
+            srest = after;
+        }
         if let Some(after) = html
             .split(r#"<script type="application/json" id="autocrank-shell-config">"#)
             .nth(1)

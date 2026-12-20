@@ -57,7 +57,7 @@ function renderAutocrankMath(root, extraMacros) {
   try {
     window.renderMathInElement(target, {
       delimiters: txt.indexOf("\\begin{") === -1 ? KATEX_DELIMS_FAST : KATEX_DELIMS_FULL,
-      ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? ["ac-math-skip", "katex"] : ["ac-math-skip", "katex", "katex-macro-scope"]),
+      ignoredClasses: ["diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? ["ac-math-skip", "katex"] : ["ac-math-skip", "katex", "katex-macro-scope"]),
       macros: macros, throwOnError: false, errorColor: "var(--error)"
     });
   } catch (_) {}
@@ -295,7 +295,7 @@ document.addEventListener("click", function (ev) {
   var t = ev.target && ev.target.closest ? ev.target : null;
   if (!t) return;
   var refEl = t.closest("[data-copy-ref]");
-  if (refEl) {
+  if (refEl && !refEl.closest("#lib-shell")) {
     copyAutocrankRef(refEl, refEl.getAttribute("data-copy-ref") || "");
     return;
   }
@@ -363,7 +363,6 @@ function reloadPreservingScroll() {
 }
 
 window.Autocrank.dirty = false;
-var pendingUnlinkForm = null;
 window.addEventListener("beforeunload", function (e) {
   if (window.Autocrank.dirty) {
     e.preventDefault();
@@ -503,8 +502,6 @@ document.addEventListener("submit", function (e) {
   }
   if (
     window.Autocrank.dirty
-    && !form.hasAttribute("hx-post")
-    && !form.hasAttribute("hx-get")
     && (!form.target || form.target === "_self")
     && form.dataset.confirmed !== "1"
   ) {
@@ -781,8 +778,6 @@ document.addEventListener("keydown", function (e) {
       resetAll();
     }
   });
-  document.addEventListener("htmx:beforeRequest", function () { window.Autocrank.busyStart(); });
-  document.addEventListener("htmx:afterRequest", function () { window.Autocrank.busyEnd(); });
   document.addEventListener("submit", function (ev) {
     if (!ev.defaultPrevented && ev.target && ev.target.tagName === "FORM") {
       if (ev.target.getAttribute && ev.target.getAttribute("data-js-submit") === "1") return;
@@ -791,24 +786,6 @@ document.addEventListener("keydown", function (e) {
     }
   });
 })();
-
-document.addEventListener("htmx:confirm", function (e) {
-  var elt = e.detail && e.detail.elt;
-  if (elt && elt.getAttribute && elt.getAttribute("data-compile-warn-dirty") === "1" && window.Autocrank.dirty) {
-    if (!window.confirm("You have unsaved edits in this file. Compiling uses the last saved version on disk. Continue?")) {
-      e.preventDefault();
-    }
-  }
-});
-
-document.addEventListener("htmx:beforeRequest", function (e) {
-  var elt = e.detail && e.detail.elt;
-  if (elt && elt.getAttribute && elt.getAttribute("data-compile-pdf-btn") === "1") {
-    var targetSel = elt.getAttribute("hx-target");
-    var out = targetSel ? document.querySelector(targetSel) : null;
-    if (out) out.innerHTML = '<span class="muted">Compiling...</span>';
-  }
-});
 
 document.addEventListener("toggle", function (e) {
   var d = e.target;
@@ -868,54 +845,6 @@ document.addEventListener("autocrank:pdf-compiled", function (e) {
       wfr.title = "PDF preview";
       wfr.src = bustUrl;
       drawer.appendChild(wfr);
-    }
-  }
-});
-
-document.addEventListener("htmx:afterSwap", function (e) {
-  renderAutocrankMath(e.detail && e.detail.target);
-  if (typeof window.Autocrank.syncCookingPans === "function") window.Autocrank.syncCookingPans();
-});
-
-document.addEventListener("htmx:responseError", function (e) {
-  var xhr = e.detail && e.detail.xhr;
-  var status = xhr ? xhr.status : 0;
-  var raw = xhr && typeof xhr.responseText === "string" ? xhr.responseText.trim() : "";
-  var msg = raw;
-  if (raw && raw.charAt(0) === "{") {
-    try {
-      var parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.error === "string") msg = parsed.error;
-    } catch (_) {}
-  }
-  if (status === 403 && (!msg || /csrf/i.test(msg))) {
-    msg = "Session expired after server restart. Reload the page and try again.";
-  }
-  if (!msg) msg = status ? ("Request failed (HTTP " + status + ").") : "Request failed.";
-  var target = e.detail && e.detail.target;
-  if (target) {
-    var box = document.createElement("span");
-    box.className = "small";
-    box.style.color = "var(--error)";
-    box.setAttribute("role", "alert");
-    box.textContent = msg;
-    target.replaceChildren(box);
-  } else {
-    var frame = document.querySelector(".app-frame");
-    if (frame) {
-      var banner = document.getElementById("htmx-err-banner");
-      if (!banner) {
-        banner = document.createElement("div");
-        banner.id = "htmx-err-banner";
-        banner.className = "alert error";
-        banner.setAttribute("role", "alert");
-        banner.style.margin = "0";
-        banner.style.borderRadius = "0";
-        var topbar = frame.querySelector(".topbar");
-        if (topbar && topbar.nextSibling) frame.insertBefore(banner, topbar.nextSibling);
-        else frame.prepend(banner);
-      }
-      banner.textContent = msg;
     }
   }
 });

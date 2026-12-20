@@ -1,8 +1,6 @@
 use super::workbench::{format_web_fidelity_error, parse_web_fidelity_target};
 use crate::drivers::load_drivers;
-use crate::markdown::{
-    escape_html, render_markdown_in_workspace, render_markdown_with_deps, render_markdown_with_math,
-};
+use crate::markdown::{escape_html, render_markdown_with_deps, render_markdown_with_math};
 use crate::model::*;
 use crate::referee::{
     FidelityExecOptions, FidelityExecResult, ManualRefereeSubchecks, RefereeExecOptions,
@@ -387,7 +385,6 @@ pub async fn run_referee_handler(
         return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
     }
     card_action_ok(
-        &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?job={job_id}"),
         serde_json::json!({
@@ -489,7 +486,6 @@ pub async fn run_fidelity_handler(
     };
     if let Some(existing_job_id) = existing_job {
         return card_action_ok(
-            &state,
             &headers,
             &format!("/t/{thread}/c/{claim}?job={existing_job_id}"),
             serde_json::json!({
@@ -633,7 +629,6 @@ pub async fn run_fidelity_handler(
     });
 
     card_action_ok(
-        &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?job={job_id}"),
         serde_json::json!({
@@ -669,7 +664,6 @@ pub async fn run_check_handler(
         Ok(g) => g,
         Err(existing_job_id) => {
             return card_action_ok(
-                &state,
                 &headers,
                 &format!("/t/{thread}/c/{claim}?job={existing_job_id}"),
                 serde_json::json!({
@@ -767,7 +761,6 @@ pub async fn run_check_handler(
     });
 
     card_action_ok(
-        &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?job={job_id}"),
         serde_json::json!({
@@ -859,7 +852,6 @@ pub async fn record_referee_handler(
         )
     })?;
     Ok(card_action_ok(
-        &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded"),
         serde_json::json!({ "ok": true, "verdict": verdict.to_string(), "message": "Referee verdict recorded" }),
@@ -933,7 +925,6 @@ pub async fn verify_claim_handler(
         ("Human%20sign-off%20recorded", "Human sign-off recorded")
     };
     Ok(card_action_ok(
-        &state,
         &headers,
         &format!("/t/{thread}/c/{claim}?msg={msg_enc}"),
         serde_json::json!({ "ok": true, "waived_gap": out.waived_gap, "message": msg_plain }),
@@ -1058,33 +1049,4 @@ pub async fn preview_md_handler(
         resp_hdrs.insert("hx-trigger", val);
     }
     (resp_hdrs, Html(html)).into_response()
-}
-
-pub async fn preview_excerpt_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxPath(thread): AxPath<String>,
-    Form(form): Form<PreviewForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
-    }
-    if !is_valid_slug(&thread) {
-        return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
-    }
-    let ws = crate::web::http::load_ws_api(&state).ok();
-    match crate::library::split_excerpt_frontmatter(&form.raw_text) {
-        Ok((_, body)) => {
-            let html = match ws.as_deref() {
-                Some(w) => render_markdown_in_workspace(&body, w, &thread),
-                None => render_markdown_with_math(&body),
-            };
-            Html(html).into_response()
-        }
-        Err(e) => Html(format!(
-            r#"<div class="alert error">Frontmatter parse error: {}</div>"#,
-            escape_html(&e.to_string())
-        ))
-        .into_response(),
-    }
 }

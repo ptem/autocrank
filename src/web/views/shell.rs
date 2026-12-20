@@ -249,15 +249,6 @@ pub fn page_shell(
         AccessMode::LocalEdit => "",
     };
 
-    let hx_headers = if mode.is_read_only() {
-        String::new()
-    } else {
-        format!(
-            r#" hx-headers='{{"X-Autocrank-Csrf":"{}"}}'"#,
-            escape_html(csrf_token)
-        )
-    };
-
     let live_sync_enabled =
         !mode.is_static_export() && active_tab != "sync" && active_tab != "settings";
     let settings_js_url =
@@ -353,7 +344,7 @@ pub fn page_shell(
   <script src="{core_js_url}" defer></script>
   <script src="{nav_js_url}" defer></script>{cook_pan_tag}
 </head>
-<body{hx_headers}{static_attr}>
+<body{static_attr}>
   <div class="app-frame">
     <header class="topbar">
       <div class="topbar-left">
@@ -383,13 +374,12 @@ pub fn page_shell(
     {sync_banner}
     {stamped_body}
   </div>
-  {unlink_dialog}
+  {global_dialogs}
 </body>
 </html>"#,
         title = escape_html(title),
         shell_cfg_json = shell_cfg_json,
         cook_pan_tag = cook_pan_tag,
-        hx_headers = hx_headers,
         static_attr = if mode.is_static_export() {
             r#" data-static-export="1""#
         } else {
@@ -409,11 +399,7 @@ pub fn page_shell(
             };
             format!(r#"<a href="/t/{slug_esc}/notes" class="{lab_cls}"{lab_cur}>Lab</a>"#)
         },
-        gr_cls = if matches!(active_tab, "graph" | "workbench") {
-            "active"
-        } else {
-            ""
-        },
+        gr_cls = if active_tab == "graph" { "active" } else { "" },
         board_tip = chrome
             .board_attention
             .as_deref()
@@ -424,7 +410,7 @@ pub fn page_shell(
         } else {
             ""
         },
-        gr_cur = if matches!(active_tab, "graph" | "workbench") {
+        gr_cur = if active_tab == "graph" {
             r#" aria-current="page""#
         } else {
             ""
@@ -476,7 +462,7 @@ pub fn page_shell(
         },
         ro_strip = ro_strip,
         stamped_body = stamped_body,
-        unlink_dialog = match mode {
+        global_dialogs = match mode {
             AccessMode::StaticExport { .. } => "",
             AccessMode::ReadOnly => {
                 r#"<dialog id="card-modal" class="card-modal" data-no-dirty="1" aria-labelledby="card-modal-title"><div class="cm-mount"></div><div id="cm-toast" class="cm-toast" role="status" aria-live="polite"></div></dialog>"#

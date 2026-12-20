@@ -164,7 +164,6 @@
       inMath: !!mathKind
     };
   }
-  window.Autocrank.scanTextareaContext = scanTextareaContext;
 
   // ---- 3. Built-in + workspace KaTeX macro list ----
   var COMMON_LATEX_CMDS = [

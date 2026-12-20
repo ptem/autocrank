@@ -16,15 +16,9 @@ pub const APP_CSS: &str = include_str!("../../assets/app.css");
 pub const FAVICON_SVG: &[u8] = include_bytes!("../../assets/brand/favicon.svg");
 pub const FAVICON_PNG: &[u8] = include_bytes!("../../assets/brand/favicon-32.png");
 pub const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../../assets/brand/apple-touch-icon.png");
-pub const WORDMARK_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-wordmark-compact.svg");
 pub const WORDMARK_SVG_STR: &str =
     include_str!("../../assets/brand/autocrank-wordmark-compact.svg");
 pub const ICON_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-icon.svg");
-pub const SPINNER_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-spinner.svg");
-pub const SPINNER_COMPACT_SVG: &[u8] =
-    include_bytes!("../../assets/brand/autocrank-spinner-compact.svg");
-pub const SWARM_ICON_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-swarm-icon.svg");
-pub const HTMX_JS: &[u8] = include_bytes!("../../assets/vendor/htmx.min.js");
 pub const KATEX_JS: &[u8] = include_bytes!("../../assets/vendor/katex.min.js");
 pub const KATEX_CSS: &[u8] = include_bytes!("../../assets/vendor/katex.min.css");
 pub const KATEX_AUTORENDER_JS: &[u8] = include_bytes!("../../assets/vendor/auto-render.min.js");
@@ -233,9 +227,6 @@ pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, S
         ""
     };
     let mut vendor = String::new();
-    if matches!(active_tab, "workbench" | "lab") {
-        vendor.push_str("\n  <script src=\"/assets/htmx.min.js\" defer></script>");
-    }
     if needs_katex {
         vendor.push_str("\n  <script src=\"/assets/katex.min.js\" defer></script>\n  <script src=\"/assets/auto-render.min.js\" defer></script>");
     }
@@ -313,10 +304,38 @@ pub fn stamp_versioned_app_js_tags(html: &str, mode: AccessMode) -> String {
     out
 }
 
+#[cfg(debug_assertions)]
+fn dev_assets_dir() -> Option<std::path::PathBuf> {
+    let raw = std::env::var_os("AUTOCRANK_DEV_ASSETS")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let dir = std::path::PathBuf::from(raw);
+    dir.is_dir().then_some(dir)
+}
+
+#[cfg(debug_assertions)]
+fn read_dev_asset(dir: &std::path::Path, rel: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(rel)).ok()
+}
+
 pub(super) async fn serve_app_css(
     Query(q): Query<AssetVersionQuery>,
     headers: HeaderMap,
 ) -> Response {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = dev_assets_dir()
+        && let Some(body) = read_dev_asset(&dir, "app.css")
+    {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response();
+    }
     let ver = app_css_version();
     let etag = format!("\"{ver}\"");
     let cache = if q.v.as_deref() == Some(ver) {
@@ -351,6 +370,22 @@ pub(super) async fn serve_app_js(
     let Some(src) = app_js(&name) else {
         return (StatusCode::NOT_FOUND, "script not found").into_response();
     };
+    #[cfg(debug_assertions)]
+    if let Some(dir) = dev_assets_dir()
+        && let Some(body) = read_dev_asset(&dir, &format!("js/{name}"))
+    {
+        return (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/javascript; charset=utf-8",
+                ),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response();
+    }
     let ver = app_js_version(name.as_str());
     let cache = if ver.is_some() && q.v.as_deref() == ver {
         IMMUTABLE_CACHE
@@ -405,15 +440,6 @@ pub(super) async fn serve_apple_touch_icon() -> impl IntoResponse {
         APPLE_TOUCH_ICON,
     )
 }
-pub(super) async fn serve_wordmark_svg() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "image/svg+xml"),
-            (header::CACHE_CONTROL, VENDOR_CACHE),
-        ],
-        WORDMARK_SVG,
-    )
-}
 pub(super) async fn serve_icon_svg() -> impl IntoResponse {
     (
         [
@@ -421,45 +447,6 @@ pub(super) async fn serve_icon_svg() -> impl IntoResponse {
             (header::CACHE_CONTROL, VENDOR_CACHE),
         ],
         ICON_SVG,
-    )
-}
-pub(super) async fn serve_spinner_svg() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "image/svg+xml"),
-            (header::CACHE_CONTROL, VENDOR_CACHE),
-        ],
-        SPINNER_SVG,
-    )
-}
-pub(super) async fn serve_spinner_compact_svg() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "image/svg+xml"),
-            (header::CACHE_CONTROL, VENDOR_CACHE),
-        ],
-        SPINNER_COMPACT_SVG,
-    )
-}
-pub(super) async fn serve_swarm_icon_svg() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "image/svg+xml"),
-            (header::CACHE_CONTROL, VENDOR_CACHE),
-        ],
-        SWARM_ICON_SVG,
-    )
-}
-pub(super) async fn serve_htmx() -> impl IntoResponse {
-    (
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/javascript; charset=utf-8",
-            ),
-            (header::CACHE_CONTROL, VENDOR_CACHE),
-        ],
-        HTMX_JS,
     )
 }
 pub(super) async fn serve_katex_js() -> impl IntoResponse {
@@ -506,5 +493,29 @@ pub(super) async fn serve_katex_font(AxPath(name): AxPath<String>) -> Response {
         )
             .into_response(),
         None => (StatusCode::NOT_FOUND, "font not found").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dev_asset_fallback_reads_known_files_and_allowlist_blocks_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.css"), "/* dev css */").unwrap();
+        std::fs::create_dir_all(dir.path().join("js")).unwrap();
+        std::fs::write(dir.path().join("js/core.js"), "// dev core").unwrap();
+        assert_eq!(
+            super::read_dev_asset(dir.path(), "app.css").as_deref(),
+            Some("/* dev css */")
+        );
+        assert_eq!(
+            super::read_dev_asset(dir.path(), "js/core.js").as_deref(),
+            Some("// dev core")
+        );
+        assert!(super::read_dev_asset(dir.path(), "missing.css").is_none());
+        assert!(super::app_js("../Cargo.toml").is_none());
+        assert!(super::app_js("js/core.js").is_none());
+        assert!(super::app_js("core.js").is_some());
     }
 }

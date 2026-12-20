@@ -703,7 +703,7 @@
       if (href && modalRef) {
         inspTitle.setAttribute("data-card-modal", modalRef);
         inspOpen.setAttribute("data-card-modal", modalRef);
-        inspOpen.setAttribute("title", "Inspect card in modal (Ctrl/Cmd-click to open in Workbench)");
+        inspOpen.setAttribute("title", "Inspect card in Card Studio (Ctrl/Cmd-click to open permalink)");
       } else {
         inspTitle.removeAttribute("data-card-modal");
         inspOpen.removeAttribute("data-card-modal");

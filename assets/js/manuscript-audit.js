@@ -1488,6 +1488,14 @@
         });
     }
 
+    function notify(msg, isErr) {
+      var b = bridge();
+      if (b && typeof b.toast === "function") b.toast(msg, isErr);
+      else if (window.Autocrank && typeof window.Autocrank.toast === "function") {
+        window.Autocrank.toast(msg, isErr);
+      }
+    }
+
     function openAuditReport(kind, slot) {
       var slug = getSlug();
       var dlg = document.getElementById("ms-ref-report-modal");
@@ -1504,10 +1512,10 @@
           if (res.ok && res.data && !res.data.error) {
             window.Autocrank.openRefereeReportModal(dlg, res.data);
           } else {
-            toast((res.data && res.data.error) || "Could not load audit report.", true);
+            notify((res.data && res.data.error) || "Could not load audit report.", true);
           }
         })
-        .catch(function () { toast("Network error loading audit report.", true); });
+        .catch(function () { notify("Network error loading audit report.", true); });
     }
 
     // Intercept Seam Audit form submission for live streaming + cancellation.
@@ -1578,7 +1586,7 @@
         }).catch(function () {
           btn.disabled = false;
           btn.textContent = prevCancelLbl;
-          toast("Could not cancel audit job.", true);
+          notify("Could not cancel audit job.", true);
         });
         return;
       }

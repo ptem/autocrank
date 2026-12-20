@@ -69,7 +69,6 @@ GEOMETRY_JS = r"""
     '.cb-canvas-hud',
     '.stats-actions',
     '.cb-modal-row-actions',
-    '.rr-actions-row',
     '.lib-header-left',
     '.lib-header-right',
     '.lib-sub-controls',
@@ -81,7 +80,7 @@ GEOMETRY_JS = r"""
       if (br.width <= 0 || br.height <= 0) continue;
       const hs = [];
       for (const el of bar.querySelectorAll(':scope > button, :scope > .btn, :scope > select, :scope > input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="hidden"]), :scope > .cb-hud-zoom')) {
-        if (el.classList.contains('cb-modal-close') || el.classList.contains('btn-unlink') || el.classList.contains('rr-link-btn')) continue;
+        if (el.classList.contains('cb-modal-close')) continue;
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
         hs.push(Math.round(r.height * 10) / 10);
@@ -91,16 +90,6 @@ GEOMETRY_JS = r"""
         if (diff > 1.2) heightDrifts.push({ bar: sel, heights: hs });
       }
     }
-  }
-  // Check side-card height uniformity (86px Workbench)
-  const cardDrifts = [];
-  for (const [sel, expected] of [['.scard.ws-card', 86]]) {
-    const els = Array.from(document.querySelectorAll(sel)).filter(el => {
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    });
-    const bad = els.map(el => Math.round(el.getBoundingClientRect().height * 10) / 10).filter(h => Math.abs(h - expected) > 1.5);
-    if (bad.length > 0) cardDrifts.push({ sel, expected, actual: bad.slice(0, 5) });
   }
   // Check zero wrapping in 3-slot headers & footers
   let slotWraps = 0;
@@ -121,7 +110,6 @@ GEOMETRY_JS = r"""
     centerWidth,
     containerOverflows: overflows,
     heightDrifts,
-    cardDrifts,
     slotWraps,
     katexErrors
   };
@@ -263,8 +251,6 @@ def verify_view(
         page_fail.append(f"container escape: {geom['containerOverflows']}")
     if geom.get("heightDrifts"):
         page_fail.append(f"control height drift: {geom['heightDrifts']}")
-    if geom.get("cardDrifts"):
-        page_fail.append(f"side card height drift: {geom['cardDrifts']}")
     if geom.get("slotWraps", 0) > 0:
         page_fail.append(f"slot header/footer wrapped ({geom['slotWraps']})")
     if geom.get("katexErrors"):

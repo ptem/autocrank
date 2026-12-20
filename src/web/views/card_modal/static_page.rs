@@ -21,8 +21,10 @@ pub fn render_static_card_page(
         card_id,
         mode: chrome.mode,
         drivers: None,
+        default_referee_driver: None,
         active_jobs: &empty_jobs,
         auto_fidelity_label: None,
+        manuscript_slots: 0,
     };
     let Some(doc) = td.claims.get(card_id) else {
         return page_shell(
@@ -53,8 +55,10 @@ pub fn render_static_card_page(
         card_id,
         mode: req.mode,
         drivers: None,
+        default_referee_driver: None,
         active_jobs: req.active_jobs,
         auto_fidelity_label: None,
+        manuscript_slots: 0,
     };
     let inner = render_card_studio_inner(&ctx, true);
     let body = format!(r#"<main class="cm-static-page">{inner}</main>"#);

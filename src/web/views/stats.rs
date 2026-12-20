@@ -468,7 +468,7 @@ fn render_stats_ledger_section(
   </div>
   <div class="stats-empty">
     <p>No local driver runs recorded for this scope yet.</p>
-    <p class="small muted">Runs from <code>autocrank referee run</code>, Workbench <strong>Run referee</strong>, <code>autocrank cook</code>, and <code>autocrank manuscript verify</code> log raw token counts here automatically (no dollar-cost assumptions).</p>
+    <p class="small muted">Runs from <code>autocrank referee run</code>, Card Studio <strong>Run referee</strong>, <code>autocrank cook</code>, and <code>autocrank manuscript verify</code> log raw token counts here automatically (no dollar-cost assumptions).</p>
   </div>
 </div>"#
             .to_string();

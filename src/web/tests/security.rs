@@ -92,12 +92,7 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         ("/favicon.svg", "image/svg+xml"),
         ("/assets/favicon-32.png", "image/png"),
         ("/apple-touch-icon.png", "image/png"),
-        ("/assets/wordmark.svg", "image/svg+xml"),
         ("/assets/icon.svg", "image/svg+xml"),
-        ("/assets/spinner.svg", "image/svg+xml"),
-        ("/assets/spinner-compact.svg", "image/svg+xml"),
-        ("/assets/swarm-icon.svg", "image/svg+xml"),
-        ("/assets/htmx.min.js", "application/javascript"),
         ("/assets/katex.min.js", "application/javascript"),
         ("/assets/katex.min.css", "text/css"),
         ("/assets/fonts/KaTeX_Main-Regular.woff2", "font/woff2"),
@@ -1074,7 +1069,7 @@ async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers
         .collect();
     assert_eq!(
         post_specs.len(),
-        88,
+        82,
         "update sample_post_payload when adding or removing LocalEdit POST routes"
     );
 
@@ -1322,9 +1317,9 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
         r#"src="{}""#,
         crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
     )));
-    assert!(core_js.contains(
-        "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\", \"lib-tex-diff\"]"
-    ));
+    assert!(
+        core_js.contains("ignoredClasses: [\"diff-view\", \"sync-diff-code\", \"lib-tex-diff\"]")
+    );
     assert!(core_js.contains("form[data-save-form=\"1\"]"));
     let modal_html = app.get_ok("/t/t1/c/c1/modal").await;
     assert!(modal_html.contains("data-cm-card=\"t1/c1\""));
@@ -1370,10 +1365,9 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
         "<form method=\"post\" action=\"/settings/thread\" data-save-form=\"1\" data-shared-form=\"thread\""
     ));
 
-    // 3. CSS defines `:focus-visible` rings (including `.settings-radio-opt`) and `.rr-pinned-stack` cap.
+    // 3. CSS defines `:focus-visible` rings (including `.settings-radio-opt`) without bare `:focus` outlines.
     let css = app.get_ok("/assets/app.css").await;
     assert!(css.contains(".settings-radio-opt input:focus-visible + span"));
-    assert!(css.contains(".rr-pinned-stack {"));
     assert!(!css.contains("select:focus, input:focus, textarea:focus"));
 }
 #[tokio::test]
@@ -1711,12 +1705,10 @@ async fn invalid_path_slugs_return_400_and_host_origin_referer_fail_closed() {
             "/library/bad%C3%A9/excerpts/new",
             "csrf=tok-sec&title=T&body=B",
         ),
-        ("/library/bad%C3%A9/excerpts/verify-all", "csrf=tok-sec"),
         ("/library/bad%C3%A9/e/thm/erratum", "csrf=tok-sec&note=x"),
         ("/t/bad%C3%A9/compile-pdf", "source=paper.tex"),
         ("/t/bad%C3%A9/api/preview", "raw_text=hi"),
         ("/t/bad%C3%A9/api/preview-md", "raw_text=hi"),
-        ("/t/bad%C3%A9/api/preview-excerpt", "raw_text=hi"),
     ];
     for (uri, body) in bad_slug_posts {
         let req = Request::builder()

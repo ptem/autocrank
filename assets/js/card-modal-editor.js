@@ -15,6 +15,8 @@
   var conflictDiffMode = false;
   var pickerField = null;
   var previewTimer = null;
+  var previewSeq = 0;
+  var rawHighlightCtrl = null;
   var saving = false;
   var editorSetDirty = false;
   var cmAc = null;
@@ -479,6 +481,7 @@
     var st = cm().getState && cm().getState();
     var pv = dlg && dlg.querySelector("#cm-live-preview");
     if (!st || !draft || !pv) return;
+    var seq = ++previewSeq;
     var url = "/t/" + encodeURIComponent(st.thread) + "/api/preview";
     var body;
     if (editMode === "raw") {
@@ -495,12 +498,13 @@
     }
     cm().domApi().postForm(url, body, { headers: { "X-Autocrank-Csrf": window.Autocrank.csrf || "" } })
       .then(function (res) {
-        if (!draft || !pv.isConnected) return;
+        if (seq !== previewSeq || !draft || !pv.isConnected) return;
         if (res.ok && res.text) {
           pv.innerHTML = res.text;
           if (cm().renderMathIn) cm().renderMathIn(pv);
         }
-      });
+      })
+      .catch(function () {});
   }
 
   function renderDiskConflictDiff(dlg) {
@@ -599,10 +603,18 @@
     scheduleLivePreview(dlg);
   }
 
+  function destroyRawHighlight() {
+    if (rawHighlightCtrl && typeof rawHighlightCtrl.destroy === "function") {
+      try { rawHighlightCtrl.destroy(); } catch (_) {}
+    }
+    rawHighlightCtrl = null;
+  }
+
   function attachRawHighlight(dlg) {
+    destroyRawHighlight();
     if (!dlg || typeof window.Autocrank.attachMdHighlight !== "function") return;
     var rawTa = dlg.querySelector('textarea[data-cm-draft="raw"]');
-    if (rawTa) window.Autocrank.attachMdHighlight(rawTa);
+    if (rawTa) rawHighlightCtrl = window.Autocrank.attachMdHighlight(rawTa) || null;
   }
 
   function startEdit(dlg, mode) {
@@ -652,6 +664,7 @@
 
     var docCol2 = dlg.querySelector("[data-cm-doc-col]");
     if (docCol2) {
+      destroyRawHighlight();
       docCol2.classList.add("is-editing");
       docCol2.innerHTML = renderFullEditorLeftHtml(st);
       attachRawHighlight(dlg);
@@ -667,6 +680,9 @@
     var st = cm().getState && cm().getState();
     var info = analyzeChanges(st);
     if (info.dirty && !window.confirm("Discard unsaved edits on this card?")) return false;
+    clearTimeout(previewTimer);
+    previewSeq += 1;
+    destroyRawHighlight();
     closePicker(true);
     editMode = null;
     draft = null;
@@ -734,6 +750,9 @@
       saving = false;
       if (res.ok && res.body && res.body.ok) {
         var msg = res.body.hash_changed ? "Saved changes (revision hash updated)" : "Saved (revision hash unchanged)";
+        clearTimeout(previewTimer);
+        previewSeq += 1;
+        destroyRawHighlight();
         editMode = null;
         draft = null;
         savedReadHtml = null;
@@ -744,8 +763,8 @@
         syncGlobalDirty(null);
         cm().markMutated();
         cm().showToast(msg);
-        cm().refreshCurrentCard({ preserveTab: false }).then(function () {
-          if (failingCheckId && cm().handleRunCheck) {
+        cm().refreshCurrentCard({ preserveTab: false }).then(function (ok) {
+          if (ok && failingCheckId && cm().handleRunCheck) {
             cm().handleRunCheck(dlg, failingCheckId, null);
           }
         });
@@ -759,6 +778,11 @@
         updateFootSlots(dlg);
         cm().showToast((res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), true);
       }
+    }).catch(function () {
+      saving = false;
+      saveConfirmPending = null;
+      updateFootSlots(dlg);
+      cm().showToast("Network error saving card (server unreachable)", true);
     });
   }
 
@@ -930,6 +954,7 @@
         saveConfirmPending = null;
         var docCol = dlg.querySelector("[data-cm-doc-col]");
         if (docCol) {
+          destroyRawHighlight();
           docCol.innerHTML = renderFullEditorLeftHtml(st);
           attachRawHighlight(dlg);
         }
@@ -946,7 +971,10 @@
         editMode = "sections";
         saveConfirmPending = null;
         var docCol2 = dlg.querySelector("[data-cm-doc-col]");
-        if (docCol2) docCol2.innerHTML = renderFullEditorLeftHtml(st);
+        if (docCol2) {
+          destroyRawHighlight();
+          docCol2.innerHTML = renderFullEditorLeftHtml(st);
+        }
         updateFootSlots(dlg);
         autoGrowAll();
         scheduleLivePreview(dlg);
@@ -978,6 +1006,9 @@
       ev.preventDefault();
       if (!window.confirm("Discard your unsaved draft and reload the disk revision?")) return true;
       var reopenMode = editMode === "note" ? "note" : "sections";
+      clearTimeout(previewTimer);
+      previewSeq += 1;
+      destroyRawHighlight();
       editMode = null;
       draft = null;
       savedReadHtml = null;
@@ -1005,6 +1036,7 @@
       statementUnlockedInDraft = !isLockedNow;
       var docCol = dlg.querySelector("[data-cm-doc-col]");
       if (docCol) {
+        destroyRawHighlight();
         docCol.innerHTML = renderFullEditorLeftHtml(st);
         attachRawHighlight(dlg);
       }
@@ -1035,6 +1067,8 @@
     },
     reset: function () {
       clearTimeout(previewTimer);
+      previewSeq += 1;
+      destroyRawHighlight();
       if (cmAc) cmAc.close();
       closePicker(true);
       editMode = null;

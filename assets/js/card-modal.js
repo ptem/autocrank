@@ -358,6 +358,9 @@
           el.disabled = false;
           showToast((res.data && res.data.error) || res.error || "Lock update failed", true);
         }
+      }).catch(function () {
+        el.disabled = false;
+        showToast("Network error updating lock", true);
       });
       return true;
     }
@@ -377,6 +380,10 @@
             el.textContent = "Run referee";
             showToast((res.data && res.data.error) || res.error || "Could not start referee", true);
           }
+        }).catch(function () {
+          el.disabled = false;
+          el.textContent = "Run referee";
+          showToast("Network error starting referee", true);
         });
       return true;
     }
@@ -400,6 +407,9 @@
           el.disabled = false;
           showToast((res.data && res.data.error) || res.error || "Could not start fidelity check", true);
         }
+      }).catch(function () {
+        el.disabled = false;
+        showToast("Network error starting fidelity check", true);
       });
       return true;
     }
@@ -418,6 +428,9 @@
           el.disabled = false;
           showToast((res.data && res.data.error) || res.error || "Sign-off failed", true);
         }
+      }).catch(function () {
+        el.disabled = false;
+        showToast("Network error recording sign-off", true);
       });
       return true;
     }
@@ -439,6 +452,9 @@
           el.disabled = false;
           showToast((res.data && res.data.error) || res.error || "Could not record verdict", true);
         }
+      }).catch(function () {
+        el.disabled = false;
+        showToast("Network error recording verdict", true);
       });
       return true;
     }
@@ -459,6 +475,9 @@
           if (btn) btn.disabled = false;
           showToast((res.data && res.data.error) || res.error || "Check failed to start", true);
         }
+      }).catch(function () {
+        if (btn) btn.disabled = false;
+        showToast("Network error starting check", true);
       });
   }
 
@@ -479,6 +498,10 @@
           markMutated();
           refreshCurrentCard({ preserveTab: true });
         }
+      }).catch(function () {
+        btn.disabled = false;
+        if (msg) msg.textContent = "Network error compiling PDF";
+        showToast("Network error compiling PDF", true);
       });
   }
 
@@ -507,6 +530,10 @@
         showToast((res.data && res.data.error) || res.error || ("Failed to update " + prop), true);
         refreshCurrentCard({ preserveTab: true });
       }
+    }).catch(function () {
+      sel.disabled = false;
+      showToast("Network error updating " + prop, true);
+      refreshCurrentCard({ preserveTab: true });
     });
   }
 
@@ -971,7 +998,6 @@
     });
   }
 
-  window.Autocrank.openExcerptModal = openExcerptModal;
   window.Autocrank.openCardModal = function (thread, card, opts) {
     if (typeof thread === "string" && (card == null || typeof card === "object")) {
       var ref = parseRef(thread);

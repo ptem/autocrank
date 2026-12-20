@@ -27,8 +27,7 @@ fn render_sticky_action_bar(ctx: &CardModalCtx<'_>) -> String {
     let mut rows = String::new();
     if !ctx.mode.is_read_only() && is_claim {
         let runnable = ctx.drivers.map(runnable_drivers).unwrap_or_default();
-        let eff = crate::settings::load_effective_settings(ctx.ws);
-        let sel_drv = eff.default_referee_driver.as_deref().unwrap_or("");
+        let sel_drv = ctx.default_referee_driver.unwrap_or("");
         if !runnable.is_empty() {
             let opts = render_driver_options(&runnable, sel_drv);
             let run_cls = if is_clean { "btn" } else { "btn primary" };
@@ -540,8 +539,7 @@ fn render_verify_and_fidelity(ctx: &CardModalCtx<'_>) -> String {
     let fid_prompt_url = format!("/t/{slug}/c/{cid}/fidelity-prompt");
     let init_dis = if has_auto { "" } else { " disabled" };
     let runnable = ctx.drivers.map(runnable_drivers).unwrap_or_default();
-    let eff = crate::settings::load_effective_settings(ctx.ws);
-    let sel_drv = eff.default_referee_driver.as_deref().unwrap_or("");
+    let sel_drv = ctx.default_referee_driver.unwrap_or("");
     let run_fid_html = if !runnable.is_empty() {
         let opts = render_driver_options(&runnable, sel_drv);
         format!(

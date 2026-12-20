@@ -1599,24 +1599,31 @@
   /* ---------- Event Delegation & Global Listeners ---------- */
   function bindEvents() {
     var dragging = false;
-    document.addEventListener("mousedown", function (ev) {
+    document.addEventListener("pointerdown", function (ev) {
       if (ev.target && ev.target.id === "lib-splitter") {
-        dragging = true; ev.target.classList.add("dragging"); ev.preventDefault();
+        dragging = true;
+        ev.target.classList.add("dragging");
+        if (ev.target.setPointerCapture) {
+          try { ev.target.setPointerCapture(ev.pointerId); } catch (_) {}
+        }
+        ev.preventDefault();
       }
     });
-    document.addEventListener("mousemove", function (ev) {
+    document.addEventListener("pointermove", function (ev) {
       if (!dragging) return;
       var sp = L.byId("lib-split-two"); if (!sp) return;
       var r = sp.getBoundingClientRect();
       L.state.splitPct = Math.round(Math.max(28, Math.min(72, ((ev.clientX - r.left) / r.width) * 100)) * 10) / 10;
       sp.style.setProperty("--lib-split-pct", L.state.splitPct + "%");
     });
-    document.addEventListener("mouseup", function () {
+    function finishSplitDrag() {
       if (!dragging) return;
       dragging = false;
       var s = L.byId("lib-splitter"); if (s) s.classList.remove("dragging");
       L.savePref("autocrank_lib_split_pct", L.state.splitPct);
-    });
+    }
+    document.addEventListener("pointerup", finishSplitDrag);
+    document.addEventListener("pointercancel", finishSplitDrag);
 
     document.addEventListener("submit", function (ev) {
       var form = ev.target;

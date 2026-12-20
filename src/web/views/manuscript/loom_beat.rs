@@ -189,11 +189,11 @@ pub(super) fn render_card_beat(
         let cid_e = escape_html(cid);
         if ctx.mode.is_static_export() {
             format!(
-                r#"<a class="ms-txt-act" href="/t/{th_e}/c/{cid_e}" title="Open source card in Workbench">Card &nearr;</a>"#
+                r#"<a class="ms-txt-act" href="/t/{th_e}/c/{cid_e}" title="Open source card">Card &nearr;</a>"#
             )
         } else {
             format!(
-                r#"<a class="ms-txt-act" href="/t/{th_e}/c/{cid_e}" data-card-modal="{th_e}/{cid_e}" title="Inspect full card details in floating modal (Ctrl/middle-click opens Workbench)">Card</a>"#
+                r#"<a class="ms-txt-act" href="/t/{th_e}/c/{cid_e}" data-card-modal="{th_e}/{cid_e}" title="Inspect full card details in Card Studio (Ctrl/middle-click opens permalink)">Card</a>"#
             )
         }
     } else {
@@ -493,7 +493,7 @@ fn render_focused_footer(
                     format!(r#" data-card-modal="{bt_e}/{bc_e}""#)
                 };
                 back_chips.push_str(&format!(
-                    r#"<a class="ms-ref-chip" href="/t/{bt_e}/c/{bc_e}"{modal_attr} title="Inspect backing helper {bt_e}/{bc_e} (Ctrl/middle-click opens Workbench)">{bc_e}</a>"#
+                    r#"<a class="ms-ref-chip" href="/t/{bt_e}/c/{bc_e}"{modal_attr} title="Inspect backing helper {bt_e}/{bc_e} (Ctrl/middle-click opens permalink)">{bc_e}</a>"#
                 ));
             } else {
                 back_chips.push_str(&format!(

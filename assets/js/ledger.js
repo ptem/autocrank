@@ -477,7 +477,7 @@
     var excerpts = cur.excerpts || [];
 
     function cardLink(c, showThread) {
-      return "<a class='conv-ref-row' href='" + esc(c.href) + "' data-card-modal='" + esc(c.thread + "/" + c.id) + "' title='Inspect card details (Ctrl/middle-click opens Workbench)'>" +
+      return "<a class='conv-ref-row' href='" + esc(c.href) + "' data-card-modal='" + esc(c.thread + "/" + c.id) + "' title='Inspect card details (Ctrl/middle-click opens permalink)'>" +
         '<span class="conv-ref-top"><span class="conv-ref-kind">' + esc(c.kind) + (showThread ? " · " + esc(c.thread) : "") + '</span><span class="conv-ref-slug">' + esc(c.id) + '</span></span>' +
         '<span class="conv-ref-title">' + esc(c.title) + '</span></a>';
     }

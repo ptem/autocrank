@@ -731,14 +731,19 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
 
     let app = TestApp::local_edit(root);
 
-    // 1. POST /t/t1/c/c1/save: valid save, invalid frontmatter (400), stale sha (409)
+    // 1. POST /t/t1/c/c1/edit: valid save, invalid frontmatter (400), stale sha (409)
     let card_path = root.join("threads/t1/cards/c1.md");
     let orig_raw = fs::read_to_string(&card_path).unwrap();
     let orig_sha = crate::merkle::sha256_bytes(orig_raw.as_bytes());
     let bad_fm = app
-        .post_form(
-            "/t/t1/c/c1/save",
-            &format!("csrf=test-csrf&expected_sha256={orig_sha}&raw_text=no+frontmatter"),
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": orig_sha,
+                "mode": "raw",
+                "raw_text": "no frontmatter",
+            })
+            .to_string(),
         )
         .await;
     assert_eq!(bad_fm.status(), StatusCode::BAD_REQUEST);
@@ -746,15 +751,17 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
 
     let updated_raw = format!("{orig_raw}\nExtra proof line.\n");
     let save_ok = app
-        .post_form(
-            "/t/t1/c/c1/save",
-            &format!(
-                "csrf=test-csrf&expected_sha256={orig_sha}&raw_text={}",
-                percent_encode_query(&updated_raw)
-            ),
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": orig_sha,
+                "mode": "raw",
+                "raw_text": updated_raw,
+            })
+            .to_string(),
         )
         .await;
-    assert_eq!(save_ok.status(), StatusCode::SEE_OTHER);
+    assert_eq!(save_ok.status(), StatusCode::OK);
     assert!(
         fs::read_to_string(&card_path)
             .unwrap()
@@ -762,12 +769,14 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
     );
 
     let save_stale = app
-        .post_form(
-            "/t/t1/c/c1/save",
-            &format!(
-                "csrf=test-csrf&expected_sha256={orig_sha}&raw_text={}",
-                percent_encode_query(&updated_raw)
-            ),
+        .post_json(
+            "/t/t1/c/c1/edit",
+            &serde_json::json!({
+                "expected_sha256": orig_sha,
+                "mode": "raw",
+                "raw_text": updated_raw,
+            })
+            .to_string(),
         )
         .await;
     assert_eq!(save_stale.status(), StatusCode::CONFLICT);

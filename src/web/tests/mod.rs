@@ -165,7 +165,6 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/t/{thread}/exports" => (form, format!("csrf={csrf}&card=c1&action=add")),
         "/library/add-source"
         | "/library/{source}/edit"
-        | "/library/{source}/excerpts/verify-all"
         | "/library/{source}/e/{excerpt}/verify"
         | "/library/{source}/e/{excerpt}/audit"
         | "/t/{thread}/c/{claim}/lock-statement"
@@ -176,11 +175,8 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         | "/sync/run"
         | "/sync/abort"
         | "/settings/local" => (form, format!("csrf={csrf}")),
-        "/library/{source}/excerpts/new"
-        | "/t/{thread}/cards/new"
-        | "/t/{thread}/cards/new-dead-end" => (form, format!("csrf={csrf}&title=T")),
-        "/library/{source}/e/{excerpt}/save" | "/t/{thread}/c/{claim}/save" => {
-            (form, format!("csrf={csrf}&expected_sha256=x&raw_text=x"))
+        "/library/{source}/excerpts/new" | "/t/{thread}/cards/new" => {
+            (form, format!("csrf={csrf}&title=T"))
         }
         "/library/{source}/clear-flags" | "/library/{source}/hydrate" => (json, "{}".into()),
         "/library/{source}/e/{excerpt}/edit" => (
@@ -210,7 +206,6 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/t/{thread}/c/{claim}/lifecycle" => (form, format!("csrf={csrf}&lifecycle=active")),
         "/t/{thread}/c/{claim}/priority" => (form, format!("csrf={csrf}&priority=high")),
         "/t/{thread}/c/{claim}/kind" => (form, format!("csrf={csrf}&kind=claim")),
-        "/t/{thread}/c/{claim}/links" => (form, format!("csrf={csrf}&op=add")),
         "/t/{thread}/c/{claim}/run-check" => (form, format!("csrf={csrf}&check_id=c1")),
         "/t/{thread}/c/{claim}/run-referee" => (form, format!("csrf={csrf}&driver=claude")),
         "/t/{thread}/c/{claim}/referee" => {
@@ -248,9 +243,7 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
             (form, format!("csrf={csrf}&file=paper.tex&driver=claude"))
         }
         "/t/{thread}/compile-pdf" => (form, "source=notes/paper.tex".into()),
-        "/t/{thread}/api/preview"
-        | "/t/{thread}/api/preview-md"
-        | "/t/{thread}/api/preview-excerpt" => (form, "raw_text=hi".into()),
+        "/t/{thread}/api/preview" | "/t/{thread}/api/preview-md" => (form, "raw_text=hi".into()),
         "/api/swarm/start" => (
             json,
             r#"{"targets":[],"dev_driver":"claude","referee_driver":"claude"}"#.into(),

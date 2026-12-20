@@ -76,6 +76,7 @@ where
 /// Returns `(verified_excerpt_count, restamped_card_count)`.
 /// Always skips `suspect` excerpts (must clear suspect or escalate to an audited claim first);
 /// skips `erratum` excerpts unless `include_flagged = true`.
+#[cfg(test)]
 pub fn verify_all_source_excerpts(root: &Path, source_id: &str) -> Result<(usize, usize)> {
     verify_all_source_excerpts_with_options(root, source_id, false)
 }

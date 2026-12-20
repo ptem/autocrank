@@ -3,7 +3,7 @@ use crate::markdown::{extract_trail_refs, note_file_slug};
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, EpistemicState, TaintCategory};
 use crate::web::handlers::notes::{MAX_FIGURE_BYTES, find_blocked_external_resource};
-use crate::web::http::{load_ws_cached, require_thread, verify_mutation};
+use crate::web::http::{json_error, load_ws_cached, require_thread, verify_mutation};
 use crate::web::state::AppState;
 use crate::workspace::{
     ThreadData, Workspace, atomic_write_bytes, is_valid_slug, sanitize_flat_note_name, slugify,
@@ -110,59 +110,34 @@ pub async fn upload_figure_handler(
     body: Body,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        return json_error(code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid thread slug" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
     let (stem, ext) = match sanitize_upload_name(&q.name) {
         Ok(pair) => pair,
-        Err(msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
-        }
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
     let max_bytes = usize::try_from(MAX_FIGURE_BYTES).unwrap_or(5 * 1024 * 1024);
     let bytes = match axum::body::to_bytes(body, max_bytes).await {
         Ok(b) => b,
-        Err(_) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({ "error": "figure exceeds 5 MiB limit" })),
-            )
-                .into_response();
-        }
+        Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "figure exceeds 5 MiB limit"),
     };
     if bytes.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "empty figure upload" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "empty figure upload");
     }
     if ext == "html" {
         let Ok(html_text) = std::str::from_utf8(&bytes) else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "HTML figure must be valid UTF-8" })),
-            )
-                .into_response();
+            return json_error(StatusCode::BAD_REQUEST, "HTML figure must be valid UTF-8");
         };
         if let Some((line, url)) = find_blocked_external_resource(html_text) {
-            return (
+            return json_error(
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("HTML figure blocked: external resource `{url}` on line {line} (Lab figures must be 100% offline)")
-                })),
-            )
-                .into_response();
+                format!(
+                    "HTML figure blocked: external resource `{url}` on line {line} (Lab figures must be 100% offline)"
+                ),
+            );
         }
     }
 
@@ -175,7 +150,7 @@ pub async fn upload_figure_handler(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+            return json_error(status, msg);
         }
     };
 
@@ -185,22 +160,14 @@ pub async fn upload_figure_handler(
         let target = fig_dir.join(&rel);
         if let Ok(md) = fs::symlink_metadata(&target) {
             if md.file_type().is_symlink() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": "refusing to overwrite symlink" })),
-                )
-                    .into_response();
+                return json_error(StatusCode::BAD_REQUEST, "refusing to overwrite symlink");
             }
             if let Ok(prev_bytes) = fs::read(&target) {
                 let _ = snapshot_figure_revision(&state.root, &thread, &rel, &prev_bytes);
             }
         }
         if let Err(e) = atomic_write_bytes(&target, &bytes) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         (rel, target)
     } else {
@@ -224,20 +191,12 @@ pub async fn upload_figure_handler(
                     continue;
                 }
                 Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "error": e.to_string() })),
-                    )
-                        .into_response();
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
                 }
             }
         }
         let Some(pair) = chosen else {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({ "error": "too many figures with that filename" })),
-            )
-                .into_response();
+            return json_error(StatusCode::CONFLICT, "too many figures with that filename");
         };
         pair
     };

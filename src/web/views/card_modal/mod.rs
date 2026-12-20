@@ -25,8 +25,10 @@ pub struct CardModalRenderReq<'a> {
     pub card_id: &'a str,
     pub mode: AccessMode,
     pub drivers: Option<&'a DriversFile>,
+    pub default_referee_driver: Option<&'a str>,
     pub active_jobs: &'a CardModalActiveJobs,
     pub auto_fidelity_label: Option<&'a str>,
+    pub manuscript_slots: usize,
 }
 
 pub(super) struct CardModalCtx<'a> {
@@ -38,8 +40,10 @@ pub(super) struct CardModalCtx<'a> {
     pub card_id: &'a str,
     pub mode: AccessMode,
     pub drivers: Option<&'a DriversFile>,
+    pub default_referee_driver: Option<&'a str>,
     pub active_jobs: &'a CardModalActiveJobs,
     pub auto_fidelity_label: Option<&'a str>,
+    pub manuscript_slots: usize,
 }
 
 fn collect_link_catalogs(
@@ -80,31 +84,13 @@ fn collect_link_catalogs(
     (deps, sources, conventions, suspect_sources)
 }
 
-fn count_manuscript_slots_for_card(ws: &Workspace, thread: &str, card_id: &str) -> usize {
-    let full_key = format!("{thread}/{card_id}");
-    let Ok(list) = crate::manuscript::list_manuscripts(&ws.root) else {
-        return 0;
-    };
-    let mut count = 0usize;
-    for summary in list {
-        if let Ok(manifest) = crate::manuscript::load_paper_manifest(&ws.root, &summary.slug) {
-            for (_, card_key, _, _) in manifest.placed_cards() {
-                if card_key == full_key {
-                    count += 1;
-                }
-            }
-        }
-    }
-    count
-}
-
 fn build_modal_state_json(ctx: &CardModalCtx<'_>) -> String {
     let (stmt_raw, proof_raw, notes_raw) =
         split_body_sections_for_kind(&ctx.doc.body, ctx.doc.frontmatter.kind);
     let (primary_lbl, secondary_lbl) = read::card_section_labels(ctx.doc.frontmatter.kind);
     let raw_sha256 = sha256_bytes(ctx.doc.raw_text.as_bytes());
     let stale_dependents = crate::graph::count_direct_card_uses(ctx.ws, &ctx.td.slug, ctx.card_id);
-    let manuscript_slots = count_manuscript_slots_for_card(ctx.ws, &ctx.td.slug, ctx.card_id);
+    let manuscript_slots = ctx.manuscript_slots;
     let ev = ctx.td.evidence.get(ctx.card_id);
     let has_current_referee =
         ev.and_then(|e| e.referee.as_ref()).is_some() && !ctx.st.referee_stale;
@@ -421,8 +407,10 @@ pub fn render_card_modal_fragment(req: &CardModalRenderReq<'_>) -> String {
         card_id: req.card_id,
         mode: req.mode,
         drivers: req.drivers,
+        default_referee_driver: req.default_referee_driver,
         active_jobs: req.active_jobs,
         auto_fidelity_label: req.auto_fidelity_label,
+        manuscript_slots: req.manuscript_slots,
     };
     render_card_studio_inner(&ctx, false)
 }

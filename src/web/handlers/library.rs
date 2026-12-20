@@ -1,14 +1,12 @@
 use crate::library::{
-    CreateExcerptOpts, SaveExcerptError, create_excerpt_with_meta, parse_locator_input,
-    save_excerpt_raw, set_excerpt_status, set_excerpt_suspect_with_reason,
-    verify_all_source_excerpts,
+    CreateExcerptOpts, create_excerpt_with_meta, parse_locator_input, set_excerpt_status,
+    set_excerpt_suspect_with_reason,
 };
 use crate::model::ExcerptStatus;
 use crate::web::http::{
     form_error_response, html_partial_vary, is_partial_request, json_error, json_partial_vary,
     load_ws, load_ws_api, load_ws_cached, require_default_thread,
-    require_default_thread_or_redirect, save_err_response, save_ok_response, verify_mutation,
-    wants_json,
+    require_default_thread_or_redirect, verify_mutation, wants_json,
 };
 use crate::web::state::AppState;
 use crate::web::types::percent_encode_query;
@@ -315,79 +313,6 @@ pub async fn library_new_excerpt_handler(
             form_error_response(&headers, &base, StatusCode::BAD_REQUEST, e.to_string())
         }
     }
-}
-
-#[derive(Deserialize)]
-pub struct SaveExcerptForm {
-    csrf: String,
-    expected_sha256: String,
-    raw_text: String,
-    #[serde(default)]
-    verify: Option<String>,
-    #[serde(default)]
-    t: Option<String>,
-}
-
-pub async fn library_save_excerpt_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxPath((source, excerpt)): AxPath<(String, String)>,
-    Form(form): Form<SaveExcerptForm>,
-) -> Response {
-    if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return save_err_response(&headers, code, msg);
-    }
-    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
-        return save_err_response(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            "Invalid source or excerpt slug",
-        );
-    }
-    let _ev_guard = state.evidence_lock.lock().await;
-    let want_verify = form.verify.as_deref() == Some("1");
-    let root_bg = state.root.clone();
-    let src_bg = source.clone();
-    let ex_bg = excerpt.clone();
-    let raw_bg = form.raw_text;
-    let sha_bg = form.expected_sha256;
-    let res = tokio::task::spawn_blocking(move || {
-        save_excerpt_raw(&root_bg, &src_bg, &ex_bg, &raw_bg, &sha_bg, want_verify)
-    })
-    .await;
-    let outcome = match res {
-        Ok(Ok(out)) => out,
-        Ok(Err(SaveExcerptError::BadInput(m))) => {
-            return save_err_response(&headers, StatusCode::BAD_REQUEST, m);
-        }
-        Ok(Err(SaveExcerptError::NotFound(m))) => {
-            return save_err_response(&headers, StatusCode::NOT_FOUND, m);
-        }
-        Ok(Err(SaveExcerptError::Conflict(m))) => {
-            return save_err_response(&headers, StatusCode::CONFLICT, m);
-        }
-        Ok(Err(SaveExcerptError::Internal(e))) => {
-            return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-        Err(e) => {
-            return save_err_response(
-                &headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("task failed: {e}"),
-            );
-        }
-    };
-    let msg = if outcome.verified {
-        "Saved%20%26%20verified"
-    } else {
-        "Saved"
-    };
-    let dest = append_thread_param(
-        &format!("/library/{source}/e/{excerpt}?msg={msg}"),
-        form.t.as_deref(),
-        &state.root,
-    );
-    save_ok_response(&headers, &dest)
 }
 
 #[derive(Deserialize)]
@@ -747,59 +672,5 @@ pub async fn library_verify_excerpt_handler(
             Redirect::to(&dest).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
-    }
-}
-
-#[derive(Deserialize)]
-pub struct VerifyAllExcerptsForm {
-    csrf: String,
-    #[serde(default)]
-    t: Option<String>,
-}
-
-pub async fn library_verify_all_excerpts_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxPath(source): AxPath<String>,
-    Form(form): Form<VerifyAllExcerptsForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
-    }
-    if !is_valid_slug(&source) {
-        return (StatusCode::BAD_REQUEST, "Invalid source slug").into_response();
-    }
-    let _ev_guard = state.evidence_lock.lock().await;
-    let root_bg = state.root.clone();
-    let src_bg = source.clone();
-    let res =
-        tokio::task::spawn_blocking(move || verify_all_source_excerpts(&root_bg, &src_bg)).await;
-    let res = match res {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("task failed: {e}"),
-            )
-                .into_response();
-        }
-    };
-    match res {
-        Ok((n_ex, _)) => {
-            let dest = append_thread_param(
-                &format!("/library/{source}?msg=Verified%20{n_ex}%20excerpt(s)"),
-                form.t.as_deref(),
-                &state.root,
-            );
-            Redirect::to(&dest).into_response()
-        }
-        Err(e) => {
-            let base = append_thread_param(
-                &format!("/library/{source}"),
-                form.t.as_deref(),
-                &state.root,
-            );
-            form_error_response(&headers, &base, StatusCode::BAD_REQUEST, e.to_string())
-        }
     }
 }

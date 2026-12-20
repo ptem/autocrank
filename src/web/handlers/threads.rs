@@ -60,6 +60,28 @@ pub async fn thread_inspector_drawer_handler(
     Ok(Html(html).into_response())
 }
 
+fn count_manuscript_slots_for_card(
+    ws_root: &std::path::Path,
+    thread: &str,
+    card_id: &str,
+) -> usize {
+    let full_key = format!("{thread}/{card_id}");
+    let Ok(list) = crate::manuscript::list_manuscripts(ws_root) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for summary in list {
+        if let Ok(manifest) = crate::manuscript::load_paper_manifest(ws_root, &summary.slug) {
+            for (_, card_key, _, _) in manifest.placed_cards() {
+                if card_key == full_key {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 /// Card Studio Modal fragment (`GET /t/{thread}/c/{claim}/modal`).
 pub async fn card_modal_handler(
     State(state): State<Arc<AppState>>,
@@ -113,6 +135,16 @@ pub async fn card_modal_handler(
         }
     }
     let auto_fid = cw.fidelity_auto_label(&thread, &claim);
+    let default_referee_driver = if state.mode.is_read_only() {
+        None
+    } else {
+        crate::settings::load_effective_settings(ws).default_referee_driver
+    };
+    let manuscript_slots = if state.mode.is_read_only() {
+        0
+    } else {
+        count_manuscript_slots_for_card(&ws.root, &thread, &claim)
+    };
     let html = views::render_card_modal_fragment(&views::CardModalRenderReq {
         ws,
         td,
@@ -120,8 +152,10 @@ pub async fn card_modal_handler(
         card_id: &claim,
         mode: state.mode,
         drivers: drivers.as_ref(),
+        default_referee_driver: default_referee_driver.as_deref(),
         active_jobs: &active_jobs,
         auto_fidelity_label: auto_fid.as_deref(),
+        manuscript_slots,
     });
     Ok(Html(html).into_response())
 }
