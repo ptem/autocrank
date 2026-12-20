@@ -13,8 +13,8 @@ use crate::runners::{
     compile_pdf, resolve_lab_script_path, run_lab_script,
 };
 use crate::web::http::{
-    form_error_response, load_ws_api, load_ws_cached, require_thread, save_err_response,
-    save_ok_response, serve_pdf_file, verify_mutation, wants_json,
+    form_error_response, json_error, load_ws_api, load_ws_cached, require_thread,
+    save_err_response, save_ok_response, serve_pdf_file, verify_mutation, wants_json,
 };
 use crate::web::state::{
     AppState, append_job_line, next_job_id, register_cancellable_job, register_job,
@@ -882,14 +882,10 @@ pub async fn spawn_trail_handler(
     Json(req): Json<SpawnTrailReq>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        return json_error(code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid thread slug" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
     let _lock = state.notes_lock.lock().await;
     match spawn_trail_from_note(
@@ -917,7 +913,7 @@ pub async fn spawn_trail_handler(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+            json_error(status, e.to_string())
         }
     }
 }
@@ -944,67 +940,48 @@ pub async fn set_trail_status_handler(
     Json(req): Json<SetTrailStatusReq>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        return json_error(code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid thread slug" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
     let parsed_status = match req.status.as_deref() {
         Some(raw) => match TrailStatus::parse(raw) {
             Some(st) => Some(st),
             None => {
-                return (
+                return json_error(
                     StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": "invalid trail status (expected active|succeeded|pruned)" })),
-                )
-                    .into_response();
+                    "invalid trail status (expected active|succeeded|pruned)",
+                );
             }
         },
         None => None,
     };
     if parsed_status.is_none() && req.title.is_none() && req.hunch.is_none() {
-        return (
+        return json_error(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "at least one of status, title, or hunch is required" })),
-        )
-            .into_response();
+            "at least one of status, title, or hunch is required",
+        );
     }
     let Ok(fname) = sanitize_flat_note_name(&req.file) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid note filename" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid note filename");
     };
     if !Path::new(&fname)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("md"))
     {
-        return (
+        return json_error(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "trail metadata is only supported on Markdown (.md) notes" })),
-        )
-            .into_response();
+            "trail metadata is only supported on Markdown (.md) notes",
+        );
     }
     let _lock = state.notes_lock.lock().await;
     let notes_dir = state.root.join("threads").join(&thread).join("notes");
     let Ok(path) = safe_join(&notes_dir, &fname) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid note path" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid note path");
     };
     let Ok(bytes) = fs::read(&path) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "note not found" })),
-        )
-            .into_response();
+        return json_error(StatusCode::NOT_FOUND, "note not found");
     };
     if req.raw_trail_buffer.is_some()
         && req
@@ -1014,20 +991,18 @@ pub async fn set_trail_status_handler(
             .filter(|s| !s.is_empty())
             .is_none()
     {
-        return (
+        return json_error(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "expected_sha256 is required when flushing unsaved edits" })),
-        )
-            .into_response();
+            "expected_sha256 is required when flushing unsaved edits",
+        );
     }
     if let Some(want) = req.expected_sha256.as_deref().filter(|s| !s.is_empty())
         && crate::merkle::sha256_bytes(&bytes) != want
     {
-        return (
+        return json_error(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "note changed on disk; save or reload first" })),
-        )
-            .into_response();
+            "note changed on disk; save or reload first",
+        );
     }
     let raw_owned = match req.raw_trail_buffer {
         Some(buf) => buf.replace("\r\n", "\n"),
@@ -1043,20 +1018,10 @@ pub async fn set_trail_status_handler(
         },
     ) {
         Ok(u) => u,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     if let Err(e) = atomic_write_bytes(&path, updated.as_bytes()) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let meta = parse_trail_meta(&fname, &updated);
     let new_sha = crate::merkle::sha256_bytes(updated.as_bytes());
@@ -1085,14 +1050,10 @@ pub async fn revert_figure_handler(
     Json(req): Json<RevertFigureReq>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        return json_error(code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid thread slug" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
     let _lock = state.notes_lock.lock().await;
     match revert_figure_to_revision(&state.root, &thread, &req.rel, req.target_sha.as_deref()) {
@@ -1123,11 +1084,7 @@ pub async fn revert_figure_handler(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1158,14 +1115,10 @@ pub async fn crystallize_single_handler(
     Json(req): Json<CrystallizeSingleReq>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        return json_error(code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid thread slug" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
     let _lock = state.notes_lock.lock().await;
     if let Err(resp) = verify_dirty_trail_sha(
@@ -1232,13 +1185,7 @@ pub async fn crystallize_single_handler(
     };
     let plan = match stage_plan_from_draft(&ws, draft) {
         Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     match apply_plan(
         &ws,
@@ -1254,11 +1201,7 @@ pub async fn crystallize_single_handler(
             "routed_tokens": routed.routed_tokens,
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1280,21 +1223,16 @@ pub async fn crystallize_apply_handler(
     Json(req): Json<CrystallizeApplyReq>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        return json_error(code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid thread slug" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
     if req.plan.thread != thread {
-        return (
+        return json_error(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "plan thread does not match route thread" })),
-        )
-            .into_response();
+            "plan thread does not match route thread",
+        );
     }
     let _lock = state.notes_lock.lock().await;
     if let Err(resp) = verify_dirty_trail_sha(
@@ -1316,25 +1254,21 @@ pub async fn crystallize_apply_handler(
     };
     let prev = match preview_plan(&ws, &req.plan, opts.clone()) {
         Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     if !prev.stale_preconditions.is_empty() {
         return (
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "stale preconditions", "preview": prev })),
+            Json(
+                serde_json::json!({ "ok": false, "error": "stale preconditions", "preview": prev }),
+            ),
         )
             .into_response();
     }
     if prev.has_blockers() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "plan has blockers", "preview": prev })),
+            Json(serde_json::json!({ "ok": false, "error": "plan has blockers", "preview": prev })),
         )
             .into_response();
     }
@@ -1343,11 +1277,7 @@ pub async fn crystallize_apply_handler(
             let _ = dismiss_staged_plan(&state.root, &thread, &req.plan.trail_file);
             Json(serde_json::json!({ "ok": true, "receipt": receipt })).into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1363,25 +1293,17 @@ pub async fn crystallize_dismiss_handler(
     Json(req): Json<CrystallizeDismissReq>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        return json_error(code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid thread slug" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
     let _lock = state.notes_lock.lock().await;
     match dismiss_staged_plan(&state.root, &thread, &req.trail_file) {
         Ok(removed) => {
             Json(serde_json::json!({ "ok": true, "dismissed": removed })).into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1398,44 +1320,21 @@ fn verify_dirty_trail_sha(
         return Ok(());
     }
     let Some(want) = expected_sha.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err((
+        return Err(json_error(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "expected_trail_sha256 is required when flushing unsaved trail edits"
-            })),
-        )
-            .into_response());
+            "expected_trail_sha256 is required when flushing unsaved trail edits",
+        ));
     };
-    let safe = sanitize_flat_note_name(trail_file).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response()
-    })?;
-    let path =
-        safe_join(&ws_root.join("threads").join(thread).join("notes"), &safe).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response()
-        })?;
-    let existing = fs::read(&path).map_err(|e| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response()
-    })?;
+    let safe = sanitize_flat_note_name(trail_file)
+        .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let path = safe_join(&ws_root.join("threads").join(thread).join("notes"), &safe)
+        .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let existing = fs::read(&path).map_err(|e| json_error(StatusCode::NOT_FOUND, e.to_string()))?;
     if crate::merkle::sha256_bytes(&existing) != want {
-        return Err((
+        return Err(json_error(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "trail changed on disk while you had unsaved edits; resolve conflict before promoting"
-            })),
-        )
-            .into_response());
+            "trail changed on disk while you had unsaved edits; resolve conflict before promoting",
+        ));
     }
     Ok(())
 }
@@ -1452,41 +1351,25 @@ pub async fn run_lab_script_handler(
     Json(req): Json<RunLabScriptReq>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        return json_error(code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid thread slug" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
     let ws = match crate::web::http::load_ws_json(&state) {
         Ok(w) => w,
         Err(resp) => return resp,
     };
     let Some(td) = ws.threads.get(&thread) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("unknown thread `{thread}`") })),
-        )
-            .into_response();
+        return json_error(StatusCode::NOT_FOUND, format!("unknown thread `{thread}`"));
     };
     let resolved = match resolve_lab_script_path(&ws, td, &req.rel) {
         Ok(r) => r,
         Err(LabScriptResolveError::NotFound(msg)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
+            return json_error(StatusCode::NOT_FOUND, msg);
         }
         Err(LabScriptResolveError::Invalid(msg)) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
+            return json_error(StatusCode::BAD_REQUEST, msg);
         }
     };
 
@@ -1498,6 +1381,7 @@ pub async fn run_lab_script_handler(
             return (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
+                    "ok": false,
                     "error": format!("notes/scripts/{} is already running", resolved.norm_rel),
                     "job_id": existing_id,
                 })),
@@ -1507,13 +1391,10 @@ pub async fn run_lab_script_handler(
     };
     let Ok(permit) = Arc::clone(&state.lab_script_sem).try_acquire_owned() else {
         drop(active_guard);
-        return (
+        return json_error(
             StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": "At most 2 Lab scripts can run at once; wait or stop an active run."
-            })),
-        )
-            .into_response();
+            "At most 2 Lab scripts can run at once; wait or stop an active run.",
+        );
     };
 
     let sandboxed = bwrap_sandbox_available();

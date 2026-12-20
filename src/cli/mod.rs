@@ -20,7 +20,15 @@ use crate::model::{EffortLevel, VerificationMode};
 use crate::workspace::Workspace;
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
+use std::io::IsTerminal;
 use std::path::PathBuf;
+
+/// Enforce an interactive human-only CLI gate using the live stdin TTY and process environment.
+pub(crate) fn require_human_tty(action: &str) -> Result<()> {
+    crate::library::check_human_only_gate(action, std::io::stdin().is_terminal(), |k| {
+        std::env::var(k).ok()
+    })
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum ModeArg {

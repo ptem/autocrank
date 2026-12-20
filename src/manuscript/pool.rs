@@ -5,7 +5,7 @@ use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, Lifecycle};
 use crate::workspace::Workspace;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UnplacedPoolCard {
@@ -188,49 +188,10 @@ fn compute_missing_cone_sizes(unplaced_refs: &[String], ws: &Workspace) -> Vec<u
         }
     }
 
-    let words = n.div_ceil(64);
-    let mut reach = vec![0u64; n * words];
+    let topo = crate::dag::kahn_topo_order(n, &dependents, &indeg);
+    let (mut reach, words) = crate::dag::compute_bitset_closure(n, &deps, &topo, false, |_| true);
     for u in 0..n {
         reach[u * words + (u / 64)] |= 1u64 << (u % 64);
-    }
-
-    let mut q: VecDeque<usize> = (0..n).filter(|&u| indeg[u] == 0).collect();
-    let mut processed = 0usize;
-    while let Some(v) = q.pop_front() {
-        processed += 1;
-        let v_off = v * words;
-        for &u in &dependents[v] {
-            let u_off = u * words;
-            for w in 0..words {
-                reach[u_off + w] |= reach[v_off + w];
-            }
-            indeg[u] -= 1;
-            if indeg[u] == 0 {
-                q.push_back(u);
-            }
-        }
-    }
-
-    // Fixed-point propagation if any dependency cycles exist among unplaced cards.
-    if processed < n {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (u, u_deps) in deps.iter().enumerate() {
-                let u_off = u * words;
-                for &v in u_deps {
-                    let v_off = v * words;
-                    for w in 0..words {
-                        let before = reach[u_off + w];
-                        let after = before | reach[v_off + w];
-                        if after != before {
-                            reach[u_off + w] = after;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
     }
 
     (0..n)

@@ -170,7 +170,7 @@ fn hydrates_local_pdfs_by_sha256_and_enforces_hash_on_attach() {
 #[test]
 fn human_excerpt_verify_gate_blocks_non_tty_and_agent_envs() {
     // Non-TTY fails even with clean environment
-    let err_tty = check_human_excerpt_verify_gate(false, |_| None).unwrap_err();
+    let err_tty = check_human_only_gate("source verify-excerpt", false, |_| None).unwrap_err();
     assert!(err_tty.to_string().contains("interactive terminal"));
 
     // Agent env vars fail even if stdin is a TTY
@@ -180,14 +180,10 @@ fn human_excerpt_verify_gate_blocks_non_tty_and_agent_envs() {
         "GEMINI_CLI",
         "ANTIGRAVITY_AGENT",
     ] {
-        let err_agent =
-            check_human_excerpt_verify_gate(
-                true,
-                |k| {
-                    if k == var { Some("1".into()) } else { None }
-                },
-            )
-            .unwrap_err();
+        let err_agent = check_human_only_gate("source verify-excerpt", true, |k| {
+            if k == var { Some("1".into()) } else { None }
+        })
+        .unwrap_err();
         assert!(
             err_agent.to_string().contains(var),
             "expected {var} in error: {err_agent}"
@@ -196,7 +192,7 @@ fn human_excerpt_verify_gate_blocks_non_tty_and_agent_envs() {
 
     // Explicit "0"/"false" on an agent env does not false-trigger when on a real TTY
     assert!(
-        check_human_excerpt_verify_gate(true, |k| {
+        check_human_only_gate("source verify-excerpt", true, |k| {
             if k == "CLAUDECODE" {
                 Some("0".into())
             } else {
@@ -205,7 +201,7 @@ fn human_excerpt_verify_gate_blocks_non_tty_and_agent_envs() {
         })
         .is_ok()
     );
-    assert!(check_human_excerpt_verify_gate(true, |_| None).is_ok());
+    assert!(check_human_only_gate("source verify-excerpt", true, |_| None).is_ok());
 }
 
 #[test]

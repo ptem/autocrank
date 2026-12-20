@@ -1,5 +1,5 @@
 use crate::cli::{ModeArg, resolve_root};
-use crate::library::{backfill_excerpt_receipts, check_human_only_gate};
+use crate::library::backfill_excerpt_receipts;
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace, restamp_legacy_receipts};
 use crate::model::{CardKind, CardPriority, Lifecycle, RouteEntry, RouteStatus, VerificationMode};
 use crate::refactor::{
@@ -15,7 +15,6 @@ use crate::workspace::{
 use crate::workspace_ops::{FromExcerptOptions, create_card_from_excerpt};
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use std::io::IsTerminal;
 use std::path::PathBuf;
 
 #[derive(Subcommand)]
@@ -411,11 +410,7 @@ pub(crate) fn run_migrate_hashes_command(cli_root: Option<PathBuf>) -> Result<()
     let ws = Workspace::load(&root)?;
     let unreceipted = ws.library.unreceipted_verified_count();
     if unreceipted > 0 {
-        check_human_only_gate(
-            "migrate-hashes (excerpt receipt backfill)",
-            std::io::stdin().is_terminal(),
-            |k| std::env::var(k).ok(),
-        )?;
+        crate::cli::require_human_tty("migrate-hashes (excerpt receipt backfill)")?;
     }
     let eval = evaluate_workspace(&ws);
     let n = restamp_legacy_receipts(&ws, &eval, &eval)?;
@@ -437,11 +432,7 @@ pub(crate) fn run_lock_statement_command(
     unlock: bool,
 ) -> Result<()> {
     if unlock {
-        check_human_only_gate(
-            "lock-statement --unlock",
-            std::io::stdin().is_terminal(),
-            |k| std::env::var(k).ok(),
-        )?;
+        crate::cli::require_human_tty("lock-statement --unlock")?;
     }
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
@@ -454,11 +445,7 @@ pub(crate) fn run_lock_statement_command(
             .load_evidence_strict(&thread, &card)?
             .and_then(|ev| ev.locked_statement_hash);
         if existing.as_deref().is_some_and(|old| old != cur_sh) {
-            check_human_only_gate(
-                "lock-statement (re-lock modified statement)",
-                std::io::stdin().is_terminal(),
-                |k| std::env::var(k).ok(),
-            )?;
+            crate::cli::require_human_tty("lock-statement (re-lock modified statement)")?;
         }
     }
     match lock_card_statement(&ws, &thread, &card, unlock)? {
@@ -713,11 +700,7 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
             let cur_raw = std::fs::read_to_string(&card_path)?;
             let cur_doc = parse_claim_file(&cur_raw)?;
             if cur_doc.frontmatter.kind == CardKind::Claim && new_kind != CardKind::Claim {
-                check_human_only_gate(
-                    "card set-kind <claim -> non-claim>",
-                    std::io::stdin().is_terminal(),
-                    |k| std::env::var(k).ok(),
-                )?;
+                crate::cli::require_human_tty("card set-kind <claim -> non-claim>")?;
             }
             let out = set_card_kind(&root, &thread, &claim, new_kind, force)?;
             if out.changed {

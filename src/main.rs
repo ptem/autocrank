@@ -1337,6 +1337,22 @@ mod doctor_tests {
             );
         }
 
+        // Cross-check parity: every canonical human-only gate must be blocked by BOTH the
+        // cook-worker CLI policy AND the PreToolUse bash hook.
+        for (label, argv) in crate::harness::HUMAN_ONLY_GATES {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed parsing human-only gate `{label}`: {e}"));
+            assert!(
+                enforce_cook_worker_command_policy(&cli.command).is_err(),
+                "human-only gate `{label}` must be blocked by enforce_cook_worker_command_policy"
+            );
+            let cmdline = argv.join(" ");
+            assert!(
+                crate::harness::bash_command_block_reason(&cmdline).is_some(),
+                "human-only gate `{label}` (`{cmdline}`) must be blocked by harness bash hook"
+            );
+        }
+
         let allowed_cases: &[&[&str]] = &[
             &["autocrank", "sync", "--status"],
             &["autocrank", "cook", "diff", "cook/main/20261211"],

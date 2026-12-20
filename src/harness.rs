@@ -891,7 +891,51 @@ fn has_shell_file_mutator(low: &str) -> bool {
         || low.contains("restore ")
 }
 
-fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
+/// Canonical registry of human-only CLI gates enforced across interactive TTY checks,
+/// `AUTOCRANK_COOK_WORKER` command policy, and PreToolUse bash hooks.
+#[cfg(test)]
+pub(crate) const HUMAN_ONLY_GATES: &[(&str, &[&str])] = &[
+    ("verify", &["autocrank", "verify", "main", "c1"]),
+    (
+        "lock-statement --unlock",
+        &["autocrank", "lock-statement", "main", "c1", "--unlock"],
+    ),
+    ("migrate-hashes", &["autocrank", "migrate-hashes"]),
+    ("thread reopen", &["autocrank", "thread", "reopen", "main"]),
+    (
+        "card set-kind downgrade",
+        &["autocrank", "card", "set-kind", "main", "c1", "example"],
+    ),
+    (
+        "source verify-excerpt",
+        &["autocrank", "source", "verify-excerpt", "s1", "ex1"],
+    ),
+    (
+        "source suspect --clear",
+        &["autocrank", "source", "suspect", "s1", "ex1", "--clear"],
+    ),
+    (
+        "source erratum --clear",
+        &["autocrank", "source", "erratum", "s1", "ex1", "--clear"],
+    ),
+    (
+        "source edit --clear-flags",
+        &["autocrank", "source", "edit", "s1", "--clear-flags"],
+    ),
+    (
+        "source attach --force",
+        &[
+            "autocrank",
+            "source",
+            "attach",
+            "s1",
+            "paper.pdf",
+            "--force",
+        ],
+    ),
+];
+
+pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
     let mut non_exempt = Vec::new();
     for seg in split_shell_segments(cmd) {
         if is_safe_git_segment(seg) {

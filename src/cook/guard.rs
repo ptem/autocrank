@@ -927,10 +927,18 @@ pub(super) async fn verify_no_role_or_provenance_tampering(
                 bail!("agent corrupted `{rel}` ({e}); reverted and halted");
             }
         };
-        let old_sf: SourcesFile = old_raw_opt
-            .as_deref()
-            .and_then(|s| toml::from_str(s).ok())
-            .unwrap_or_default();
+        let old_sf: SourcesFile = match old_raw_opt.as_deref() {
+            None => SourcesFile::default(),
+            Some(s) => match toml::from_str(s) {
+                Ok(v) => v,
+                Err(e) => {
+                    revert_rel_path(worktree, before_sha, &rel).await;
+                    bail!(
+                        "baseline `{rel}` at `{before_sha}` failed to parse as TOML ({e}); reverted and halted"
+                    );
+                }
+            },
+        };
         for (sid, old_src) in &old_sf.sources {
             match now_sf.sources.get(sid) {
                 None => {

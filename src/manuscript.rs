@@ -61,7 +61,7 @@ pub use precheck::{
 };
 #[cfg(test)]
 pub use precheck::{run_manuscript_prechecks, run_manuscript_prechecks_with_inspection};
-pub use proof_ops::{ProofPlacement, set_proof_placement_op, sync_companion_proof_env};
+pub use proof_ops::{ProofPlacement, set_proof_placement_op};
 pub use render::{DiffHunk, DiffLineKind, compute_slot_diff_hunks, strip_autocrank_fence_comments};
 pub use render_md::make_proof_sketch;
 pub use seed::{
@@ -80,10 +80,11 @@ pub use slot_audit_run::{
     record_slot_proof_audit, run_slot_fidelity_with_driver, run_slot_proof_audit_with_driver,
 };
 pub use slots::{
-    SlotEditRequest, extract_slot_inner_parts, rewrite_slot_outer_wrapper_in_file,
-    slot_local_matches_upstream_fresh, splice_backing_proofs_into_slot, update_prose_block_in_file,
-    update_slot_block_in_file,
+    ApplySlotEditInput, DisplayTitleEdit, SlotEditError, apply_manuscript_slot_edit,
+    extract_slot_inner_parts, splice_backing_proofs_into_slot, update_prose_block_in_file,
 };
+#[cfg(test)]
+pub use slots::{SlotEditRequest, update_slot_block_in_file};
 #[cfg(test)]
 pub use sync::create_manuscript;
 pub use sync::{

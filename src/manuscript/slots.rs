@@ -1,18 +1,22 @@
 use super::model::{
-    CardRenderMode, ManuscriptEngine, PaperItem, load_paper_manifest, manuscript_dir,
+    CardEnvKind, CardRenderMode, ManuscriptEngine, PaperItem, PaperManifest, load_paper_manifest,
+    manuscript_dir, read_optional_file, save_paper_manifest,
 };
+use super::proof_ops::sync_companion_proof_env;
 use super::render::{
     CardBlockAssembly, CardRenderOpts, assemble_card_block_body, find_matching_tex_bracket,
     render_card_block_with_opts, sanitize_fence_lines, short_sha12,
 };
 use super::render_md::RenderLinkContext;
 use super::sync::{
-    CardSyncAction, parse_kv_tokens, render_manuscript_source, sync_manuscript_files,
+    CardSyncAction, CardSyncState, inspect_manuscript, parse_kv_tokens, render_manuscript_source,
+    sync_manuscript_files,
 };
 use crate::merkle::{WorkspaceEvaluation, sha256_bytes};
 use crate::workspace::{Workspace, atomic_write_bytes};
 use anyhow::{Result, anyhow, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -799,6 +803,392 @@ pub fn update_prose_block_in_file(
     Ok(sha256_bytes(updated.as_bytes()))
 }
 
+#[derive(Debug)]
+pub enum SlotEditError {
+    BadInput(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(anyhow::Error),
+}
+
+impl fmt::Display for SlotEditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadInput(m) | Self::NotFound(m) | Self::Conflict(m) => f.write_str(m),
+            Self::Internal(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl SlotEditError {
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::BadInput(m) | Self::NotFound(m) | Self::Conflict(m) => anyhow!(m),
+            Self::Internal(e) => e,
+        }
+    }
+
+    fn from_slot_op(err: anyhow::Error) -> Self {
+        let msg = err.to_string();
+        if msg.starts_with("CONFLICT:") {
+            Self::Conflict(msg)
+        } else {
+            Self::BadInput(msg)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum DisplayTitleEdit {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ApplySlotEditInput<'a> {
+    pub slot_id: &'a str,
+    pub env: Option<&'a str>,
+    pub display_title: DisplayTitleEdit,
+    pub clear_backing: bool,
+    pub replace_backing: Option<&'a [String]>,
+    pub add_backing: &'a [String],
+    pub remove_backing: &'a [String],
+    pub statement: Option<&'a str>,
+    pub proof: Option<&'a str>,
+    pub raw_body: Option<&'a str>,
+    pub expected_manifest_sha256: Option<&'a str>,
+    pub expected_source_sha256: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplySlotEditOutcome {
+    pub slot_id: String,
+    pub source_sha256: String,
+    pub engine: ManuscriptEngine,
+    pub label_renamed: Option<(String, String)>,
+}
+
+struct SlotMetaMutation {
+    slot_id: String,
+    card_ref: String,
+    mode: CardRenderMode,
+    changed_env: Option<CardEnvKind>,
+    manifest_changed: bool,
+    wrapper_changed: bool,
+}
+
+fn normalize_backing_ref(raw: &str) -> Result<String, SlotEditError> {
+    let trimmed = raw.trim();
+    let Some((th, card)) = trimmed.split_once('/') else {
+        return Err(SlotEditError::BadInput(format!(
+            "Invalid backing card ref `{trimmed}` (expected `<thread>/<card>`)"
+        )));
+    };
+    let th = th.trim();
+    let card = card.trim();
+    if th.is_empty() || card.is_empty() {
+        return Err(SlotEditError::BadInput(format!(
+            "Invalid backing card ref `{trimmed}` (expected `<thread>/<card>`)"
+        )));
+    }
+    Ok(format!("{th}/{card}"))
+}
+
+fn apply_backing_edits(
+    backing: &mut Vec<String>,
+    clear: bool,
+    replace: Option<&[String]>,
+    add: &[String],
+    remove: &[String],
+) -> Result<bool, SlotEditError> {
+    let mut changed = false;
+    if clear {
+        if !backing.is_empty() {
+            backing.clear();
+            changed = true;
+        }
+    } else if let Some(raw_list) = replace {
+        let mut clean = Vec::new();
+        for b in raw_list {
+            if b.trim().is_empty() {
+                continue;
+            }
+            let norm = normalize_backing_ref(b)?;
+            if !clean.iter().any(|x| x == &norm) {
+                clean.push(norm);
+            }
+        }
+        if *backing != clean {
+            *backing = clean;
+            changed = true;
+        }
+    }
+    for b in add {
+        if b.trim().is_empty() {
+            continue;
+        }
+        let norm = normalize_backing_ref(b)?;
+        if !backing.iter().any(|x| x == &norm) {
+            backing.push(norm);
+            changed = true;
+        }
+    }
+    for b in remove {
+        let trimmed = b.trim();
+        let norm = normalize_backing_ref(trimmed).unwrap_or_else(|_| trimmed.to_string());
+        let before = backing.len();
+        backing.retain(|x| x != trimmed && x != &norm);
+        if backing.len() != before {
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn apply_manifest_slot_meta(
+    manifest: &mut PaperManifest,
+    slug: &str,
+    input: &ApplySlotEditInput<'_>,
+) -> Result<SlotMetaMutation, SlotEditError> {
+    let next_env = match input.env {
+        Some(e_raw) => Some(
+            CardEnvKind::parse(e_raw)
+                .ok_or_else(|| SlotEditError::BadInput(format!("Invalid env `{e_raw}`")))?,
+        ),
+        None => None,
+    };
+
+    for sec in &mut manifest.sections {
+        for it in sec
+            .items
+            .iter_mut()
+            .chain(sec.subsections.iter_mut().flat_map(|s| s.items.iter_mut()))
+        {
+            let PaperItem::Card {
+                card,
+                mode,
+                env,
+                slot,
+                display_title,
+                backing,
+            } = it
+            else {
+                continue;
+            };
+            if PaperItem::card_slot_id(card, *mode, slot.as_deref()) != input.slot_id {
+                continue;
+            }
+            let mut manifest_changed = false;
+            let mut wrapper_changed = false;
+            let mut changed_env = None;
+
+            if let Some(ne) = next_env
+                && *env != ne
+            {
+                *env = ne;
+                changed_env = Some(ne);
+                manifest_changed = true;
+                wrapper_changed = true;
+            }
+            match &input.display_title {
+                DisplayTitleEdit::Unchanged => {}
+                DisplayTitleEdit::Clear => {
+                    if display_title.is_some() {
+                        *display_title = None;
+                        manifest_changed = true;
+                        wrapper_changed = true;
+                    }
+                }
+                DisplayTitleEdit::Set(dt) => {
+                    let next_dt = Some(dt.trim().to_string());
+                    if *display_title != next_dt {
+                        *display_title = next_dt;
+                        manifest_changed = true;
+                        wrapper_changed = true;
+                    }
+                }
+            }
+            if apply_backing_edits(
+                backing,
+                input.clear_backing,
+                input.replace_backing,
+                input.add_backing,
+                input.remove_backing,
+            )? {
+                manifest_changed = true;
+            }
+            return Ok(SlotMetaMutation {
+                slot_id: PaperItem::card_slot_id(card, *mode, slot.as_deref()),
+                card_ref: card.clone(),
+                mode: *mode,
+                changed_env,
+                manifest_changed,
+                wrapper_changed,
+            });
+        }
+    }
+    Err(SlotEditError::NotFound(format!(
+        "unknown card slot `{}` in manuscript `{slug}`",
+        input.slot_id
+    )))
+}
+
+/// Apply slot metadata (`env`, `display_title`, `backing`) and/or local wording edits
+/// (`statement`, `proof`, `raw_body`) through one shared CLI/Web path, enforcing `<thread>/<card>`
+/// backing validation, optimistic sha256 concurrency checks, sibling `\ref{...}` re-sync on `env`
+/// changes, companion proof environment alignment, and accurate `local=` baseline advancement.
+pub fn apply_manuscript_slot_edit(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    slug: &str,
+    input: &ApplySlotEditInput<'_>,
+) -> Result<ApplySlotEditOutcome, SlotEditError> {
+    let dir = manuscript_dir(&ws.root, slug).map_err(|e| SlotEditError::BadInput(e.to_string()))?;
+    let manifest_raw = fs::read_to_string(dir.join("paper.toml"))
+        .map_err(|e| SlotEditError::NotFound(e.to_string()))?;
+    if let Some(exp) = input.expected_manifest_sha256.map(str::trim)
+        && !exp.is_empty()
+        && sha256_bytes(manifest_raw.as_bytes()) != exp
+    {
+        return Err(SlotEditError::Conflict(
+            "Manuscript structure changed on disk; reload before editing.".to_string(),
+        ));
+    }
+    let mut manifest: PaperManifest =
+        toml::from_str(&manifest_raw).map_err(|e| SlotEditError::BadInput(e.to_string()))?;
+    manifest.normalize_headings();
+
+    let src_path = dir.join(manifest.engine.source_filename());
+    let existing_src = read_optional_file(&src_path).map_err(SlotEditError::Internal)?;
+    if let Some(exp) = input.expected_source_sha256.map(str::trim)
+        && !exp.is_empty()
+        && sha256_bytes(existing_src.as_bytes()) != exp
+    {
+        return Err(SlotEditError::Conflict(
+            "CONFLICT: manuscript changed on disk since you opened it; reload before saving"
+                .to_string(),
+        ));
+    }
+
+    let pre_insp = inspect_manuscript(ws, ws_eval, slug).map_err(SlotEditError::Internal)?;
+    let prev_state = pre_insp.slots.get(input.slot_id).map(|s| s.state);
+    let was_fenced = pre_insp.parsed.card_blocks.contains_key(input.slot_id);
+    let old_label_key = pre_insp
+        .slots
+        .get(input.slot_id)
+        .map(|s| s.label_key.clone())
+        .unwrap_or_default();
+    let prev_synced_slots: BTreeSet<String> = pre_insp
+        .slots
+        .iter()
+        .filter(|(k, s)| k.as_str() != input.slot_id && s.state == CardSyncState::Synced)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let old_manifest = manifest.clone();
+    let mutation = apply_manifest_slot_meta(&mut manifest, slug, input)?;
+    let has_body_edit =
+        input.statement.is_some() || input.proof.is_some() || input.raw_body.is_some();
+    let advance_local_baseline = mutation.wrapper_changed
+        && slot_local_matches_upstream_fresh(ws, &old_manifest, &mutation.slot_id, &existing_src);
+
+    if mutation.manifest_changed {
+        manifest.ensure_unique_slots();
+        save_paper_manifest(&ws.root, slug, &manifest).map_err(SlotEditError::Internal)?;
+
+        let mut accept_set = BTreeSet::new();
+        if mutation.wrapper_changed && !has_body_edit && prev_state == Some(CardSyncState::Synced) {
+            accept_set.insert(mutation.slot_id.clone());
+        }
+        if mutation.changed_env.is_some() {
+            accept_set.extend(prev_synced_slots);
+        }
+        if !accept_set.is_empty() || !was_fenced {
+            let sync_action = if accept_set.is_empty() {
+                CardSyncAction::PreserveExisting
+            } else {
+                CardSyncAction::AcceptSlots(accept_set)
+            };
+            sync_manuscript_files(ws, ws_eval, slug, &sync_action, &BTreeMap::new())
+                .map_err(SlotEditError::Internal)?;
+        }
+        if mutation.wrapper_changed
+            && was_fenced
+            && !has_body_edit
+            && matches!(
+                prev_state,
+                Some(
+                    CardSyncState::LocalOverride
+                        | CardSyncState::CleanUpdate
+                        | CardSyncState::LocalConflict
+                )
+            )
+        {
+            rewrite_slot_outer_wrapper_in_file(
+                ws,
+                ws_eval,
+                slug,
+                &mutation.slot_id,
+                advance_local_baseline,
+            )
+            .map_err(SlotEditError::from_slot_op)?;
+        }
+    }
+
+    if has_body_edit {
+        update_slot_block_in_file(
+            ws,
+            ws_eval,
+            slug,
+            SlotEditRequest {
+                slot_id: &mutation.slot_id,
+                statement: input.statement,
+                proof: input.proof,
+                raw_body: input.raw_body,
+                expected_source_sha256: None,
+                advance_local_baseline,
+            },
+        )
+        .map_err(SlotEditError::from_slot_op)?;
+    }
+
+    if let Some(ne) = mutation.changed_env
+        && mutation.mode != CardRenderMode::Proof
+        && !mutation.card_ref.is_empty()
+    {
+        sync_companion_proof_env(ws, ws_eval, slug, &mutation.card_ref, ne)
+            .map_err(SlotEditError::Internal)?;
+    }
+
+    let final_src = if mutation.manifest_changed || has_body_edit {
+        read_optional_file(&src_path).map_err(SlotEditError::Internal)?
+    } else {
+        existing_src
+    };
+    let label_renamed = if mutation.changed_env.is_some()
+        && !old_label_key.is_empty()
+        && let Ok(post_insp) = inspect_manuscript(ws, ws_eval, slug)
+        && let Some(new_lbl) = post_insp
+            .slots
+            .get(&mutation.slot_id)
+            .map(|s| s.label_key.as_str())
+        && new_lbl != old_label_key
+    {
+        Some((old_label_key, new_lbl.to_string()))
+    } else {
+        None
+    };
+
+    Ok(ApplySlotEditOutcome {
+        slot_id: mutation.slot_id,
+        source_sha256: sha256_bytes(final_src.as_bytes()),
+        engine: manifest.engine,
+        label_renamed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,5 +1221,28 @@ mod tests {
         let body = "\\custombox{Arbitrary hand-written TeX}";
         let parts = extract_slot_inner_parts(body, CardRenderMode::Full, ManuscriptEngine::Tex);
         assert!(parts.raw_wrapper_fallback);
+    }
+
+    #[test]
+    fn backing_edits_enforce_thread_slash_card_and_dedupe() {
+        let mut backing = vec!["t1/helper-a".to_string()];
+        let err = apply_backing_edits(&mut backing, false, None, &["bare-slug".to_string()], &[])
+            .unwrap_err();
+        assert!(matches!(err, SlotEditError::BadInput(_)));
+
+        let changed = apply_backing_edits(
+            &mut backing,
+            false,
+            Some(&[
+                " t1 / helper-a ".to_string(),
+                "t2/helper-b".to_string(),
+                "t1/helper-a".to_string(),
+            ]),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(backing, vec!["t1/helper-a", "t2/helper-b"]);
     }
 }

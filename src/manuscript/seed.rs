@@ -51,10 +51,7 @@ fn kind_sort_rank(kind: CardKind) -> u8 {
 /// Topologically sort canonical `thread/card` keys (dependencies before dependents), breaking ties
 /// cleanly by card kind (`Definition` < `Claim` < `Example`) then canonical key.
 fn topo_sort_card_refs(ws: &Workspace, refs: &[String]) -> Vec<String> {
-    let ref_set: BTreeSet<&str> = refs.iter().map(String::as_str).collect();
-    let mut indeg: BTreeMap<String, usize> = refs.iter().map(|r| (r.clone(), 0)).collect();
-    let mut rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
+    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for card_ref in refs {
         let Some((th, cid)) = card_ref.split_once('/') else {
             continue;
@@ -62,62 +59,18 @@ fn topo_sort_card_refs(ws: &Workspace, refs: &[String]) -> Vec<String> {
         let Some(doc) = ws.card(th, cid) else {
             continue;
         };
-        let mut seen_d = BTreeSet::new();
+        let entry = deps.entry(card_ref.clone()).or_default();
         for raw_dep in &doc.frontmatter.deps {
             let (dt, dc) = parse_card_ref(th, raw_dep);
-            let dep_ref = format!("{dt}/{dc}");
-            if dep_ref != *card_ref
-                && ref_set.contains(dep_ref.as_str())
-                && seen_d.insert(dep_ref.clone())
-            {
-                *indeg.entry(card_ref.clone()).or_insert(0) += 1;
-                rev.entry(dep_ref).or_default().push(card_ref.clone());
-            }
+            entry.insert(format!("{dt}/{dc}"));
         }
     }
-
-    let rank_key = |r: &str| -> (u8, String) {
-        let rank = r
-            .split_once('/')
+    crate::dag::kahn_topo_sort_by_key(refs, &deps, |r| {
+        r.split_once('/')
             .and_then(|(t, c)| ws.card(t, c))
             .map(|d| kind_sort_rank(d.frontmatter.kind))
-            .unwrap_or(2);
-        (rank, r.to_string())
-    };
-
-    let mut ready: BTreeSet<(u8, String)> = indeg
-        .iter()
-        .filter(|&(_, &deg)| deg == 0)
-        .map(|(k, _)| rank_key(k))
-        .collect();
-    let mut order = Vec::with_capacity(refs.len());
-
-    while let Some((_, cur)) = ready.pop_first() {
-        order.push(cur.clone());
-        if let Some(children) = rev.get(&cur) {
-            for ch in children {
-                if let Some(d) = indeg.get_mut(ch) {
-                    *d = d.saturating_sub(1);
-                    if *d == 0 {
-                        ready.insert(rank_key(ch));
-                    }
-                }
-            }
-        }
-    }
-
-    // Deterministically append any cycle remnants if the workspace currently has a cycle.
-    if order.len() < refs.len() {
-        let placed: BTreeSet<&str> = order.iter().map(String::as_str).collect();
-        let mut rest: Vec<String> = refs
-            .iter()
-            .filter(|r| !placed.contains(r.as_str()))
-            .cloned()
-            .collect();
-        rest.sort_by_key(|r| rank_key(r));
-        order.extend(rest);
-    }
-    order
+            .unwrap_or(2)
+    })
 }
 
 /// Create a new manuscript using a creation-time preset (`Notes` or `Paper`) and optional initial

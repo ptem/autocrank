@@ -3,7 +3,6 @@ use crate::digest::render_digest;
 use crate::drivers::{is_cook_worker_env, load_drivers};
 use crate::frontier::{compute_next_frontier_for, compute_signoff_queue_for};
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
-use crate::library::check_human_only_gate;
 use crate::merkle::{CardKey, evaluate_workspace};
 use crate::model::{
     CardKind, CardPriority, CheckFailureEntry, CheckKind, EpistemicState, Lifecycle,
@@ -15,7 +14,7 @@ use crate::workspace::Workspace;
 use crate::workspace_ops::render_thread_context;
 use anyhow::{Result, anyhow, bail};
 use clap::ValueEnum;
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -514,9 +513,7 @@ pub(crate) fn run_verify_command(
     note: String,
     waive_gap: bool,
 ) -> Result<()> {
-    check_human_only_gate("verify", std::io::stdin().is_terminal(), |k| {
-        std::env::var(k).ok()
-    })?;
+    crate::cli::require_human_tty("verify")?;
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let out = crate::workspace_ops::record_human_signoff(&ws, &thread, &claim, &note, waive_gap)

@@ -1,4 +1,3 @@
-use super::json_err;
 use crate::drivers::load_drivers;
 use crate::manuscript::{
     ManuscriptVerdict, SlotAuditExecOptions, SlotFidelityRunResult, SlotProofRunResult,
@@ -9,9 +8,8 @@ use crate::manuscript::{
     verify_manuscript_with_options,
 };
 use crate::markdown::render_markdown_with_math;
-use crate::merkle::evaluate_workspace;
 use crate::model::EffortLevel;
-use crate::web::http::{form_error_response, load_ws_api, load_ws_cached_api, verify_mutation};
+use crate::web::http::{form_error_response, json_error, load_ws_cached_api, verify_mutation};
 use crate::web::state::{
     AppState, append_job_line, next_job_id, register_cancellable_job, spawn_job_stream_pump,
     try_claim_active_job,
@@ -55,14 +53,14 @@ pub async fn verify_workspace_manuscript_handler(
     let wants_async = wants_async_job(&headers);
     if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return if wants_async {
-            json_err(code, msg)
+            json_error(code, msg)
         } else {
             (code, msg).into_response()
         };
     }
     if validate_manuscript_slug(&slug).is_err() {
         return if wants_async {
-            json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug")
+            json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug")
         } else {
             (StatusCode::BAD_REQUEST, "Invalid manuscript slug").into_response()
         };
@@ -71,7 +69,7 @@ pub async fn verify_workspace_manuscript_handler(
         Ok(m) => m,
         Err(e) => {
             return if wants_async {
-                json_err(StatusCode::NOT_FOUND, e.to_string())
+                json_error(StatusCode::NOT_FOUND, e.to_string())
             } else {
                 form_error_response(
                     &headers,
@@ -127,9 +125,10 @@ pub async fn verify_workspace_manuscript_handler(
             &jid_bg,
             format!("Starting blind standalone seam audit on `{rel_bg}`..."),
         );
-        match Workspace::load(&state_bg.root) {
-            Ok(ws) => {
-                let eff = crate::settings::load_effective_settings(&ws);
+        match state_bg.cached_workspace() {
+            Ok(cw) => {
+                let ws = &cw.ws;
+                let eff = crate::settings::load_effective_settings(ws);
                 let resolved_driver = if driver_bg.trim().is_empty() {
                     eff.default_referee_driver
                         .clone()
@@ -140,7 +139,7 @@ pub async fn verify_workspace_manuscript_handler(
                 let effort = effort_opt.unwrap_or(eff.default_referee_effort);
                 let (log_tx, pump) = spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
                 let res = verify_manuscript_with_options(
-                    &ws,
+                    ws,
                     WORKSPACE_MANUSCRIPT_NAMESPACE,
                     &rel_bg,
                     VerifyManuscriptOptions {
@@ -260,26 +259,27 @@ fn run_slot_audit_job(
     let wants_async = wants_async_job(&headers);
     if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return if wants_async {
-            json_err(code, msg)
+            json_error(code, msg)
         } else {
             (code, msg).into_response()
         };
     }
     if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
-    let ws_eval = evaluate_workspace(&ws);
-    let insp = match inspect_manuscript(&ws, &ws_eval, &slug) {
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
+    let insp = match inspect_manuscript(ws, &ws_eval, &slug) {
         Ok(i) => i,
-        Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
     let slot_id = match resolve_slot_id(&insp, &form.slot) {
         Ok(s) => s,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
     let job_id = next_job_id(&format!("ms-{}", kind.tag()));
@@ -328,22 +328,23 @@ fn run_slot_audit_job(
             &jid_bg,
             format!("Starting blind {} on `{slot_bg}`...", kind.label()),
         );
-        let ws = match Workspace::load(&state_bg.root) {
-            Ok(w) => w,
+        let cw = match state_bg.cached_workspace() {
+            Ok(c) => c,
             Err(e) => {
                 append_job_line(&state_bg, &jid_bg, format!("[error] workspace load: {e:#}"));
                 return;
             }
         };
-        let ws_eval = evaluate_workspace(&ws);
-        let insp = match inspect_manuscript(&ws, &ws_eval, &slug_bg) {
+        let ws = &cw.ws;
+        let ws_eval = cw.eval();
+        let insp = match inspect_manuscript(ws, &ws_eval, &slug_bg) {
             Ok(i) => i,
             Err(e) => {
                 append_job_line(&state_bg, &jid_bg, format!("[error] inspect: {e:#}"));
                 return;
             }
         };
-        let eff = crate::settings::load_effective_settings(&ws);
+        let eff = crate::settings::load_effective_settings(ws);
         let resolved_driver = if driver_bg.trim().is_empty() {
             eff.default_referee_driver
                 .clone()
@@ -390,7 +391,7 @@ fn run_slot_audit_job(
         }
         let outcome = match kind {
             SlotAuditKind::Fidelity => {
-                run_slot_fidelity_with_driver(&ws, &ws_eval, &insp, &slot_bg, &exec_opts)
+                run_slot_fidelity_with_driver(ws, &ws_eval, &insp, &slot_bg, &exec_opts)
                     .await
                     .map(|r| match r {
                         SlotFidelityRunResult::Cancelled => SlotAuditLogOutcome::Cancelled,
@@ -403,7 +404,7 @@ fn run_slot_audit_job(
                     })
             }
             SlotAuditKind::Proof => {
-                run_slot_proof_audit_with_driver(&ws, &ws_eval, &insp, &slot_bg, &exec_opts)
+                run_slot_proof_audit_with_driver(ws, &ws_eval, &insp, &slot_bg, &exec_opts)
                     .await
                     .map(|r| match r {
                         SlotProofRunResult::Cancelled => SlotAuditLogOutcome::Cancelled,
@@ -577,7 +578,7 @@ pub async fn manuscript_audit_report_handler(
     Query(q): Query<AuditReportQuery>,
 ) -> Response {
     if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let cw = match load_ws_cached_api(&state) {
         Ok(c) => c,
@@ -587,7 +588,7 @@ pub async fn manuscript_audit_report_handler(
     let ws_eval = cw.eval();
     let insp = match inspect_manuscript(ws, &ws_eval, &slug) {
         Ok(i) => i,
-        Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
 
     match q.kind.trim().to_ascii_lowercase().as_str() {
@@ -608,7 +609,7 @@ pub async fn manuscript_audit_report_handler(
             q.slot.as_deref().unwrap_or(""),
             SlotAuditKind::Proof,
         ),
-        other => json_err(
+        other => json_error(
             StatusCode::BAD_REQUEST,
             format!(
                 "unknown audit report kind `{other}` (expected `seam`, `fidelity`, or `proof`)"
@@ -638,7 +639,7 @@ fn build_slot_audit_report_response(
 ) -> Response {
     let slot_id = match resolve_slot_id(insp, raw_slot) {
         Ok(s) => s,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let receipts = load_manuscript_slot_receipts(&ws.root, slug);
     let fps = compute_all_slot_fingerprints(ws, ws_eval, insp);

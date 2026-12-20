@@ -366,7 +366,7 @@ pub fn missing_upstream_cone_order(
     // BFS over direct missing active non-dead-end prerequisites.
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
-    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if !placed.contains(target_ref) {
         visited.insert(target_ref.to_string());
     }
@@ -396,58 +396,18 @@ pub fn missing_upstream_cone_order(
             {
                 continue;
             }
-            edges.entry(cur.clone()).or_default().push(dep_ref.clone());
+            edges
+                .entry(cur.clone())
+                .or_default()
+                .insert(dep_ref.clone());
             if visited.insert(dep_ref.clone()) {
                 queue.push_back(dep_ref);
             }
         }
     }
 
-    // Kahn topological sort over `visited` (prerequisites before dependents, deterministic tie-break).
-    let mut indeg: BTreeMap<String, usize> = BTreeMap::new();
-    let mut rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for node in &visited {
-        indeg.entry(node.clone()).or_insert(0);
-    }
-    for (dependent, deps) in &edges {
-        if !visited.contains(dependent) {
-            continue;
-        }
-        for dep in deps {
-            if visited.contains(dep) {
-                if let Some(d) = indeg.get_mut(dependent) {
-                    *d += 1;
-                }
-                rev.entry(dep.clone()).or_default().push(dependent.clone());
-            }
-        }
-    }
-
-    let mut ready: BTreeSet<String> = indeg
-        .iter()
-        .filter_map(|(k, &d)| (d == 0).then_some(k.clone()))
-        .collect();
-    let mut ordered = Vec::with_capacity(visited.len());
-    while let Some(next) = ready.pop_first() {
-        if let Some(dependents) = rev.get(&next) {
-            for d in dependents {
-                if let Some(deg) = indeg.get_mut(d) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        ready.insert(d.clone());
-                    }
-                }
-            }
-        }
-        ordered.push(next);
-    }
-    // Append any cycle members deterministically.
-    for node in visited {
-        if !ordered.contains(&node) {
-            ordered.push(node);
-        }
-    }
-    ordered
+    let nodes: Vec<String> = visited.into_iter().collect();
+    crate::dag::kahn_topo_sort_by_key(&nodes, &edges, |_| ())
 }
 
 pub fn place_card_with_cone_op(

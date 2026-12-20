@@ -1,6 +1,6 @@
 use crate::library::{
-    SearchOptions, SearchTier, check_human_excerpt_verify_gate, hydrate_local_pdfs_from_paths,
-    hydrate_remote_sources_filtered, load_library, search_library_with_options,
+    SearchOptions, SearchTier, hydrate_local_pdfs_from_paths, hydrate_remote_sources_filtered,
+    load_library, search_library_with_options,
 };
 use crate::model::{ExcerptDoc, ExcerptStatus};
 use crate::workspace_ops::{
@@ -8,7 +8,7 @@ use crate::workspace_ops::{
 };
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Args)]
@@ -68,7 +68,7 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
         return Ok(());
     }
 
-    check_human_excerpt_verify_gate(std::io::stdin().is_terminal(), |k| std::env::var(k).ok())?;
+    crate::cli::require_human_tty("source verify-excerpt")?;
     let source = match args.source {
         Some(s) => s,
         None if args.all => {

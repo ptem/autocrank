@@ -1,12 +1,11 @@
-use super::json_err;
 use crate::drivers::load_drivers;
 use crate::manuscript::{
     HistoryApplyError, ManuscriptEngine, ManuscriptFilesSnapshot, SectionBlockEdit,
     apply_section_block_edits, export_manuscript_bib, load_paper_manifest, manuscript_dir,
     validate_manuscript_slug,
 };
-use crate::merkle::{WorkspaceEvaluation, evaluate_workspace};
-use crate::web::http::{load_ws_api, verify_mutation};
+use crate::merkle::WorkspaceEvaluation;
+use crate::web::http::{json_error, load_ws_cached_api, verify_mutation};
 use crate::web::state::AppState;
 use crate::web::views::manuscript::{
     ManuscriptPartialPayload, ManuscriptViewOpts, build_manuscript_partial,
@@ -93,23 +92,25 @@ async fn apply_history_step(
     is_redo: bool,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
-        Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
     let dir = match manuscript_dir(&ws.root, &slug) {
         Ok(d) => d,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let step_res = {
         let mut store = state
@@ -122,11 +123,10 @@ async fn apply_history_step(
             store.undo(&slug, &dir, manifest.engine)
         }
     };
-    let ws_eval = evaluate_workspace(&ws);
     match step_res {
         Ok(outcome) => {
             let bib_warn = load_paper_manifest(&ws.root, &slug)
-                .and_then(|m| export_manuscript_bib(&ws, &slug, &m).map(|_| ()))
+                .and_then(|m| export_manuscript_bib(ws, &slug, &m).map(|_| ()))
                 .err()
                 .map(|e| format!("Restored files, but failed updating references.bib: {e}"));
             let msg = if is_redo {
@@ -136,7 +136,7 @@ async fn apply_history_step(
             };
             match build_partial_for_state(
                 &state,
-                &ws,
+                ws,
                 &ws_eval,
                 &slug,
                 Some(&msg),
@@ -149,7 +149,7 @@ async fn apply_history_step(
                     "partial": partial
                 }))
                 .into_response(),
-                Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
         }
         Err(HistoryApplyError::NothingToApply(msg)) => {
@@ -167,7 +167,7 @@ async fn apply_history_step(
         Err(HistoryApplyError::ExternalConflict(msg)) => {
             let history = state.manuscript_history_summary(&slug);
             let partial =
-                build_partial_for_state(&state, &ws, &ws_eval, &slug, None, Some(&msg)).ok();
+                build_partial_for_state(&state, ws, &ws_eval, &slug, None, Some(&msg)).ok();
             (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
@@ -179,7 +179,9 @@ async fn apply_history_step(
             )
                 .into_response()
         }
-        Err(HistoryApplyError::Io(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(HistoryApplyError::Io(e)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
     }
 }
 
@@ -215,43 +217,38 @@ pub async fn save_section_tex_handler(
     Json(req): Json<SaveSectionTexRequest>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() || req.sec_id.trim().is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid slug or sec_id");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid slug or sec_id");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let before = capture_before_snapshot(&ws.root, &slug);
-    let ws_eval = evaluate_workspace(&ws);
     let exp = (!req.expected_source_sha256.trim().is_empty())
         .then_some(req.expected_source_sha256.as_str());
-    let new_sha = match apply_section_block_edits(
-        &ws,
-        &ws_eval,
-        &slug,
-        req.sec_id.trim(),
-        &req.blocks,
-        exp,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.starts_with("CONFLICT:") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return json_err(status, msg);
-        }
-    };
+    let new_sha =
+        match apply_section_block_edits(ws, &ws_eval, &slug, req.sec_id.trim(), &req.blocks, exp) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.starts_with("CONFLICT:") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return json_error(status, msg);
+            }
+        };
     record_after_snapshot(&state, &slug, "Edit section TeX", None, before);
     match build_partial_for_state(
         &state,
-        &ws,
+        ws,
         &ws_eval,
         &slug,
         Some("Saved section TeX."),
@@ -263,6 +260,6 @@ pub async fn save_section_tex_handler(
             "partial": partial
         }))
         .into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

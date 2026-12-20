@@ -279,7 +279,7 @@ pub(crate) fn save_err_response(
 pub(crate) fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (
         status,
-        axum::Json(serde_json::json!({ "error": msg.into() })),
+        axum::Json(serde_json::json!({ "ok": false, "error": msg.into() })),
     )
         .into_response()
 }

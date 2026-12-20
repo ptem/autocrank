@@ -1,7 +1,6 @@
 use super::cards::print_move_outcome_summary;
 use super::{ModeArg, resolve_root};
 use crate::frontier::compute_next_frontier;
-use crate::library::check_human_only_gate;
 use crate::merkle::evaluate_workspace;
 use crate::model::ThreadStatus;
 use crate::refactor::{
@@ -13,7 +12,6 @@ use crate::workspace_ops::{ThreadSummary, compute_thread_graph, summarize_thread
 use anyhow::{Result, anyhow, bail};
 use clap::{Subcommand, ValueEnum};
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -401,9 +399,7 @@ pub(crate) fn run_thread_command(cli_root: Option<PathBuf>, action: ThreadAction
             unlock_statements,
             json,
         } => {
-            check_human_only_gate("thread reopen", std::io::stdin().is_terminal(), |k| {
-                std::env::var(k).ok()
-            })?;
+            crate::cli::require_human_tty("thread reopen")?;
             let root = resolve_root(cli_root)?;
             let rep = reopen_thread(&root, &thread, unlock_statements)?;
             if json {

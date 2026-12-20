@@ -684,46 +684,7 @@ pub fn export_manuscript_to_gerby_with_backing(
 }
 
 fn topo_sort_keys(keys: &[String], deps: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
-    let key_set: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
-    let mut indeg: BTreeMap<String, usize> = keys.iter().map(|k| (k.clone(), 0)).collect();
-    let mut rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (node, ds) in deps {
-        if !key_set.contains(node.as_str()) {
-            continue;
-        }
-        for d in ds {
-            if d != node && key_set.contains(d.as_str()) {
-                *indeg.entry(node.clone()).or_insert(0) += 1;
-                rev.entry(d.clone()).or_default().push(node.clone());
-            }
-        }
-    }
-    let mut ready: BTreeSet<String> = indeg
-        .iter()
-        .filter_map(|(k, &deg)| (deg == 0).then_some(k.clone()))
-        .collect();
-    let mut order = Vec::with_capacity(keys.len());
-    while let Some(u) = ready.pop_first() {
-        order.push(u.clone());
-        if let Some(children) = rev.get(&u) {
-            for v in children {
-                if let Some(deg) = indeg.get_mut(v) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        ready.insert(v.clone());
-                    }
-                }
-            }
-        }
-    }
-    // Deterministically append any remaining cycle members.
-    let seen: BTreeSet<String> = order.iter().cloned().collect();
-    for k in keys {
-        if !seen.contains(k) {
-            order.push(k.clone());
-        }
-    }
-    order
+    crate::dag::kahn_topo_sort_by_key(keys, deps, |_| ())
 }
 
 /// Export the entire workspace (all threads in topological cross-thread order, active cards in

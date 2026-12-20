@@ -2,7 +2,7 @@
 //!
 //! Leaf module: zero imports from any other `crate::*` module.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Compute Kahn topological order for a directed graph with `n` vertices and outgoing adjacency
 /// `fwd` (`u -> v`) plus initial in-degrees `indeg`.
@@ -93,4 +93,71 @@ pub fn compute_bitset_closure(
         }
     }
     (bits, words)
+}
+
+/// Deterministic priority-ordered Kahn topological sort over `Ord` keys (`deps[u]` lists the
+/// prerequisites of `u`). Breaks ties by `(priority_key(&u), u)` ascending, and deterministically
+/// appends any remaining cycle members sorted by `(priority_key(&u), u)`.
+pub fn kahn_topo_sort_by_key<K, P, F>(
+    nodes: &[K],
+    deps: &BTreeMap<K, BTreeSet<K>>,
+    mut priority_key: F,
+) -> Vec<K>
+where
+    K: Ord + Clone,
+    P: Ord,
+    F: FnMut(&K) -> P,
+{
+    let node_set: BTreeSet<&K> = nodes.iter().collect();
+    let mut indeg: BTreeMap<K, usize> = BTreeMap::new();
+    for k in nodes {
+        indeg.entry(k.clone()).or_insert(0);
+    }
+    let mut rev: BTreeMap<K, Vec<K>> = BTreeMap::new();
+    for (dependent, ds) in deps {
+        if !node_set.contains(dependent) {
+            continue;
+        }
+        let mut seen_d = BTreeSet::new();
+        for d in ds {
+            if d != dependent && node_set.contains(d) && seen_d.insert(d) {
+                if let Some(deg) = indeg.get_mut(dependent) {
+                    *deg += 1;
+                }
+                rev.entry(d.clone()).or_default().push(dependent.clone());
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<(P, K)> = indeg
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(k, _)| (priority_key(k), k.clone()))
+        .collect();
+    let mut order = Vec::with_capacity(indeg.len());
+    while let Some((_, u)) = ready.pop_first() {
+        order.push(u.clone());
+        if let Some(children) = rev.get(&u) {
+            for v in children {
+                if let Some(deg) = indeg.get_mut(v) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert((priority_key(v), v.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    if order.len() < indeg.len() {
+        let placed: BTreeSet<K> = order.iter().cloned().collect();
+        let mut rest: Vec<(P, K)> = indeg
+            .keys()
+            .filter(|k| !placed.contains(*k))
+            .map(|k| (priority_key(k), k.clone()))
+            .collect();
+        rest.sort();
+        order.extend(rest.into_iter().map(|(_, k)| k));
+    }
+    order
 }

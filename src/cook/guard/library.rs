@@ -20,10 +20,18 @@ pub(super) async fn verify_library_index_integrity(
     )
     .await
     .ok();
-    let old_idx: LibraryIndex = old_idx_raw
-        .as_deref()
-        .and_then(|s| toml::from_str(s).ok())
-        .unwrap_or_default();
+    let old_idx: LibraryIndex = match old_idx_raw.as_deref() {
+        None => LibraryIndex::default(),
+        Some(s) => match toml::from_str(s) {
+            Ok(v) => v,
+            Err(e) => {
+                revert_rel_path(worktree, before_sha, "library/index.toml").await;
+                bail!(
+                    "baseline `library/index.toml` at `{before_sha}` failed to parse as TOML ({e}); reverted and halted"
+                );
+            }
+        },
+    };
     let now_idx_raw = match tokio::fs::read_to_string(worktree.join("library/index.toml")).await {
         Ok(s) => Some(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

@@ -11,7 +11,7 @@
     "duplicate_js_globals": 0,
     "js_unused_exports": 0,
     "js_window_globals": 0,
-    "serde_unwrap_default": 3,
+    "serde_unwrap_default": 0,
     "strict_loader_unwrap_default": 0,
     "swallowed_run_git": 0,
     "too_many_lines_expect": 0
@@ -38,10 +38,8 @@
   "grandfathered_cognitive": {
     "src/audit.rs::collect_claim_audit_summaries": 110,
     "src/bibtex.rs::clean_tex_text": 127,
-    "src/cli/manuscript_ops.rs::run_manuscript_set_slot": 110,
     "src/cli/source/add.rs::run_source_add": 123,
     "src/cli/sync.rs::run_sync_command": 86,
-    "src/cook/branch.rs::detect_unauthorized_evidence_tampering_for_card": 86,
     "src/cook/guard.rs::stage_and_commit_worker_changes": 128,
     "src/drivers/cli.rs::StreamSummarizer::summarize_agy_event": 113,
     "src/drivers/cli.rs::prepare_cli_invocation": 134,
@@ -54,7 +52,6 @@
     "src/manuscript/fences.rs::parse_fenced_manuscript": 87,
     "src/refactor/refactor_rewrite.rs::rewrite_manuscript_card_refs": 90,
     "src/referee/prompt.rs::render_check_modified_section": 103,
-    "src/web/handlers/manuscript/slots.rs::edit_slot_handler": 109,
     "src/web/views/graph/drawer.rs::render_card_preview_drawer": 96,
     "src/web/views/manuscript/gates.rs::render_gates_drawer_inner": 83,
     "src/web/views/manuscript/loom.rs::render_loom_document": 96,

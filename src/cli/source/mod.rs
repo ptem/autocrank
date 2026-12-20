@@ -6,9 +6,9 @@ use crate::cli::resolve_root;
 use crate::frontier::source_citation_blast_radius;
 use crate::library::{
     CreateExcerptOpts, EditSourceOpts, EffectiveExcerptStatus, attach_local_pdf, attach_transcript,
-    attach_transcript_append, check_human_only_gate, clear_source_scan_flags,
-    create_excerpt_with_meta, edit_library_source, extract_tex_env_by_selector, load_library,
-    render_pdf_pages, set_excerpt_erratum, set_excerpt_suspect_with_reason,
+    attach_transcript_append, clear_source_scan_flags, create_excerpt_with_meta,
+    edit_library_source, extract_tex_env_by_selector, load_library, render_pdf_pages,
+    set_excerpt_erratum, set_excerpt_suspect_with_reason,
 };
 use crate::model::{ExcerptStatus, LibrarySource, SourceKind};
 use crate::workspace::Workspace;
@@ -24,7 +24,7 @@ use inspect::{
     SourceEditExcerptArgs, SourceListArgs, SourceShowArgs, run_source_edit_excerpt,
     run_source_list, run_source_merge, run_source_remove, run_source_show,
 };
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
@@ -282,11 +282,7 @@ fn run_source_suspect(
     reason: Option<&str>,
 ) -> Result<()> {
     if clear {
-        check_human_only_gate(
-            "source suspect --clear",
-            std::io::stdin().is_terminal(),
-            |k| std::env::var(k).ok(),
-        )?;
+        crate::cli::require_human_tty("source suspect --clear")?;
     }
     set_excerpt_suspect_with_reason(root, source, excerpt, !clear, reason)?;
     let note_suffix = if reason.is_some_and(|r| !r.trim().is_empty()) {
@@ -312,9 +308,8 @@ fn run_source_erratum(
     superseded_by: Option<&str>,
     clear: bool,
 ) -> Result<()> {
-    let is_tty = std::io::stdin().is_terminal();
     if clear {
-        check_human_only_gate("source erratum --clear", is_tty, |k| std::env::var(k).ok())?;
+        crate::cli::require_human_tty("source erratum --clear")?;
         set_excerpt_erratum(root, source, excerpt, None, None)?;
         println!("Cleared erratum on excerpt `{source}#{excerpt}`");
         return Ok(());
@@ -333,9 +328,7 @@ fn run_source_erratum(
         .and_then(|m| m.get(excerpt))
         .is_some_and(|d| d.frontmatter.suspect);
     if currently_suspect {
-        check_human_only_gate("source erratum (clears suspect)", is_tty, |k| {
-            std::env::var(k).ok()
-        })?;
+        crate::cli::require_human_tty("source erratum (clears suspect)")?;
     }
     set_excerpt_erratum(root, source, excerpt, Some(clean_note), superseded_by)?;
     let sup_suffix = superseded_by
@@ -674,11 +667,7 @@ pub(crate) async fn run_source_command(
             scanned,
         } => {
             if force {
-                check_human_only_gate(
-                    "source attach --force",
-                    std::io::stdin().is_terminal(),
-                    |k| std::env::var(k).ok(),
-                )?;
+                crate::cli::require_human_tty("source attach --force")?;
             }
             let (updated, hash_matched) =
                 attach_local_pdf(&root, &id, &path, symlink, force, scanned).await?;
@@ -725,11 +714,7 @@ pub(crate) async fn run_source_command(
             clear_flags,
         } => {
             if clear_flags {
-                check_human_only_gate(
-                    "source edit --clear-flags",
-                    std::io::stdin().is_terminal(),
-                    |k| std::env::var(k).ok(),
-                )?;
+                crate::cli::require_human_tty("source edit --clear-flags")?;
             }
             run_source_edit(
                 &root,

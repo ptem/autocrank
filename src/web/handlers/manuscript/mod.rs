@@ -22,9 +22,9 @@ use crate::manuscript::{
     save_global_manuscript_format, save_paper_manifest, sync_manuscript_files,
     update_prose_block_in_file, validate_manuscript_slug,
 };
-use crate::merkle::{evaluate_workspace, sha256_bytes};
+use crate::merkle::sha256_bytes;
 use crate::web::http::{
-    form_error_response, load_ws_api, load_ws_cached, load_ws_cached_api, serve_pdf_file,
+    form_error_response, json_error, load_ws_cached, load_ws_cached_api, serve_pdf_file,
     verify_mutation, wants_json,
 };
 use crate::web::state::AppState;
@@ -68,14 +68,6 @@ fn pick_active_thread<'a>(
         return Some(td);
     }
     ws.threads.values().next()
-}
-
-pub(super) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
-    (
-        status,
-        Json(serde_json::json!({ "ok": false, "error": msg.into() })),
-    )
-        .into_response()
 }
 
 pub async fn manuscript_index_handler(
@@ -170,7 +162,10 @@ pub async fn manuscript_partial_handler(
     Query(q): Query<ManuscriptQuery>,
 ) -> Result<Response, Response> {
     if validate_manuscript_slug(&slug).is_err() {
-        return Err(json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug"));
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid manuscript slug",
+        ));
     }
     let cw = load_ws_cached_api(&state)?;
     let ws = &cw.ws;
@@ -197,7 +192,7 @@ pub async fn manuscript_partial_handler(
         state.mode,
         &state.csrf_token,
     )
-    .map_err(|e| json_err(StatusCode::NOT_FOUND, e.to_string()))?;
+    .map_err(|e| json_error(StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "partial": payload })).into_response())
 }
 
@@ -281,11 +276,12 @@ pub async fn new_manuscript_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
-    let ws_eval = evaluate_workspace(&ws);
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let raw_slug = if form.slug.trim().is_empty() {
         slugify(form.title.trim())
     } else {
@@ -327,7 +323,7 @@ pub async fn new_manuscript_handler(
         None
     };
     match create_manuscript_with_options(
-        &ws,
+        ws,
         &ws_eval,
         CreateManuscriptOptions {
             slug: raw_slug.clone(),
@@ -372,21 +368,22 @@ pub async fn save_prose_handler(
     Json(req): Json<SaveProseRequest>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() || req.prose_id.trim().is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid slug or prose_id");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid slug or prose_id");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let before = history::capture_before_snapshot(&ws.root, &slug);
-    let ws_eval = evaluate_workspace(&ws);
     let exp =
         (!req.expected_source_sha256.is_empty()).then_some(req.expected_source_sha256.as_str());
-    match update_prose_block_in_file(&ws, &ws_eval, &slug, &req.prose_id, &req.text, exp) {
+    match update_prose_block_in_file(ws, &ws_eval, &slug, &req.prose_id, &req.text, exp) {
         Ok(new_sha) => {
             let coalesce_key = format!("prose:{}", req.prose_id);
             history::record_after_snapshot(
@@ -401,7 +398,7 @@ pub async fn save_prose_handler(
                 r#"<span class="subtle">Click to write prose...</span>"#.to_string()
             } else {
                 crate::web::views::manuscript::render_manuscript_prose_preview_for_slug(
-                    &ws, &ws_eval, &slug, &req.text,
+                    ws, &ws_eval, &slug, &req.text,
                 )
             };
             Json(serde_json::json!({
@@ -419,7 +416,7 @@ pub async fn save_prose_handler(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            json_err(code, msg)
+            json_error(code, msg)
         }
     }
 }
@@ -438,18 +435,19 @@ pub async fn sync_cards_handler(
     Json(req): Json<SyncCardsRequest>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let before = history::capture_before_snapshot(&ws.root, &slug);
-    let ws_eval = evaluate_workspace(&ws);
     let (act, hist_label) = match req.action.as_str() {
         "accept_slot" => (CardSyncAction::AcceptSlot(req.slot), "Accept card update"),
         "accept_all_clean" => (CardSyncAction::AcceptAllClean, "Sync all clean cards"),
@@ -458,19 +456,19 @@ pub async fn sync_cards_handler(
             "Keep local wording",
         ),
         other => {
-            return json_err(
+            return json_error(
                 StatusCode::BAD_REQUEST,
                 format!("Unknown sync action `{other}`"),
             );
         }
     };
-    if let Err(e) = sync_manuscript_files(&ws, &ws_eval, &slug, &act, &BTreeMap::new()) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    if let Err(e) = sync_manuscript_files(ws, &ws_eval, &slug, &act, &BTreeMap::new()) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     history::record_after_snapshot(&state, &slug, hist_label, None, before);
-    match history::build_partial_for_state(&state, &ws, &ws_eval, &slug, None, None) {
+    match history::build_partial_for_state(&state, ws, &ws_eval, &slug, None, None) {
         Ok(partial) => Json(serde_json::json!({ "ok": true, "partial": partial })).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -525,10 +523,12 @@ pub async fn save_paper_format_handler(
         return (StatusCode::BAD_REQUEST, "Invalid manuscript slug").into_response();
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let parsed_fmt = match parse_format_config_fields(form.to_fields()) {
         Ok(f) => f,
         Err(e) => {
@@ -543,21 +543,20 @@ pub async fn save_paper_format_handler(
     let before = history::capture_before_snapshot(&ws.root, &slug);
     let mut manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
-        Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
     manifest.format = (!parsed_fmt.is_empty()).then_some(parsed_fmt);
     if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    let ws_eval = evaluate_workspace(&ws);
     if let Err(e) = sync_manuscript_files(
-        &ws,
+        ws,
         &ws_eval,
         &slug,
         &CardSyncAction::PreserveExisting,
         &BTreeMap::new(),
     ) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     history::record_after_snapshot(&state, &slug, "Update paper format", None, before);
     let dest = format!(
@@ -567,7 +566,7 @@ pub async fn save_paper_format_handler(
     if wants_json(&headers) {
         if let Ok(partial) = history::build_partial_for_state(
             &state,
-            &ws,
+            ws,
             &ws_eval,
             &slug,
             Some("Paper formatting saved."),
@@ -704,41 +703,43 @@ pub async fn save_source_handler(
     Json(req): Json<SaveSourceRequest>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let before = history::capture_before_snapshot(&ws.root, &slug);
     let manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
-        Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
     let dir = match manuscript_dir(&ws.root, &slug) {
         Ok(d) => d,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let src_path = dir.join(manifest.engine.source_filename());
     let existing = match read_optional_file(&src_path) {
         Ok(s) => s,
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     if !req.expected_source_sha256.is_empty()
         && sha256_bytes(existing.as_bytes()) != req.expected_source_sha256
     {
-        return json_err(
+        return json_error(
             StatusCode::CONFLICT,
             "Manuscript source changed on disk; reload before saving.",
         );
     }
     let normalized = req.raw_text.replace("\r\n", "\n");
     if !req.acknowledge_card_edits {
-        let modified_cards = detect_modified_card_blocks(&ws, &manifest, &existing, &normalized);
+        let modified_cards = detect_modified_card_blocks(ws, &manifest, &existing, &normalized);
         if !modified_cards.is_empty() {
             return Json(serde_json::json!({
                 "ok": false,
@@ -749,20 +750,19 @@ pub async fn save_source_handler(
         }
     }
     if let Err(e) = atomic_write_bytes(&src_path, normalized.as_bytes()) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     history::record_after_snapshot(&state, &slug, "Edit raw source", None, before);
-    let ws_eval = evaluate_workspace(&ws);
     match history::build_partial_for_state(
         &state,
-        &ws,
+        ws,
         &ws_eval,
         &slug,
         Some("Saved manuscript source."),
         None,
     ) {
         Ok(partial) => Json(serde_json::json!({ "ok": true, "partial": partial })).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -781,23 +781,24 @@ pub async fn export_gerby_handler(
     Json(req): Json<ExportGerbyRequest>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let dir = match manuscript_dir(&ws.root, &slug) {
         Ok(d) => d,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let out_dir = dir.join("gerby");
-    let ws_eval = evaluate_workspace(&ws);
     match export_manuscript_to_gerby_with_backing(
-        &ws,
+        ws,
         &ws_eval,
         &slug,
         &out_dir,
@@ -826,7 +827,7 @@ pub async fn export_gerby_handler(
             }))
             .into_response()
         }
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -836,16 +837,18 @@ pub async fn compile_manuscript_handler(
     AxPath(slug): AxPath<String>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
-    match compile_manuscript_pdf(&ws, &slug).await {
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
+    match compile_manuscript_pdf(ws, &slug).await {
         Ok((pdf_path, log_tail)) => {
             let pdf_version = fs::metadata(&pdf_path)
                 .and_then(|m| m.modified())
@@ -853,8 +856,7 @@ pub async fn compile_manuscript_handler(
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis().to_string())
                 .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().to_string());
-            let ws_eval = evaluate_workspace(&ws);
-            let pdf_anchors = inspect_manuscript(&ws, &ws_eval, &slug)
+            let pdf_anchors = inspect_manuscript(ws, &ws_eval, &slug)
                 .map(|i| i.pdf_anchors)
                 .unwrap_or_default();
             Json(serde_json::json!({

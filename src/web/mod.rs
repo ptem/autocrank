@@ -42,7 +42,7 @@ async fn security_headers_middleware(
         req.uri().path().ends_with("/api/preview") || req.uri().path().ends_with("/api/preview-md");
     let is_mutating = !matches!(*req.method(), Method::GET | Method::HEAD) && !is_read_only_preview;
     let mut resp = next.run(req).await;
-    if is_mutating {
+    if is_mutating && !resp.status().is_client_error() {
         state.invalidate_workspace_cache();
     }
     let hdrs = resp.headers_mut();

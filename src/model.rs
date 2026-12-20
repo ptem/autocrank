@@ -1693,6 +1693,7 @@ pub enum TaintKind {
     MissingFormalCheck,
     FormalCheckModified,
     AbstainSignoffNoteRequired,
+    UpstreamPending,
     UpstreamStatus,
     SuspectSource,
     InvalidExcerptReceipt,
@@ -1741,10 +1742,7 @@ impl TaintEntry {
     pub fn is_upstream_pending_only(&self) -> bool {
         !self.direct
             && self.category == TaintCategory::Structural
-            && self.kind == TaintKind::UpstreamStatus
-            && (self.message.ends_with(" (untested)")
-                || self.message.ends_with(" (needs referee)")
-                || self.message.ends_with(" (stale (edited))"))
+            && self.kind == TaintKind::UpstreamPending
     }
 }
 

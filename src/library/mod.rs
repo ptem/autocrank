@@ -1889,15 +1889,6 @@ where
     Ok(())
 }
 
-/// Enforce that `autocrank source verify-excerpt` can only run in a real human interactive TTY
-/// and never from an agent harness shell.
-pub fn check_human_excerpt_verify_gate<F>(is_tty: bool, env_lookup: F) -> Result<()>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    check_human_only_gate("source verify-excerpt", is_tty, env_lookup)
-}
-
 #[derive(Debug)]
 pub enum SaveExcerptError {
     BadInput(String),

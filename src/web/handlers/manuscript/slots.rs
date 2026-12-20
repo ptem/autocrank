@@ -1,14 +1,11 @@
 use super::history::{build_partial_for_state, capture_before_snapshot, record_after_snapshot};
-use super::json_err;
 use crate::manuscript::{
-    CardEnvKind, CardRenderMode, CardSyncAction, PaperItem, SlotEditRequest,
-    extract_slot_inner_parts, inspect_manuscript, load_paper_manifest, manuscript_dir,
-    read_optional_file, save_paper_manifest, slot_local_matches_upstream_fresh,
-    splice_backing_proofs_into_slot, sync_companion_proof_env, sync_manuscript_files,
-    update_slot_block_in_file, validate_manuscript_slug,
+    ApplySlotEditInput, CardRenderMode, CardSyncAction, DisplayTitleEdit, SlotEditError,
+    apply_manuscript_slot_edit, extract_slot_inner_parts, inspect_manuscript, load_paper_manifest,
+    save_paper_manifest, splice_backing_proofs_into_slot, sync_manuscript_files,
+    validate_manuscript_slug,
 };
-use crate::merkle::{evaluate_workspace, sha256_bytes};
-use crate::web::http::{load_ws_api, load_ws_cached_api, verify_mutation};
+use crate::web::http::{json_error, load_ws_cached_api, verify_mutation};
 use crate::web::state::AppState;
 use crate::web::views::manuscript::{
     SlotEditorFragmentSpec, render_manuscript_slot_editor_fragment,
@@ -21,7 +18,6 @@ use axum::{
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::fs;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -43,26 +39,28 @@ pub async fn update_meta_handler(
     Json(req): Json<UpdateMetaRequest>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let before = capture_before_snapshot(&ws.root, &slug);
     let mut manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
-        Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
 
     if let Some(ref t) = req.title {
         let trimmed = t.trim();
         if trimmed.is_empty() {
-            return json_err(StatusCode::BAD_REQUEST, "Manuscript title cannot be empty");
+            return json_error(StatusCode::BAD_REQUEST, "Manuscript title cannot be empty");
         }
         manifest.title = trimmed.to_string();
     }
@@ -97,22 +95,21 @@ pub async fn update_meta_handler(
     }
 
     if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    let ws_eval = evaluate_workspace(&ws);
     if let Err(e) = sync_manuscript_files(
-        &ws,
+        ws,
         &ws_eval,
         &slug,
         &CardSyncAction::PreserveExisting,
         &prose_overrides,
     ) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     record_after_snapshot(&state, &slug, "Update paper header", None, before);
-    match build_partial_for_state(&state, &ws, &ws_eval, &slug, None, None) {
+    match build_partial_for_state(&state, ws, &ws_eval, &slug, None, None) {
         Ok(partial) => Json(serde_json::json!({ "ok": true, "partial": partial })).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -251,205 +248,70 @@ pub async fn edit_slot_handler(
     Json(req): Json<EditSlotRequest>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() || req.slot.trim().is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid slug or slot id");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid slug or slot id");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let before = capture_before_snapshot(&ws.root, &slug);
     let slot_id = req.slot.trim();
-    let dir = match manuscript_dir(&ws.root, &slug) {
-        Ok(d) => d,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+
+    let display_title = if req.clear_display_title {
+        DisplayTitleEdit::Clear
+    } else if let Some(dt) = req.display_title {
+        DisplayTitleEdit::Set(dt)
+    } else {
+        DisplayTitleEdit::Unchanged
     };
-
-    let has_meta_fields = req.env.is_some()
-        || req.display_title.is_some()
-        || req.clear_display_title
-        || req.backing.is_some();
-    let mut advance_local_baseline = false;
-    let mut companion_env_sync: Option<(String, CardEnvKind)> = None;
-
-    if has_meta_fields {
-        let manifest_raw = match fs::read_to_string(dir.join("paper.toml")) {
-            Ok(s) => s,
-            Err(e) => return json_err(StatusCode::NOT_FOUND, e.to_string()),
-        };
-        if !req.expected_manifest_sha256.trim().is_empty()
-            && sha256_bytes(manifest_raw.as_bytes()) != req.expected_manifest_sha256.trim()
-        {
-            return json_err(
-                StatusCode::CONFLICT,
-                "Manuscript structure changed on disk; reload before editing.",
-            );
-        }
-        let mut manifest: crate::manuscript::PaperManifest = match toml::from_str(&manifest_raw) {
-            Ok(m) => m,
-            Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
-        };
-        manifest.normalize_headings();
-
-        let src_path = dir.join(manifest.engine.source_filename());
-        let existing_src = match read_optional_file(&src_path) {
-            Ok(s) => s,
-            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
-        if !req.expected_source_sha256.trim().is_empty()
-            && sha256_bytes(existing_src.as_bytes()) != req.expected_source_sha256.trim()
-        {
-            return json_err(
-                StatusCode::CONFLICT,
-                "CONFLICT: manuscript changed on disk since you opened it; reload before saving",
-            );
-        }
-
-        let next_env = if let Some(ref e_raw) = req.env {
-            let Some(parsed_env) = CardEnvKind::parse(e_raw) else {
-                return json_err(StatusCode::BAD_REQUEST, format!("Invalid env `{e_raw}`"));
-            };
-            Some(parsed_env)
-        } else {
-            None
-        };
-        let next_backing = if let Some(ref raw_list) = req.backing {
-            let mut clean = Vec::new();
-            for b in raw_list {
-                let t = b.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                let Some((th, card)) = t.split_once('/') else {
-                    return json_err(
-                        StatusCode::BAD_REQUEST,
-                        format!("Invalid backing card ref `{t}` (expected `<thread>/<card>`)"),
-                    );
-                };
-                if th.trim().is_empty() || card.trim().is_empty() {
-                    return json_err(
-                        StatusCode::BAD_REQUEST,
-                        format!("Invalid backing card ref `{t}` (expected `<thread>/<card>`)"),
-                    );
-                }
-                let norm = format!("{}/{}", th.trim(), card.trim());
-                if !clean.iter().any(|x| x == &norm) {
-                    clean.push(norm);
-                }
-            }
-            Some(clean)
-        } else {
-            None
-        };
-
-        let old_manifest = manifest.clone();
-        let mut manifest_changed = false;
-        let mut wrapper_changed = false;
-        for sec in &mut manifest.sections {
-            for it in sec
-                .items
-                .iter_mut()
-                .chain(sec.subsections.iter_mut().flat_map(|s| s.items.iter_mut()))
-            {
-                if let PaperItem::Card {
-                    card,
-                    mode,
-                    env,
-                    slot,
-                    display_title,
-                    backing,
-                } = it
-                    && PaperItem::card_slot_id(card, *mode, slot.as_deref()) == slot_id
-                {
-                    if let Some(ne) = next_env
-                        && *env != ne
-                    {
-                        *env = ne;
-                        manifest_changed = true;
-                        wrapper_changed = true;
-                        if *mode != CardRenderMode::Proof {
-                            companion_env_sync = Some((card.clone(), ne));
-                        }
-                    }
-                    if req.clear_display_title {
-                        if display_title.is_some() {
-                            *display_title = None;
-                            manifest_changed = true;
-                            wrapper_changed = true;
-                        }
-                    } else if let Some(ref dt) = req.display_title {
-                        let next_dt = Some(dt.trim().to_string());
-                        if *display_title != next_dt {
-                            *display_title = next_dt;
-                            manifest_changed = true;
-                            wrapper_changed = true;
-                        }
-                    }
-                    if let Some(ref nb) = next_backing
-                        && backing != nb
-                    {
-                        *backing = nb.clone();
-                        manifest_changed = true;
-                    }
-                }
-            }
-        }
-        if manifest_changed {
-            if wrapper_changed {
-                advance_local_baseline =
-                    slot_local_matches_upstream_fresh(&ws, &old_manifest, slot_id, &existing_src);
-            }
-            if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
-                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-            }
-        }
-    }
-
-    let ws_eval = evaluate_workspace(&ws);
-    let expected = (!req.expected_source_sha256.trim().is_empty())
+    let expected_manifest = (!req.expected_manifest_sha256.trim().is_empty())
+        .then_some(req.expected_manifest_sha256.as_str());
+    let expected_source = (!req.expected_source_sha256.trim().is_empty())
         .then_some(req.expected_source_sha256.as_str());
-    let outcome = match update_slot_block_in_file(
-        &ws,
+
+    let outcome = match apply_manuscript_slot_edit(
+        ws,
         &ws_eval,
         &slug,
-        SlotEditRequest {
+        &ApplySlotEditInput {
             slot_id,
+            env: req.env.as_deref(),
+            display_title,
+            clear_backing: false,
+            replace_backing: req.backing.as_deref(),
+            add_backing: &[],
+            remove_backing: &[],
             statement: req.statement.as_deref(),
             proof: req.proof.as_deref(),
             raw_body: req.raw_body.as_deref(),
-            expected_source_sha256: expected,
-            advance_local_baseline,
+            expected_manifest_sha256: expected_manifest,
+            expected_source_sha256: expected_source,
         },
     ) {
         Ok(o) => o,
-        Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.starts_with("CONFLICT:") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return json_err(status, msg);
+        Err(SlotEditError::BadInput(m)) => return json_error(StatusCode::BAD_REQUEST, m),
+        Err(SlotEditError::NotFound(m)) => return json_error(StatusCode::NOT_FOUND, m),
+        Err(SlotEditError::Conflict(m)) => return json_error(StatusCode::CONFLICT, m),
+        Err(SlotEditError::Internal(e)) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
     };
 
-    if let Some((card_ref, ne)) = companion_env_sync
-        && let Err(e) = sync_companion_proof_env(&ws, &ws_eval, &slug, &card_ref, ne)
-    {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
     record_after_snapshot(&state, &slug, "Edit slot wording", None, before);
-    match build_partial_for_state(&state, &ws, &ws_eval, &slug, None, None) {
+    match build_partial_for_state(&state, ws, &ws_eval, &slug, None, None) {
         Ok(partial) => Json(serde_json::json!({
             "ok": true,
             "source_sha256": outcome.source_sha256,
             "partial": partial
         }))
         .into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -469,22 +331,23 @@ pub async fn splice_backing_handler(
     Json(req): Json<SpliceBackingRequest>,
 ) -> Response {
     if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
-        return json_err(code, msg);
+        return json_error(code, msg);
     }
     if validate_manuscript_slug(&slug).is_err() || req.slot.trim().is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "Invalid slug or slot id");
+        return json_error(StatusCode::BAD_REQUEST, "Invalid slug or slot id");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let ws = match load_ws_api(&state) {
-        Ok(w) => w,
+    let cw = match load_ws_cached_api(&state) {
+        Ok(c) => c,
         Err(resp) => return resp,
     };
+    let ws = &cw.ws;
+    let ws_eval = cw.eval();
     let before = capture_before_snapshot(&ws.root, &slug);
-    let ws_eval = evaluate_workspace(&ws);
     let expected = (!req.expected_source_sha256.trim().is_empty())
         .then_some(req.expected_source_sha256.as_str());
     let outcome = match splice_backing_proofs_into_slot(
-        &ws,
+        ws,
         &ws_eval,
         &slug,
         req.slot.trim(),
@@ -499,13 +362,13 @@ pub async fn splice_backing_handler(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            return json_err(code, msg);
+            return json_error(code, msg);
         }
     };
     record_after_snapshot(&state, &slug, "Splice backing proofs", None, before);
     match build_partial_for_state(
         &state,
-        &ws,
+        ws,
         &ws_eval,
         &slug,
         Some("Spliced backing helper proof(s) into local slot wording."),
@@ -518,6 +381,6 @@ pub async fn splice_backing_handler(
             "partial": partial
         }))
         .into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

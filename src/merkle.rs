@@ -1203,9 +1203,17 @@ fn propagate_upstream_taints(
                 excerpt_ref: None,
             });
         } else if !up_clean_role {
+            let kind = if matches!(
+                up.state,
+                EpistemicState::Untested | EpistemicState::NeedsReferee | EpistemicState::Stale
+            ) {
+                TaintKind::UpstreamPending
+            } else {
+                TaintKind::UpstreamStatus
+            };
             acc.push_taint(TaintEntry {
                 category: TaintCategory::Structural,
-                kind: TaintKind::UpstreamStatus,
+                kind,
                 message: format!("upstream {dep_disp} ({})", up.label.to_lowercase()),
                 direct: false,
                 origin: Some(dk.to_string()),
@@ -1222,20 +1230,23 @@ fn propagate_upstream_taints(
             });
         }
         for ut in &up.taint_entries {
-            let msg_cow: std::borrow::Cow<'_, str> =
-                if dep_t != key.thread && ut.kind == TaintKind::UpstreamStatus {
-                    let tail = ut.message.find(" (").map_or("", |i| &ut.message[i..]);
-                    let disp = ut.origin.as_deref().map_or_else(
-                        || dk.display_for(&key.thread),
-                        |orig| {
-                            let (ot, oc) = parse_card_ref(dep_t, orig);
-                            CardKey::new(ot, oc).display_for(&key.thread)
-                        },
-                    );
-                    std::borrow::Cow::Owned(format!("upstream {disp}{tail}"))
-                } else {
-                    std::borrow::Cow::Borrowed(ut.message.as_str())
-                };
+            let msg_cow: std::borrow::Cow<'_, str> = if dep_t != key.thread
+                && matches!(
+                    ut.kind,
+                    TaintKind::UpstreamStatus | TaintKind::UpstreamPending
+                ) {
+                let tail = ut.message.find(" (").map_or("", |i| &ut.message[i..]);
+                let disp = ut.origin.as_deref().map_or_else(
+                    || dk.display_for(&key.thread),
+                    |orig| {
+                        let (ot, oc) = parse_card_ref(dep_t, orig);
+                        CardKey::new(ot, oc).display_for(&key.thread)
+                    },
+                );
+                std::borrow::Cow::Owned(format!("upstream {disp}{tail}"))
+            } else {
+                std::borrow::Cow::Borrowed(ut.message.as_str())
+            };
             if acc.merge_inherited_if_present(ut.category, &msg_cow, &ut.excerpt_ref) {
                 continue;
             }

@@ -324,132 +324,15 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
                 ));
             }
             Some(StructuredFileKind::CardEvidenceJson) => {
-                if let Some((allowed_th, allowed_cid)) = allowed_card {
-                    let expected_rel = format!(".evidence/{allowed_th}/{allowed_cid}.json");
-                    if rel != expected_rel {
-                        findings.push(format!(
-                            "Unauthorized `.evidence/` modification outside target card `{allowed_th}/{allowed_cid}`: `{rel}`"
-                        ));
-                        continue;
-                    }
-                }
-                let rest = rel.strip_prefix(".evidence/").unwrap_or(rel);
-                let base_ev: EvidenceFile =
-                    run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
-                        .await
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .unwrap_or_default();
-                let branch_raw =
-                    run_git_raw_stdout(ws_root, &["show", &format!("{branch_ref}:{rel}")])
-                        .await
-                        .ok();
-                let branch_ev: EvidenceFile = match branch_raw.as_deref() {
-                    None => {
-                        findings.push(format!("Card evidence `{rel}` is missing on branch"));
-                        continue;
-                    }
-                    Some(s) => match serde_json::from_str(s) {
-                        Ok(e) => e,
-                        Err(err) => {
-                            findings.push(format!("Unparseable card evidence `{rel}`: {err}"));
-                            continue;
-                        }
-                    },
-                };
-                if base_ev.human_signoff != branch_ev.human_signoff {
-                    findings.push(format!(
-                        "Unauthorized change to `human_signoff` (or `waived_referee_gap_hash`) in `{rel}`"
-                    ));
-                }
-                if base_ev.locked_statement_hash != branch_ev.locked_statement_hash {
-                    findings.push(format!(
-                        "Unauthorized change to `locked_statement_hash` in `{rel}`"
-                    ));
-                }
-                if human_only_statement_history(&base_ev)
-                    != human_only_statement_history(&branch_ev)
-                {
-                    findings.push(format!(
-                        "Unauthorized change to human-only `statement_history` actions in `{rel}`"
-                    ));
-                }
-                let erased_referee_history = base_ev
-                    .referee_history
-                    .iter()
-                    .any(|be| !branch_ev.referee_history.iter().any(|ce| ce == be));
-                if erased_referee_history {
-                    findings.push(format!(
-                        "Unauthorized removal or modification of `referee_history` entries in `{rel}`"
-                    ));
-                }
-                if let Some(ref base_ref_rec) = base_ev.referee
-                    && !base_ref_rec.is_precheck()
-                {
-                    let kept_current = branch_ev.referee.as_ref() == Some(base_ref_rec);
-                    let kept_in_history = branch_ev.referee_history.iter().any(|h| {
-                        h.claim_hash == base_ref_rec.claim_hash
-                            && h.verdict == base_ref_rec.verdict
-                            && h.reviewer == base_ref_rec.reviewer
-                            && h.recorded_at == base_ref_rec.recorded_at
-                    });
-                    if !kept_current && !kept_in_history {
-                        findings.push(format!(
-                            "Unauthorized erasure of prior referee record in `{rel}` without preserving it in `referee_history`"
-                        ));
-                    }
-                }
-                let erased_check_failure = base_ev.check_failure_history.iter().any(|be| {
-                    !branch_ev
-                        .check_failure_history
-                        .iter()
-                        .any(|ce| ce.same_failure_payload(be))
-                });
-                if erased_check_failure {
-                    findings.push(format!(
-                        "Unauthorized removal of `check_failure_history` entries in `{rel}`"
-                    ));
-                }
-                if base_ev.checks.values().any(|r| !r.passed) {
-                    let resolved_base_kind = match rest
-                        .strip_suffix(".json")
-                        .and_then(|s| s.split_once('/'))
-                        .map(|(th, cid)| format!("threads/{th}/cards/{cid}.md"))
-                    {
-                        Some(card_rel) => run_git_raw_stdout(
-                            ws_root,
-                            &["show", &format!("{merge_base}:{card_rel}")],
-                        )
-                        .await
-                        .ok()
-                        .and_then(|raw| crate::workspace::split_frontmatter(&raw).ok())
-                        .map(|(fm, _)| fm.kind),
-                        None => None,
-                    };
-                    for (cid, base_rec) in &base_ev.checks {
-                        if base_rec.passed
-                            || resolved_base_kind.is_some_and(|k| {
-                                crate::model::is_dead_end_cx_witness(k, base_rec.kind)
-                            })
-                        {
-                            continue;
-                        }
-                        let base_entry = CheckFailureEntry::from_receipt(base_rec, None, None);
-                        let kept_in_checks = branch_ev
-                            .checks
-                            .get(cid)
-                            .is_some_and(|br| !br.passed && base_entry.matches_receipt(br));
-                        let kept_in_history = branch_ev
-                            .check_failure_history
-                            .iter()
-                            .any(|e| e.matches_receipt(base_rec));
-                        if !kept_in_checks && !kept_in_history {
-                            findings.push(format!(
-                                "Unauthorized removal of failing check receipt `{cid}` in `{rel}` without preserving it in `check_failure_history`"
-                            ));
-                        }
-                    }
-                }
+                check_card_evidence_tampering(
+                    ws_root,
+                    merge_base,
+                    branch_ref,
+                    rel,
+                    allowed_card,
+                    &mut findings,
+                )
+                .await;
             }
             _ => {
                 findings.push(format!(
@@ -460,6 +343,146 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
     }
 
     Ok(findings)
+}
+
+async fn check_card_evidence_tampering(
+    ws_root: &Path,
+    merge_base: &str,
+    branch_ref: &str,
+    rel: &str,
+    allowed_card: Option<(&str, &str)>,
+    findings: &mut Vec<String>,
+) {
+    if let Some((allowed_th, allowed_cid)) = allowed_card {
+        let expected_rel = format!(".evidence/{allowed_th}/{allowed_cid}.json");
+        if rel != expected_rel {
+            findings.push(format!(
+                "Unauthorized `.evidence/` modification outside target card `{allowed_th}/{allowed_cid}`: `{rel}`"
+            ));
+            return;
+        }
+    }
+    let rest = rel.strip_prefix(".evidence/").unwrap_or(rel);
+    let base_raw = run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
+        .await
+        .ok();
+    let base_ev: EvidenceFile = match base_raw.as_deref() {
+        None => EvidenceFile::default(),
+        Some(s) => match serde_json::from_str(s) {
+            Ok(e) => e,
+            Err(err) => {
+                findings.push(format!(
+                    "Baseline card evidence `{rel}` at `{merge_base}` is unparseable ({err}); refusing automated landing"
+                ));
+                return;
+            }
+        },
+    };
+    let branch_raw = run_git_raw_stdout(ws_root, &["show", &format!("{branch_ref}:{rel}")])
+        .await
+        .ok();
+    let branch_ev: EvidenceFile = match branch_raw.as_deref() {
+        None => {
+            findings.push(format!("Card evidence `{rel}` is missing on branch"));
+            return;
+        }
+        Some(s) => match serde_json::from_str(s) {
+            Ok(e) => e,
+            Err(err) => {
+                findings.push(format!("Unparseable card evidence `{rel}`: {err}"));
+                return;
+            }
+        },
+    };
+    if base_ev.human_signoff != branch_ev.human_signoff {
+        findings.push(format!(
+            "Unauthorized change to `human_signoff` (or `waived_referee_gap_hash`) in `{rel}`"
+        ));
+    }
+    if base_ev.locked_statement_hash != branch_ev.locked_statement_hash {
+        findings.push(format!(
+            "Unauthorized change to `locked_statement_hash` in `{rel}`"
+        ));
+    }
+    if human_only_statement_history(&base_ev) != human_only_statement_history(&branch_ev) {
+        findings.push(format!(
+            "Unauthorized change to human-only `statement_history` actions in `{rel}`"
+        ));
+    }
+    let erased_referee_history = base_ev
+        .referee_history
+        .iter()
+        .any(|be| !branch_ev.referee_history.iter().any(|ce| ce == be));
+    if erased_referee_history {
+        findings.push(format!(
+            "Unauthorized removal or modification of `referee_history` entries in `{rel}`"
+        ));
+    }
+    if let Some(ref base_ref_rec) = base_ev.referee
+        && !base_ref_rec.is_precheck()
+    {
+        let kept_current = branch_ev.referee.as_ref() == Some(base_ref_rec);
+        let kept_in_history = branch_ev.referee_history.iter().any(|h| {
+            h.claim_hash == base_ref_rec.claim_hash
+                && h.verdict == base_ref_rec.verdict
+                && h.reviewer == base_ref_rec.reviewer
+                && h.recorded_at == base_ref_rec.recorded_at
+        });
+        if !kept_current && !kept_in_history {
+            findings.push(format!(
+                "Unauthorized erasure of prior referee record in `{rel}` without preserving it in `referee_history`"
+            ));
+        }
+    }
+    let erased_check_failure = base_ev.check_failure_history.iter().any(|be| {
+        !branch_ev
+            .check_failure_history
+            .iter()
+            .any(|ce| ce.same_failure_payload(be))
+    });
+    if erased_check_failure {
+        findings.push(format!(
+            "Unauthorized removal of `check_failure_history` entries in `{rel}`"
+        ));
+    }
+    if base_ev.checks.values().any(|r| !r.passed) {
+        let resolved_base_kind = match rest
+            .strip_suffix(".json")
+            .and_then(|s| s.split_once('/'))
+            .map(|(th, cid)| format!("threads/{th}/cards/{cid}.md"))
+        {
+            Some(card_rel) => {
+                run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{card_rel}")])
+                    .await
+                    .ok()
+                    .and_then(|raw| crate::workspace::split_frontmatter(&raw).ok())
+                    .map(|(fm, _)| fm.kind)
+            }
+            None => None,
+        };
+        for (cid, base_rec) in &base_ev.checks {
+            if base_rec.passed
+                || resolved_base_kind
+                    .is_some_and(|k| crate::model::is_dead_end_cx_witness(k, base_rec.kind))
+            {
+                continue;
+            }
+            let base_entry = CheckFailureEntry::from_receipt(base_rec, None, None);
+            let kept_in_checks = branch_ev
+                .checks
+                .get(cid)
+                .is_some_and(|br| !br.passed && base_entry.matches_receipt(br));
+            let kept_in_history = branch_ev
+                .check_failure_history
+                .iter()
+                .any(|e| e.matches_receipt(base_rec));
+            if !kept_in_checks && !kept_in_history {
+                findings.push(format!(
+                    "Unauthorized removal of failing check receipt `{cid}` in `{rel}` without preserving it in `check_failure_history`"
+                ));
+            }
+        }
+    }
 }
 
 /// Inspect a cook/swarm branch without mutating the workspace: touched cards, verdicts/checks,
