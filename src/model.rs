@@ -1796,7 +1796,52 @@ pub struct DerivedClaimState {
     pub current_check_file_hashes: Option<BTreeMap<String, String>>,
 }
 
+/// Canonical severity-ordered primary defect on an active card, shared across Merkle labels,
+/// Board glyphs, `blocker_reason`, Frontier triage, and Audit classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryIssue {
+    StatementLockBroken,
+    Cycle,
+    Falsified,
+    FailedCheck,
+    CorruptEvidence,
+    RefereeGap,
+    BrokenReference,
+    SuspectSource,
+    RefereeAbstain,
+    CheckModifiedSinceReferee,
+    RefereeAbstainNote,
+}
+
 impl DerivedClaimState {
+    pub fn primary_issue(&self) -> Option<PrimaryIssue> {
+        if self.statement_lock_broken {
+            Some(PrimaryIssue::StatementLockBroken)
+        } else if self.state == EpistemicState::Cycle {
+            Some(PrimaryIssue::Cycle)
+        } else if self.state == EpistemicState::Falsified {
+            Some(PrimaryIssue::Falsified)
+        } else if self.has_failed_check {
+            Some(PrimaryIssue::FailedCheck)
+        } else if self.has_direct_corrupt_evidence() {
+            Some(PrimaryIssue::CorruptEvidence)
+        } else if self.state == EpistemicState::RefereeGap || self.has_direct_unwaived_gap() {
+            Some(PrimaryIssue::RefereeGap)
+        } else if self.has_direct_broken_ref() {
+            Some(PrimaryIssue::BrokenReference)
+        } else if self.has_suspect_taint() {
+            Some(PrimaryIssue::SuspectSource)
+        } else if self.state == EpistemicState::RefereeAbstain {
+            Some(PrimaryIssue::RefereeAbstain)
+        } else if self.check_modified_since_referee {
+            Some(PrimaryIssue::CheckModifiedSinceReferee)
+        } else if self.has_direct_abstain_note_taint() {
+            Some(PrimaryIssue::RefereeAbstainNote)
+        } else {
+            None
+        }
+    }
+
     pub fn matches_receipt_hash(&self, rec_hash: &str) -> bool {
         rec_hash == self.merkle_hash
             || self.legacy_merkle_hash.as_deref() == Some(rec_hash)
@@ -1836,24 +1881,24 @@ impl DerivedClaimState {
     /// Catches broken locks, cycles, falsified/failed checks, structural taints, open unwaived
     /// referee GAPs/ABSTAINs, suspect sources, and modified bound checks since referee.
     pub fn blocker_reason(&self) -> Option<String> {
-        if self.statement_lock_broken {
-            Some("statement lock broken".into())
-        } else if self.state == EpistemicState::Cycle {
-            Some("dependency cycle".into())
-        } else if self.state == EpistemicState::Falsified || self.has_failed_check {
-            Some("failed check or falsified verdict".into())
-        } else if self.has_hard_structural_blocker() {
-            Some(format!("structural error ({})", self.label))
-        } else if self.state == EpistemicState::RefereeGap || self.has_direct_unwaived_gap() {
-            Some("open referee GAP".into())
-        } else if self.state == EpistemicState::RefereeAbstain {
-            Some("referee abstained".into())
-        } else if self.has_suspect_taint() {
-            Some("suspect source taint".into())
-        } else if self.check_modified_since_referee {
-            Some("bound check modified since referee".into())
-        } else {
-            None
+        match self.primary_issue() {
+            Some(PrimaryIssue::StatementLockBroken) => Some("statement lock broken".into()),
+            Some(PrimaryIssue::Cycle) => Some("dependency cycle".into()),
+            Some(PrimaryIssue::Falsified | PrimaryIssue::FailedCheck) => {
+                Some("failed check or falsified verdict".into())
+            }
+            Some(PrimaryIssue::CorruptEvidence | PrimaryIssue::BrokenReference) => {
+                Some(format!("structural error ({})", self.label))
+            }
+            Some(PrimaryIssue::RefereeGap) => Some("open referee GAP".into()),
+            Some(PrimaryIssue::SuspectSource) => Some("suspect source taint".into()),
+            Some(PrimaryIssue::RefereeAbstain) => Some("referee abstained".into()),
+            Some(PrimaryIssue::CheckModifiedSinceReferee) => {
+                Some("bound check modified since referee".into())
+            }
+            Some(PrimaryIssue::RefereeAbstainNote) | None => self
+                .has_hard_structural_blocker()
+                .then(|| format!("structural error ({})", self.label)),
         }
     }
 

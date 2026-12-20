@@ -7,7 +7,8 @@ use crate::merkle::sha256_bytes;
 use crate::model::EffortLevel;
 pub use crate::model::{ManuscriptVerdict, ManuscriptVerifyReceipt};
 use crate::referee::{
-    extract_last_fenced_verdict_block, parse_single_verdict_token, parse_verdict_field_header,
+    BlindAuditInvokeParams, BlindAuditRepairOutcome, invoke_blind_audit_with_repair,
+    parse_fenced_fields, parse_single_verdict_token, parse_unique_verdict,
 };
 use crate::workspace::{Workspace, safe_join, slugify};
 use anyhow::{Context, Result, anyhow, bail};
@@ -126,115 +127,67 @@ fn is_none_like(s: &str) -> bool {
     crate::model::is_none_like(s)
 }
 
-fn extract_verdict_block(raw: &str) -> &str {
-    extract_last_fenced_verdict_block(raw, "autocrank-manuscript-verdict")
-}
-
 /// Parse the whole-manuscript referee verdict and enforce deterministic consistency:
 /// any non-empty `MUST_FIX` item demotes `PASS` to `NEEDS_REVISION`.
 pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
-    let block = extract_verdict_block(raw);
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        None,
-        MustFix,
-        Ignorable,
-        Summary,
-    }
-    let mut section = Section::None;
-    let mut verdict: Option<ManuscriptVerdict> = None;
-    let mut must_fix: Vec<String> = Vec::new();
-    let mut ignorable: Vec<String> = Vec::new();
-    let mut summary_lines: Vec<String> = Vec::new();
+    let mut parsed_fields = parse_fenced_fields(
+        raw,
+        &["autocrank-manuscript-verdict"],
+        &[],
+        &[
+            ("MUST_FIX", "MUST_FIX"),
+            ("IGNORABLE", "IGNORABLE"),
+            ("SUMMARY", "SUMMARY"),
+        ],
+        true,
+    );
 
-    for line in block.lines() {
-        let t = line.trim();
-        let mut matched_header = false;
-        if let Some((key, rest)) = parse_verdict_field_header(line) {
-            match key.as_str() {
-                "VERDICT" if !(section == Section::Summary && verdict.is_some()) => {
-                    let tok = parse_single_verdict_token(rest).ok_or_else(|| {
-                        anyhow!("invalid or hedged manuscript `VERDICT:` value `{rest}`")
-                    })?;
-                    let parsed_v = match tok.as_str() {
-                        "PASS" => ManuscriptVerdict::Pass,
-                        "NEEDS_REVISION" | "NEEDS-REVISION" | "GAP" => {
-                            ManuscriptVerdict::NeedsRevision
-                        }
-                        "FAIL" | "WRONG" => ManuscriptVerdict::Fail,
-                        _ => bail!("unrecognized manuscript `VERDICT:` value `{rest}`"),
-                    };
-                    if let Some(prev) = verdict
-                        && prev != parsed_v
-                    {
-                        bail!("contradictory manuscript `VERDICT:` lines ({prev} vs {parsed_v})");
-                    }
-                    verdict = Some(parsed_v);
-                    section = Section::None;
-                    matched_header = true;
-                }
-                "MUST_FIX" => {
-                    if !is_none_like(rest) {
-                        must_fix.push(rest.trim_start_matches(['-', '*', '•']).trim().to_string());
-                    }
-                    section = Section::MustFix;
-                    matched_header = true;
-                }
-                "IGNORABLE" => {
-                    if !is_none_like(rest) {
-                        ignorable.push(rest.trim_start_matches(['-', '*', '•']).trim().to_string());
-                    }
-                    section = Section::Ignorable;
-                    matched_header = true;
-                }
-                "SUMMARY" => {
-                    if !rest.is_empty() {
-                        summary_lines.push(rest.to_string());
-                    }
-                    section = Section::Summary;
-                    matched_header = true;
-                }
-                _ => {}
+    let mut v = parse_unique_verdict(
+        &parsed_fields.verdicts,
+        "manuscript",
+        "could not parse `VERDICT: PASS | NEEDS_REVISION | FAIL` from manuscript referee output",
+        |rest| {
+            let tok = parse_single_verdict_token(rest)
+                .ok_or_else(|| anyhow!("invalid or hedged manuscript `VERDICT:` value `{rest}`"))?;
+            match tok.as_str() {
+                "PASS" => Ok(ManuscriptVerdict::Pass),
+                "NEEDS_REVISION" | "NEEDS-REVISION" | "GAP" => Ok(ManuscriptVerdict::NeedsRevision),
+                "FAIL" | "WRONG" => Ok(ManuscriptVerdict::Fail),
+                _ => bail!("unrecognized manuscript `VERDICT:` value `{rest}`"),
             }
-        }
-        if matched_header {
-            continue;
-        }
+        },
+    )?;
 
-        match section {
-            Section::MustFix => {
-                if !is_none_like(t) {
-                    must_fix.push(t.trim_start_matches(['-', '*', '•']).trim().to_string());
-                }
-            }
-            Section::Ignorable => {
-                if !is_none_like(t) {
-                    ignorable.push(t.trim_start_matches(['-', '*', '•']).trim().to_string());
-                }
-            }
-            Section::Summary => {
-                if !t.is_empty() {
-                    summary_lines.push(t.to_string());
-                }
-            }
-            Section::None => {
-                if verdict == Some(ManuscriptVerdict::Pass)
-                    && !t.is_empty()
-                    && !t.starts_with("```")
-                {
-                    bail!(
-                        "unrecognized content after `VERDICT: PASS` before a known section header: `{t}`"
-                    );
-                }
-            }
-        }
+    if v == ManuscriptVerdict::Pass
+        && let Some(stray) = parsed_fields.stray_after_verdict.first()
+    {
+        bail!(
+            "unrecognized content after `VERDICT: PASS` before a known section header: `{stray}`"
+        );
     }
 
-    let mut v = verdict.ok_or_else(|| {
-        anyhow!(
-            "could not parse `VERDICT: PASS | NEEDS_REVISION | FAIL` from manuscript referee output"
-        )
-    })?;
+    let clean_bullets = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .into_iter()
+            .filter(|l| !is_none_like(l))
+            .map(|l| l.trim_start_matches(['-', '*', '•']).trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+    let must_fix = clean_bullets(
+        parsed_fields
+            .sections
+            .remove("MUST_FIX")
+            .unwrap_or_default(),
+    );
+    let ignorable = clean_bullets(
+        parsed_fields
+            .sections
+            .remove("IGNORABLE")
+            .unwrap_or_default(),
+    );
+    let summary_lines = parsed_fields.sections.remove("SUMMARY").unwrap_or_default();
+
     let mut demoted_reason = None;
     if v == ManuscriptVerdict::Pass && !must_fix.is_empty() {
         v = ManuscriptVerdict::NeedsRevision;
@@ -441,24 +394,66 @@ pub async fn verify_manuscript_with_options(
     };
     let clean_body = strip_autocrank_fence_comments(raw_body, is_typst);
     let prompt = compose_manuscript_prompt(rel_path, &clean_body);
-    let inv = crate::referee::invoke_blind_referee_once(crate::referee::BlindAuditInvokeParams {
-        driver_name,
-        driver: cfg,
-        prompt: &prompt,
-        system_prompt: MANUSCRIPT_SYSTEM_PROMPT,
-        cwd: &ws.root,
-        model: model_override.map(|s| s.to_string()),
-        effort,
-        step_timeout: Some(std::time::Duration::from_secs(900)),
-        timeout_label: "manuscript",
-        log_tx,
-        cancel_rx,
-    })
+    let (parsed, inv) = match invoke_blind_audit_with_repair(
+        BlindAuditInvokeParams {
+            driver_name,
+            driver: cfg,
+            prompt: &prompt,
+            system_prompt: MANUSCRIPT_SYSTEM_PROMPT,
+            cwd: &ws.root,
+            model: model_override.map(|s| s.to_string()),
+            effort,
+            step_timeout: Some(std::time::Duration::from_secs(900)),
+            timeout_label: "manuscript",
+            log_tx,
+            cancel_rx,
+        },
+        parse_manuscript_verdict,
+        |parse_err, prior| {
+            format!(
+                "Your previous manuscript audit response failed validation: {parse_err}\n\
+                 Re-emit ONLY the exact fenced `autocrank-manuscript-verdict` block:\n\
+                 ```autocrank-manuscript-verdict\n\
+                 VERDICT: PASS | NEEDS_REVISION | FAIL\n\
+                 MUST_FIX: none | <bulleted concrete blocking issues>\n\
+                 IGNORABLE: none | <optional minor polish>\n\
+                 SUMMARY: <concise technical verdict>\n\
+                 ```\n\nPrevious response:\n{prior}\n"
+            )
+        },
+    )
     .await?
-    .ok_or_else(|| anyhow!("manuscript referee `{driver_name}` cancelled"))?;
-    let parsed = match parse_manuscript_verdict(&inv.text) {
-        Ok(p) => p,
-        Err(e) => {
+    {
+        BlindAuditRepairOutcome::Cancelled { invocation } => {
+            if let Some(inv) = invocation {
+                let cancel_entry = crate::ledger::build_ledger_entry(
+                    crate::ledger::LedgerEntryInput {
+                        task_type: "manuscript_verify",
+                        role: "referee",
+                        thread: thread_slug,
+                        card: Some(rel_path),
+                        claim_hash_before: Some(&file_hash),
+                        claim_hash_after: Some(&file_hash),
+                        driver: driver_name,
+                        effort: Some(effort.as_str()),
+                        raw_outcome: "cancelled",
+                    },
+                    &inv,
+                );
+                crate::ledger::record_run_ledger_best_effort(&ws.root, &cancel_entry);
+            }
+            bail!("manuscript referee `{driver_name}` cancelled");
+        }
+        BlindAuditRepairOutcome::ParseFailed {
+            ledger_outcome,
+            error,
+            invocation,
+        } => {
+            let outcome = if ledger_outcome == "parse_error" {
+                "PARSE_ERROR"
+            } else {
+                ledger_outcome
+            };
             let err_entry = crate::ledger::build_ledger_entry(
                 crate::ledger::LedgerEntryInput {
                     task_type: "manuscript_verify",
@@ -469,13 +464,14 @@ pub async fn verify_manuscript_with_options(
                     claim_hash_after: Some(&file_hash),
                     driver: driver_name,
                     effort: Some(effort.as_str()),
-                    raw_outcome: "PARSE_ERROR",
+                    raw_outcome: outcome,
                 },
-                &inv,
+                &invocation,
             );
             crate::ledger::record_run_ledger_best_effort(&ws.root, &err_entry);
-            return Err(e);
+            return Err(error);
         }
+        BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };
     let verdict_str = parsed.verdict.to_string();
     let ledger_entry = crate::ledger::build_ledger_entry(

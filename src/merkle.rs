@@ -807,14 +807,16 @@ fn flagged_reason_and_tone(
     taint_entries: &[TaintEntry],
     has_failed_check: bool,
 ) -> (&'static str, BadgeTone) {
-    if has_failed_check {
-        return ("check failed", BadgeTone::Error);
-    }
+    // Follows `PrimaryIssue` severity ordering: lock broken > failed check > corrupt receipt >
+    // open gap > broken ref > suspect source > formal caveats > abstain note > upstream/sign-off.
     if taint_entries
         .iter()
-        .any(|t| t.category == TaintCategory::SuspectSource)
+        .any(|t| t.direct && t.kind == TaintKind::StatementLockBroken)
     {
-        return ("suspect source", BadgeTone::Error);
+        return ("lock broken", BadgeTone::Error);
+    }
+    if has_failed_check {
+        return ("check failed", BadgeTone::Error);
     }
     if taint_entries
         .iter()
@@ -824,18 +826,18 @@ fn flagged_reason_and_tone(
     }
     if taint_entries
         .iter()
-        .any(|t| t.direct && t.kind == TaintKind::StatementLockBroken)
-    {
-        return ("lock broken", BadgeTone::Error);
-    }
-    if taint_entries
-        .iter()
         .any(|t| t.direct && t.kind == TaintKind::OpenRefereeGap)
     {
         return ("open gap", BadgeTone::Error);
     }
     if taint_entries.iter().any(TaintEntry::is_direct_broken_ref) {
         return ("broken ref", BadgeTone::Error);
+    }
+    if taint_entries
+        .iter()
+        .any(|t| t.category == TaintCategory::SuspectSource)
+    {
+        return ("suspect source", BadgeTone::Error);
     }
     if taint_entries
         .iter()

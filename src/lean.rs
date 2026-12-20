@@ -1268,9 +1268,7 @@ impl LeanDeclIndex {
 
         for (t_slug, td) in &ws.threads {
             for (c_id, doc) in &td.claims {
-                if doc.frontmatter.lifecycle != Lifecycle::Active
-                    || doc.frontmatter.kind == CardKind::DeadEnd
-                {
+                if !doc.is_active_work_card() {
                     continue;
                 }
                 for (decl, abs_opt, _) in card_declared_lean_symbols(td, doc) {
@@ -1429,7 +1427,7 @@ fn collect_card_lean_advisories_cached(
     let Some(doc) = td.claims.get(card_id) else {
         return Vec::new();
     };
-    if doc.frontmatter.lifecycle != Lifecycle::Active || doc.frontmatter.kind == CardKind::DeadEnd {
+    if !doc.is_active_work_card() {
         return Vec::new();
     }
 

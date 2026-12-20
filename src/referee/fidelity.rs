@@ -5,15 +5,10 @@ use super::defs::{
     has_any_transitive_def_diff_vs_oid,
 };
 use super::{
-    FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, QUOTE_RETRY_MAX_SECS,
-    QUOTE_RETRY_MIN_REMAINING_SECS, compute_retry_timeout, extract_last_fenced_verdict_block,
-    is_cancelled, is_empty_finding_field, is_inside_git_work_tree, merge_retry_invocation,
-    parse_single_verdict_token, parse_verdict_field_header, render_unified_diff,
-    resolve_git_commit_oid, truncate_head_and_tail,
+    FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, is_empty_finding_field, is_inside_git_work_tree,
+    parse_single_verdict_token, render_unified_diff, resolve_git_commit_oid,
 };
-use crate::drivers::{
-    DriverConfig, DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options_streaming,
-};
+use crate::drivers::{DriverConfig, DriverInvocation};
 use crate::git::{GitBatchReader, read_head_oid_fast};
 use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
 use crate::merkle::compute_card_statement_hash;
@@ -24,7 +19,7 @@ use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
 // ---------------------------------------------------------------------------
@@ -1105,79 +1100,34 @@ pub fn prepare_fidelity_pass(
 /// Deterministically parse a fenced `autocrank-fidelity` block (or plain `VERDICT:` lines) and
 /// enforce consistency between `VERDICT`, `CHANGES`, and `ABSTAIN_REASON`.
 pub fn parse_fidelity_output(text: &str) -> Result<ParsedFidelityOutput> {
-    let block = extract_last_fenced_verdict_block(text, "autocrank-fidelity");
+    let mut parsed_fields = super::parse_fenced_fields(
+        text,
+        &["autocrank-fidelity"],
+        &[],
+        &[
+            ("CHANGES", "CHANGES"),
+            ("ABSTAIN_REASON", "ABSTAIN_REASON"),
+            ("SUMMARY", "SUMMARY"),
+        ],
+        true,
+    );
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Field {
-        None,
-        Changes,
-        AbstainReason,
-        Summary,
-    }
+    let verdict = super::parse_unique_verdict(
+        &parsed_fields.verdicts,
+        "fidelity",
+        "missing parseable `VERDICT: EQUIVALENT | STRONGER | WEAKENED | DIFFERENT | ABSTAIN`",
+        |rest| {
+            FidelityVerdict::parse(rest)
+                .ok_or_else(|| anyhow!("invalid or hedged fidelity `VERDICT:` value `{rest}`"))
+        },
+    )?;
 
-    let mut verdict: Option<FidelityVerdict> = None;
-    let mut change_lines: Vec<String> = Vec::new();
-    let mut abstain_lines: Vec<String> = Vec::new();
-    let mut summary_lines: Vec<String> = Vec::new();
-    let mut active = Field::None;
-
-    for line in block.lines() {
-        let trimmed = line.trim();
-        let mut matched_header = false;
-        if let Some((key, rest)) = parse_verdict_field_header(line) {
-            match key.as_str() {
-                "VERDICT" if !(active == Field::Summary && verdict.is_some()) => {
-                    let parsed_v = FidelityVerdict::parse(rest).ok_or_else(|| {
-                        anyhow!("invalid or hedged fidelity `VERDICT:` value `{rest}`")
-                    })?;
-                    if let Some(prev) = verdict
-                        && prev != parsed_v
-                    {
-                        bail!("contradictory fidelity `VERDICT:` lines ({prev} vs {parsed_v})");
-                    }
-                    verdict = Some(parsed_v);
-                    active = Field::None;
-                    matched_header = true;
-                }
-                "CHANGES" => {
-                    active = Field::Changes;
-                    if !rest.is_empty() {
-                        change_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                "ABSTAIN_REASON" => {
-                    active = Field::AbstainReason;
-                    if !rest.is_empty() {
-                        abstain_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                "SUMMARY" => {
-                    active = Field::Summary;
-                    if !rest.is_empty() {
-                        summary_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                _ => {}
-            }
-        }
-        if !matched_header && !trimmed.is_empty() && !trimmed.starts_with("```") {
-            match active {
-                Field::Changes => change_lines.push(trimmed.to_string()),
-                Field::AbstainReason => abstain_lines.push(trimmed.to_string()),
-                Field::Summary => summary_lines.push(trimmed.to_string()),
-                Field::None => {}
-            }
-        }
-    }
-
-    let verdict = verdict.ok_or_else(|| {
-        anyhow!(
-            "missing parseable `VERDICT: EQUIVALENT | STRONGER | WEAKENED | DIFFERENT | ABSTAIN`"
-        )
-    })?;
+    let change_lines = parsed_fields.sections.remove("CHANGES").unwrap_or_default();
+    let abstain_lines = parsed_fields
+        .sections
+        .remove("ABSTAIN_REASON")
+        .unwrap_or_default();
+    let summary_lines = parsed_fields.sections.remove("SUMMARY").unwrap_or_default();
 
     let changes: Vec<String> = if is_empty_finding_field(&change_lines) {
         Vec::new()
@@ -1254,42 +1204,6 @@ pub async fn execute_fidelity_pass(
     prepared: &PreparedFidelityPass,
     opts: &FidelityExecOptions<'_>,
 ) -> Result<FidelityExecResult> {
-    let invoke_opts = InvokeOptions {
-        role: DriverRole::Referee,
-        model: opts.model.clone(),
-        effort: Some(opts.effort),
-        no_session_persistence: true,
-        cook_worker: true,
-        system_prompt: Some(FIDELITY_SYSTEM_PROMPT.to_string()),
-    };
-
-    let started = Instant::now();
-    let call1_fut = invoke_driver_with_options_streaming(
-        opts.driver,
-        &prepared.prompt,
-        opts.ws_root,
-        &invoke_opts,
-        opts.log_tx,
-        opts.cancel_rx.clone(),
-    );
-    let mut inv = match opts.step_timeout {
-        Some(dur) => match tokio::time::timeout(dur, call1_fut).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(_)) if is_cancelled(opts.cancel_rx.as_ref()) => {
-                return Ok(FidelityExecResult::Cancelled);
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => bail!("fidelity check step timed out"),
-        },
-        None => match call1_fut.await {
-            Ok(v) => v,
-            Err(_) if is_cancelled(opts.cancel_rx.as_ref()) => {
-                return Ok(FidelityExecResult::Cancelled);
-            }
-            Err(e) => return Err(e),
-        },
-    };
-
     let log_fidelity_ledger = |outcome: &str, invocation: &DriverInvocation| {
         let ledger_entry = crate::ledger::build_ledger_entry(
             crate::ledger::LedgerEntryInput {
@@ -1308,24 +1222,23 @@ pub async fn execute_fidelity_pass(
         crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
     };
 
-    let parsed = match parse_fidelity_output(&inv.text) {
-        Ok(p) => p,
-        Err(parse_err) => {
-            if is_cancelled(opts.cancel_rx.as_ref()) {
-                log_fidelity_ledger("cancelled", &inv);
-                return Ok(FidelityExecResult::Cancelled);
-            }
-            let Some(retry_timeout) = compute_retry_timeout(
-                opts.step_timeout,
-                started,
-                QUOTE_RETRY_MIN_REMAINING_SECS,
-                QUOTE_RETRY_MAX_SECS,
-            ) else {
-                log_fidelity_ledger("parse_error", &inv);
-                bail!("fidelity output parse error (insufficient timeout for retry): {parse_err}");
-            };
-            let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
-            let repair_prompt = format!(
+    let (parsed, inv) = match super::exec::invoke_blind_audit_with_repair(
+        super::exec::BlindAuditInvokeParams {
+            driver_name: opts.driver_name,
+            driver: opts.driver,
+            prompt: &prepared.prompt,
+            system_prompt: FIDELITY_SYSTEM_PROMPT,
+            cwd: opts.ws_root,
+            model: opts.model.clone(),
+            effort: opts.effort,
+            step_timeout: opts.step_timeout,
+            timeout_label: "fidelity",
+            log_tx: opts.log_tx,
+            cancel_rx: opts.cancel_rx.clone(),
+        },
+        parse_fidelity_output,
+        |parse_err, prior| {
+            format!(
                 "Your previous statement-fidelity response failed validation: {parse_err}\n\
                  Re-emit ONLY the exact fenced `autocrank-fidelity` block below. Remember:\n\
                  - `EQUIVALENT` requires `CHANGES: none`.\n\
@@ -1337,46 +1250,26 @@ pub async fn execute_fidelity_pass(
                  ABSTAIN_REASON: none | <required if ABSTAIN>\n\
                  SUMMARY: <concise technical verdict>\n\
                  ```\n\nPrevious response:\n{prior}\n"
-            );
-            let mut retry_opts = invoke_opts.clone();
-            retry_opts.effort = Some(EffortLevel::Low);
-            let call2_fut = invoke_driver_with_options_streaming(
-                opts.driver,
-                &repair_prompt,
-                opts.ws_root,
-                &retry_opts,
-                opts.log_tx,
-                opts.cancel_rx.clone(),
-            );
-            match tokio::time::timeout(retry_timeout, call2_fut).await {
-                Ok(Ok(inv2)) => {
-                    let txt2 = inv2.text.clone();
-                    merge_retry_invocation(&mut inv, inv2);
-                    match parse_fidelity_output(&txt2) {
-                        Ok(p2) => p2,
-                        Err(e2) => {
-                            log_fidelity_ledger("parse_error", &inv);
-                            let preview: String = txt2.trim().chars().take(240).collect();
-                            bail!(
-                                "blind fidelity output failed validation after formatting retry ({e2}); token usage logged and `.evidence/` unchanged: {preview}"
-                            );
-                        }
-                    }
-                }
-                Ok(Err(_)) if is_cancelled(opts.cancel_rx.as_ref()) => {
-                    log_fidelity_ledger("cancelled", &inv);
-                    return Ok(FidelityExecResult::Cancelled);
-                }
-                Ok(Err(e)) => {
-                    log_fidelity_ledger("retry_error", &inv);
-                    return Err(e);
-                }
-                Err(_) => {
-                    log_fidelity_ledger("retry_timeout", &inv);
-                    bail!("fidelity formatting retry timed out");
-                }
+            )
+        },
+    )
+    .await?
+    {
+        super::exec::BlindAuditRepairOutcome::Cancelled { invocation } => {
+            if let Some(inv) = invocation {
+                log_fidelity_ledger("cancelled", &inv);
             }
+            return Ok(FidelityExecResult::Cancelled);
         }
+        super::exec::BlindAuditRepairOutcome::ParseFailed {
+            ledger_outcome,
+            error,
+            invocation,
+        } => {
+            log_fidelity_ledger(ledger_outcome, &invocation);
+            return Err(error);
+        }
+        super::exec::BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };
 
     log_fidelity_ledger(parsed.verdict.as_upper(), &inv);

@@ -4,7 +4,7 @@ use crate::merkle::{
     parse_card_ref,
 };
 use crate::model::{
-    CardKind, ConventionsFile, EpistemicState, Lifecycle, StatementAction, StatementHistoryEntry,
+    CardKind, ConventionsFile, EpistemicState, StatementAction, StatementHistoryEntry,
     ThreadConfig, ThreadStatus, VerificationMode,
 };
 use crate::workspace::{
@@ -163,9 +163,7 @@ fn check_settle_eligibility(
         let Some(doc) = td.claims.get(cid) else {
             continue;
         };
-        if doc.frontmatter.lifecycle != Lifecycle::Active
-            || doc.frontmatter.kind == CardKind::DeadEnd
-        {
+        if !doc.is_active_work_card() {
             continue;
         }
         let st = &te.states[cid];
@@ -365,8 +363,7 @@ pub fn reopen_thread(
             .claims
             .iter()
             .filter(|(cid, doc)| {
-                doc.frontmatter.lifecycle == Lifecycle::Active
-                    && doc.frontmatter.kind != CardKind::DeadEnd
+                doc.is_active_work_card()
                     && te.states.get(*cid).is_some_and(|st| st.statement_locked)
             })
             .map(|(cid, _)| cid)

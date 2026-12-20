@@ -494,9 +494,7 @@ fn append_thread_open_questions(
     let mut workspace_cited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
     for otd in ws.threads.values() {
         for ocdoc in otd.claims.values() {
-            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
-                || ocdoc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !ocdoc.is_active_work_card() {
                 continue;
             }
             for raw_src in ocdoc

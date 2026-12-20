@@ -10,7 +10,8 @@ use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, ClaimDoc, EffortLevel, is_none_like};
 use crate::referee::defs::collect_transitive_defs_workspace;
 use crate::referee::{
-    extract_last_fenced_verdict_block, parse_fidelity_output, parse_verdict_field_header,
+    BlindAuditInvokeParams, BlindAuditRepairOutcome, invoke_blind_audit_with_repair,
+    parse_fenced_fields, parse_fidelity_output, parse_unique_verdict,
 };
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Result, anyhow, bail};
@@ -499,84 +500,39 @@ pub fn compose_slot_proof_prompt(
 
 /// Deterministically parse a fenced `autocrank-slot-proof` (or fallback `autocrank-verdict`) block.
 pub fn parse_slot_proof_output(text: &str) -> Result<ParsedSlotProofOutput> {
-    let block = {
-        let primary = extract_last_fenced_verdict_block(text, "autocrank-slot-proof");
-        if primary.len() < text.len() {
-            primary
-        } else {
-            extract_last_fenced_verdict_block(text, "autocrank-verdict")
-        }
-    };
+    let mut parsed_fields = parse_fenced_fields(
+        text,
+        &["autocrank-slot-proof", "autocrank-verdict"],
+        &[],
+        &[
+            ("FINDINGS", "FINDINGS"),
+            ("MUST_FIX", "FINDINGS"),
+            ("ERRORS", "FINDINGS"),
+            ("ABSTAIN_REASON", "ABSTAIN_REASON"),
+            ("SUMMARY", "SUMMARY"),
+        ],
+        true,
+    );
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Field {
-        None,
-        Findings,
-        AbstainReason,
-        Summary,
-    }
+    let mut verdict = parse_unique_verdict(
+        &parsed_fields.verdicts,
+        "slot proof",
+        "missing parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` in slot proof audit",
+        |rest| {
+            SlotProofVerdict::parse(rest)
+                .ok_or_else(|| anyhow!("invalid or hedged slot proof `VERDICT:` value `{rest}`"))
+        },
+    )?;
 
-    let mut verdict: Option<SlotProofVerdict> = None;
-    let mut finding_lines: Vec<String> = Vec::new();
-    let mut abstain_lines: Vec<String> = Vec::new();
-    let mut summary_lines: Vec<String> = Vec::new();
-    let mut active = Field::None;
-
-    for line in block.lines() {
-        let trimmed = line.trim();
-        let mut matched_header = false;
-        if let Some((key, rest)) = parse_verdict_field_header(line) {
-            match key.as_str() {
-                "VERDICT" if !(active == Field::Summary && verdict.is_some()) => {
-                    let parsed_v = SlotProofVerdict::parse(rest).ok_or_else(|| {
-                        anyhow!("invalid or hedged slot proof `VERDICT:` value `{rest}`")
-                    })?;
-                    if let Some(prev) = verdict
-                        && prev != parsed_v
-                    {
-                        bail!("contradictory slot proof `VERDICT:` lines ({prev} vs {parsed_v})");
-                    }
-                    verdict = Some(parsed_v);
-                    active = Field::None;
-                    matched_header = true;
-                }
-                "FINDINGS" | "MUST_FIX" | "ERRORS" => {
-                    active = Field::Findings;
-                    if !rest.is_empty() {
-                        finding_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                "ABSTAIN_REASON" => {
-                    active = Field::AbstainReason;
-                    if !rest.is_empty() {
-                        abstain_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                "SUMMARY" => {
-                    active = Field::Summary;
-                    if !rest.is_empty() {
-                        summary_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                _ => {}
-            }
-        }
-        if !matched_header && !trimmed.is_empty() && !trimmed.starts_with("```") {
-            match active {
-                Field::Findings => finding_lines.push(trimmed.to_string()),
-                Field::AbstainReason => abstain_lines.push(trimmed.to_string()),
-                Field::Summary => summary_lines.push(trimmed.to_string()),
-                Field::None => {}
-            }
-        }
-    }
-
-    let mut verdict = verdict.ok_or_else(|| {
-        anyhow!("missing parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` in slot proof audit")
-    })?;
+    let finding_lines = parsed_fields
+        .sections
+        .remove("FINDINGS")
+        .unwrap_or_default();
+    let abstain_lines = parsed_fields
+        .sections
+        .remove("ABSTAIN_REASON")
+        .unwrap_or_default();
+    let summary_lines = parsed_fields.sections.remove("SUMMARY").unwrap_or_default();
 
     let findings: Vec<String> = finding_lines
         .into_iter()
@@ -669,13 +625,39 @@ fn persist_slot_receipt(
     Ok(())
 }
 
-async fn invoke_slot_audit_driver(
-    prompt: &str,
-    system_prompt: &str,
-    timeout_label: &str,
+fn record_slot_audit_ledger(
     opts: &SlotAuditExecOptions<'_>,
-) -> Result<Option<DriverInvocation>> {
-    crate::referee::invoke_blind_referee_once(crate::referee::BlindAuditInvokeParams {
+    task_type: &str,
+    slug: &str,
+    slot_id: &str,
+    hash: &str,
+    outcome: &str,
+    inv: &DriverInvocation,
+) {
+    let entry = crate::ledger::build_ledger_entry(
+        crate::ledger::LedgerEntryInput {
+            task_type,
+            role: "referee",
+            thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
+            card: Some(&format!("{slug}:{slot_id}")),
+            claim_hash_before: Some(hash),
+            claim_hash_after: Some(hash),
+            driver: opts.driver_name,
+            effort: Some(opts.effort.as_str()),
+            raw_outcome: outcome,
+        },
+        inv,
+    );
+    crate::ledger::record_run_ledger_best_effort(opts.ws_root, &entry);
+}
+
+fn slot_audit_invoke_params<'a>(
+    prompt: &'a str,
+    system_prompt: &'a str,
+    timeout_label: &'a str,
+    opts: &'a SlotAuditExecOptions<'a>,
+) -> BlindAuditInvokeParams<'a> {
+    BlindAuditInvokeParams {
         driver_name: opts.driver_name,
         driver: opts.driver,
         prompt,
@@ -687,8 +669,7 @@ async fn invoke_slot_audit_driver(
         timeout_label,
         log_tx: opts.log_tx,
         cancel_rx: opts.cancel_rx.clone(),
-    })
-    .await
+    }
 }
 
 fn non_empty_override(opt: Option<&str>, fallback: String) -> String {
@@ -697,7 +678,8 @@ fn non_empty_override(opt: Option<&str>, fallback: String) -> String {
         .unwrap_or(fallback)
 }
 
-/// Run the blind Statement Fidelity referee on one manuscript slot using an external driver.
+/// Run the blind Statement Fidelity referee on one manuscript slot using an external driver
+/// (with at most one lightweight `EffortLevel::Low` format-repair retry).
 pub async fn run_slot_fidelity_with_driver(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
@@ -712,36 +694,67 @@ pub async fn run_slot_fidelity_with_driver(
         );
     }
     let (slot_id, prompt, fp) = compose_slot_fidelity_prompt(ws, ws_eval, insp, raw_slot)?;
-    let Some(inv) =
-        invoke_slot_audit_driver(&prompt, SLOT_FIDELITY_SYSTEM_PROMPT, "slot fidelity", opts)
-            .await?
-    else {
-        return Ok(SlotFidelityRunResult::Cancelled);
-    };
-    let parsed = match parse_fidelity_output(&inv.text) {
-        Ok(p) => p,
-        Err(e) => {
-            let err_entry = crate::ledger::build_ledger_entry(
-                crate::ledger::LedgerEntryInput {
-                    task_type: "manuscript_slot_fidelity",
-                    role: "referee",
-                    thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
-                    card: Some(&format!("{}:{slot_id}", insp.slug)),
-                    claim_hash_before: Some(&fp.slot_stmt_sha12),
-                    claim_hash_after: Some(&fp.slot_stmt_sha12),
-                    driver: opts.driver_name,
-                    effort: Some(opts.effort.as_str()),
-                    raw_outcome: "PARSE_ERROR",
-                },
-                &inv,
+    let (parsed, inv) = match invoke_blind_audit_with_repair(
+        slot_audit_invoke_params(&prompt, SLOT_FIDELITY_SYSTEM_PROMPT, "slot fidelity", opts),
+        parse_fidelity_output,
+        |parse_err, prior| {
+            let err_clean = parse_err
+                .replace("[BEFORE:L]", "[CANONICAL:L]")
+                .replace("[AFTER:M]", "[MANUSCRIPT:M]");
+            format!(
+                "Your previous statement-fidelity response failed validation: {err_clean}\n\
+                 Re-emit ONLY the exact fenced `autocrank-fidelity` block:\n\
+                 ```autocrank-fidelity\n\
+                 VERDICT: EQUIVALENT | STRONGER | WEAKENED | DIFFERENT | ABSTAIN\n\
+                 CHANGES: none | <[CANONICAL:L] \"quote\" vs [MANUSCRIPT:M] \"quote\" — delta>\n\
+                 ABSTAIN_REASON: none | <required if ABSTAIN>\n\
+                 SUMMARY: <concise technical verdict>\n\
+                 ```\n\nPrevious response:\n{prior}\n"
+            )
+        },
+    )
+    .await?
+    {
+        BlindAuditRepairOutcome::Cancelled { invocation } => {
+            if let Some(inv) = invocation {
+                record_slot_audit_ledger(
+                    opts,
+                    "manuscript_slot_fidelity",
+                    &insp.slug,
+                    &slot_id,
+                    &fp.slot_stmt_sha12,
+                    "cancelled",
+                    &inv,
+                );
+            }
+            return Ok(SlotFidelityRunResult::Cancelled);
+        }
+        BlindAuditRepairOutcome::ParseFailed {
+            ledger_outcome,
+            error,
+            invocation,
+        } => {
+            let outcome = if ledger_outcome == "parse_error" {
+                "PARSE_ERROR"
+            } else {
+                ledger_outcome
+            };
+            record_slot_audit_ledger(
+                opts,
+                "manuscript_slot_fidelity",
+                &insp.slug,
+                &slot_id,
+                &fp.slot_stmt_sha12,
+                outcome,
+                &invocation,
             );
-            crate::ledger::record_run_ledger_best_effort(opts.ws_root, &err_entry);
-            let msg = e
+            let msg = error
                 .to_string()
                 .replace("[BEFORE:L]", "[CANONICAL:L]")
                 .replace("[AFTER:M]", "[MANUSCRIPT:M]");
             bail!("{msg}");
         }
+        BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };
     let verdict = SlotFidelityVerdict::from(parsed.verdict);
     let rec = SlotFidelityRecord {
@@ -758,21 +771,15 @@ pub async fn run_slot_fidelity_with_driver(
         extra: BTreeMap::new(),
     };
     let outcome_str = verdict.to_string();
-    let ledger_entry = crate::ledger::build_ledger_entry(
-        crate::ledger::LedgerEntryInput {
-            task_type: "manuscript_slot_fidelity",
-            role: "referee",
-            thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
-            card: Some(&format!("{}:{slot_id}", insp.slug)),
-            claim_hash_before: Some(&fp.slot_stmt_sha12),
-            claim_hash_after: Some(&fp.slot_stmt_sha12),
-            driver: opts.driver_name,
-            effort: Some(opts.effort.as_str()),
-            raw_outcome: &outcome_str,
-        },
+    record_slot_audit_ledger(
+        opts,
+        "manuscript_slot_fidelity",
+        &insp.slug,
+        &slot_id,
+        &fp.slot_stmt_sha12,
+        &outcome_str,
         &inv,
     );
-    crate::ledger::record_run_ledger_best_effort(opts.ws_root, &ledger_entry);
 
     let _guard = match opts.evidence_lock {
         Some(m) => Some(m.lock().await),
@@ -790,7 +797,8 @@ pub async fn run_slot_fidelity_with_driver(
     )))
 }
 
-/// Run the blind Proof Audit referee on one manuscript slot using an external driver.
+/// Run the blind Proof Audit referee on one manuscript slot using an external driver
+/// (with at most one lightweight `EffortLevel::Low` format-repair retry).
 pub async fn run_slot_proof_audit_with_driver(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
@@ -805,32 +813,60 @@ pub async fn run_slot_proof_audit_with_driver(
         );
     }
     let (slot_id, prompt, fp) = compose_slot_proof_prompt(ws, ws_eval, insp, raw_slot)?;
-    let Some(inv) =
-        invoke_slot_audit_driver(&prompt, SLOT_PROOF_SYSTEM_PROMPT, "slot proof audit", opts)
-            .await?
-    else {
-        return Ok(SlotProofRunResult::Cancelled);
-    };
-    let parsed = match parse_slot_proof_output(&inv.text) {
-        Ok(p) => p,
-        Err(e) => {
-            let err_entry = crate::ledger::build_ledger_entry(
-                crate::ledger::LedgerEntryInput {
-                    task_type: "manuscript_slot_proof",
-                    role: "referee",
-                    thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
-                    card: Some(&format!("{}:{slot_id}", insp.slug)),
-                    claim_hash_before: Some(&fp.slot_proof_sha12),
-                    claim_hash_after: Some(&fp.slot_proof_sha12),
-                    driver: opts.driver_name,
-                    effort: Some(opts.effort.as_str()),
-                    raw_outcome: "PARSE_ERROR",
-                },
-                &inv,
-            );
-            crate::ledger::record_run_ledger_best_effort(opts.ws_root, &err_entry);
-            return Err(e);
+    let (parsed, inv) = match invoke_blind_audit_with_repair(
+        slot_audit_invoke_params(&prompt, SLOT_PROOF_SYSTEM_PROMPT, "slot proof audit", opts),
+        parse_slot_proof_output,
+        |parse_err, prior| {
+            format!(
+                "Your previous slot proof audit response failed validation: {parse_err}\n\
+                 Re-emit ONLY the exact fenced `autocrank-slot-proof` block:\n\
+                 ```autocrank-slot-proof\n\
+                 VERDICT: PASS | GAP | FAIL | ABSTAIN\n\
+                 FINDINGS: none | <[PROOF:L] \"quote\" — concrete mathematical issue>\n\
+                 ABSTAIN_REASON: none | <required if ABSTAIN>\n\
+                 SUMMARY: <concise technical verdict>\n\
+                 ```\n\nPrevious response:\n{prior}\n"
+            )
+        },
+    )
+    .await?
+    {
+        BlindAuditRepairOutcome::Cancelled { invocation } => {
+            if let Some(inv) = invocation {
+                record_slot_audit_ledger(
+                    opts,
+                    "manuscript_slot_proof",
+                    &insp.slug,
+                    &slot_id,
+                    &fp.slot_proof_sha12,
+                    "cancelled",
+                    &inv,
+                );
+            }
+            return Ok(SlotProofRunResult::Cancelled);
         }
+        BlindAuditRepairOutcome::ParseFailed {
+            ledger_outcome,
+            error,
+            invocation,
+        } => {
+            let outcome = if ledger_outcome == "parse_error" {
+                "PARSE_ERROR"
+            } else {
+                ledger_outcome
+            };
+            record_slot_audit_ledger(
+                opts,
+                "manuscript_slot_proof",
+                &insp.slug,
+                &slot_id,
+                &fp.slot_proof_sha12,
+                outcome,
+                &invocation,
+            );
+            return Err(error);
+        }
+        BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };
     let rec = SlotProofAuditRecord {
         card_merkle_hash: fp.card_merkle_hash.clone(),
@@ -848,21 +884,15 @@ pub async fn run_slot_proof_audit_with_driver(
         extra: BTreeMap::new(),
     };
     let outcome_str = parsed.verdict.to_string();
-    let ledger_entry = crate::ledger::build_ledger_entry(
-        crate::ledger::LedgerEntryInput {
-            task_type: "manuscript_slot_proof",
-            role: "referee",
-            thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
-            card: Some(&format!("{}:{slot_id}", insp.slug)),
-            claim_hash_before: Some(&fp.slot_proof_sha12),
-            claim_hash_after: Some(&fp.slot_proof_sha12),
-            driver: opts.driver_name,
-            effort: Some(opts.effort.as_str()),
-            raw_outcome: &outcome_str,
-        },
+    record_slot_audit_ledger(
+        opts,
+        "manuscript_slot_proof",
+        &insp.slug,
+        &slot_id,
+        &fp.slot_proof_sha12,
+        &outcome_str,
         &inv,
     );
-    crate::ledger::record_run_ledger_best_effort(opts.ws_root, &ledger_entry);
 
     let _guard = match opts.evidence_lock {
         Some(m) => Some(m.lock().await),

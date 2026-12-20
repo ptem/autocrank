@@ -304,9 +304,7 @@ pub fn compute_thread_graph(ws: &Workspace) -> ThreadGraph {
             }
         }
         for (cid, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !doc.is_active_work_card() {
                 continue;
             }
             for raw_dep in &doc.frontmatter.deps {
@@ -384,12 +382,7 @@ pub fn compute_thread_graph(ws: &Workspace) -> ThreadGraph {
             .config
             .exports
             .iter()
-            .filter(|cid| {
-                td.claims.get(*cid).is_some_and(|d| {
-                    d.frontmatter.lifecycle == Lifecycle::Active
-                        && d.frontmatter.kind != CardKind::DeadEnd
-                })
-            })
+            .filter(|cid| td.claims.get(*cid).is_some_and(|d| d.is_active_work_card()))
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -406,9 +399,7 @@ pub fn compute_thread_graph(ws: &Workspace) -> ThreadGraph {
         // collapsed-lane fallback when `public_cards` is empty.
         let mut depended_in_thread: BTreeSet<String> = BTreeSet::new();
         for doc in td.claims.values() {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !doc.is_active_work_card() {
                 continue;
             }
             for raw_dep in &doc.frontmatter.deps {
@@ -421,11 +412,7 @@ pub fn compute_thread_graph(ws: &Workspace) -> ThreadGraph {
         let terminal_cards: Vec<String> = td
             .claims
             .iter()
-            .filter(|(cid, doc)| {
-                doc.frontmatter.lifecycle == Lifecycle::Active
-                    && doc.frontmatter.kind != CardKind::DeadEnd
-                    && !depended_in_thread.contains(*cid)
-            })
+            .filter(|(cid, doc)| doc.is_active_work_card() && !depended_in_thread.contains(*cid))
             .map(|(cid, _)| cid.clone())
             .collect();
 

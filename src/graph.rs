@@ -102,71 +102,26 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
             human_verified: false,
         };
     }
-    if st.statement_lock_broken {
+    if let Some(issue) = st.primary_issue() {
+        let (tone, code) = match issue {
+            PrimaryIssue::StatementLockBroken => ("err", "LOCK!"),
+            PrimaryIssue::Cycle => ("err", "CYCLE"),
+            PrimaryIssue::Falsified | PrimaryIssue::FailedCheck => ("err", "FAIL"),
+            PrimaryIssue::CorruptEvidence => ("err", "ERR"),
+            PrimaryIssue::RefereeGap => ("err", "GAP"),
+            PrimaryIssue::BrokenReference => ("err", "LINK"),
+            PrimaryIssue::SuspectSource => ("err", "SUSP"),
+            PrimaryIssue::RefereeAbstain | PrimaryIssue::RefereeAbstainNote => ("warn", "ABST"),
+            PrimaryIssue::CheckModifiedSinceReferee => ("warn", "STALE"),
+        };
         return CardStatusGlyph {
-            tone: "err",
-            quiet_code: "LOCK!",
-            header_code: "LOCK!",
+            tone,
+            quiet_code: code,
+            header_code: code,
             human_verified: false,
         };
     }
-    if st.state == EpistemicState::Cycle {
-        return CardStatusGlyph {
-            tone: "err",
-            quiet_code: "CYCLE",
-            header_code: "CYCLE",
-            human_verified: false,
-        };
-    }
-    if st.state == EpistemicState::Falsified || st.has_failed_check {
-        return CardStatusGlyph {
-            tone: "err",
-            quiet_code: "FAIL",
-            header_code: "FAIL",
-            human_verified: false,
-        };
-    }
-    if st.has_direct_corrupt_evidence() {
-        return CardStatusGlyph {
-            tone: "err",
-            quiet_code: "ERR",
-            header_code: "ERR",
-            human_verified: false,
-        };
-    }
-    if st.state == EpistemicState::RefereeGap || st.has_direct_unwaived_gap() {
-        return CardStatusGlyph {
-            tone: "err",
-            quiet_code: "GAP",
-            header_code: "GAP",
-            human_verified: false,
-        };
-    }
-    if st.has_direct_broken_ref() {
-        return CardStatusGlyph {
-            tone: "err",
-            quiet_code: "LINK",
-            header_code: "LINK",
-            human_verified: false,
-        };
-    }
-    if st.has_suspect_taint() {
-        return CardStatusGlyph {
-            tone: "err",
-            quiet_code: "SUSP",
-            header_code: "SUSP",
-            human_verified: false,
-        };
-    }
-    if st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint() {
-        return CardStatusGlyph {
-            tone: "warn",
-            quiet_code: "ABST",
-            header_code: "ABST",
-            human_verified: false,
-        };
-    }
-    if st.state == EpistemicState::Stale || st.check_modified_since_referee {
+    if st.state == EpistemicState::Stale {
         return CardStatusGlyph {
             tone: "warn",
             quiet_code: "STALE",
@@ -330,9 +285,7 @@ pub fn direct_card_uses(ws: &Workspace, target_thread: &str, target_card: &str) 
     let mut uses = Vec::new();
     for (t_slug, td) in &ws.threads {
         for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !doc.is_active_work_card() {
                 continue;
             }
             if doc.frontmatter.deps.iter().any(|raw| {
@@ -355,9 +308,7 @@ pub(crate) fn precompute_direct_uses(ws: &Workspace) -> BTreeMap<CardKey, usize>
     let mut counts: BTreeMap<CardKey, usize> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for doc in td.claims.values() {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !doc.is_active_work_card() {
                 continue;
             }
             let mut seen_for_card = BTreeSet::new();
@@ -850,9 +801,7 @@ fn collect_scope_cards(
         GraphScope::Thread(slug) => {
             if let Some(td) = ws.threads.get(slug) {
                 for (cid, doc) in &td.claims {
-                    if doc.frontmatter.lifecycle == Lifecycle::Active
-                        && doc.frontmatter.kind != CardKind::DeadEnd
-                    {
+                    if doc.is_active_work_card() {
                         primary_cards.insert(CardKey::new(slug, cid));
                     }
                 }

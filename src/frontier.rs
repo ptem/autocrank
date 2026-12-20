@@ -64,9 +64,7 @@ pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardK
     let Some(target_doc) = ws.card(&target.thread, &target.card) else {
         return cone;
     };
-    if target_doc.frontmatter.lifecycle != Lifecycle::Active
-        || target_doc.frontmatter.kind == CardKind::DeadEnd
-    {
+    if !target_doc.is_active_work_card() {
         return cone;
     }
     let mut q = VecDeque::new();
@@ -77,10 +75,7 @@ pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardK
         let Some(doc) = ws.card(&cur.thread, &cur.card) else {
             continue;
         };
-        if cur != *target
-            && (doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd)
-        {
+        if cur != *target && (!doc.is_active_work_card()) {
             continue;
         }
         for raw_dep in &doc.frontmatter.deps {
@@ -161,9 +156,7 @@ pub fn build_reverse_adjacency(ws: &Workspace) -> BTreeMap<CardKey, Vec<CardKey>
     let mut rev_adj: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !doc.is_active_work_card() {
                 continue;
             }
             let me = CardKey::new(t_slug, c_id);
@@ -258,9 +251,7 @@ pub fn compute_effective_priorities(
             let Some(dep_doc) = ws.card(dt, dc) else {
                 continue;
             };
-            if dep_doc.frontmatter.lifecycle != Lifecycle::Active
-                || dep_doc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !dep_doc.is_active_work_card() {
                 continue;
             }
             let dk = CardKey::new(dt, dc);
@@ -273,9 +264,7 @@ pub fn compute_effective_priorities(
     let mut out = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !doc.is_active_work_card() {
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
@@ -365,9 +354,7 @@ pub fn compute_next_frontier_for(
         let settled_default_skip =
             cone.is_none() && thread_filter.is_none() && td.config.status == ThreadStatus::Settled;
         for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !doc.is_active_work_card() {
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);

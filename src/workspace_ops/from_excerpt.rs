@@ -145,9 +145,7 @@ fn collect_excerpt_citers(
     let mut trans_set: BTreeSet<CardKey> = BTreeSet::new();
     for (ot_slug, otd) in &ws.threads {
         for (oc_id, ocdoc) in &otd.claims {
-            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
-                || ocdoc.frontmatter.kind == CardKind::DeadEnd
-            {
+            if !ocdoc.is_active_work_card() {
                 continue;
             }
             let seeds: Vec<(String, String)> = ocdoc
@@ -177,9 +175,10 @@ fn collect_excerpt_citers(
     let rev_adj = crate::frontier::build_reverse_adjacency(ws);
     let seed_citers: Vec<CardKey> = direct_set.iter().chain(trans_set.iter()).cloned().collect();
     for dk in crate::frontier::collect_downstream_cards(&rev_adj, seed_citers) {
-        if ws.card(&dk.thread, &dk.card).is_some_and(|d| {
-            d.frontmatter.lifecycle == Lifecycle::Active && d.frontmatter.kind != CardKind::DeadEnd
-        }) && !direct_set.contains(&dk)
+        if ws
+            .card(&dk.thread, &dk.card)
+            .is_some_and(|d| d.is_active_work_card())
+            && !direct_set.contains(&dk)
         {
             trans_set.insert(dk);
         }

@@ -3,7 +3,7 @@ use super::{
     ThreadLane, barycenter_order, kind_sort_rank,
 };
 use crate::merkle::{CardKey, WorkspaceEvaluation};
-use crate::model::{CardKind, ClaimDoc, Lifecycle, ThreadStatus};
+use crate::model::{ClaimDoc, ThreadStatus};
 use crate::workspace::Workspace;
 use crate::workspace_ops::ThreadGraph;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -110,9 +110,7 @@ pub(super) fn collect_workspace_scope_cards(
             continue;
         }
         for (cid, doc) in &td.claims {
-            if doc.frontmatter.lifecycle == Lifecycle::Active
-                && doc.frontmatter.kind != CardKind::DeadEnd
-            {
+            if doc.is_active_work_card() {
                 primary_cards.insert(CardKey::new(&t_slug, cid));
             }
         }

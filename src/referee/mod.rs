@@ -519,117 +519,175 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     Ok((parsed.verdict, parsed.notes))
 }
 
-pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> {
-    let block = extract_last_fenced_verdict_block(text, "autocrank-verdict");
+pub(crate) struct ParsedFencedFields {
+    pub verdicts: Vec<String>,
+    pub scalars: BTreeMap<String, Vec<String>>,
+    pub sections: BTreeMap<String, Vec<String>>,
+    pub stray_after_verdict: Vec<String>,
+}
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Field {
-        None,
-        CriticalErrors,
-        Gaps,
-        AbstainReason,
-        UnusedHypotheses,
-        Summary,
+/// Extract the last fenced block matching any tag in `fence_tags` (falling back to full `text`)
+/// and parse `KEY: value` headers + continuation lines into canonical sections.
+///
+/// - `scalar_keys`: single-line header keys (e.g. `PROOF_AUDIT`) stored in `scalars`.
+/// - `section_aliases`: `(header_key, canonical_section)` pairs for multiline sections.
+/// - `trim_lines`: when `true`, skips blank lines and ```` ``` ```` lines and trims continuation lines.
+pub(crate) fn parse_fenced_fields(
+    text: &str,
+    fence_tags: &[&str],
+    scalar_keys: &[&str],
+    section_aliases: &[(&str, &str)],
+    trim_lines: bool,
+) -> ParsedFencedFields {
+    let mut block = text;
+    for tag in fence_tags {
+        let candidate = extract_last_fenced_verdict_block(text, tag);
+        if candidate.len() < text.len() {
+            block = candidate;
+            break;
+        }
     }
 
-    let mut verdict: Option<RefereeVerdict> = None;
-    let mut proof_audit: Option<SubcheckStatus> = None;
-    let mut check_audit: Option<SubcheckStatus> = None;
-    let mut excerpt_coverage: Option<SubcheckStatus> = None;
-    let mut critical_lines = Vec::new();
-    let mut gap_lines = Vec::new();
-    let mut abstain_lines = Vec::new();
-    let mut unused_lines = Vec::new();
-    let mut summary_lines = Vec::new();
-    let mut active = Field::None;
+    let mut verdicts = Vec::new();
+    let mut scalars: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut sections: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut stray_after_verdict = Vec::new();
+    let mut active_section: Option<&str> = None;
 
     for line in block.lines() {
         let mut matched_header = false;
         if let Some((key, rest)) = parse_verdict_field_header(line) {
-            match key.as_str() {
-                "VERDICT" if !(active == Field::Summary && verdict.is_some()) => {
-                    let parsed_v = parse_single_verdict_token(rest)
-                        .and_then(|tok| RefereeVerdict::parse(&tok))
-                        .ok_or_else(|| anyhow!("invalid or hedged `VERDICT:` value `{rest}`"))?;
-                    if let Some(prev) = verdict
-                        && prev != parsed_v
-                    {
-                        bail!(
-                            "contradictory `VERDICT:` lines in referee output ({prev} vs {parsed_v})"
-                        );
-                    }
-                    verdict = Some(parsed_v);
-                    active = Field::None;
-                    matched_header = true;
+            if key == "VERDICT" && !(active_section == Some("SUMMARY") && !verdicts.is_empty()) {
+                verdicts.push(rest.to_string());
+                active_section = None;
+                matched_header = true;
+            } else if scalar_keys.contains(&key.as_str()) {
+                scalars.entry(key).or_default().push(rest.to_string());
+                active_section = None;
+                matched_header = true;
+            } else if let Some(&(_, canonical)) =
+                section_aliases.iter().find(|&&(alias, _)| alias == key)
+            {
+                active_section = Some(canonical);
+                if !rest.is_empty() {
+                    sections
+                        .entry(canonical.to_string())
+                        .or_default()
+                        .push(rest.to_string());
                 }
-                "PROOF_AUDIT" => {
-                    proof_audit = Some(parse_subcheck_status("PROOF_AUDIT", rest)?);
-                    active = Field::None;
-                    matched_header = true;
-                }
-                "CHECK_AUDIT" => {
-                    check_audit = Some(parse_subcheck_status("CHECK_AUDIT", rest)?);
-                    active = Field::None;
-                    matched_header = true;
-                }
-                "EXCERPT_COVERAGE" => {
-                    excerpt_coverage = Some(parse_subcheck_status("EXCERPT_COVERAGE", rest)?);
-                    active = Field::None;
-                    matched_header = true;
-                }
-                "CRITICAL_ERRORS" => {
-                    active = Field::CriticalErrors;
-                    if !rest.is_empty() {
-                        critical_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                "GAPS" => {
-                    active = Field::Gaps;
-                    if !rest.is_empty() {
-                        gap_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                "ABSTAIN_REASON" => {
-                    active = Field::AbstainReason;
-                    if !rest.is_empty() {
-                        abstain_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                "UNUSED_HYPOTHESES" => {
-                    active = Field::UnusedHypotheses;
-                    if !rest.is_empty() {
-                        unused_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                "SUMMARY" => {
-                    active = Field::Summary;
-                    if !rest.is_empty() {
-                        summary_lines.push(rest.to_string());
-                    }
-                    matched_header = true;
-                }
-                _ => {}
+                matched_header = true;
             }
         }
         if !matched_header {
-            match active {
-                Field::CriticalErrors => critical_lines.push(line.to_string()),
-                Field::Gaps => gap_lines.push(line.to_string()),
-                Field::AbstainReason => abstain_lines.push(line.to_string()),
-                Field::UnusedHypotheses => unused_lines.push(line.to_string()),
-                Field::Summary => summary_lines.push(line.to_string()),
-                Field::None => {}
+            let trimmed = line.trim();
+            if let Some(sec) = active_section {
+                if trim_lines {
+                    if !trimmed.is_empty() && !trimmed.starts_with("```") {
+                        sections
+                            .entry(sec.to_string())
+                            .or_default()
+                            .push(trimmed.to_string());
+                    }
+                } else {
+                    sections
+                        .entry(sec.to_string())
+                        .or_default()
+                        .push(line.to_string());
+                }
+            } else if !verdicts.is_empty() && !trimmed.is_empty() && !trimmed.starts_with("```") {
+                stray_after_verdict.push(trimmed.to_string());
             }
         }
     }
 
-    let mut verdict = verdict.ok_or_else(|| {
-        anyhow!("could not parse `VERDICT: PASS | GAP | FAIL | ABSTAIN` from referee output")
-    })?;
+    ParsedFencedFields {
+        verdicts,
+        scalars,
+        sections,
+        stray_after_verdict,
+    }
+}
+
+/// Parse all `VERDICT:` lines collected by `parse_fenced_fields`, rejecting invalid/hedged or
+/// contradictory values.
+pub(crate) fn parse_unique_verdict<V: Copy + PartialEq + std::fmt::Display>(
+    raw_verdicts: &[String],
+    label: &str,
+    missing_msg: &str,
+    parse_one: impl Fn(&str) -> Result<V>,
+) -> Result<V> {
+    let mut verdict: Option<V> = None;
+    for raw in raw_verdicts {
+        let parsed = parse_one(raw)?;
+        if let Some(prev) = verdict
+            && prev != parsed
+        {
+            bail!("contradictory {label} `VERDICT:` lines ({prev} vs {parsed})");
+        }
+        verdict = Some(parsed);
+    }
+    verdict.ok_or_else(|| anyhow!("{missing_msg}"))
+}
+
+pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> {
+    let mut parsed_fields = parse_fenced_fields(
+        text,
+        &["autocrank-verdict"],
+        &["PROOF_AUDIT", "CHECK_AUDIT", "EXCERPT_COVERAGE"],
+        &[
+            ("CRITICAL_ERRORS", "CRITICAL_ERRORS"),
+            ("GAPS", "GAPS"),
+            ("ABSTAIN_REASON", "ABSTAIN_REASON"),
+            ("UNUSED_HYPOTHESES", "UNUSED_HYPOTHESES"),
+            ("SUMMARY", "SUMMARY"),
+        ],
+        false,
+    );
+
+    let mut verdict = parse_unique_verdict(
+        &parsed_fields.verdicts,
+        "referee",
+        "could not parse `VERDICT: PASS | GAP | FAIL | ABSTAIN` from referee output",
+        |rest| {
+            parse_single_verdict_token(rest)
+                .and_then(|tok| RefereeVerdict::parse(&tok))
+                .ok_or_else(|| anyhow!("invalid or hedged `VERDICT:` value `{rest}`"))
+        },
+    )?;
+
+    let parse_unique_subcheck = |field: &str| -> Result<Option<SubcheckStatus>> {
+        let mut out: Option<SubcheckStatus> = None;
+        if let Some(vals) = parsed_fields.scalars.get(field) {
+            for rest in vals {
+                let st = parse_subcheck_status(field, rest)?;
+                if let Some(prev) = out
+                    && prev != st
+                {
+                    bail!("contradictory `{field}:` lines in referee output ({prev:?} vs {st:?})");
+                }
+                out = Some(st);
+            }
+        }
+        Ok(out)
+    };
+    let proof_audit = parse_unique_subcheck("PROOF_AUDIT")?;
+    let check_audit = parse_unique_subcheck("CHECK_AUDIT")?;
+    let excerpt_coverage = parse_unique_subcheck("EXCERPT_COVERAGE")?;
+
+    let critical_lines = parsed_fields
+        .sections
+        .remove("CRITICAL_ERRORS")
+        .unwrap_or_default();
+    let gap_lines = parsed_fields.sections.remove("GAPS").unwrap_or_default();
+    let mut abstain_lines = parsed_fields
+        .sections
+        .remove("ABSTAIN_REASON")
+        .unwrap_or_default();
+    let unused_lines = parsed_fields
+        .sections
+        .remove("UNUSED_HYPOTHESES")
+        .unwrap_or_default();
+    let summary_lines = parsed_fields.sections.remove("SUMMARY").unwrap_or_default();
 
     let has_critical = !is_empty_finding_field(&critical_lines);
     let has_gaps = !is_empty_finding_field(&gap_lines);

@@ -164,6 +164,133 @@ pub(crate) async fn invoke_blind_referee_once(
     Ok(Some(inv))
 }
 
+pub(crate) enum BlindAuditRepairOutcome<T> {
+    Cancelled {
+        invocation: Option<DriverInvocation>,
+    },
+    Parsed {
+        parsed: T,
+        invocation: DriverInvocation,
+    },
+    ParseFailed {
+        ledger_outcome: &'static str,
+        error: anyhow::Error,
+        invocation: DriverInvocation,
+    },
+}
+
+/// Run a blind referee call with at most one lightweight `EffortLevel::Low` format-repair retry
+/// when the first response fails deterministic verdict parsing. Shared across statement fidelity,
+/// manuscript slot audits, and whole-manuscript seam audits.
+pub(crate) async fn invoke_blind_audit_with_repair<T, P, R>(
+    params: BlindAuditInvokeParams<'_>,
+    mut parse: P,
+    mut build_repair_prompt: R,
+) -> Result<BlindAuditRepairOutcome<T>>
+where
+    P: FnMut(&str) -> Result<T>,
+    R: FnMut(&str, &str) -> String,
+{
+    let started = Instant::now();
+    let driver_name = params.driver_name;
+    let driver = params.driver;
+    let system_prompt = params.system_prompt;
+    let cwd = params.cwd;
+    let model = params.model.clone();
+    let step_timeout = params.step_timeout;
+    let timeout_label = params.timeout_label;
+    let log_tx = params.log_tx;
+    let cancel_rx = params.cancel_rx.clone();
+
+    let Some(mut inv) = invoke_blind_referee_once(params).await? else {
+        return Ok(BlindAuditRepairOutcome::Cancelled { invocation: None });
+    };
+    match parse(&inv.text) {
+        Ok(parsed) => Ok(BlindAuditRepairOutcome::Parsed {
+            parsed,
+            invocation: inv,
+        }),
+        Err(parse_err) => {
+            if is_cancelled(cancel_rx.as_ref()) {
+                return Ok(BlindAuditRepairOutcome::Cancelled {
+                    invocation: Some(inv),
+                });
+            }
+            let Some(retry_timeout) = compute_retry_timeout(
+                step_timeout,
+                started,
+                QUOTE_RETRY_MIN_REMAINING_SECS,
+                QUOTE_RETRY_MAX_SECS,
+            ) else {
+                return Ok(BlindAuditRepairOutcome::ParseFailed {
+                    ledger_outcome: "parse_error",
+                    error: anyhow!(
+                        "{timeout_label} output parse error (insufficient timeout for retry): {parse_err}"
+                    ),
+                    invocation: inv,
+                });
+            };
+            let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
+            let repair_prompt = build_repair_prompt(&parse_err.to_string(), &prior);
+            let retry_opts = InvokeOptions {
+                role: DriverRole::Referee,
+                model,
+                effort: Some(EffortLevel::Low),
+                no_session_persistence: true,
+                cook_worker: true,
+                system_prompt: Some(system_prompt.into()),
+            };
+            let call2_fut = invoke_driver_with_options_streaming(
+                driver,
+                &repair_prompt,
+                cwd,
+                &retry_opts,
+                log_tx,
+                cancel_rx.clone(),
+            );
+            match tokio::time::timeout(retry_timeout, call2_fut).await {
+                Ok(Ok(inv2)) => {
+                    let txt2 = inv2.text.clone();
+                    merge_retry_invocation(&mut inv, inv2);
+                    match parse(&txt2) {
+                        Ok(parsed) => Ok(BlindAuditRepairOutcome::Parsed {
+                            parsed,
+                            invocation: inv,
+                        }),
+                        Err(e2) => {
+                            let preview: String = txt2.trim().chars().take(240).collect();
+                            Ok(BlindAuditRepairOutcome::ParseFailed {
+                                ledger_outcome: "parse_error",
+                                error: anyhow!(
+                                    "blind {timeout_label} output failed validation after formatting retry ({e2}); token usage logged and `.evidence/` unchanged: {preview}"
+                                ),
+                                invocation: inv,
+                            })
+                        }
+                    }
+                }
+                Ok(Err(_)) if is_cancelled(cancel_rx.as_ref()) => {
+                    Ok(BlindAuditRepairOutcome::Cancelled {
+                        invocation: Some(inv),
+                    })
+                }
+                Ok(Err(e)) => Ok(BlindAuditRepairOutcome::ParseFailed {
+                    ledger_outcome: "retry_error",
+                    error: e,
+                    invocation: inv,
+                }),
+                Err(_) => Ok(BlindAuditRepairOutcome::ParseFailed {
+                    ledger_outcome: "retry_timeout",
+                    error: anyhow!(
+                        "{timeout_label} formatting retry for `{driver_name}` timed out"
+                    ),
+                    invocation: inv,
+                }),
+            }
+        }
+    }
+}
+
 pub(super) fn merge_retry_invocation(base: &mut DriverInvocation, retry: DriverInvocation) {
     base.requests.extend(retry.requests);
     base.wall_ms += retry.wall_ms;

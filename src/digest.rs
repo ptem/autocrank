@@ -111,8 +111,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             .iter()
             .filter(|(id, doc)| {
                 let st = &eval.states[*id];
-                doc.frontmatter.lifecycle == Lifecycle::Active
-                    && doc.frontmatter.kind != CardKind::DeadEnd
+                doc.is_active_work_card()
                     && (st.statement_lock_broken
                         || st.has_failed_check
                         || st.has_blocking_taint()

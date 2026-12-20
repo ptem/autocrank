@@ -563,61 +563,72 @@ fn classify_active_claim(
     st: &DerivedClaimState,
     ev_opt: Option<&EvidenceFile>,
 ) -> ClaimTier {
-    if st.statement_lock_broken {
-        return ClaimTier::SectionZero {
-            reason: "LOCK! statement lock broken".into(),
-            detail: "Statement edited after lock; unlock or restore statement.".into(),
-        };
-    }
-    if st.state == EpistemicState::Cycle {
-        return ClaimTier::SectionZero {
-            reason: "Dependency cycle".into(),
-            detail: st.taints.join("; "),
-        };
-    }
-    if st.state == EpistemicState::Falsified {
-        let detail = ev_opt
-            .and_then(|e| e.referee.as_ref())
-            .filter(|r| r.verdict == RefereeVerdict::Fail && st.matches_receipt_hash(&r.claim_hash))
-            .and_then(|r| r.lead_finding(140))
-            .unwrap_or_else(|| "Bound check failed or referee returned FAIL.".into());
-        return ClaimTier::SectionZero {
-            reason: "Falsified".into(),
-            detail,
-        };
-    }
-    if st.has_failed_check {
-        return ClaimTier::SectionZero {
-            reason: "Failed bound check".into(),
-            detail: "One or more bound checks failed on current hash.".into(),
-        };
+    match st.primary_issue() {
+        Some(PrimaryIssue::StatementLockBroken) => {
+            return ClaimTier::SectionZero {
+                reason: "LOCK! statement lock broken".into(),
+                detail: "Statement edited after lock; unlock or restore statement.".into(),
+            };
+        }
+        Some(PrimaryIssue::Cycle) => {
+            return ClaimTier::SectionZero {
+                reason: "Dependency cycle".into(),
+                detail: st.taints.join("; "),
+            };
+        }
+        Some(PrimaryIssue::Falsified) => {
+            let detail = ev_opt
+                .and_then(|e| e.referee.as_ref())
+                .filter(|r| {
+                    r.verdict == RefereeVerdict::Fail && st.matches_receipt_hash(&r.claim_hash)
+                })
+                .and_then(|r| r.lead_finding(140))
+                .unwrap_or_else(|| "Bound check failed or referee returned FAIL.".into());
+            return ClaimTier::SectionZero {
+                reason: "Falsified".into(),
+                detail,
+            };
+        }
+        Some(PrimaryIssue::FailedCheck) => {
+            return ClaimTier::SectionZero {
+                reason: "Failed bound check".into(),
+                detail: "One or more bound checks failed on current hash.".into(),
+            };
+        }
+        Some(PrimaryIssue::RefereeGap) => {
+            let detail = ev_opt
+                .and_then(|e| e.referee.as_ref())
+                .filter(|r| st.matches_receipt_hash(&r.claim_hash))
+                .and_then(|r| r.lead_finding(140))
+                .unwrap_or_else(|| "Open referee GAP on current hash.".into());
+            return ClaimTier::SectionZero {
+                reason: "Open referee GAP".into(),
+                detail,
+            };
+        }
+        Some(PrimaryIssue::RefereeAbstain) => {
+            let detail = ev_opt
+                .and_then(|e| e.referee.as_ref())
+                .filter(|r| st.matches_receipt_hash(&r.claim_hash))
+                .and_then(|r| r.lead_finding(140))
+                .unwrap_or_else(|| "Referee abstained; requires human inspection.".into());
+            return ClaimTier::SectionZero {
+                reason: "Referee ABSTAIN".into(),
+                detail,
+            };
+        }
+        Some(PrimaryIssue::CheckModifiedSinceReferee) => {
+            return ClaimTier::SectionZero {
+                reason: "Check script modified since referee".into(),
+                detail: "Re-run bound checks and blind referee audit.".into(),
+            };
+        }
+        _ => {}
     }
     if st.check_modified_since_referee {
         return ClaimTier::SectionZero {
             reason: "Check script modified since referee".into(),
             detail: "Re-run bound checks and blind referee audit.".into(),
-        };
-    }
-    if st.state == EpistemicState::RefereeGap || st.has_direct_unwaived_gap() {
-        let detail = ev_opt
-            .and_then(|e| e.referee.as_ref())
-            .filter(|r| st.matches_receipt_hash(&r.claim_hash))
-            .and_then(|r| r.lead_finding(140))
-            .unwrap_or_else(|| "Open referee GAP on current hash.".into());
-        return ClaimTier::SectionZero {
-            reason: "Open referee GAP".into(),
-            detail,
-        };
-    }
-    if st.state == EpistemicState::RefereeAbstain {
-        let detail = ev_opt
-            .and_then(|e| e.referee.as_ref())
-            .filter(|r| st.matches_receipt_hash(&r.claim_hash))
-            .and_then(|r| r.lead_finding(140))
-            .unwrap_or_else(|| "Referee abstained; requires human inspection.".into());
-        return ClaimTier::SectionZero {
-            reason: "Referee ABSTAIN".into(),
-            detail,
         };
     }
     if st.has_blocking_taint() {
@@ -1460,9 +1471,7 @@ fn collect_source_blast_radii(
         let Some(doc) = td.claims.get(&key.card) else {
             continue;
         };
-        if doc.frontmatter.lifecycle != Lifecycle::Active
-            || doc.frontmatter.kind == CardKind::DeadEnd
-        {
+        if !doc.is_active_work_card() {
             continue;
         }
         let skip_ae = doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {

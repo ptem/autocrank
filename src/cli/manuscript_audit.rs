@@ -63,9 +63,16 @@ pub(crate) struct ManuscriptSlotAuditRecordArgs {
     pub effort: Option<String>,
 }
 
-pub(crate) async fn run_manuscript_fidelity_command(
+#[derive(Clone, Copy)]
+enum SlotAuditKind {
+    Fidelity,
+    Proof,
+}
+
+async fn run_manuscript_slot_audit_command(
     cli_root: Option<PathBuf>,
     args: ManuscriptSlotAuditRunArgs,
+    kind: SlotAuditKind,
 ) -> Result<()> {
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
@@ -89,14 +96,23 @@ pub(crate) async fn run_manuscript_fidelity_command(
         let evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &receipts);
         evals
             .into_iter()
-            .filter(|(_, ev)| {
-                ev.statement_needs_audit
-                    && !matches!(
-                        ev.statement_state,
-                        SlotFidelityState::Current(
-                            crate::manuscript::SlotFidelityVerdict::Equivalent
+            .filter(|(_, ev)| match kind {
+                SlotAuditKind::Fidelity => {
+                    ev.statement_needs_audit
+                        && !matches!(
+                            ev.statement_state,
+                            SlotFidelityState::Current(
+                                crate::manuscript::SlotFidelityVerdict::Equivalent
+                            )
                         )
-                    )
+                }
+                SlotAuditKind::Proof => {
+                    ev.proof_needs_audit
+                        && !matches!(
+                            ev.proof_state,
+                            SlotProofState::Current(crate::manuscript::SlotProofVerdict::Pass)
+                        )
+                }
             })
             .map(|(sid, _)| sid)
             .collect()
@@ -107,8 +123,12 @@ pub(crate) async fn run_manuscript_fidelity_command(
     };
 
     if targets.is_empty() {
+        let what = match kind {
+            SlotAuditKind::Fidelity => "statement fidelity checks",
+            SlotAuditKind::Proof => "proof audits",
+        };
         println!(
-            "No locally modified slots in `{}` require statement fidelity checks.",
+            "No locally modified slots in `{}` require {what}.",
             insp.slug
         );
         return Ok(());
@@ -127,126 +147,81 @@ pub(crate) async fn run_manuscript_fidelity_command(
     };
     let mut blocked = 0usize;
     for slot_id in &targets {
-        match run_slot_fidelity_with_driver(&ws, &ws_eval, &insp, slot_id, &exec_opts).await? {
-            SlotFidelityRunResult::Cancelled => {
-                println!("Statement fidelity cancelled on `{slot_id}`.");
-                break;
-            }
-            SlotFidelityRunResult::Completed(out) => {
-                for w in &out.invocation.warnings {
-                    eprintln!("[warn] {w}");
-                }
-                println!(
-                    "Slot `{}` statement fidelity: {} ({})",
-                    out.slot_id,
-                    out.record.verdict,
-                    out.record.meta_summary()
-                );
-                if !out.record.summary.trim().is_empty() {
-                    println!("  summary: {}", out.record.summary.trim());
-                }
-                if out.record.verdict.is_blocking() {
-                    blocked += 1;
+        let outcome = match kind {
+            SlotAuditKind::Fidelity => {
+                match run_slot_fidelity_with_driver(&ws, &ws_eval, &insp, slot_id, &exec_opts)
+                    .await?
+                {
+                    SlotFidelityRunResult::Cancelled => None,
+                    SlotFidelityRunResult::Completed(out) => Some((
+                        out.slot_id,
+                        "statement fidelity",
+                        out.record.verdict.to_string(),
+                        out.record.meta_summary(),
+                        out.record.summary,
+                        out.record.verdict.is_blocking(),
+                        out.invocation.warnings,
+                    )),
                 }
             }
+            SlotAuditKind::Proof => {
+                match run_slot_proof_audit_with_driver(&ws, &ws_eval, &insp, slot_id, &exec_opts)
+                    .await?
+                {
+                    SlotProofRunResult::Cancelled => None,
+                    SlotProofRunResult::Completed(out) => Some((
+                        out.slot_id,
+                        "proof audit",
+                        out.record.verdict.to_string(),
+                        out.record.meta_summary(),
+                        out.record.summary,
+                        out.record.verdict.is_blocking(),
+                        out.invocation.warnings,
+                    )),
+                }
+            }
+        };
+        let Some((sid, label, verdict, meta, summary, is_blocking, warnings)) = outcome else {
+            let cancel_label = match kind {
+                SlotAuditKind::Fidelity => "Statement fidelity",
+                SlotAuditKind::Proof => "Slot proof audit",
+            };
+            println!("{cancel_label} cancelled on `{slot_id}`.");
+            break;
+        };
+        for w in &warnings {
+            eprintln!("[warn] {w}");
+        }
+        println!("Slot `{sid}` {label}: {verdict} ({meta})");
+        if !summary.trim().is_empty() {
+            println!("  summary: {}", summary.trim());
+        }
+        if is_blocking {
+            blocked += 1;
         }
     }
     if blocked > 0 {
-        bail!("{blocked} slot(s) reported blocking statement fidelity drift");
+        let what = match kind {
+            SlotAuditKind::Fidelity => "blocking statement fidelity drift",
+            SlotAuditKind::Proof => "blocking proof audit findings",
+        };
+        bail!("{blocked} slot(s) reported {what}");
     }
     Ok(())
+}
+
+pub(crate) async fn run_manuscript_fidelity_command(
+    cli_root: Option<PathBuf>,
+    args: ManuscriptSlotAuditRunArgs,
+) -> Result<()> {
+    run_manuscript_slot_audit_command(cli_root, args, SlotAuditKind::Fidelity).await
 }
 
 pub(crate) async fn run_manuscript_audit_proof_command(
     cli_root: Option<PathBuf>,
     args: ManuscriptSlotAuditRunArgs,
 ) -> Result<()> {
-    let root = resolve_root(cli_root)?;
-    let ws = Workspace::load(&root)?;
-    let ws_eval = evaluate_workspace(&ws);
-    let insp = inspect_manuscript(&ws, &ws_eval, &args.slug)?;
-    let eff = crate::settings::load_effective_settings(&ws);
-    let drv_name = resolve_driver_name(args.driver, eff.default_referee_driver);
-    let drivers = load_drivers(&ws.root)?;
-    let drv_cfg = drivers
-        .drivers
-        .get(&drv_name)
-        .ok_or_else(|| anyhow!("unknown driver `{drv_name}` in drivers.toml"))?;
-    let effort = parse_effort_flag(
-        "--effort",
-        args.effort.as_deref(),
-        eff.default_referee_effort,
-    )?;
-
-    let targets: Vec<String> = if args.all_modified {
-        let receipts = load_manuscript_slot_receipts(&ws.root, &insp.slug);
-        let evals = evaluate_all_slot_audits(&ws, &ws_eval, &insp, &receipts);
-        evals
-            .into_iter()
-            .filter(|(_, ev)| {
-                ev.proof_needs_audit
-                    && !matches!(
-                        ev.proof_state,
-                        SlotProofState::Current(crate::manuscript::SlotProofVerdict::Pass)
-                    )
-            })
-            .map(|(sid, _)| sid)
-            .collect()
-    } else if let Some(ref raw_slot) = args.slot {
-        vec![resolve_slot_id(&insp, raw_slot)?]
-    } else {
-        bail!("pass either `<slot>` or `--all-modified`");
-    };
-
-    if targets.is_empty() {
-        println!(
-            "No locally modified slots in `{}` require proof audits.",
-            insp.slug
-        );
-        return Ok(());
-    }
-
-    let exec_opts = SlotAuditExecOptions {
-        ws_root: &ws.root,
-        driver_name: &drv_name,
-        driver: drv_cfg,
-        model: args.model,
-        effort,
-        step_timeout: None,
-        log_tx: None,
-        cancel_rx: None,
-        evidence_lock: None,
-    };
-    let mut blocked = 0usize;
-    for slot_id in &targets {
-        match run_slot_proof_audit_with_driver(&ws, &ws_eval, &insp, slot_id, &exec_opts).await? {
-            SlotProofRunResult::Cancelled => {
-                println!("Slot proof audit cancelled on `{slot_id}`.");
-                break;
-            }
-            SlotProofRunResult::Completed(out) => {
-                for w in &out.invocation.warnings {
-                    eprintln!("[warn] {w}");
-                }
-                println!(
-                    "Slot `{}` proof audit: {} ({})",
-                    out.slot_id,
-                    out.record.verdict,
-                    out.record.meta_summary()
-                );
-                if !out.record.summary.trim().is_empty() {
-                    println!("  summary: {}", out.record.summary.trim());
-                }
-                if out.record.verdict.is_blocking() {
-                    blocked += 1;
-                }
-            }
-        }
-    }
-    if blocked > 0 {
-        bail!("{blocked} slot(s) reported blocking proof audit findings");
-    }
-    Ok(())
+    run_manuscript_slot_audit_command(cli_root, args, SlotAuditKind::Proof).await
 }
 
 fn read_opt_stdin(explicit_stdin: bool, has_verdict: bool) -> Result<Option<String>> {
