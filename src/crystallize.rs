@@ -1931,7 +1931,10 @@ fn populate_downstream_staleness(
         }
     }
     for row in rows {
-        if matches!(row.action.as_str(), "create_new" | "link_existing") {
+        if matches!(
+            row.action.as_str(),
+            "create_new" | "link_existing" | "update_proof"
+        ) {
             row.stale_downstream = newly_stale.clone();
         }
     }
@@ -2261,7 +2264,7 @@ mod tests {
         create_card(dir.path(), "t1", "def-a", "Def A", CardKind::Definition).unwrap();
         create_card(dir.path(), "t1", "claim-locked", "Locked", CardKind::Claim).unwrap();
         let ws_lock = Workspace::load(dir.path()).unwrap();
-        lock_card_statement(&ws_lock, "t1", "claim-locked", true).unwrap();
+        lock_card_statement(&ws_lock, "t1", "claim-locked", false).unwrap();
 
         let notes_dir = dir.path().join("threads/t1/notes");
         fs::create_dir_all(notes_dir.join("scripts")).unwrap();
@@ -2286,6 +2289,38 @@ mod tests {
         .unwrap();
         let lock_prev = preview_plan(&ws, &lock_plan, CrystallizeOpts::default()).unwrap();
         assert!(lock_prev.has_blockers());
+        assert!(
+            lock_prev.rows[0]
+                .blockers
+                .iter()
+                .any(|b| b.contains("statement-LOCKED")),
+            "expected statement-LOCKED blocker, got {:?}",
+            lock_prev.rows[0].blockers
+        );
+
+        // Unlocked fresh claim can be linked without starter-proof "notes/" collision.
+        create_card(dir.path(), "t1", "claim-fresh", "Fresh", CardKind::Claim).unwrap();
+        let ws_fresh = Workspace::load(dir.path()).unwrap();
+        let link_plan = stage_plan_from_draft(
+            &ws_fresh,
+            CrystallizeDraft {
+                thread: "t1".into(),
+                trail_file: "explore-x.md".into(),
+                triage_ref: None,
+                rows: vec![CrystallizeRow::LinkExisting {
+                    slug: "claim-fresh".into(),
+                    field: "deps".into(),
+                    target: "def-a".into(),
+                }],
+            },
+        )
+        .unwrap();
+        let link_prev = preview_plan(&ws_fresh, &link_plan, CrystallizeOpts::default()).unwrap();
+        assert!(
+            !link_prev.has_blockers(),
+            "fresh claim LinkExisting should not trip forbidden token: {:?}",
+            link_prev.rows[0].blockers
+        );
 
         // Happy path: create claim + copy standalone script as sanity probe.
         let plan = stage_plan_from_draft(

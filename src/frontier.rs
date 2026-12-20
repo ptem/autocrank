@@ -735,6 +735,21 @@ pub fn check_card_cookable(
             "Card `{thread}/{card}` depends on DEAD card `{ddep}`; unlink or revive it before cooking"
         ));
     }
+    if let Some((idep, lc)) = doc.frontmatter.deps.iter().find_map(|raw| {
+        let (dt, dc) = parse_card_ref(thread, raw);
+        ws.card(dt, dc)
+            .filter(|d| d.frontmatter.lifecycle != Lifecycle::Active)
+            .map(|d| {
+                (
+                    CardKey::new(dt, dc).display_for(thread),
+                    d.frontmatter.lifecycle,
+                )
+            })
+    }) {
+        return Err(format!(
+            "Card `{thread}/{card}` depends on inactive card `{idep}` ({lc}); reactivate or unlink it before cooking"
+        ));
+    }
     if st.has_direct_broken_ref() {
         return Err(format!(
             "Card `{thread}/{card}` has a broken proof_file, convention, source, or check reference; resolve it before cooking"

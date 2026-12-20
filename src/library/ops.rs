@@ -351,6 +351,7 @@ pub fn edit_excerpt(
             )?;
         } else if fm.status == ExcerptStatus::Verified {
             fm.status = ExcerptStatus::Draft;
+            super::remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
         }
     }
 

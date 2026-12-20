@@ -297,16 +297,48 @@ impl SlotAuditEvidence {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ManuscriptSlotReceiptsFile {
-    #[serde(default = "default_slot_receipts_schema")]
     pub schema_version: u32,
-    #[serde(default)]
     pub manuscript_slug: String,
-    #[serde(default)]
     pub slots: BTreeMap<String, SlotAuditEvidence>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for ManuscriptSlotReceiptsFile {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawSlotReceiptsFile {
+            #[serde(default = "default_slot_receipts_schema")]
+            schema_version: u32,
+            #[serde(default)]
+            manuscript_slug: String,
+            #[serde(default)]
+            slots: BTreeMap<String, SlotAuditEvidence>,
+            #[serde(flatten, default)]
+            extra: BTreeMap<String, serde_json::Value>,
+        }
+
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let orig_len = map.len();
+        let raw: RawSlotReceiptsFile = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(serde::de::Error::custom)?;
+        if orig_len > 0 && raw.extra.len() == orig_len {
+            return Err(serde::de::Error::custom(
+                "unrecognized ManuscriptSlotReceiptsFile JSON object (no known slot receipt fields present)",
+            ));
+        }
+        Ok(ManuscriptSlotReceiptsFile {
+            schema_version: raw.schema_version,
+            manuscript_slug: raw.manuscript_slug,
+            slots: raw.slots,
+            extra: raw.extra,
+        })
+    }
 }
 
 impl ManuscriptSlotReceiptsFile {

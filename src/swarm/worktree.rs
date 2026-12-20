@@ -331,10 +331,12 @@ async fn check_linked_worktree_before_cleanup(
             let is_ws_path = norm.starts_with(".evidence/")
                 || norm.starts_with("threads/")
                 || norm.starts_with("library/")
+                || norm.starts_with("manuscripts/")
                 || matches!(
                     norm.as_str(),
                     "project.toml"
                         | "conventions.toml"
+                        | "drivers.toml"
                         | "lakefile.toml"
                         | "lakefile.lean"
                         | "lean-toolchain"
@@ -576,12 +578,16 @@ pub async fn land_branch_into_workspace_with_options(
 
     let mut landed_msg = match merge_res {
         Ok(LandResult::Landed(msg)) => msg,
-        Ok(LandResult::Conflict(reason)) => {
-            let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
+        Ok(LandResult::Conflict(mut reason)) => {
+            if let Some(warn) = abort_merge_best_effort(ws_root).await {
+                reason = format!("{reason} ({warn})");
+            }
             return Ok(LandResult::Conflict(reason));
         }
         Err(e) => {
-            let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
+            if let Some(warn) = abort_merge_best_effort(ws_root).await {
+                return Err(e.context(warn));
+            }
             return Err(e);
         }
     };
@@ -590,4 +596,31 @@ pub async fn land_branch_into_workspace_with_options(
         landed_msg = format!("{landed_msg} (cleanup warning: {e})");
     }
     Ok(LandResult::Landed(landed_msg))
+}
+
+/// Abort a failed in-progress merge cleanly even when structured TOML/evidence resolution
+/// already modified tracked files (where `git merge --abort` exits 128).
+async fn abort_merge_best_effort(ws_root: &Path) -> Option<String> {
+    if !crate::git::is_git_merge_in_progress(ws_root) {
+        return None;
+    }
+    if let Ok(r) = run_git_raw(ws_root, &["merge", "--abort"]).await
+        && r.success()
+        && !crate::git::is_git_merge_in_progress(ws_root)
+    {
+        return None;
+    }
+    if let Ok(r) = run_git_raw(ws_root, &["reset", "--merge"]).await
+        && r.success()
+        && !crate::git::is_git_merge_in_progress(ws_root)
+    {
+        return None;
+    }
+    if let Ok(r) = run_git_raw(ws_root, &["reset", "--hard", "HEAD"]).await
+        && r.success()
+        && !crate::git::is_git_merge_in_progress(ws_root)
+    {
+        return None;
+    }
+    Some("warning: MERGE_HEAD could not be cleared automatically; run `git merge --abort` or `git reset --hard HEAD`".into())
 }

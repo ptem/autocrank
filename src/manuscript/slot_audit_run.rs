@@ -288,9 +288,16 @@ pub fn compose_slot_fidelity_prompt(
         }
     }
 
+    let fence_lang = if insp.manifest.engine == super::model::ManuscriptEngine::Typst {
+        "typst"
+    } else {
+        "latex"
+    };
     out.push_str("## CANONICAL statement (from verified card)\n```markdown\n");
     push_anchored(&mut out, "CANONICAL", &doc.statement_section);
-    out.push_str("```\n\n## MANUSCRIPT statement (local wording in slot)\n```latex\n");
+    out.push_str(&format!(
+        "```\n\n## MANUSCRIPT statement (local wording in slot)\n```{fence_lang}\n"
+    ));
     push_anchored(&mut out, "MANUSCRIPT", &slot_insp.current_statement_tex);
     out.push_str("```\n\n");
 
@@ -449,20 +456,27 @@ pub fn compose_slot_proof_prompt(
         }
     }
 
+    let fence_lang = if insp.manifest.engine == super::model::ManuscriptEngine::Typst {
+        "typst"
+    } else {
+        "latex"
+    };
     let stmt_note = if slot_insp.mode == CardRenderMode::Proof {
         " (from paired statement slot)"
     } else {
         ""
     };
     out.push_str(&format!(
-        "## MANUSCRIPT statement being proved{stmt_note}\n```latex\n{}\n```\n\n",
+        "## MANUSCRIPT statement being proved{stmt_note}\n```{fence_lang}\n{}\n```\n\n",
         if fp.paired_statement_text.is_empty() {
             "(empty)"
         } else {
             &fp.paired_statement_text
         }
     ));
-    out.push_str("## MANUSCRIPT proof (under audit)\n```latex\n");
+    out.push_str(&format!(
+        "## MANUSCRIPT proof (under audit)\n```{fence_lang}\n"
+    ));
     push_anchored(&mut out, "PROOF", &slot_insp.current_proof_tex);
     out.push_str("```\n\n");
 
@@ -732,7 +746,31 @@ pub async fn run_slot_fidelity_with_driver(
     else {
         return Ok(SlotFidelityRunResult::Cancelled);
     };
-    let parsed = parse_fidelity_output(&inv.text)?;
+    let parsed = match parse_fidelity_output(&inv.text) {
+        Ok(p) => p,
+        Err(e) => {
+            let err_entry = crate::ledger::build_ledger_entry(
+                crate::ledger::LedgerEntryInput {
+                    task_type: "manuscript_slot_fidelity",
+                    role: "referee",
+                    thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
+                    card: Some(&format!("{}:{slot_id}", insp.slug)),
+                    claim_hash_before: Some(&fp.slot_stmt_sha12),
+                    claim_hash_after: Some(&fp.slot_stmt_sha12),
+                    driver: opts.driver_name,
+                    effort: Some(opts.effort.as_str()),
+                    raw_outcome: "PARSE_ERROR",
+                },
+                &inv,
+            );
+            crate::ledger::record_run_ledger_best_effort(opts.ws_root, &err_entry);
+            let msg = e
+                .to_string()
+                .replace("[BEFORE:L]", "[CANONICAL:L]")
+                .replace("[AFTER:M]", "[MANUSCRIPT:M]");
+            bail!("{msg}");
+        }
+    };
     let verdict = SlotFidelityVerdict::from(parsed.verdict);
     let rec = SlotFidelityRecord {
         card_merkle_hash: fp.card_merkle_hash.clone(),
@@ -801,7 +839,27 @@ pub async fn run_slot_proof_audit_with_driver(
     else {
         return Ok(SlotProofRunResult::Cancelled);
     };
-    let parsed = parse_slot_proof_output(&inv.text)?;
+    let parsed = match parse_slot_proof_output(&inv.text) {
+        Ok(p) => p,
+        Err(e) => {
+            let err_entry = crate::ledger::build_ledger_entry(
+                crate::ledger::LedgerEntryInput {
+                    task_type: "manuscript_slot_proof",
+                    role: "referee",
+                    thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
+                    card: Some(&format!("{}:{slot_id}", insp.slug)),
+                    claim_hash_before: Some(&fp.slot_proof_sha12),
+                    claim_hash_after: Some(&fp.slot_proof_sha12),
+                    driver: opts.driver_name,
+                    effort: Some(opts.effort.as_str()),
+                    raw_outcome: "PARSE_ERROR",
+                },
+                &inv,
+            );
+            crate::ledger::record_run_ledger_best_effort(opts.ws_root, &err_entry);
+            return Err(e);
+        }
+    };
     let rec = SlotProofAuditRecord {
         card_merkle_hash: fp.card_merkle_hash.clone(),
         backing_merkle_hashes: fp.backing_merkle_hashes.clone(),

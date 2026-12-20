@@ -357,7 +357,42 @@ pub fn has_substantive_proof(doc: &ClaimDoc) -> bool {
         || !is_starter_proof_placeholder(&doc.proof_section)
 }
 
-fn canonical_primary_heading(kind: CardKind) -> &'static str {
+/// Reject ASCII control bytes other than `\n`, `\r`, and `\t` (catches shell-expanded LaTeX
+/// escapes like `\beta` -> `0x08` or `\tau` -> `0x09` if unescaped elsewhere).
+pub fn validate_no_control_bytes(s: &str, field: &str) -> std::result::Result<(), String> {
+    if let Some(ctrl) = s
+        .bytes()
+        .find(|&c| c < 0x20 && !matches!(c, b'\n' | b'\r' | b'\t'))
+    {
+        return Err(format!("{field} contains ASCII control byte 0x{ctrl:02x}"));
+    }
+    Ok(())
+}
+
+/// Normalize a single card reference (`slug` or `other-thread/slug`) for `deps` or `targets`,
+/// rejecting self-references and invalid slugs.
+pub(super) fn normalize_card_ref_for_field(
+    thread: &str,
+    claim: &str,
+    field: &str,
+    raw: &str,
+) -> std::result::Result<String, String> {
+    let val = raw.trim();
+    let (dep_t, dep_c) = crate::merkle::parse_card_ref(thread, val);
+    if dep_t == thread && dep_c == claim {
+        return Err(format!("card cannot reference itself in `{field}`"));
+    }
+    if !super::is_valid_slug(dep_t) || !super::is_valid_slug(dep_c) {
+        return Err(format!("invalid card reference `{val}`"));
+    }
+    Ok(if dep_t == thread {
+        dep_c.to_string()
+    } else {
+        format!("{dep_t}/{dep_c}")
+    })
+}
+
+pub(super) fn canonical_primary_heading(kind: CardKind) -> &'static str {
     match kind {
         CardKind::Claim => "Statement",
         CardKind::Definition => "Definition",

@@ -1210,6 +1210,8 @@ pub async fn compile_pdf(
     cmd1.args(args);
     if is_typst {
         cmd1.arg("--");
+    } else {
+        cmd1.env("openout_any", "p");
     }
     cmd1.arg(&guarded_fname).current_dir(parent);
     let (mut status, mut raw_stdout, mut raw_stderr) =
@@ -1236,7 +1238,10 @@ pub async fn compile_pdf(
             || out_first.contains("Label(s) may have changed")
         {
             let mut cmd2 = Command::new(bin);
-            cmd2.args(args).arg(&guarded_fname).current_dir(parent);
+            cmd2.args(args)
+                .env("openout_any", "p")
+                .arg(&guarded_fname)
+                .current_dir(parent);
             match run_command_bounded(cmd2, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
                 .await
                 .with_context(|| format!("failed second pass of `{bin}`"))?

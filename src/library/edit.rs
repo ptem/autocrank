@@ -3,7 +3,9 @@ use super::{
     save_excerpt_raw, split_excerpt_body, split_excerpt_frontmatter,
 };
 use crate::model::{ExcerptStatus, SourceProvenance};
-use crate::workspace::{is_valid_slug, safe_join, serialize_toml_frontmatter};
+use crate::workspace::{
+    is_valid_slug, safe_join, serialize_toml_frontmatter, validate_no_control_bytes,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -30,16 +32,8 @@ pub struct TexDiffLine {
     pub text: String,
 }
 
-fn validate_no_control_bytes(s: &str, field: &str) -> std::result::Result<(), SaveExcerptError> {
-    if let Some(ctrl) = s
-        .bytes()
-        .find(|&c| c < 0x20 && !matches!(c, b'\n' | b'\r' | b'\t'))
-    {
-        return Err(SaveExcerptError::BadInput(format!(
-            "{field} contains ASCII control byte 0x{ctrl:02x}"
-        )));
-    }
-    Ok(())
+fn check_no_control_bytes(s: &str, field: &str) -> std::result::Result<(), SaveExcerptError> {
+    validate_no_control_bytes(s, field).map_err(SaveExcerptError::BadInput)
 }
 
 fn build_and_verify_body(
@@ -53,8 +47,8 @@ fn build_and_verify_body(
             "Verbatim statement cannot be empty".into(),
         ));
     }
-    validate_no_control_bytes(&verbatim, "Verbatim statement")?;
-    validate_no_control_bytes(&notes, "Notes")?;
+    check_no_control_bytes(&verbatim, "Verbatim statement")?;
+    check_no_control_bytes(&notes, "Notes")?;
 
     let body = if notes.is_empty() {
         format!("\n{verbatim}\n")

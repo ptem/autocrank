@@ -150,18 +150,15 @@ async fn handle_quick_source_target(
     if let Some(aid) = crate::identifiers::normalize_arxiv_id(target) {
         return match add_arxiv_source(root, &aid, None).await {
             Ok((slug, src)) => {
-                if let Some(d) = crate::identifiers::normalize_doi(target) {
-                    match crate::library::load_library_index_strict(root) {
-                        Ok(mut idx) => {
-                            if let Some(s) = idx.sources.get_mut(&slug) {
-                                s.doi = Some(d);
-                                if let Err(e) = crate::library::save_library_index(root, &idx) {
-                                    return err_out(&e.to_string());
-                                }
-                            }
+                if let Some(d) = crate::identifiers::normalize_doi(target)
+                    && let Err(e) = crate::library::mutate_library_index(root, |idx| {
+                        if let Some(s) = idx.sources.get_mut(&slug) {
+                            s.doi = Some(d);
                         }
-                        Err(e) => return err_out(&e.to_string()),
-                    }
+                        Ok(())
+                    })
+                {
+                    return err_out(&e.to_string());
                 }
                 ok_src(
                     &slug,

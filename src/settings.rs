@@ -645,10 +645,24 @@ pub fn repo_settings_path(ws_root: &Path) -> PathBuf {
 }
 
 pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
-    let Ok(raw) = fs::read_to_string(path) else {
+    if !path.is_file() {
         return LocalSettingsFile::default();
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return LocalSettingsFile {
+            allow_unattended_workers: Some(false),
+            ..LocalSettingsFile::default()
+        };
     };
-    toml::from_str(&raw).unwrap_or_default()
+    match toml::from_str(&raw) {
+        Ok(cfg) => cfg,
+        Err(_) => LocalSettingsFile {
+            // Fail closed on malformed local settings so a syntax typo in repo-local
+            // `.autocrank/local.toml` can never defeat a revocation of global `true`.
+            allow_unattended_workers: Some(false),
+            ..LocalSettingsFile::default()
+        },
+    }
 }
 
 /// Strictly read and parse a local settings TOML file, returning `Default` only when absent
@@ -1405,12 +1419,19 @@ mod tests {
         let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
         assert!(exclude.lines().any(|l| l.trim() == ".autocrank/"));
 
-        // Corrupt `.autocrank/local.toml` must fail closed without overwriting existing bytes.
+        // Corrupt `.autocrank/local.toml` must fail closed without overwriting existing bytes
+        // and must never let a global `allow_unattended_workers = true` bleed through.
         let local_path = repo_settings_path(root);
         let bad_toml = "theme = \"balmer\"\n[broken_toml\n";
         fs::write(&local_path, bad_toml).unwrap();
         assert!(grant_repo_unattended_workers(root).is_err());
         assert_eq!(fs::read_to_string(&local_path).unwrap(), bad_toml);
+        let corrupt_repo = load_repo_settings(root);
+        assert_eq!(corrupt_repo.allow_unattended_workers, Some(false));
+        assert!(
+            !resolve_effective_settings(&ProjectConfig::default(), &global_on, &corrupt_repo)
+                .allow_unattended_workers
+        );
     }
 
     #[test]

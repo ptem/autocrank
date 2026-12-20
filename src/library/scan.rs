@@ -440,8 +440,11 @@ fn extract_balanced_brace_content(s: &str) -> Option<&str> {
         if b == b'\\' {
             continue;
         }
-        let escaped = i > 0 && bytes[i - 1] == b'\\' && (i < 2 || bytes[i - 2] != b'\\');
-        if escaped {
+        let mut bs = 0usize;
+        while i > bs && bytes[i - 1 - bs] == b'\\' {
+            bs += 1;
+        }
+        if bs % 2 == 1 {
             continue;
         }
         if b == b'{' {
@@ -567,36 +570,39 @@ pub async fn scan_source_artifacts(
         }
     }
 
-    // 2. Unpacked arXiv `.tex` files (lexicographically sorted, strictly confined under library).
+    scan_non_pdf_artifacts(&lib_dir, src, &mut out);
+    out.into_flags()
+}
+
+fn scan_non_pdf_artifacts(lib_dir: &Path, src: &LibrarySource, out: &mut ScanCollector) {
+    // Unpacked arXiv `.tex` files (lexicographically sorted, strictly confined under library).
     if let Some(ref td_rel) = src.tex_dir
         && let Ok((tex_root_name, tex_sub)) = validate_library_tex_dir(td_rel)
         && let Ok(td_abs) = safe_join_strict_child(&lib_dir.join(tex_root_name), &tex_sub)
         && td_abs.is_dir()
     {
-        scan_tex_dir_artifacts(&td_abs, &mut out);
+        scan_tex_dir_artifacts(&td_abs, out);
     }
 
-    // 3. Local page-indexed text cache (strictly confined under library/cache).
+    // Local page-indexed text cache (strictly confined under library/cache).
     if let Some(ref tc_rel) = src.text_cache
         && let Ok(tc_sub) = validate_library_subpath(tc_rel, "cache")
         && let Ok(tc_abs) = safe_join_strict_child(&lib_dir.join("cache"), &tc_sub)
         && let Some(raw) = read_bounded_file(&tc_abs, MAX_TEXT_CACHE_SCAN_BYTES)
     {
         let text = String::from_utf8_lossy(&raw);
-        scan_plain_text(&text, "PDF text cache", &mut out);
+        scan_plain_text(&text, "PDF text cache", out);
     }
 
-    // 4. Tracked Markdown/text transcript (strictly confined under library/transcripts).
+    // Tracked Markdown/text transcript (strictly confined under library/transcripts).
     if let Some(ref tr_rel) = src.transcript
         && let Ok(tr_sub) = validate_library_subpath(tr_rel, "transcripts")
         && let Ok(tr_abs) = safe_join_strict_child(&lib_dir.join("transcripts"), &tr_sub)
         && let Some(raw) = read_bounded_file(&tr_abs, MAX_TRANSCRIPT_BYTES)
     {
         let text = String::from_utf8_lossy(&raw);
-        scan_plain_text(&text, "transcript", &mut out);
+        scan_plain_text(&text, "transcript", out);
     }
-
-    out.into_flags()
 }
 
 /// Synchronous artifact rescan used by `attach_transcript`: rescans transcript, `.tex`, text cache,
@@ -625,29 +631,7 @@ pub(super) fn scan_source_artifacts_sync_preserving_pdf(
             scan_pdf_raw_bytes(&bytes, &mut out);
         }
     }
-    if let Some(ref td_rel) = src.tex_dir
-        && validate_library_tex_dir(td_rel).is_ok()
-    {
-        let td_abs = lib_dir.join(td_rel);
-        if td_abs.is_dir() {
-            scan_tex_dir_artifacts(&td_abs, &mut out);
-        }
-    }
-    if let Some(ref tc_rel) = src.text_cache
-        && validate_library_subpath(tc_rel, "cache").is_ok()
-        && let Some(raw) = read_bounded_file(&lib_dir.join(tc_rel), MAX_TEXT_CACHE_SCAN_BYTES)
-    {
-        let text = String::from_utf8_lossy(&raw);
-        scan_plain_text(&text, "PDF text cache", &mut out);
-    }
-    if let Some(ref tr_rel) = src.transcript
-        && validate_library_subpath(tr_rel, "transcripts").is_ok()
-        && let Some(raw) = read_bounded_file(&lib_dir.join(tr_rel), MAX_TRANSCRIPT_BYTES)
-    {
-        let text = String::from_utf8_lossy(&raw);
-        scan_plain_text(&text, "transcript", &mut out);
-    }
-
+    scan_non_pdf_artifacts(&lib_dir, src, &mut out);
     out.into_flags()
 }
 

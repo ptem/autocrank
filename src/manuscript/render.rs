@@ -116,14 +116,16 @@ pub(super) fn consume_math_span(input: &str, i: usize) -> Option<usize> {
         let mut j = i + 1;
         while j < bytes.len() {
             if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                j += 2;
+                let next_len = input[j + 1..].chars().next().map_or(0, char::len_utf8);
+                j += 1 + next_len;
                 continue;
             }
             if bytes[j] == b'$' {
                 j += 1;
                 break;
             }
-            j += 1;
+            let ch_len = input[j..].chars().next().map_or(1, char::len_utf8);
+            j += ch_len;
         }
         return Some(j);
     }
@@ -132,12 +134,12 @@ pub(super) fn consume_math_span(input: &str, i: usize) -> Option<usize> {
         let mut j = i + 2;
         while j + 1 < bytes.len() {
             if bytes[j] == b'\\' && bytes[j + 1] == close {
-                j += 2;
-                break;
+                return Some(j + 2);
             }
-            j += 1;
+            let ch_len = input[j..].chars().next().map_or(1, char::len_utf8);
+            j += ch_len;
         }
-        return Some(j);
+        return Some(bytes.len());
     }
     None
 }

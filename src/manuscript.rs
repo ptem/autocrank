@@ -588,7 +588,27 @@ pub async fn verify_manuscript_with_options(
     )
     .await
     .map_err(|_| anyhow!("manuscript referee `{driver_name}` timed out after 900s"))??;
-    let parsed = parse_manuscript_verdict(&inv.text)?;
+    let parsed = match parse_manuscript_verdict(&inv.text) {
+        Ok(p) => p,
+        Err(e) => {
+            let err_entry = crate::ledger::build_ledger_entry(
+                crate::ledger::LedgerEntryInput {
+                    task_type: "manuscript_verify",
+                    role: "referee",
+                    thread: thread_slug,
+                    card: Some(rel_path),
+                    claim_hash_before: Some(&file_hash),
+                    claim_hash_after: Some(&file_hash),
+                    driver: driver_name,
+                    effort: Some(effort.as_str()),
+                    raw_outcome: "PARSE_ERROR",
+                },
+                &inv,
+            );
+            crate::ledger::record_run_ledger_best_effort(&ws.root, &err_entry);
+            return Err(e);
+        }
+    };
     let verdict_str = parsed.verdict.to_string();
     let ledger_entry = crate::ledger::build_ledger_entry(
         crate::ledger::LedgerEntryInput {

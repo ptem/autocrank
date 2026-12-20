@@ -164,7 +164,7 @@ To audit an existing dossier, card set, or external preprint/LLM slop dump direc
 
 ## Hard rules
 
-1. **Zero `CLAIM` cards during exploration.** Write reports to flat `threads/<thread>/notes/explore-<topic>.md` (renders live in the Workbench Notes rail, stays unhashed and hidden from blind referees), probe scripts under `threads/<thread>/notes/scripts/`, and figure sources/renders under `threads/<thread>/notes/figures/`. Leave `cards/`, `checks/`, `library/`, and `.evidence/` untouched until the user approves promotions afterward.
+1. **Zero `CLAIM` cards during exploration.** Write reports to flat `threads/<thread>/notes/explore-<topic>.md` (renders live in the Lab tab, stays unhashed and hidden from blind referees), probe scripts under `threads/<thread>/notes/scripts/`, and figure sources/renders under `threads/<thread>/notes/figures/`. Leave `cards/`, `checks/`, `library/`, and `.evidence/` untouched until the user approves promotions afterward.
 2. **Evidence over storytelling.** Every candidate must include an executed check or explicit construction, its **naked mathematical statement** (wrapper jargon removed), exact raw fingerprints (sequences, tables, polynomials, minimal witnesses), and an honest status tag: `[PROVED SKETCH]`, `[COMPUTED TO ...]`, `[OBSTRUCTION FOUND]`, or `[KILLED AT ...]`.
 3. **Separate borrowed engines from new claims.** Tag any imported theorem or cross-field tool `[ENGINE / BORROWED]` on sight so it is never later misremembered as original.
 4. **Record killed hunches.** Log refuted conjectures with their minimal counterexample so future sweeps do not repeat them.

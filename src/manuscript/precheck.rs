@@ -80,7 +80,7 @@ pub(super) fn slice_before_end_document(raw: &str) -> &str {
 }
 
 /// Mask Typst `//...` line comments and nested `/*...*/` block comments with ASCII spaces
-/// while preserving newlines, `%` characters, and `"..."` string contents.
+/// while preserving newlines, `%` characters, `"..."` strings, and backtick raw spans.
 fn strip_typst_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -99,6 +99,29 @@ fn strip_typst_comments(src: &str) -> String {
                 if end_str {
                     break;
                 }
+            }
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < len && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            i += ticks;
+            while i < len {
+                if bytes[i] == b'`' {
+                    let mut run = 0usize;
+                    while i + run < len && bytes[i + run] == b'`' {
+                        run += 1;
+                    }
+                    if run >= ticks {
+                        i += ticks;
+                        break;
+                    }
+                    i += run;
+                    continue;
+                }
+                i += 1;
             }
             continue;
         }
@@ -513,10 +536,22 @@ fn append_slot_audit_precheck_findings(
     ms_insp: &super::sync::ManuscriptInspection,
     report: &mut ManuscriptPrecheckReport,
 ) {
-    use super::slot_audit::{evaluate_all_slot_audits, load_manuscript_slot_receipts};
+    use super::slot_audit::{evaluate_all_slot_audits, load_manuscript_slot_receipts_strict};
 
     let ws_eval = crate::merkle::evaluate_workspace(ws);
-    let receipts = load_manuscript_slot_receipts(&ws.root, &ms_insp.slug);
+    let receipts = match load_manuscript_slot_receipts_strict(&ws.root, &ms_insp.slug) {
+        Ok(r) => r,
+        Err(e) => {
+            report.blockers.push(ManuscriptPrecheckFinding {
+                code: "corrupt_slot_receipts".into(),
+                message: format!(
+                    "Slot audit receipts for `{}` are unreadable or corrupt: {e}",
+                    ms_insp.slug
+                ),
+            });
+            return;
+        }
+    };
     let evals = evaluate_all_slot_audits(ws, &ws_eval, ms_insp, &receipts);
     append_slot_audit_findings_from_evals(&evals, report);
 }

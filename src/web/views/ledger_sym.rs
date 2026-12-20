@@ -178,8 +178,10 @@ fn split_inline_math_lists(line: &str) -> String {
 
     while i < n {
         if bytes[i] == b'\\' && i + 1 < n {
-            out.push_str(&line[i..i + 2]);
-            i += 2;
+            let next_len = line[i + 1..].chars().next().map_or(0, char::len_utf8);
+            let end = i + 1 + next_len;
+            out.push_str(&line[i..end]);
+            i = end;
             continue;
         }
         if bytes[i] == b'$' {
@@ -197,7 +199,8 @@ fn split_inline_math_lists(line: &str) -> String {
             let mut close = None;
             while j < n {
                 if bytes[j] == b'\\' && j + 1 < n {
-                    j += 2;
+                    let next_len = line[j + 1..].chars().next().map_or(0, char::len_utf8);
+                    j += 1 + next_len;
                     continue;
                 }
                 if bytes[j] == b'$' {

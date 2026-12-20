@@ -208,7 +208,8 @@ async fn run_git_raw(root: &Path, args: &[&str], timeout_secs: Option<u64>) -> R
     cmd.args(["-c", "core.quotePath=false"])
         .args(args)
         .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(timeout_secs.is_some());
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
@@ -216,12 +217,10 @@ async fn run_git_raw(root: &Path, args: &[&str], timeout_secs: Option<u64>) -> R
     let out = match timeout_secs {
         Some(secs) => tokio::time::timeout(Duration::from_secs(secs), fut)
             .await
-            .map_err(|_| anyhow!("git {} timed out after {secs}s", args.join(" ")))?
-            .with_context(|| format!("failed to spawn git {args:?}"))?,
-        None => fut
-            .await
-            .with_context(|| format!("failed to spawn git {args:?}"))?,
-    };
+            .map_err(|_| anyhow!("git {} timed out after {secs}s", args.join(" ")))?,
+        None => fut.await,
+    }
+    .with_context(|| format!("failed to spawn git {args:?}"))?;
     Ok(GitOutput {
         code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).to_string(),

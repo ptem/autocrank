@@ -557,6 +557,50 @@ fn try_consume_inline_cmd(
     None
 }
 
+fn consume_math_span(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if start + 1 < bytes.len() && bytes[start] == b'$' && bytes[start + 1] == b'$' {
+        let mut i = start + 2;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+                return Some(i + 2);
+            }
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        return Some(bytes.len());
+    }
+    if bytes[start] == b'$' && (start == 0 || bytes[start - 1] != b'\\') {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let next_len = input[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + next_len;
+                continue;
+            }
+            if bytes[i] == b'$' {
+                return Some(i + 1);
+            }
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        return Some(bytes.len());
+    }
+    if bytes[start] == b'\\'
+        && start + 1 < bytes.len()
+        && (bytes[start + 1] == b'(' || bytes[start + 1] == b'[')
+    {
+        let close = if bytes[start + 1] == b'(' { b')' } else { b']' };
+        let mut i = start + 2;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'\\' && bytes[i + 1] == close {
+                return Some(i + 2);
+            }
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        return Some(bytes.len());
+    }
+    None
+}
+
 fn tex_prose_to_markdown_inner(
     input: &str,
     list_stack: &mut Vec<(ListKind, usize, usize)>,
@@ -589,48 +633,9 @@ fn tex_prose_to_markdown_inner(
         }
 
         // 1. Pass display and inline math spans through verbatim.
-        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'$' && bytes[i + 1] == b'$') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push_str(&input[start..i]);
-            continue;
-        }
-        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'$' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&input[start..i]);
-            continue;
-        }
-        if bytes[i] == b'\\'
-            && i + 1 < bytes.len()
-            && (bytes[i + 1] == b'(' || bytes[i + 1] == b'[')
-        {
-            let close = if bytes[i + 1] == b'(' { b')' } else { b']' };
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'\\' && bytes[i + 1] == close {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&input[start..i]);
+        if let Some(end) = consume_math_span(input, i) {
+            out.push_str(&input[i..end]);
+            i = end;
             continue;
         }
 

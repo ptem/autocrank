@@ -598,8 +598,13 @@ async fn board_cook_non_frontier_toolbar_scope_and_preflight() {
     )
     .unwrap();
     fs::write(
+        root.join("threads/t1/cards/mid-bridge.md"),
+        "+++\ntitle = \"Direct Dep On Parked\"\ndeps = [\"mid-parked\"]\n+++\n\n## Statement\n\nBridge.\n\n## Proof\n\nDepends directly on parked middle.\n",
+    )
+    .unwrap();
+    fs::write(
         root.join("threads/t1/cards/grand-nf.md"),
-        "+++\ntitle = \"Grandchild Non-Frontier\"\ndeps = [\"mid-parked\"]\n+++\n\n## Statement\n\n$4 > 3$.\n\n## Proof\n\nFrom parked middle.\n",
+        "+++\ntitle = \"Grandchild Non-Frontier\"\ndeps = [\"mid-bridge\"]\n+++\n\n## Statement\n\n$4 > 3$.\n\n## Proof\n\nFrom bridge over parked middle.\n",
     )
     .unwrap();
 
@@ -732,8 +737,9 @@ async fn board_cook_non_frontier_toolbar_scope_and_preflight() {
         "inactive intermediate must not bypass ancestor/descendant check: {trans_txt}"
     );
 
-    // 5. POST /api/swarm/start rejects ABSTAIN card `t1/leaf-abst` and inactive `t1/mid-parked`
-    for bad_card in ["leaf-abst", "mid-parked"] {
+    // 5. POST /api/swarm/start rejects ABSTAIN `t1/leaf-abst`, inactive `t1/mid-parked`,
+    //    and `t1/mid-bridge` whose direct dependency `mid-parked` is inactive.
+    for bad_card in ["leaf-abst", "mid-parked", "mid-bridge"] {
         let r_bad = app
             .post_json(
                 "/api/swarm/start",

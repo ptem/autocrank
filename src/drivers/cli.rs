@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 
@@ -1384,55 +1384,93 @@ pub(super) async fn invoke_cli_driver_streaming(
         .take()
         .ok_or_else(|| anyhow!("missing piped stderr for CLI driver `{}`", prep.bin))?;
 
-    let out_tx = log_tx.cloned();
-    let family_str = family.as_str().to_string();
-    let stdout_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout);
+    const MAX_CLI_STREAM_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_PENDING_LINE_BYTES: usize = 256 * 1024;
+
+    async fn read_bounded_stream<R, F>(mut reader: R, mut on_line: F) -> String
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        F: FnMut(&str),
+    {
+        use tokio::io::AsyncReadExt;
         let mut raw = String::new();
-        let mut byte_buf: Vec<u8> = Vec::new();
-        let mut summarizer = StreamSummarizer::default();
+        let mut raw_bytes = 0usize;
+        let mut truncated = false;
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
         loop {
-            byte_buf.clear();
-            match reader.read_until(b'\n', &mut byte_buf).await {
+            match reader.read(&mut chunk).await {
                 Ok(0) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&byte_buf);
-                    raw.push_str(&line);
-                    if let Some(ref tx) = out_tx {
-                        for summary in summarizer.summarize_stdout_line(&family_str, &line) {
-                            let _ = tx.send(summary);
+                Ok(n) => {
+                    let slice = &chunk[..n];
+                    if !truncated {
+                        let rem = MAX_CLI_STREAM_BYTES.saturating_sub(raw_bytes);
+                        if n <= rem {
+                            raw.push_str(&String::from_utf8_lossy(slice));
+                            raw_bytes += n;
+                        } else {
+                            if rem > 0 {
+                                raw.push_str(&String::from_utf8_lossy(&slice[..rem]));
+                                raw_bytes += rem;
+                            }
+                            truncated = true;
                         }
+                    }
+                    let mut start = 0usize;
+                    for (idx, &b) in slice.iter().enumerate() {
+                        if b == b'\n' {
+                            let seg = &slice[start..=idx];
+                            if pending.len() < MAX_PENDING_LINE_BYTES {
+                                let take = (MAX_PENDING_LINE_BYTES - pending.len()).min(seg.len());
+                                pending.extend_from_slice(&seg[..take]);
+                            }
+                            let line = String::from_utf8_lossy(&pending);
+                            on_line(&line);
+                            pending.clear();
+                            start = idx + 1;
+                        }
+                    }
+                    if start < n && pending.len() < MAX_PENDING_LINE_BYTES {
+                        let rem = MAX_PENDING_LINE_BYTES - pending.len();
+                        let take = rem.min(n - start);
+                        pending.extend_from_slice(&slice[start..start + take]);
                     }
                 }
                 Err(_) => break,
             }
         }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            on_line(&line);
+        }
         raw
+    }
+
+    let out_tx = log_tx.cloned();
+    let family_str = family.as_str().to_string();
+    let stdout_task = tokio::spawn(async move {
+        let mut summarizer = StreamSummarizer::default();
+        read_bounded_stream(stdout, |line| {
+            if let Some(ref tx) = out_tx {
+                for summary in summarizer.summarize_stdout_line(&family_str, line) {
+                    let _ = tx.send(summary);
+                }
+            }
+        })
+        .await
     });
     pg_guard.track_task(stdout_task.abort_handle());
 
     let err_tx = log_tx.cloned();
     let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        let mut raw = String::new();
-        let mut byte_buf: Vec<u8> = Vec::new();
-        loop {
-            byte_buf.clear();
-            match reader.read_until(b'\n', &mut byte_buf).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&byte_buf);
-                    raw.push_str(&line);
-                    if let Some(ref tx) = err_tx
-                        && let Some(summary) = StreamSummarizer::summarize_stderr_line(&line)
-                    {
-                        let _ = tx.send(summary);
-                    }
-                }
-                Err(_) => break,
+        read_bounded_stream(stderr, |line| {
+            if let Some(ref tx) = err_tx
+                && let Some(summary) = StreamSummarizer::summarize_stderr_line(line)
+            {
+                let _ = tx.send(summary);
             }
-        }
-        raw
+        })
+        .await
     });
     pg_guard.track_task(stderr_task.abort_handle());
 

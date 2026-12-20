@@ -488,12 +488,28 @@ fn check_pre_sources_provenance_violation(
 
 fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok();
-    let old_idx: LibraryIndex = existing
-        .as_deref()
-        .and_then(|s| toml::from_str(s).ok())
-        .unwrap_or_default();
+    let old_idx: LibraryIndex = match existing.as_deref() {
+        Some(raw) => match toml::from_str(raw) {
+            Ok(idx) => idx,
+            Err(_) => {
+                return Some(
+                    "Blocked by autocrank hook: existing `library/index.toml` is invalid TOML; fix it manually or via `autocrank source` instead of editing directly.\n"
+                        .to_string(),
+                );
+            }
+        },
+        None => LibraryIndex::default(),
+    };
     let simulated = simulate_claude_edit(v, existing.as_deref())?;
-    let new_idx: LibraryIndex = toml::from_str(&simulated).ok()?;
+    let new_idx: LibraryIndex = match toml::from_str(&simulated) {
+        Ok(idx) => idx,
+        Err(_) => {
+            return Some(
+                "Blocked by autocrank hook: edit would produce invalid TOML in `library/index.toml`. Use `autocrank source add` / `attach` / `edit`.\n"
+                    .to_string(),
+            );
+        }
+    };
     let old_map = old_idx
         .sources
         .into_iter()
@@ -522,12 +538,28 @@ fn is_thread_sources_path(rel: &Path) -> bool {
 
 fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok();
-    let old_sf: crate::model::SourcesFile = existing
-        .as_deref()
-        .and_then(|s| toml::from_str(s).ok())
-        .unwrap_or_default();
+    let old_sf: crate::model::SourcesFile = match existing.as_deref() {
+        Some(raw) => match toml::from_str(raw) {
+            Ok(sf) => sf,
+            Err(_) => {
+                return Some(
+                    "Blocked by autocrank hook: existing `sources.toml` is invalid TOML; fix it manually instead of editing directly.\n"
+                        .to_string(),
+                );
+            }
+        },
+        None => crate::model::SourcesFile::default(),
+    };
     let simulated = simulate_claude_edit(v, existing.as_deref())?;
-    let new_sf: crate::model::SourcesFile = toml::from_str(&simulated).ok()?;
+    let new_sf: crate::model::SourcesFile = match toml::from_str(&simulated) {
+        Ok(sf) => sf,
+        Err(_) => {
+            return Some(
+                "Blocked by autocrank hook: edit would produce invalid TOML in `sources.toml`.\n"
+                    .to_string(),
+            );
+        }
+    };
     let old_map = old_sf
         .sources
         .into_iter()
@@ -878,6 +910,27 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
         {
             return Some(
                 "Blocked by autocrank hook: `autocrank source suspect --clear` is human-only. Leave suspect flags for the repository owner to clear in an interactive terminal or `autocrank serve`.\n",
+            );
+        }
+        if seg_low.contains("autocrank")
+            && seg_low.contains("erratum")
+            && seg_low.contains("--clear")
+        {
+            return Some(
+                "Blocked by autocrank hook: `autocrank source erratum --clear` is human-only. Leave erratum flags for the repository owner to clear in an interactive terminal or `autocrank serve`.\n",
+            );
+        }
+        if seg_low.contains("autocrank") && seg_low.contains("--clear-flags") {
+            return Some(
+                "Blocked by autocrank hook: `autocrank source edit --clear-flags` is human-only. Leave soft scan flags for the repository owner to review and clear in an interactive terminal or `autocrank serve`.\n",
+            );
+        }
+        if seg_low.contains("autocrank")
+            && seg_low.contains("attach")
+            && seg_low.contains("--force")
+        {
+            return Some(
+                "Blocked by autocrank hook: `autocrank source attach --force` is human-only. Ask the repository owner to replace an existing PDF attachment in an interactive terminal.\n",
             );
         }
         if seg_low.contains("lock-statement") && seg_low.contains("--unlock") {

@@ -547,7 +547,8 @@ pub fn card_drawer_flags(st: &DerivedClaimState) -> (bool, bool, bool) {
     let is_clean = st.is_clean_green;
     let is_signoff = st.direct_human_signoff_count() > 0
         || st.has_direct_suspect_taint()
-        || st.state == EpistemicState::RefereeAbstain;
+        || st.state == EpistemicState::RefereeAbstain
+        || st.has_direct_abstain_note_taint();
     (is_todo, is_clean, is_signoff)
 }
 

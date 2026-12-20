@@ -64,7 +64,7 @@ pub fn detect_default_drivers() -> (String, String) {
     let cli_candidates = [
         ("claude", "claude-code", "anthropic"),
         ("codex", "codex-cli", "openai"),
-        ("agy", "agy-cli", "google"),
+        ("agy", "agy-cli", "multi"),
         ("gemini", "gemini-cli", "google"),
     ];
     let installed_clis: Vec<(&str, &str)> = cli_candidates
@@ -209,7 +209,7 @@ Open `http://127.0.0.1:8765` (click **Board** for the full dependency DAG at `/g
 
 Open this repository directly in your agent (keep `autocrank serve` open beside it for live sync):
 
-- **Claude Code:** run `claude` in this folder (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-explore`, `/autocrank-triage`, `/autocrank-referee`; hooks in `.claude/settings.json` run automatically).
+- **Claude Code:** run `claude` in this folder (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-explore`, `/autocrank-triage`, `/autocrank-referee`, `/autocrank-manuscript`; hooks in `.claude/settings.json` run automatically).
 - **OpenAI Codex:** run `codex` (or open this folder in the Codex app); reads `AGENTS.md` and `.agents/skills/` automatically.
 - **Antigravity:** open this folder directly; reads `AGENTS.md`, `.agents/skills/`, and `.agents/hooks.json`.
 
@@ -468,13 +468,6 @@ pub fn create_thread_with_imports(
          # definition = 'Fix your exact normalization here.'\n\
          # katex_macro = ['\\cO', '\\mathcal{O}']\n\n\
          [symbols]\n",
-    )?;
-
-    fs::write(
-        tdir.join("sources.toml"),
-        "# Load-bearing external papers/preprints with explicit provenance.\n\
-         # provenance: local_pdf | opened_tex | abstract_only | unrefereed_preprint | recalled_unverified\n\n\
-         [sources]\n",
     )?;
 
     fs::write(

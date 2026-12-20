@@ -1,26 +1,18 @@
 use super::{
-    FenceState, atomic_write_bytes, is_h2_heading, is_valid_slug, match_h2_keyword,
-    read_evidence_strict, serialize_toml_frontmatter, split_body_sections_for_kind,
-    split_frontmatter,
+    FenceState, atomic_write_bytes, canonical_primary_heading, is_h2_heading, is_valid_slug,
+    match_h2_keyword, normalize_card_ref_for_field, read_evidence_strict,
+    serialize_toml_frontmatter, split_body_sections_for_kind, split_frontmatter,
+    validate_no_control_bytes,
 };
 use crate::merkle::{canonicalize_text, compute_card_statement_hash, sha256_bytes};
-use crate::model::{CardKind, ClaimFrontmatter};
+use crate::model::{CardKind, ClaimFrontmatter, ThreadConfig, ThreadStatus};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CardEditMode {
-    Sections,
-    NoteOnly,
-    Raw,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StructuredCardEdit {
-    pub expected_sha256: String,
-    pub mode: CardEditMode,
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SectionsEdit {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -39,8 +31,26 @@ pub struct StructuredCardEdit {
     pub sources: Option<Vec<String>>,
     #[serde(default)]
     pub conventions: Option<Vec<String>>,
-    #[serde(default)]
-    pub raw_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CardEditPayload {
+    Sections(SectionsEdit),
+    NoteOnly {
+        #[serde(default)]
+        notes: Option<String>,
+    },
+    Raw {
+        raw_text: String,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StructuredCardEdit {
+    pub expected_sha256: String,
+    #[serde(flatten)]
+    pub payload: CardEditPayload,
 }
 
 #[derive(Debug, Clone)]
@@ -59,16 +69,8 @@ pub enum CardEditError {
     Io(String),
 }
 
-fn validate_no_control_bytes(s: &str, field: &str) -> Result<(), CardEditError> {
-    if let Some(ctrl) = s
-        .bytes()
-        .find(|&c| c < 0x20 && !matches!(c, b'\n' | b'\r' | b'\t'))
-    {
-        return Err(CardEditError::BadInput(format!(
-            "{field} contains ASCII control byte 0x{ctrl:02x}"
-        )));
-    }
-    Ok(())
+fn check_no_control_bytes(s: &str, field: &str) -> Result<(), CardEditError> {
+    validate_no_control_bytes(s, field).map_err(CardEditError::BadInput)
 }
 
 fn validate_fences_closed(s: &str, field: &str) -> Result<(), CardEditError> {
@@ -82,15 +84,6 @@ fn validate_fences_closed(s: &str, field: &str) -> Result<(), CardEditError> {
         )));
     }
     Ok(())
-}
-
-fn canonical_primary_heading(kind: CardKind) -> &'static str {
-    match kind {
-        CardKind::Claim => "Statement",
-        CardKind::Definition => "Definition",
-        CardKind::Example => "Example",
-        CardKind::DeadEnd => "Approach",
-    }
 }
 
 fn canonical_secondary_heading(kind: CardKind) -> &'static str {
@@ -109,9 +102,9 @@ fn build_and_verify_card_body(
     let stmt = stmt_raw.replace("\r\n", "\n").trim().to_string();
     let proof = proof_raw.replace("\r\n", "\n").trim().to_string();
     let notes = notes_raw.replace("\r\n", "\n").trim().to_string();
-    validate_no_control_bytes(&stmt, canonical_primary_heading(kind))?;
-    validate_no_control_bytes(&proof, canonical_secondary_heading(kind))?;
-    validate_no_control_bytes(&notes, "Notes")?;
+    check_no_control_bytes(&stmt, canonical_primary_heading(kind))?;
+    check_no_control_bytes(&proof, canonical_secondary_heading(kind))?;
+    check_no_control_bytes(&notes, "Notes")?;
     validate_fences_closed(&stmt, canonical_primary_heading(kind))?;
     validate_fences_closed(&proof, canonical_secondary_heading(kind))?;
     validate_fences_closed(&notes, "Notes")?;
@@ -177,7 +170,7 @@ fn splice_notes_only(
     new_notes_raw: &str,
 ) -> Result<String, CardEditError> {
     let notes = new_notes_raw.replace("\r\n", "\n").trim().to_string();
-    validate_no_control_bytes(&notes, "Notes")?;
+    check_no_control_bytes(&notes, "Notes")?;
     validate_fences_closed(&notes, "Notes")?;
 
     let stripped_bom = raw_existing
@@ -250,22 +243,8 @@ fn normalize_card_refs(
         if val.is_empty() {
             continue;
         }
-        let (dep_t, dep_c) = crate::merkle::parse_card_ref(thread, val);
-        if dep_t == thread && dep_c == claim {
-            return Err(CardEditError::BadInput(format!(
-                "card cannot reference itself in `{field}`"
-            )));
-        }
-        if !is_valid_slug(dep_t) || !is_valid_slug(dep_c) {
-            return Err(CardEditError::BadInput(format!(
-                "invalid card reference `{val}`"
-            )));
-        }
-        let norm = if dep_t == thread {
-            dep_c.to_string()
-        } else {
-            format!("{dep_t}/{dep_c}")
-        };
+        let norm = normalize_card_ref_for_field(thread, claim, field, val)
+            .map_err(CardEditError::BadInput)?;
         let target_ref = crate::merkle::parse_card_ref(thread, &norm);
         if !out
             .iter()
@@ -287,7 +266,7 @@ fn normalize_sources(
         if val.is_empty() {
             continue;
         }
-        validate_no_control_bytes(val, "Source reference")?;
+        check_no_control_bytes(val, "Source reference")?;
         if let Some(ae) = audited_excerpt
             && crate::library::parse_source_ref(ae) == crate::library::parse_source_ref(val)
         {
@@ -313,7 +292,7 @@ fn normalize_conventions(vals: &[String]) -> Result<Vec<String>, CardEditError> 
         if val.is_empty() {
             continue;
         }
-        validate_no_control_bytes(val, "Convention reference")?;
+        check_no_control_bytes(val, "Convention reference")?;
         if !out.iter().any(|x| x == val) {
             out.push(val.to_string());
         }
@@ -321,38 +300,126 @@ fn normalize_conventions(vals: &[String]) -> Result<Vec<String>, CardEditError> 
     Ok(out)
 }
 
+fn normalized_dep_keys(thread: &str, deps: &[String]) -> BTreeSet<(String, String)> {
+    deps.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let (dt, dc) = crate::merkle::parse_card_ref(thread, s);
+            (dt.to_string(), dc.to_string())
+        })
+        .collect()
+}
+
+fn normalized_source_key(raw: &str) -> (String, Option<String>) {
+    let (sid, ex) = crate::library::parse_source_ref(raw.trim());
+    (sid.to_string(), ex.map(str::to_string))
+}
+
+fn normalized_source_keys(sources: &[String]) -> BTreeSet<(String, Option<String>)> {
+    sources
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(normalized_source_key)
+        .collect()
+}
+
+fn normalized_opt_source_key(raw: Option<&str>) -> Option<(String, Option<String>)> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalized_source_key)
+}
+
+fn normalized_conv_keys(convs: &[String]) -> BTreeSet<String> {
+    convs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn card_kind_on_disk(root: &Path, thread: &str, card: &str) -> Option<CardKind> {
+    let path = root
+        .join("threads")
+        .join(thread)
+        .join("cards")
+        .join(format!("{card}.md"));
+    let raw = fs::read_to_string(path).ok()?;
+    let (fm, _) = split_frontmatter(&raw).ok()?;
+    Some(fm.kind)
+}
+
+fn check_thread_not_settled(root: &Path, thread: &str) -> Result<(), CardEditError> {
+    let tc_path = root.join("threads").join(thread).join("thread.toml");
+    if !tc_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&tc_path).map_err(|e| CardEditError::Io(e.to_string()))?;
+    let cfg: ThreadConfig = toml::from_str(&raw)
+        .map_err(|e| CardEditError::BadInput(format!("invalid thread.toml for `{thread}`: {e}")))?;
+    if cfg.status == ThreadStatus::Settled {
+        return Err(CardEditError::BadInput(format!(
+            "thread `{thread}` is settled; reopen it via `autocrank thread reopen {thread}` before editing cards"
+        )));
+    }
+    Ok(())
+}
+
 fn check_statement_lock(
     root: &Path,
     thread: &str,
     claim: &str,
-    old_kind: CardKind,
+    old_fm: &ClaimFrontmatter,
     old_stmt: &str,
-    new_kind: CardKind,
+    new_fm: &ClaimFrontmatter,
     new_stmt: &str,
 ) -> Result<(), CardEditError> {
     let ev =
         read_evidence_strict(root, thread, claim).map_err(|e| CardEditError::Io(e.to_string()))?;
-    if let Some(locked_sh) = ev.and_then(|e| e.locked_statement_hash) {
-        let old_sh = compute_card_statement_hash(old_kind, old_stmt);
-        let new_sh = compute_card_statement_hash(new_kind, new_stmt);
-        if new_sh != locked_sh && new_sh != old_sh {
+    let Some(locked_sh) = ev.and_then(|e| e.locked_statement_hash) else {
+        return Ok(());
+    };
+    let old_sh = compute_card_statement_hash(old_fm.kind, old_stmt);
+    let new_sh = compute_card_statement_hash(new_fm.kind, new_stmt);
+    if new_sh != locked_sh && new_sh != old_sh {
+        return Err(CardEditError::StatementLocked(
+            "Statement is locked. Unlock statement before editing the statement or card kind."
+                .into(),
+        ));
+    }
+    if normalized_conv_keys(&old_fm.conventions) != normalized_conv_keys(&new_fm.conventions) {
+        return Err(CardEditError::StatementLocked(
+            "Statement is locked. Unlock statement before editing `conventions`.".into(),
+        ));
+    }
+    let old_deps = normalized_dep_keys(thread, &old_fm.deps);
+    let new_deps = normalized_dep_keys(thread, &new_fm.deps);
+    if matches!(old_fm.kind, CardKind::Definition | CardKind::Example) {
+        let links_changed = old_deps != new_deps
+            || normalized_source_keys(&old_fm.sources) != normalized_source_keys(&new_fm.sources)
+            || normalized_opt_source_key(old_fm.audited_excerpt.as_deref())
+                != normalized_opt_source_key(new_fm.audited_excerpt.as_deref());
+        if links_changed {
             return Err(CardEditError::StatementLocked(
-                "Statement is locked. Unlock statement before editing the statement or card kind."
+                "Statement is locked. Unlock statement before modifying links on a Definition or Example card."
                     .into(),
             ));
+        }
+    }
+    for (dt, dc) in old_deps.symmetric_difference(&new_deps) {
+        if card_kind_on_disk(root, dt, dc) == Some(CardKind::Definition) {
+            return Err(CardEditError::StatementLocked(format!(
+                "Statement is locked. Unlock statement before modifying Definition dependency `{dt}/{dc}`."
+            )));
         }
     }
     Ok(())
 }
 
-fn sorted_dedup(vals: &[String]) -> Vec<String> {
-    let mut v = vals.to_vec();
-    v.sort();
-    v.dedup();
-    v
-}
-
 fn hashed_content_changed(
+    thread: &str,
     old_fm: &ClaimFrontmatter,
     old_stmt: &str,
     old_proof: &str,
@@ -364,29 +431,60 @@ fn hashed_content_changed(
         || canonicalize_text(old_stmt) != canonicalize_text(new_stmt)
         || canonicalize_text(old_proof) != canonicalize_text(new_proof)
         || old_fm.proof_file != new_fm.proof_file
-        || sorted_dedup(&old_fm.deps) != sorted_dedup(&new_fm.deps)
-        || sorted_dedup(&old_fm.sources) != sorted_dedup(&new_fm.sources)
-        || sorted_dedup(&old_fm.conventions) != sorted_dedup(&new_fm.conventions)
+        || normalized_dep_keys(thread, &old_fm.deps) != normalized_dep_keys(thread, &new_fm.deps)
+        || normalized_source_keys(&old_fm.sources) != normalized_source_keys(&new_fm.sources)
+        || normalized_opt_source_key(old_fm.audited_excerpt.as_deref())
+            != normalized_opt_source_key(new_fm.audited_excerpt.as_deref())
+        || normalized_conv_keys(&old_fm.conventions) != normalized_conv_keys(&new_fm.conventions)
+}
+
+fn validate_raw_card(thread: &str, claim: &str, raw: &str) -> Result<(), CardEditError> {
+    check_no_control_bytes(raw, "Card content")?;
+    let (raw_fm, raw_body) = split_frontmatter(raw)
+        .map_err(|e| CardEditError::BadInput(format!("Invalid card frontmatter: {e}")))?;
+    if raw_fm.title.trim().is_empty() {
+        return Err(CardEditError::BadInput("Card title cannot be empty".into()));
+    }
+    check_no_control_bytes(&raw_fm.title, "Title")?;
+    if let Some(ref rw) = raw_fm.revisit_when {
+        check_no_control_bytes(rw, "Revisit condition")?;
+    }
+    validate_fences_closed(&raw_body, "Card body")?;
+    let (stmt, proof, notes) = split_body_sections_for_kind(&raw_body, raw_fm.kind);
+    validate_fences_closed(&stmt, canonical_primary_heading(raw_fm.kind))?;
+    validate_fences_closed(&proof, canonical_secondary_heading(raw_fm.kind))?;
+    validate_fences_closed(&notes, "Notes")?;
+
+    let _ = normalize_card_refs(thread, claim, "deps", &raw_fm.deps)?;
+    let targets = normalize_card_refs(thread, claim, "targets", &raw_fm.targets)?;
+    if !targets.is_empty() && raw_fm.kind != CardKind::DeadEnd {
+        return Err(CardEditError::BadInput(
+            "`targets` can only be set on `kind = \"dead_end\"` cards".into(),
+        ));
+    }
+    let _ = normalize_sources(raw_fm.audited_excerpt.as_deref(), &raw_fm.sources)?;
+    let _ = normalize_conventions(&raw_fm.conventions)?;
+    Ok(())
 }
 
 fn apply_sections_frontmatter(
     thread: &str,
     claim: &str,
     fm: &mut ClaimFrontmatter,
-    edit: &StructuredCardEdit,
+    edit: &SectionsEdit,
 ) -> Result<(), CardEditError> {
     if let Some(ref title) = edit.title {
         let trimmed = title.trim();
         if trimmed.is_empty() {
             return Err(CardEditError::BadInput("Card title cannot be empty".into()));
         }
-        validate_no_control_bytes(trimmed, "Title")?;
+        check_no_control_bytes(trimmed, "Title")?;
         fm.title = trimmed.to_string();
     }
     if fm.kind == CardKind::DeadEnd {
         if let Some(ref rw) = edit.revisit_when {
             let trimmed = rw.trim();
-            validate_no_control_bytes(trimmed, "Revisit condition")?;
+            check_no_control_bytes(trimmed, "Revisit condition")?;
             fm.revisit_when = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
     } else {
@@ -414,8 +512,8 @@ fn apply_sections_frontmatter(
 }
 
 /// Apply structured (`Sections`, `NoteOnly`) or `Raw` edits to a card file with optimistic
-/// concurrency (`expected_sha256`), fail-closed statement-lock enforcement, canonical heading &
-/// fence boundary checks, and `update_claim_link`-equivalent link validation.
+/// concurrency (`expected_sha256`), settled-thread & fail-closed statement-lock enforcement,
+/// canonical heading & fence boundary checks, and `update_claim_link`-equivalent link validation.
 /// Callers in the web server MUST hold `state.evidence_lock` across this call.
 pub fn edit_card_structured(
     root: &Path,
@@ -428,6 +526,7 @@ pub fn edit_card_structured(
             "invalid thread or card slug".into(),
         ));
     }
+    check_thread_not_settled(root, thread)?;
     let path = root
         .join("threads")
         .join(thread)
@@ -452,34 +551,25 @@ pub fn edit_card_structured(
         .map_err(|e| CardEditError::BadInput(format!("existing card frontmatter invalid: {e}")))?;
     let (old_stmt, old_proof, old_notes) = split_body_sections_for_kind(&old_body, old_fm.kind);
 
-    let updated_raw = match edit.mode {
-        CardEditMode::Raw => {
-            let raw = edit
-                .raw_text
-                .as_deref()
-                .ok_or_else(|| CardEditError::BadInput("missing `raw_text`".into()))?;
-            validate_no_control_bytes(raw, "Card content")?;
-            let (raw_fm, _) = split_frontmatter(raw)
-                .map_err(|e| CardEditError::BadInput(format!("Invalid card frontmatter: {e}")))?;
-            if raw_fm.title.trim().is_empty() {
-                return Err(CardEditError::BadInput("Card title cannot be empty".into()));
-            }
-            raw.to_string()
+    let updated_raw = match &edit.payload {
+        CardEditPayload::Raw { raw_text } => {
+            validate_raw_card(thread, claim, raw_text)?;
+            raw_text.clone()
         }
-        CardEditMode::NoteOnly => {
-            let new_notes = edit.notes.as_deref().unwrap_or(&old_notes);
+        CardEditPayload::NoteOnly { notes } => {
+            let new_notes = notes.as_deref().unwrap_or(&old_notes);
             splice_notes_only(&raw_existing, old_fm.kind, &old_stmt, &old_proof, new_notes)?
         }
-        CardEditMode::Sections => {
+        CardEditPayload::Sections(sec) => {
             let mut fm = old_fm.clone();
-            apply_sections_frontmatter(thread, claim, &mut fm, edit)?;
-            let next_stmt = edit.statement.as_deref().unwrap_or(&old_stmt);
+            apply_sections_frontmatter(thread, claim, &mut fm, sec)?;
+            let next_stmt = sec.statement.as_deref().unwrap_or(&old_stmt);
             let next_proof = if fm.proof_file.is_some() {
                 old_proof.as_str()
             } else {
-                edit.proof.as_deref().unwrap_or(&old_proof)
+                sec.proof.as_deref().unwrap_or(&old_proof)
             };
-            let next_notes = edit.notes.as_deref().unwrap_or(&old_notes);
+            let next_notes = sec.notes.as_deref().unwrap_or(&old_notes);
             let new_body = build_and_verify_card_body(fm.kind, next_stmt, next_proof, next_notes)?;
             serialize_toml_frontmatter(&fm, &new_body)
                 .map_err(|e| CardEditError::Io(e.to_string()))?
@@ -490,20 +580,12 @@ pub fn edit_card_structured(
         .map_err(|e| CardEditError::BadInput(format!("Invalid card frontmatter: {e}")))?;
     let (new_stmt, new_proof, _) = split_body_sections_for_kind(&new_body, new_fm.kind);
 
-    check_statement_lock(
-        root,
-        thread,
-        claim,
-        old_fm.kind,
-        &old_stmt,
-        new_fm.kind,
-        &new_stmt,
-    )?;
+    check_statement_lock(root, thread, claim, &old_fm, &old_stmt, &new_fm, &new_stmt)?;
 
     let statement_changed = compute_card_statement_hash(old_fm.kind, &old_stmt)
         != compute_card_statement_hash(new_fm.kind, &new_stmt);
     let hash_changed = hashed_content_changed(
-        &old_fm, &old_stmt, &old_proof, &new_fm, &new_stmt, &new_proof,
+        thread, &old_fm, &old_stmt, &old_proof, &new_fm, &new_stmt, &new_proof,
     );
 
     atomic_write_bytes(&path, updated_raw.as_bytes())
@@ -555,17 +637,9 @@ mod tests {
             "c1",
             &StructuredCardEdit {
                 expected_sha256: sha,
-                mode: CardEditMode::NoteOnly,
-                title: None,
-                statement: None,
-                proof: None,
-                notes: Some("Updated heuristic note.".into()),
-                revisit_when: None,
-                deps: None,
-                targets: None,
-                sources: None,
-                conventions: None,
-                raw_text: None,
+                payload: CardEditPayload::NoteOnly {
+                    notes: Some("Updated heuristic note.".into()),
+                },
             },
         )
         .unwrap();
@@ -594,17 +668,10 @@ mod tests {
             "c1",
             &StructuredCardEdit {
                 expected_sha256: sha.clone(),
-                mode: CardEditMode::Sections,
-                title: None,
-                statement: Some("Tampered $x > 1$.".into()),
-                proof: None,
-                notes: None,
-                revisit_when: None,
-                deps: None,
-                targets: None,
-                sources: None,
-                conventions: None,
-                raw_text: None,
+                payload: CardEditPayload::Sections(SectionsEdit {
+                    statement: Some("Tampered $x > 1$.".into()),
+                    ..Default::default()
+                }),
             },
         )
         .unwrap_err();
@@ -617,21 +684,55 @@ mod tests {
             "c1",
             &StructuredCardEdit {
                 expected_sha256: sha.clone(),
-                mode: CardEditMode::Raw,
-                title: None,
-                statement: None,
-                proof: None,
-                notes: None,
-                revisit_when: None,
-                deps: None,
-                targets: None,
-                sources: None,
-                conventions: None,
-                raw_text: Some(initial.replace("Original", "Tampered")),
+                payload: CardEditPayload::Raw {
+                    raw_text: initial.replace("Original", "Tampered"),
+                },
             },
         )
         .unwrap_err();
         assert!(matches!(err_raw, CardEditError::StatementLocked(_)));
+
+        // Editing conventions while locked fails closed
+        let err_conv = edit_card_structured(
+            dir.path(),
+            "t1",
+            "c1",
+            &StructuredCardEdit {
+                expected_sha256: sha.clone(),
+                payload: CardEditPayload::Sections(SectionsEdit {
+                    conventions: Some(vec!["g".into()]),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_conv, CardEditError::StatementLocked(_)));
+
+        // Adding a Definition dep while locked fails closed
+        create_card_with_seed(
+            dir.path(),
+            "t1",
+            "Def A",
+            CardKind::Definition,
+            Some("d1"),
+            None,
+            None,
+        )
+        .unwrap();
+        let err_def_dep = edit_card_structured(
+            dir.path(),
+            "t1",
+            "c1",
+            &StructuredCardEdit {
+                expected_sha256: sha.clone(),
+                payload: CardEditPayload::Sections(SectionsEdit {
+                    deps: Some(vec!["d1".into()]),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_def_dep, CardEditError::StatementLocked(_)));
 
         // Editing proof while locked succeeds
         let ok_proof = edit_card_structured(
@@ -640,17 +741,10 @@ mod tests {
             "c1",
             &StructuredCardEdit {
                 expected_sha256: sha,
-                mode: CardEditMode::Sections,
-                title: None,
-                statement: None,
-                proof: Some("Proof v2.".into()),
-                notes: None,
-                revisit_when: None,
-                deps: None,
-                targets: None,
-                sources: None,
-                conventions: None,
-                raw_text: None,
+                payload: CardEditPayload::Sections(SectionsEdit {
+                    proof: Some("Proof v2.".into()),
+                    ..Default::default()
+                }),
             },
         )
         .unwrap();
@@ -667,17 +761,10 @@ mod tests {
             "c1",
             &StructuredCardEdit {
                 expected_sha256: broken_sha,
-                mode: CardEditMode::Sections,
-                title: None,
-                statement: Some("Original $x > 0$.".into()),
-                proof: None,
-                notes: None,
-                revisit_when: None,
-                deps: None,
-                targets: None,
-                sources: None,
-                conventions: None,
-                raw_text: None,
+                payload: CardEditPayload::Sections(SectionsEdit {
+                    statement: Some("Original $x > 0$.".into()),
+                    ..Default::default()
+                }),
             },
         )
         .unwrap();
@@ -692,17 +779,9 @@ mod tests {
             "c1",
             &StructuredCardEdit {
                 expected_sha256: "0000".into(),
-                mode: CardEditMode::NoteOnly,
-                title: None,
-                statement: None,
-                proof: None,
-                notes: Some("Hi".into()),
-                revisit_when: None,
-                deps: None,
-                targets: None,
-                sources: None,
-                conventions: None,
-                raw_text: None,
+                payload: CardEditPayload::NoteOnly {
+                    notes: Some("Hi".into()),
+                },
             },
         )
         .unwrap_err();
@@ -711,50 +790,171 @@ mod tests {
             other => panic!("expected Conflict, got {other:?}"),
         }
 
-        // Unclosed fence rejected
+        // Unclosed fence rejected in Sections and Raw
         let fence_err = edit_card_structured(
             dir.path(),
             "t1",
             "c1",
             &StructuredCardEdit {
                 expected_sha256: sha.clone(),
-                mode: CardEditMode::Sections,
-                title: None,
-                statement: Some("```lean\ntheorem foo := by".into()),
-                proof: None,
-                notes: None,
-                revisit_when: None,
-                deps: None,
-                targets: None,
-                sources: None,
-                conventions: None,
-                raw_text: None,
+                payload: CardEditPayload::Sections(SectionsEdit {
+                    statement: Some("```lean\ntheorem foo := by".into()),
+                    ..Default::default()
+                }),
             },
         )
         .unwrap_err();
         assert!(matches!(fence_err, CardEditError::BadInput(_)));
 
-        // Self-dep rejected
+        let raw_fence = edit_card_structured(
+            dir.path(),
+            "t1",
+            "c1",
+            &StructuredCardEdit {
+                expected_sha256: sha.clone(),
+                payload: CardEditPayload::Raw {
+                    raw_text: "+++\ntitle = \"Alpha\"\n+++\n\n## Statement\n\n```lean\nfoo\n"
+                        .into(),
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(raw_fence, CardEditError::BadInput(_)));
+
+        // Self-dep rejected in Sections and Raw
         let self_dep = edit_card_structured(
             dir.path(),
             "t1",
             "c1",
             &StructuredCardEdit {
-                expected_sha256: sha,
-                mode: CardEditMode::Sections,
-                title: None,
-                statement: None,
-                proof: None,
-                notes: None,
-                revisit_when: None,
-                deps: Some(vec!["t1/c1".into()]),
-                targets: None,
-                sources: None,
-                conventions: None,
-                raw_text: None,
+                expected_sha256: sha.clone(),
+                payload: CardEditPayload::Sections(SectionsEdit {
+                    deps: Some(vec!["t1/c1".into()]),
+                    ..Default::default()
+                }),
             },
         )
         .unwrap_err();
         assert!(matches!(self_dep, CardEditError::BadInput(_)));
+
+        let raw_self_dep = edit_card_structured(
+            dir.path(),
+            "t1",
+            "c1",
+            &StructuredCardEdit {
+                expected_sha256: sha.clone(),
+                payload: CardEditPayload::Raw {
+                    raw_text:
+                        "+++\ntitle = \"Alpha\"\ndeps = [\"t1/c1\"]\n+++\n\n## Statement\n\nOk.\n"
+                            .into(),
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(raw_self_dep, CardEditError::BadInput(_)));
+
+        // Circular audited_excerpt rejected in Raw
+        let raw_circ = edit_card_structured(
+            dir.path(),
+            "t1",
+            "c1",
+            &StructuredCardEdit {
+                expected_sha256: sha.clone(),
+                payload: CardEditPayload::Raw {
+                    raw_text: "+++\ntitle = \"Alpha\"\naudited_excerpt = \"src1#thm1\"\nsources = [\"src1#thm1\"]\n+++\n\n## Statement\n\nOk.\n"
+                        .into(),
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(raw_circ, CardEditError::BadInput(_)));
+
+        // Normalized deps ("t1/a" vs "a") do not trigger spurious hash_changed; audited_excerpt does
+        create_card_with_seed(
+            dir.path(),
+            "t1",
+            "Helper",
+            CardKind::Claim,
+            Some("a"),
+            None,
+            None,
+        )
+        .unwrap();
+        let path = dir.path().join("threads/t1/cards/c1.md");
+        let with_prefixed = "+++\ntitle = \"Alpha\"\ndeps = [\"t1/a\"]\n+++\n\n## Statement\n\nOk.\n\n## Proof\n\nOk.\n";
+        fs::write(&path, with_prefixed).unwrap();
+        let sha_pref = sha256_bytes(with_prefixed.as_bytes());
+        let same_dep = edit_card_structured(
+            dir.path(),
+            "t1",
+            "c1",
+            &StructuredCardEdit {
+                expected_sha256: sha_pref,
+                payload: CardEditPayload::Sections(SectionsEdit {
+                    deps: Some(vec!["a".into()]),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+        assert!(!same_dep.hash_changed);
+
+        let ae_changed = edit_card_structured(
+            dir.path(),
+            "t1",
+            "c1",
+            &StructuredCardEdit {
+                expected_sha256: same_dep.raw_sha256,
+                payload: CardEditPayload::Raw {
+                    raw_text: "+++\ntitle = \"Alpha\"\ndeps = [\"a\"]\naudited_excerpt = \"src1#thm1\"\n+++\n\n## Statement\n\nOk.\n\n## Proof\n\nOk.\n"
+                        .into(),
+                },
+            },
+        )
+        .unwrap();
+        assert!(ae_changed.hash_changed);
+
+        // Settled thread blocks card edits
+        let tc_path = dir.path().join("threads/t1/thread.toml");
+        let tc_raw = fs::read_to_string(&tc_path).unwrap();
+        fs::write(&tc_path, format!("{tc_raw}\nstatus = \"settled\"\n")).unwrap();
+        let settled_err = edit_card_structured(
+            dir.path(),
+            "t1",
+            "c1",
+            &StructuredCardEdit {
+                expected_sha256: ae_changed.raw_sha256,
+                payload: CardEditPayload::NoteOnly {
+                    notes: Some("Blocked".into()),
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(settled_err, CardEditError::BadInput(_)));
+    }
+
+    #[test]
+    fn structured_card_edit_deserializes_tagged_modes_strictly() {
+        let sec: StructuredCardEdit = serde_json::from_str(
+            r#"{"expected_sha256":"abc","mode":"sections","title":"T","deps":["a"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(sec.payload, CardEditPayload::Sections(_)));
+
+        let note: StructuredCardEdit =
+            serde_json::from_str(r#"{"expected_sha256":"abc","mode":"note_only","notes":"hi"}"#)
+                .unwrap();
+        assert!(matches!(note.payload, CardEditPayload::NoteOnly { .. }));
+
+        let raw: StructuredCardEdit = serde_json::from_str(
+            r#"{"expected_sha256":"abc","mode":"raw","raw_text":"+++\n+++\n"}"#,
+        )
+        .unwrap();
+        assert!(matches!(raw.payload, CardEditPayload::Raw { .. }));
+
+        assert!(
+            serde_json::from_str::<StructuredCardEdit>(r#"{"expected_sha256":"abc","mode":"raw"}"#)
+                .is_err()
+        );
     }
 }

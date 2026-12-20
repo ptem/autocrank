@@ -22,6 +22,14 @@ pub struct ParsedManuscriptSource {
     pub unclosed_fences: Vec<String>,
 }
 
+pub(super) fn resolve_begin_fence_slot(begin_rest: &str) -> String {
+    let (card_ref, kv) = parse_kv_tokens(begin_rest);
+    let mode = kv.get("mode").map(String::as_str).unwrap_or("full");
+    kv.get("slot")
+        .cloned()
+        .unwrap_or_else(|| format!("{card_ref}:{mode}"))
+}
+
 pub(super) fn parse_kv_tokens(rest: &str) -> (String, BTreeMap<String, String>) {
     let mut parts = rest.split_whitespace();
     let first = parts.next().unwrap_or("").to_string();

@@ -49,7 +49,6 @@ fn patch_slot_fence_hashes(
 ) -> String {
     let pfx = engine.comment_prefix();
     let needle = format!("{pfx} autocrank:begin ");
-    let slot_tok = format!("slot={slot_id}");
     let mut lines: Vec<String> = source
         .replace("\r\n", "\n")
         .lines()
@@ -57,7 +56,9 @@ fn patch_slot_fence_hashes(
         .collect();
     for line in &mut lines {
         let tr = line.trim();
-        if tr.starts_with(&needle) && tr.split_whitespace().any(|t| t == slot_tok) {
+        if let Some(begin_rest) = tr.strip_prefix(&needle)
+            && super::fences::resolve_begin_fence_slot(begin_rest) == slot_id
+        {
             let mut toks: Vec<String> = tr.split_whitespace().map(String::from).collect();
             for tok in &mut toks {
                 if tok.starts_with("local=") {
