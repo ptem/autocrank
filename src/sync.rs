@@ -34,7 +34,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use tokio::process::Command;
 
 const MAX_AUTO_STAGE_BYTES: u64 = 5 * 1024 * 1024;
 const GIT_NET_TIMEOUT_SECS: u64 = 30;
@@ -222,19 +221,7 @@ async fn run_git_ok(root: &Path, args: &[&str], timeout_secs: Option<u64>) -> Re
 }
 
 async fn git_show_bytes_opt(root: &Path, spec: &str) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    cmd.args(["show", spec])
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
-    }
-    let out = cmd.output().await.ok()?;
-    if out.status.success() {
-        Some(out.stdout)
-    } else {
-        None
-    }
+    crate::git::git_show_bytes_opt(root, spec).await
 }
 
 async fn git_show_opt(root: &Path, spec: &str) -> Option<String> {
@@ -891,6 +878,50 @@ enum MergePushResult {
     Paused(SyncOutcome),
 }
 
+fn pause_merge_with_conflicts(
+    ctx: &MergePushContext<'_>,
+    target_ref: &str,
+    remaining_targets: Vec<String>,
+    auto_resolved: &[String],
+    conflicts: Vec<SyncConflict>,
+    hash_conflict_paths: bool,
+) -> Result<MergePushResult> {
+    let mut paused_hashes = BTreeMap::new();
+    if hash_conflict_paths {
+        for c in &conflicts {
+            paused_hashes.insert(
+                c.path.clone(),
+                disk_state_fingerprint(&ctx.root.join(&c.path)),
+            );
+        }
+    }
+    save_sync_state(
+        ctx.root,
+        &SyncState {
+            branch: ctx.branch.to_string(),
+            default_branch: ctx.default_branch.to_string(),
+            pre_sync_head: ctx.pre_sync_head.clone(),
+            created_auto_commit: ctx.created_auto_commit,
+            auto_commit_sha: ctx.auto_commit_sha.clone(),
+            target_ref: target_ref.to_string(),
+            allow_broken_lock: ctx.allow_broken_lock,
+            conflicts: conflicts.clone(),
+            paused_hashes,
+            resolved_evidence: BTreeSet::new(),
+            managed_by_sync: true,
+            remaining_targets,
+            pull_default_into_branch: ctx.pull_default_into_branch,
+            pull_only: ctx.opts.pull_only,
+        },
+    )?;
+    Ok(MergePushResult::Paused(SyncOutcome::Conflicts {
+        branch: ctx.branch.to_string(),
+        auto_resolved: auto_resolved.to_vec(),
+        conflicts,
+        skipped_files: ctx.skipped_files.clone(),
+    }))
+}
+
 async fn merge_targets_and_push(
     ctx: &MergePushContext<'_>,
     initial_targets: Vec<String>,
@@ -932,38 +963,14 @@ async fn merge_targets_and_push(
             let (created_merge_head, conflicts) =
                 merge_target_ref(ctx.root, target_ref, auto_resolved).await?;
             if !conflicts.is_empty() {
-                let mut paused_hashes = BTreeMap::new();
-                for c in &conflicts {
-                    paused_hashes.insert(
-                        c.path.clone(),
-                        disk_state_fingerprint(&ctx.root.join(&c.path)),
-                    );
-                }
-                save_sync_state(
-                    ctx.root,
-                    &SyncState {
-                        branch: ctx.branch.to_string(),
-                        default_branch: ctx.default_branch.to_string(),
-                        pre_sync_head: ctx.pre_sync_head.clone(),
-                        created_auto_commit: ctx.created_auto_commit,
-                        auto_commit_sha: ctx.auto_commit_sha.clone(),
-                        target_ref: target_ref.clone(),
-                        allow_broken_lock: ctx.allow_broken_lock,
-                        conflicts: conflicts.clone(),
-                        paused_hashes,
-                        resolved_evidence: BTreeSet::new(),
-                        managed_by_sync: true,
-                        remaining_targets,
-                        pull_default_into_branch: ctx.pull_default_into_branch,
-                        pull_only: ctx.opts.pull_only,
-                    },
-                )?;
-                return Ok(MergePushResult::Paused(SyncOutcome::Conflicts {
-                    branch: ctx.branch.to_string(),
-                    auto_resolved: auto_resolved.clone(),
+                return pause_merge_with_conflicts(
+                    ctx,
+                    target_ref,
+                    remaining_targets,
+                    auto_resolved,
                     conflicts,
-                    skipped_files: ctx.skipped_files.clone(),
-                }));
+                    true,
+                );
             }
             if created_merge_head && crate::git::is_git_merge_in_progress(ctx.root) {
                 // Full post-merge structural check BEFORE finalizing the merge commit!
@@ -980,31 +987,14 @@ async fn merge_targets_and_push(
                             has_theirs: false,
                         })
                         .collect();
-                    save_sync_state(
-                        ctx.root,
-                        &SyncState {
-                            branch: ctx.branch.to_string(),
-                            default_branch: ctx.default_branch.to_string(),
-                            pre_sync_head: ctx.pre_sync_head.clone(),
-                            created_auto_commit: ctx.created_auto_commit,
-                            auto_commit_sha: ctx.auto_commit_sha.clone(),
-                            target_ref: target_ref.clone(),
-                            allow_broken_lock: ctx.allow_broken_lock,
-                            conflicts: synth_conflicts.clone(),
-                            paused_hashes: BTreeMap::new(),
-                            resolved_evidence: BTreeSet::new(),
-                            managed_by_sync: true,
-                            remaining_targets,
-                            pull_default_into_branch: ctx.pull_default_into_branch,
-                            pull_only: ctx.opts.pull_only,
-                        },
-                    )?;
-                    return Ok(MergePushResult::Paused(SyncOutcome::Conflicts {
-                        branch: ctx.branch.to_string(),
-                        auto_resolved: auto_resolved.clone(),
-                        conflicts: synth_conflicts,
-                        skipped_files: ctx.skipped_files.clone(),
-                    }));
+                    return pause_merge_with_conflicts(
+                        ctx,
+                        target_ref,
+                        remaining_targets,
+                        auto_resolved,
+                        synth_conflicts,
+                        false,
+                    );
                 }
                 let merge_msg =
                     format_merge_commit_message(target_ref, ctx.branch, &post_override_cards);
@@ -1048,6 +1038,66 @@ async fn merge_targets_and_push(
     })
 }
 
+async fn pause_resume_with_conflicts(
+    root: &Path,
+    saved: &Option<SyncState>,
+    branch: String,
+    auto_resolved: Vec<String>,
+    conflicts: Vec<SyncConflict>,
+    resolved_evidence: BTreeSet<String>,
+    create_if_missing: Option<(&SyncOptions, bool)>,
+) -> Result<SyncOutcome> {
+    if let Some((opts, has_origin)) = create_if_missing {
+        let mut paused_hashes = saved
+            .as_ref()
+            .map(|s| s.paused_hashes.clone())
+            .unwrap_or_default();
+        for c in &conflicts {
+            paused_hashes.insert(c.path.clone(), disk_state_fingerprint(&root.join(&c.path)));
+        }
+        let next_state = if let Some(mut st) = saved.clone() {
+            st.conflicts = conflicts.clone();
+            st.paused_hashes = paused_hashes;
+            st.resolved_evidence = resolved_evidence;
+            st
+        } else {
+            let default_branch = detect_default_branch(root, &branch).await;
+            SyncState {
+                branch: branch.clone(),
+                default_branch,
+                pre_sync_head: None,
+                created_auto_commit: false,
+                auto_commit_sha: None,
+                target_ref: "MERGE_HEAD".into(),
+                allow_broken_lock: opts.allow_broken_lock,
+                conflicts: conflicts.clone(),
+                paused_hashes,
+                resolved_evidence,
+                managed_by_sync: false,
+                remaining_targets: Vec::new(),
+                pull_default_into_branch: opts.pull_default_into_branch,
+                pull_only: opts.pull_only || !has_origin,
+            }
+        };
+        save_sync_state(root, &next_state)?;
+    } else if let Some(mut st) = saved.clone() {
+        st.conflicts = conflicts.clone();
+        st.resolved_evidence = resolved_evidence;
+        for c in &conflicts {
+            st.paused_hashes
+                .entry(c.path.clone())
+                .or_insert_with(|| disk_state_fingerprint(&root.join(&c.path)));
+        }
+        let _ = save_sync_state(root, &st);
+    }
+    Ok(SyncOutcome::Conflicts {
+        branch,
+        auto_resolved,
+        conflicts,
+        skipped_files: Vec::new(),
+    })
+}
+
 async fn resume_sync_merge(
     root: &Path,
     branch: String,
@@ -1071,22 +1121,16 @@ async fn resume_sync_merge(
     } = collect_resume_conflicts(root, saved.as_ref(), &unmerged);
 
     if !still_conflicted.is_empty() {
-        if let Some(mut st) = saved.clone() {
-            st.conflicts = still_conflicted.clone();
-            st.resolved_evidence = resolved_evidence;
-            for c in &still_conflicted {
-                st.paused_hashes
-                    .entry(c.path.clone())
-                    .or_insert_with(|| disk_state_fingerprint(&root.join(&c.path)));
-            }
-            let _ = save_sync_state(root, &st);
-        }
-        return Ok(SyncOutcome::Conflicts {
+        return pause_resume_with_conflicts(
+            root,
+            &saved,
             branch,
             auto_resolved,
-            conflicts: still_conflicted,
-            skipped_files: Vec::new(),
-        });
+            still_conflicted,
+            resolved_evidence,
+            None,
+        )
+        .await;
     }
     for p in &ready_to_stage {
         let full = root.join(p);
@@ -1157,44 +1201,16 @@ async fn resume_sync_merge(
         )
         .await?;
         if !ev_conflicts.is_empty() {
-            let mut paused_hashes = saved
-                .as_ref()
-                .map(|s| s.paused_hashes.clone())
-                .unwrap_or_default();
-            for c in &ev_conflicts {
-                paused_hashes.insert(c.path.clone(), disk_state_fingerprint(&root.join(&c.path)));
-            }
-            let next_state = if let Some(mut st) = saved.clone() {
-                st.conflicts = ev_conflicts.clone();
-                st.paused_hashes = paused_hashes;
-                st.resolved_evidence = resolved_evidence;
-                st
-            } else {
-                let default_branch = detect_default_branch(root, &branch).await;
-                SyncState {
-                    branch: branch.clone(),
-                    default_branch,
-                    pre_sync_head: None,
-                    created_auto_commit: false,
-                    auto_commit_sha: None,
-                    target_ref: "MERGE_HEAD".into(),
-                    allow_broken_lock: opts.allow_broken_lock,
-                    conflicts: ev_conflicts.clone(),
-                    paused_hashes,
-                    resolved_evidence,
-                    managed_by_sync: false,
-                    remaining_targets: Vec::new(),
-                    pull_default_into_branch: opts.pull_default_into_branch,
-                    pull_only: opts.pull_only || !has_origin,
-                }
-            };
-            save_sync_state(root, &next_state)?;
-            return Ok(SyncOutcome::Conflicts {
+            return pause_resume_with_conflicts(
+                root,
+                &saved,
                 branch,
                 auto_resolved,
-                conflicts: ev_conflicts,
-                skipped_files: Vec::new(),
-            });
+                ev_conflicts,
+                resolved_evidence,
+                Some((opts, has_origin)),
+            )
+            .await;
         }
     }
 

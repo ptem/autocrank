@@ -1,9 +1,9 @@
 use super::history::{build_partial_for_state, capture_before_snapshot, record_after_snapshot};
 use crate::manuscript::{
-    ApplySlotEditInput, CardRenderMode, CardSyncAction, DisplayTitleEdit, SlotEditError,
-    apply_manuscript_slot_edit, extract_slot_inner_parts, inspect_manuscript, load_paper_manifest,
-    save_paper_manifest, splice_backing_proofs_into_slot, sync_manuscript_files,
-    validate_manuscript_slug,
+    AbstractEdit, ApplySlotEditInput, CardRenderMode, CardSyncAction, DisplayTitleEdit,
+    SlotEditError, UpdateManuscriptMetaInput, apply_manuscript_slot_edit, extract_slot_inner_parts,
+    inspect_manuscript, load_paper_manifest, save_paper_manifest, splice_backing_proofs_into_slot,
+    sync_manuscript_files, update_manuscript_meta_op, validate_manuscript_slug,
 };
 use crate::web::http::{json_error, load_ws_cached_api, verify_mutation};
 use crate::web::state::AppState;
@@ -17,7 +17,6 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -57,42 +56,26 @@ pub async fn update_meta_handler(
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
 
-    if let Some(ref t) = req.title {
-        let trimmed = t.trim();
-        if trimmed.is_empty() {
-            return json_error(StatusCode::BAD_REQUEST, "Manuscript title cannot be empty");
-        }
-        manifest.title = trimmed.to_string();
-    }
-    if let Some(ref a) = req.authors {
-        manifest.authors = a
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-    }
-    let mut prose_overrides: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(en) = req.abstract_enabled {
-        if en {
-            let abs_id = manifest
-                .abstract_prose
-                .clone()
-                .unwrap_or_else(|| "abstract".to_string());
-            manifest.abstract_prose = Some(abs_id.clone());
-            if let Some(ref txt) = req.abstract_text {
-                prose_overrides.insert(abs_id, txt.clone());
-            }
-        } else {
-            manifest.abstract_prose = None;
-        }
-    } else if let Some(ref txt) = req.abstract_text {
-        let abs_id = manifest
-            .abstract_prose
-            .clone()
-            .unwrap_or_else(|| "abstract".to_string());
-        manifest.abstract_prose = Some(abs_id.clone());
-        prose_overrides.insert(abs_id, txt.clone());
-    }
+    let authors = req
+        .authors
+        .map(|a| a.split(',').map(str::to_string).collect());
+    let abstract_edit = match (req.abstract_enabled, req.abstract_text) {
+        (Some(false), _) => AbstractEdit::Disable,
+        (Some(true), txt) => AbstractEdit::Enable(txt),
+        (None, Some(txt)) => AbstractEdit::Enable(Some(txt)),
+        (None, None) => AbstractEdit::Unchanged,
+    };
+    let prose_overrides = match update_manuscript_meta_op(
+        &mut manifest,
+        UpdateManuscriptMetaInput {
+            title: req.title,
+            authors,
+            abstract_edit,
+        },
+    ) {
+        Ok(o) => o,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
 
     if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());

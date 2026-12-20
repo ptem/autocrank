@@ -352,43 +352,32 @@ pub(crate) fn run_manuscript_meta(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
-    if let Some(t) = args.title {
-        let trimmed = t.trim();
-        if trimmed.is_empty() {
-            bail!("manuscript title cannot be empty");
-        }
-        manifest.title = trimmed.to_string();
-    }
-    if args.clear_authors {
-        manifest.authors.clear();
+    let authors = if args.clear_authors {
+        Some(Vec::new())
     } else if !args.authors.is_empty() {
-        manifest.authors = args
-            .authors
-            .into_iter()
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty())
-            .collect();
-    }
-    let mut prose_overrides = BTreeMap::new();
-    if args.no_abstract {
-        manifest.abstract_prose = None;
+        Some(args.authors)
+    } else {
+        None
+    };
+    let abstract_edit = if args.no_abstract {
+        crate::manuscript::AbstractEdit::Disable
     } else if args.abstract_stdin {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
-        let abs_id = manifest
-            .abstract_prose
-            .clone()
-            .unwrap_or_else(|| "abstract".to_string());
-        manifest.abstract_prose = Some(abs_id.clone());
-        prose_overrides.insert(abs_id, buf);
+        crate::manuscript::AbstractEdit::Enable(Some(buf))
     } else if let Some(txt) = args.abstract_text {
-        let abs_id = manifest
-            .abstract_prose
-            .clone()
-            .unwrap_or_else(|| "abstract".to_string());
-        manifest.abstract_prose = Some(abs_id.clone());
-        prose_overrides.insert(abs_id, txt);
-    }
+        crate::manuscript::AbstractEdit::Enable(Some(txt))
+    } else {
+        crate::manuscript::AbstractEdit::Unchanged
+    };
+    let prose_overrides = crate::manuscript::update_manuscript_meta_op(
+        &mut manifest,
+        crate::manuscript::UpdateManuscriptMetaInput {
+            title: args.title,
+            authors,
+            abstract_edit,
+        },
+    )?;
     save_paper_manifest(&root, &args.slug, &manifest)?;
     let ws_eval = evaluate_workspace(&ws);
     sync_manuscript_files(
@@ -424,27 +413,13 @@ pub(crate) fn run_manuscript_set_prose(
         args.text
     };
 
-    let mut found = manifest.abstract_prose.as_deref() == Some(args.prose_id.as_str());
-    let mut manifest_changed = false;
-    for sec in &mut manifest.sections {
-        for it in sec
-            .items
-            .iter_mut()
-            .chain(sec.subsections.iter_mut().flat_map(|s| s.items.iter_mut()))
-        {
-            if let PaperItem::Prose { prose, setup, .. } = it
-                && prose == &args.prose_id
-            {
-                found = true;
-                if let Some(flag) = args.setup
-                    && *setup != flag
-                {
-                    *setup = flag;
-                    manifest_changed = true;
-                }
-            }
-        }
-    }
+    let (found, mut manifest_changed) = crate::manuscript::set_prose_setup_op(
+        &mut manifest,
+        &args.prose_id,
+        None,
+        None,
+        args.setup,
+    );
 
     if !found {
         let (sec_opt, idx_opt) = resolve_insertion_target(

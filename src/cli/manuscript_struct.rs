@@ -3,8 +3,7 @@ use crate::manuscript::{
     CardEnvKind, CardRenderMode, CardSyncAction, PaperManifest, PlaceCardOpts, add_section_op,
     find_item_location, load_paper_manifest, load_prose_stash, manuscript_dir, move_item_to_op,
     parse_fenced_manuscript, place_card_op, place_card_with_cone_op, read_optional_file,
-    remove_item_at_op, save_paper_manifest, save_prose_stash, stash_prose_items,
-    sync_manuscript_files,
+    remove_item_at_op, save_paper_manifest, save_prose_stash, sync_manuscript_files,
 };
 use crate::merkle::evaluate_workspace;
 use crate::workspace::Workspace;
@@ -323,31 +322,25 @@ pub(crate) fn run_manuscript_remove_section(
     let ws_eval = evaluate_workspace(&ws);
     let mut manifest = load_paper_manifest(&root, &args.slug)?;
 
-    let pos = manifest
-        .sections
-        .iter()
-        .position(|s| s.id == args.sec_id)
-        .ok_or_else(|| {
-            anyhow!(
-                "unknown section `{}` in manuscript `{}`",
-                args.sec_id,
-                args.slug
-            )
-        })?;
-    let end = manifest.subtree_end(pos);
     let dir = manuscript_dir(&root, &args.slug)?;
     let existing_src = read_optional_file(&dir.join(manifest.engine.source_filename()))?;
     let parsed = parse_fenced_manuscript(&existing_src, manifest.engine);
     let mut stash = load_prose_stash(&root, &args.slug)?;
     let stash_before = stash.entries.len();
 
-    let removed: Vec<_> = manifest.sections.drain(pos..end).collect();
-    if args.stash_prose {
-        for sec in &removed {
-            stash_prose_items(&sec.items, &parsed, &sec.title, &mut stash);
-        }
-    }
-    manifest.normalize_headings();
+    let Some(removed_count) = crate::manuscript::delete_section_op(
+        &mut manifest,
+        &args.sec_id,
+        &parsed,
+        args.stash_prose,
+        &mut stash,
+    ) else {
+        bail!(
+            "unknown section `{}` in manuscript `{}`",
+            args.sec_id,
+            args.slug
+        );
+    };
     save_paper_manifest(&root, &args.slug, &manifest)?;
     if stash.entries.len() != stash_before {
         save_prose_stash(&root, &args.slug, &stash)?;
@@ -360,10 +353,8 @@ pub(crate) fn run_manuscript_remove_section(
         &BTreeMap::new(),
     )?;
     println!(
-        "Removed section `{}` ({} heading(s)) from manuscript `{}`.",
-        args.sec_id,
-        removed.len(),
-        args.slug
+        "Removed section `{}` ({removed_count} heading(s)) from manuscript `{}`.",
+        args.sec_id, args.slug
     );
     Ok(())
 }

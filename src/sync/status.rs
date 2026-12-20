@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
-use tokio::process::Command;
 
 pub(super) async fn detect_default_branch(root: &Path, current_branch: &str) -> String {
     if let Ok(sym) = run_git_ok(
@@ -237,19 +236,10 @@ pub(crate) async fn count_behind_remote_ref_async(
     root: &Path,
     remote_ref: &str,
 ) -> SyncNavIndicator {
-    if let Ok(out) = Command::new("git")
-        .args(["rev-list", "--count", &format!("HEAD..{remote_ref}")])
-        .current_dir(root)
-        .kill_on_drop(true)
-        .output()
-        .await
-        && out.status.success()
-        && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
-        && n > 0
-    {
-        return SyncNavIndicator::Behind(n);
+    match crate::git::count_behind_ref_async(root, remote_ref).await {
+        Some(n) if n > 0 => SyncNavIndicator::Behind(n),
+        _ => SyncNavIndicator::Clean,
     }
-    SyncNavIndicator::Clean
 }
 
 #[cfg(test)]

@@ -51,10 +51,11 @@ pub use model::{
     save_paper_manifest, save_prose_stash, validate_manuscript_slug,
 };
 pub use ops::{
-    PlaceCardOpts, SectionBlockEdit, add_section_op, apply_section_block_edits,
-    collect_all_prose_ids, container_items_mut, default_heading_title, find_item_location,
-    heading_id_prefix, move_dep_before_op, move_item_to_op, next_unique_id, place_card_op,
-    place_card_with_cone_op, remove_item_at_op, stash_prose_items,
+    AbstractEdit, PlaceCardOpts, SectionBlockEdit, UpdateManuscriptMetaInput, add_prose_op,
+    add_section_op, apply_section_block_edits, delete_prose_op, delete_section_op,
+    find_item_location, move_dep_before_op, move_item_to_op, place_card_op,
+    place_card_with_cone_op, remove_card_at_op, remove_item_at_op, restore_stash_op,
+    set_prose_setup_op, split_heading_op, update_manuscript_meta_op,
 };
 pub use precheck::extract_braced_args;
 pub use precheck::{

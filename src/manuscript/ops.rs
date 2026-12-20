@@ -664,3 +664,270 @@ pub fn apply_section_block_edits(
     }
     Ok(cur_sha)
 }
+
+#[derive(Debug, Clone)]
+pub enum AbstractEdit {
+    Unchanged,
+    Disable,
+    Enable(Option<String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateManuscriptMetaInput {
+    pub title: Option<String>,
+    pub authors: Option<Vec<String>>,
+    pub abstract_edit: AbstractEdit,
+}
+
+/// Apply title, author, and abstract metadata updates to `manifest`, returning any prose text
+/// overrides that should be flushed by `sync_manuscript_files`.
+pub fn update_manuscript_meta_op(
+    manifest: &mut PaperManifest,
+    input: UpdateManuscriptMetaInput,
+) -> Result<BTreeMap<String, String>> {
+    if let Some(t) = input.title {
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            bail!("Manuscript title cannot be empty");
+        }
+        manifest.title = trimmed.to_string();
+    }
+    if let Some(authors) = input.authors {
+        manifest.authors = authors
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+    }
+    let mut prose_overrides = BTreeMap::new();
+    match input.abstract_edit {
+        AbstractEdit::Unchanged => {}
+        AbstractEdit::Disable => {
+            manifest.abstract_prose = None;
+        }
+        AbstractEdit::Enable(text_opt) => {
+            let abs_id = manifest
+                .abstract_prose
+                .clone()
+                .unwrap_or_else(|| "abstract".to_string());
+            manifest.abstract_prose = Some(abs_id.clone());
+            if let Some(txt) = text_opt {
+                prose_overrides.insert(abs_id, txt);
+            }
+        }
+    }
+    Ok(prose_overrides)
+}
+
+/// Split section `target_id` at `split_index`, moving trailing items into a newly inserted
+/// heading immediately after it and returning the new heading ID.
+pub fn split_heading_op(
+    manifest: &mut PaperManifest,
+    target_id: &str,
+    level: Option<u8>,
+    split_index: Option<usize>,
+    title: &str,
+) -> Option<String> {
+    let pos = manifest.sections.iter().position(|s| s.id == target_id)?;
+    let parent_lvl = manifest.sections[pos].level.clamp(1, 3);
+    let new_level = level
+        .unwrap_or((parent_lvl + 1).min(3))
+        .clamp(1, (parent_lvl + 1).min(3));
+    let split_at = split_index
+        .unwrap_or(manifest.sections[pos].items.len())
+        .min(manifest.sections[pos].items.len());
+    let tail = manifest.sections[pos].items.split_off(split_at);
+    let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
+    let nid = next_unique_id(heading_id_prefix(new_level), &ids);
+    let trimmed = title.trim();
+    let new_title = if trimmed.is_empty() {
+        default_heading_title(new_level)
+    } else {
+        trimmed.to_string()
+    };
+    manifest.sections.insert(
+        pos + 1,
+        PaperSection {
+            id: nid.clone(),
+            title: new_title,
+            level: new_level,
+            appendix: manifest.sections[pos].appendix,
+            items: tail,
+            subsections: Vec::new(),
+        },
+    );
+    manifest.normalize_headings();
+    Some(nid)
+}
+
+/// Remove section `target_id` and its heading subtree, optionally stashing removed prose blocks.
+/// Returns `Some(removed_heading_count)` when found, or `None` when `target_id` does not exist.
+pub fn delete_section_op(
+    manifest: &mut PaperManifest,
+    target_id: &str,
+    parsed: &ParsedManuscriptSource,
+    stash_prose: bool,
+    stash: &mut ProseStashFile,
+) -> Option<usize> {
+    let pos = manifest.sections.iter().position(|s| s.id == target_id)?;
+    let end = manifest.subtree_end(pos);
+    let removed: Vec<PaperSection> = manifest.sections.drain(pos..end).collect();
+    let count = removed.len();
+    if stash_prose {
+        for sec in &removed {
+            stash_prose_items(&sec.items, parsed, &sec.title, stash);
+        }
+    }
+    manifest.normalize_headings();
+    Some(count)
+}
+
+/// Insert a new empty prose block into `container` at `index`, recording its empty override and
+/// returning the generated prose ID.
+pub fn add_prose_op(
+    manifest: &mut PaperManifest,
+    container: &str,
+    index: Option<usize>,
+    prose_overrides: &mut BTreeMap<String, String>,
+) -> Option<String> {
+    let existing_ids = collect_all_prose_ids(manifest);
+    let pid = next_unique_id("prose", &existing_ids);
+    let items = container_items_mut(manifest, container)?;
+    let idx = index.unwrap_or(items.len()).min(items.len());
+    items.insert(
+        idx,
+        PaperItem::Prose {
+            prose: pid.clone(),
+            label: None,
+            setup: false,
+        },
+    );
+    prose_overrides.insert(pid.clone(), String::new());
+    Some(pid)
+}
+
+/// Remove a prose block from `container` at `index` if present, optionally stashing its text.
+pub fn delete_prose_op(
+    manifest: &mut PaperManifest,
+    container: &str,
+    index: Option<usize>,
+    stash_prose: bool,
+    stash_label: &str,
+    parsed: &ParsedManuscriptSource,
+    stash: &mut ProseStashFile,
+) {
+    if let Some(items) = container_items_mut(manifest, container)
+        && let Some(idx) = index
+        && idx < items.len()
+    {
+        let removed = items.remove(idx);
+        if stash_prose {
+            stash_prose_items(&[removed], parsed, stash_label, stash);
+        }
+    }
+}
+
+/// Restore a stashed prose entry back into the first section (creating `sec-1` if the manifest has
+/// no sections yet) and return its newly allocated prose ID.
+pub fn restore_stash_op(
+    manifest: &mut PaperManifest,
+    stash: &mut ProseStashFile,
+    stash_id: &str,
+    prose_overrides: &mut BTreeMap<String, String>,
+) -> Option<String> {
+    let pos = stash.entries.iter().position(|e| e.id == stash_id)?;
+    let entry = stash.entries.remove(pos);
+    let existing_ids = collect_all_prose_ids(manifest);
+    let pid = next_unique_id("prose", &existing_ids);
+    if manifest.sections.is_empty() {
+        manifest.sections.push(PaperSection {
+            id: "sec-1".into(),
+            title: "Introduction".into(),
+            level: 1,
+            appendix: false,
+            items: Vec::new(),
+            subsections: Vec::new(),
+        });
+    }
+    manifest.sections[0].items.push(PaperItem::Prose {
+        prose: pid.clone(),
+        label: (!entry.label.is_empty()).then_some(entry.label),
+        setup: false,
+    });
+    prose_overrides.insert(pid.clone(), entry.text);
+    Some(pid)
+}
+
+/// Remove a card slot from `container` at `index` if present; removing a statement-bearing slot
+/// also strips any companion deferred `Proof` slots for that card.
+pub fn remove_card_at_op(manifest: &mut PaperManifest, container: &str, index: Option<usize>) {
+    let removed_stmt_card = if let Some(items) = container_items_mut(manifest, container)
+        && let Some(idx) = index
+        && idx < items.len()
+    {
+        match items.remove(idx) {
+            PaperItem::Card { card, mode, .. } if mode != CardRenderMode::Proof => Some(card),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(card_ref) = removed_stmt_card {
+        for s in &mut manifest.sections {
+            s.items.retain(|it| {
+                !matches!(it, PaperItem::Card { card, mode, .. } if card == &card_ref && *mode == CardRenderMode::Proof)
+            });
+        }
+    }
+}
+
+/// Set or clear the `setup` flag on a prose item identified either by `prose_id` or `(container,
+/// index)`. Returns `(found, changed)`.
+pub fn set_prose_setup_op(
+    manifest: &mut PaperManifest,
+    prose_id: &str,
+    container: Option<&str>,
+    index: Option<usize>,
+    flag: Option<bool>,
+) -> (bool, bool) {
+    let trimmed = prose_id.trim();
+    if !trimmed.is_empty() {
+        let mut found = manifest.abstract_prose.as_deref() == Some(trimmed);
+        let mut changed = false;
+        for s in &mut manifest.sections {
+            for it in s
+                .items
+                .iter_mut()
+                .chain(s.subsections.iter_mut().flat_map(|sb| sb.items.iter_mut()))
+            {
+                if let PaperItem::Prose { prose, setup, .. } = it
+                    && prose == trimmed
+                {
+                    found = true;
+                    if let Some(v) = flag
+                        && *setup != v
+                    {
+                        *setup = v;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return (found, changed);
+    }
+    if let Some(cont) = container
+        && let Some(items) = container_items_mut(manifest, cont)
+        && let Some(idx) = index
+        && let Some(PaperItem::Prose { setup, .. }) = items.get_mut(idx)
+    {
+        let mut changed = false;
+        if let Some(v) = flag
+            && *setup != v
+        {
+            *setup = v;
+            changed = true;
+        }
+        return (true, changed);
+    }
+    (false, false)
+}

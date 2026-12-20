@@ -1,13 +1,13 @@
 use super::history::{build_partial_for_state, capture_before_snapshot, record_after_snapshot};
 use crate::library::detect_llm_chat_artifact_line;
 use crate::manuscript::{
-    CardEnvKind, CardRenderMode, CardSyncAction, PaperItem, PaperManifest, PaperSection,
-    ParsedManuscriptSource, PlaceCardOpts, ProofPlacement, ProseStashFile, add_section_op,
-    collect_all_prose_ids, container_items_mut, default_heading_title, heading_id_prefix,
-    load_prose_stash, manuscript_dir, move_dep_before_op, move_item_to_op, next_unique_id,
+    CardEnvKind, CardRenderMode, CardSyncAction, PaperManifest, ParsedManuscriptSource,
+    PlaceCardOpts, ProofPlacement, ProseStashFile, add_prose_op, add_section_op, delete_prose_op,
+    delete_section_op, load_prose_stash, manuscript_dir, move_dep_before_op, move_item_to_op,
     parse_fenced_manuscript, place_card_op, place_card_with_cone_op, read_optional_file,
-    save_paper_manifest, save_prose_stash, set_proof_placement_op, stash_prose_items,
-    sync_manuscript_files, validate_manuscript_slug,
+    remove_card_at_op, restore_stash_op, save_paper_manifest, save_prose_stash,
+    set_proof_placement_op, set_prose_setup_op, split_heading_op, sync_manuscript_files,
+    validate_manuscript_slug,
 };
 use crate::merkle::sha256_bytes;
 use crate::web::http::{json_error, load_ws_cached_api, verify_mutation};
@@ -140,36 +140,9 @@ fn apply_section_op(
         }
         "split_heading" => {
             let target_id = resolve_target_heading_id(req);
-            if let Some(pos) = manifest.sections.iter().position(|s| s.id == target_id) {
-                let parent_lvl = manifest.sections[pos].level.clamp(1, 3);
-                let level = req
-                    .level
-                    .unwrap_or((parent_lvl + 1).min(3))
-                    .clamp(1, (parent_lvl + 1).min(3));
-                let split_at = req
-                    .index
-                    .unwrap_or(manifest.sections[pos].items.len())
-                    .min(manifest.sections[pos].items.len());
-                let tail = manifest.sections[pos].items.split_off(split_at);
-                let ids: Vec<String> = manifest.sections.iter().map(|s| s.id.clone()).collect();
-                let nid = next_unique_id(heading_id_prefix(level), &ids);
-                let title = if req.title.trim().is_empty() {
-                    default_heading_title(level)
-                } else {
-                    req.title.trim().to_string()
-                };
-                manifest.sections.insert(
-                    pos + 1,
-                    PaperSection {
-                        id: nid.clone(),
-                        title,
-                        level,
-                        appendix: manifest.sections[pos].appendix,
-                        items: tail,
-                        subsections: Vec::new(),
-                    },
-                );
-                manifest.normalize_headings();
+            if let Some(nid) =
+                split_heading_op(manifest, target_id, req.level, req.index, &req.title)
+            {
                 *focus_sec_id = Some(nid);
             }
             Ok(true)
@@ -210,16 +183,7 @@ fn apply_section_op(
         }
         "delete_section" => {
             let target_id = resolve_target_heading_id(req);
-            if let Some(pos) = manifest.sections.iter().position(|s| s.id == target_id) {
-                let end = manifest.subtree_end(pos);
-                let removed: Vec<PaperSection> = manifest.sections.drain(pos..end).collect();
-                if req.stash_prose {
-                    for sec in &removed {
-                        stash_prose_items(&sec.items, parsed, &sec.title, stash);
-                    }
-                }
-                manifest.normalize_headings();
-            }
+            let _ = delete_section_op(manifest, target_id, parsed, req.stash_prose, stash);
             Ok(true)
         }
         _ => Ok(false),
@@ -237,56 +201,25 @@ fn apply_item_op(
 ) -> Result<bool, String> {
     match req.op.as_str() {
         "add_prose" => {
-            let existing_ids = collect_all_prose_ids(manifest);
-            let pid = next_unique_id("prose", &existing_ids);
-            if let Some(items) = container_items_mut(manifest, &req.container) {
-                let idx = req.index.unwrap_or(items.len()).min(items.len());
-                items.insert(
-                    idx,
-                    PaperItem::Prose {
-                        prose: pid.clone(),
-                        label: None,
-                        setup: false,
-                    },
-                );
-                prose_overrides.insert(pid.clone(), String::new());
+            if let Some(pid) = add_prose_op(manifest, &req.container, req.index, prose_overrides) {
                 *new_prose_id = Some(pid);
             }
             Ok(true)
         }
         "delete_prose" => {
-            if let Some(items) = container_items_mut(manifest, &req.container)
-                && let Some(idx) = req.index
-                && idx < items.len()
-            {
-                let removed = items.remove(idx);
-                if req.stash_prose {
-                    stash_prose_items(&[removed], parsed, &req.title, stash);
-                }
-            }
+            delete_prose_op(
+                manifest,
+                &req.container,
+                req.index,
+                req.stash_prose,
+                &req.title,
+                parsed,
+                stash,
+            );
             Ok(true)
         }
         "restore_stash" => {
-            if let Some(pos) = stash.entries.iter().position(|e| e.id == req.stash_id) {
-                let entry = stash.entries.remove(pos);
-                let existing_ids = collect_all_prose_ids(manifest);
-                let pid = next_unique_id("prose", &existing_ids);
-                if manifest.sections.is_empty() {
-                    manifest.sections.push(PaperSection {
-                        id: "sec-1".into(),
-                        title: "Introduction".into(),
-                        level: 1,
-                        appendix: false,
-                        items: Vec::new(),
-                        subsections: Vec::new(),
-                    });
-                }
-                manifest.sections[0].items.push(PaperItem::Prose {
-                    prose: pid.clone(),
-                    label: (!entry.label.is_empty()).then_some(entry.label),
-                    setup: false,
-                });
-                prose_overrides.insert(pid.clone(), entry.text);
+            if let Some(pid) = restore_stash_op(manifest, stash, &req.stash_id, prose_overrides) {
                 *new_prose_id = Some(pid);
             }
             Ok(true)
@@ -342,57 +275,18 @@ fn apply_item_op(
             Ok(true)
         }
         "remove_card" => {
-            let removed_stmt_card = if let Some(items) =
-                container_items_mut(manifest, &req.container)
-                && let Some(idx) = req.index
-                && idx < items.len()
-            {
-                match items.remove(idx) {
-                    PaperItem::Card { card, mode, .. } if mode != CardRenderMode::Proof => {
-                        Some(card)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(card_ref) = removed_stmt_card {
-                for s in &mut manifest.sections {
-                    s.items.retain(|it| {
-                        !matches!(it, PaperItem::Card { card, mode, .. } if card == &card_ref && *mode == CardRenderMode::Proof)
-                    });
-                }
-            }
+            remove_card_at_op(manifest, &req.container, req.index);
             Ok(true)
         }
         "set_prose_setup" => {
             let flag = req.setup.unwrap_or(false);
-            if !req.prose_id.trim().is_empty() {
-                let target_pid = req.prose_id.trim();
-                for s in &mut manifest.sections {
-                    for it in &mut s.items {
-                        if let PaperItem::Prose { prose, setup, .. } = it
-                            && prose == target_pid
-                        {
-                            *setup = flag;
-                        }
-                    }
-                    for sb in &mut s.subsections {
-                        for it in &mut sb.items {
-                            if let PaperItem::Prose { prose, setup, .. } = it
-                                && prose == target_pid
-                            {
-                                *setup = flag;
-                            }
-                        }
-                    }
-                }
-            } else if let Some(items) = container_items_mut(manifest, &req.container)
-                && let Some(idx) = req.index
-                && let Some(PaperItem::Prose { setup, .. }) = items.get_mut(idx)
-            {
-                *setup = flag;
-            }
+            let _ = set_prose_setup_op(
+                manifest,
+                &req.prose_id,
+                Some(&req.container),
+                req.index,
+                Some(flag),
+            );
             Ok(true)
         }
         "drag_move" => {

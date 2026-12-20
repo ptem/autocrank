@@ -568,6 +568,54 @@ pub(crate) async fn run_git_raw(
     })
 }
 
+/// Read raw bytes from `git show <spec>` with repo-local hooks and fsmonitor disabled.
+pub(crate) async fn git_show_bytes_opt(root: &Path, spec: &str) -> Option<Vec<u8>> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.pager=cat",
+        "show",
+        spec,
+    ])
+    .current_dir(root)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .kill_on_drop(true);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let out = cmd.output().await.ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// Count commits in `HEAD..<remote_ref>` asynchronously with hooks and fsmonitor disabled.
+pub(crate) async fn count_behind_ref_async(root: &Path, remote_ref: &str) -> Option<usize> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "rev-list",
+        "--count",
+        &format!("HEAD..{remote_ref}"),
+    ])
+    .current_dir(root)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .kill_on_drop(true);
+    let out = cmd.output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<usize>()
+        .ok()
+}
+
 /// Parse `git worktree list --porcelain` output into `(worktree_path, optional_local_branch)`.
 pub(crate) fn parse_worktree_list_porcelain(stdout: &str) -> Vec<(PathBuf, Option<String>)> {
     let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
