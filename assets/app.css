@@ -114,6 +114,18 @@
   --brand-accent: #e85d26;
 }
 
+:root[data-theme="custom"] {
+  --live-bg: color-mix(in srgb, var(--live) 13%, transparent);
+  --primary: var(--live);
+  --link: var(--live);
+  --primary-tint: color-mix(in srgb, var(--live) 16%, transparent);
+  --active-row: color-mix(in srgb, var(--live) 12%, transparent);
+  --success-bg: color-mix(in srgb, var(--success) 14%, transparent);
+  --warning-bg: color-mix(in srgb, var(--warning) 15%, transparent);
+  --error-bg: color-mix(in srgb, var(--error) 14%, transparent);
+  --error-border: color-mix(in srgb, var(--error) 72%, transparent);
+}
+
 /* =========================================================================
    Hydrogen Balmer Spectrography Theme (`theme = "balmer"`)
    H-alpha 656.3nm #ff0000 | H-beta 486.1nm #00efff
@@ -225,19 +237,6 @@
   --error-bg: rgba(255, 0, 0, 0.13);
   --primary-tint: rgba(40, 0, 255, 0.24);
   --muted-bg: rgba(139, 149, 173, 0.14);
-}
-
-html[data-theme="custom"],
-html[data-theme="custom"][data-color-scheme="dark"] {
-  --live-bg: color-mix(in srgb, var(--live) 13%, transparent);
-  --primary: var(--live);
-  --link: var(--live);
-  --primary-tint: color-mix(in srgb, var(--live) 16%, transparent);
-  --active-row: color-mix(in srgb, var(--live) 12%, transparent);
-  --success-bg: color-mix(in srgb, var(--success) 14%, transparent);
-  --warning-bg: color-mix(in srgb, var(--warning) 15%, transparent);
-  --error-bg: color-mix(in srgb, var(--error) 14%, transparent);
-  --error-border: color-mix(in srgb, var(--error) 72%, transparent);
 }
 
 * {

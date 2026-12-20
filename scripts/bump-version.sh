@@ -143,7 +143,11 @@ bump_to() {
 case "${1:-}" in
   -h|--help|"")
     usage
-    exit $([[ -z "${1:-}" ]] && echo 2 || echo 0)
+    if [[ -z "${1:-}" ]]; then
+      exit 2
+    else
+      exit 0
+    fi
     ;;
   --check)
     check_parity

@@ -349,7 +349,7 @@ enum Commands {
         #[command(subcommand)]
         action: ManuscriptAction,
     },
-    /// Launch or manage the local HTMX + offline KaTeX web workbench
+    /// Launch or manage the local offline KaTeX web workbench
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Serve {
         #[command(subcommand)]
