@@ -1,12 +1,9 @@
 use super::model::{
-    CardEnvKind, CardRenderMode, ManuscriptEngine, PaperItem, load_paper_manifest, manuscript_dir,
-    save_paper_manifest,
+    CardRenderMode, CardSyncState, ManuscriptEngine, PaperItem, manuscript_dir, save_paper_manifest,
 };
 use super::ops::{container_items_mut, ensure_appendix_section};
-use super::slots::{
-    SlotEditRequest, rewrite_slot_outer_wrapper_in_file, update_slot_block_in_file,
-};
-use super::sync::{CardSyncAction, CardSyncState, inspect_manuscript, sync_manuscript_files};
+use super::slots::{SlotEditRequest, update_slot_block_in_file};
+use super::sync::{CardSyncAction, inspect_manuscript, sync_manuscript_files};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::CardKind;
 use crate::workspace::{Workspace, atomic_write_bytes};
@@ -342,66 +339,12 @@ pub fn set_proof_placement_op(
     })
 }
 
-/// When a statement-bearing slot changes `env`, also refresh any paired `Proof` slot's
-/// `[Proof of <Env>~\ref{<label>}]` wrapper in `paper.tex` so cross-references stay valid.
-pub fn sync_companion_proof_env(
-    ws: &Workspace,
-    ws_eval: &WorkspaceEvaluation,
-    slug: &str,
-    card_ref: &str,
-    new_env: CardEnvKind,
-) -> Result<()> {
-    let old_manifest = load_paper_manifest(&ws.root, slug)?;
-    let mut manifest = old_manifest.clone();
-    let mut proof_slots: Vec<String> = Vec::new();
-    for sec in &mut manifest.sections {
-        for it in &mut sec.items {
-            if let PaperItem::Card {
-                card,
-                mode,
-                env,
-                slot,
-                ..
-            } = it
-                && card == card_ref
-                && *mode == CardRenderMode::Proof
-            {
-                *env = new_env;
-                proof_slots.push(PaperItem::card_slot_id(card, *mode, slot.as_deref()));
-            }
-        }
-    }
-    if proof_slots.is_empty() {
-        return Ok(());
-    }
-    let dir = super::model::manuscript_dir(&ws.root, slug)?;
-    let src_path = dir.join(manifest.engine.source_filename());
-    let existing_src = super::model::read_optional_file(&src_path)?;
-    let advance_flags: Vec<(String, bool)> = proof_slots
-        .iter()
-        .map(|pid| {
-            let adv = super::slots::slot_local_matches_upstream_fresh(
-                ws,
-                &old_manifest,
-                pid,
-                &existing_src,
-            );
-            (pid.clone(), adv)
-        })
-        .collect();
-    save_paper_manifest(&ws.root, slug, &manifest)?;
-    for (pid, advance_local) in &advance_flags {
-        rewrite_slot_outer_wrapper_in_file(ws, ws_eval, slug, pid, *advance_local)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manuscript::{
-        CreateManuscriptOptions, ManuscriptStartPreset, create_manuscript_with_options,
-        place_card_with_cone_op,
+        CardEnvKind, CreateManuscriptOptions, ManuscriptStartPreset,
+        create_manuscript_with_options, load_paper_manifest, place_card_with_cone_op,
     };
     use crate::merkle::evaluate_workspace;
     use crate::model::VerificationMode;

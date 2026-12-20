@@ -20,6 +20,8 @@
     "top_max_scc_size": 0,
     "top_scc_count": 0,
     "web_scc_count": 0,
+    "manuscript_scc_count": 0,
+    "library_scc_count": 0,
     "web_views_to_state_or_handlers": 0,
     "pure_leaves": [
       "dag",

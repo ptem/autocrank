@@ -1,23 +1,30 @@
 mod edit;
 mod erratum;
+mod guard;
 mod hydrate;
 mod ingest;
 mod lock;
 mod ops;
 mod pdf_scan;
 mod scan;
+mod scan_core;
 mod search;
 mod tex;
 
 pub use edit::*;
 pub use erratum::set_excerpt_erratum;
 pub(crate) use erratum::{excerpt_prompt_flag_suffix, format_erratum_taint_message};
+pub use guard::{
+    ExcerptTransitionStatus, validate_excerpt_transition, validate_library_index_transition,
+    validate_sources_provenance_transition,
+};
 pub use hydrate::*;
 pub(crate) use ingest::visit_tar_entries;
 pub use ingest::*;
 pub use lock::*;
 pub use ops::*;
 pub use scan::*;
+pub use scan_core::*;
 pub use search::*;
 pub use tex::unwrap_tex_env_for_display;
 use tex::*;
@@ -667,6 +674,28 @@ pub fn write_excerpt_verify_receipt(
     let data = serde_json::to_string_pretty(&rec)? + "\n";
     atomic_write_bytes(&path, data.as_bytes())?;
     Ok(rec)
+}
+
+pub fn load_single_excerpt_receipt(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+) -> Option<ExcerptVerifyReceipt> {
+    if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
+        return None;
+    }
+    let path = root
+        .join(".evidence")
+        .join("_excerpts")
+        .join(source_id)
+        .join(format!("{excerpt_slug}.json"));
+    let raw = fs::read_to_string(path).ok()?;
+    let rec = serde_json::from_str::<ExcerptVerifyReceipt>(&raw).ok()?;
+    if rec.source_id == source_id && rec.excerpt_slug == excerpt_slug {
+        Some(rec)
+    } else {
+        None
+    }
 }
 
 pub fn remove_excerpt_verify_receipt(root: &Path, source_id: &str, excerpt_slug: &str) {
@@ -1972,11 +2001,7 @@ pub fn save_excerpt_raw(
     if fm.status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&body);
         let new_hash = excerpt_body_hash(&verbatim);
-        let existing = load_library(root)
-            .excerpt_receipts
-            .get(source_id)
-            .and_then(|m| m.get(excerpt_slug))
-            .cloned();
+        let existing = load_single_excerpt_receipt(root, source_id, excerpt_slug);
         if matches_tex && !fm.suspect {
             write_excerpt_verify_receipt(
                 root,

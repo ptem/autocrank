@@ -6,7 +6,7 @@ pub use skills::*;
 pub use templates::{default_agents_md, default_claude_md};
 
 use crate::merkle::evaluate_workspace;
-use crate::model::{CardKind, EpistemicState, ExcerptStatus, LibraryIndex, SourceProvenance};
+use crate::model::{CardKind, EpistemicState, ExcerptStatus, LibraryIndex};
 use crate::workspace::Workspace;
 use anyhow::Result;
 use serde_json::Value;
@@ -375,43 +375,15 @@ fn check_pre_excerpt_edit_violation(v: &Value, abs_target: &Path) -> Option<Stri
         .and_then(|raw| crate::library::parse_excerpt_doc(raw).ok());
     if let Some(simulated) = simulate_claude_edit(v, existing.as_deref()) {
         if let Ok(after_doc) = crate::library::parse_excerpt_doc(&simulated) {
-            if before_doc.as_ref().is_some_and(|b| b.frontmatter.suspect)
-                && !after_doc.frontmatter.suspect
-            {
-                return Some(
-                    "Blocked by autocrank hook: clearing `suspect = true` on a library excerpt is human-only (`autocrank source suspect --clear` in an interactive terminal or `autocrank serve`).\n".to_string(),
-                );
+            match crate::library::validate_excerpt_transition(before_doc.as_ref(), &after_doc) {
+                Err(reason) => return Some(format!("Blocked by autocrank hook: {reason}.\n")),
+                Ok(crate::library::ExcerptTransitionStatus::NewlyVerified) => {
+                    return Some(
+                        "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`; leave the excerpt as `draft`/`ocr_unverified` and pause for the repository owner.\n".to_string(),
+                    );
+                }
+                Ok(crate::library::ExcerptTransitionStatus::Allowed) => return None,
             }
-            if before_doc
-                .as_ref()
-                .is_some_and(|b| b.frontmatter.has_erratum())
-                && !after_doc.frontmatter.has_erratum()
-            {
-                return Some(
-                    "Blocked by autocrank hook: clearing a confirmed `erratum` on a library excerpt is human-only (`autocrank source erratum --clear` in an interactive terminal or `autocrank serve`).\n".to_string(),
-                );
-            }
-            if before_doc
-                .as_ref()
-                .is_some_and(|b| b.frontmatter.status == ExcerptStatus::Verified)
-                && after_doc.frontmatter.status == ExcerptStatus::Verified
-                && let Some(ref bdoc) = before_doc
-                && crate::library::excerpt_body_hash(&bdoc.verbatim_body)
-                    != crate::library::excerpt_body_hash(&after_doc.verbatim_body)
-            {
-                return Some(
-                    "Blocked by autocrank hook: do not edit the verbatim statement of an already-verified excerpt while leaving `status = \"verified\"`. Demote to `status = \"draft\"` for human re-verification (or put working remarks under `## Notes`).\n".to_string(),
-                );
-            }
-            let was_verified = before_doc
-                .as_ref()
-                .is_some_and(|b| b.frontmatter.status == ExcerptStatus::Verified);
-            if after_doc.frontmatter.status == ExcerptStatus::Verified && !was_verified {
-                return Some(
-                    "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`; leave the excerpt as `draft`/`ocr_unverified` and pause for the repository owner.\n".to_string(),
-                );
-            }
-            return None;
         }
         if text_sets_verified_status_raw(&simulated) {
             return Some(
@@ -447,45 +419,6 @@ fn check_pre_excerpt_edit_violation(v: &Value, abs_target: &Path) -> Option<Stri
     None
 }
 
-fn check_pre_sources_provenance_violation(
-    old_sources: &std::collections::BTreeMap<String, SourceProvenance>,
-    new_sources: &std::collections::BTreeMap<String, SourceProvenance>,
-    file_label: &str,
-    cli_hint: &str,
-) -> Option<String> {
-    for (sid, old_prov) in old_sources {
-        match new_sources.get(sid) {
-            None => {
-                return Some(format!(
-                    "Blocked by autocrank hook: do not delete or rename existing source `{sid}` in `{file_label}` (prevents provenance laundering).{cli_hint}\n"
-                ));
-            }
-            Some(new_prov) if old_prov != new_prov => {
-                return Some(format!(
-                    "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `{file_label}`.{cli_hint}\n",
-                    old_prov.label(),
-                    new_prov.label()
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    for (sid, new_prov) in new_sources {
-        if !old_sources.contains_key(sid)
-            && matches!(
-                new_prov,
-                SourceProvenance::LocalPdf | SourceProvenance::OpenedTex
-            )
-        {
-            return Some(format!(
-                "Blocked by autocrank hook: do not introduce or rename `{sid}` with verified provenance `{}` by hand-editing `{file_label}`.{cli_hint}\n",
-                new_prov.label()
-            ));
-        }
-    }
-    None
-}
-
 fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok();
     let old_idx: LibraryIndex = match existing.as_deref() {
@@ -510,22 +443,13 @@ fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<
             );
         }
     };
-    let old_map = old_idx
-        .sources
-        .into_iter()
-        .map(|(k, v)| (k, v.provenance))
-        .collect();
-    let new_map = new_idx
-        .sources
-        .into_iter()
-        .map(|(k, v)| (k, v.provenance))
-        .collect();
-    check_pre_sources_provenance_violation(
-        &old_map,
-        &new_map,
-        "library/index.toml",
-        " Use `autocrank source add` / `attach` / `edit`.",
-    )
+    crate::library::validate_library_index_transition(&old_idx, &new_idx, None)
+        .err()
+        .map(|reason| {
+            format!(
+                "Blocked by autocrank hook: do not {reason}. Use `autocrank source add` / `attach` / `edit`.\n"
+            )
+        })
 }
 
 fn is_thread_sources_path(rel: &Path) -> bool {
@@ -570,7 +494,9 @@ fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -
         .into_iter()
         .map(|(k, v)| (k, v.provenance))
         .collect();
-    check_pre_sources_provenance_violation(&old_map, &new_map, "sources.toml", "")
+    crate::library::validate_sources_provenance_transition(&old_map, &new_map, "sources.toml")
+        .err()
+        .map(|reason| format!("Blocked by autocrank hook: do not {reason}.\n"))
 }
 
 fn is_thread_toml_path(rel: &Path) -> bool {
@@ -2583,5 +2509,39 @@ mod tests {
             "editing exports on a settled thread must stay allowed, stderr: {}",
             edit_exports.stderr
         );
+    }
+
+    #[test]
+    fn claude_pre_hook_blocks_removing_scan_flags_in_library_index() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "main", VerificationMode::Hybrid).unwrap();
+        let idx_path = root.join("library/index.toml");
+        fs::create_dir_all(idx_path.parent().unwrap()).unwrap();
+        fs::write(
+            &idx_path,
+            "[sources.p1]\nkind = \"paper\"\ncitation = \"Test\"\nprovenance = \"local_pdf\"\nscan_flags = [\"prompt_injection: ignore previous instructions\"]\n",
+        )
+        .unwrap();
+
+        let res = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": idx_path,
+                    "old_string": "scan_flags = [\"prompt_injection: ignore previous instructions\"]",
+                    "new_string": "scan_flags = []"
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(
+            res.exit_code, 2,
+            "must block clearing scan_flags: {:?}",
+            res
+        );
+        assert!(res.stderr.contains("scan_flags"));
     }
 }

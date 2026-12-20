@@ -443,8 +443,15 @@ fn insert_job_record(
         let mut guard = lock_jobs(state);
         let (ref mut order, ref mut map) = *guard;
         while order.len() >= MAX_JOBS_RETAINED {
-            if let Some(old) = order.pop_front() {
-                map.remove(&old);
+            if let Some(pos) = order
+                .iter()
+                .position(|id| map.get(id).is_none_or(|rec| rec.tx.is_none()))
+            {
+                if let Some(old) = order.remove(pos) {
+                    map.remove(&old);
+                }
+            } else {
+                break;
             }
         }
         order.push_back(job_id.clone());
@@ -524,4 +531,31 @@ pub fn generate_csrf_token() -> String {
     )]
     getrandom::fill(&mut buf).expect("OS RNG failed");
     hex::encode(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_job_record_evicts_finished_jobs_before_active_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(
+            dir.path().to_path_buf(),
+            AccessMode::LocalEdit,
+            "tok".into(),
+            vec!["127.0.0.1".into()],
+        ));
+        let (_active_guard, _rx) = register_cancellable_job(&state, "active-job".into());
+        for i in 0..(MAX_JOBS_RETAINED + 5) {
+            let guard = register_job(&state, format!("done-{i}"));
+            drop(guard);
+        }
+        let guard = lock_jobs(&state);
+        assert!(
+            guard.1.contains_key("active-job"),
+            "active job must not be evicted while finished jobs exist"
+        );
+        assert!(guard.1["active-job"].cancel_tx.is_some());
+    }
 }

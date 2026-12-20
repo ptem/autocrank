@@ -9,7 +9,7 @@ use super::render_md::RenderLinkContext;
 use super::sync::inspect_manuscript;
 use crate::library::parse_source_ref;
 use crate::merkle::WorkspaceEvaluation;
-use crate::model::{CardKind, Lifecycle};
+use crate::model::CardKind;
 use crate::workspace::{ThreadData, Workspace, atomic_write_bytes, slugify};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -714,9 +714,7 @@ pub fn export_workspace_to_gerby(
     for th in &ordered_threads {
         if let Some(td) = ws.threads.get(th) {
             for (cid, card) in &td.claims {
-                if card.frontmatter.kind == CardKind::DeadEnd
-                    || card.frontmatter.lifecycle != Lifecycle::Active
-                {
+                if !card.is_active_work_card() {
                     continue;
                 }
                 if verified_only
@@ -743,10 +741,7 @@ pub fn export_workspace_to_gerby(
         let active_ids: Vec<String> = td
             .claims
             .iter()
-            .filter(|(_, c)| {
-                c.frontmatter.kind != CardKind::DeadEnd
-                    && c.frontmatter.lifecycle == Lifecycle::Active
-            })
+            .filter(|(_, c)| c.is_active_work_card())
             .map(|(cid, _)| cid.clone())
             .collect();
         let mut card_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

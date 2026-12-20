@@ -810,22 +810,39 @@ pub async fn lab_touchpoints_handler(
     .into_response())
 }
 
+const MAX_FIGURE_WALK_DEPTH: usize = 32;
+
 fn collect_figure_mtimes(fig_dir: &Path) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
-    collect_figure_mtimes_rec(fig_dir, fig_dir, &mut out);
+    collect_figure_mtimes_rec(fig_dir, fig_dir, 0, &mut out);
     out.sort_by(|a, b| a["rel"].as_str().cmp(&b["rel"].as_str()));
     out
 }
 
-fn collect_figure_mtimes_rec(base: &Path, dir: &Path, out: &mut Vec<serde_json::Value>) {
+fn collect_figure_mtimes_rec(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<serde_json::Value>,
+) {
+    if depth >= MAX_FIGURE_WALK_DEPTH {
+        return;
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
-            collect_figure_mtimes_rec(base, &p, out);
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            collect_figure_mtimes_rec(base, &p, depth + 1, out);
             continue;
         }
         if !p.is_file() {

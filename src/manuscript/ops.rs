@@ -1,10 +1,10 @@
+use super::fences::ParsedManuscriptSource;
 use super::headings::heading_kind_label;
 use super::model::{
     CardEnvKind, CardRenderMode, PaperItem, PaperManifest, PaperSection, ProseStashFile,
     StashedProseEntry, load_paper_manifest, manuscript_dir, read_optional_file,
 };
 use super::slots::{SlotEditRequest, update_slot_block_in_file};
-use super::sync::ParsedManuscriptSource;
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
 use crate::model::{CardKind, Lifecycle};
 use crate::workspace::Workspace;
@@ -391,9 +391,7 @@ pub fn missing_upstream_cone_order(
             let Some(dcard) = ws.card(dth, dcid) else {
                 continue;
             };
-            if dcard.frontmatter.kind == CardKind::DeadEnd
-                || dcard.frontmatter.lifecycle != Lifecycle::Active
-            {
+            if !dcard.is_active_work_card() {
                 continue;
             }
             edges

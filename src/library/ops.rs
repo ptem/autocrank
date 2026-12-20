@@ -268,17 +268,7 @@ pub fn edit_excerpt(
     if let Some(t) = opts.title.map(str::trim).filter(|s| !s.is_empty()) {
         fm.title = t.to_string();
     }
-    if let Some(p) = opts.pages {
-        let t = p.trim();
-        fm.pages = (!t.is_empty()).then(|| t.to_string());
-    }
-    if let Some(ps) = opts.page_start {
-        fm.page_start = if ps == 0 { None } else { Some(ps) };
-    }
-    if let Some(l) = opts.locator {
-        let t = l.trim();
-        fm.locator = (!t.is_empty()).then(|| t.to_string());
-    }
+    super::edit::sync_excerpt_page_and_locator(&mut fm, opts.pages, opts.page_start, opts.locator);
     for ctx in opts.add_context {
         let t = ctx.trim();
         if !t.is_empty() && !fm.context.iter().any(|c| c == t) {

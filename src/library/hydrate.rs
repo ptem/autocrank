@@ -22,8 +22,11 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
     if !is_valid_slug(slug) {
         bail!("invalid source id `{slug}`");
     }
-    let Some(ref arxiv_id) = src.arxiv_id else {
+    let Some(ref raw_arxiv_id) = src.arxiv_id else {
         bail!("source `{slug}` has no arxiv_id");
+    };
+    let Some(arxiv_id) = crate::identifiers::normalize_arxiv_id(raw_arxiv_id) else {
+        bail!("source `{slug}` has invalid arxiv_id `{raw_arxiv_id}`");
     };
     let lib_dir = root.join("library");
     let blobs_dir = lib_dir.join("blobs");

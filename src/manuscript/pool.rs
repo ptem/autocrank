@@ -1,8 +1,7 @@
-use super::model::{CardEnvKind, CardRenderMode, PaperManifest};
-use super::sync::CardSlotInspection;
+use super::model::{CardEnvKind, CardRenderMode, CardSlotInspection, PaperManifest};
 use crate::library::parse_source_ref;
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref};
-use crate::model::{CardKind, Lifecycle};
+use crate::model::CardKind;
 use crate::workspace::Workspace;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -243,9 +242,7 @@ pub fn compute_unplaced_pool(
     let mut candidates: Vec<(&str, &str, String)> = Vec::new();
     for (th, td) in &ws.threads {
         for (cid, card) in &td.claims {
-            if card.frontmatter.kind == CardKind::DeadEnd
-                || card.frontmatter.lifecycle != Lifecycle::Active
-            {
+            if !card.is_active_work_card() {
                 continue;
             }
             let card_ref = format!("{th}/{cid}");

@@ -1,5 +1,7 @@
-use super::model::{CardRenderMode, ManuscriptEngine, PaperItem, validate_manuscript_slug};
-use super::sync::{CardSyncState, ManuscriptInspection};
+use super::model::{
+    CardRenderMode, CardSyncState, ManuscriptEngine, PaperItem, validate_manuscript_slug,
+};
+use super::sync::ManuscriptInspection;
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref, sha256_bytes};
 use crate::model::CardKind;
 use crate::referee::FidelityVerdict;
@@ -599,7 +601,7 @@ impl<'a> FingerprintWalker<'a> {
         mode: CardRenderMode,
         want_emit: bool,
         card_doc: Option<&crate::model::ClaimDoc>,
-        slot_insp: Option<&super::sync::CardSlotInspection>,
+        slot_insp: Option<&super::model::CardSlotInspection>,
     ) -> (String, bool) {
         match mode {
             CardRenderMode::Proof => {
@@ -628,7 +630,7 @@ impl<'a> FingerprintWalker<'a> {
         &mut self,
         card: &str,
         slot_id: &str,
-        slot_insp: Option<&super::sync::CardSlotInspection>,
+        slot_insp: Option<&super::model::CardSlotInspection>,
         paired_statement_text: &str,
         paired_statement_modified: bool,
     ) {
@@ -759,7 +761,7 @@ impl<'a> FingerprintWalker<'a> {
 }
 
 fn format_placed_slot_heading(
-    slot_insp: Option<&super::sync::CardSlotInspection>,
+    slot_insp: Option<&super::model::CardSlotInspection>,
     slot_id: &str,
 ) -> String {
     slot_insp
@@ -823,7 +825,7 @@ pub fn slot_mode_has_statement(mode: CardRenderMode) -> bool {
     !matches!(mode, CardRenderMode::Proof)
 }
 
-pub fn slot_mode_has_proof(ws: &Workspace, slot_insp: &super::sync::CardSlotInspection) -> bool {
+pub fn slot_mode_has_proof(ws: &Workspace, slot_insp: &super::model::CardSlotInspection) -> bool {
     match slot_insp.mode {
         CardRenderMode::Statement => false,
         CardRenderMode::Proof | CardRenderMode::Sketch => true,

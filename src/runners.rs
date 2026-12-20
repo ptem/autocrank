@@ -297,37 +297,53 @@ fn check_lean_text_for_bypass(
 /// Recursively collect local `.lean` files under `dir` up to `max_files`, returning `true` if the
 /// scan was truncated or encountered an unreadable directory/entry (fail-closed).
 fn collect_local_lean_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return true;
-    };
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for item in rd {
-        match item {
-            Ok(e) => entries.push(e.path()),
-            Err(_) => return true,
+    const MAX_WALK_DEPTH: usize = 32;
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize, depth: usize) -> bool {
+        if depth >= MAX_WALK_DEPTH {
+            return true;
         }
-    }
-    entries.sort();
-    for p in entries {
-        let name = p.file_name().and_then(OsStr::to_str).unwrap_or("");
-        if p.is_dir() {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+        for item in rd {
+            match item {
+                Ok(e) => entries.push(e),
+                Err(_) => return true,
+            }
+        }
+        entries.sort_by_key(|e| e.path());
+        for entry in entries {
+            let p = entry.path();
+            let name = p.file_name().and_then(OsStr::to_str).unwrap_or("");
             if matches!(
                 name,
                 ".lake" | ".git" | "target" | "build" | ".autocrank-worktrees" | ".direnv"
             ) {
                 continue;
             }
-            if collect_local_lean_files(&p, out, max_files) {
+            let Ok(ft) = entry.file_type() else {
+                return true;
+            };
+            // Fail closed on symlinks under the Lean project tree: `lake env lean` follows
+            // symlinks, so silently skipping them would let an unexamined file bypass scanning.
+            if ft.is_symlink() {
                 return true;
             }
-        } else if p.extension().and_then(OsStr::to_str) == Some("lean") {
-            if out.len() >= max_files {
-                return true;
+            if ft.is_dir() {
+                if walk(&p, out, max_files, depth + 1) {
+                    return true;
+                }
+            } else if p.is_file() && p.extension().and_then(OsStr::to_str) == Some("lean") {
+                if out.len() >= max_files {
+                    return true;
+                }
+                out.push(p);
             }
-            out.push(p);
         }
+        false
     }
-    false
+    walk(dir, out, max_files, 0)
 }
 
 fn scan_lean_sources_for_bypass(

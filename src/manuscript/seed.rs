@@ -5,7 +5,7 @@ use super::model::{
 };
 use super::sync::{CardSyncAction, sync_manuscript_files};
 use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
-use crate::model::{CardKind, Lifecycle};
+use crate::model::CardKind;
 use crate::workspace::Workspace;
 use crate::workspace_ops::{ConePathOptions, collect_card_cone_paths};
 use anyhow::{Result, anyhow, bail};
@@ -222,10 +222,7 @@ pub fn seed_manuscript(
             let refs: Vec<String> = td
                 .claims
                 .iter()
-                .filter(|(_, d)| {
-                    d.frontmatter.lifecycle == Lifecycle::Active
-                        && d.frontmatter.kind != CardKind::DeadEnd
-                })
+                .filter(|(_, d)| d.is_active_work_card())
                 .map(|(cid, _)| format!("{th}/{cid}"))
                 .collect();
             (td.config.title.clone(), refs)
@@ -260,9 +257,7 @@ pub fn seed_manuscript(
                 .into_iter()
                 .filter_map(|k| {
                     let doc = ws.card(&k.thread, &k.card)?;
-                    (doc.frontmatter.lifecycle == Lifecycle::Active
-                        && doc.frontmatter.kind != CardKind::DeadEnd)
-                        .then(|| format!("{}/{}", k.thread, k.card))
+                    (doc.is_active_work_card()).then(|| format!("{}/{}", k.thread, k.card))
                 })
                 .collect();
             (root_doc.frontmatter.title.clone(), refs)
@@ -368,11 +363,37 @@ pub fn seed_manuscript(
     })
 }
 
+/// Create a new workspace-level manuscript under `manuscripts/<slug>/` using the default Paper
+/// starting preset (`amsart` + abstract + Introduction section).
+#[cfg(test)]
+pub fn create_manuscript(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    slug: &str,
+    title: &str,
+    authors: Vec<String>,
+    engine: ManuscriptEngine,
+) -> Result<PathBuf> {
+    create_manuscript_with_options(
+        ws,
+        ws_eval,
+        CreateManuscriptOptions {
+            slug: slug.to_string(),
+            title: title.to_string(),
+            authors,
+            engine,
+            preset: ManuscriptStartPreset::Paper,
+            abstract_text: None,
+            seed: None,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::merkle::evaluate_workspace;
-    use crate::model::VerificationMode;
+    use crate::model::{Lifecycle, VerificationMode};
     use crate::workspace::{
         CardLinkField, create_card, init_workspace, set_claim_lifecycle, update_claim_link,
     };

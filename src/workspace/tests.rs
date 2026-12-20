@@ -1816,3 +1816,34 @@ fn dead_end_morphing_route_migration_and_targets_guard() {
     let scratch = fs::read_to_string(root.join("threads/t1/notes/scratch.md")).unwrap();
     assert!(scratch.contains("Active Strategy Note"));
 }
+
+#[test]
+fn update_claim_link_enforces_statement_lock_and_settled_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "lock-link-test", "t1", VerificationMode::default()).unwrap();
+    create_card(root, "t1", "def-a", "Def A", CardKind::Definition).unwrap();
+    create_card(root, "t1", "claim-a", "Claim A", CardKind::Claim).unwrap();
+    let ws = Workspace::load(root).unwrap();
+    lock_card_statement(&ws, "t1", "claim-a", false).unwrap();
+
+    // Locked claim cannot mutate conventions or add Definition dependencies.
+    assert!(
+        update_claim_link(root, "t1", "claim-a", CardLinkField::Conventions, "G", true).is_err()
+    );
+    assert!(update_claim_link(root, "t1", "claim-a", CardLinkField::Deps, "def-a", true).is_err());
+
+    // Settled thread blocks all link edits.
+    lock_card_statement(&ws, "t1", "claim-a", true).unwrap();
+    let tc_path = root.join("threads/t1/thread.toml");
+    let raw = fs::read_to_string(&tc_path).unwrap();
+    let settled = if raw.contains("status =") {
+        raw.replace("active", "settled")
+    } else {
+        format!("{raw}\nstatus = \"settled\"\n")
+    };
+    fs::write(&tc_path, settled).unwrap();
+    assert!(
+        update_claim_link(root, "t1", "claim-a", CardLinkField::Conventions, "G", true).is_err()
+    );
+}

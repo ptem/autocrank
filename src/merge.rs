@@ -40,21 +40,32 @@ pub fn has_conflict_markers(text: &str) -> bool {
 /// Scan workspace-tracked text files for leftover Git conflict markers (catches body conflicts
 /// inside Markdown/LaTeX/TOML/scripts that TOML parsers alone would miss).
 pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
-    fn walk(base: &Path, dir: &Path, hits: &mut Vec<String>) {
+    const MAX_WALK_DEPTH: usize = 32;
+    fn walk(base: &Path, dir: &Path, depth: usize, hits: &mut Vec<String>) {
+        if depth >= MAX_WALK_DEPTH {
+            return;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
-        let mut paths: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        paths.sort();
-        for p in paths {
+        let mut items: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+        items.sort_by_key(|e| e.path());
+        for entry in items {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if p.is_dir() {
+            if ft.is_dir() {
                 if name.starts_with('.')
                     || matches!(name, "blobs" | "cache" | "target" | "__pycache__" | "site")
                 {
                     continue;
                 }
-                walk(base, &p, hits);
+                walk(base, &p, depth + 1, hits);
             } else if p.is_file() {
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 if matches!(
@@ -111,8 +122,8 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
         ".evidence",
     ] {
         let p = root.join(dir);
-        if p.is_dir() {
-            walk(root, &p, &mut hits);
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            walk(root, &p, 0, &mut hits);
         }
     }
     hits.sort();

@@ -25,6 +25,8 @@ DAG_CAP_KEYS = (
     "top_max_scc_size",
     "top_scc_count",
     "web_scc_count",
+    "manuscript_scc_count",
+    "library_scc_count",
     "web_views_to_state_or_handlers",
 )
 
@@ -181,6 +183,7 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
     known_mods: set[tuple[str, ...]] = set()
     top_nodes: set[str] = set()
     web_nodes: set[str] = set()
+    sub_nodes: dict[str, set[str]] = {"manuscript": set(), "library": set()}
 
     for rel in rust_code_only:
         parts = _rel_to_module_parts(rel)
@@ -192,9 +195,15 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
         top_nodes.add(parts[0])
         if parts[0] == "web":
             web_nodes.add(_collapse_web_node(parts))
+        elif parts[0] in sub_nodes and len(parts) >= 2:
+            sub_nodes[parts[0]].add("::".join(parts[:2]))
 
     top_adj: dict[str, set[str]] = defaultdict(set)
     web_adj: dict[str, set[str]] = defaultdict(set)
+    sub_adj: dict[str, dict[str, set[str]]] = {
+        "manuscript": defaultdict(set),
+        "library": defaultdict(set),
+    }
     web_views_bad: set[tuple[str, str]] = set()
 
     for rel, code in rust_code_only.items():
@@ -205,6 +214,7 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
         # Crate roots (`src/main.rs`, `src/lib.rs`) resolve child/self imports from crate root `[]`.
         resolve_parts = [] if rel in ("src/main.rs", "src/lib.rs") else parts
         src_web = _collapse_web_node(parts) if src_top == "web" else None
+        src_sub = "::".join(parts[:2]) if src_top in sub_nodes and len(parts) >= 2 else None
 
         raw_paths: list[list[str]] = []
         use_spans: list[tuple[int, int]] = []
@@ -247,8 +257,15 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
                     ):
                         web_views_bad.add((src_web, dst_web))
 
+            if src_sub is not None and dst_top == src_top and len(tgt) >= 2:
+                dst_sub = "::".join(tgt[:2])
+                if dst_sub != src_sub:
+                    sub_adj[src_top][src_sub].add(dst_sub)
+
     top_sccs = _tarjan_sccs(top_nodes, top_adj)
     web_sccs = _tarjan_sccs(web_nodes, web_adj)
+    manuscript_sccs = _tarjan_sccs(sub_nodes["manuscript"], sub_adj["manuscript"])
+    library_sccs = _tarjan_sccs(sub_nodes["library"], sub_adj["library"])
 
     return {
         "top_sccs": top_sccs,
@@ -257,6 +274,10 @@ def analyze_module_graph(rust_code_only: dict[str, str]) -> dict[str, Any]:
         "top_outgoing": {k: sorted(v) for k, v in sorted(top_adj.items()) if v},
         "web_sccs": web_sccs,
         "web_scc_count": len(web_sccs),
+        "manuscript_sccs": manuscript_sccs,
+        "manuscript_scc_count": len(manuscript_sccs),
+        "library_sccs": library_sccs,
+        "library_scc_count": len(library_sccs),
         "web_views_to_state_or_handlers": len(web_views_bad),
         "web_views_bad_edges": sorted(f"{a} -> {b}" for a, b in web_views_bad),
     }
@@ -276,6 +297,10 @@ def evaluate_module_graph(mg: dict[str, Any], baseline: dict[str, Any]) -> list[
                 extra = f" ({', '.join(mg['web_views_bad_edges'][:4])})"
             elif key == "web_scc_count" and mg.get("web_sccs"):
                 extra = f" ({mg['web_sccs'][0][:5]})"
+            elif key == "manuscript_scc_count" and mg.get("manuscript_sccs"):
+                extra = f" ({mg['manuscript_sccs'][0][:5]})"
+            elif key == "library_scc_count" and mg.get("library_sccs"):
+                extra = f" ({mg['library_sccs'][0][:5]})"
             failures.append(f"DAG {key}: {actual} > baseline {cap}{extra}")
     for leaf in mg_cap.get("pure_leaves", []):
         outs = mg["top_outgoing"].get(leaf, [])

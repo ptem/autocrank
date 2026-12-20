@@ -632,3 +632,40 @@ pub fn list_manuscripts(root: &Path) -> Result<Vec<ManuscriptSummary>> {
     }
     Ok(out)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardSyncState {
+    Synced,
+    CleanUpdate,
+    LocalConflict,
+    LocalOverride,
+    MissingCard,
+}
+
+#[derive(Debug, Clone)]
+pub struct CardSlotInspection {
+    pub slot: String,
+    pub card_ref: String,
+    pub mode: CardRenderMode,
+    pub env: CardEnvKind,
+    pub env_label: String,
+    pub kind_code: String,
+    pub display_number: String,
+    pub label_key: String,
+    pub direct_deps: Vec<String>,
+    pub title: String,
+    pub display_title: Option<String>,
+    pub effective_title: String,
+    pub backing: Vec<String>,
+    pub state: CardSyncState,
+    pub diff_scope: String,
+    pub paper_hash: String,
+    pub upstream_hash: String,
+    pub current_statement_tex: String,
+    pub current_proof_tex: String,
+    pub fresh_statement_tex: String,
+    pub fresh_proof_tex: String,
+    pub current_body_raw: String,
+    pub raw_wrapper_fallback: bool,
+    pub unplaced_wikilinks: Vec<String>,
+}

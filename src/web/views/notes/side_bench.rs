@@ -13,6 +13,8 @@ use std::path::Path;
 
 const MAX_SCRIPT_PREVIEW_BYTES: usize = 24 * 1024;
 
+const MAX_ASSET_WALK_DEPTH: usize = 32;
+
 pub(super) fn collect_lab_assets(
     ws: &Workspace,
     td: &ThreadData,
@@ -20,7 +22,7 @@ pub(super) fn collect_lab_assets(
 ) -> Vec<LabAssetItem> {
     let fig_dir = td.dir.join("notes/figures");
     let mut out = Vec::new();
-    collect_lab_assets_rec(ws, td, &fig_dir, &fig_dir, note_raw, &mut out);
+    collect_lab_assets_rec(ws, td, &fig_dir, &fig_dir, note_raw, 0, &mut out);
     out.sort_by(|a, b| b.referenced.cmp(&a.referenced).then(a.rel.cmp(&b.rel)));
     out
 }
@@ -31,16 +33,27 @@ fn collect_lab_assets_rec(
     base: &Path,
     dir: &Path,
     note_raw: &str,
+    depth: usize,
     out: &mut Vec<LabAssetItem>,
 ) {
+    if depth >= MAX_ASSET_WALK_DEPTH {
+        return;
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
-            collect_lab_assets_rec(ws, td, base, &p, note_raw, out);
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            collect_lab_assets_rec(ws, td, base, &p, note_raw, depth + 1, out);
             continue;
         }
         if !p.is_file() {

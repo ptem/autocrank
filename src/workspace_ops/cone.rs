@@ -63,6 +63,11 @@ pub(crate) fn collect_card_artifact_paths(
             }
         }
     }
+    if let Some(ref pdf) = doc.frontmatter.pdf_file
+        && let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pdf)
+    {
+        out.insert(rel);
+    }
     for spec in &doc.frontmatter.checks {
         if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, &spec.path) {
             out.insert(rel);

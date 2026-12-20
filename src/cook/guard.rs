@@ -776,63 +776,42 @@ pub(super) async fn verify_no_excerpt_self_verification(
             .ok()
             .and_then(|old| crate::library::parse_excerpt_doc(&old).ok());
 
-        if let Some(ref prev) = before_doc {
-            if prev.frontmatter.suspect && !now_doc.frontmatter.suspect {
+        match crate::library::validate_excerpt_transition(before_doc.as_ref(), &now_doc) {
+            Err(reason) => {
                 revert_rel_path(worktree, before_sha, &rel).await;
-                bail!(
-                    "agent attempted to clear `suspect = true` on excerpt `{rel}` (human-only gate; reverted and halted)"
-                );
+                bail!("agent violated excerpt guard on `{rel}`: {reason} (reverted and halted)");
             }
-            if prev.frontmatter.has_erratum() && !now_doc.frontmatter.has_erratum() {
-                revert_rel_path(worktree, before_sha, &rel).await;
-                bail!(
-                    "agent attempted to clear confirmed `erratum` on excerpt `{rel}` (human-only gate; reverted and halted)"
-                );
+            Ok(crate::library::ExcerptTransitionStatus::NewlyVerified) => {
+                let valid_opened_tex = rel
+                    .strip_prefix("library/excerpts/")
+                    .and_then(|r| r.strip_suffix(".md"))
+                    .and_then(|r| r.split_once('/'))
+                    .is_some_and(|(src_id, ex_slug)| {
+                        let rec_path =
+                            worktree.join(format!(".evidence/_excerpts/{src_id}/{ex_slug}.json"));
+                        let rec_ok = std::fs::read_to_string(&rec_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(&s).ok())
+                            .is_some_and(|r| {
+                                r.method == ExcerptVerifyMethod::OpenedTexExact
+                                    && r.body_hash
+                                        == crate::library::excerpt_body_hash(&now_doc.verbatim_body)
+                            });
+                        rec_ok
+                            && crate::library::excerpt_matches_source_tex(
+                                worktree,
+                                src_id,
+                                &now_doc.verbatim_body,
+                            )
+                    });
+                if !valid_opened_tex {
+                    revert_rel_path(worktree, before_sha, &rel).await;
+                    bail!(
+                        "agent attempted to mark excerpt `{rel}` as `status = \"verified\"` without an exact `OpenedTex` theorem match (human-only gate; reverted and halted)"
+                    );
+                }
             }
-            if prev.frontmatter.status == ExcerptStatus::Verified
-                && now_doc.frontmatter.status == ExcerptStatus::Verified
-                && crate::library::excerpt_body_hash(&prev.verbatim_body)
-                    != crate::library::excerpt_body_hash(&now_doc.verbatim_body)
-            {
-                revert_rel_path(worktree, before_sha, &rel).await;
-                bail!(
-                    "agent modified verbatim text of already-verified excerpt `{rel}` while keeping `status = \"verified\"` (reverted and halted)"
-                );
-            }
-        }
-
-        let before_verified = before_doc
-            .as_ref()
-            .is_some_and(|d| d.frontmatter.status == ExcerptStatus::Verified);
-        if now_doc.frontmatter.status == ExcerptStatus::Verified && !before_verified {
-            let valid_opened_tex = rel
-                .strip_prefix("library/excerpts/")
-                .and_then(|r| r.strip_suffix(".md"))
-                .and_then(|r| r.split_once('/'))
-                .is_some_and(|(src_id, ex_slug)| {
-                    let rec_path =
-                        worktree.join(format!(".evidence/_excerpts/{src_id}/{ex_slug}.json"));
-                    let rec_ok = std::fs::read_to_string(&rec_path)
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(&s).ok())
-                        .is_some_and(|r| {
-                            r.method == ExcerptVerifyMethod::OpenedTexExact
-                                && r.body_hash
-                                    == crate::library::excerpt_body_hash(&now_doc.verbatim_body)
-                        });
-                    rec_ok
-                        && crate::library::excerpt_matches_source_tex(
-                            worktree,
-                            src_id,
-                            &now_doc.verbatim_body,
-                        )
-                });
-            if !valid_opened_tex {
-                revert_rel_path(worktree, before_sha, &rel).await;
-                bail!(
-                    "agent attempted to mark excerpt `{rel}` as `status = \"verified\"` without an exact `OpenedTex` theorem match (human-only gate; reverted and halted)"
-                );
-            }
+            Ok(crate::library::ExcerptTransitionStatus::Allowed) => {}
         }
     }
     Ok(())

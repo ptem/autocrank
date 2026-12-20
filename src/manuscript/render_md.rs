@@ -1,7 +1,4 @@
 use super::model::{CardRenderMode, ManuscriptEngine, PaperManifest};
-use super::render::{
-    consume_key_bearing_tex_cmd, consume_math_span, consume_raw_tex_env, escape_tex_plain_chunk,
-};
 use crate::bibtex::extract_bibtex_cite_keys;
 use crate::library::parse_source_ref;
 use crate::merkle::parse_card_ref;
@@ -10,6 +7,217 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MASK_OPEN: char = '\u{E000}';
 const MASK_CLOSE: char = '\u{E001}';
+
+pub(super) fn consume_math_span(input: &str, i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' {
+        let mut j = i + 2;
+        while j + 1 < bytes.len() && !(bytes[j] == b'$' && bytes[j + 1] == b'$') {
+            j += 1;
+        }
+        return Some((j + 2).min(bytes.len()));
+    }
+    if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+        let mut j = i + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                let next_len = input[j + 1..].chars().next().map_or(0, char::len_utf8);
+                j += 1 + next_len;
+                continue;
+            }
+            if bytes[j] == b'$' {
+                j += 1;
+                break;
+            }
+            let ch_len = input[j..].chars().next().map_or(1, char::len_utf8);
+            j += ch_len;
+        }
+        return Some(j);
+    }
+    if bytes[i] == b'\\' && i + 1 < bytes.len() && (bytes[i + 1] == b'(' || bytes[i + 1] == b'[') {
+        let close = if bytes[i + 1] == b'(' { b')' } else { b']' };
+        let mut j = i + 2;
+        while j + 1 < bytes.len() {
+            if bytes[j] == b'\\' && bytes[j + 1] == close {
+                return Some(j + 2);
+            }
+            let ch_len = input[j..].chars().next().map_or(1, char::len_utf8);
+            j += ch_len;
+        }
+        return Some(bytes.len());
+    }
+    None
+}
+
+pub(super) fn consume_raw_tex_env(input: &str, i: usize) -> Option<usize> {
+    const RAW_ENVS: &[&str] = &[
+        "equation",
+        "equation*",
+        "align",
+        "align*",
+        "alignat",
+        "alignat*",
+        "gather",
+        "gather*",
+        "multline",
+        "multline*",
+        "flalign",
+        "flalign*",
+        "eqnarray",
+        "eqnarray*",
+        "tabular",
+    ];
+    let rest = input[i..].strip_prefix("\\begin{")?;
+    let end_name = rest.find('}')?;
+    let env_name = &rest[..end_name];
+    if !RAW_ENVS.contains(&env_name) {
+        return None;
+    }
+    let end_tag = format!("\\end{{{env_name}}}");
+    if let Some(rel) = input[i..].find(&end_tag) {
+        Some(i + rel + end_tag.len())
+    } else {
+        Some(input.len())
+    }
+}
+
+pub(super) fn consume_key_bearing_tex_cmd(input: &str, i: usize) -> Option<usize> {
+    const KEY_CMDS: &[&str] = &[
+        "\\cite",
+        "\\ref",
+        "\\eqref",
+        "\\label",
+        "\\pageref",
+        "\\autoref",
+        "\\cref",
+        "\\Cref",
+        "\\url",
+        "\\href",
+        "\\input",
+        "\\include",
+    ];
+    let rest = &input[i..];
+    let matched = KEY_CMDS.iter().find(|&&cmd| {
+        rest.strip_prefix(cmd)
+            .and_then(|after| after.as_bytes().first())
+            .is_some_and(|&b| b == b'{' || b == b'[')
+    })?;
+    let mut j = i + matched.len();
+    let bytes = input.as_bytes();
+    // Skip optional [...] argument (e.g. \cite[Theorem 3.4]{key_name})
+    if j < bytes.len() && bytes[j] == b'[' {
+        j += 1;
+        while j < bytes.len() && bytes[j] != b']' {
+            j += 1;
+        }
+        if j < bytes.len() {
+            j += 1;
+        }
+    }
+    let brace_groups = if *matched == "\\href" { 2 } else { 1 };
+    for _ in 0..brace_groups {
+        if j < bytes.len() && bytes[j] == b'{' {
+            let mut depth = 0usize;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'{' {
+                    depth += 1;
+                } else if bytes[j] == b'}' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+        }
+    }
+    Some(j)
+}
+
+pub(super) fn escape_tex_plain_chunk(
+    text: &str,
+    dst: &mut String,
+    inside_brackets: bool,
+    escape_all_percent: bool,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            let nxt = chars[i + 1];
+            if matches!(
+                nxt,
+                '_' | '&' | '%' | '#' | '^' | '$' | '{' | '}' | '\\' | '~'
+            ) {
+                dst.push('\\');
+                dst.push(nxt);
+                i += 2;
+                continue;
+            }
+        }
+        match c {
+            '\r' | '\n' if inside_brackets => dst.push(' '),
+            '_' => dst.push_str("\\_"),
+            '&' => dst.push_str("\\&"),
+            '#' => dst.push_str("\\#"),
+            '^' => dst.push_str("\\textasciicircum{}"),
+            '%' => {
+                let preceded_by_word = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+                if escape_all_percent || preceded_by_word {
+                    dst.push_str("\\%");
+                } else {
+                    dst.push('%');
+                }
+            }
+            '[' if inside_brackets => dst.push_str("{[}"),
+            ']' if inside_brackets => dst.push_str("{]}"),
+            other => dst.push(other),
+        }
+        i += 1;
+    }
+}
+
+/// Find the matching `]` of an optional TeX `[...]` argument starting at `s[0] == '['`, skipping
+/// nested `[...]` inside math spans (`$...$`, `\(...\)`) and `{...}` brace groups.
+pub(super) fn find_matching_tex_bracket(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() {
+        if let Some(next_i) = consume_math_span(s, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' if brace_depth == 0 => bracket_depth += 1,
+            b']' if brace_depth == 0 => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
 
 /// Resolution context built once per manuscript for clean cross-references, wikilink rendering,
 /// collision-free TeX/Typst labels, and unplaced-wikilink diagnostics.

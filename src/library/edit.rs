@@ -119,28 +119,12 @@ pub fn edit_excerpt_structured(
         }
         fm.title = trimmed.to_string();
     }
-    if let Some(ref loc) = fields.locator {
-        let trimmed = loc.trim();
-        fm.locator = (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    if let Some(ref pages) = fields.pages {
-        let trimmed = pages.trim();
-        fm.pages = (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    if let Some(ps) = fields.page_start {
-        fm.page_start = if ps == 0 { None } else { Some(ps) };
-    } else if fields.pages.is_some() {
-        fm.page_start = None;
-        fm.page_start = fm.effective_page_start();
-    }
-    if fields.locator.is_none()
-        && (fields.page_start.is_some() || fields.pages.is_some())
-        && let Some(new_pg) = fm.page_start
-        && let Some(ref mut loc) = fm.locator
-        && let Some(updated) = replace_explicit_page_in_locator(loc, new_pg)
-    {
-        *loc = updated;
-    }
+    sync_excerpt_page_and_locator(
+        &mut fm,
+        fields.pages.as_deref(),
+        fields.page_start,
+        fields.locator.as_deref(),
+    );
     if let Some(ref ctx_list) = fields.context {
         let mut clean = Vec::new();
         for c in ctx_list {
@@ -173,6 +157,36 @@ pub fn edit_excerpt_structured(
         expected_sha256,
         want_verify,
     )
+}
+
+pub(super) fn sync_excerpt_page_and_locator(
+    fm: &mut crate::model::ExcerptFrontmatter,
+    pages: Option<&str>,
+    page_start: Option<u32>,
+    locator: Option<&str>,
+) {
+    if let Some(loc) = locator {
+        let trimmed = loc.trim();
+        fm.locator = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(p) = pages {
+        let trimmed = p.trim();
+        fm.pages = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(ps) = page_start {
+        fm.page_start = if ps == 0 { None } else { Some(ps) };
+    } else if pages.is_some() {
+        fm.page_start = None;
+        fm.page_start = fm.effective_page_start();
+    }
+    if locator.is_none()
+        && (page_start.is_some() || pages.is_some())
+        && let Some(new_pg) = fm.page_start
+        && let Some(ref mut loc) = fm.locator
+        && let Some(updated) = replace_explicit_page_in_locator(loc, new_pg)
+    {
+        *loc = updated;
+    }
 }
 
 fn replace_explicit_page_in_locator(raw: &str, new_page: u32) -> Option<String> {

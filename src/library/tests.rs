@@ -2276,3 +2276,26 @@ async fn bounded_gunzip_handles_valid_non_gzip_corrupt_and_bombs() {
             .is_none()
     );
 }
+
+#[test]
+fn pax_path_malformed_and_symlink_loop_safe() {
+    assert_eq!(ingest::parse_pax_path(b"1 a\n"), None);
+    assert_eq!(
+        ingest::parse_pax_path(b"9999999999999999999999999 a\n"),
+        None
+    );
+    assert_eq!(
+        ingest::parse_pax_path(b"14 path=a.tex\n"),
+        Some("a.tex".to_string())
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("paper.pdf"), b"%PDF-1.4\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
+    }
+    let found = collect_pdf_files(&[dir.path().to_path_buf()]);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].ends_with("paper.pdf"));
+}

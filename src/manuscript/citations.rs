@@ -1,10 +1,10 @@
-use super::precheck::{slice_before_end_document, strip_typst_comments_and_raw};
 use super::{ManuscriptPrecheckFinding, ManuscriptPrecheckReport};
 use crate::bibtex::extract_bibtex_cite_keys;
 use crate::library::{EffectiveExcerptStatus, parse_source_ref};
-use crate::proof_file::{
-    is_escaped_by_backslashes, mask_tex_comments, mask_typst_comments, mask_typst_math_and_escapes,
-    parse_tex_cs,
+use crate::tex_scan::{
+    find_balanced_delim_end, is_escaped_by_backslashes, mask_tex_comments, mask_typst_comments,
+    mask_typst_math_and_escapes, parse_tex_cs, parse_tex_delim_arg_at_brace_zero,
+    slice_before_end_document, strip_typst_comments_and_raw,
 };
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,76 +44,15 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 
 /// Parse a TeX bracketed optional argument `[...]` closing at the first unescaped `]` at brace depth 0.
 fn parse_tex_bracket_arg(src: &str, start: usize) -> Option<(usize, usize)> {
-    let bytes = src.as_bytes();
-    if bytes.get(start) != Some(&b'[') {
-        return None;
-    }
-    let mut i = start + 1;
-    let mut brace_depth = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        match bytes[i] {
-            b'{' => brace_depth += 1,
-            b'}' => brace_depth = brace_depth.saturating_sub(1),
-            b']' if brace_depth == 0 => return Some((start + 1, i)),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
+    parse_tex_delim_arg_at_brace_zero(src, start, b'[', b']')
 }
 
 fn parse_tex_paren_arg(src: &str, start: usize) -> Option<(usize, usize)> {
-    let bytes = src.as_bytes();
-    if bytes.get(start) != Some(&b'(') {
-        return None;
-    }
-    let mut i = start + 1;
-    let mut brace_depth = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        match bytes[i] {
-            b'{' => brace_depth += 1,
-            b'}' => brace_depth = brace_depth.saturating_sub(1),
-            b')' if brace_depth == 0 => return Some((start + 1, i)),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
+    parse_tex_delim_arg_at_brace_zero(src, start, b'(', b')')
 }
 
 fn parse_tex_brace_arg(src: &str, start: usize) -> Option<(usize, usize)> {
-    let bytes = src.as_bytes();
-    if bytes.get(start) != Some(&b'{') {
-        return None;
-    }
-    let mut i = start + 1;
-    let mut depth = 1usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        match bytes[i] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((start + 1, i));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
+    find_balanced_delim_end(src.as_bytes(), start, b'{', b'}').map(|end| (start + 1, end - 1))
 }
 
 fn is_single_tex_cite_cs(cs: &str) -> bool {
@@ -773,7 +712,7 @@ impl WorkspaceManuscriptCitations {
                 {
                     extract_typst_citation_data(&raw).0
                 } else {
-                    let body = super::precheck::extract_document_body(&raw);
+                    let body = crate::tex_scan::extract_document_body(&raw);
                     extract_tex_citation_data(&raw, body, 1).cites
                 };
                 for (_, key) in cites {

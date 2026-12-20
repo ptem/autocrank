@@ -443,134 +443,10 @@ fn strip_typst_proof_wrapper(masked_proof: &str) -> String {
 // TeX masking, label extraction, proof pairing, and transitive macro closure
 // ============================================================================
 
-pub(crate) use crate::tex_scan::is_escaped_by_backslashes;
-
-fn try_mask_tex_verb(src: &str, i: usize, out: &mut [u8]) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    if !bytes[i..].starts_with(b"\\verb") {
-        return None;
-    }
-    let mut j = i + 5;
-    if j < len && bytes[j] == b'*' {
-        j += 1;
-    }
-    let delim = src[j..].chars().next()?;
-    if delim.is_ascii_alphabetic() || delim == '\n' {
-        return None;
-    }
-    let body_start = j + delim.len_utf8();
-    let mut end_idx = len;
-    for (rel, ch) in src[body_start..].char_indices() {
-        let abs = body_start + rel;
-        if ch == delim {
-            end_idx = abs + ch.len_utf8();
-            break;
-        }
-        if ch == '\n' {
-            end_idx = abs;
-            break;
-        }
-        out[abs..abs + ch.len_utf8()].fill(b' ');
-    }
-    Some(end_idx)
-}
-
-fn try_mask_tex_verbatim_env(src: &str, i: usize, out: &mut [u8]) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    if !bytes[i..].starts_with(b"\\begin") {
-        return None;
-    }
-    let after = i + 6;
-    if after >= len || bytes[after].is_ascii_alphabetic() {
-        return None;
-    }
-    let mut j = after;
-    while j < len && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if j >= len || bytes[j] != b'{' {
-        return None;
-    }
-    let (_, close_excl) = parse_balanced_group(bytes, j, b'{', b'}')?;
-    let env = src[j + 1..close_excl - 1].trim();
-    if !matches!(env, "verbatim" | "verbatim*" | "comment" | "lstlisting") {
-        return None;
-    }
-    let end_pat = format!("\\end{{{env}}}");
-    let body_start = close_excl;
-    let body_end = src[body_start..]
-        .find(&end_pat)
-        .map(|rel| body_start + rel)
-        .unwrap_or(len);
-    for b in &mut out[body_start..body_end] {
-        if *b != b'\n' {
-            *b = b' ';
-        }
-    }
-    Some((body_end + end_pat.len()).min(len))
-}
-
-/// Mask TeX comments (`%...`), `\verb|...|`, and `verbatim`/`comment`/`lstlisting` bodies
-/// with ASCII spaces while preserving exact byte length and `\n` characters.
-pub(crate) fn mask_tex_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = bytes.to_vec();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        if bytes[i] == b'%' && !is_escaped_by_backslashes(bytes, i) {
-            while i < len && bytes[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'\\' && !is_escaped_by_backslashes(bytes, i) {
-            if let Some(next_i) = try_mask_tex_verb(src, i, &mut out) {
-                i = next_i;
-                continue;
-            }
-            if let Some(next_i) = try_mask_tex_verbatim_env(src, i, &mut out) {
-                i = next_i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "only ASCII comment bytes are replaced with ASCII spaces"
-    )]
-    String::from_utf8(out).expect("mask_tex_comments preserves valid UTF-8")
-}
-
-fn parse_balanced_group(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<(usize, usize)> {
-    if start >= bytes.len() || bytes[start] != open {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let escaped = (open == b'{' || open == b'[') && is_escaped_by_backslashes(bytes, i);
-        if !escaped {
-            if b == open {
-                depth += 1;
-            } else if b == close {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((start, i + 1));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
+use crate::tex_scan::{
+    is_escaped_by_backslashes, mask_tex_comments, mask_typst_comments, mask_typst_math_and_escapes,
+    parse_balanced_group, parse_tex_cs,
+};
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -584,28 +460,6 @@ fn skip_hws(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
-}
-
-pub(crate) fn parse_tex_cs(masked: &str, bs_pos: usize) -> Option<(&str, usize)> {
-    let bytes = masked.as_bytes();
-    if bs_pos >= bytes.len() || bytes[bs_pos] != b'\\' {
-        return None;
-    }
-    let next = bs_pos + 1;
-    if next >= bytes.len() {
-        return None;
-    }
-    if bytes[next].is_ascii_alphabetic() || bytes[next] == b'@' {
-        let mut end = next + 1;
-        while end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'@') {
-            end += 1;
-        }
-        Some((&masked[bs_pos..end], end))
-    } else {
-        let ch_len = masked[next..].chars().next()?.len_utf8();
-        let end = next + ch_len;
-        Some((&masked[bs_pos..end], end))
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1064,74 +918,7 @@ fn scan_tex_control_sequences(masked: &str) -> Vec<String> {
 // Typst masking, label extraction, proof pairing, and transitive `#let`/`#import`
 // ============================================================================
 
-/// Mask Typst line comments (`//`), nested block comments (`/* ... */`), raw blocks (`` `...` ``),
-/// and double-quoted string interiors with ASCII spaces while preserving byte length and `\n`.
-pub(crate) fn mask_typst_comments(src: &str) -> String {
-    crate::tex_scan::mask_typst(
-        src,
-        crate::tex_scan::TypstMaskOptions {
-            mask_raw_body: true,
-            mask_raw_delims: false,
-            mask_strings: true,
-        },
-    )
-}
-
-/// Build a same-length delimiter-matching mask over `mask_typst_comments` output: masks interior
-/// bytes of `$ ... $` math spans and backslash-escaped delimiters (`\[`, `\]`, `\(`, `\)`, `\{`,
-/// `\}`, `\$`, `\\`) with ASCII spaces while keeping `$` delimiters, `\n`, and byte offsets intact.
-/// Callers keep `masked` (not this mask) for identifier scanning so math-mode `#let` references
-/// such as `$QQ$` remain tracked.
-pub(crate) fn mask_typst_math_and_escapes(masked_bytes: &[u8]) -> Vec<u8> {
-    let len = masked_bytes.len();
-    let mut out = masked_bytes.to_vec();
-    let mut i = 0usize;
-    while i < len {
-        if out[i] == b'\\' && i + 1 < len {
-            if matches!(
-                out[i + 1],
-                b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'$' | b'\\'
-            ) {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if out[i] == b'$' {
-            let mut k = i + 1;
-            let mut closed = None;
-            while k < len {
-                if out[k] == b'\\' && k + 1 < len {
-                    if matches!(out[k + 1], b'$' | b'\\') {
-                        k += 2;
-                        continue;
-                    }
-                    k += 1;
-                    continue;
-                }
-                if out[k] == b'$' {
-                    closed = Some(k);
-                    break;
-                }
-                k += 1;
-            }
-            if let Some(close_idx) = closed {
-                for b in &mut out[i + 1..close_idx] {
-                    if *b != b'\n' {
-                        *b = b' ';
-                    }
-                }
-                i = close_idx + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
+// Typst helpers live in `crate::tex_scan` (imported above).
 
 fn is_typst_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'

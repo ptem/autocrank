@@ -72,28 +72,8 @@ pub(super) fn read_braced_arg(s: &str, start: usize) -> Option<(String, usize)> 
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
-    if bytes.get(i) != Some(&b'{') {
-        return None;
-    }
-    let inner_start = i + 1;
-    let mut depth = 0usize;
-    let mut k = i;
-    while k < bytes.len() {
-        if bytes[k] == b'\\' && k + 1 < bytes.len() {
-            k += 2;
-            continue;
-        }
-        if bytes[k] == b'{' {
-            depth += 1;
-        } else if bytes[k] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some((s[inner_start..k].to_string(), k + 1));
-            }
-        }
-        k += 1;
-    }
-    None
+    let end = crate::tex_scan::find_balanced_delim_end(bytes, i, b'{', b'}')?;
+    Some((s[i + 1..end - 1].to_string(), end))
 }
 
 /// Strip outer trusted LaTeX theorem environments (`\begin{lemma}[...]\label{...}...\end{lemma}`)

@@ -1,11 +1,13 @@
 use super::{
     ProofFileError, ResolvedProofFile, TexEnvSpan, TexMacroDef, TexSectionHeading,
-    collect_tex_envs, collect_tex_sections, is_escaped_by_backslashes, load_tex_include,
-    mask_tex_comments, parse_balanced_group, parse_single_tex_macro_def, parse_tex_cs,
+    collect_tex_envs, collect_tex_sections, load_tex_include, parse_single_tex_macro_def,
     resolve_proof_file, scan_tex_control_sequences, skip_ws, split_proof_file_ref_checked,
     tex_between_has_only_labels_or_ws,
 };
 use crate::fsutil::safe_join;
+use crate::tex_scan::{
+    is_escaped_by_backslashes, mask_tex_comments, parse_balanced_group, parse_tex_cs,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};

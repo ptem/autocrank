@@ -1,21 +1,21 @@
 use super::bib::export_manuscript_bib;
+use super::fences::extract_slot_inner_parts;
 use super::format::{
     CollectedMacros, MacroConflict, collect_manuscript_macros, render_preamble_block,
     resolve_effective_manuscript_format, uses_ams_document_class,
 };
 use super::model::{
-    CardEnvKind, CardRenderMode, ManuscriptEngine, PaperItem, PaperManifest,
-    ResolvedManuscriptFormat, ThmNumbering, load_paper_manifest, manuscript_dir,
-    save_paper_manifest,
+    CardRenderMode, ManuscriptEngine, PaperItem, PaperManifest, ResolvedManuscriptFormat,
+    ThmNumbering, load_paper_manifest, manuscript_dir, save_paper_manifest,
 };
 use super::pdf_anchors::{ManuscriptPdfAnchors, extract_manuscript_pdf_anchors};
 use super::pool::{UnplacedPoolCard, analyze_manuscript_dependencies, compute_unplaced_pool};
 use super::render::{
-    CardRenderOpts, classify_diff_scope, escape_tex_title_preserving_math,
-    render_card_block_with_opts, sanitize_fence_lines, short_sha12,
+    CardRenderOpts, DiffHunk, build_structured_hunks, classify_diff_scope,
+    escape_tex_title_preserving_math, render_card_block_with_opts, sanitize_fence_lines,
+    short_sha12,
 };
 use super::render_md::RenderLinkContext;
-use super::slots::extract_slot_inner_parts;
 use crate::merkle::{WorkspaceEvaluation, parse_card_ref, sha256_bytes};
 use crate::workspace::{Workspace, atomic_write_bytes};
 use anyhow::{Context, Result};
@@ -23,45 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-pub(super) use super::fences::parse_kv_tokens;
 pub use super::fences::{ParsedManuscriptSource, parse_fenced_manuscript};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardSyncState {
-    Synced,
-    CleanUpdate,
-    LocalConflict,
-    LocalOverride,
-    MissingCard,
-}
-
-#[derive(Debug, Clone)]
-pub struct CardSlotInspection {
-    pub slot: String,
-    pub card_ref: String,
-    pub mode: CardRenderMode,
-    pub env: CardEnvKind,
-    pub env_label: String,
-    pub kind_code: String,
-    pub display_number: String,
-    pub label_key: String,
-    pub direct_deps: Vec<String>,
-    pub title: String,
-    pub display_title: Option<String>,
-    pub effective_title: String,
-    pub backing: Vec<String>,
-    pub state: CardSyncState,
-    pub diff_scope: String,
-    pub paper_hash: String,
-    pub upstream_hash: String,
-    pub current_statement_tex: String,
-    pub current_proof_tex: String,
-    pub fresh_statement_tex: String,
-    pub fresh_proof_tex: String,
-    pub current_body_raw: String,
-    pub raw_wrapper_fallback: bool,
-    pub unplaced_wikilinks: Vec<String>,
-}
+pub use super::model::{CardSlotInspection, CardSyncState};
 
 #[derive(Debug, Clone)]
 pub struct ManuscriptInspection {
@@ -750,28 +713,41 @@ pub fn sync_manuscript_files(
     Ok(src_path)
 }
 
-/// Create a new workspace-level manuscript under `manuscripts/<slug>/` using the default Paper
-/// starting preset (`amsart` + abstract + Introduction section).
-#[cfg(test)]
-pub fn create_manuscript(
+/// Compute line-level LCS diff hunks lazily for a single inspected card slot (used on demand by
+/// the inline diff drawer endpoint instead of allocating DP matrices for every slot on page load).
+pub fn compute_slot_diff_hunks(
     ws: &Workspace,
-    ws_eval: &WorkspaceEvaluation,
-    slug: &str,
-    title: &str,
-    authors: Vec<String>,
-    engine: ManuscriptEngine,
-) -> Result<PathBuf> {
-    super::seed::create_manuscript_with_options(
-        ws,
-        ws_eval,
-        super::seed::CreateManuscriptOptions {
-            slug: slug.to_string(),
-            title: title.to_string(),
-            authors,
-            engine,
-            preset: super::model::ManuscriptStartPreset::Paper,
-            abstract_text: None,
-            seed: None,
+    insp: &ManuscriptInspection,
+    slot: &CardSlotInspection,
+) -> Vec<DiffHunk> {
+    if !matches!(
+        slot.state,
+        CardSyncState::CleanUpdate | CardSyncState::LocalConflict | CardSyncState::LocalOverride
+    ) {
+        return Vec::new();
+    }
+    let Some((th, cid)) = slot.card_ref.split_once('/') else {
+        return Vec::new();
+    };
+    let Some(td) = ws.threads.get(th) else {
+        return Vec::new();
+    };
+    let Some(claim) = td.claims.get(cid) else {
+        return Vec::new();
+    };
+    let link_ctx = RenderLinkContext::build(ws, &insp.manifest);
+    let rendered = render_card_block_with_opts(
+        td,
+        cid,
+        claim,
+        CardRenderOpts {
+            mode: slot.mode,
+            env: slot.env,
+            display_title: slot.display_title.as_deref(),
+            backing: &slot.backing,
+            engine: insp.manifest.engine,
+            link_ctx: Some(&link_ctx),
         },
-    )
+    );
+    build_structured_hunks(&slot.current_body_raw, &rendered.body).1
 }

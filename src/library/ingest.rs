@@ -272,21 +272,23 @@ fn parse_tar_cstr(field: &[u8]) -> String {
     String::from_utf8_lossy(&field[..end]).to_string()
 }
 
-fn parse_pax_path(payload: &[u8]) -> Option<String> {
+pub(super) fn parse_pax_path(payload: &[u8]) -> Option<String> {
     let mut pos = 0usize;
     while pos < payload.len() {
         let sp = payload[pos..].iter().position(|&b| b == b' ')?;
-        let len_str = std::str::from_utf8(&payload[pos..pos + sp]).ok()?;
+        let len_str = std::str::from_utf8(payload.get(pos..pos + sp)?).ok()?;
         let rec_len: usize = len_str.parse().ok()?;
-        if rec_len == 0 || pos + rec_len > payload.len() {
+        let next_pos = pos.checked_add(rec_len)?;
+        let start = pos.checked_add(sp)?.checked_add(1)?;
+        if rec_len <= sp + 1 || next_pos > payload.len() || start > next_pos {
             break;
         }
-        let rec = &payload[pos + sp + 1..pos + rec_len];
+        let rec = payload.get(start..next_pos)?;
         let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
         if let Some(val) = rec.strip_prefix(b"path=") {
             return Some(String::from_utf8_lossy(val).to_string());
         }
-        pos += rec_len;
+        pos = next_pos;
     }
     None
 }
@@ -416,14 +418,13 @@ fn try_extract_tar_safe(tar_bytes: &[u8], tex_dir: &Path) -> Result<bool> {
         let dest = safe_join_strict_child(&tex_c, clean)
             .with_context(|| format!("rejected unsafe tar entry path `{}`", entry.name))?;
 
+        file_count += 1;
+        if file_count > MAX_EPRINT_FILES {
+            bail!("arXiv tarball exceeds {MAX_EPRINT_FILES} entry limit");
+        }
         if entry.typeflag == b'5' {
             fs::create_dir_all(&dest)?;
             return Ok(std::ops::ControlFlow::Continue(()));
-        }
-
-        file_count += 1;
-        if file_count > MAX_EPRINT_FILES {
-            bail!("arXiv tarball exceeds {MAX_EPRINT_FILES} file limit");
         }
         total_written = total_written.saturating_add(entry.payload.len() as u64);
         if total_written > MAX_EPRINT_UNCOMPRESSED_BYTES {
@@ -470,42 +471,7 @@ pub(super) async fn unpack_arxiv_eprint_safe(raw_bytes: &[u8], tex_dir: &Path) -
     Ok(has_tex)
 }
 
-pub(super) fn decode_xml_entities(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            let entity = &after_amp[..semi];
-            let decoded = match entity {
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "amp" => Some('&'),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after_amp[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after_amp;
-    }
-    out.push_str(rest);
-    out
-}
+use super::scan_core::decode_xml_entities;
 
 /// Find the next opening `<tag ...>` (respecting tag-name boundaries), returning
 /// `(start_offset, after_gt_offset, is_self_closing)`.
@@ -1077,19 +1043,30 @@ pub(super) async fn persist_url_pdf_bytes(
 
 /// Collect `.pdf` files from a mix of files and directories in deterministic sorted order.
 pub fn collect_pdf_files(paths: &[PathBuf]) -> Vec<PathBuf> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    const MAX_WALK_DEPTH: usize = 32;
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth >= MAX_WALK_DEPTH {
+            return;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
-        let mut kids: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        kids.sort();
-        for p in kids {
+        let mut kids: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+        kids.sort_by_key(|e| e.path());
+        for entry in kids {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if p.is_dir() {
+            if ft.is_dir() {
                 if name.starts_with('.') || name == "target" {
                     continue;
                 }
-                walk(&p, out);
+                walk(&p, depth + 1, out);
             } else if p.is_file()
                 && p.extension()
                     .and_then(|e| e.to_str())
@@ -1103,7 +1080,7 @@ pub fn collect_pdf_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in paths {
         if p.is_dir() {
-            walk(p, &mut out);
+            walk(p, 0, &mut out);
         } else if p.is_file() {
             out.push(p.clone());
         }

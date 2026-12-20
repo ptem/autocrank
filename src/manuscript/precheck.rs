@@ -3,81 +3,10 @@ use super::{
     ManuscriptPrecheckFinding, ManuscriptPrecheckReport, manuscript_char_budget_for_workspace,
 };
 use crate::library::detect_llm_chat_artifact_line;
+pub use crate::tex_scan::extract_document_body;
+use crate::tex_scan::{extract_document_body_with_line_offset, strip_tex_comment_line};
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
-
-fn strip_tex_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'%' {
-            let mut bs = 0usize;
-            let mut j = i;
-            while j > 0 && bytes[j - 1] == b'\\' {
-                bs += 1;
-                j -= 1;
-            }
-            if bs.is_multiple_of(2) {
-                return &line[..i];
-            }
-        }
-    }
-    line
-}
-
-/// Extract `\begin{document}...\end{document}` body for LaTeX files together with the 1-based
-/// file line number where the extracted slice begins.
-pub(super) fn extract_document_body_with_line_offset(raw: &str) -> (&str, usize) {
-    let mut body_start: Option<(usize, usize)> = None;
-    let mut offset = 0usize;
-    let mut line_no = 1usize;
-    for raw_line in raw.split_inclusive('\n') {
-        let code = strip_tex_comment(raw_line);
-        if body_start.is_none() {
-            if let Some(pos) = code.find("\\begin{document}") {
-                let start = offset + pos + "\\begin{document}".len();
-                if let Some(end_rel) =
-                    code[pos + "\\begin{document}".len()..].find("\\end{document}")
-                {
-                    return (&raw[start..start + end_rel], line_no);
-                }
-                body_start = Some((start, line_no));
-            }
-        } else if let Some((start, start_line)) = body_start
-            && let Some(pos) = code.find("\\end{document}")
-        {
-            return (&raw[start..offset + pos], start_line);
-        }
-        offset += raw_line.len();
-        if raw_line.ends_with('\n') {
-            line_no += 1;
-        }
-    }
-    if let Some((start, start_line)) = body_start {
-        return (&raw[start..], start_line);
-    }
-    (raw, 1)
-}
-
-/// Extract `\begin{document}...\end{document}` body for LaTeX files so the preamble
-/// is not mis-parsed as mathematical prose; ignores `%`-commented markers and stops at the
-/// first uncommented `\end{document}` (matching TeX semantics). Falls back to full content
-/// for Typst or fragments.
-pub fn extract_document_body(raw: &str) -> &str {
-    extract_document_body_with_line_offset(raw).0
-}
-
-/// Slice LaTeX source up to the first uncommented `\end{document}` (preserving preamble and byte offsets).
-pub(super) fn slice_before_end_document(raw: &str) -> &str {
-    let mut offset = 0usize;
-    for raw_line in raw.split_inclusive('\n') {
-        let code = strip_tex_comment(raw_line);
-        if let Some(pos) = code.find("\\end{document}") {
-            return &raw[..offset + pos];
-        }
-        offset += raw_line.len();
-    }
-    raw
-}
 
 /// Mask Typst `//...` line comments and nested `/*...*/` block comments with ASCII spaces
 /// while preserving newlines, `%` characters, `"..."` strings, and backtick raw spans.
@@ -87,19 +16,6 @@ fn strip_typst_comments(src: &str) -> String {
         crate::tex_scan::TypstMaskOptions {
             mask_raw_body: false,
             mask_raw_delims: false,
-            mask_strings: false,
-        },
-    )
-}
-
-/// Mask Typst comments and raw backtick blocks while keeping `"..."` string literals intact
-/// so `#bibliography("...")` paths can be extracted safely.
-pub(super) fn strip_typst_comments_and_raw(src: &str) -> String {
-    crate::tex_scan::mask_typst(
-        src,
-        crate::tex_scan::TypstMaskOptions {
-            mask_raw_body: true,
-            mask_raw_delims: true,
             mask_strings: false,
         },
     )
@@ -214,7 +130,13 @@ pub fn run_manuscript_prechecks_with_slot_evals(
     };
     let non_ws: usize = body_for_len
         .lines()
-        .map(|l| if is_typst { l } else { strip_tex_comment(l) })
+        .map(|l| {
+            if is_typst {
+                l
+            } else {
+                strip_tex_comment_line(l)
+            }
+        })
         .flat_map(|l| l.chars())
         .filter(|c| !c.is_whitespace())
         .count();
@@ -309,7 +231,7 @@ pub fn run_manuscript_prechecks_with_slot_evals(
         let code_line = if is_typst {
             line
         } else {
-            strip_tex_comment(line)
+            strip_tex_comment_line(line)
         };
         let lno = body_start_line + idx;
 

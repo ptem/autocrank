@@ -26,6 +26,7 @@ pub use citations::WorkspaceManuscriptCitations;
 pub use compile::{compile_manuscript_pdf, parse_compile_error_summary};
 #[cfg(test)]
 pub use compile::{derive_bibtex_command, summarize_compiler_failure};
+pub use fences::{ParsedManuscriptSource, extract_slot_inner_parts, parse_fenced_manuscript};
 pub use format::{
     FormatFormFields, compute_page_geometry, load_global_manuscript_format,
     parse_format_config_fields, resolve_manuscript_format, save_global_manuscript_format,
@@ -41,12 +42,12 @@ pub use history::{
 #[cfg(test)]
 pub use model::StashedProseEntry;
 pub use model::{
-    BibStyle, CardEnvKind, CardRenderMode, EqNumbering, ManuscriptEngine, ManuscriptFormatConfig,
-    ManuscriptStartPreset, ManuscriptSummary, PaperFontSize, PaperItem, PaperManifest,
-    PaperMargins, PaperPreset, PaperSection, ProseStashFile, ResolvedManuscriptFormat,
-    ThmNumbering, WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest,
-    load_prose_stash, manuscript_dir, read_optional_file, save_paper_manifest, save_prose_stash,
-    validate_manuscript_slug,
+    BibStyle, CardEnvKind, CardRenderMode, CardSlotInspection, CardSyncState, EqNumbering,
+    ManuscriptEngine, ManuscriptFormatConfig, ManuscriptStartPreset, ManuscriptSummary,
+    PaperFontSize, PaperItem, PaperManifest, PaperMargins, PaperPreset, PaperSection,
+    ProseStashFile, ResolvedManuscriptFormat, ThmNumbering, WORKSPACE_MANUSCRIPT_NAMESPACE,
+    list_manuscripts, load_paper_manifest, load_prose_stash, manuscript_dir, read_optional_file,
+    save_paper_manifest, save_prose_stash, validate_manuscript_slug,
 };
 pub use ops::{
     PlaceCardOpts, SectionBlockEdit, add_section_op, apply_section_block_edits,
@@ -62,8 +63,10 @@ pub use precheck::{
 #[cfg(test)]
 pub use precheck::{run_manuscript_prechecks, run_manuscript_prechecks_with_inspection};
 pub use proof_ops::{ProofPlacement, set_proof_placement_op};
-pub use render::{DiffHunk, DiffLineKind, compute_slot_diff_hunks, strip_autocrank_fence_comments};
+pub use render::{DiffHunk, DiffLineKind, strip_autocrank_fence_comments};
 pub use render_md::make_proof_sketch;
+#[cfg(test)]
+pub use seed::create_manuscript;
 pub use seed::{
     CreateManuscriptOptions, SeedTarget, create_manuscript_with_options, seed_manuscript,
 };
@@ -81,15 +84,13 @@ pub use slot_audit_run::{
 };
 pub use slots::{
     ApplySlotEditInput, DisplayTitleEdit, SlotEditError, apply_manuscript_slot_edit,
-    extract_slot_inner_parts, splice_backing_proofs_into_slot, update_prose_block_in_file,
+    splice_backing_proofs_into_slot, update_prose_block_in_file,
 };
 #[cfg(test)]
 pub use slots::{SlotEditRequest, update_slot_block_in_file};
-#[cfg(test)]
-pub use sync::create_manuscript;
 pub use sync::{
-    CardSlotInspection, CardSyncAction, CardSyncState, ManuscriptInspection,
-    ParsedManuscriptSource, inspect_manuscript, parse_fenced_manuscript, sync_manuscript_files,
+    CardSyncAction, ManuscriptInspection, compute_slot_diff_hunks, inspect_manuscript,
+    sync_manuscript_files,
 };
 
 #[cfg(test)]

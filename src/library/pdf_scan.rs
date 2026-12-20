@@ -1,4 +1,4 @@
-use super::scan::{
+use super::scan_core::{
     MAX_RAW_PDF_SCAN_BYTES, MIN_VISIBLE_PAGE_WORDS, ScanCollector, count_prose_stats,
     detect_llm_chat_artifact_line, detect_prompt_injection_line, is_substantial_prose,
 };
@@ -204,7 +204,7 @@ fn parse_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 
 fn is_near_white_hex(hex: &str) -> bool {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() != 6 {
+    if clean.len() != 6 || !clean.is_ascii() {
         return false;
     }
     let (Ok(r), Ok(g), Ok(b)) = (
@@ -228,7 +228,7 @@ fn strip_inner_xml_tags_and_decode(raw: &str) -> String {
             _ => {}
         }
     }
-    super::ingest::decode_xml_entities(&stripped)
+    super::scan_core::decode_xml_entities(&stripped)
 }
 
 #[derive(Default)]
@@ -489,5 +489,19 @@ pub(super) async fn run_pdftohtml_xml(pdf_path: &Path, include_hidden: bool) -> 
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_near_white_hex_rejects_multibyte_utf8_without_panic() {
+        assert!(!is_near_white_hex("€€"));
+        assert!(!is_near_white_hex("#€€"));
+        assert!(is_near_white_hex("#ffffff"));
+        assert!(is_near_white_hex("f8f9fa"));
+        assert!(!is_near_white_hex("112233"));
     }
 }

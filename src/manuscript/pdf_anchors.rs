@@ -1,5 +1,4 @@
-use super::model::{CardRenderMode, ManuscriptEngine, PaperManifest};
-use super::sync::CardSlotInspection;
+use super::model::{CardRenderMode, CardSlotInspection, ManuscriptEngine, PaperManifest};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;

@@ -1022,6 +1022,8 @@ pub fn update_claim_link(
     if !is_valid_slug(thread) || !is_valid_slug(claim) {
         bail!("invalid thread or card slug");
     }
+    card_edit::check_thread_not_settled(root, thread)
+        .map_err(card_edit::CardEditError::into_anyhow)?;
     let val = value.trim();
     if val.is_empty() {
         bail!("link value cannot be empty");
@@ -1033,6 +1035,7 @@ pub fn update_claim_link(
         .join(format!("{claim}.md"));
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
+    let old_fm = fm.clone();
     if field == CardLinkField::LeanFile {
         if add {
             let thread_dir = root.join("threads").join(thread);
@@ -1041,6 +1044,8 @@ pub fn update_claim_link(
         } else if fm.lean_file.as_deref() == Some(val) || val == "*" {
             fm.lean_file = None;
         }
+        card_edit::check_statement_lock(root, thread, claim, &old_fm, "", &fm, "")
+            .map_err(card_edit::CardEditError::into_anyhow)?;
         let updated = serialize_toml_frontmatter(&fm, &body)?;
         atomic_write_bytes(&path, updated.as_bytes())?;
         return Ok(());
@@ -1117,6 +1122,8 @@ pub fn update_claim_link(
     } else {
         list.retain(|x| x != val);
     }
+    card_edit::check_statement_lock(root, thread, claim, &old_fm, "", &fm, "")
+        .map_err(card_edit::CardEditError::into_anyhow)?;
     let updated = serialize_toml_frontmatter(&fm, &body)?;
     atomic_write_bytes(&path, updated.as_bytes())?;
     Ok(())

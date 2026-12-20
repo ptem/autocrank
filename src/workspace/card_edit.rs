@@ -71,6 +71,18 @@ pub enum CardEditError {
     Io(String),
 }
 
+impl CardEditError {
+    pub(super) fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            CardEditError::Conflict { .. } => anyhow::anyhow!("concurrent card edit conflict"),
+            CardEditError::StatementLocked(m)
+            | CardEditError::BadInput(m)
+            | CardEditError::NotFound(m)
+            | CardEditError::Io(m) => anyhow::anyhow!("{m}"),
+        }
+    }
+}
+
 fn check_no_control_bytes(s: &str, field: &str) -> Result<(), CardEditError> {
     validate_no_control_bytes(s, field).map_err(CardEditError::BadInput)
 }
@@ -350,7 +362,7 @@ fn card_kind_on_disk(root: &Path, thread: &str, card: &str) -> Option<CardKind> 
     Some(fm.kind)
 }
 
-fn check_thread_not_settled(root: &Path, thread: &str) -> Result<(), CardEditError> {
+pub(super) fn check_thread_not_settled(root: &Path, thread: &str) -> Result<(), CardEditError> {
     let tc_path = root.join("threads").join(thread).join("thread.toml");
     if !tc_path.is_file() {
         return Ok(());
@@ -366,7 +378,7 @@ fn check_thread_not_settled(root: &Path, thread: &str) -> Result<(), CardEditErr
     Ok(())
 }
 
-fn check_statement_lock(
+pub(super) fn check_statement_lock(
     root: &Path,
     thread: &str,
     claim: &str,
