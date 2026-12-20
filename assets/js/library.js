@@ -1481,6 +1481,7 @@
 
     var host = L.byId("lib-workspace");
     if (!host) return;
+    if (typeof L.destroyMdEditor === "function") L.destroyMdEditor();
     if (st.tab === "sources") {
       host.innerHTML = L.renderSourcesView();
       L.renderMath(host);
@@ -1490,12 +1491,14 @@
       if (o.preserveScroll) { var rsc = L.byId("lib-reader-scroll"); if (rsc) rsc.scrollTop = prevScroll; }
       L.renderPaneMathLazy(host, !!o.preserveScroll);
       L.mountReaderDocument();
+      if (typeof L.mountMdEditor === "function") L.mountMdEditor(host);
       bindReaderInputs();
     } else {
       host.innerHTML = L.renderVerifyTab();
       if (o.preserveScroll) { var vsc = L.byId("lib-verify-scroll"); if (vsc) vsc.scrollTop = prevScroll; }
       L.renderPaneMathLazy(host, !!o.preserveScroll);
       L.mountVerifyWitness();
+      if (typeof L.mountMdEditor === "function") L.mountMdEditor(host);
     }
     L.syncUrl(o);
   };

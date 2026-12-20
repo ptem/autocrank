@@ -208,13 +208,17 @@
     var actionUrl = "/library/" + encodeURIComponent(src.id) + "/e/" + encodeURIComponent(ex.slug) + "/edit";
     var canStage = isVerify && L.canStageExcerpt(src, ex).ok;
 
+    var mdEd = window.Autocrank.mdEditor;
+    var toolsHtml = mdEd
+      ? mdEd.renderToolbarHtml({ tools: ["macro", "slash", "math", "question"] })
+      : "";
     return '<form method="post" action="' + esc(actionUrl) + '" data-save-form="1" data-js-submit="1" class="lib-inline-ed lib-hash-editor" data-he-mode="' + esc(mode) + '" data-he-exkey="' + esc(k) + '" data-stop="1">'
       + (drifted ? '<div class="lib-notice-bar err"><span><strong>File changed on disk:</strong> Reload to avoid clobbering.</span><button type="button" class="lib-txt-link err" data-reload-draft="' + esc(k) + '">Reload disk</button></div>' : "")
       + '<div class="lib-ed-row-2">'
       + '<div><div class="lib-ed-lbl"><span>Locator</span></div><input class="ctrl-xs" id="lib-he-loc" name="locator" data-draft-field="locator" data-draft-ex="' + esc(k) + '" value="' + esc(draft.locator) + '" /></div>'
       + '<div><div class="lib-ed-lbl"><span>Pages</span></div><input class="ctrl-xs" id="lib-he-pages" name="pages" data-draft-field="pages" data-draft-ex="' + esc(k) + '" value="' + esc(draft.pages) + '" /></div>'
       + "</div>"
-      + '<div class="lib-ed-lbl"><span>Statement</span><span class="' + (ex.effective_status === "verified" ? "t-warn" : "muted") + '">' + (ex.effective_status === "verified" ? "Editing requires re-verification" : "Draft") + "</span></div>"
+      + '<div class="lib-ed-lbl"><span>Statement <span class="' + (ex.effective_status === "verified" ? "t-warn" : "muted") + '">&middot; ' + (ex.effective_status === "verified" ? "Editing requires re-verification" : "Draft") + "</span></span>" + toolsHtml + "</div>"
       + '<textarea class="lib-ed-ta" id="lib-he-stmt" name="verbatim" data-draft-field="stmt" data-draft-ex="' + esc(k) + '">' + esc(draft.stmt) + "</textarea>"
       + '<div class="lib-ed-preview prose" id="lib-he-preview">' + esc(draft.stmt) + "</div>"
       + ((st.snap.conventions && st.snap.conventions.length) ? '<div class="lib-ed-conv-sec" id="lib-he-conv-row">' + L.renderDraftConvsInner(src, k, draft.convs) + "</div>" : "")
@@ -269,8 +273,11 @@
     var noteHtml = "";
     if (!isFullEdit) {
       if (isNoteEdit) {
+        var noteTools = window.Autocrank.mdEditor
+          ? window.Autocrank.mdEditor.renderToolbarHtml({ tools: ["link", "macro", "math", "question"] })
+          : "";
         noteHtml = '<form method="post" action="/library/' + esc(encodeURIComponent(src.id)) + "/e/" + esc(encodeURIComponent(ex.slug)) + '/edit" data-save-form="1" data-js-submit="1" class="lib-note-ed" data-note-form="' + esc(k) + '" data-stop="1">'
-          + '<div class="lib-ed-lbl"><span>Note (safe to edit anytime)</span><span class="t-ok">Does not reset verification</span></div>'
+          + '<div class="lib-ed-lbl"><span>Note <span class="t-ok">&middot; safe to edit anytime</span></span>' + noteTools + "</div>"
           + '<textarea class="lib-ed-ta sm" id="lib-quick-note-ta" name="notes" placeholder="Notes, errata, or [? open questions]…">' + esc(ex.notes_text || "") + "</textarea>"
           + '<div class="lib-ed-foot"><span class="subtle">Cmd/Ctrl+Enter saves · Esc cancels</span>'
           + '<div class="lib-btn-row"><button type="button" class="ctrl-xs ghost" data-act="cancel-edit">Cancel</button>'
@@ -1056,6 +1063,7 @@
   L.openGenericModal = function (title, subHtml, bodyHtml, footHtml, onBind) {
     var dlg = L.byId("lib-modal");
     if (!dlg) return;
+    destroyModalMdEditor();
     dlg.innerHTML = '<div class="lib-add-dialog-head">'
       + '<div class="lib-dlg-title-row"><h2 id="lib-modal-title">' + esc(title) + "</h2>" + (subHtml || "") + "</div>"
       + '<button type="button" class="ctrl-xs ghost" id="lib-modal-close" aria-label="Close">&times;</button></div>'
@@ -1063,11 +1071,65 @@
       + (footHtml ? '<div class="lib-modal-foot" id="lib-modal-foot">' + footHtml + "</div>" : "");
     L.renderMath(dlg);
     var cl = L.byId("lib-modal-close");
-    if (cl) cl.onclick = function () { closeDialogEl(dlg); };
+    if (cl) cl.onclick = L.closeGenericModal;
+    dlg.addEventListener("close", destroyModalMdEditor, { once: true });
     if (typeof onBind === "function") onBind(dlg);
     openDialogEl(dlg);
   };
-  L.closeGenericModal = function () { closeDialogEl(L.byId("lib-modal")); };
+  var inlineMdScope = null;
+  var modalMdScope = null;
+
+  function getLibWikiItems(q) {
+    var st = L.state;
+    if (!st || !st.snap || !Array.isArray(st.snap.sources)) return [];
+    var items = [];
+    for (var i = 0; i < st.snap.sources.length; i++) {
+      var s = st.snap.sources[i];
+      var exs = s.excerpts || [];
+      for (var j = 0; j < exs.length; j++) {
+        var ex = exs[j];
+        var ref = s.id + "#" + ex.slug;
+        var hay = (ref + " " + (ex.title || "") + " " + (ex.locator || "")).toLowerCase();
+        if (!q || hay.indexOf(q) !== -1) {
+          items.push({ lead: ref, sub: ex.title || ex.locator || "", key: ex.suspect ? "SUSP" : "SRC", insert: ref + "]]", dedupClose: "]]" });
+        }
+      }
+    }
+    return items;
+  }
+
+  L.destroyMdEditor = function () {
+    if (inlineMdScope) {
+      try { inlineMdScope.destroy(); } catch (_) {}
+      inlineMdScope = null;
+    }
+  };
+
+  L.mountMdEditor = function (host) {
+    L.destroyMdEditor();
+    var mdEd = window.Autocrank.mdEditor;
+    if (!host || !mdEd) return;
+    var form = host.querySelector("form.lib-hash-editor, form.lib-note-ed");
+    if (!form) return;
+    inlineMdScope = mdEd.mount(form, {
+      selector: "textarea.lib-ed-ta",
+      defaultSelector: "#lib-he-stmt, #lib-quick-note-ta",
+      autoHeight: true,
+      ac: {
+        wikiHeader: "EXCERPTS ([[source#slug]])",
+        getWikiItems: getLibWikiItems
+      }
+    });
+  };
+
+  function destroyModalMdEditor() {
+    if (modalMdScope) {
+      try { modalMdScope.destroy(); } catch (_) {}
+      modalMdScope = null;
+    }
+  }
+
+  L.closeGenericModal = function () { destroyModalMdEditor(); closeDialogEl(L.byId("lib-modal")); };
 
   /* ---------- Paper-Grouped Pre-Commit Review Modal ---------- */
   L.openPreCommitModal = function (driftedKeys) {
@@ -1254,6 +1316,19 @@
 
     L.openGenericModal("New excerpt", '<code class="mono small muted">' + esc(src._ref || src.id) + "</code>", body, foot, function () {
       var cBtn = L.byId("lib-nex-cancel"); if (cBtn) cBtn.onclick = L.closeGenericModal;
+      var form = L.byId("lib-new-ex-form");
+      destroyModalMdEditor();
+      if (form && window.Autocrank.mdEditor) {
+        modalMdScope = window.Autocrank.mdEditor.mount(form, {
+          selector: "#lib-nex-body, #lib-nex-note",
+          defaultSelector: "#lib-nex-body",
+          autoHeight: true,
+          ac: {
+            wikiHeader: "EXCERPTS ([[source#slug]])",
+            getWikiItems: getLibWikiItems
+          }
+        });
+      }
       var texSel = L.byId("lib-nex-tex");
       if (texSel) texSel.onchange = function () {
         var idx = parseInt(texSel.value, 10);
@@ -1264,8 +1339,8 @@
         if (tIn && !tIn.value.trim()) tIn.value = picked.label || (picked.env_name + " #" + picked.index);
         if (lIn && !lIn.value.trim()) lIn.value = picked.label || (picked.env_name + " #" + picked.index);
         if (bIn) bIn.value = picked.body || picked.preview || "";
+        if (modalMdScope) modalMdScope.syncAll();
       };
-      var form = L.byId("lib-new-ex-form");
       if (form) form.onsubmit = function (ev) {
         ev.preventDefault();
         var sub = L.byId("lib-nex-submit"); if (sub) sub.disabled = true;

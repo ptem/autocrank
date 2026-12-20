@@ -16,10 +16,9 @@
   var pickerField = null;
   var previewTimer = null;
   var previewSeq = 0;
-  var rawHighlightCtrl = null;
+  var editorScope = null;
   var saving = false;
   var editorSetDirty = false;
-  var cmAc = null;
 
   function syncGlobalDirty(st) {
     var isDirty = !!(editMode && draft && st && analyzeChanges(st).dirty);
@@ -166,6 +165,7 @@
       ta.style.height = "auto";
       ta.style.height = (ta.scrollHeight + 4) + "px";
     });
+    if (editorScope) editorScope.refreshMetrics();
   }
 
   function analyzeChanges(st) {
@@ -308,13 +308,18 @@
     var isRaw = editMode === "raw";
     var isDead = st.kind === "dead_end";
     var isLocked = st.locked && !statementUnlockedInDraft;
+    var mdEd = window.Autocrank.mdEditor;
+    var toolsHtml = mdEd
+      ? mdEd.renderToolbarHtml({ tools: ["link", "macro", "slash", "math", "question"] })
+      : "";
     var topbar = '<div class="cm-ed-topbar">'
       + '<div class="cm-seg">'
       + '<button type="button" data-cm-act="sw-sections" class="' + (!isRaw ? "is-active" : "") + '">Sections</button>'
       + '<button type="button" data-cm-act="sw-raw" class="' + (isRaw ? "is-active" : "") + '">Raw .md</button>'
       + "</div>"
-      + '<span class="xs muted">Esc cancels edit &middot; Cmd/Ctrl+Enter saves</span>'
+      + toolsHtml
       + "</div>";
+    var errBarHtml = '<div id="cm-err-bar" class="md-ed-err-bar" role="status" hidden></div>';
 
     if (isRaw) {
       var lockNote = isLocked
@@ -324,7 +329,7 @@
         + '<div class="cm-ed-scroll" data-cm-edit-form="1"><div class="cm-ed-row is-raw-grow">'
         + '<div class="cm-ed-lbl"><span>cards/' + esc(st.card) + ".md</span>" + lockNote + "</div>"
         + '<textarea class="cm-ed-ta" data-cm-draft="raw">' + esc(draft.raw) + "</textarea>"
-        + "</div></div>";
+        + "</div></div>" + errBarHtml;
     }
 
     var stmtHint = st.staleDependents > 0
@@ -380,7 +385,7 @@
       + '<div class="cm-chip-ed-grid" data-cm-chip-grid="1">' + chipRows + "</div></div>"
       + '<div class="cm-ed-row"><div class="cm-ed-lbl"><span>Notes</span><span class="xs t-ok">Safe to edit anytime &middot; revision hash unchanged</span></div>'
       + '<textarea class="cm-ed-ta cm-autogrow" data-cm-draft="notes">' + esc(draft.notes) + "</textarea></div>"
-      + "</div>";
+      + "</div>" + errBarHtml;
   }
 
   function renderConflictBarHtml() {
@@ -502,6 +507,7 @@
         if (res.ok && res.text) {
           pv.innerHTML = res.text;
           if (cm().renderMathIn) cm().renderMathIn(pv);
+          refreshCmMathErrorBar(dlg, pv);
         }
       })
       .catch(function () {});
@@ -603,18 +609,71 @@
     scheduleLivePreview(dlg);
   }
 
-  function destroyRawHighlight() {
-    if (rawHighlightCtrl && typeof rawHighlightCtrl.destroy === "function") {
-      try { rawHighlightCtrl.destroy(); } catch (_) {}
+  function refreshCmMathErrorBar(dlg, pv) {
+    var bar = dlg && dlg.querySelector("#cm-err-bar");
+    var mdEd = window.Autocrank.mdEditor;
+    if (!bar || !pv || !mdEd) return;
+    var info = mdEd.inspectMathErrors(pv);
+    if (!info.count) {
+      bar.hidden = true;
+      bar.innerHTML = "";
+      return;
     }
-    rawHighlightCtrl = null;
+    bar.innerHTML = '<span class="truncate">' + esc((info.count > 1 ? "(" + info.count + ") " : "") + info.firstText) + "</span>"
+      + '<button type="button" class="lab-mini-btn" data-cm-jump-math="1">Jump</button>';
+    var btn = bar.querySelector("[data-cm-jump-math]");
+    if (btn) {
+      btn.addEventListener("click", function () {
+        var tas = dlg.querySelectorAll("textarea.cm-ed-ta");
+        for (var i = 0; i < tas.length; i++) {
+          if (mdEd.jumpToText(tas[i], info.needle, null)) return;
+        }
+        var activeTa = editorScope && editorScope.getActiveTextarea ? editorScope.getActiveTextarea() : tas[0];
+        if (activeTa) activeTa.focus();
+      });
+    }
+    bar.hidden = false;
   }
 
-  function attachRawHighlight(dlg) {
-    destroyRawHighlight();
-    if (!dlg || typeof window.Autocrank.attachMdHighlight !== "function") return;
-    var rawTa = dlg.querySelector('textarea[data-cm-draft="raw"]');
-    if (rawTa) rawHighlightCtrl = window.Autocrank.attachMdHighlight(rawTa) || null;
+  function destroyEditorScope() {
+    if (editorScope && typeof editorScope.destroy === "function") {
+      try { editorScope.destroy(); } catch (_) {}
+    }
+    editorScope = null;
+  }
+
+  function mountEditorScope(dlg) {
+    destroyEditorScope();
+    var mdEd = window.Autocrank.mdEditor;
+    if (!dlg || !mdEd) return;
+    var host = editMode === "note"
+      ? dlg.querySelector(".cm-quick-note-ed")
+      : dlg.querySelector("[data-cm-doc-col]");
+    if (!host) return;
+    editorScope = mdEd.mount(host, {
+      selector: "textarea.cm-ed-ta",
+      defaultSelector: 'textarea[data-cm-draft="raw"], textarea[data-cm-draft="statement"], textarea[data-cm-draft="proof"], #cm-note-ta',
+      autoHeightFor: function (ta) { return ta.getAttribute("data-cm-draft") !== "raw"; },
+      ac: {
+        wikiHeader: "CARDS & EXCERPTS ([[)",
+        getWikiItems: function (q) {
+          var st = cm().getState && cm().getState();
+          var cat = (st && st.catalog) || {};
+          var items = [];
+          (cat.deps || []).forEach(function (slug) {
+            if (!q || slug.toLowerCase().indexOf(q) !== -1) {
+              items.push({ lead: slug, sub: "Card", key: "CARD", insert: slug + "]]", dedupClose: "]]" });
+            }
+          });
+          (cat.sources || []).forEach(function (ref) {
+            if (!q || ref.toLowerCase().indexOf(q) !== -1) {
+              items.push({ lead: ref, sub: "Source excerpt", key: "SRC", insert: ref + "]]", dedupClose: "]]" });
+            }
+          });
+          return items;
+        }
+      }
+    });
   }
 
   function startEdit(dlg, mode) {
@@ -648,13 +707,16 @@
     if (mode === "note") {
       var notesSlot = dlg.querySelector('[data-cm-notes-view="1"]');
       if (notesSlot) {
+        var mdEd = window.Autocrank.mdEditor;
+        var noteTools = mdEd ? mdEd.renderToolbarHtml({ tools: ["link", "macro", "math", "question"] }) : "";
         notesSlot.innerHTML =
           '<div class="cm-quick-note-ed">'
-          + '<div class="xs t-ok">Safe to edit anytime &middot; revision hash unchanged</div>'
+          + '<div class="cm-ed-lbl"><span class="xs t-ok">Safe to edit anytime &middot; revision hash unchanged</span>' + noteTools + "</div>"
           + '<textarea class="cm-ed-ta cm-autogrow" id="cm-note-ta">' + esc(draft.notes) + "</textarea>"
           + '<div class="cm-quick-note-foot"><span class="xs muted">Cmd/Ctrl+Enter saves &middot; Esc cancels</span>'
           + '<div class="cm-foot-acts"><button type="button" class="btn xs ghost" data-cm-act="cancel-edit">Cancel</button>'
           + '<button type="button" class="btn xs primary" data-cm-act="save-edit" disabled>Save note</button></div></div></div>';
+        mountEditorScope(dlg);
         autoGrowAll();
         var ta = dlg.querySelector("#cm-note-ta");
         if (ta) ta.focus();
@@ -664,10 +726,10 @@
 
     var docCol2 = dlg.querySelector("[data-cm-doc-col]");
     if (docCol2) {
-      destroyRawHighlight();
+      destroyEditorScope();
       docCol2.classList.add("is-editing");
       docCol2.innerHTML = renderFullEditorLeftHtml(st);
-      attachRawHighlight(dlg);
+      mountEditorScope(dlg);
     }
     setAuditControlsDisabled(dlg, true);
     updateFootSlots(dlg);
@@ -682,7 +744,7 @@
     if (info.dirty && !window.confirm("Discard unsaved edits on this card?")) return false;
     clearTimeout(previewTimer);
     previewSeq += 1;
-    destroyRawHighlight();
+    destroyEditorScope();
     closePicker(true);
     editMode = null;
     draft = null;
@@ -752,7 +814,7 @@
         var msg = res.body.hash_changed ? "Saved changes (revision hash updated)" : "Saved (revision hash unchanged)";
         clearTimeout(previewTimer);
         previewSeq += 1;
-        destroyRawHighlight();
+        destroyEditorScope();
         editMode = null;
         draft = null;
         savedReadHtml = null;
@@ -798,6 +860,7 @@
       if (el.classList.contains("cm-autogrow") || el.classList.contains("cm-ed-title-ta")) {
         el.style.height = "auto";
         el.style.height = (el.scrollHeight + 4) + "px";
+        if (editorScope) editorScope.refreshMetrics();
       }
       if (el.id === "cm-note-ta" && draft) {
         draft.notes = el.value;
@@ -830,55 +893,6 @@
       if (ev.target.closest("#cm-chip-picker") || ev.target.closest("[data-cm-open-picker]")) return;
       closePicker(false);
     });
-
-    if (!cmAc && typeof window.Autocrank.attachAc === "function") {
-      cmAc = window.Autocrank.attachAc(dlg, {
-        selector: "textarea.cm-ed-ta",
-        match: function (_ta, ctx) {
-          if (ctx.inCode || ctx.inFrontmatter) return null;
-          var st = cm().getState && cm().getState();
-          var cat = (st && st.catalog) || {};
-          var before = ctx.before;
-          var pos = ctx.pos;
-
-          var wikiM = /\[\[([^\]\n]*)$/.exec(before);
-          if (wikiM && !ctx.inMath) {
-            var q = wikiM[1].toLowerCase();
-            var items = [];
-            (cat.deps || []).forEach(function (slug) {
-              if (!q || slug.toLowerCase().indexOf(q) !== -1) {
-                items.push({ lead: slug, sub: "Card", key: "CARD", insert: slug + "]]", dedupClose: "]]" });
-              }
-            });
-            (cat.sources || []).forEach(function (ref) {
-              if (!q || ref.toLowerCase().indexOf(q) !== -1) {
-                items.push({ lead: ref, sub: "Source excerpt", key: "SRC", insert: ref + "]]", dedupClose: "]]" });
-              }
-            });
-            if (!items.length) return null;
-            return { kind: "wiki", header: "CARDS & EXCERPTS ([[)", start: pos - wikiM[1].length, end: pos, items: items.slice(0, 12) };
-          }
-
-          if (ctx.inMath && typeof window.Autocrank.buildMacroAcItems === "function") {
-            var macM = /(?:^|[^\\])\\([A-Za-z][A-Za-z0-9]*)$/.exec(before);
-            if (macM) {
-              var mItems = window.Autocrank.buildMacroAcItems(macM[1]);
-              if (mItems.length) {
-                return {
-                  kind: "macro",
-                  header: "MACROS (\\)",
-                  start: pos - macM[1].length - 1,
-                  end: pos,
-                  items: mItems,
-                  enterAccepts: false
-                };
-              }
-            }
-          }
-          return null;
-        }
-      });
-    }
 
     dlg.addEventListener("keydown", function (ev) {
       if (ev.target && ev.target.id === "cm-chip-picker-inp") {
@@ -954,9 +968,9 @@
         saveConfirmPending = null;
         var docCol = dlg.querySelector("[data-cm-doc-col]");
         if (docCol) {
-          destroyRawHighlight();
+          destroyEditorScope();
           docCol.innerHTML = renderFullEditorLeftHtml(st);
-          attachRawHighlight(dlg);
+          mountEditorScope(dlg);
         }
         updateFootSlots(dlg);
         scheduleLivePreview(dlg);
@@ -972,8 +986,9 @@
         saveConfirmPending = null;
         var docCol2 = dlg.querySelector("[data-cm-doc-col]");
         if (docCol2) {
-          destroyRawHighlight();
+          destroyEditorScope();
           docCol2.innerHTML = renderFullEditorLeftHtml(st);
+          mountEditorScope(dlg);
         }
         updateFootSlots(dlg);
         autoGrowAll();
@@ -1008,7 +1023,7 @@
       var reopenMode = editMode === "note" ? "note" : "sections";
       clearTimeout(previewTimer);
       previewSeq += 1;
-      destroyRawHighlight();
+      destroyEditorScope();
       editMode = null;
       draft = null;
       savedReadHtml = null;
@@ -1036,9 +1051,9 @@
       statementUnlockedInDraft = !isLockedNow;
       var docCol = dlg.querySelector("[data-cm-doc-col]");
       if (docCol) {
-        destroyRawHighlight();
+        destroyEditorScope();
         docCol.innerHTML = renderFullEditorLeftHtml(st);
-        attachRawHighlight(dlg);
+        mountEditorScope(dlg);
       }
       autoGrowAll();
     },
@@ -1068,8 +1083,7 @@
     reset: function () {
       clearTimeout(previewTimer);
       previewSeq += 1;
-      destroyRawHighlight();
-      if (cmAc) cmAc.close();
+      destroyEditorScope();
       closePicker(true);
       editMode = null;
       draft = null;

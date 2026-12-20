@@ -345,9 +345,13 @@
     "textAlign", "textIndent"
   ];
 
-  function attachMdHighlight(ta) {
+  function attachMdHighlight(ta, opts) {
     if (!ta || ta.tagName !== "TEXTAREA") return null;
+    var autoHeight = !!(opts && opts.autoHeight);
     if (ta.__acHlCtrl) {
+      if (ta.parentNode && ta.parentNode.classList && ta.parentNode.classList.contains("ac-hl-wrap")) {
+        ta.parentNode.classList.toggle("is-auto", autoHeight);
+      }
       ta.__acHlCtrl.sync();
       return ta.__acHlCtrl;
     }
@@ -358,10 +362,12 @@
     var createdWrap = false;
     if (!wrap.classList || !wrap.classList.contains("ac-hl-wrap")) {
       wrap = document.createElement("div");
-      wrap.className = "ac-hl-wrap";
+      wrap.className = autoHeight ? "ac-hl-wrap is-auto" : "ac-hl-wrap";
       parent.insertBefore(wrap, ta);
       wrap.appendChild(ta);
       createdWrap = true;
+    } else if (autoHeight) {
+      wrap.classList.add("is-auto");
     }
 
     var back = document.createElement("div");
@@ -383,6 +389,7 @@
       back.style.left = cs.borderLeftWidth || "0px";
       back.style.right = cs.borderRightWidth || "0px";
       back.style.bottom = cs.borderBottomWidth || "0px";
+      if (cs.borderRadius) wrap.style.borderRadius = cs.borderRadius;
       if (ta.clientWidth > 0) {
         inner.style.width = ta.clientWidth + "px";
       }

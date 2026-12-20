@@ -11899,35 +11899,6 @@ dialog.lab-modal::backdrop {
   outline: none;
   border-color: var(--primary);
 }
-.lab-rail-section-lbl {
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
-  padding: 8px 8px 3px;
-}
-.lab-rail-group {
-  margin-top: 6px;
-  border-top: 1px solid var(--border);
-  padding-top: 4px;
-}
-.lab-rail-group > summary {
-  cursor: pointer;
-  list-style: none;
-  padding: 4px 8px;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
-  user-select: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.lab-rail-group > summary::-webkit-details-marker { display: none; }
-.lab-rail-group > summary:hover { color: var(--fg); }
 .lab-rail-item.is-scratch {
   border-left: 2px solid var(--primary);
 }
@@ -12129,13 +12100,6 @@ dialog.lab-modal::backdrop {
   margin-bottom: 18px;
   border-bottom: 1px solid var(--border);
 }
-.lab-doc-title-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
 .lab-doc-h1 {
   margin: 0;
   font-size: 24px;
@@ -12144,41 +12108,6 @@ dialog.lab-modal::backdrop {
   letter-spacing: -0.015em;
   color: var(--fg);
   min-width: 0;
-}
-.lab-doc-status-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: var(--ctrl-h-xs);
-  padding: 0 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  cursor: pointer;
-  flex: 0 0 auto;
-}
-.lab-doc-status-btn:hover {
-  border-color: var(--border-strong);
-  color: var(--fg);
-  background: var(--card-hover);
-}
-.lab-doc-status-btn[data-trail-status="active"] {
-  color: var(--live);
-  border-color: var(--border-strong);
-}
-.lab-doc-status-btn[data-trail-status="succeeded"] {
-  color: var(--success);
-  background: var(--success-bg);
-}
-.lab-doc-status-btn[data-trail-status="pruned"] {
-  color: var(--muted);
 }
 .lab-goal-row {
   display: flex;
@@ -12600,6 +12529,38 @@ a.wikilink-suspect {
   width: 100%;
   background: var(--bg);
 }
+.ac-hl-wrap.is-auto {
+  flex: 0 0 auto;
+  border-radius: var(--radius);
+}
+.md-ed-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+}
+.md-ed-tools .lab-mini-btn {
+  height: var(--ctrl-h-xs);
+  padding: 0 7px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.md-ed-err-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--error-bg);
+  color: var(--error);
+  font-size: 11.5px;
+  flex: 0 0 auto;
+}
+.md-ed-err-bar[hidden] { display: none; }
 .ac-hl-back {
   position: absolute;
   inset: 0;

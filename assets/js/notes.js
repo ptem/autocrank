@@ -834,144 +834,95 @@
     return state.acPromise;
   }
 
-  function matchLabAc(_ta, ctx) {
-    if (ctx.inCode || ctx.inFrontmatter) return null;
-    var before = ctx.before;
-    var pos = ctx.pos;
-
-    var wikiM = /\[\[([^\]\n]*)$/.exec(before);
-    if (wikiM && !ctx.inMath) {
-      if (!state.acIndex) {
-        ensureAcIndex().then(function () { if (labAc && _ta === document.activeElement) labAc.refresh(_ta); });
-        return null;
+  function getLabWikiItems(q) {
+    if (!state.acIndex) return null;
+    var items = [];
+    (state.acIndex.cards || []).forEach(function (c) {
+      var hay = (c.slug + " " + (c.title || "")).toLowerCase();
+      if (!q || hay.indexOf(q) !== -1) {
+        items.push({ lead: c.slug, sub: c.title || "", key: (c.kind || "card").toUpperCase(), insert: c.slug + "]]", dedupClose: "]]" });
       }
-      var q = wikiM[1].toLowerCase();
-      var items = [];
-      (state.acIndex.cards || []).forEach(function (c) {
-        var hay = (c.slug + " " + (c.title || "")).toLowerCase();
-        if (!q || hay.indexOf(q) !== -1) {
-          items.push({ lead: c.slug, sub: c.title || "", key: (c.kind || "card").toUpperCase(), insert: c.slug + "]]", dedupClose: "]]" });
-        }
-      });
-      (state.acIndex.excerpts || []).forEach(function (e) {
-        var key = e.slug || e.ref || "";
-        var hay = (key + " " + (e.title || "") + " " + (e.locator || "")).toLowerCase();
-        if (!q || hay.indexOf(q) !== -1) {
-          var isSusp = e.status === "SUSPECT" || !!e.suspect;
-          items.push({ lead: key, sub: e.title || e.locator || "", key: isSusp ? "SUSP" : "SRC", insert: key + "]]", dedupClose: "]]" });
-        }
-      });
-      (state.acIndex.dead_ends || []).forEach(function (d) {
-        var hay = (d.slug + " " + (d.title || "")).toLowerCase();
-        if (!q || hay.indexOf(q) !== -1) {
-          items.push({ lead: d.slug, sub: d.title || "", key: "DEAD", insert: d.slug + "]]", dedupClose: "]]" });
-        }
-      });
-      (state.acIndex.cross_cards || []).forEach(function (cc) {
-        var key = cc.slug || cc.ref || "";
-        var hay = (key + " " + (cc.title || "")).toLowerCase();
-        if (!q || hay.indexOf(q) !== -1) {
-          items.push({ lead: key, sub: cc.title || "", key: "X-CARD", insert: key + "]]", dedupClose: "]]" });
-        }
-      });
-      if (!items.length) return null;
-      return { kind: "wiki", header: "LINKS ([[card]] / [[source#slug]])", start: pos - wikiM[1].length, end: pos, items: items.slice(0, 12) };
-    }
-
-    var macM = /(?:^|[^\\])\\([A-Za-z][A-Za-z0-9]*)$/.exec(before);
-    if (macM && typeof window.Autocrank.buildMacroAcItems === "function") {
-      var mItems = window.Autocrank.buildMacroAcItems(macM[1]);
-      if (mItems.length) {
-        return {
-          kind: "macro",
-          header: "MACROS (\\)",
-          start: pos - macM[1].length - 1,
-          end: pos,
-          items: mItems,
-          enterAccepts: false
-        };
+    });
+    (state.acIndex.excerpts || []).forEach(function (e) {
+      var key = e.slug || e.ref || "";
+      var hay = (key + " " + (e.title || "") + " " + (e.locator || "")).toLowerCase();
+      if (!q || hay.indexOf(q) !== -1) {
+        var isSusp = e.status === "SUSPECT" || !!e.suspect;
+        items.push({ lead: key, sub: e.title || e.locator || "", key: isSusp ? "SUSP" : "SRC", insert: key + "]]", dedupClose: "]]" });
       }
-    }
-
-    var slashM = /(?:^|\s)\/([a-z0-9_-]*)$/i.exec(ctx.lineBefore);
-    if (slashM && !ctx.inMath) {
-      var sq = slashM[1].toLowerCase();
-      var startPos = pos - slashM[1].length - 1;
-      var slashItems = [
-        { lead: "/math", sub: "Display equation $$...$$", key: "BLOCK", insert: "$$\n\n$$", cursorBack: 3 },
-        { lead: "/align", sub: "Aligned equation block", key: "BLOCK", insert: "$$\n\\begin{align*}\n  \n\\end{align*}\n$$", cursorBack: 17 },
-        { lead: "/question", sub: "Open question - [?]", key: "STEER", insert: "- [?] ", cursorBack: 0 },
-        { lead: "/conjecture", sub: "Conjecture heading", key: "SEC", insert: "### Conjecture\n\n", cursorBack: 0 },
-      ];
-      if (state.acIndex && Array.isArray(state.acIndex.figures)) {
-        state.acIndex.figures.forEach(function (f) {
-          var rel = typeof f === "string" ? f : (f && f.rel ? f.rel : "");
-          if (!rel) return;
-          var stem = rel.replace(/\.[^.]+$/, "");
-          slashItems.push({ lead: "/fig " + rel, sub: "Embed figures/" + rel, key: "FIG", insert: "![" + stem + "](figures/" + rel + ")", cursorBack: 0 });
-        });
+    });
+    (state.acIndex.dead_ends || []).forEach(function (d) {
+      var hay = (d.slug + " " + (d.title || "")).toLowerCase();
+      if (!q || hay.indexOf(q) !== -1) {
+        items.push({ lead: d.slug, sub: d.title || "", key: "DEAD", insert: d.slug + "]]", dedupClose: "]]" });
       }
-      if (state.acIndex && Array.isArray(state.acIndex.scripts)) {
-        state.acIndex.scripts.forEach(function (s) {
-          var rel = typeof s === "string" ? s : (s && s.rel ? s.rel : "");
-          if (!rel) return;
-          slashItems.push({ lead: "/script " + rel, sub: "Link scripts/" + rel, key: "SCR", insert: "[" + rel + "](scripts/" + rel + ")", cursorBack: 0 });
-        });
+    });
+    (state.acIndex.cross_cards || []).forEach(function (cc) {
+      var key = cc.slug || cc.ref || "";
+      var hay = (key + " " + (cc.title || "")).toLowerCase();
+      if (!q || hay.indexOf(q) !== -1) {
+        items.push({ lead: key, sub: cc.title || "", key: "X-CARD", insert: key + "]]", dedupClose: "]]" });
       }
-      var filtered = slashItems.filter(function (it) {
-        return !sq || (it.lead + " " + it.sub).toLowerCase().indexOf(sq) !== -1;
-      });
-      if (!filtered.length) return null;
-      return { kind: "slash", header: "INSERT BLOCK (/)", start: startPos, end: pos, items: filtered.slice(0, 10) };
-    }
-    return null;
+    });
+    return items;
   }
 
+  function getLabExtraSlashItems() {
+    var extra = [];
+    if (state.acIndex && Array.isArray(state.acIndex.figures)) {
+      state.acIndex.figures.forEach(function (f) {
+        var rel = typeof f === "string" ? f : (f && f.rel ? f.rel : "");
+        if (!rel) return;
+        var stem = rel.replace(/\.[^.]+$/, "");
+        extra.push({ lead: "/fig " + rel, sub: "Embed figures/" + rel, key: "FIG", insert: "![" + stem + "](figures/" + rel + ")", cursorBack: 0 });
+      });
+    }
+    if (state.acIndex && Array.isArray(state.acIndex.scripts)) {
+      state.acIndex.scripts.forEach(function (s) {
+        var rel = typeof s === "string" ? s : (s && s.rel ? s.rel : "");
+        if (!rel) return;
+        extra.push({ lead: "/script " + rel, sub: "Link scripts/" + rel, key: "SCR", insert: "[" + rel + "](scripts/" + rel + ")", cursorBack: 0 });
+      });
+    }
+    return extra;
+  }
+
+  var labMdAcOpts = {
+    getWikiItems: getLabWikiItems,
+    getExtraSlashItems: getLabExtraSlashItems,
+    ensureIndex: ensureAcIndex
+  };
+
+  var labEditorScope = null;
   var labAc = null;
   if (editor && !isReadOnly) {
-    if (typeof window.Autocrank.attachMdHighlight === "function") {
-      window.Autocrank.attachMdHighlight(editor);
-    }
     editor.addEventListener("focus", function () { ensureAcIndex(); }, { once: true });
-    if (typeof window.Autocrank.attachAc === "function") {
-      labAc = window.Autocrank.attachAc(editor, { match: matchLabAc });
+    if (window.Autocrank.mdEditor) {
+      labEditorScope = window.Autocrank.mdEditor.mount(editor, {
+        autoHeight: false,
+        ac: labMdAcOpts
+      });
+      labAc = labEditorScope ? labEditorScope.ac : null;
     }
     editor.addEventListener("select", captureEditorSelection);
     editor.addEventListener("mouseup", captureEditorSelection);
     editor.addEventListener("keyup", captureEditorSelection);
     document.querySelectorAll("[data-lab-insert]").forEach(function (btn) {
+      btn.addEventListener("mousedown", function (ev) { ev.preventDefault(); });
       btn.addEventListener("click", function () {
         var kind = btn.getAttribute("data-lab-insert");
-        var ins = window.Autocrank.insertTextareaText;
-        var s = editor.selectionStart != null ? editor.selectionStart : editor.value.length;
-        var e = editor.selectionEnd != null ? editor.selectionEnd : s;
-        if (kind === "link") {
-          ensureAcIndex().then(function () {
-            if (ins) ins(editor, s, e, "[[");
-            if (labAc) labAc.refresh(editor);
+        if (window.Autocrank.mdEditor) {
+          window.Autocrank.mdEditor.runInsert(editor, kind, {
+            ac: labAc,
+            ensureIndex: ensureAcIndex,
+            onAfterInsert: function (_ta, k) {
+              if (k === "math" || k === "question") {
+                window.Autocrank.dirty = true;
+                triggerPreviewRefresh();
+              }
+            }
           });
-          return;
         }
-        if (kind === "macro") {
-          if (ins) ins(editor, s, e, "\\");
-          if (labAc) labAc.refresh(editor);
-          return;
-        }
-        if (kind === "slash") {
-          var needNl = s > 0 && editor.value[s - 1] !== "\n" && editor.value[s - 1] !== " ";
-          ensureAcIndex().then(function () {
-            if (ins) ins(editor, s, e, (needNl ? "\n" : "") + "/");
-            if (labAc) labAc.refresh(editor);
-          });
-          return;
-        }
-        if (kind === "math") {
-          if (ins) ins(editor, s, e, "\n$$\n\n$$\n", 4);
-        } else {
-          if (ins) ins(editor, s, e, "\n- [?] ");
-        }
-        window.Autocrank.dirty = true;
-        triggerPreviewRefresh();
       });
     });
   }
@@ -1330,9 +1281,10 @@
     var bar = document.getElementById("lab-err-bar");
     var pv = document.getElementById("note-preview-body");
     if (!bar || !pv) return;
-    var katexErrs = pv.querySelectorAll(".katex-error");
+    var mdEd = window.Autocrank.mdEditor;
+    var kInfo = mdEd ? mdEd.inspectMathErrors(pv) : { count: 0, firstText: "", needle: "" };
     var lints = state.lintWarnings || [];
-    var total = katexErrs.length + lints.length;
+    var total = kInfo.count + lints.length;
     if (total === 0) {
       bar.hidden = true;
       bar.innerHTML = "";
@@ -1342,10 +1294,9 @@
     var firstText = "";
     var jumpNeedle = "";
     var jumpLine = null;
-    if (katexErrs.length > 0) {
-      var ke = katexErrs[0];
-      jumpNeedle = (ke.textContent || "").trim();
-      firstText = "Math parse error: " + (ke.getAttribute("title") || jumpNeedle || "KaTeX syntax issue").slice(0, 140);
+    if (kInfo.count > 0) {
+      jumpNeedle = kInfo.needle;
+      firstText = kInfo.firstText;
     } else if (lints.length > 0) {
       var lw = lints[0];
       firstText = String(lw);
@@ -1365,21 +1316,7 @@
           click: function () {
             var ws = document.getElementById("split-ws");
             if (ws && ws.getAttribute("data-view-mode") === "preview") setViewMode("split", true);
-            editor.focus();
-            var idx = -1;
-            if (jumpLine && jumpLine > 0) {
-              var ls = editor.value.split("\n");
-              var pos = 0;
-              for (var i = 0; i < Math.min(jumpLine - 1, ls.length); i++) pos += ls[i].length + 1;
-              idx = pos;
-            } else if (jumpNeedle) {
-              idx = editor.value.indexOf(jumpNeedle);
-            }
-            if (idx >= 0) {
-              editor.setSelectionRange(idx, idx + Math.max(0, jumpNeedle.length));
-              var lineNo = editor.value.slice(0, idx).split("\n").length;
-              editor.scrollTop = Math.max(0, (lineNo - 4) * 20);
-            }
+            if (mdEd) mdEd.jumpToText(editor, jumpNeedle, jumpLine);
           }
         }
       }));
@@ -1400,8 +1337,7 @@
     if (confirmDirty && sec.ta && sec.ta.value !== sec.origText) {
       if (!window.confirm("Discard unsaved edits in this section?")) return false;
     }
-    if (sec.ac && sec.ac.destroy) sec.ac.destroy();
-    if (sec.hl && sec.hl.destroy) sec.hl.destroy();
+    if (sec.scope && sec.scope.destroy) sec.scope.destroy();
     if (sec.wrapEl && sec.wrapEl.parentNode) sec.wrapEl.parentNode.removeChild(sec.wrapEl);
     (sec.hiddenEls || []).forEach(function (el) { el.hidden = false; });
     state.inlineSec = null;
@@ -1501,11 +1437,8 @@
     }
 
     ensureAcIndex();
-    var secAc = typeof window.Autocrank.attachAc === "function"
-      ? window.Autocrank.attachAc(ta, { match: matchLabAc })
-      : null;
-    var secHl = typeof window.Autocrank.attachMdHighlight === "function"
-      ? window.Autocrank.attachMdHighlight(ta)
+    var secScope = window.Autocrank.mdEditor
+      ? window.Autocrank.mdEditor.mount(ta, { autoHeight: true, ac: labMdAcOpts })
       : null;
 
     state.inlineSec = {
@@ -1514,8 +1447,7 @@
       origText: origText,
       wrapEl: wrap,
       ta: ta,
-      ac: secAc,
-      hl: secHl,
+      scope: secScope,
       saveBtn: saveBtn,
       errEl: errEl,
       hiddenEls: hiddenEls,
@@ -1524,11 +1456,11 @@
 
     ta.addEventListener("input", function () {
       autoResizeTextarea(ta);
-      if (secHl) secHl.syncMetrics();
+      if (secScope) secScope.refreshMetrics();
     });
     ta.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape") {
-        if (secAc && secAc.isOpen && secAc.isOpen()) return;
+        if (secScope && secScope.ac && secScope.ac.isOpen && secScope.ac.isOpen()) return;
         ev.preventDefault();
         closeInlineSectionEditor(true);
       }
@@ -1988,6 +1920,16 @@
     }
   }
 
+  var singleEditorScope = null;
+  if (singleDlg) {
+    singleDlg.addEventListener("close", function () {
+      if (singleEditorScope) {
+        singleEditorScope.destroy();
+        singleEditorScope = null;
+      }
+    });
+  }
+
   function openSingleModal(prefillTitle, prefillStmt, lineEnd) {
     if (!singleDlg || isReadOnly) return;
     slugEditedManually = false;
@@ -2006,6 +1948,15 @@
     if (singleSrcHint && singleKind) singleSrcHint.hidden = singleKind.value !== "claim";
     updateSingleRoutingHint();
     singleDlg.showModal();
+    if (singleEditorScope) singleEditorScope.destroy();
+    if (window.Autocrank.mdEditor) {
+      ensureAcIndex();
+      singleEditorScope = window.Autocrank.mdEditor.mount(singleDlg, {
+        selector: "#lab-single-stmt, #lab-single-notes",
+        autoHeight: true,
+        ac: labMdAcOpts
+      });
+    }
     if (singleTitle) singleTitle.focus();
   }
 

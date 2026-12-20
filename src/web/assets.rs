@@ -40,6 +40,7 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
         "md-highlight.js",
         include_str!("../../assets/js/md-highlight.js"),
     ),
+    ("md-editor.js", include_str!("../../assets/js/md-editor.js")),
     (
         "card-modal.js",
         include_str!("../../assets/js/card-modal.js"),
@@ -238,6 +239,7 @@ pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, S
         &[
             "textarea-ac.js",
             "md-highlight.js",
+            "md-editor.js",
             "card-modal.js",
             "card-modal-editor.js",
             "swarm-strip.js",
@@ -248,6 +250,7 @@ pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, S
         &[
             "textarea-ac.js",
             "md-highlight.js",
+            "md-editor.js",
             "card-modal.js",
             "card-modal-editor.js",
             "swarm-strip.js",
