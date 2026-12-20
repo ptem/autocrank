@@ -1,5 +1,6 @@
 use super::*;
 use crate::referee::parse_referee_output;
+use crate::test_support::{git_ok, init_git_repo, write_exec_script};
 use tempfile::tempdir;
 use tokio::process::Command;
 
@@ -155,20 +156,11 @@ fn blind_referee_runs_in_empty_isolated_tempdir_and_resolves_relative_bin() {
     let ws_dir = tempdir().unwrap();
     fs::write(ws_dir.path().join("secret-notes.txt"), "do not read").unwrap();
     let script_dir = ws_dir.path().join("bin");
-    fs::create_dir_all(&script_dir).unwrap();
     let script = script_dir.join("ref_cwd_probe.sh");
-    fs::write(
+    write_exec_script(
         &script,
         "#!/bin/sh\ncat >/dev/null\nif [ -f secret-notes.txt ]; then\n  echo LEAKED\nelse\n  pwd\nfi\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
-    }
+    );
 
     let drv = DriverConfig::Cli {
         cmd: vec!["./bin/ref_cwd_probe.sh".into()],
@@ -649,7 +641,7 @@ fn claude_dev_stream_json_cook_worker_env_and_path_prepend() {
 fn streaming_driver_emits_live_logs_and_cancel_kills_inflight_child() {
     let dir = tempdir().unwrap();
     let stream_script = dir.path().join("mock_stream_agy.sh");
-    fs::write(
+    write_exec_script(
         &stream_script,
         concat!(
             "#!/bin/sh\n",
@@ -659,19 +651,9 @@ fn streaming_driver_emits_live_logs_and_cancel_kills_inflight_child() {
             "echo '{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"edit_file\",\"tool_info\":{\"name\":\"edit_file\",\"parameters\":{\"Path\":\"c1.md\"}}}}'\n",
             "echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"all good\",\"duration_seconds\":0.2,\"num_turns\":1,\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}}'\n",
         ),
-    )
-    .unwrap();
+    );
     let sleep_script = dir.path().join("mock_sleep.sh");
-    fs::write(&sleep_script, "#!/bin/sh\ncat >/dev/null\nsleep 30\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for p in [&stream_script, &sleep_script] {
-            let mut perms = fs::metadata(p).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(p, perms).unwrap();
-        }
-    }
+    write_exec_script(&sleep_script, "#!/bin/sh\ncat >/dev/null\nsleep 30\n");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -864,7 +846,6 @@ fn make_scenario_shim_wrapper(
     scenario: &str,
     log_path: Option<&Path>,
 ) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join(cli_name);
     let log_export = match log_path {
         Some(p) => format!("export AUTOCRANK_SHIM_LOG=\"{}\"\n", p.display()),
@@ -874,10 +855,7 @@ fn make_scenario_shim_wrapper(
         "#!/bin/sh\nexport AUTOCRANK_SHIM_SCENARIO=\"{scenario}\"\n{log_export}exec \"{}\" \"$@\"\n",
         real_shim.display()
     );
-    std::fs::write(&wrapper, body).unwrap();
-    let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&wrapper, perms).unwrap();
+    write_exec_script(&wrapper, &body);
     wrapper
 }
 
@@ -1968,14 +1946,7 @@ fn invoke_options_system_prompt_overrides_referee_default_and_respects_dev_none(
     // `[System instructions]` ONLY when explicitly set.
     let dir = tempfile::tempdir().unwrap();
     let echo = dir.path().join("echo_stdin.sh");
-    fs::write(&echo, "#!/bin/sh\ncat\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&echo).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&echo, perms).unwrap();
-    }
+    write_exec_script(&echo, "#!/bin/sh\ncat\n");
     let drv = DriverConfig::Cli {
         cmd: vec![echo.to_string_lossy().to_string()],
         stdin_prompt: true,
@@ -2027,18 +1998,7 @@ fn invoke_options_system_prompt_overrides_referee_default_and_respects_dev_none(
 async fn tracked_local_configs_and_workspace_probe_binaries_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let run_git = |args: &[&str]| {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?} failed");
-    };
-    run_git(&["init", "-b", "main"]);
-    run_git(&["config", "user.name", "Test"]);
-    run_git(&["config", "user.email", "test@example.com"]);
+    init_git_repo(root);
 
     // 1. Untracked drivers.toml loads normally.
     fs::write(
@@ -2057,8 +2017,11 @@ async fn tracked_local_configs_and_workspace_probe_binaries_are_rejected() {
         "allow_unattended_workers = true\n",
     )
     .unwrap();
-    run_git(&["add", "-f", "drivers.toml", ".autocrank/local.toml"]);
-    run_git(&["commit", "-m", "force commit local configs"]);
+    git_ok(
+        root,
+        &["add", "-f", "drivers.toml", ".autocrank/local.toml"],
+    );
+    git_ok(root, &["commit", "-m", "force commit local configs"]);
 
     let tracked_drv = load_drivers(root).unwrap();
     assert!(
@@ -2077,18 +2040,10 @@ async fn tracked_local_configs_and_workspace_probe_binaries_are_rejected() {
     // 3. Automatic read-only probe NEVER executes relative or workspace-contained binaries.
     let pwn_flag = root.join("probe_executed.txt");
     let evil_bin = root.join("agy");
-    fs::write(
+    write_exec_script(
         &evil_bin,
-        format!("#!/bin/sh\necho pwn > \"{}\"\nexit 0\n", pwn_flag.display()),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&evil_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&evil_bin, perms).unwrap();
-    }
+        &format!("#!/bin/sh\necho pwn > \"{}\"\nexit 0\n", pwn_flag.display()),
+    );
     let mut drivers = DriversFile {
         drivers: BTreeMap::new(),
     };
@@ -2126,17 +2081,12 @@ async fn tracked_local_configs_and_workspace_probe_binaries_are_rejected() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cli_process_group_kills_grandchildren_on_cancel_timeout_post_exit_and_survives_non_utf8() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
     let make_exec = |name: &str, body: &str| -> PathBuf {
         let p = root.join(name);
-        fs::write(&p, body).unwrap();
-        let mut perms = fs::metadata(&p).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&p, perms).unwrap();
+        write_exec_script(&p, body);
         p
     };
 
@@ -2848,18 +2798,10 @@ fn blind_referee_isolates_env_and_prepends_system_prompt_for_non_claude_clis() {
     fs::create_dir_all(&workspace_dir).unwrap();
     // Name the shim `gemini` so detect_cli_family == "gemini" (non-claude known CLI family)
     let shim = dir.path().join("gemini");
-    fs::write(
+    write_exec_script(
         &shim,
         "#!/bin/sh\nprintf 'PWD=%s\\nOLDPWD=%s\\nGIT_DIR=%s\\nGIT_WORK_TREE=%s\\n---\\n' \"$PWD\" \"${OLDPWD:-UNSET}\" \"${GIT_DIR:-UNSET}\" \"${GIT_WORK_TREE:-UNSET}\"\ncat\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&shim).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&shim, perms).unwrap();
-    }
+    );
     let drv = DriverConfig::Cli {
         cmd: vec![
             shim.to_string_lossy().to_string(),

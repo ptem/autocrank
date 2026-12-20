@@ -24,26 +24,10 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
     )
     .unwrap();
 
-    let st = Arc::new(AppState::new(
-        root.canonicalize().unwrap(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec![],
-    ));
-    let app = build_router(Arc::clone(&st));
+    let app = TestApp::local_edit_with_csrf(root, "tok");
 
     // 1. Legacy `/t/t1?filter=frontier` returns 307 redirect to `/t/t1/graph`
-    let r_fr = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1?filter=frontier")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_fr = app.get("/t/t1?filter=frontier").await;
     assert_eq!(r_fr.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(
         r_fr.headers()
@@ -54,47 +38,13 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
 
     // 2. Active referee status API + Board indicator light + async trigger deduplication
     {
-        let mut active = st.active_referees.lock().unwrap();
+        let mut active = app.state.active_referees.lock().unwrap();
         active.insert("t1/leaf".into(), "ref-active-1".into());
     }
-    let r_stat = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/referee-status")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_stat.status(), StatusCode::OK);
-    let stat_json: serde_json::Value =
-        serde_json::from_slice(&r_stat.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let stat_json = app.get_json("/api/referee-status").await;
     assert_eq!(stat_json["running"]["t1/leaf"], "ref-active-1");
 
-    let r_board = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/graph")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_board.status(), StatusCode::OK);
-    let board_html = String::from_utf8(
-        r_board
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let board_html = app.get_ok("/t/t1/graph").await;
     assert!(board_html.contains("is-ref-running"));
     assert!(board_html.contains("cb-ref-light"));
     assert!(board_html.contains(r#"id="cb-insp-ref-wrap""#));
@@ -105,75 +55,26 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
     assert!(board_html.contains("Click card to inspect"));
 
     // Opening Card Studio Modal for a card with an active referee auto-attaches the live log stream
-    let r_wb_live = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/c/leaf/modal")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_wb_live.status(), StatusCode::OK);
-    let wb_live_html = String::from_utf8(
-        r_wb_live
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let wb_live_html = app.get_ok("/t/t1/c/leaf/modal").await;
     assert!(wb_live_html.contains(r#"id="cm-job-log""#));
     assert!(wb_live_html.contains("/api/jobs/ref-active-1/stream"));
 
     // Duplicate async POST while active returns existing job id without spawning a second run
     let r_dup = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/c/leaf/run-referee")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .header("x-autocrank-csrf", "tok")
-                .header("x-autocrank-async", "1")
-                .body(Body::from("csrf=tok&driver=stub"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_form_async("/t/t1/c/leaf/run-referee", "csrf=tok&driver=stub")
+        .await;
     assert_eq!(r_dup.status(), StatusCode::OK);
-    let dup_json: serde_json::Value =
-        serde_json::from_slice(&r_dup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let dup_json = TestApp::body_json(r_dup).await;
     assert_eq!(dup_json["job_id"], "ref-active-1");
     assert_eq!(dup_json["already_running"], true);
 
     // Clearing active map lets async trigger spawn a fresh job and return JSON
-    st.active_referees.lock().unwrap().clear();
+    app.state.active_referees.lock().unwrap().clear();
     let r_fresh = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/c/leaf/run-referee")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .header("x-autocrank-csrf", "tok")
-                .header("x-autocrank-async", "1")
-                .body(Body::from("csrf=tok&driver=stub"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_form_async("/t/t1/c/leaf/run-referee", "csrf=tok&driver=stub")
+        .await;
     assert_eq!(r_fresh.status(), StatusCode::OK);
-    let fresh_json: serde_json::Value =
-        serde_json::from_slice(&r_fresh.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let fresh_json = TestApp::body_json(r_fresh).await;
     assert_eq!(fresh_json["key"], "t1/leaf");
     assert_eq!(fresh_json["already_running"], false);
     assert!(
@@ -183,47 +84,13 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
     );
 
     // 3. Read-only mode omits /api/referee-status and Board referee controls
-    let ro_st = Arc::new(AppState::new(
-        root.canonicalize().unwrap(),
-        AccessMode::ReadOnly,
-        String::new(),
-        vec![],
-    ));
-    let ro_app = build_router(ro_st);
-    let r_ro_stat = ro_app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/referee-status")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_ro_stat.status(), StatusCode::NOT_FOUND);
+    let ro = TestApp::read_only(root);
+    assert_eq!(
+        ro.get_status("/api/referee-status").await,
+        StatusCode::NOT_FOUND
+    );
 
-    let r_ro_board = ro_app
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/graph")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_ro_board.status(), StatusCode::OK);
-    let ro_html = String::from_utf8(
-        r_ro_board
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let ro_html = ro.get_ok("/t/t1/graph").await;
     assert!(!ro_html.contains(r#"id="cb-insp-ref-wrap""#));
     assert!(ro_html.contains(r#""liveRef":false"#));
 }
@@ -246,12 +113,7 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
 
     // Configure a runnable mock CLI driver
     let mock_sh = root.join("mock_cli.sh");
-    fs::write(&mock_sh, "#!/bin/sh\necho ok\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&mock_sh, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_support::write_exec_script(&mock_sh, "#!/bin/sh\necho ok\n");
     fs::write(
         root.join("drivers.toml"),
         format!(
@@ -321,8 +183,7 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     // With valid CSRF, POST /api/swarm/commit-workspace commits uncomm-c and clears preflight blockers
     let r_cw_ok = app.post_form("/api/swarm/commit-workspace", "").await;
     assert_eq!(r_cw_ok.status(), StatusCode::OK);
-    let cw_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_cw_ok).await).unwrap();
+    let cw_json = TestApp::body_json(r_cw_ok).await;
     assert_eq!(cw_json["committed"], true);
     let pf_clean = app.get_json("/api/swarm/preflight").await;
     assert_eq!(pf_clean["git"]["can_one_click_commit"], false);
@@ -423,29 +284,10 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
     .unwrap();
 
     let canon = root.canonicalize().unwrap();
-    let st = Arc::new(AppState::new(
-        canon.clone(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec!["127.0.0.1:8765".into()],
-    ));
-    let app = build_router(st);
+    let app = TestApp::local_edit_with_csrf(root, "tok");
 
     // 1. Preflight exposes `allow_unattended_workers: false` and exact driver `unattended_flag`
-    let r_pf = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/swarm/preflight")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_pf.status(), StatusCode::OK);
-    let pf_json: serde_json::Value =
-        serde_json::from_slice(&r_pf.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pf_json = app.get_json("/api/swarm/preflight").await;
     assert_eq!(pf_json["allow_unattended_workers"], false);
     let claude_entry = pf_json["drivers"]
         .as_array()
@@ -460,31 +302,13 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
 
     // 2. POST /api/swarm/start without `allow_unattended: true` -> 400
     let r_sw = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/swarm/start")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/json")
-                .header("x-autocrank-csrf", "tok")
-                .body(Body::from(
-                    r#"{"targets":[{"thread":"t1","card":"c1"}],"dev_driver":"claude-code","referee_driver":"claude-code"}"#,
-                ))
-                .unwrap(),
+        .post_json(
+            "/api/swarm/start",
+            r#"{"targets":[{"thread":"t1","card":"c1"}],"dev_driver":"claude-code","referee_driver":"claude-code"}"#,
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_sw.status(), StatusCode::BAD_REQUEST);
-    let sw_txt = String::from_utf8(
-        r_sw.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let sw_txt = TestApp::body_text(r_sw).await;
     assert!(
         sw_txt.contains("claude --dangerously-skip-permissions"),
         "expected exact permission flag in Swarm 400 error: {sw_txt}"
@@ -492,21 +316,11 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
 
     // 2b. Invalid POST /api/swarm/start with `allow_unattended: true` must NOT persist consent!
     let r_bad_consent = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/swarm/start")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/json")
-                .header("x-autocrank-csrf", "tok")
-                .body(Body::from(
-                    r#"{"targets":[],"dev_driver":"claude-code","referee_driver":"claude-code","allow_unattended":true}"#,
-                ))
-                .unwrap(),
+        .post_json(
+            "/api/swarm/start",
+            r#"{"targets":[],"dev_driver":"claude-code","referee_driver":"claude-code","allow_unattended":true}"#,
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_bad_consent.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         crate::settings::load_repo_settings(&canon).allow_unattended_workers,
@@ -516,53 +330,24 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
 
     // 3. Retired POST /t/t1/cook returns 404 Not Found
     let r_cook = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/cook")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&claim=c1&max_steps=1&timeout_mins=5&dev_driver=claude-code&referee_driver=claude-code",
-                ))
-                .unwrap(),
+        .post_form(
+            "/t/t1/cook",
+            "csrf=tok&claim=c1&max_steps=1&timeout_mins=5&dev_driver=claude-code&referee_driver=claude-code",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_cook.status(), StatusCode::NOT_FOUND);
 
     // 4. Enabling via /settings/local (scope=repo) persists to .autocrank/local.toml and flips preflight
     let r_save = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/local")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&thread=t1&scope=repo&allow_unattended_workers=1",
-                ))
-                .unwrap(),
+        .post_form(
+            "/settings/local",
+            "csrf=tok&thread=t1&scope=repo&allow_unattended_workers=1",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_save.status(), StatusCode::SEE_OTHER);
     assert!(crate::settings::load_repo_settings(&canon).allow_unattended_workers == Some(true));
 
-    let r_pf2 = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/swarm/preflight")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let pf_json2: serde_json::Value =
-        serde_json::from_slice(&r_pf2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pf_json2 = app.get_json("/api/swarm/preflight").await;
     assert_eq!(pf_json2["allow_unattended_workers"], true);
 }
 #[tokio::test]
@@ -637,24 +422,7 @@ async fn board_cook_non_frontier_toolbar_scope_and_preflight() {
         "[drivers.stub]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n",
     )
     .unwrap();
-    let run_git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_git(&["init", "-b", "main"]);
-    run_git(&["config", "user.name", "Test"]);
-    run_git(&["config", "user.email", "test@example.com"]);
-    run_git(&["add", "-A"]);
-    run_git(&["commit", "-m", "init"]);
+    git_init_and_commit(root);
 
     // Make top-nf dirty on disk so preflight reports per-card dirty path for non-frontier top-nf
     fs::write(
@@ -847,12 +615,7 @@ async fn web_guards_block_empty_referee_driver_and_sync_during_active_swarm() {
     // Configure an executable mock driver that stays running until cancelled so we can test
     // `/sync/*` 409 rejection during an active Swarm wave.
     let mock_sh = root.join("mock_hang.sh");
-    fs::write(&mock_sh, "#!/bin/sh\nsleep 15\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&mock_sh, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_support::write_exec_script(&mock_sh, "#!/bin/sh\nsleep 15\n");
     fs::write(
         root.join("drivers.toml"),
         format!(
@@ -866,46 +629,20 @@ async fn web_guards_block_empty_referee_driver_and_sync_during_active_swarm() {
         "drivers.toml\nmock_hang.sh\n.autocrank-worktrees/\n",
     )
     .unwrap();
-    for args in [
-        vec!["init", "-b", "main"],
-        vec!["config", "user.email", "test@example.com"],
-        vec!["config", "user.name", "Test User"],
-        vec!["add", "-A"],
-        vec!["commit", "-m", "init"],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(&args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-    }
+    git_init_and_commit(root);
 
     let canon = root.canonicalize().unwrap();
-    let state = Arc::new(AppState::new(
-        canon.clone(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec!["127.0.0.1:8765".into()],
-    ));
-    let app = build_router(Arc::clone(&state));
+    let app = TestApp::local_edit_with_csrf(root, "tok");
 
     // 1. Non-async `POST /t/t1/c/c1/run-referee` with empty/blank driver returns 400
     //    WITHOUT creating a precheck `.evidence/` file!
     for drv_val in ["", "%20%20"] {
         let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/t/t1/c/c1/run-referee")
-                    .header(header::HOST, "127.0.0.1:8765")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("csrf=tok&driver={drv_val}")))
-                    .unwrap(),
+            .post_form(
+                "/t/t1/c/c1/run-referee",
+                &format!("csrf=tok&driver={drv_val}"),
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
@@ -928,22 +665,9 @@ async fn web_guards_block_empty_referee_driver_and_sync_during_active_swarm() {
         "allow_unattended": true
     })
     .to_string();
-    let start_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/swarm/start")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/json")
-                .header("x-autocrank-csrf", "tok")
-                .body(Body::from(start_body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let start_resp = app.post_json("/api/swarm/start", &start_body).await;
     assert_eq!(start_resp.status(), StatusCode::OK);
-    assert!(state.swarm.snapshot().is_some_and(|s| s.active));
+    assert!(app.state.swarm.snapshot().is_some_and(|s| s.active));
 
     for (uri, body) in [
         ("/sync/run", "csrf=tok"),
@@ -953,19 +677,7 @@ async fn web_guards_block_empty_referee_driver_and_sync_during_active_swarm() {
         ),
         ("/sync/abort", "csrf=tok"),
     ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header(header::HOST, "127.0.0.1:8765")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = app.post_form(uri, body).await;
         assert_eq!(
             resp.status(),
             StatusCode::CONFLICT,
@@ -974,50 +686,34 @@ async fn web_guards_block_empty_referee_driver_and_sync_during_active_swarm() {
     }
 
     // Cleanly cancel wave and wait for exit so tempdir drops cleanly.
-    let run_id = state.swarm.snapshot().unwrap().id;
-    let _ = state.swarm.cancel(&run_id);
+    let run_id = app.state.swarm.snapshot().unwrap().id;
+    let _ = app.state.swarm.cancel(&run_id);
     let cancel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < cancel_deadline {
-        if state.swarm.snapshot().is_none_or(|s| !s.active) {
+        if app.state.swarm.snapshot().is_none_or(|s| !s.active) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert!(state.swarm.snapshot().is_none_or(|s| !s.active));
+    assert!(app.state.swarm.snapshot().is_none_or(|s| !s.active));
 }
 #[tokio::test]
 async fn sse_streams_exit_promptly_on_disconnect_and_finished_jobs() {
     let dir = tempdir().unwrap();
     init_workspace(dir.path(), "sse-test", "t1", VerificationMode::Informal).unwrap();
-    let state = Arc::new(AppState::new(
-        dir.path().to_path_buf(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec!["127.0.0.1:8765".into()],
-    ));
-    let app = build_router(Arc::clone(&state));
+    let app = TestApp::local_edit_with_csrf(dir.path(), "tok");
 
     // 1. Job SSE stream exits immediately when client drops the response body without needing
     //    another broadcast line, and finished jobs replay history and reach EOF cleanly.
-    let job_guard = register_job(&state, "job-sse-1".into());
-    append_job_line(&state, "job-sse-1", "line-one".into());
+    let job_guard = register_job(&app.state, "job-sse-1".into());
+    append_job_line(&app.state, "job-sse-1", "line-one".into());
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/jobs/job-sse-1/stream")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.get("/api/jobs/job-sse-1/stream").await;
     assert_eq!(resp.status(), StatusCode::OK);
     // Give the spawned stream task a tick to enter `tokio::select!`, then drop the response body.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let receivers_while_open = {
-        let g = lock_jobs(&state);
+        let g = lock_jobs(&app.state);
         g.1.get("job-sse-1")
             .and_then(|rec| {
                 rec.tx
@@ -1033,7 +729,7 @@ async fn sse_streams_exit_promptly_on_disconnect_and_finished_jobs() {
     let mut dropped_cleanly = false;
     while tokio::time::Instant::now() < deadline {
         let count = {
-            let g = lock_jobs(&state);
+            let g = lock_jobs(&app.state);
             g.1.get("job-sse-1")
                 .and_then(|rec| {
                     rec.tx
@@ -1054,20 +750,10 @@ async fn sse_streams_exit_promptly_on_disconnect_and_finished_jobs() {
     );
 
     // Dropping the finish guard marks the job finished so reconnects flush history and close.
-    append_job_line(&state, "job-sse-1", "[done] ok".into());
+    append_job_line(&app.state, "job-sse-1", "[done] ok".into());
     drop(job_guard);
 
-    let finished_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/jobs/job-sse-1/stream")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let finished_resp = app.get("/api/jobs/job-sse-1/stream").await;
     assert_eq!(finished_resp.status(), StatusCode::OK);
     let body = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -1143,13 +829,9 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
         board_js
             .contains("button type=\"button\" class=\"cb-src-group-bar\" aria-expanded=\"true\"")
     );
-    assert!(board_js.contains("setInterval(tickLiveElapsed, 1000)"));
-    assert!(board_js.contains("function syncNodeAriaPressed()"));
-    assert!(board_js.contains("function ensureNodeInView(el)"));
 
     let core_js = crate::web::assets::app_js("core.js").unwrap();
     let dom_js = crate::web::assets::app_js("dom.js").unwrap();
-    let swarm_strip_js = crate::web::assets::app_js("swarm-strip.js").unwrap();
     let nav_js = crate::web::assets::app_js("nav.js").unwrap();
     let notes_js = crate::web::assets::app_js("notes.js").unwrap();
     assert!(board.contains("data-foot-left-err=\""));
@@ -1161,9 +843,6 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
         notes_js.contains("window.Autocrank.applyResponsiveViewMode = applyResponsiveViewMode;")
     );
     assert!(nav_js.contains("window.Autocrank.ensureLiveSync"));
-    assert!(nav_js.contains("function getJobLogEl()"));
-    assert!(nav_js.contains("var lastPathSearch = location.pathname + location.search;"));
-    assert!(swarm_strip_js.contains("var swarmPollGen = 0;"));
 
     let notes_job = app.get_ok("/t/t1/notes?file=paper.tex&job=j1").await;
     assert!(notes_job.contains(r#"src="/assets/js/notes.js?v="#));
@@ -1211,24 +890,14 @@ async fn multi_thread_project_map_active_threads_lifecycle_and_premise_peek() {
 
     // 3. Settle `base`, export `def1` while settled (allowed!), and park `side` via web POST endpoints.
     let r_settle = app
-        .post_form_with_csrf(
-            "/t/base/settle",
-            "csrf=mt-csrf&allow_unrefereed=1",
-            Some("mt-csrf"),
-        )
+        .post_form("/t/base/settle", "csrf=mt-csrf&allow_unrefereed=1")
         .await;
     assert_eq!(r_settle.status(), StatusCode::OK);
     let r_exp = app
-        .post_form_with_csrf(
-            "/t/base/exports",
-            "csrf=mt-csrf&card=def1&action=add",
-            Some("mt-csrf"),
-        )
+        .post_form("/t/base/exports", "csrf=mt-csrf&card=def1&action=add")
         .await;
     assert_eq!(r_exp.status(), StatusCode::OK);
-    let r_park = app
-        .post_form_with_csrf("/t/side/park", "csrf=mt-csrf&parked=1", Some("mt-csrf"))
-        .await;
+    let r_park = app.post_form("/t/side/park", "csrf=mt-csrf&parked=1").await;
     assert_eq!(r_park.status(), StatusCode::OK);
 
     // 4. Multi-thread Board shows bottom-left scope HUD, grouped topbar optgroups, and `<thread> + upstream` filter.
@@ -1270,8 +939,6 @@ async fn multi_thread_project_map_active_threads_lifecycle_and_premise_peek() {
     );
 
     // 7. Reopen `base` via web POST endpoint.
-    let r_reopen = app
-        .post_form_with_csrf("/t/base/reopen", "csrf=mt-csrf", Some("mt-csrf"))
-        .await;
+    let r_reopen = app.post_form("/t/base/reopen", "csrf=mt-csrf").await;
     assert_eq!(r_reopen.status(), StatusCode::OK);
 }

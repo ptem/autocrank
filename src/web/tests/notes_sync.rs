@@ -7,91 +7,45 @@ async fn browser_conventions_editor_and_claim_lifecycle_handlers() {
     init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
     create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
-    let st = Arc::new(AppState::new(
-        root.canonicalize().unwrap(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec![],
-    ));
-    let app = build_router(st);
+    let app = TestApp::local_edit_with_csrf(root, "tok");
 
     // Save convention via browser POST
     let r_conv = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/conventions/save")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&key=split_field&symbol=%24L%24&definition=Splitting+field&source_notation=D+in+kott5&katex_macro=%5CcL%3D%5Cmathcal%7BL%7D",
-                ))
-                .unwrap(),
+        .post_form(
+            "/t/t1/conventions/save",
+            "csrf=tok&key=split_field&symbol=%24L%24&definition=Splitting+field&source_notation=D+in+kott5&katex_macro=%5CcL%3D%5Cmathcal%7BL%7D",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_conv.status(), StatusCode::SEE_OTHER);
 
     // Save shared workspace convention via browser POST
     let r_shared = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/conventions/save")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&scope=shared&key=g_grp&symbol=%24G%24&definition=Reductive+group",
-                ))
-                .unwrap(),
+        .post_form(
+            "/t/t1/conventions/save",
+            "csrf=tok&scope=shared&key=g_grp&symbol=%24G%24&definition=Reductive+group",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_shared.status(), StatusCode::SEE_OTHER);
 
     // Create a definition card via browser POST
     let r_def = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/cards/new")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=tok&kind=definition&title=Ambient+Setup"))
-                .unwrap(),
+        .post_form(
+            "/t/t1/cards/new",
+            "csrf=tok&kind=definition&title=Ambient+Setup",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_def.status(), StatusCode::SEE_OTHER);
 
     // Lock statement via browser POST
     let r_lock = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/c/c1/lock-statement")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=tok&op=lock"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_form("/t/t1/c/c1/lock-statement", "csrf=tok&op=lock")
+        .await;
     assert_eq!(r_lock.status(), StatusCode::SEE_OTHER);
 
     // Update claim lifecycle via browser POST
     let r_lc = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/c/c1/lifecycle")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=tok&lifecycle=parked"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_form("/t/t1/c/c1/lifecycle", "csrf=tok&lifecycle=parked")
+        .await;
     assert_eq!(r_lc.status(), StatusCode::SEE_OTHER);
 
     let ws = Workspace::load(root).unwrap();
@@ -122,38 +76,11 @@ async fn browser_conventions_editor_and_claim_lifecycle_handlers() {
 async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workbench() {
     let dir = tempdir().unwrap();
     init_workspace(dir.path(), "conflict-ui", "t1", VerificationMode::Hybrid).unwrap();
-    let st = Arc::new(AppState::new(
-        dir.path().canonicalize().unwrap(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec!["127.0.0.1:8765".into()],
-    ));
-    let app = build_router(st);
+    let app = TestApp::local_edit_with_csrf(dir.path(), "tok");
 
     // Healthy workspace /sync keeps the full topbar (thread selector + Routes/Conventions/Cook)
     // with live-reload polling disabled (`if (false && ...)`).
-    let r_healthy = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/sync?t=t1")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_healthy.status(), StatusCode::OK);
-    let healthy_html = String::from_utf8(
-        r_healthy
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let healthy_html = app.get_ok("/sync?t=t1").await;
     assert!(healthy_html.contains("Board"));
     assert!(healthy_html.contains("Conventions"));
     assert!(healthy_html.contains("Library"));
@@ -172,17 +99,7 @@ async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workb
     .unwrap();
 
     // Workbench route redirects cleanly to /sync instead of returning plain-text 500!
-    let r_wb = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_wb = app.get("/t/t1").await;
     assert_eq!(r_wb.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         r_wb.headers()
@@ -192,27 +109,7 @@ async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workb
     );
 
     // /sync itself renders HTTP 200 with no /api/version poller!
-    let r_sync = app
-        .oneshot(
-            Request::builder()
-                .uri("/sync")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_sync.status(), StatusCode::OK);
-    let html = String::from_utf8(
-        r_sync
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html = app.get_ok("/sync").await;
     assert!(html.contains("Sync —"));
     assert!(!html.contains("/api/version"));
 }
@@ -290,36 +187,10 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
     )
     .unwrap();
 
-    let st = Arc::new(AppState::new(
-        dir.path().canonicalize().unwrap(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec![],
-    ));
-    let app = build_router(st);
+    let app = TestApp::local_edit_with_csrf(dir.path(), "tok");
 
     // 1. Ledger page renders the split shell, hides empty legacy sources, and includes shadowed override
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/ledger")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html = app.get_ok("/t/t1/ledger").await;
     assert!(html.contains(r#"id="conv-shell""#));
     assert!(html.contains(r#"id="conv-ledger-data""#));
     assert!(html.contains("Thread-overridden lazy Laplacian"));
@@ -331,18 +202,11 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
 
     // 2. Deleting a referenced shared convention is rejected (400)
     let r_ref_del = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/conventions/delete")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=tok&scope=shared&key=laplacian"))
-                .unwrap(),
+        .post_form(
+            "/t/t1/conventions/delete",
+            "csrf=tok&scope=shared&key=laplacian",
         )
-        .await
-        .unwrap();
+        .await;
     // Note: t1 overrides laplacian, so shared laplacian has 0 non-overridden card refs right now;
     // first revert the thread override, THEN test rejecting deletion of referenced shared laplacian!
     assert_eq!(r_ref_del.status(), StatusCode::SEE_OTHER);
@@ -360,50 +224,26 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
 
     // 3. Reverting thread override while referenced succeeds (shared definition still resolves it)
     let r_rev = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/conventions/delete")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=tok&scope=thread&key=laplacian"))
-                .unwrap(),
+        .post_form(
+            "/t/t1/conventions/delete",
+            "csrf=tok&scope=thread&key=laplacian",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_rev.status(), StatusCode::SEE_OTHER);
 
     // 4. Now deleting the referenced shared convention MUST fail with 400
     let r_block = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/conventions/delete")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=tok&scope=shared&key=laplacian"))
-                .unwrap(),
+        .post_form(
+            "/t/t1/conventions/delete",
+            "csrf=tok&scope=shared&key=laplacian",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_block.status(), StatusCode::BAD_REQUEST);
 
     // 5. Promoting `local_only` moves it to workspace-root conventions.toml
     let r_prom = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/conventions/promote")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=tok&key=local_only"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_form("/t/t1/conventions/promote", "csrf=tok&key=local_only")
+        .await;
     assert_eq!(r_prom.status(), StatusCode::SEE_OTHER);
     let ws = Workspace::load(dir.path()).unwrap();
     assert!(ws.conventions.symbols.contains_key("local_only"));
@@ -416,18 +256,11 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
 
     // 6. Deleting unused promoted shared convention succeeds
     let r_del = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/conventions/delete")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=tok&scope=shared&key=local_only"))
-                .unwrap(),
+        .post_form(
+            "/t/t1/conventions/delete",
+            "csrf=tok&scope=shared&key=local_only",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_del.status(), StatusCode::SEE_OTHER);
     let ws2 = Workspace::load(dir.path()).unwrap();
     assert!(!ws2.conventions.symbols.contains_key("local_only"));
@@ -438,27 +271,7 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
         "[sources.legacy-paper]\ncitation = \"Legacy Paper (1999)\"\nprovenance = \"local_pdf\"\nref_note = \"Thm 1\"\n",
     )
     .unwrap();
-    let resp_leg = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/ledger")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let html_leg = String::from_utf8(
-        resp_leg
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html_leg = app.get_ok("/t/t1/ledger").await;
     assert!(html_leg.contains("conv-legacy-wrap"));
     assert!(html_leg.contains("Legacy Paper (1999)"));
 }
@@ -629,19 +442,7 @@ async fn merge_head_returns_303_on_post_409_on_api_and_jobs_have_unique_ids_caps
 }
 #[tokio::test]
 async fn local_edit_sync_and_swarm_route_contracts() {
-    let run_git = |cwd: &std::path::Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
+    use crate::test_support::{git_ok, init_git_repo_and_commit};
 
     let tmp = tempdir().unwrap();
     let bare = tmp.path().join("remote.git");
@@ -649,26 +450,23 @@ async fn local_edit_sync_and_swarm_route_contracts() {
     let repo_b = tmp.path().join("repo-b");
     fs::create_dir_all(&bare).unwrap();
     fs::create_dir_all(&repo_a).unwrap();
-    run_git(&bare, &["init", "--bare", "-b", "main"]);
-    run_git(&repo_a, &["init", "-b", "main"]);
-    run_git(&repo_a, &["config", "user.name", "Alice"]);
-    run_git(&repo_a, &["config", "user.email", "alice@example.test"]);
+    git_ok(&bare, &["init", "--bare", "-b", "main"]);
     init_workspace(&repo_a, "sync-test", "t1", VerificationMode::Informal).unwrap();
     create_card(&repo_a, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
-    run_git(&repo_a, &["add", "."]);
-    run_git(&repo_a, &["commit", "-m", "init"]);
-    run_git(
+    init_git_repo_and_commit(&repo_a, "init");
+    git_ok(
         &repo_a,
         &["remote", "add", "origin", bare.to_str().unwrap()],
     );
-    run_git(&repo_a, &["push", "-u", "origin", "main"]);
+    git_ok(&repo_a, &["push", "-u", "origin", "main"]);
 
-    run_git(
+    git_ok(
         tmp.path(),
         &["clone", bare.to_str().unwrap(), repo_b.to_str().unwrap()],
     );
-    run_git(&repo_b, &["config", "user.name", "Bob"]);
-    run_git(&repo_b, &["config", "user.email", "bob@example.test"]);
+    git_ok(&repo_b, &["config", "user.name", "Bob"]);
+    git_ok(&repo_b, &["config", "user.email", "bob@example.test"]);
+    git_ok(&repo_b, &["config", "commit.gpgsign", "false"]);
 
     let app_a = TestApp::local_edit(&repo_a);
     let ro_a = TestApp::read_only(&repo_a);
@@ -683,13 +481,13 @@ async fn local_edit_sync_and_swarm_route_contracts() {
 
     // 2. Divergent edits to notes/scratch.md -> conflict pause -> POST /sync/resolve
     fs::write(repo_b.join("threads/t1/notes/scratch.md"), "Remote line\n").unwrap();
-    run_git(&repo_b, &["add", "threads/t1/notes/scratch.md"]);
-    run_git(&repo_b, &["commit", "-m", "remote edit"]);
-    run_git(&repo_b, &["push"]);
+    git_ok(&repo_b, &["add", "threads/t1/notes/scratch.md"]);
+    git_ok(&repo_b, &["commit", "-m", "remote edit"]);
+    git_ok(&repo_b, &["push"]);
 
     fs::write(repo_a.join("threads/t1/notes/scratch.md"), "Local line\n").unwrap();
-    run_git(&repo_a, &["add", "threads/t1/notes/scratch.md"]);
-    run_git(&repo_a, &["commit", "-m", "local edit"]);
+    git_ok(&repo_a, &["add", "threads/t1/notes/scratch.md"]);
+    git_ok(&repo_a, &["commit", "-m", "local edit"]);
 
     let run_conflict = app_a.post_form("/sync/run", "csrf=test-csrf").await;
     assert_eq!(run_conflict.status(), StatusCode::SEE_OTHER);
@@ -723,20 +521,17 @@ async fn local_edit_sync_and_swarm_route_contracts() {
     // 4. Swarm LocalEdit API contracts: dismiss, cancel, land, fidelity, discard, stream
     let dismiss = app_a.post_json("/api/swarm/dismiss", "{}").await;
     assert_eq!(dismiss.status(), StatusCode::OK);
-    let dismiss_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(dismiss).await).unwrap();
+    let dismiss_json = TestApp::body_json(dismiss).await;
     assert_eq!(dismiss_json["ok"], true);
 
     let cancel = app_a.post_json("/api/swarm/s1/cancel", "{}").await;
     assert_eq!(cancel.status(), StatusCode::BAD_REQUEST);
-    let cancel_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(cancel).await).unwrap();
+    let cancel_json = TestApp::body_json(cancel).await;
     assert!(cancel_json["error"].as_str().is_some());
 
     let land = app_a.post_json("/api/swarm/s1/land/t1/c1", "{}").await;
     assert_eq!(land.status(), StatusCode::CONFLICT);
-    let land_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(land).await).unwrap();
+    let land_json = TestApp::body_json(land).await;
     assert!(land_json["error"].as_str().is_some());
 
     let fid_bad_effort = app_a
@@ -748,8 +543,7 @@ async fn local_edit_sync_and_swarm_route_contracts() {
 
     let discard = app_a.post_json("/api/swarm/s1/discard/t1/c1", "{}").await;
     assert_eq!(discard.status(), StatusCode::BAD_REQUEST);
-    let discard_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(discard).await).unwrap();
+    let discard_json = TestApp::body_json(discard).await;
     assert!(discard_json["error"].as_str().is_some());
 
     assert_eq!(
@@ -768,24 +562,7 @@ async fn local_only_sync_commit_supports_default_and_custom_messages() {
     let root = dir.path();
     init_workspace(root, "local-demo", "t1", VerificationMode::Hybrid).unwrap();
     create_card(root, "t1", "c1", "First Claim", CardKind::Claim).unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    for (k, v) in [("user.name", "Test User"), ("user.email", "t@example.com")] {
-        assert!(
-            std::process::Command::new("git")
-                .args(["config", k, v])
-                .current_dir(root)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+    crate::test_support::init_git_repo(root);
     let app = TestApp::local_edit(root);
 
     // Local-only dirty repo shows enabled Commit local changes form with optional message input.
@@ -800,12 +577,9 @@ async fn local_only_sync_commit_supports_default_and_custom_messages() {
     // Auto-generated commit message path (blank message).
     let r1 = app.post_form("/sync/commit", "csrf=test-csrf&t=t1").await;
     assert_eq!(r1.status(), StatusCode::SEE_OTHER);
-    let log1 = std::process::Command::new("git")
-        .args(["log", "-1", "--pretty=%s"])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    let subj1 = String::from_utf8_lossy(&log1.stdout).trim().to_string();
+    let subj1 = crate::test_support::git_ok(root, &["log", "-1", "--pretty=%s"])
+        .trim()
+        .to_string();
     assert!(
         subj1.starts_with("init:"),
         "expected initial auto-generated commit message, got: {subj1:?}"
@@ -827,12 +601,9 @@ async fn local_only_sync_commit_supports_default_and_custom_messages() {
         )
         .await;
     assert_eq!(r2.status(), StatusCode::SEE_OTHER);
-    let log2 = std::process::Command::new("git")
-        .args(["log", "-1", "--pretty=%s"])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    let subj2 = String::from_utf8_lossy(&log2.stdout).trim().to_string();
+    let subj2 = crate::test_support::git_ok(root, &["log", "-1", "--pretty=%s"])
+        .trim()
+        .to_string();
     assert_eq!(subj2, "Record second claim snapshot");
 }
 
@@ -856,18 +627,7 @@ async fn lab_asset_csp_cdn_revert_and_note_markdown() {
     let app = TestApp::local_edit(root);
 
     // 1. Direct `.html` figure preserves strict sandbox CSP (not clobbered by middleware) and allows literal arXiv caption URLs.
-    let r_html = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/notes/asset/plot.html")
-                .header(header::HOST, &app.host)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_html = app.get("/t/t1/notes/asset/plot.html").await;
     assert_eq!(r_html.status(), StatusCode::OK);
     let csp_html = r_html
         .headers()
@@ -877,37 +637,15 @@ async fn lab_asset_csp_cdn_revert_and_note_markdown() {
         .unwrap()
         .to_string();
     assert!(csp_html.contains("sandbox allow-scripts; default-src 'none'"));
-    let body_html = String::from_utf8(
-        r_html
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let body_html = TestApp::body_text(r_html).await;
     assert!(body_html.contains("v1 https://arxiv.org/abs/2401.00001"));
 
     // 2. Overwrite `plot.html` -> snapshot v2 -> revert restores v1.
     fs::write(figs.join("plot.html"), html_v2).unwrap();
     let _ = app.get_ok("/t/t1/notes/asset/plot.html").await;
     let r_rev = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/notes/asset/revert")
-                .header(header::HOST, &app.host)
-                .header(header::ORIGIN, format!("http://{}", app.host))
-                .header("x-autocrank-csrf", &app.state.csrf_token)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"rel":"plot.html"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_json("/t/t1/notes/asset/revert", r#"{"rel":"plot.html"}"#)
+        .await;
     assert_eq!(r_rev.status(), StatusCode::OK);
     assert_eq!(fs::read_to_string(figs.join("plot.html")).unwrap(), html_v1);
 
@@ -918,18 +656,7 @@ async fn lab_asset_csp_cdn_revert_and_note_markdown() {
     assert!(cdn_body.contains("https://cdn.plot.ly/plotly.min.js"));
 
     // 4. `.svg` figure enforces script-free sandbox CSP (no `allow-scripts`).
-    let r_svg = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/notes/asset/chart.svg")
-                .header(header::HOST, &app.host)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_svg = app.get("/t/t1/notes/asset/chart.svg").await;
     assert_eq!(r_svg.status(), StatusCode::OK);
     let csp_svg = r_svg
         .headers()
@@ -941,18 +668,7 @@ async fn lab_asset_csp_cdn_revert_and_note_markdown() {
     assert!(!csp_svg.contains("allow-scripts"));
 
     // 5. Path traversal outside `notes/figures/` is rejected.
-    let r_trav = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/notes/asset/..%2F..%2Fproject.toml")
-                .header(header::HOST, &app.host)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_trav = app.get("/t/t1/notes/asset/..%2F..%2Fproject.toml").await;
     assert!(matches!(
         r_trav.status(),
         StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
@@ -999,63 +715,34 @@ async fn lab_asset_csp_cdn_revert_and_note_markdown() {
     // 8. `POST /t/{thread}/notes/status` rejects `.tex` notes and `..` thread traversal;
     //    `POST /t/t1/notes/save` with `Accept: application/json` returns `"sha256"`.
     let r_tex_st = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/notes/status")
-                .header(header::HOST, &app.host)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-autocrank-csrf", &app.state.csrf_token)
-                .body(Body::from(r#"{"file":"paper.tex","status":"pruned"}"#))
-                .unwrap(),
+        .post_json(
+            "/t/t1/notes/status",
+            r#"{"file":"paper.tex","status":"pruned"}"#,
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_tex_st.status(), StatusCode::BAD_REQUEST);
 
     let r_trav_st = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/%2e%2e/notes/status")
-                .header(header::HOST, &app.host)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-autocrank-csrf", &app.state.csrf_token)
-                .body(Body::from(r#"{"file":"scratch.md","status":"pruned"}"#))
-                .unwrap(),
+        .post_json(
+            "/t/%2e%2e/notes/status",
+            r#"{"file":"scratch.md","status":"pruned"}"#,
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_trav_st.status(), StatusCode::BAD_REQUEST);
 
     let scratch_sha =
         crate::merkle::sha256_bytes(&fs::read(root.join("threads/t1/notes/scratch.md")).unwrap());
     let r_save_json = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/notes/save")
-                .header(header::HOST, &app.host)
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header("x-autocrank-csrf", &app.state.csrf_token)
-                .body(Body::from(format!(
-                    "csrf={}&file=scratch.md&expected_sha256={scratch_sha}&raw_text=Updated+scratch",
-                    app.state.csrf_token
-                )))
-                .unwrap(),
+        .post_form_json(
+            "/t/t1/notes/save",
+            &format!(
+                "csrf={}&file=scratch.md&expected_sha256={scratch_sha}&raw_text=Updated+scratch",
+                app.state.csrf_token
+            ),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_save_json.status(), StatusCode::OK);
-    let save_body: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_save_json).await).unwrap();
+    let save_body = TestApp::body_json(r_save_json).await;
     assert_eq!(
         save_body["sha256"].as_str(),
         Some(crate::merkle::sha256_bytes(b"Updated scratch").as_str())
@@ -1094,19 +781,8 @@ async fn lab_script_run_sentinel_dedup_semaphore_and_board_cards_drawer() {
     let ro_notes = ro.get_ok("/t/t1/notes").await;
     assert!(!ro_notes.contains("id=\"lab-script-run-btn\""));
     let ro_post = ro
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/t/t1/notes/scripts/run")
-                .header(header::HOST, &ro.host)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"rel":"spoof.sh"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_json("/t/t1/notes/scripts/run", r#"{"rel":"spoof.sh"}"#)
+        .await;
     assert_eq!(ro_post.status(), StatusCode::NOT_FOUND);
 
     // 2. LocalEdit renders run button, Board Cards drawer, archivedCards, and ← Board breadcrumb
@@ -1152,8 +828,7 @@ async fn lab_script_run_sentinel_dedup_semaphore_and_board_cards_drawer() {
         .post_json("/t/t1/notes/scripts/run", r#"{"rel":"spoof.sh"}"#)
         .await;
     assert_eq!(r_spoof.status(), StatusCode::ACCEPTED);
-    let body_spoof: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_spoof).await).unwrap();
+    let body_spoof = TestApp::body_json(r_spoof).await;
     let stream_url = body_spoof["stream_url"].as_str().unwrap().to_string();
     let mut sse_text = String::new();
     for _ in 0..40 {
@@ -1183,7 +858,7 @@ async fn lab_script_run_sentinel_dedup_semaphore_and_board_cards_drawer() {
         .post_json("/t/t1/notes/scripts/run", r#"{"rel":"slow1.sh"}"#)
         .await;
     assert_eq!(r1.status(), StatusCode::ACCEPTED);
-    let j1: serde_json::Value = serde_json::from_str(&TestApp::body_text(r1).await).unwrap();
+    let j1 = TestApp::body_json(r1).await;
 
     let r_dup = app
         .post_json("/t/t1/notes/scripts/run", r#"{"rel":"./slow1.sh"}"#)
@@ -1194,7 +869,7 @@ async fn lab_script_run_sentinel_dedup_semaphore_and_board_cards_drawer() {
         .post_json("/t/t1/notes/scripts/run", r#"{"rel":"slow2.sh"}"#)
         .await;
     assert_eq!(r2.status(), StatusCode::ACCEPTED);
-    let j2: serde_json::Value = serde_json::from_str(&TestApp::body_text(r2).await).unwrap();
+    let j2 = TestApp::body_json(r2).await;
 
     let r3 = app
         .post_json("/t/t1/notes/scripts/run", r#"{"rel":"slow3.sh"}"#)
@@ -1251,7 +926,7 @@ async fn calm_lab_upload_ac_index_trail_meta_and_closure_brief() {
         .await
         .unwrap();
     assert_eq!(up1.status(), StatusCode::OK);
-    let up1_json: serde_json::Value = serde_json::from_str(&TestApp::body_text(up1).await).unwrap();
+    let up1_json = TestApp::body_json(up1).await;
     assert_eq!(up1_json["ok"], true);
     assert_eq!(up1_json["rel"], "diagram.svg");
 
@@ -1271,7 +946,7 @@ async fn calm_lab_upload_ac_index_trail_meta_and_closure_brief() {
         .await
         .unwrap();
     assert_eq!(up2.status(), StatusCode::OK);
-    let up2_json: serde_json::Value = serde_json::from_str(&TestApp::body_text(up2).await).unwrap();
+    let up2_json = TestApp::body_json(up2).await;
     assert_eq!(up2_json["rel"], "diagram-2.svg");
 
     // 2. replace=1 snapshots previous revision before overwrite, so revert restores svg_v1.
@@ -1324,8 +999,7 @@ async fn calm_lab_upload_ac_index_trail_meta_and_closure_brief() {
     assert_eq!(up_bad.status(), StatusCode::BAD_REQUEST);
 
     // 4. Autocomplete index returns cards, figures, and scripts.
-    let ac_txt = app.get_ok("/t/t1/notes/ac-index").await;
-    let ac_json: serde_json::Value = serde_json::from_str(&ac_txt).unwrap();
+    let ac_json = app.get_json("/t/t1/notes/ac-index").await;
     assert!(
         ac_json["cards"]
             .as_array()

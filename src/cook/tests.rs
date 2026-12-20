@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{git_ok, init_git_repo, write_exec_script};
+use crate::test_support::{git_ok, init_git_repo_and_commit, write_exec_script};
 
 #[test]
 fn detects_stray_out_of_scope_files_while_allowing_card_and_checks() {
@@ -102,9 +102,7 @@ fn stage_and_commit_excludes_stray_untracked_files_but_commits_in_scope_changes(
     crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
     crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
 
-    init_git_repo(root);
-    git_ok(root, &["add", "-A"]);
-    git_ok(root, &["commit", "-m", "initial"]);
+    init_git_repo_and_commit(root, "initial");
 
     let ws0 = Workspace::load(root).unwrap();
     std::fs::write(
@@ -174,9 +172,7 @@ fn stage_and_commit_reverts_tracked_stray_and_out_of_scope_renames() {
     crate::workspace::create_card(root, "t1", "other", "Other", CardKind::Claim).unwrap();
     crate::workspace::create_card(root, "t1", "moved", "Moved", CardKind::Claim).unwrap();
     let git = |args: &[&str]| git_ok(root, args);
-    init_git_repo(root);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "initial"]);
+    init_git_repo_and_commit(root, "initial");
 
     let orig_other = std::fs::read_to_string(root.join("threads/t1/cards/other.md")).unwrap();
     let orig_moved = std::fs::read_to_string(root.join("threads/t1/cards/moved.md")).unwrap();
@@ -276,25 +272,8 @@ fn sources_toml_provenance_laundering_and_card_drift_are_detected() {
     )
     .unwrap();
 
-    let git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).to_string()
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "init"]);
-    let base_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+    init_git_repo_and_commit(root, "init");
+    let base_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -325,8 +304,8 @@ fn sources_toml_provenance_laundering_and_card_drift_are_detected() {
         "[symbols.local_k]\nsymbol = \"$k$\"\ndefinition = \"Helper index.\"\n",
     )
     .unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "clean proof edit"]);
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-m", "clean proof edit"]);
     let clean = rt
         .block_on(detect_card_integrity_drift(root, &base_sha, "t1", "c1"))
         .unwrap();
@@ -358,8 +337,8 @@ fn sources_toml_provenance_laundering_and_card_drift_are_detected() {
         "+++\ntitle = \"Target\"\nconventions = [\"base_f\"]\nsources = [\"p1#magic\"]\n[[checks]]\nid = \"chk1\"\nkind = \"falsification\"\npath = \"checks/c1.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor all $n \\ge 2$, $f(n) > 0$.\n\n## Proof\n\nBy magic.\n",
     )
     .unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "sneaky drift"]);
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-m", "sneaky drift"]);
     let drift = rt
         .block_on(detect_card_integrity_drift(root, &base_sha, "t1", "c1"))
         .unwrap();
@@ -419,62 +398,39 @@ fn cook_allows_check_only_fix_and_halts_aba_oscillation_before_redundant_referee
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "seed gap"]);
+    init_git_repo_and_commit(root, "seed gap");
 
     // 1. Check-script-only fix must NOT false-halt; referee runs and passes
     let dev1 = root.join("dev_check_only.sh");
-    std::fs::write(
+    write_exec_script(
         &dev1,
         "#!/bin/sh\ncat >/dev/null\nprintf '#!/bin/sh\\necho strengthened\\nexit 0\\n' > threads/t1/checks/c1.sh\nchmod +x threads/t1/checks/c1.sh\n",
-    )
-    .unwrap();
+    );
     let ref_pass = root.join("ref_pass.sh");
-    std::fs::write(
+    write_exec_script(
         &ref_pass,
         "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Strengthened check looks solid.\\n'\n",
-    )
-    .unwrap();
+    );
 
     // 2. A -> B -> A oscillation: step 1 changes proof to State B (gets GAP), step 2 reverts to State A -> must halt BEFORE 2nd referee call!
     let step_counter = root.join("aba_step");
     let ref_counter = root.join("aba_ref_count");
     let dev_aba = root.join("dev_aba.sh");
-    std::fs::write(
+    write_exec_script(
         &dev_aba,
-        format!(
+        &format!(
             "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{sc}\" ]; then\n  echo 1 > \"{sc}\"\n  sed 's/State A/State B/' threads/t1/cards/c1.md > threads/t1/cards/c1.md.tmp && mv threads/t1/cards/c1.md.tmp threads/t1/cards/c1.md\nelse\n  sed 's/State B/State A/' threads/t1/cards/c1.md > threads/t1/cards/c1.md.tmp && mv threads/t1/cards/c1.md.tmp threads/t1/cards/c1.md\nfi\n",
             sc = step_counter.display()
         ),
-    )
-    .unwrap();
+    );
     let ref_gap = root.join("ref_gap.sh");
-    std::fs::write(
+    write_exec_script(
         &ref_gap,
-        format!(
+        &format!(
             "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{rc}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: FAIL\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: [P:1] \"State B proof by direct definition.\" still missing step.\\nSUMMARY: Gap.\\n'\n",
             rc = ref_counter.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for p in [&dev1, &ref_pass, &dev_aba, &ref_gap] {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
+    );
     std::fs::write(
         root.join("drivers.toml"),
         format!(
@@ -557,14 +513,8 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
-    std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
     let chk_sh = root.join("threads/t1/checks/c1.sh");
-    std::fs::write(&chk_sh, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&chk_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&chk_sh, "#!/bin/sh\nexit 0\n");
     let card = root.join("threads/t1/cards/c1.md");
     std::fs::write(
         &card,
@@ -575,25 +525,7 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
     rt.block_on(run_bound_check(&ws_init, "t1", "c1", "sh1"))
         .unwrap();
 
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git(&["init"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["add", "."]);
-    git(&["commit", "-m", "init"]);
+    init_git_repo_and_commit(root, "init");
 
     let dev_fix = dir.path().join("dev_fix.sh");
     let ref_pass = dir.path().join("ref_pass.sh");
@@ -603,25 +535,15 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
     let so_called = dir.path().join("so_called.log");
     let so_prompt_dump = dir.path().join("so_prompt.txt");
 
-    let write_exe = |p: &Path, body: &str| {
-        std::fs::write(p, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(p).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(p, perms).unwrap();
-        }
-    };
-    write_exe(
+    write_exec_script(
         &dev_fix,
         "#!/bin/sh\ncat >/dev/null\nprintf '\\nRefined induction step for all n >= 1.\\n' >> threads/t1/cards/c1.md\n",
     );
-    write_exe(
+    write_exec_script(
         &ref_pass,
         "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Primary clean.\\n'\n",
     );
-    write_exe(
+    write_exec_script(
         &so_gap,
         &format!(
             "#!/bin/sh\ncat > \"{}\"\necho 1 >> \"{}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: GAP\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: [P:1] \"multiplying both sides by $n > 0$\" misses edge case.\\nSUMMARY: Second opinion caught gap.\\n'\n",
@@ -629,14 +551,14 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
             so_called.display()
         ),
     );
-    write_exe(
+    write_exec_script(
         &so_pass,
         &format!(
             "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Second opinion confirmed.\\n'\n",
             so_called.display()
         ),
     );
-    write_exe(
+    write_exec_script(
         &so_429,
         "#!/bin/sh\ncat >/dev/null\necho 'HTTP 429 rate limit exceeded: quota exhausted' >&2\nexit 1\n",
     );
@@ -714,8 +636,8 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
         ..Default::default()
     };
     ws0.save_evidence("t1", "c1", &legacy_ev).unwrap();
-    git(&["add", ".evidence/t1/c1.json"]);
-    git(&["commit", "-m", "seed legacy gap"]);
+    git_ok(root, &["add", ".evidence/t1/c1.json"]);
+    git_ok(root, &["commit", "-m", "seed legacy gap"]);
 
     let out_gap = rt
         .block_on(run_cook_with_hooks(
@@ -832,14 +754,6 @@ fn cook_halts_immediately_on_referee_abstain_without_retrying() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
-    let git = |args: &[&str]| {
-        let st = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {:?} failed", args);
-    };
     crate::workspace::init_workspace(root, "abstain-test", "t1", VerificationMode::Hybrid).unwrap();
     std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
     std::fs::write(root.join("threads/t1/checks/c1.sh"), "exit 0\n").unwrap();
@@ -852,31 +766,20 @@ fn cook_halts_immediately_on_referee_abstain_without_retrying() {
     let ws_init = Workspace::load(root).unwrap();
     rt.block_on(crate::runners::run_bound_check(&ws_init, "t1", "c1", "ok"))
         .unwrap();
-    git(&["init", "-q"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["config", "user.name", "Test User"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "init"]);
+    init_git_repo_and_commit(root, "init");
 
     let dev_count = root.join("dev-count");
     let ref_count = root.join("ref-count");
     let dev_bin = root.join("dev.sh");
     let ref_bin = root.join("ref.sh");
-    let write_exe = |p: &Path, body: &str| {
-        std::fs::write(p, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(p).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(p, perms).unwrap();
-    };
-    write_exe(
+    write_exec_script(
         &dev_bin,
         &format!(
             "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\n",
             dev_count.display()
         ),
     );
-    write_exe(
+    write_exec_script(
         &ref_bin,
         &format!(
             "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\nprintf 'VERDICT: ABSTAIN\\nPROOF_AUDIT: ABSTAIN\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: ABSTAIN\\nCRITICAL_ERRORS: none\\nGAPS: none\\nABSTAIN_REASON: Cited external excerpt omits required regularity hypothesis.\\nSUMMARY: Needs human inspection of source.\\n'\n",
@@ -960,28 +863,7 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
     )
     .unwrap();
 
-    let git_sync = |cwd: &Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git_sync(root, &["init", "-b", "main"]);
-    git_sync(root, &["config", "user.name", "Test"]);
-    git_sync(root, &["config", "user.email", "test@example.com"]);
-    git_sync(root, &["add", "."]);
-    git_sync(root, &["commit", "-m", "initial"]);
+    init_git_repo_and_commit(root, "initial");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -1001,7 +883,7 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
     // 1. Clean proof-only branch in `.autocrank-worktrees/` with dirty check + clean merge + `--keep-branch`
     let wt_clean = root.join(".autocrank-worktrees/cook-t1-clean");
     fs::create_dir_all(root.join(".autocrank-worktrees")).unwrap();
-    git_sync(
+    git_ok(
         root,
         &[
             "worktree",
@@ -1017,8 +899,8 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
         "+++\ntitle = \"Claim One\"\nproof_file = \"notes/paper.tex#thm:a\"\n+++\n\n## Statement\n\nOriginal statement for claim one.\n\n## Proof\n\nExpanded rigorous proof body.\n",
     )
     .unwrap();
-    git_sync(&wt_clean, &["add", "threads/t1/cards/c1.md"]);
-    git_sync(&wt_clean, &["commit", "-m", "expand proof"]);
+    git_ok(&wt_clean, &["add", "threads/t1/cards/c1.md"]);
+    git_ok(&wt_clean, &["commit", "-m", "expand proof"]);
     // Leave an untracked dirty file in linked worktree -> merge MUST refuse!
     fs::write(wt_clean.join("dirty.md"), "uncommitted").unwrap();
     let dirty_err = rt
@@ -1048,16 +930,11 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
         "linked worktree inside .autocrank-worktrees should be removed"
     );
     // Branch ref must still exist because keep_branch = true
-    let br_check = std::process::Command::new("git")
-        .args(["rev-parse", "--verify", "refs/heads/cook/t1/clean"])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(br_check.status.success());
+    git_ok(root, &["rev-parse", "--verify", "refs/heads/cook/t1/clean"]);
 
     // 2. Branch with unauthorized `.evidence/` human_signoff tampering MUST be blocked even with `--accept-drift`!
     let wt_tamper = root.join(".autocrank-worktrees/cook-t1-tamper");
-    git_sync(
+    git_ok(
         root,
         &[
             "worktree",
@@ -1081,8 +958,8 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
         ..EvidenceFile::default()
     };
     ws_t.save_evidence("t1", "c1", &ev_t).unwrap();
-    git_sync(&wt_tamper, &["add", ".evidence"]);
-    git_sync(&wt_tamper, &["commit", "-m", "forged signoff"]);
+    git_ok(&wt_tamper, &["add", ".evidence"]);
+    git_ok(&wt_tamper, &["commit", "-m", "forged signoff"]);
     let tamper_err = rt
         .block_on(merge_cook_branch(root, "cook/t1/tamper", true, false))
         .unwrap_err()
@@ -1095,7 +972,7 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
     // 3. Branch with statement drift AND sibling shared `proof_file` drift:
     // blocked without `--accept-drift`, succeeds with `--accept-drift`, and records `AcceptedRevision`!
     let wt_drift = root.join(".autocrank-worktrees/cook-t1-drift");
-    git_sync(
+    git_ok(
         root,
         &[
             "worktree",
@@ -1117,8 +994,8 @@ fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision
         "\\begin{document}\n\\begin{theorem}\\label{thm:a}A.\\end{theorem}\n\\begin{proof}Proof A.\\end{proof}\n\\begin{theorem}\\label{thm:b}B tampered.\\end{theorem}\n\\begin{proof}Proof B.\\end{proof}\n\\end{document}\n",
     )
     .unwrap();
-    git_sync(&wt_drift, &["add", "."]);
-    git_sync(
+    git_ok(&wt_drift, &["add", "."]);
+    git_ok(
         &wt_drift,
         &["commit", "-m", "statement and shared file drift"],
     );
@@ -1194,38 +1071,20 @@ fn detect_unauthorized_evidence_tampering_blocks_check_failure_erasure_and_legac
         .insert("cx".into(), mk_chk(false, "counterexample n=4", t0));
     ws0.save_evidence("t1", "c1", &base_ev).unwrap();
 
-    let git_sync = |dir: &Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git_sync(root, &["init", "-b", "main"]);
-    git_sync(root, &["config", "user.name", "Test"]);
-    git_sync(root, &["config", "user.email", "test@example.com"]);
-    git_sync(root, &["add", "."]);
-    git_sync(root, &["commit", "-m", "base legacy failure"]);
+    init_git_repo_and_commit(root, "base legacy failure");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
 
     // Branch 1: rogue worker overwrites checks["cx"] with PASS without preserving history -> BLOCKED!
-    git_sync(root, &["checkout", "-b", "cook/t1/wipe"]);
+    git_ok(root, &["checkout", "-b", "cook/t1/wipe"]);
     let mut wiped = EvidenceFile::default();
     wiped.checks.insert(
         "cx".into(),
         mk_chk(true, "", t0 + chrono::Duration::seconds(10)),
     );
     ws0.save_evidence("t1", "c1", &wiped).unwrap();
-    git_sync(root, &["add", ".evidence"]);
-    git_sync(root, &["commit", "-m", "rogue wipe"]);
+    git_ok(root, &["add", ".evidence"]);
+    git_ok(root, &["commit", "-m", "rogue wipe"]);
     let f_wipe = rt
         .block_on(detect_unauthorized_evidence_tampering(
             root,
@@ -1241,8 +1100,8 @@ fn detect_unauthorized_evidence_tampering_blocks_check_failure_erasure_and_legac
     );
 
     // Branch 2: legitimate record_check_receipt preserves base failure in history -> ALLOWED!
-    git_sync(root, &["checkout", "main"]);
-    git_sync(root, &["checkout", "-b", "cook/t1/legit"]);
+    git_ok(root, &["checkout", "main"]);
+    git_ok(root, &["checkout", "-b", "cook/t1/legit"]);
     let mut legit = base_ev.clone();
     legit.record_check_receipt(
         mk_chk(true, "", t0 + chrono::Duration::seconds(20)),
@@ -1251,8 +1110,8 @@ fn detect_unauthorized_evidence_tampering_blocks_check_failure_erasure_and_legac
         None,
     );
     ws0.save_evidence("t1", "c1", &legit).unwrap();
-    git_sync(root, &["add", ".evidence"]);
-    git_sync(root, &["commit", "-m", "legit pass preserving failure"]);
+    git_ok(root, &["add", ".evidence"]);
+    git_ok(root, &["commit", "-m", "legit pass preserving failure"]);
     let f_legit = rt
         .block_on(detect_unauthorized_evidence_tampering(
             root,
@@ -1266,12 +1125,12 @@ fn detect_unauthorized_evidence_tampering_blocks_check_failure_erasure_and_legac
     );
 
     // Branch 3 (based on cook/t1/legit): erasing check_failure_history -> BLOCKED!
-    git_sync(root, &["checkout", "-b", "cook/t1/erase-hist"]);
+    git_ok(root, &["checkout", "-b", "cook/t1/erase-hist"]);
     let mut erased = legit.clone();
     erased.check_failure_history.clear();
     ws0.save_evidence("t1", "c1", &erased).unwrap();
-    git_sync(root, &["add", ".evidence"]);
-    git_sync(root, &["commit", "-m", "erase history"]);
+    git_ok(root, &["add", ".evidence"]);
+    git_ok(root, &["commit", "-m", "erase history"]);
     let f_erase = rt
         .block_on(detect_unauthorized_evidence_tampering(
             root,
@@ -1299,38 +1158,8 @@ fn cook_blocks_and_reverts_unauthorized_lifecycle_mutation() {
     )
     .unwrap();
 
-    let git_sync = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git_sync(&["init", "-b", "main"]);
-    git_sync(&["config", "user.name", "Test"]);
-    git_sync(&["config", "user.email", "test@example.com"]);
-    git_sync(&["add", "."]);
-    git_sync(&["commit", "-m", "base active card"]);
-
-    let base_sha = String::from_utf8(
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    init_git_repo_and_commit(root, "base active card");
+    let base_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
 
     // Worker attempts to park the card in place -> verify_no_role_or_provenance_tampering reverts and bails.
     std::fs::write(
@@ -1354,14 +1183,14 @@ fn cook_blocks_and_reverts_unauthorized_lifecycle_mutation() {
     );
 
     // Committed lifecycle mutation on a branch is also flagged by detect_card_integrity_drift_between.
-    git_sync(&["checkout", "-b", "cook/t1/park-branch"]);
+    git_ok(root, &["checkout", "-b", "cook/t1/park-branch"]);
     std::fs::write(
         &card_path,
         "+++\ntitle = \"Active Claim\"\nlifecycle = \"abandoned\"\n+++\n\n## Statement\n\n$2 + 2 = 4$.\n\n## Proof\n\nArithmetic.\n",
     )
     .unwrap();
-    git_sync(&["add", "."]);
-    git_sync(&["commit", "-m", "abandon card"]);
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-m", "abandon card"]);
     let drift = rt
         .block_on(detect_card_integrity_drift_between(
             root,
@@ -1400,37 +1229,8 @@ fn cook_blocks_and_reverts_provenance_laundering_to_external_ref() {
     )
     .unwrap();
 
-    let git_sync = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git_sync(&["init", "-b", "main"]);
-    git_sync(&["config", "user.name", "Test"]);
-    git_sync(&["config", "user.email", "test@example.com"]);
-    git_sync(&["add", "."]);
-    git_sync(&["commit", "-m", "base sources"]);
-    let base_sha = String::from_utf8(
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    init_git_repo_and_commit(root, "base sources");
+    let base_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -1479,20 +1279,9 @@ fn cook_blocks_and_reverts_provenance_laundering_to_external_ref() {
     let tr_path = root.join("library/transcripts/pre1.md");
     std::fs::create_dir_all(tr_path.parent().unwrap()).unwrap();
     std::fs::write(&tr_path, "# Original transcript\n").unwrap();
-    git_sync(&["add", "."]);
-    git_sync(&["commit", "-m", "add high card and transcript"]);
-    let sha2 = String::from_utf8(
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-m", "add high card and transcript"]);
+    let sha2 = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
 
     std::fs::write(
         &card_path,
@@ -1514,15 +1303,15 @@ fn cook_blocks_and_reverts_provenance_laundering_to_external_ref() {
     );
 
     // Commit priority + transcript edits on a branch to verify `detect_card_integrity_drift_between` catches both
-    git_sync(&["checkout", "-b", "cook-drift-test"]);
+    git_ok(root, &["checkout", "-b", "cook-drift-test"]);
     std::fs::write(
         &card_path,
         "+++\ntitle = \"High Claim\"\npriority = \"low\"\n+++\n\n## Statement\n\nStmt.\n\n## Proof\n\nProof.\n",
     )
     .unwrap();
     std::fs::write(&tr_path, "# Tampered transcript\n").unwrap();
-    git_sync(&["add", "."]);
-    git_sync(&["commit", "-m", "drift"]);
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-m", "drift"]);
     let drift = rt
         .block_on(detect_card_integrity_drift_between(
             root, &sha2, "HEAD", "main", "c1",
@@ -1589,19 +1378,12 @@ fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
     .unwrap();
     // Minimal POSIX shell drivers: dev is a no-op, referee always returns PASS
     let ref_script = root.join("mock_ref.sh");
-    std::fs::write(
+    write_exec_script(
         &ref_script,
         "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-verdict\\nverdict: PASS\\nnotes: Verified cleanly.\\n```\\n'\n",
-    )
-    .unwrap();
+    );
     let dev_script = root.join("mock_dev.sh");
-    std::fs::write(&dev_script, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ref_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&dev_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&dev_script, "#!/bin/sh\ncat >/dev/null\nexit 0\n");
     std::fs::write(
         root.join("drivers.toml"),
         format!(
@@ -1612,20 +1394,7 @@ fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?} failed");
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Tester"]);
-    git(&["config", "user.email", "tester@example.org"]);
-    git(&["add", "."]);
-    git(&["commit", "-m", "seed cone"]);
+    init_git_repo_and_commit(root, "seed cone");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     // 1. DeadEnd target rejected before creating any worktree
@@ -1695,8 +1464,8 @@ fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
         )
         .unwrap();
     }
-    git(&["add", ".evidence"]);
-    git(&["commit", "-m", "seed checks"]);
+    git_ok(root, &["add", ".evidence"]);
+    git_ok(root, &["commit", "-m", "seed checks"]);
 
     // 3. Cook cone for `t2/shared` -> cooks `t1/shared` then `t2/shared`, ignoring high-priority `t1/other`
     let out = rt
@@ -1747,9 +1516,7 @@ fn worker_direct_commit_collapses_reverts_out_of_scope_and_drift_flags_def_and_p
     crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
     crate::workspace::create_card(root, "t1", "other", "Other", CardKind::Claim).unwrap();
     let git = |args: &[&str]| git_ok(root, args);
-    init_git_repo(root);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "initial"]);
+    init_git_repo_and_commit(root, "initial");
 
     let base_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
     let orig_def = std::fs::read_to_string(root.join("threads/t1/cards/def1.md")).unwrap();
@@ -1937,21 +1704,12 @@ fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
     )
     .unwrap();
     let forge_sh = root.join("threads/t1/checks/forge.sh");
-    std::fs::create_dir_all(forge_sh.parent().unwrap()).unwrap();
-    std::fs::write(
+    write_exec_script(
         &forge_sh,
         "#!/bin/sh\nmkdir -p ../../.evidence/t1\nprintf '{\"human_signoff\":{\"claim_hash\":\"fake\",\"signed_at\":\"2026-01-01T00:00:00Z\",\"note\":\"forged\"}}\n' > ../../.evidence/t1/c1.json\nexit 0\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&forge_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let git = |args: &[&str]| git_ok(root, args);
-    init_git_repo(root);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "initial"]);
+    init_git_repo_and_commit(root, "initial");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let ws = Workspace::load(root).unwrap();
@@ -2018,24 +1776,15 @@ fn cook_worker_deleting_or_corrupting_target_card_returns_error_without_panic() 
     let del_script = root.join("mock_del.sh");
     let corrupt_script = root.join("mock_corrupt.sh");
     let ref_script = root.join("mock_ref.sh");
-    std::fs::write(
+    write_exec_script(
         &del_script,
         "#!/bin/sh\ncat >/dev/null\nrm -f threads/t1/cards/c1.md\n",
-    )
-    .unwrap();
-    std::fs::write(
+    );
+    write_exec_script(
         &corrupt_script,
         "#!/bin/sh\ncat >/dev/null\nprintf '+++\\ntitle = [broken\\n+++\\n' > threads/t1/cards/c1.md\n",
-    )
-    .unwrap();
-    std::fs::write(&ref_script, "#!/bin/sh\ncat >/dev/null\necho ok\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for p in [&del_script, &corrupt_script, &ref_script] {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
+    );
+    write_exec_script(&ref_script, "#!/bin/sh\ncat >/dev/null\necho ok\n");
     std::fs::write(
         root.join("drivers.toml"),
         format!(
@@ -2054,19 +1803,7 @@ fn cook_worker_deleting_or_corrupting_target_card_returns_error_without_panic() 
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "initial"]);
+    init_git_repo_and_commit(root, "initial");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -2155,27 +1892,18 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
     let ref_pass = root.join("mock_ref_pass.sh");
     let ref_c1_pass_c2_gap = root.join("mock_ref_mixed.sh");
     let ref_counter = root.join("ref_calls.log");
-    std::fs::write(&noop_dev, "#!/bin/sh\ncat >/dev/null\n").unwrap();
-    std::fs::write(
+    write_exec_script(&noop_dev, "#!/bin/sh\ncat >/dev/null\n");
+    write_exec_script(
         &ref_pass,
         "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Complete.\n```\nEOF\n",
-    )
-    .unwrap();
-    std::fs::write(
+    );
+    write_exec_script(
         &ref_c1_pass_c2_gap,
-        format!(
+        &format!(
             "#!/bin/sh\nPROMPT=\"$(cat)\"\necho call >> \"{}\"\nif printf '%s' \"$PROMPT\" | grep -q 'Upper Claim'; then\n  cat <<'EOF'\n```autocrank-verdict\nVERDICT: GAP\nCRITICAL_ERRORS:\n- none\nGAPS:\n- Needs extra step.\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Gap on upper claim.\n```\nEOF\nelse\n  cat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Base claim verified.\n```\nEOF\nfi\n",
             ref_counter.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for p in [&noop_dev, &ref_pass, &ref_c1_pass_c2_gap] {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
+    );
     std::fs::write(
         root.join("drivers.toml"),
         format!(
@@ -2194,19 +1922,7 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "initial"]);
+    init_git_repo_and_commit(root, "initial");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -2273,27 +1989,21 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
     // 3. Stagnation on `has_failed_check`: card starts with a failing sanity check and noop-dev
     //    leaves card/check unchanged -> stops early without paying for a referee invocation.
     let bad_chk = root.join("threads/t1/checks/bad.sh");
-    std::fs::create_dir_all(bad_chk.parent().unwrap()).unwrap();
-    std::fs::write(&bad_chk, "#!/bin/sh\necho bad >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bad_chk, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&bad_chk, "#!/bin/sh\necho bad >&2\nexit 1\n");
     std::fs::write(
         root.join("threads/t1/cards/c3.md"),
         "+++\ntitle = \"Failing Sanity\"\nkind = \"claim\"\nlifecycle = \"active\"\n[[checks]]\nid = \"bad\"\nkind = \"sanity\"\npath = \"checks/bad.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n \\ge 1$.\n\n## Proof\n\nImmediate from the definition of the order on integers.\n",
     )
     .unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "add c3 with failing sanity check"]);
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-m", "add c3 with failing sanity check"]);
     let _ = std::fs::remove_file(&ref_counter);
     let ws_c3 = Workspace::load(root).unwrap();
     let _ = rt
         .block_on(crate::runners::run_bound_check(&ws_c3, "t1", "c3", "bad"))
         .unwrap();
-    git(&["add", ".evidence/t1/c3.json"]);
-    git(&["commit", "-m", "record failing sanity receipt"]);
+    git_ok(root, &["add", ".evidence/t1/c3.json"]);
+    git_ok(root, &["commit", "-m", "record failing sanity receipt"]);
 
     let stag = rt
         .block_on(run_cook_with_hooks(
@@ -2355,38 +2065,18 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
     .unwrap();
 
     let fail_chk = root.join("threads/t1/checks/cx.sh");
-    std::fs::create_dir_all(fail_chk.parent().unwrap()).unwrap();
-    std::fs::write(
+    write_exec_script(
         &fail_chk,
         "#!/bin/sh\necho 'counterexample n=0' >&2\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fail_chk, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     std::fs::write(
         root.join("threads/t1/cards/c1.md"),
         "+++\ntitle = \"Target Claim\"\nkind = \"claim\"\nlifecycle = \"active\"\n[[checks]]\nid = \"cx\"\nkind = \"falsification\"\npath = \"checks/cx.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every natural number $n$, $n > 0$.\n\n## Proof\n\nAttempted proof.\n",
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-m", "init"]);
-    let base_sha = git(&["rev-parse", "HEAD"]);
+    init_git_repo_and_commit(root, "init");
+    let base_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -2419,9 +2109,9 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
         "[sources.pre1]\ncitation = \"Preprint\"\nprovenance = \"unrefereed_preprint\"\nscan_flags = [\"prompt_injection: test\"]\n",
     )
     .unwrap();
-    git(&["add", "library/index.toml"]);
-    git(&["commit", "-m", "seed scan flag"]);
-    let flag_sha = git(&["rev-parse", "HEAD"]);
+    git_ok(root, &["add", "library/index.toml"]);
+    git_ok(root, &["commit", "-m", "seed scan flag"]);
+    let flag_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
     std::fs::write(
         root.join("library/index.toml"),
         "[sources.pre1]\ncitation = \"Preprint\"\nprovenance = \"unrefereed_preprint\"\n",
@@ -2496,12 +2186,7 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
 
     // 6. Failing `falsification` check halts cook immediately with `CookPhase::Falsified`.
     let noop_dev = root.join("mock_dev.sh");
-    std::fs::write(&noop_dev, "#!/bin/sh\ncat >/dev/null\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&noop_dev, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&noop_dev, "#!/bin/sh\ncat >/dev/null\n");
     std::fs::write(
         root.join("drivers.toml"),
         format!(
@@ -2515,8 +2200,8 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
         "drivers.toml\nmock_dev.sh\n.autocrank-worktrees/\n",
     )
     .unwrap();
-    git(&["add", ".gitignore"]);
-    git(&["commit", "-m", "ignore mocks"]);
+    git_ok(root, &["add", ".gitignore"]);
+    git_ok(root, &["commit", "-m", "ignore mocks"]);
     let out = rt
         .block_on(run_cook_with_hooks(
             root,
@@ -2584,20 +2269,7 @@ fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() 
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?} failed");
-    };
-    git(&["init", "-q"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "base"]);
+    init_git_repo_and_commit(root, "base");
 
     // Clean repo: git_head_if_card_cone_clean returns Some(HEAD)
     let ws_clean = crate::workspace::Workspace::load(root).unwrap();
@@ -2637,34 +2309,12 @@ fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() 
     );
 
     // Now test cook sibling drift on a branch modifying both `macros.tex` and `shared.tex`
-    git(&["checkout", "-q", "-b", "cook/drift-test"]);
+    git_ok(root, &["checkout", "-q", "-b", "cook/drift-test"]);
     std::fs::write(root.join("threads/t1/notes/shared.tex"), "Altered proof.\n").unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "modify shared and macros"]);
-    let head_sha = String::from_utf8(
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    let base_sha = String::from_utf8(
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "HEAD~1"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-q", "-m", "modify shared and macros"]);
+    let head_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+    let base_sha = git_ok(root, &["rev-parse", "HEAD~1"]).trim().to_string();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let report = rt

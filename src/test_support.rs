@@ -28,6 +28,13 @@ pub fn init_git_repo(root: &Path) {
     git_ok(root, &["config", "commit.gpgsign", "false"]);
 }
 
+/// Initialize a local Git repository on `main`, stage all files, and create an initial commit.
+pub fn init_git_repo_and_commit(root: &Path, message: &str) {
+    init_git_repo(root);
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-m", message]);
+}
+
 /// Write a script file (creating parent directories as needed) and mark it `0o755` on Unix.
 pub fn write_exec_script(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {

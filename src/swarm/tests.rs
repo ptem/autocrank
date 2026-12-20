@@ -3,34 +3,16 @@ use crate::model::{
     CardKind, CheckKind, CheckReceipt, EpistemicState, EvidenceFile, RefereeRecord, RefereeVerdict,
     VerificationMode,
 };
+use crate::test_support::{init_git_repo, init_git_repo_and_commit, write_exec_script};
 use crate::workspace::{create_card, init_workspace};
 use std::fs;
 use tempfile::tempdir;
 
-async fn git_init_commit(root: &Path) {
-    for args in [
-        vec!["init", "-b", "main"],
-        vec!["config", "user.email", "test@example.com"],
-        vec!["config", "user.name", "Test User"],
-        vec!["add", "-A"],
-        vec!["commit", "-m", "init"],
-    ] {
-        let o = run_git_raw(root, &args).await.unwrap();
-        assert!(o.success(), "git {args:?} failed: {}", o.stderr);
-    }
-}
-
 fn write_mock_drivers(root: &Path, dev_script: &str, ref_script: &str) {
     let dev_path = root.join("mock_dev.sh");
     let ref_path = root.join("mock_ref.sh");
-    fs::write(&dev_path, dev_script).unwrap();
-    fs::write(&ref_path, ref_script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dev_path, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&ref_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&dev_path, dev_script);
+    write_exec_script(&ref_path, ref_script);
     let drivers_toml = format!(
         r#"[drivers.mock-dev]
 kind = "cli"
@@ -57,13 +39,7 @@ async fn swarm_runs_frontier_antichain_in_parallel_and_auto_merges_shared_conven
     create_card(root, "t1", "leaf-b", "Leaf B", CardKind::Claim).unwrap();
 
     let ok_sh = root.join("threads/t1/checks/ok.sh");
-    fs::create_dir_all(ok_sh.parent().unwrap()).unwrap();
-    fs::write(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&ok_sh, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n");
     for slug in ["leaf-a", "leaf-b"] {
         let p = root.join(format!("threads/t1/cards/{slug}.md"));
         fs::write(
@@ -137,7 +113,7 @@ EOF
         "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     let mgr = Arc::new(SwarmManager::new());
     let sync_lock = Arc::new(AsyncMutex::new(()));
@@ -224,13 +200,7 @@ async fn swarm_dirty_tree_preserves_branch_as_conflict_and_manual_land_succeeds(
     init_workspace(root, "swarm-dirty", "t1", VerificationMode::Hybrid).unwrap();
     create_card(root, "t1", "leaf-a", "Leaf A", CardKind::Claim).unwrap();
     let ok_sh = root.join("threads/t1/checks/ok.sh");
-    fs::create_dir_all(ok_sh.parent().unwrap()).unwrap();
-    fs::write(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&ok_sh, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n");
     fs::write(
         root.join("threads/t1/cards/leaf-a.md"),
         r#"+++
@@ -288,7 +258,7 @@ EOF
         "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.test-gate\n.autocrank-worktrees/\n",
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     // An out-of-allowlist untracked scratch file at repo root must NOT block launch or landing
     fs::write(root.join("notes-dirty.txt"), "harmless root scratch\n").unwrap();
@@ -365,15 +335,7 @@ async fn prune_untouched_swarm_worktrees_removes_empty_and_preserves_dirty_or_co
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     init_workspace(root, "prune-test", "t1", VerificationMode::Hybrid).unwrap();
-    run_git_raw(root, &["init", "-b", "main"]).await.unwrap();
-    run_git_raw(root, &["config", "user.email", "t@example.com"])
-        .await
-        .unwrap();
-    run_git_raw(root, &["config", "user.name", "Test"])
-        .await
-        .unwrap();
-    run_git_raw(root, &["add", "-A"]).await.unwrap();
-    run_git_raw(root, &["commit", "-m", "init"]).await.unwrap();
+    init_git_repo_and_commit(root, "init");
 
     let wt_base = root.join(".autocrank-worktrees");
     fs::create_dir_all(&wt_base).unwrap();
@@ -523,21 +485,13 @@ async fn preflight_blocks_missing_runner_and_wave_halts_on_provider_quota_cooldo
 
     let count_file = root.join("driver_calls.txt");
     let drv_429 = root.join("mock-429.sh");
-    fs::write(
+    write_exec_script(
         &drv_429,
-        format!(
+        &format!(
             "#!/bin/sh\ncat >/dev/null\necho x >> \"{}\"\necho 'Error 429 RESOURCE_EXHAUSTED model: gemini-3.1-pro generate_requests_per_model_per_day retryDelay:7200s' >&2\necho 'AGY_ERROR: {{\"short_error\":\"Error 429 RESOURCE_EXHAUSTED model: gemini-3.1-pro retryDelay:7200s\"}}' >&2\nexit 3\n",
             count_file.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&drv_429).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&drv_429, perms).unwrap();
-    }
+    );
     fs::write(
         root.join("drivers.toml"),
         format!(
@@ -547,15 +501,7 @@ async fn preflight_blocks_missing_runner_and_wave_halts_on_provider_quota_cooldo
     )
     .unwrap();
 
-    run_git_raw(root, &["init", "-b", "main"]).await.unwrap();
-    run_git_raw(root, &["config", "user.email", "t@example.com"])
-        .await
-        .unwrap();
-    run_git_raw(root, &["config", "user.name", "Test"])
-        .await
-        .unwrap();
-    run_git_raw(root, &["add", "-A"]).await.unwrap();
-    run_git_raw(root, &["commit", "-m", "init"]).await.unwrap();
+    init_git_repo_and_commit(root, "init");
 
     let mgr = Arc::new(SwarmManager::new());
     let sync_lock = Arc::new(AsyncMutex::new(()));
@@ -710,13 +656,7 @@ async fn git_preflight_and_one_click_commit_enforce_safety_and_unblock_swarm() {
     );
 
     // 2. Unborn HEAD (git init without commit) -> blocks with git_no_commits, 1-click creates init commit
-    run_git_raw(root, &["init", "-b", "main"]).await.unwrap();
-    run_git_raw(root, &["config", "user.name", "Test"])
-        .await
-        .unwrap();
-    run_git_raw(root, &["config", "user.email", "t@example.com"])
-        .await
-        .unwrap();
+    init_git_repo(root);
     let pf_unborn = inspect_git_preflight(&ws0, &[("t1".into(), "card-a".into())]).await;
     assert!(pf_unborn.is_git_repo);
     assert!(!pf_unborn.has_head);
@@ -925,7 +865,7 @@ async fn swarm_holds_statement_and_excerpt_drift_in_review_required_blocking_aut
         "Gaps: Justify n=1.".into(),
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     // Worker fabricates a draft excerpt AND weakens the statement instead of proving n=1
     let dev_script = r#"#!/bin/sh
@@ -1088,7 +1028,7 @@ async fn land_branch_runs_semantic_evidence_merge_even_when_git_text_merges_clea
     base_ev.checks.insert("m_chk".into(), mk_chk("m_chk"));
     base_ev.checks.insert("z_chk".into(), mk_chk("z_chk"));
     ws0.save_evidence("t1", "c1", &base_ev).unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     // Branch records a referee PASS (at bottom of JSON)
     run_git_raw(root, &["checkout", "-b", "swarm/test/c1"])
@@ -1186,25 +1126,15 @@ async fn swarm_second_opinion_cooldown_attributes_to_second_opinion_not_primary(
     let dev_sh = root.join("dev.sh");
     let ref_sh = root.join("ref.sh");
     let so_429 = root.join("so429.sh");
-    let write_exe = |p: &Path, body: &str| {
-        std::fs::write(p, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(p).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(p, perms).unwrap();
-        }
-    };
-    write_exe(
+    write_exec_script(
         &dev_sh,
         "#!/bin/sh\ncat >/dev/null\nprintf '\\nFixed proof line.\\n' >> threads/t1/cards/c1.md\n",
     );
-    write_exe(
+    write_exec_script(
         &ref_sh,
         "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Clean.\\n'\n",
     );
-    write_exe(
+    write_exec_script(
         &so_429,
         "#!/bin/sh\ncat >/dev/null\necho 'HTTP 429 rate limit exceeded: quota exhausted' >&2\nexit 1\n",
     );
@@ -1218,7 +1148,7 @@ async fn swarm_second_opinion_cooldown_attributes_to_second_opinion_not_primary(
         ),
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     let mgr = Arc::new(SwarmManager::new());
     let lock = Arc::new(AsyncMutex::new(()));
@@ -1292,15 +1222,7 @@ async fn swarm_review_required_fidelity_check_stamps_accepted_revision_on_land()
         "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor all integers $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nInitial draft.\n",
     )
     .unwrap();
-    run_git_raw(root, &["init", "-b", "main"]).await.unwrap();
-    run_git_raw(root, &["config", "user.email", "t@example.com"])
-        .await
-        .unwrap();
-    run_git_raw(root, &["config", "user.name", "T"])
-        .await
-        .unwrap();
-    run_git_raw(root, &["add", "-A"]).await.unwrap();
-    run_git_raw(root, &["commit", "-m", "base"]).await.unwrap();
+    init_git_repo_and_commit(root, "base");
     let base_sha = run_git_raw(root, &["rev-parse", "HEAD"])
         .await
         .unwrap()
@@ -1326,18 +1248,10 @@ async fn swarm_review_required_fidelity_check_stamps_accepted_revision_on_land()
     // Register a stub fidelity driver in repo drivers.toml (gitignored) and keep shim in a separate tempdir
     let shim_dir = tempfile::tempdir().unwrap();
     let shim = shim_dir.path().join("fid-shim.sh");
-    fs::write(
+    write_exec_script(
         &shim,
         "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-fidelity\\nVERDICT: WEAKENED\\nCHANGES: [BEFORE:1] \"n \\\\ge 1\" vs [AFTER:1] \"n \\\\ge 2\" — dropped n=1\\nABSTAIN_REASON: none\\nSUMMARY: Weakened domain to n >= 2.\\n```\\n'\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&shim).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&shim, perms).unwrap();
-    }
+    );
     fs::write(
         root.join("drivers.toml"),
         format!(
@@ -1420,7 +1334,7 @@ async fn preflight_blocks_missing_identity_and_land_guards_dirty_worktree_and_ta
     let root = dir.path();
     init_workspace(root, "guard-test", "t1", VerificationMode::Hybrid).unwrap();
     create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     // 1. Clean repo with HEAD but empty git identity MUST emit `git_missing_identity` blocker.
     run_git_raw(root, &["config", "user.name", ""])
@@ -1614,13 +1528,7 @@ async fn swarm_four_cards_concurrency_two_auto_lands_without_merge_head_race() {
     init_workspace(root, "swarm-race", "t1", VerificationMode::Hybrid).unwrap();
 
     let ok_sh = root.join("threads/t1/checks/ok.sh");
-    fs::create_dir_all(ok_sh.parent().unwrap()).unwrap();
-    fs::write(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&ok_sh, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n");
     let slugs = ["leaf-a", "leaf-b", "leaf-c", "leaf-d"];
     for slug in slugs {
         create_card(root, "t1", slug, &format!("Leaf {slug}"), CardKind::Claim).unwrap();
@@ -1689,7 +1597,7 @@ EOF
         "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     let mgr = Arc::new(SwarmManager::new());
     let sync_lock = Arc::new(AsyncMutex::new(()));
@@ -1786,7 +1694,7 @@ async fn land_branch_merges_manuscript_receipt_and_aborts_merge_head_on_conflict
         serde_json::to_string_pretty(&make_rec("base-rev", 1_700_000_000)).unwrap() + "\n",
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     // Branch updates manuscript receipt with a newer timestamp.
     assert!(
@@ -1890,13 +1798,7 @@ async fn discard_card_after_partial_failure_cleans_worktree_and_rejects_landed()
     create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
     let ok_sh = root.join("threads/t1/checks/ok.sh");
-    fs::create_dir_all(ok_sh.parent().unwrap()).unwrap();
-    fs::write(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&ok_sh, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exec_script(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n");
     fs::write(
         root.join("threads/t1/cards/c1.md"),
         r#"+++
@@ -1938,7 +1840,7 @@ exit 1
         "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     let mgr = Arc::new(SwarmManager::new());
     let sync_lock = Arc::new(AsyncMutex::new(()));
@@ -2094,7 +1996,7 @@ EOF
         "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     let mgr = Arc::new(SwarmManager::new());
     let sync_lock = Arc::new(AsyncMutex::new(()));
@@ -2231,7 +2133,7 @@ async fn swarm_rejects_shared_proof_file_cancels_queued_and_persists_convention_
         "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
     )
     .unwrap();
-    git_init_commit(root).await;
+    init_git_repo_and_commit(root, "init");
 
     let mgr = Arc::new(SwarmManager::new());
     let sync_lock = Arc::new(AsyncMutex::new(()));

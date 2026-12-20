@@ -3,6 +3,7 @@ use super::fidelity::build_git_pair_baseline;
 use super::*;
 use crate::drivers::{DriverConfig, DriverRole, InvokeOptions};
 use crate::merkle::evaluate_workspace;
+use crate::test_support::{git_ok, init_git_repo_and_commit, write_exec_script};
 use crate::workspace::{Workspace, add_route, create_card, init_workspace};
 use chrono::Utc;
 use std::fs;
@@ -349,14 +350,7 @@ fn referee_retry_recovers_malformed_first_output_and_aggregates_usage() {
         "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{sf}\" ]; then\n  echo 1 > \"{sf}\"\n  cat <<'EOF'\n{{\"type\":\"result\",\"is_error\":false,\"result\":\"Looks mostly okay but forgot the block.\",\"usage\":{{\"input_tokens\":400,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":80}},\"modelUsage\":{{\"mock-opus\":{{\"inputTokens\":400,\"outputTokens\":80}}}}}}\nEOF\nelse\n  cat <<'EOF'\n{{\"type\":\"result\",\"is_error\":false,\"result\":\"```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Recovered on retry.\\n```\",\"usage\":{{\"input_tokens\":120,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":40}},\"modelUsage\":{{\"mock-opus\":{{\"inputTokens\":120,\"outputTokens\":40}}}}}}\nEOF\nfi\n",
         sf = state_file.display()
     );
-    fs::write(&script, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
-    }
+    write_exec_script(&script, &body);
     let drv = DriverConfig::Cli {
         cmd: vec![script.to_string_lossy().to_string()],
         stdin_prompt: true,
@@ -545,14 +539,7 @@ fn execute_prepared_referee_pass_separates_ledger_root_and_detects_mid_run_edits
         "#!/bin/sh\ncat >/dev/null\nprintf '\\nAdded during run.\\n' >> \"{}\"\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Clean proof.\n```\nEOF\n",
         card_path.display()
     );
-    fs::write(&script, script_body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
-    }
+    write_exec_script(&script, &script_body);
     let drv = DriverConfig::Cli {
         cmd: vec![script.to_string_lossy().to_string()],
         stdin_prompt: true,
@@ -652,18 +639,10 @@ fn stale_referee_pass_does_not_clobber_newer_revision_receipt() {
 
     // H1's slow PASS finishes now
     let script = dir.path().join("pass_h1.sh");
-    fs::write(
+    write_exec_script(
         &script,
         "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: H1 looked fine.\\n'\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
-    }
+    );
     let drv = DriverConfig::Cli {
         cmd: vec![script.to_string_lossy().to_string()],
         stdin_prompt: true,
@@ -713,18 +692,10 @@ fn parse_retry_failure_logs_ledger_without_writing_fake_gap_and_honors_cancel() 
 
     // 1. Both calls return unparseable prose -> error, ledger logged as parse_error, zero .evidence/ write
     let bad_script = dir.path().join("bad_ref.sh");
-    fs::write(
+    write_exec_script(
         &bad_script,
         "#!/bin/sh\ncat >/dev/null\necho 'No structured verdict block here.'\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&bad_script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&bad_script, perms).unwrap();
-    }
+    );
     let bad_drv = DriverConfig::Cli {
         cmd: vec![bad_script.to_string_lossy().to_string()],
         stdin_prompt: true,
@@ -776,22 +747,14 @@ fn parse_retry_failure_logs_ledger_without_writing_fake_gap_and_honors_cancel() 
     let marker = dir.path().join("retry_started");
     let attempt_file = dir.path().join("attempt");
     let cancel_script = dir.path().join("cancel_retry.sh");
-    fs::write(
+    write_exec_script(
         &cancel_script,
-        format!(
+        &format!(
             "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{af}\" ]; then\n  echo 1 > \"{af}\"\n  echo 'Forgot verdict block.'\nelse\n  echo 1 > \"{mk}\"\n  sleep 10\nfi\n",
             af = attempt_file.display(),
             mk = marker.display(),
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&cancel_script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&cancel_script, perms).unwrap();
-    }
+    );
     let cancel_drv = DriverConfig::Cli {
         cmd: vec![cancel_script.to_string_lossy().to_string()],
         stdin_prompt: true,
@@ -881,27 +844,8 @@ fn skipped_clobber_and_manual_record_preserve_referee_history_and_cone_git_sha()
     .unwrap();
 
     // Initialize git repo and commit the card so git_head_if_card_cone_clean resolves HEAD.
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    git(&["init"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["add", "."]);
-    git(&["commit", "-m", "init"]);
-    let head_sha = git(&["rev-parse", "HEAD"]);
+    init_git_repo_and_commit(root, "init");
+    let head_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
 
     // Dirty .evidence/ and a stray untracked file in root must NOT poison cone git_sha.
     fs::write(root.join("stray_notes.tmp"), "scratch\n").unwrap();
@@ -980,26 +924,7 @@ fn blind_referee_prompt_omits_derived_state_and_shows_check_diffs_across_prechec
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    git(&["init"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "user.email", "test@example.com"]);
-    git(&["add", "."]);
-    git(&["commit", "-m", "secret commit message that must not leak"]);
+    init_git_repo_and_commit(root, "secret commit message that must not leak");
 
     // 1. Initial audit records GAP on (H1, F1) with git_sha = HEAD.
     let ws1 = Workspace::load(root).unwrap();
@@ -1020,8 +945,11 @@ fn blind_referee_prompt_omits_derived_state_and_shows_check_diffs_across_prechec
         "+++\ntitle = \"Bound\"\n[[checks]]\nid = \"py1\"\nkind = \"falsification\"\npath = \"./checks/c1.py\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nTODO finish the proof for $n \\ge 1$ by multiplying by positive $n$.\n",
     )
     .unwrap();
-    git(&["add", "threads/t1/checks/c1.py", "threads/t1/cards/c1.md"]);
-    git(&["commit", "-m", "weakened check plus TODO"]);
+    git_ok(
+        root,
+        &["add", "threads/t1/checks/c1.py", "threads/t1/cards/c1.md"],
+    );
+    git_ok(root, &["commit", "-m", "weakened check plus TODO"]);
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let ws2 = Workspace::load(root).unwrap();
@@ -1036,8 +964,8 @@ fn blind_referee_prompt_omits_derived_state_and_shows_check_diffs_across_prechec
         "+++\ntitle = \"Bound\"\n[[checks]]\nid = \"py1\"\nkind = \"falsification\"\npath = \"./checks/c1.py\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1 > 0$, multiplying $n \\ge 1$ by $n$ yields $n^2 \\ge n$.\n",
     )
     .unwrap();
-    git(&["add", "threads/t1/cards/c1.md"]);
-    git(&["commit", "-m", "remove TODO"]);
+    git_ok(root, &["add", "threads/t1/cards/c1.md"]);
+    git_ok(root, &["commit", "-m", "remove TODO"]);
 
     let ws3 = Workspace::load(root).unwrap();
     let prompt = compose_prompt(&ws3, "t1", Some("c1"), PromptRole::Referee).unwrap();
@@ -1235,11 +1163,7 @@ fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget
     };
     let mk_drv = |name: &str, body: &str| -> DriverConfig {
         let p = root.join(name);
-        fs::write(&p, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&p).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&p, perms).unwrap();
+        write_exec_script(&p, body);
         DriverConfig::Cli {
             cmd: vec![p.to_string_lossy().to_string()],
             stdin_prompt: true,
@@ -1576,20 +1500,7 @@ fn fidelity_prompt_isolates_secrets_normalizes_excerpt_h2_and_detects_convention
 
     // 2. Commit workspace, then mutate ONLY conventions.toml (leaving card text untouched!) ->
     //    Auto baseline detects convention drift against HEAD!
-    let run_git = |args: &[&str]| {
-        let o = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "git {args:?} failed");
-    };
-    run_git(&["init", "-b", "main"]);
-    run_git(&["config", "user.email", "t@example.com"]);
-    run_git(&["config", "user.name", "T"]);
-    run_git(&["add", "-A"]);
-    run_git(&["commit", "-m", "initial"]);
+    init_git_repo_and_commit(root, "initial");
 
     // Edit shared convention definition without touching card file
     let conv_path = root.join("conventions.toml");
@@ -1613,21 +1524,13 @@ fn fidelity_prompt_isolates_secrets_normalizes_excerpt_h2_and_detects_convention
     //    -> retries once, logs `fidelity_check` to .ledger/runs/, and appends `StatementAction::FidelityCheck`.
     let state_file = root.join(".fid_calls.txt");
     let shim_path = root.join("fid-shim.sh");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(
-            &shim_path,
-            format!(
-                "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{s}\"\nCNT=$(wc -l < \"{s}\")\nif [ \"$CNT\" -eq 1 ]; then\n  printf 'VERDICT: EQUIVALENT\\nCHANGES: [CONV] changed to abelian\\nSUMMARY: contradictory\\n'\nelse\n  printf '```autocrank-fidelity\\nVERDICT: WEAKENED\\nCHANGES: convention g-grp narrowed from Finite group to Finite abelian group\\nABSTAIN_REASON: none\\nSUMMARY: Narrowed convention restricts statement to abelian groups.\\n```\\n'\nfi\n",
-                s = state_file.display(),
-            ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&shim_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&shim_path, perms).unwrap();
-    }
+    write_exec_script(
+        &shim_path,
+        &format!(
+            "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{s}\"\nCNT=$(wc -l < \"{s}\")\nif [ \"$CNT\" -eq 1 ]; then\n  printf 'VERDICT: EQUIVALENT\\nCHANGES: [CONV] changed to abelian\\nSUMMARY: contradictory\\n'\nelse\n  printf '```autocrank-fidelity\\nVERDICT: WEAKENED\\nCHANGES: convention g-grp narrowed from Finite group to Finite abelian group\\nABSTAIN_REASON: none\\nSUMMARY: Narrowed convention restricts statement to abelian groups.\\n```\\n'\nfi\n",
+            s = state_file.display(),
+        ),
+    );
     let drv = DriverConfig::Cli {
         cmd: vec![shim_path.to_string_lossy().to_string()],
         stdin_prompt: true,
@@ -1842,25 +1745,7 @@ fn multifile_lean_import_edit_stales_derive_card_and_surfaces_in_referee_check_m
     )
     .unwrap();
 
-    let git_sync = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git_sync(&["init", "-b", "main"]);
-    git_sync(&["config", "user.name", "Test"]);
-    git_sync(&["config", "user.email", "test@example.com"]);
-    git_sync(&["add", "."]);
-    git_sync(&["commit", "-m", "initial lean proof"]);
+    init_git_repo_and_commit(root, "initial lean proof");
 
     // Record passing closure receipt + blind referee PASS on initial commit.
     let ws0 = Workspace::load(root).unwrap();
@@ -2426,23 +2311,10 @@ fn stale_check_hash_no_clobber_tail_truncation_quote_hardening_and_fidelity_def_
         "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\nEvery $X$ is bounded.\n\n## Proof\nProof.\n",
     )
     .unwrap();
-    let git = |args: &[&str]| {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(groot)
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?} failed");
-    };
-    git(&["init", "-q"]);
-    git(&["config", "user.email", "t@example.com"]);
-    git(&["config", "user.name", "T"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "base"]);
+    init_git_repo_and_commit(groot, "base");
     let base_oid = resolve_git_commit_oid(groot, "HEAD").unwrap();
 
-    git(&["checkout", "-q", "-b", "branch-test"]);
+    git_ok(groot, &["checkout", "-q", "-b", "branch-test"]);
     fs::create_dir_all(groot.join("library/excerpts/p1")).unwrap();
     fs::write(
         groot.join("library/excerpts/p1/branch-ex.md"),
@@ -2454,12 +2326,15 @@ fn stale_check_hash_no_clobber_tail_truncation_quote_hardening_and_fidelity_def_
         "+++\ntitle = \"Claim 1\"\ndeps = [\"def-a\"]\nsources = [\"p1#branch-ex\"]\n+++\n\n## Statement\nEvery $X$ is bounded.\n\n## Proof\nProof.\n",
     )
     .unwrap();
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "link def-a and branch-only excerpt"]);
+    git_ok(groot, &["add", "-A"]);
+    git_ok(
+        groot,
+        &["commit", "-q", "-m", "link def-a and branch-only excerpt"],
+    );
     let head_oid = resolve_git_commit_oid(groot, "HEAD").unwrap();
 
     // Switch back to main so `p1#branch-ex` is absent from the live working tree!
-    git(&["checkout", "-q", "-"]);
+    git_ok(groot, &["checkout", "-q", "-"]);
     assert!(!groot.join("library/excerpts/p1/branch-ex.md").exists());
 
     let ws_main = Workspace::load(groot).unwrap();
@@ -2504,8 +2379,8 @@ fn stale_check_hash_no_clobber_tail_truncation_quote_hardening_and_fidelity_def_
         "dirty working tree statement must never stamp HEAD onto to_git_sha"
     );
 
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "commit bounded by 2"]);
+    git_ok(groot, &["add", "-A"]);
+    git_ok(groot, &["commit", "-q", "-m", "commit bounded by 2"]);
     let committed_head = resolve_git_commit_oid(groot, "HEAD").unwrap();
     let ws_clean = Workspace::load(groot).unwrap();
     let b_clean =
@@ -2538,21 +2413,7 @@ fn fidelity_retains_removed_conventions_and_logs_call1_on_retry_error() {
     )
     .unwrap();
 
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-    };
-    git(&["init", "-q"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-q", "-m", "v1"]);
+    init_git_repo_and_commit(root, "v1");
     let v1_oid = resolve_git_commit_oid(root, "HEAD").unwrap();
 
     // Remove convention `eps` completely from both thread conventions and card frontmatter.
@@ -2578,21 +2439,13 @@ fn fidelity_retains_removed_conventions_and_logs_call1_on_retry_error() {
     // Fidelity retry error after Call #1 succeeds must log Call #1 spend with `retry_error`.
     let marker = root.join("fid_call1.flag");
     let drv_script = root.join("fid_fail_retry.sh");
-    fs::write(
+    write_exec_script(
         &drv_script,
-        format!(
+        &format!(
             "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{m}\" ]; then\n  echo 1 > \"{m}\"\n  echo 'Unparseable call 1 prose.'\nelse\n  echo 'provider failure on retry' >&2\n  exit 1\nfi\n",
             m = marker.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&drv_script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&drv_script, perms).unwrap();
-    }
+    );
     let drv = DriverConfig::Cli {
         cmd: vec![drv_script.to_string_lossy().to_string()],
         stdin_prompt: true,

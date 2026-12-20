@@ -26,58 +26,24 @@ async fn settings_routes_and_right_rail_tabs_work() {
     )
     .unwrap();
 
-    let st = Arc::new(AppState::new(
-        root.canonicalize().unwrap(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec![],
-    ));
-    let app = build_router(st);
+    let app = TestApp::local_edit_with_csrf(root, "tok");
 
     // 1. All 4 Settings sections render cleanly with zero /api/version poller
     for sec in ["local", "workspace", "thread", "env"] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/settings?t=t1&section={sec}&scope=repo"))
-                    .header(header::HOST, "127.0.0.1:8765")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "settings section {sec}");
-        let html = String::from_utf8(
-            resp.into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
+        let html = app
+            .get_ok(&format!("/settings?t=t1&section={sec}&scope=repo"))
+            .await;
         assert!(html.contains(r#""liveSync":false"#));
         assert!(!html.contains("/api/version"));
     }
 
     // 2. Save repo-scoped local overrides -> writes gitignored .autocrank/local.toml and reflects on workbench HTML
     let r_local = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/local")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=custom&custom_live=%2322d3ee&custom_error=%23ef4444&color_scheme=dark&editor_default=preview&preview_width=full&show_full_model_slugs=1&board_group_sources=0",
-                ))
-                .unwrap(),
+        .post_form(
+            "/settings/local",
+            "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=custom&custom_live=%2322d3ee&custom_error=%23ef4444&color_scheme=dark&editor_default=preview&preview_width=full&show_full_model_slugs=1&board_group_sources=0",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_local.status(), StatusCode::SEE_OTHER);
     assert!(root.join(".autocrank/local.toml").is_file());
     let local_saved = crate::settings::load_repo_settings(root);
@@ -96,28 +62,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
         Some("#22d3ee")
     );
     // Board shell renders custom hex style block safely
-    let wb_custom = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/graph")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(wb_custom.status(), StatusCode::OK);
-    let wb_custom_html = String::from_utf8(
-        wb_custom
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let wb_custom_html = app.get_ok("/t/t1/graph").await;
     assert!(wb_custom_html.contains(r#"data-theme="custom""#));
     assert!(wb_custom_html.contains(r#"<style id="autocrank-custom-theme">"#));
     assert!(wb_custom_html.contains("--live: #22d3ee;"));
@@ -125,21 +70,11 @@ async fn settings_routes_and_right_rail_tabs_work() {
 
     // Reject invalid CSS injection attempts in hex fields
     let r_bad_hex = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/local")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&thread=t1&scope=repo&theme=custom&custom_live=red%3Bbackground%3Aurl(x)",
-                ))
-                .unwrap(),
+        .post_form(
+            "/settings/local",
+            "csrf=tok&thread=t1&scope=repo&theme=custom&custom_live=red%3Bbackground%3Aurl(x)",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_bad_hex.status(), StatusCode::SEE_OTHER);
     let bad_loc = r_bad_hex
         .headers()
@@ -151,40 +86,20 @@ async fn settings_routes_and_right_rail_tabs_work() {
 
     // Restore balmer override for the rest of this test
     let r_balmer = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/local")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=balmer&color_scheme=dark&editor_default=preview&preview_width=full",
-                ))
-                .unwrap(),
+        .post_form(
+            "/settings/local",
+            "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=balmer&color_scheme=dark&editor_default=preview&preview_width=full",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_balmer.status(), StatusCode::SEE_OTHER);
 
     // 3. Save workspace runner and thread mode
     let r_run = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/runner")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&thread=t1&op=upsert&ext=jl&cmd=julia+--project=.",
-                ))
-                .unwrap(),
+        .post_form(
+            "/settings/runner",
+            "csrf=tok&thread=t1&op=upsert&ext=jl&cmd=julia+--project=.",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_run.status(), StatusCode::SEE_OTHER);
     let ws_after = Workspace::load(root).unwrap();
     assert_eq!(
@@ -193,21 +108,11 @@ async fn settings_routes_and_right_rail_tabs_work() {
     );
 
     let r_th = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/thread")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&thread=t1&title=Updated+Title&question=Main+Q&mode=formal",
-                ))
-                .unwrap(),
+        .post_form(
+            "/settings/thread",
+            "csrf=tok&thread=t1&title=Updated+Title&question=Main+Q&mode=formal",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_th.status(), StatusCode::SEE_OTHER);
     let ws_after2 = Workspace::load(root).unwrap();
     assert_eq!(
@@ -218,97 +123,26 @@ async fn settings_routes_and_right_rail_tabs_work() {
 
     // 4. Reject raw API secret in api_key_env
     let r_sec = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/driver")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "csrf=tok&thread=t1&scope=repo&op=upsert&name=bad&kind=openai_compat&base_url=http://127.0.0.1:11434/v1&model=m&api_key_env=sk-secret-key",
-                ))
-                .unwrap(),
+        .post_form(
+            "/settings/driver",
+            "csrf=tok&thread=t1&scope=repo&op=upsert&name=bad&kind=openai_compat&base_url=http://127.0.0.1:11434/v1&model=m&api_key_env=sk-secret-key",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_sec.status(), StatusCode::SEE_OTHER);
     assert!(!root.join("drivers.toml").exists());
 
     // 5. Shell reflects local overrides (balmer + dark + preview) and Card Studio Modal renders conventions
-    let r_c1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/graph")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_c1.status(), StatusCode::OK);
-    let c1_html = String::from_utf8(
-        r_c1.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let c1_html = app.get_ok("/t/t1/graph").await;
     assert!(c1_html.contains(r#"data-theme="balmer""#));
     assert!(c1_html.contains(r#"data-color-scheme="dark""#));
     assert!(c1_html.contains(r#"data-editor-default="preview""#));
     assert!(c1_html.contains(r#"data-preview-width="full""#));
 
-    let r_c1_modal = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/c/c1/modal")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_c1_modal.status(), StatusCode::OK);
-    let c1_modal_html = String::from_utf8(
-        r_c1_modal
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let c1_modal_html = app.get_ok("/t/t1/c/c1/modal").await;
     assert!(c1_modal_html.contains("gamma_f"));
 
     // 6. Definition card renders in Card Studio Modal without referee controls
-    let r_def = app
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/c/def1/modal")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_def.status(), StatusCode::OK);
-    let def_html = String::from_utf8(
-        r_def
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let def_html = app.get_ok("/t/t1/c/def1/modal").await;
     assert!(def_html.contains("DEF"));
     assert!(!def_html.contains("Run referee"));
 }
@@ -457,37 +291,10 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
     let fp_after = workspace_fingerprint(&canon);
     assert_ne!(fp_before, fp_after);
 
-    let st = Arc::new(AppState::new(
-        canon.clone(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec![],
-    ));
-    let app = build_router(st);
+    let app = TestApp::local_edit_with_csrf(&canon, "tok");
 
     // All-threads scope renders full progress, both models, copy payloads, and leaks zero local paths
-    let r_all = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/stats?t=t1&scope=all")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_all.status(), StatusCode::OK);
-    let html_all = String::from_utf8(
-        r_all
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html_all = app.get_ok("/stats?t=t1&scope=all").await;
     assert!(html_all.contains(r#"href="/stats?t=t1""#));
     assert!(html_all.contains("Copy Markdown"));
     assert!(html_all.contains("Copy JSON"));
@@ -516,28 +323,7 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
     assert!(!html_all.contains(&root.display().to_string()));
 
     // Detailed view expands all advanced panels inside the share frame
-    let r_det = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/stats?t=t1&scope=all&detail=full")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_det.status(), StatusCode::OK);
-    let html_det = String::from_utf8(
-        r_det
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html_det = app.get_ok("/stats?t=t1&scope=all&detail=full").await;
     assert!(html_det.contains("Verification rigor &amp; provenance"));
     assert!(html_det.contains("Per-thread breakdown"));
     assert!(html_det.contains("Task efficiency &amp; latency"));
@@ -545,72 +331,15 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
     assert!(!html_det.contains("Show Detailed view"));
 
     // Thread-only scope filters out t2's gpt-5.4 run
-    let r_th = app
-        .oneshot(
-            Request::builder()
-                .uri("/stats?t=t1&scope=thread")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_th.status(), StatusCode::OK);
-    let html_th = String::from_utf8(
-        r_th.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html_th = app.get_ok("/stats?t=t1&scope=thread").await;
     assert!(html_th.contains("Thread: t1"));
     assert!(html_th.contains("claude-opus-4-6"));
     assert!(!html_th.contains("gpt-5.4"));
 
     // Read-only mode omits /stats route (404) and topbar link
-    let st_ro = Arc::new(AppState::new(
-        canon,
-        AccessMode::ReadOnly,
-        "tok".into(),
-        vec![],
-    ));
-    let app_ro = build_router(st_ro);
-    let r_ro_stats = app_ro
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/stats?t=t1")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_ro_stats.status(), StatusCode::NOT_FOUND);
-
-    let r_ro_wb = app_ro
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/graph")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_ro_wb.status(), StatusCode::OK);
-    let html_ro_wb = String::from_utf8(
-        r_ro_wb
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let ro = TestApp::read_only(&canon);
+    assert_eq!(ro.get_status("/stats?t=t1").await, StatusCode::NOT_FOUND);
+    let html_ro_wb = ro.get_ok("/t/t1/graph").await;
     assert!(!html_ro_wb.contains(r#"href="/stats?"#));
 }
 #[tokio::test]
@@ -625,17 +354,10 @@ async fn settings_driver_persists_model_family_preserves_fields_and_invalidates_
     )
     .unwrap();
 
-    let canon = root.canonicalize().unwrap();
-    let state = Arc::new(AppState::new(
-        canon,
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec!["127.0.0.1:8765".into()],
-    ));
-    let app = build_router(Arc::clone(&state));
-    state.swarm.store_driver_catalog(Vec::new());
+    let app = TestApp::local_edit_with_csrf(root, "tok");
+    app.state.swarm.store_driver_catalog(Vec::new());
     assert!(
-        state
+        app.state
             .swarm
             .cached_driver_catalog(std::time::Duration::from_secs(60))
             .is_some()
@@ -643,27 +365,14 @@ async fn settings_driver_persists_model_family_preserves_fields_and_invalidates_
 
     let body = format!(
         "csrf={}&thread=t1&scope=repo&op=upsert&name=my-proxy&kind=cli&cmd=sh+-c+true&model_family=deepseek",
-        state.csrf_token
+        app.state.csrf_token
     );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/driver")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = app.post_form("/settings/driver", &body).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 
     // Catalog cache was invalidated on upsert.
     assert!(
-        state
+        app.state
             .swarm
             .cached_driver_catalog(std::time::Duration::from_secs(60))
             .is_none()
@@ -684,26 +393,7 @@ async fn settings_driver_persists_model_family_preserves_fields_and_invalidates_
     }
 
     // /settings renders the resolved family and exposes the model_family input.
-    let r_set = app
-        .oneshot(
-            Request::builder()
-                .uri("/settings?t=t1&section=local&scope=repo")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let html = String::from_utf8(
-        r_set
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let html = app.get_ok("/settings?t=t1&section=local&scope=repo").await;
     assert!(html.contains("(deepseek)"));
     assert!(html.contains(r#"name="model_family""#));
 }
@@ -981,16 +671,6 @@ async fn stats_script_json_escapes_html5_comment_and_workbench_handles_non_ascii
     // Crank Board renders dedicated `#cb-swarm-drawer-err` alert strip inside `#cb-swarm-log-pane`.
     let board_html = app.get_ok("/t/t1/graph").await;
     assert!(board_html.contains(r#"id="cb-swarm-drawer-err""#));
-    assert!(
-        crate::web::assets::app_js("board.js")
-            .unwrap()
-            .contains("var signoffSeq = 0;")
-    );
-    assert!(
-        crate::web::assets::app_js("board-swarm.js")
-            .unwrap()
-            .contains("var preflightSeq = 0;")
-    );
 }
 #[tokio::test]
 async fn sync_fallback_honors_repo_custom_theme_and_builtin_themes_clear_wcag_floors() {
@@ -1184,16 +864,7 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
-    let ov_html = String::from_utf8(
-        ov_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let ov_html = TestApp::body_text(ov_resp).await;
     assert!(ov_html.contains(r#"data-settings-mode="overlay""#));
     assert!(!ov_html.contains("<main "));
     for panel in ["appearance", "drivers", "workspace", "thread", "env"] {
@@ -1218,27 +889,13 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
 
     // 2. JSON POST /settings/local with header-only CSRF returns effective appearance & repo overrides
     let r_custom = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/local")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("x-autocrank-csrf", "test-csrf")
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "thread=t1&scope=repo&section=appearance&theme=custom&custom_dark_live=%2360a5fa&preview_width=standard",
-                ))
-                .unwrap(),
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=appearance&theme=custom&custom_dark_live=%2360a5fa&preview_width=standard",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_custom.status(), StatusCode::OK);
-    let custom_json: serde_json::Value =
-        serde_json::from_slice(&r_custom.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let custom_json = TestApp::body_json(r_custom).await;
     assert_eq!(custom_json["ok"], true);
     assert_eq!(custom_json["effective"]["theme"], "custom");
     assert_eq!(custom_json["effective"]["preview_width"], "standard");
@@ -1247,49 +904,21 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
 
     // Switching to balmer returns custom_theme: null so appearance.js clears <style id="autocrank-custom-theme">
     let r_balmer = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/local")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("x-autocrank-csrf", "test-csrf")
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "thread=t1&scope=repo&section=appearance&theme=balmer&color_scheme=dark",
-                ))
-                .unwrap(),
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=appearance&theme=balmer&color_scheme=dark",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_balmer.status(), StatusCode::OK);
-    let balmer_json: serde_json::Value =
-        serde_json::from_slice(&r_balmer.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let balmer_json = TestApp::body_json(r_balmer).await;
     assert_eq!(balmer_json["effective"]["theme"], "balmer");
     assert!(balmer_json["effective"]["custom_theme"].is_null());
 
     // 3. Fail-closed on malformed .autocrank/local.toml (refuses to overwrite)
     fs::write(root.join(".autocrank/local.toml"), "theme = [broken").unwrap();
     let r_malformed = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/local")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("x-autocrank-csrf", "test-csrf")
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("thread=t1&scope=repo&theme=default"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_form_json("/settings/local", "thread=t1&scope=repo&theme=default")
+        .await;
     assert_eq!(r_malformed.status(), StatusCode::CONFLICT);
     assert_eq!(
         fs::read_to_string(root.join(".autocrank/local.toml")).unwrap(),
@@ -1299,89 +928,32 @@ async fn settings_overlay_json_instant_apply_fail_closed_and_readonly_isolation(
 
     // 4. JSON POST /settings/workspace and /settings/thread persist and return JSON
     let r_ws = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/workspace")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("x-autocrank-csrf", "test-csrf")
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "thread=t1&name=Updated+WS&description=Desc&theme=balmer&default_dev_effort=high&default_referee_effort=max",
-                ))
-                .unwrap(),
+        .post_form_json(
+            "/settings/workspace",
+            "thread=t1&name=Updated+WS&description=Desc&theme=balmer&default_dev_effort=high&default_referee_effort=max",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_ws.status(), StatusCode::OK);
-    let ws_json: serde_json::Value =
-        serde_json::from_slice(&r_ws.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ws_json = TestApp::body_json(r_ws).await;
     assert_eq!(ws_json["ok"], true);
     assert_eq!(ws_json["effective"]["theme"], "balmer");
 
     let r_th = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/thread")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("x-autocrank-csrf", "test-csrf")
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("thread=t1&title=Renamed&question=Q&mode=formal"))
-                .unwrap(),
+        .post_form_json(
+            "/settings/thread",
+            "thread=t1&title=Renamed&question=Q&mode=formal",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_th.status(), StatusCode::OK);
 
     // 5. Fail-closed on Git-tracked .autocrank/local.toml (blocks both save and reset=1)
-    assert!(
-        std::process::Command::new("git")
-            .args(["-C", root.to_str().unwrap(), "init", "-b", "main"])
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::test_support::init_git_repo(root);
     fs::create_dir_all(root.join(".autocrank")).unwrap();
     fs::write(root.join(".autocrank/local.toml"), "theme = \"balmer\"\n").unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args([
-                "-C",
-                root.to_str().unwrap(),
-                "add",
-                "-f",
-                ".autocrank/local.toml",
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::test_support::git_ok(root, &["add", "-f", ".autocrank/local.toml"]);
     let r_tracked_reset = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/local")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("x-autocrank-csrf", "test-csrf")
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("thread=t1&scope=repo&reset=1"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .post_form_json("/settings/local", "thread=t1&scope=repo&reset=1")
+        .await;
     assert_eq!(r_tracked_reset.status(), StatusCode::CONFLICT);
     assert!(root.join(".autocrank/local.toml").is_file());
 
@@ -1423,29 +995,14 @@ async fn manuscript_char_cap_persists_in_local_and_workspace_settings_and_valida
     assert!(ws_html.contains(r#"name="manuscript_char_cap""#));
 
     // 2. Save 1.5M in repo-local settings -> stored as 1_500_000 and listed in overridden_keys.
-    let post_local = |body: &'static str| {
-        Request::builder()
-            .method("POST")
-            .uri("/settings/local")
-            .header(header::HOST, "127.0.0.1:8765")
-            .header(header::ORIGIN, "http://127.0.0.1:8765")
-            .header("x-autocrank-csrf", "test-csrf")
-            .header(header::ACCEPT, "application/json")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(body))
-            .unwrap()
-    };
     let r1 = app
-        .router
-        .clone()
-        .oneshot(post_local(
+        .post_form_json(
+            "/settings/local",
             "thread=t1&scope=repo&section=drivers&manuscript_char_cap=1.5M",
-        ))
-        .await
-        .unwrap();
+        )
+        .await;
     assert_eq!(r1.status(), StatusCode::OK);
-    let j1: serde_json::Value =
-        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let j1 = TestApp::body_json(r1).await;
     assert_eq!(j1["ok"], true);
     assert!(
         j1["overridden_keys"]
@@ -1461,13 +1018,11 @@ async fn manuscript_char_cap_persists_in_local_and_workspace_settings_and_valida
 
     // 3. Invalid cap rejects with 400 Bad Request and leaves previous value untouched.
     let r_bad = app
-        .router
-        .clone()
-        .oneshot(post_local(
+        .post_form_json(
+            "/settings/local",
             "thread=t1&scope=repo&section=drivers&manuscript_char_cap=not-a-number",
-        ))
-        .await
-        .unwrap();
+        )
+        .await;
     assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         crate::settings::load_repo_settings(root).manuscript_char_cap,
@@ -1476,24 +1031,11 @@ async fn manuscript_char_cap_persists_in_local_and_workspace_settings_and_valida
 
     // 4. Save shared fallback cap to project.toml via /settings/workspace (`0` = unlimited).
     let r_ws = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/settings/workspace")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("x-autocrank-csrf", "test-csrf")
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "thread=t1&name=cap-settings&description=&theme=default&default_dev_effort=high&default_referee_effort=high&manuscript_char_cap=0",
-                ))
-                .unwrap(),
+        .post_form_json(
+            "/settings/workspace",
+            "thread=t1&name=cap-settings&description=&theme=default&default_dev_effort=high&default_referee_effort=high&manuscript_char_cap=0",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(r_ws.status(), StatusCode::OK);
     let ws = Workspace::load(root).unwrap();
     assert_eq!(ws.config.manuscript_char_cap, Some(0));

@@ -177,8 +177,7 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
         .post_form_json(&format!("/library/{sid}/e/{ex_slug}/verify"), "csrf=tok")
         .await;
     assert_eq!(r_verify.status(), StatusCode::OK);
-    let v_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_verify).await).unwrap();
+    let v_json = TestApp::body_json(r_verify).await;
     assert_eq!(v_json["ok"], true);
     assert_eq!(v_json["status"], "verified");
     assert!(
@@ -194,8 +193,7 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
         )
         .await;
     assert_eq!(r_undo.status(), StatusCode::OK);
-    let undo_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_undo).await).unwrap();
+    let undo_json = TestApp::body_json(r_undo).await;
     assert_eq!(undo_json["ok"], true);
     assert_eq!(undo_json["status"], "draft");
     assert!(
@@ -262,8 +260,7 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
         )
         .await;
     assert_eq!(r_unsus.status(), StatusCode::OK);
-    let u_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_unsus).await).unwrap();
+    let u_json = TestApp::body_json(r_unsus).await;
     assert_eq!(u_json["ok"], true);
     assert_eq!(u_json["suspect"], false);
 
@@ -358,26 +355,10 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     )
     .unwrap();
 
-    let state = Arc::new(AppState::new(
-        dir.path().canonicalize().unwrap(),
-        AccessMode::LocalEdit,
-        "tok".into(),
-        vec![],
-    ));
-    let app = build_router(state);
+    let app = TestApp::local_edit_with_csrf(dir.path(), "tok");
 
     // 1. Vendored asset gets max-age cache; app.css gets ETag + 304 Not Modified
-    let r_katex = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/assets/katex.min.js")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_katex = app.get("/assets/katex.min.js").await;
     assert_eq!(r_katex.status(), StatusCode::OK);
     assert!(
         r_katex
@@ -389,17 +370,7 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
             .contains("max-age=86400")
     );
 
-    let r_css = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/assets/app.css")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_css = app.get("/assets/app.css").await;
     assert_eq!(r_css.status(), StatusCode::OK);
     let css_etag = r_css
         .headers()
@@ -409,11 +380,12 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
         .unwrap()
         .to_string();
     let r_css_304 = app
+        .router
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/assets/app.css")
-                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::HOST, &app.host)
                 .header(header::IF_NONE_MATCH, &css_etag)
                 .body(Body::empty())
                 .unwrap(),
@@ -423,17 +395,7 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     assert_eq!(r_css_304.status(), StatusCode::NOT_MODIFIED);
 
     // 2. Library PDF blob gets private max-age + ETag + 304 Not Modified
-    let r_pdf = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/library/pdf/paper")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_pdf = app.get("/library/pdf/paper").await;
     assert_eq!(r_pdf.status(), StatusCode::OK);
     let pdf_etag = r_pdf
         .headers()
@@ -452,11 +414,12 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
             .contains("max-age=3600")
     );
     let r_pdf_304 = app
+        .router
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/library/pdf/paper")
-                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::HOST, &app.host)
                 .header(header::IF_NONE_MATCH, &pdf_etag)
                 .body(Body::empty())
                 .unwrap(),
@@ -466,17 +429,7 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     assert_eq!(r_pdf_304.status(), StatusCode::NOT_MODIFIED);
 
     // 3. Legacy card URL returns 307 redirect to Board; Card Studio modal fragment returns 200
-    let r_wb_html = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/c/lem-b")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_wb_html = app.get("/t/t1/c/lem-b").await;
     assert_eq!(r_wb_html.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(
         r_wb_html
@@ -486,38 +439,18 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
         Some("/t/t1/graph?card=lem-b")
     );
 
-    let r_modal = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/c/lem-b/modal")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_modal.status(), StatusCode::OK);
-    let modal_html = String::from_utf8(
-        r_modal
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let modal_html = app.get_ok("/t/t1/c/lem-b/modal").await;
     assert!(modal_html.contains("Lemma B"));
     assert!(modal_html.contains("lem-a"));
 
     // 4. Library partial header returns LibraryWorkspaceSnapshot JSON with PDF & page metadata
     let r_lib_part = app
+        .router
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/library/paper/e/thm-1")
-                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::HOST, &app.host)
                 .header("x-autocrank-partial", "1")
                 .body(Body::empty())
                 .unwrap(),
@@ -529,9 +462,7 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
         r_lib_part.headers().get(header::VARY).unwrap(),
         "X-Autocrank-Partial"
     );
-    let lib_json: serde_json::Value =
-        serde_json::from_slice(&r_lib_part.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+    let lib_json = TestApp::body_json(r_lib_part).await;
     assert_eq!(lib_json["active_thread"], "t1");
     assert!(
         !lib_json["version_etag"].as_str().unwrap().is_empty(),
@@ -558,10 +489,12 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     assert_eq!(thm2["page_start"], 49);
 
     let r_src_part = app
+        .router
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/library/paper")
-                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::HOST, &app.host)
                 .header("x-autocrank-partial", "1")
                 .body(Body::empty())
                 .unwrap(),
@@ -569,9 +502,7 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
         .await
         .unwrap();
     assert_eq!(r_src_part.status(), StatusCode::OK);
-    let src_json: serde_json::Value =
-        serde_json::from_slice(&r_src_part.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+    let src_json = TestApp::body_json(r_src_part).await;
     assert_eq!(src_json["sources"][0]["id"], "paper");
     assert_eq!(src_json["sources"][0]["has_pdf"], true);
 }
@@ -827,62 +758,15 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
     init_workspace(root, "lib-nonarxiv", "t1", VerificationMode::Informal).unwrap();
 
     let csrf = "test-csrf-nonarxiv";
-    let mk_router = |mode: AccessMode| {
-        let st = Arc::new(AppState::new(
-            root.canonicalize().unwrap(),
-            mode,
-            csrf.into(),
-            vec!["127.0.0.1:8765".into()],
-        ));
-        build_router(st)
-    };
-    let app = mk_router(AccessMode::LocalEdit);
-
-    let post_form = |router: axum::Router, uri: &'static str, body: String| async move {
-        router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header(header::HOST, "127.0.0.1:8765")
-                    .header(header::ORIGIN, "http://127.0.0.1:8765")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-    };
-    let get_html = |router: axum::Router, uri: String| async move {
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .uri(&uri)
-                    .header(header::HOST, "127.0.0.1:8765")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "GET {uri} failed");
-        String::from_utf8(
-            resp.into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap()
-    };
+    let app = TestApp::local_edit_with_csrf(root, csrf);
 
     // 1. Empty quick add redirects cleanly to /library?err=... and renders flash error banner
-    let err_resp = post_form(
-        app.clone(),
-        "/library/add-source",
-        format!("csrf={csrf}&mode=quick&target="),
-    )
-    .await;
+    let err_resp = app
+        .post_form(
+            "/library/add-source",
+            &format!("csrf={csrf}&mode=quick&target="),
+        )
+        .await;
     assert_eq!(err_resp.status(), StatusCode::SEE_OTHER);
     let err_loc = err_resp
         .headers()
@@ -895,19 +779,19 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
         err_loc.starts_with("/library?err="),
         "expected /library?err= redirect, got {err_loc}"
     );
-    let err_html = get_html(app.clone(), err_loc).await;
+    let err_html = app.get_ok(&err_loc).await;
     assert!(err_html.contains("alert error"));
     assert!(err_html.contains("id=\"lib-add-dialog\""));
 
     // 2a. Manual reference with javascript: URL is rejected at ingestion with /library?err=...
-    let xss_resp = post_form(
-        app.clone(),
-        "/library/add-source",
-        format!(
-            "csrf={csrf}&mode=manual&kind=book&id=hartshorne&citation=R.+Hartshorne&url=javascript%3Aalert(1)"
-        ),
-    )
-    .await;
+    let xss_resp = app
+        .post_form(
+            "/library/add-source",
+            &format!(
+                "csrf={csrf}&mode=manual&kind=book&id=hartshorne&citation=R.+Hartshorne&url=javascript%3Aalert(1)"
+            ),
+        )
+        .await;
     assert_eq!(xss_resp.status(), StatusCode::SEE_OTHER);
     assert!(
         xss_resp
@@ -920,14 +804,14 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
     );
 
     // 2b. Valid manual book reference succeeds and redirects to /library/hartshorne
-    let man_resp = post_form(
-        app.clone(),
-        "/library/add-source",
-        format!(
-            "csrf={csrf}&mode=manual&kind=book&id=hartshorne&citation=R.+Hartshorne%2C+Algebraic+Geometry+(1977)&doi=10.1007%2F978-1-4757-3849-0&identifier=ISBN+0-387-90244-9"
-        ),
-    )
-    .await;
+    let man_resp = app
+        .post_form(
+            "/library/add-source",
+            &format!(
+                "csrf={csrf}&mode=manual&kind=book&id=hartshorne&citation=R.+Hartshorne%2C+Algebraic+Geometry+(1977)&doi=10.1007%2F978-1-4757-3849-0&identifier=ISBN+0-387-90244-9"
+            ),
+        )
+        .await;
     assert_eq!(man_resp.status(), StatusCode::SEE_OTHER);
     assert!(
         man_resp
@@ -953,12 +837,12 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
     std::fs::write(&idx_path, patched).unwrap();
 
     // 3. Create excerpt with composite locator (§II.5, p. 112)
-    let ex_resp = post_form(
-        app.clone(),
-        "/library/hartshorne/excerpts/new",
-        format!("csrf={csrf}&title=Theorem+II.5.1&locator=%C2%A7II.5%2C+p.+112"),
-    )
-    .await;
+    let ex_resp = app
+        .post_form(
+            "/library/hartshorne/excerpts/new",
+            &format!("csrf={csrf}&title=Theorem+II.5.1&locator=%C2%A7II.5%2C+p.+112"),
+        )
+        .await;
     assert_eq!(ex_resp.status(), StatusCode::SEE_OTHER);
     let ex_loc = ex_resp
         .headers()
@@ -967,7 +851,7 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
         .to_str()
         .unwrap()
         .to_string();
-    let ex_html = get_html(app.clone(), ex_loc.clone()).await;
+    let ex_html = app.get_ok(&ex_loc).await;
     assert!(ex_html.contains("§II.5, p. 112"));
     assert!(ex_html.contains("https://doi.org/10.1007/978-1-4757-3849-0"));
     assert!(!ex_html.contains("javascript:alert(1)"));
@@ -981,12 +865,12 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
     );
 
     // 4. Quick add stacks:004Z redirects straight to /library/stacks-project/e/tag-004z
-    let st_resp = post_form(
-        app.clone(),
-        "/library/add-source",
-        format!("csrf={csrf}&mode=quick&target=stacks%3A004Z"),
-    )
-    .await;
+    let st_resp = app
+        .post_form(
+            "/library/add-source",
+            &format!("csrf={csrf}&mode=quick&target=stacks%3A004Z"),
+        )
+        .await;
     assert_eq!(st_resp.status(), StatusCode::SEE_OTHER);
     assert!(
         st_resp
@@ -997,17 +881,17 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
             .unwrap()
             .starts_with("/library/stacks-project/e/tag-004z")
     );
-    let st_html = get_html(app.clone(), "/library/stacks-project/e/tag-004z".into()).await;
+    let st_html = app.get_ok("/library/stacks-project/e/tag-004z").await;
     assert!(st_html.contains("Tag 004Z"));
     assert!(st_html.contains("https://stacks.math.columbia.edu/tag/004Z"));
 
     // 5. Quick add kerodon:0003 + mathlib:Mathlib.Data.Nat.Prime#Nat.prime_def_lt
-    let ker_resp = post_form(
-        app.clone(),
-        "/library/add-source",
-        format!("csrf={csrf}&mode=quick&target=kerodon%3A0003"),
-    )
-    .await;
+    let ker_resp = app
+        .post_form(
+            "/library/add-source",
+            &format!("csrf={csrf}&mode=quick&target=kerodon%3A0003"),
+        )
+        .await;
     assert_eq!(ker_resp.status(), StatusCode::SEE_OTHER);
     assert!(
         ker_resp
@@ -1018,14 +902,14 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
             .unwrap()
             .starts_with("/library/kerodon/e/tag-0003")
     );
-    let ml_resp = post_form(
-        app.clone(),
-        "/library/add-source",
-        format!(
-            "csrf={csrf}&mode=quick&target=mathlib%3AMathlib.Data.Nat.Prime%23Nat.prime_def_lt"
-        ),
-    )
-    .await;
+    let ml_resp = app
+        .post_form(
+            "/library/add-source",
+            &format!(
+                "csrf={csrf}&mode=quick&target=mathlib%3AMathlib.Data.Nat.Prime%23Nat.prime_def_lt"
+            ),
+        )
+        .await;
     assert_eq!(ml_resp.status(), StatusCode::SEE_OTHER);
     let ml_loc = ml_resp
         .headers()
@@ -1037,14 +921,14 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
     assert!(ml_loc.starts_with("/library/mathlib4/e/"));
 
     // 6. Paste BibTeX via dialog tab and verify collapsible BibTeX renders
-    let bib_resp = post_form(
-        app.clone(),
-        "/library/add-source",
-        format!(
-            "csrf={csrf}&mode=bibtex&bibtex=%40article%7BSerre1955%2C+author+%3D+%7BSerre%2C+Jean-Pierre%7D%2C+title+%3D+%7BFAC%7D%2C+year+%3D+%7B1955%7D%7D"
-        ),
-    )
-    .await;
+    let bib_resp = app
+        .post_form(
+            "/library/add-source",
+            &format!(
+                "csrf={csrf}&mode=bibtex&bibtex=%40article%7BSerre1955%2C+author+%3D+%7BSerre%2C+Jean-Pierre%7D%2C+title+%3D+%7BFAC%7D%2C+year+%3D+%7B1955%7D%7D"
+            ),
+        )
+        .await;
     assert_eq!(bib_resp.status(), StatusCode::SEE_OTHER);
     let bib_loc = bib_resp
         .headers()
@@ -1053,7 +937,7 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
         .to_str()
         .unwrap()
         .to_string();
-    let bib_html = get_html(app.clone(), bib_loc).await;
+    let bib_html = app.get_ok(&bib_loc).await;
     assert!(bib_html.contains("BibTeX"));
     assert!(bib_html.contains("Serre1955"));
 
@@ -1065,13 +949,13 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
     )
     .unwrap();
     crate::library::attach_transcript(root, "hartshorne", &tr_src).unwrap();
-    let tr_html = get_html(app.clone(), ex_loc.clone()).await;
+    let tr_html = app.get_ok(&ex_loc).await;
     assert!(tr_html.contains("lib-transcript-body"));
     assert!(tr_html.contains("SECTION II.5"));
 
     // 8. Read-only mode strips <dialog id="lib-add-dialog"> and POST forms
-    let ro_app = mk_router(AccessMode::ReadOnly);
-    let ro_html = get_html(ro_app, ex_loc).await;
+    let ro_app = TestApp::read_only(root);
+    let ro_html = ro_app.get_ok(&ex_loc).await;
     assert!(!ro_html.contains("id=\"lib-add-dialog\""));
     assert!(!ro_html.to_ascii_lowercase().contains("method=\"post\""));
 
@@ -1140,54 +1024,11 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
     .unwrap();
 
     let csrf = "csrf-wf-4";
-    let mk_router = |mode: AccessMode| {
-        let st = Arc::new(AppState::new(
-            root.canonicalize().unwrap(),
-            mode,
-            csrf.into(),
-            vec!["127.0.0.1:8765".into()],
-        ));
-        build_router(st)
-    };
-    let app = mk_router(AccessMode::LocalEdit);
-    let ro_app = mk_router(AccessMode::ReadOnly);
-
-    let get_resp = |router: axum::Router, uri: &str| {
-        let uri = uri.to_string();
-        async move {
-            let resp = router
-                .oneshot(
-                    Request::builder()
-                        .uri(&uri)
-                        .header(header::HOST, "127.0.0.1:8765")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let status = resp.status();
-            let ctype = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let body = String::from_utf8(
-                resp.into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .to_vec(),
-            )
-            .unwrap();
-            (status, ctype, body)
-        }
-    };
+    let app = TestApp::local_edit_with_csrf(root, csrf);
+    let ro_app = TestApp::read_only(root);
 
     // 1. Server-side `?t=t2` sets active thread on Library, renders Copy excerpt + pending verify count
-    let (st_a, _, html_a) = get_resp(app.clone(), "/library/paper/e/ex-a?t=t2").await;
-    assert_eq!(st_a, StatusCode::OK);
+    let html_a = app.get_ok("/library/paper/e/ex-a?t=t2").await;
     assert!(
         html_a.contains(r#"value="t2" selected>t2 (informal)</option>"#)
             || html_a
@@ -1202,13 +1043,19 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
     assert_eq!(boot_a["initial_tab"], "reader");
 
     // 2. Read-only mode exposes Copy excerpt + context-prompt endpoint; StaticExport omits Copy excerpt
-    let (st_ro, _, html_ro) = get_resp(ro_app.clone(), "/library/paper/e/ex-a?t=t2").await;
-    assert_eq!(st_ro, StatusCode::OK);
+    let html_ro = ro_app.get_ok("/library/paper/e/ex-a?t=t2").await;
     assert!(html_ro.contains("Copy excerpt"));
     assert!(html_ro.contains(r#"data-read-only="1""#));
 
-    let (st_cp, ct_cp, body_cp) = get_resp(ro_app, "/library/paper/e/ex-a/context-prompt").await;
-    assert_eq!(st_cp, StatusCode::OK);
+    let resp_cp = ro_app.get("/library/paper/e/ex-a/context-prompt").await;
+    assert_eq!(resp_cp.status(), StatusCode::OK);
+    let ct_cp = resp_cp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body_cp = TestApp::body_text(resp_cp).await;
     assert!(ct_cp.starts_with("text/plain"));
     assert!(body_cp.contains("Statement of first lemma."));
     assert!(body_cp.contains("Hartshorne II.5"));
@@ -1223,19 +1070,11 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
 
     // 3. `Verify & next` verifies ex-a and jumps straight to ex-b while preserving `?t=t2`
     let v1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/library/paper/e/ex-a/verify")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf}&advance=1&t=t2")))
-                .unwrap(),
+        .post_form(
+            "/library/paper/e/ex-a/verify",
+            &format!("csrf={csrf}&advance=1&t=t2"),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(v1.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         v1.headers()
@@ -1247,7 +1086,7 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
     );
 
     // Now on ex-b (last unverified excerpt), pending Verify counter drops to 1
-    let (_, _, html_b) = get_resp(app.clone(), "/library/paper/e/ex-b?t=t2").await;
+    let html_b = app.get_ok("/library/paper/e/ex-b?t=t2").await;
     assert!(html_b.contains(r#"id="lib-cnt-verify">1</span>"#));
     let boot_b = extract_library_boot_json(&html_b);
     assert_eq!(
@@ -1261,19 +1100,11 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
 
     // Verifying ex-b with advance=1 reports All excerpts verified and keeps `&t=t2`
     let v2 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/library/paper/e/ex-b/verify")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf}&advance=1&t=t2")))
-                .unwrap(),
+        .post_form(
+            "/library/paper/e/ex-b/verify",
+            &format!("csrf={csrf}&advance=1&t=t2"),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(v2.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         v2.headers()
@@ -1286,19 +1117,11 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
 
     // 4. Audit as claim in `t2` carries excerpt notes into the new card's `## Notes`
     let aud = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/library/paper/e/ex-a/audit")
-                .header(header::HOST, "127.0.0.1:8765")
-                .header(header::ORIGIN, "http://127.0.0.1:8765")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf}&thread=t2")))
-                .unwrap(),
+        .post_form(
+            "/library/paper/e/ex-a/audit",
+            &format!("csrf={csrf}&thread=t2"),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(aud.status(), StatusCode::SEE_OTHER);
     let loc = aud
         .headers()
@@ -1722,8 +1545,7 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
         .await
         .unwrap();
     assert_eq!(partial_resp.status(), StatusCode::OK);
-    let p_bytes = partial_resp.into_body().collect().await.unwrap().to_bytes();
-    let p_json: serde_json::Value = serde_json::from_slice(&p_bytes).unwrap();
+    let p_json = TestApp::body_json(partial_resp).await;
     assert_eq!(p_json["sources"].as_array().unwrap().len(), 1);
     assert_eq!(
         p_json["sources"][0]["excerpts"][0]["slug"],
@@ -1957,7 +1779,7 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "POST {uri}");
-        let v: serde_json::Value = serde_json::from_str(&TestApp::body_text(resp).await).unwrap();
+        let v = TestApp::body_json(resp).await;
         assert!(
             v["error"].as_str().is_some(),
             "expected JSON error on {uri}"
@@ -1965,8 +1787,7 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
     }
     let bad_slug_land = app.post_json("/api/swarm/r1/land/bad%20t/c1", "{}").await;
     assert_eq!(bad_slug_land.status(), StatusCode::BAD_REQUEST);
-    let land_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(bad_slug_land).await).unwrap();
+    let land_json = TestApp::body_json(bad_slug_land).await;
     assert!(land_json["error"].as_str().unwrap().contains("Invalid"));
 
     // 3. Library verify/suspect return JSON `{ "error": ... }` on 403/400 when `Accept: application/json`.
@@ -1987,29 +1808,17 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
         .await
         .unwrap();
     assert_eq!(bad_csrf_verify.status(), StatusCode::FORBIDDEN);
-    let v_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(bad_csrf_verify).await).unwrap();
+    let v_json = TestApp::body_json(bad_csrf_verify).await;
     assert!(v_json["error"].as_str().is_some());
 
     let bad_suspect_val = app
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/library/p1/e/theorem-1/suspect")
-                .header(header::HOST, &app.host)
-                .header(header::ORIGIN, format!("http://{}", app.host))
-                .header(header::ACCEPT, "application/json")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("csrf=test-csrf&suspect=maybe"))
-                .unwrap(),
+        .post_form_json(
+            "/library/p1/e/theorem-1/suspect",
+            "csrf=test-csrf&suspect=maybe",
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(bad_suspect_val.status(), StatusCode::BAD_REQUEST);
-    let s_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(bad_suspect_val).await).unwrap();
+    let s_json = TestApp::body_json(bad_suspect_val).await;
     assert!(
         s_json["error"]
             .as_str()
@@ -2496,7 +2305,7 @@ async fn library_v53_apis_suspect_guard_atomic_commit_structured_edit_search_and
     // 2. Clear scan flags via POST /library/{s}/clear-flags
     let r_cf = app.post_json("/library/spec25/clear-flags", "{}").await;
     assert_eq!(r_cf.status(), StatusCode::OK);
-    let cf_json: serde_json::Value = serde_json::from_str(&TestApp::body_text(r_cf).await).unwrap();
+    let cf_json = TestApp::body_json(r_cf).await;
     assert_eq!(cf_json["ok"], true);
     assert_eq!(cf_json["cleared"], 1);
     assert!(
@@ -2671,8 +2480,7 @@ async fn library_v53_apis_suspect_guard_atomic_commit_structured_edit_search_and
         )
         .await;
     assert_eq!(r_commit_ok.status(), StatusCode::OK);
-    let ok_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_commit_ok).await).unwrap();
+    let ok_json = TestApp::body_json(r_commit_ok).await;
     assert_eq!(
         ok_json["verified"],
         serde_json::json!(["spec25#suspect-bound"])
@@ -2882,8 +2690,7 @@ pdf_blob = "blobs/missing-paper.pdf"
         )
         .await;
     assert_eq!(r_edit.status(), StatusCode::OK);
-    let edit_json: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_edit).await).unwrap();
+    let edit_json = TestApp::body_json(r_edit).await;
     let new_sha = edit_json["raw_sha256"].as_str().unwrap();
     let on_disk =
         fs::read_to_string(root.join(format!("library/excerpts/missing-paper/{ex_slug}.md")))

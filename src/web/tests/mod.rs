@@ -302,10 +302,35 @@ impl TestApp {
         )
     }
 
+    pub(super) async fn body_json(resp: Response) -> serde_json::Value {
+        let txt = Self::body_text(resp).await;
+        serde_json::from_str(&txt)
+            .unwrap_or_else(|e| panic!("invalid JSON response: {e}\nbody={txt}"))
+    }
+
     pub(super) async fn get_json(&self, uri: &str) -> serde_json::Value {
         let txt = self.get_ok(uri).await;
         serde_json::from_str(&txt)
             .unwrap_or_else(|e| panic!("GET {uri} invalid JSON: {e}\nbody={txt}"))
+    }
+
+    pub(super) async fn post_form_async(&self, uri: &str, body: &str) -> Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, &self.host)
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .header("x-autocrank-csrf", &self.state.csrf_token)
+                    .header("x-autocrank-async", "1")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
     pub(super) async fn post_form_with_csrf(
@@ -351,25 +376,7 @@ impl TestApp {
 }
 
 pub(super) fn git_init_and_commit(root: &std::path::Path) {
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.email", "test@example.com"],
-        &["config", "user.name", "Test User"],
-        &["add", "-A"],
-        &["commit", "-m", "init"],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    crate::test_support::init_git_repo_and_commit(root, "init");
 }
 
 pub(super) async fn wait_for_file(path: &std::path::Path, timeout: std::time::Duration) -> bool {
