@@ -773,16 +773,9 @@ pub fn resolve_local_pdf_blob(root: &Path, slug: &str, src: &LibrarySource) -> R
     if normals.len() < 2 || normals[0] != "blobs" {
         bail!("invalid pdf_blob path `{pdf_rel}`: must reside strictly inside library/blobs/");
     }
-    let lib_dir = root.join("library");
-    let blobs_dir = lib_dir.join("blobs");
-    let lib_c = lib_dir
-        .canonicalize()
-        .with_context(|| format!("canonicalize {}", lib_dir.display()))?;
-    let blobs_c = blobs_dir
-        .canonicalize()
-        .with_context(|| format!("canonicalize {}", blobs_dir.display()))?;
-    if !blobs_c.starts_with(&lib_c) {
-        bail!("library/blobs escapes library root");
+    let blobs_c = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
+    if !blobs_c.is_dir() {
+        bail!("library/blobs missing");
     }
     let mut entry_path = blobs_c.clone();
     for seg in &normals[1..normals.len() - 1] {

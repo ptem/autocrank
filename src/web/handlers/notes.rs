@@ -182,8 +182,11 @@ pub async fn save_note_handler(
             "Only .md, .tex, and .typ notes can be edited here",
         );
     }
-    let notes_dir = state.root.join("threads").join(&thread).join("notes");
-    let path = match safe_join(&notes_dir, &form.file) {
+    let path = match crate::fsutil::safe_join_anchored(
+        &state.root,
+        &format!("threads/{thread}/notes"),
+        &form.file,
+    ) {
         Ok(p) => p,
         Err(e) => return save_err_response(&headers, StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -425,7 +428,7 @@ pub async fn verify_manuscript_handler(
 
 // ---------- Research Lab figure assets, status polling, Copy brief & Crystallize ----------
 
-pub(crate) const MAX_FIGURE_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) use crate::fsutil::{MAX_FIGURE_BYTES, find_blocked_external_resource};
 const HTML_FIGURE_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 const SVG_FIGURE_CSP: &str =
     "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
@@ -439,13 +442,17 @@ pub async fn note_asset_handler(
     AxPath((thread, rel)): AxPath<(String, String)>,
 ) -> Result<Response, Response> {
     let ws = load_ws_api(&state)?;
-    let td = require_thread(&ws, &thread)?;
+    let _td = require_thread(&ws, &thread)?;
     let clean = rel.trim_start_matches('/');
     if clean.is_empty() || clean.contains("..") || clean.contains('\\') {
         return Err((StatusCode::BAD_REQUEST, "Invalid figure path").into_response());
     }
-    let fig_dir = td.dir.join("notes/figures");
-    let path = safe_join(&fig_dir, clean).map_err(|_| {
+    let path = crate::fsutil::safe_join_anchored(
+        &ws.root,
+        &format!("threads/{thread}/notes/figures"),
+        clean,
+    )
+    .map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             "Figure path escapes notes/figures/",
@@ -520,172 +527,6 @@ pub async fn note_asset_handler(
     }
 }
 
-/// Scan `.html` source for external `http(s)://` or protocol-relative `//` resource-loading
-/// constructs (`<script src=`, `<link href=`, `@import`, `fetch(`, `XMLHttpRequest`, dynamic
-/// `import(`, static ES `import ... from`) across multi-line markup while ignoring XML namespaces
-/// and literal URLs in prose/captions.
-pub(crate) fn find_blocked_external_resource(html: &str) -> Option<(usize, String)> {
-    let low = html.to_ascii_lowercase();
-    if let Some(hit) = scan_html_tag_attr_url(html, &low, "<script", "src") {
-        return Some(hit);
-    }
-    if let Some(hit) = scan_html_tag_attr_url(html, &low, "<link", "href") {
-        return Some(hit);
-    }
-    if let Some(hit) = scan_keyword_external_url(html, &low, "@import") {
-        return Some(hit);
-    }
-    for kw in ["fetch(", "import(", ".open("] {
-        if let Some(hit) = scan_call_external_url(html, &low, kw) {
-            return Some(hit);
-        }
-    }
-    scan_es_module_from_url(html, &low)
-}
-
-fn line_number_at(s: &str, byte_idx: usize) -> usize {
-    s.as_bytes()[..byte_idx.min(s.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
-}
-
-fn is_blocked_external_url(url: &str) -> bool {
-    let u = url.trim().to_ascii_lowercase();
-    if u.starts_with("http://www.w3.org/") || u.starts_with("https://www.w3.org/") {
-        return false;
-    }
-    u.starts_with("https://")
-        || u.starts_with("http://")
-        || (u.starts_with("//") && u.len() > 2 && !u[2..].starts_with('/'))
-}
-
-fn read_attr_or_quoted_value(s: &str) -> Option<&str> {
-    let t = s.trim_start();
-    let first = t.as_bytes().first().copied()?;
-    if first == b'"' || first == b'\'' || first == b'`' {
-        let rest = &t[1..];
-        let end = rest.find(first as char)?;
-        Some(&rest[..end])
-    } else {
-        let end = t
-            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | ')' | ';'))
-            .unwrap_or(t.len());
-        Some(&t[..end])
-    }
-}
-
-fn scan_html_tag_attr_url(html: &str, low: &str, tag: &str, attr: &str) -> Option<(usize, String)> {
-    let mut pos = 0usize;
-    while let Some(rel) = low[pos..].find(tag) {
-        let start = pos + rel;
-        let after_tag = start + tag.len();
-        let next_b = low.as_bytes().get(after_tag).copied().unwrap_or(b' ');
-        pos = after_tag;
-        if !(next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/') {
-            continue;
-        }
-        let Some(gt_rel) = low[after_tag..].find('>') else {
-            break;
-        };
-        let tag_end = after_tag + gt_rel;
-        let tag_low = &low[after_tag..tag_end];
-        let tag_orig = &html[after_tag..tag_end];
-        let mut ap = 0usize;
-        while let Some(ar) = tag_low[ap..].find(attr) {
-            let a_idx = ap + ar;
-            let prev_ok = a_idx == 0 || tag_low.as_bytes()[a_idx - 1].is_ascii_whitespace();
-            let after_attr = &tag_orig[a_idx + attr.len()..].trim_start();
-            ap = a_idx + attr.len();
-            if prev_ok
-                && let Some(after_eq) = after_attr.strip_prefix('=')
-                && let Some(val) = read_attr_or_quoted_value(after_eq)
-                && is_blocked_external_url(val)
-            {
-                return Some((line_number_at(html, start), val.trim().to_string()));
-            }
-        }
-        pos = tag_end + 1;
-    }
-    None
-}
-
-fn scan_keyword_external_url(html: &str, low: &str, kw: &str) -> Option<(usize, String)> {
-    let mut pos = 0usize;
-    while let Some(rel) = low[pos..].find(kw) {
-        let start = pos + rel;
-        pos = start + kw.len();
-        let after = html[pos..].trim_start();
-        let after_url = after
-            .strip_prefix("url(")
-            .or_else(|| after.strip_prefix("URL("))
-            .unwrap_or(after);
-        if let Some(val) = read_attr_or_quoted_value(after_url)
-            && is_blocked_external_url(val)
-        {
-            return Some((line_number_at(html, start), val.trim().to_string()));
-        }
-    }
-    None
-}
-
-fn scan_call_external_url(html: &str, low: &str, kw: &str) -> Option<(usize, String)> {
-    let mut pos = 0usize;
-    while let Some(rel) = low[pos..].find(kw) {
-        let start = pos + rel;
-        let prev_ok = start == 0
-            || kw.starts_with('.')
-            || !(low.as_bytes()[start - 1].is_ascii_alphanumeric()
-                || low.as_bytes()[start - 1] == b'_');
-        pos = start + kw.len();
-        if !prev_ok {
-            continue;
-        }
-        let window_end = (pos + 240).min(html.len());
-        let slice = &html[pos..window_end];
-        let upto_close = slice.split(')').next().unwrap_or(slice);
-        for (i, ch) in upto_close.char_indices() {
-            if matches!(ch, '"' | '\'' | '`')
-                && let Some(val) = read_attr_or_quoted_value(&upto_close[i..])
-                && is_blocked_external_url(val)
-            {
-                return Some((line_number_at(html, start), val.trim().to_string()));
-            }
-        }
-    }
-    None
-}
-
-fn scan_es_module_from_url(html: &str, low: &str) -> Option<(usize, String)> {
-    let mut pos = 0usize;
-    while let Some(rel) = low[pos..].find("from") {
-        let start = pos + rel;
-        let prev_ok = start == 0 || low.as_bytes()[start - 1].is_ascii_whitespace();
-        let after = start + 4;
-        let next_ok = low
-            .as_bytes()
-            .get(after)
-            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\''));
-        pos = after;
-        if !(prev_ok && next_ok) {
-            continue;
-        }
-        let line_start = html[..start].rfind('\n').map_or(0, |i| i + 1);
-        if !low[line_start..start].contains("import") {
-            continue;
-        }
-        let trimmed = html[after..].trim_start();
-        if trimmed.starts_with(['"', '\''])
-            && let Some(val) = read_attr_or_quoted_value(trimmed)
-            && is_blocked_external_url(val)
-        {
-            return Some((line_number_at(html, start), val.trim().to_string()));
-        }
-    }
-    None
-}
-
 fn render_cdn_blocked_html(rel: &str, line_no: usize, blocked_url: &str) -> String {
     let rel_e = escape_html(rel);
     let url_e = escape_html(blocked_url);
@@ -728,13 +569,25 @@ pub async fn lab_status_handler(
         .as_deref()
         .and_then(|f| sanitize_flat_note_name(f).ok())
         .unwrap_or_else(|| "scratch.md".to_string());
-    let note_sha = safe_join(&td_dir.join("notes"), &file_name)
-        .ok()
-        .and_then(|p| fs::read(p).ok())
-        .map(|b| crate::merkle::sha256_bytes(&b))
-        .unwrap_or_default();
+    let note_sha = crate::fsutil::safe_join_anchored(
+        &state.root,
+        &format!("threads/{thread}/notes"),
+        &file_name,
+    )
+    .ok()
+    .and_then(|p| {
+        crate::fsutil::read_regular_file_bounded(&p, crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES)
+            .ok()
+    })
+    .map(|b| crate::merkle::sha256_bytes(&b))
+    .unwrap_or_default();
 
-    let figures = collect_figure_mtimes(&td_dir.join("notes/figures"));
+    let figures = crate::fsutil::verify_anchored_dir_chain(
+        &state.root,
+        &format!("threads/{thread}/notes/figures"),
+    )
+    .map(|fig_dir| collect_figure_mtimes(&fig_dir))
+    .unwrap_or_default();
     let staged = load_staged_plan(&state.root, &thread, &file_name)
         .ok()
         .flatten()
@@ -993,8 +846,9 @@ pub async fn set_trail_status_handler(
         );
     }
     let _lock = state.notes_lock.lock().await;
-    let notes_dir = state.root.join("threads").join(&thread).join("notes");
-    let Ok(path) = safe_join(&notes_dir, &fname) else {
+    let Ok(path) =
+        crate::fsutil::safe_join_anchored(&state.root, &format!("threads/{thread}/notes"), &fname)
+    else {
         return json_error(StatusCode::BAD_REQUEST, "invalid note path");
     };
     let Ok(bytes) = fs::read(&path) else {
@@ -1344,8 +1198,9 @@ fn verify_dirty_trail_sha(
     };
     let safe = sanitize_flat_note_name(trail_file)
         .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let path = safe_join(&ws_root.join("threads").join(thread).join("notes"), &safe)
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let path =
+        crate::fsutil::safe_join_anchored(ws_root, &format!("threads/{thread}/notes"), &safe)
+            .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
     let existing = fs::read(&path).map_err(|e| json_error(StatusCode::NOT_FOUND, e.to_string()))?;
     if crate::merkle::sha256_bytes(&existing) != want {
         return Err(json_error(

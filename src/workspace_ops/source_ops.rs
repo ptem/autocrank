@@ -1,6 +1,6 @@
 use crate::fsutil::{
-    atomic_write_bytes, is_valid_slug, safe_join, safe_join_strict_child,
-    serialize_toml_frontmatter,
+    atomic_write_bytes, is_valid_slug, safe_join_anchored, safe_join_strict_child_anchored,
+    serialize_toml_frontmatter, verify_anchored_dir_chain,
 };
 use crate::library::{
     load_library, load_library_index_strict, mutate_library_index, validate_library_subpath,
@@ -131,10 +131,7 @@ fn rewrite_source_references(root: &Path, old_id: &str, new_id: &str) -> Result<
                 }
             }
             if changed {
-                let p = safe_join(
-                    &root.join("library").join("excerpts"),
-                    &format!("{sid}/{ex}.md"),
-                )?;
+                let p = safe_join_anchored(root, "library/excerpts", &format!("{sid}/{ex}.md"))?;
                 let updated = serialize_toml_frontmatter(&fm, &doc.body)?;
                 atomic_write_bytes(&p, updated.as_bytes())?;
                 touched += 1;
@@ -182,20 +179,19 @@ pub fn remove_source_or_excerpt(
     }
 
     if let Some(ex) = excerpt_slug {
-        let ex_path = safe_join(
-            &root.join("library").join("excerpts"),
-            &format!("{source_id}/{ex}.md"),
-        )?;
+        let ex_path =
+            safe_join_anchored(root, "library/excerpts", &format!("{source_id}/{ex}.md"))?;
         if !ex_path.is_file() {
             bail!("unknown excerpt `{source_id}#{ex}`");
         }
         fs::remove_file(&ex_path)?;
-        let rec_path = root
-            .join(".evidence")
-            .join("_excerpts")
-            .join(source_id)
-            .join(format!("{ex}.json"));
-        if rec_path.is_file() {
+        if let Ok(rec_path) = safe_join_anchored(
+            root,
+            ".evidence/_excerpts",
+            &format!("{source_id}/{ex}.json"),
+        ) && fs::symlink_metadata(&rec_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
             let _ = fs::remove_file(&rec_path);
         }
         return Ok(impact);
@@ -206,45 +202,56 @@ pub fn remove_source_or_excerpt(
         idx.sources.remove(source_id);
         Ok(())
     })?;
-    let lib_dir = root.join("library");
-    let ex_dir = lib_dir.join("excerpts").join(source_id);
-    if ex_dir.is_dir() {
+    if let Ok(ex_dir) = safe_join_strict_child_anchored(root, "library/excerpts", source_id)
+        && fs::symlink_metadata(&ex_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
         let _ = fs::remove_dir_all(&ex_dir);
     }
-    let rec_dir = root.join(".evidence").join("_excerpts").join(source_id);
-    if rec_dir.is_dir() {
+    if let Ok(rec_dir) = safe_join_strict_child_anchored(root, ".evidence/_excerpts", source_id)
+        && fs::symlink_metadata(&rec_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
         let _ = fs::remove_dir_all(&rec_dir);
     }
     if let Some(ref blob_rel) = src.pdf_blob
         && let Ok(sub) = validate_library_subpath(blob_rel, "blobs")
-        && let Ok(p) = safe_join_strict_child(&lib_dir.join("blobs"), &sub)
-        && p.symlink_metadata().is_ok()
+        && let Ok(blobs_base) = verify_anchored_dir_chain(root, "library/blobs")
     {
-        let _ = fs::remove_file(&p);
+        // Note: leaf blob itself may be a `--symlink` external PDF; unlink only the confined entry.
+        let candidate = blobs_base.join(&sub);
+        if candidate.parent().is_some_and(|p| p == blobs_base)
+            && candidate.symlink_metadata().is_ok()
+        {
+            let _ = fs::remove_file(&candidate);
+        } else if let Ok(p) = safe_join_strict_child_anchored(root, "library/blobs", &sub)
+            && p.symlink_metadata().is_ok()
+        {
+            let _ = fs::remove_file(&p);
+        }
     }
     if let Some(ref tex_rel) = src.tex_dir
         && let Ok((root_name, sub)) = validate_library_tex_dir(tex_rel)
-        && let Ok(p) = safe_join_strict_child(&lib_dir.join(root_name), &sub)
-        && p.is_dir()
+        && let Ok(p) = safe_join_strict_child_anchored(root, &format!("library/{root_name}"), &sub)
+        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
         let _ = fs::remove_dir_all(&p);
     }
     if let Some(ref tc_rel) = src.text_cache
         && let Ok(sub) = validate_library_subpath(tc_rel, "cache")
-        && let Ok(p) = safe_join_strict_child(&lib_dir.join("cache"), &sub)
-        && p.is_file()
+        && let Ok(p) = safe_join_strict_child_anchored(root, "library/cache", &sub)
+        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
     {
         let _ = fs::remove_file(&p);
     }
     if let Some(ref tr_rel) = src.transcript
         && let Ok(sub) = validate_library_subpath(tr_rel, "transcripts")
-        && let Ok(p) = safe_join_strict_child(&lib_dir.join("transcripts"), &sub)
-        && p.is_file()
+        && let Ok(p) = safe_join_strict_child_anchored(root, "library/transcripts", &sub)
+        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
     {
         let _ = fs::remove_file(&p);
     }
-    let pages_dir = lib_dir.join("cache").join("pages").join(source_id);
-    if pages_dir.is_dir() {
+    if let Ok(pages_dir) = safe_join_strict_child_anchored(root, "library/cache/pages", source_id)
+        && fs::symlink_metadata(&pages_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
         let _ = fs::remove_dir_all(&pages_dir);
     }
     Ok(impact)
@@ -261,12 +268,11 @@ pub struct SourceRefactorSummary {
 }
 
 fn move_excerpts_and_receipts(root: &Path, src_id: &str, dst_id: &str) -> Result<(usize, usize)> {
-    let lib_dir = root.join("library");
-    let old_ex_dir = lib_dir.join("excerpts").join(src_id);
-    let new_ex_dir = lib_dir.join("excerpts").join(dst_id);
+    let old_ex_dir = safe_join_strict_child_anchored(root, "library/excerpts", src_id)?;
+    let new_ex_dir = safe_join_strict_child_anchored(root, "library/excerpts", dst_id)?;
     let mut moved_ex = 0usize;
     let mut moved_rec = 0usize;
-    if old_ex_dir.is_dir() {
+    if fs::symlink_metadata(&old_ex_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
         fs::create_dir_all(&new_ex_dir)?;
         for entry in fs::read_dir(&old_ex_dir)?.filter_map(|e| e.ok()) {
             let p = entry.path();
@@ -286,9 +292,9 @@ fn move_excerpts_and_receipts(root: &Path, src_id: &str, dst_id: &str) -> Result
         }
         let _ = fs::remove_dir(&old_ex_dir);
     }
-    let old_rec_dir = root.join(".evidence").join("_excerpts").join(src_id);
-    let new_rec_dir = root.join(".evidence").join("_excerpts").join(dst_id);
-    if old_rec_dir.is_dir() {
+    let old_rec_dir = safe_join_strict_child_anchored(root, ".evidence/_excerpts", src_id)?;
+    let new_rec_dir = safe_join_strict_child_anchored(root, ".evidence/_excerpts", dst_id)?;
+    if fs::symlink_metadata(&old_rec_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
         fs::create_dir_all(&new_rec_dir)?;
         for entry in fs::read_dir(&old_rec_dir)?.filter_map(|e| e.ok()) {
             let p = entry.path();
@@ -344,19 +350,23 @@ pub fn rename_source(
         });
     }
 
-    let lib_dir = root.join("library");
     if src.pdf_blob.as_deref() == Some(&format!("blobs/{old_id}.pdf")) {
-        let old_p = lib_dir.join("blobs").join(format!("{old_id}.pdf"));
-        let new_p = lib_dir.join("blobs").join(format!("{new_id}.pdf"));
+        let blobs_dir = verify_anchored_dir_chain(root, "library/blobs")?;
+        let old_p = blobs_dir.join(format!("{old_id}.pdf"));
+        let new_p = blobs_dir.join(format!("{new_id}.pdf"));
         if old_p.symlink_metadata().is_ok() && !new_p.exists() {
             fs::rename(&old_p, &new_p)?;
         }
         src.pdf_blob = Some(format!("blobs/{new_id}.pdf"));
     }
     if src.transcript.as_deref() == Some(&format!("transcripts/{old_id}.md")) {
-        let old_p = lib_dir.join("transcripts").join(format!("{old_id}.md"));
-        let new_p = lib_dir.join("transcripts").join(format!("{new_id}.md"));
-        if old_p.is_file() && !new_p.exists() {
+        let old_p =
+            safe_join_strict_child_anchored(root, "library/transcripts", &format!("{old_id}.md"))?;
+        let new_p =
+            safe_join_strict_child_anchored(root, "library/transcripts", &format!("{new_id}.md"))?;
+        if fs::symlink_metadata(&old_p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            && !new_p.exists()
+        {
             fs::rename(&old_p, &new_p)?;
         }
         src.transcript = Some(format!("transcripts/{new_id}.md"));

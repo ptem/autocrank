@@ -1,6 +1,6 @@
 use super::ensure_lab_dir_untracked;
 use crate::merkle::sha256_bytes;
-use crate::workspace::{atomic_write_bytes, is_valid_slug, safe_join};
+use crate::workspace::{atomic_write_bytes, is_valid_slug};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -108,8 +108,11 @@ pub fn revert_figure_to_revision(
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
-    let fig_dir = ws_root.join("threads").join(thread).join("notes/figures");
-    let fig_path = safe_join(&fig_dir, fig_rel)?;
+    let fig_path = crate::fsutil::safe_join_anchored(
+        ws_root,
+        &format!("threads/{thread}/notes/figures"),
+        fig_rel,
+    )?;
     let cur_bytes = fs::read(&fig_path).ok();
     let cur_sha = cur_bytes.as_deref().map(sha256_bytes);
     if let Some(ref b) = cur_bytes {
@@ -124,11 +127,20 @@ pub fn revert_figure_to_revision(
     }
     .ok_or_else(|| anyhow!("no prior revision available for `{fig_rel}`"))?;
 
-    let blob_path = ws_root
-        .join(".autocrank/lab/fig-revs")
-        .join(format!("{}.{}", chosen.sha256, chosen.ext));
-    let bytes = fs::read(&blob_path)
-        .with_context(|| format!("missing cached figure blob {}", chosen.sha256))?;
+    if chosen.sha256.len() != 64 || !chosen.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid figure revision hash `{}`", chosen.sha256);
+    }
+    if !matches!(chosen.ext.as_str(), "svg" | "png" | "html") {
+        bail!("invalid figure revision extension `{}`", chosen.ext);
+    }
+    let blob_path = crate::fsutil::safe_join_strict_child_anchored(
+        ws_root,
+        ".autocrank/lab/fig-revs",
+        &format!("{}.{}", chosen.sha256, chosen.ext),
+    )?;
+    let bytes =
+        crate::fsutil::read_regular_file_bounded(&blob_path, crate::fsutil::MAX_FIGURE_BYTES)
+            .with_context(|| format!("missing cached figure blob {}", chosen.sha256))?;
     atomic_write_bytes(&fig_path, &bytes)?;
     Ok(chosen.sha256)
 }

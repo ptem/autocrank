@@ -260,7 +260,7 @@ pub fn export_static_site_with_opts(
             first_ms_html = Some(ms_html);
         }
         let pdf_src = crate::manuscript::manuscript_dir(&ws.root, &summary.slug)?.join("paper.pdf");
-        if pdf_src.is_file() {
+        if is_regular_pdf_file(&pdf_src) {
             let pdf_out_dir = safe_join(out_dir, &format!("manuscript/{}", summary.slug))?;
             fs::create_dir_all(&pdf_out_dir)?;
             fs::copy(&pdf_src, pdf_out_dir.join("paper.pdf"))?;
@@ -390,8 +390,12 @@ fn copy_thread_pdfs(
         }
         let resolved = safe_join(&td.dir, &clean)
             .ok()
-            .filter(|p| p.is_file())
-            .or_else(|| safe_join(ws_root, &clean).ok().filter(|p| p.is_file()));
+            .filter(|p| is_regular_pdf_file(p))
+            .or_else(|| {
+                safe_join(ws_root, &clean)
+                    .ok()
+                    .filter(|p| is_regular_pdf_file(p))
+            });
         let Some(src_path) = resolved else {
             return Ok(());
         };
@@ -452,29 +456,86 @@ fn copy_thread_pdfs(
 }
 
 const EXPORTED_FIG_META_CSP: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">"#;
+const MAX_EXPORT_FIGURE_WALK_DEPTH: usize = 32;
 
+fn is_regular_pdf_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(md) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 1024];
+    let Ok(n) = f.read(&mut header) else {
+        return false;
+    };
+    header[..n].windows(5).any(|w| w == b"%PDF-")
+}
+
+/// Inject `EXPORTED_FIG_META_CSP` strictly in the HTML document prologue (after optional BOM,
+/// whitespace, comments, `<!DOCTYPE ...>`, `<html ...>`, and `<head ...>` using quote-aware tag
+/// scanning) so no element (`<img>`, `<script>`, `<title><head></title>`, or `<head a=">">`) can
+/// appear before the CSP meta tag or push it into `<body>`.
 fn inject_figure_meta_csp(raw_html: &str) -> String {
-    let lower = raw_html.to_ascii_lowercase();
-    let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find("<head") {
-        let start = pos + rel;
-        let after = start + 5;
-        let next_b = lower.as_bytes().get(after).copied().unwrap_or(b' ');
-        pos = after;
-        if !(next_b == b'>' || next_b.is_ascii_whitespace()) {
+    let mut pos = if raw_html.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut insert_at = pos;
+    let mut seen_html = false;
+    loop {
+        let rem = &raw_html[pos..];
+        let ws_len = rem.len() - rem.trim_start().len();
+        pos += ws_len;
+        let rem = &raw_html[pos..];
+        if let Some(after_comment) = rem.strip_prefix("<!--") {
+            let Some(end) = after_comment.find("-->") else {
+                break;
+            };
+            pos += 4 + end + 3;
             continue;
         }
-        if let Some(gt) = raw_html[start..].find('>') {
-            let insert_at = start + gt + 1;
-            let mut out = String::with_capacity(raw_html.len() + EXPORTED_FIG_META_CSP.len() + 2);
-            out.push_str(&raw_html[..insert_at]);
-            out.push('\n');
-            out.push_str(EXPORTED_FIG_META_CSP);
-            out.push_str(&raw_html[insert_at..]);
-            return out;
+        if !rem.starts_with('<') {
+            break;
         }
+        let Some(gt_rel) = crate::fsutil::find_html_tag_end(&rem[1..]) else {
+            break;
+        };
+        let tag_end = pos + 1 + gt_rel + 1;
+        let inner = rem[1..1 + gt_rel].trim_start();
+        let name_end = inner
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(inner.len());
+        let tag_name = inner[..name_end].to_ascii_lowercase();
+        if tag_name == "!doctype" {
+            pos = tag_end;
+            insert_at = pos;
+            continue;
+        }
+        if tag_name == "html" && !seen_html {
+            seen_html = true;
+            pos = tag_end;
+            insert_at = pos;
+            continue;
+        }
+        if tag_name == "head" {
+            insert_at = tag_end;
+            break;
+        }
+        break;
     }
-    format!("{EXPORTED_FIG_META_CSP}\n{raw_html}")
+    let mut out = String::with_capacity(raw_html.len() + EXPORTED_FIG_META_CSP.len() + 2);
+    out.push_str(&raw_html[..insert_at]);
+    out.push('\n');
+    out.push_str(EXPORTED_FIG_META_CSP);
+    out.push('\n');
+    out.push_str(&raw_html[insert_at..]);
+    out
 }
 
 fn copy_thread_note_figures(
@@ -483,20 +544,29 @@ fn copy_thread_note_figures(
     slug: &str,
     stats: &mut ExportStats,
 ) -> Result<()> {
-    let fig_dir = td.dir.join("notes/figures");
+    let Ok(fig_dir) = crate::fsutil::verify_anchored_dir_chain(
+        &td.ws_root,
+        &format!("threads/{slug}/notes/figures"),
+    ) else {
+        return Ok(());
+    };
     if !fig_dir.is_dir() {
         return Ok(());
     }
     let asset_root = out_dir.join("t").join(slug).join("notes/asset");
-    copy_note_figures_rec(&fig_dir, &fig_dir, &asset_root, stats)
+    copy_note_figures_rec(&fig_dir, &fig_dir, &asset_root, 0, stats)
 }
 
 fn copy_note_figures_rec(
     base: &Path,
     dir: &Path,
     asset_root: &Path,
+    depth: usize,
     stats: &mut ExportStats,
 ) -> Result<()> {
+    if depth >= MAX_EXPORT_FIGURE_WALK_DEPTH {
+        return Ok(());
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return Ok(());
     };
@@ -509,10 +579,13 @@ fn copy_note_figures_rec(
         }
         let p = entry.path();
         if ft.is_dir() {
-            copy_note_figures_rec(base, &p, asset_root, stats)?;
+            copy_note_figures_rec(base, &p, asset_root, depth + 1, stats)?;
             continue;
         }
-        if !p.is_file() {
+        let Ok(md) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if md.file_type().is_symlink() || !md.is_file() {
             continue;
         }
         let Ok(rel) = p.strip_prefix(base) else {
@@ -527,16 +600,49 @@ fn copy_note_figures_rec(
         if !matches!(ext.as_str(), "svg" | "png" | "html") {
             continue;
         }
+        if md.len() > crate::fsutil::MAX_FIGURE_BYTES {
+            eprintln!(
+                "[export] skipping oversized figure `{rel_str}` ({} bytes > {} byte cap)",
+                md.len(),
+                crate::fsutil::MAX_FIGURE_BYTES
+            );
+            continue;
+        }
+        let Ok(raw_bytes) =
+            crate::fsutil::read_regular_file_bounded(&p, crate::fsutil::MAX_FIGURE_BYTES)
+        else {
+            continue;
+        };
         fs::create_dir_all(asset_root)?;
         let dst = safe_join(asset_root, &rel_str)?;
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        if ext == "html" {
-            let raw = fs::read_to_string(&p)?;
-            fs::write(&dst, inject_figure_meta_csp(&raw))?;
-        } else {
-            fs::copy(&p, &dst)?;
+        match ext.as_str() {
+            "html" => {
+                let raw = String::from_utf8_lossy(&raw_bytes);
+                if let Some((line, url)) = crate::fsutil::find_blocked_external_resource(&raw) {
+                    eprintln!(
+                        "[export] skipping offline-policy-violating HTML figure `{rel_str}` (line {line}: external resource `{url}`)"
+                    );
+                    continue;
+                }
+                fs::write(&dst, inject_figure_meta_csp(&raw))?;
+            }
+            "svg" => {
+                let Ok(svg_text) = std::str::from_utf8(&raw_bytes) else {
+                    eprintln!("[export] skipping non-UTF-8 SVG figure `{rel_str}`");
+                    continue;
+                };
+                if let Some(reason) = crate::fsutil::find_unsafe_static_svg(svg_text) {
+                    eprintln!("[export] skipping unsafe static SVG figure `{rel_str}` ({reason})");
+                    continue;
+                }
+                fs::write(&dst, &raw_bytes)?;
+            }
+            _ => {
+                fs::write(&dst, &raw_bytes)?;
+            }
         }
         stats.assets += 1;
     }
@@ -1138,5 +1244,84 @@ mod tests {
                 .is_file()
         );
         assert_static_export_valid(out_notes.path());
+    }
+
+    #[test]
+    fn inject_figure_meta_csp_ignores_comments_body_tags_and_quoted_gt() {
+        let with_comment = "<!doctype html><!-- <head> --><html><head data-x=\">\"><title>T</title></head><body></body></html>";
+        let injected = inject_figure_meta_csp(with_comment);
+        let head_end = injected.find(r#"data-x=">">"#).unwrap() + r#"data-x=">">"#.len();
+        let meta_pos = injected
+            .find(r#"<meta http-equiv="Content-Security-Policy""#)
+            .unwrap();
+        assert!(
+            meta_pos >= head_end,
+            "meta CSP must land after real <head data-x=\">\">, got: {injected}"
+        );
+        assert!(
+            !injected[..injected.find("-->").unwrap()].contains("Content-Security-Policy"),
+            "must not inject inside HTML comment: {injected}"
+        );
+
+        let before_head_img = "<!doctype html><img src=\"https://evil.example/leak\"><head></head>";
+        let injected2 = inject_figure_meta_csp(before_head_img);
+        assert!(
+            injected2.find("Content-Security-Policy").unwrap() < injected2.find("<img").unwrap(),
+            "meta CSP must precede pre-<head> markup: {injected2}"
+        );
+
+        let title_head = "<title><head></title><p>hi</p>";
+        let injected3 = inject_figure_meta_csp(title_head);
+        assert!(
+            injected3
+                .trim_start()
+                .starts_with(r#"<meta http-equiv="Content-Security-Policy""#),
+            "must not inject inside <title><head>, got: {injected3}"
+        );
+    }
+
+    #[test]
+    fn static_export_skips_unsafe_svg_blocked_html_and_non_pdf_files() {
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "safety-exp", "t1", VerificationMode::Informal).unwrap();
+        create_card(dir.path(), "t1", "c1", "Claim", CardKind::Claim).unwrap();
+        let fig_dir = dir.path().join("threads/t1/notes/figures");
+        fs::create_dir_all(&fig_dir).unwrap();
+        fs::write(
+            fig_dir.join("clean.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="5" height="5"/></svg>"#,
+        )
+        .unwrap();
+        fs::write(
+            fig_dir.join("xss.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>"#,
+        )
+        .unwrap();
+        fs::write(
+            fig_dir.join("cdn.html"),
+            r#"<!doctype html><html><body><script src="https://evil.example/a.js"></script></body></html>"#,
+        )
+        .unwrap();
+        create_note(dir.path(), "t1", "draft.tex").unwrap();
+        // Not a real PDF (missing %PDF- magic header)
+        fs::write(
+            dir.path().join("threads/t1/notes/draft.pdf"),
+            b"<html>not pdf</html>",
+        )
+        .unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let stats = export_static_site_with_opts(dir.path(), out.path(), false, true).unwrap();
+        assert_eq!(stats.pdfs, 0, "non-%PDF- file must not be exported as PDF");
+        assert!(!out.path().join("t/t1/pdf/notes/draft.pdf").exists());
+        assert!(out.path().join("t/t1/notes/asset/clean.svg").is_file());
+        assert!(
+            !out.path().join("t/t1/notes/asset/xss.svg").exists(),
+            "unsafe SVG with inline event handler must be skipped"
+        );
+        assert!(
+            !out.path().join("t/t1/notes/asset/cdn.html").exists(),
+            "HTML figure with external script must be skipped"
+        );
     }
 }

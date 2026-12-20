@@ -260,6 +260,534 @@ pub(crate) fn safe_join_strict_child(dir: &Path, rel_under_dir: &str) -> Result<
     Ok(target)
 }
 
+/// Walk `root` -> `sub_rel` component-by-component via `symlink_metadata`, rejecting any
+/// symlinked or non-directory intermediate component so a symlinked workspace subdirectory
+/// (e.g. `library/blobs -> /etc`) cannot escape `root`. Works under symlinked `TMPDIR` roots
+/// and tolerates a non-existent tail directory.
+pub(crate) fn verify_anchored_dir_chain(root: &Path, sub_rel: &str) -> Result<PathBuf> {
+    let root_c = root
+        .canonicalize()
+        .with_context(|| format!("canonicalize root {}", root.display()))?;
+    let sub_path = Path::new(sub_rel);
+    if sub_path.is_absolute() {
+        bail!("absolute sub-directory is not allowed: {sub_rel}");
+    }
+    let mut cur = root_c.clone();
+    let mut missing_tail = false;
+    for comp in sub_path.components() {
+        let seg = match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => seg,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("sub-directory escapes workspace root: {sub_rel}");
+            }
+        };
+        cur.push(seg);
+        if missing_tail {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("symlinked directory is not allowed inside workspace: {sub_rel}");
+                }
+                if !meta.is_dir() {
+                    bail!("expected directory inside workspace: {sub_rel}");
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing_tail = true;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("inspect path component {}", cur.display()));
+            }
+        }
+    }
+    if !cur.starts_with(&root_c) {
+        bail!("sub-directory escapes workspace root: {sub_rel}");
+    }
+    Ok(cur)
+}
+
+/// Root-anchored `safe_join`: verifies the directory chain `root -> sub_rel` contains no symlinks
+/// escaping `root`, then joins `rel` strictly confined within `sub_base`.
+pub(crate) fn safe_join_anchored(root: &Path, sub_rel: &str, rel: &str) -> Result<PathBuf> {
+    let sub_base = verify_anchored_dir_chain(root, sub_rel)?;
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        bail!("absolute path is not allowed: {rel}");
+    }
+    let mut normal_comps: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => normal_comps.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("path escapes workspace root: {rel}");
+            }
+        }
+    }
+    let mut cur = sub_base.clone();
+    let mut missing_tail = !sub_base.exists();
+    for seg in normal_comps {
+        cur.push(seg);
+        if missing_tail {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target_c = cur.canonicalize().map_err(|_| {
+                        anyhow!("dangling symlink is not allowed inside workspace: {rel}")
+                    })?;
+                    if !target_c.starts_with(&sub_base) {
+                        bail!("symlink escapes confined directory `{sub_rel}`: {rel}");
+                    }
+                    cur = target_c;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing_tail = true;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("inspect path component {}", cur.display()));
+            }
+        }
+    }
+    if !cur.starts_with(&sub_base) {
+        bail!("path escapes confined directory `{sub_rel}`: {rel}");
+    }
+    Ok(cur)
+}
+
+/// Root-anchored `safe_join_strict_child`: verifies `root -> sub_rel` contains no symlinks and
+/// confines `rel` strictly to a proper descendant of `sub_base`.
+pub(crate) fn safe_join_strict_child_anchored(
+    root: &Path,
+    sub_rel: &str,
+    rel: &str,
+) -> Result<PathBuf> {
+    let sub_base = verify_anchored_dir_chain(root, sub_rel)?;
+    let target = safe_join_anchored(root, sub_rel, rel)?;
+    if target == sub_base || !target.starts_with(&sub_base) {
+        bail!("path `{rel}` must be strictly inside `{sub_rel}`");
+    }
+    Ok(target)
+}
+
+/// Read a non-symlink regular file up to `max_bytes`, failing closed on symlinks, directories,
+/// or oversized files.
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let md = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        bail!("refusing non-regular or symlinked file {}", path.display());
+    }
+    if md.len() > max_bytes {
+        bail!(
+            "file {} ({} bytes) exceeds {} byte limit",
+            path.display(),
+            md.len(),
+            max_bytes
+        );
+    }
+    let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut buf = Vec::with_capacity(md.len().min(64 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        bail!("file {} exceeds {} byte limit", path.display(), max_bytes);
+    }
+    Ok(buf)
+}
+
+pub(crate) const MAX_FIGURE_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) const MAX_WORKSPACE_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Find the byte offset of the closing `>` of an HTML/XML tag starting at `slice[0..]`, ignoring
+/// `>` characters inside single- or double-quoted attribute values.
+pub(crate) fn find_html_tag_end(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Scan `.html` (or `.svg` `<style>`) source for external `http(s)://` or protocol-relative `//`
+/// resource-loading constructs (`<script src=`, `<link href=`, `@import`, `fetch(`, `XMLHttpRequest`,
+/// dynamic `import(`, static ES `import ... from`) across multi-line markup while ignoring XML
+/// namespaces and literal URLs in prose/captions.
+pub(crate) fn find_blocked_external_resource(html: &str) -> Option<(usize, String)> {
+    let low = html.to_ascii_lowercase();
+    if let Some(hit) = scan_html_tag_attr_url(html, &low, "<script", "src") {
+        return Some(hit);
+    }
+    if let Some(hit) = scan_html_tag_attr_url(html, &low, "<link", "href") {
+        return Some(hit);
+    }
+    if let Some(hit) = scan_keyword_external_url(html, &low, "@import") {
+        return Some(hit);
+    }
+    for kw in ["fetch(", "import(", ".open("] {
+        if let Some(hit) = scan_call_external_url(html, &low, kw) {
+            return Some(hit);
+        }
+    }
+    scan_es_module_from_url(html, &low)
+}
+
+fn line_number_at(s: &str, byte_idx: usize) -> usize {
+    s.as_bytes()[..byte_idx.min(s.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+fn is_blocked_external_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    if u.starts_with("http://www.w3.org/") || u.starts_with("https://www.w3.org/") {
+        return false;
+    }
+    u.starts_with("https://")
+        || u.starts_with("http://")
+        || (u.starts_with("//") && u.len() > 2 && !u[2..].starts_with('/'))
+}
+
+fn read_attr_or_quoted_value(s: &str) -> Option<&str> {
+    let t = s.trim_start();
+    let first = t.as_bytes().first().copied()?;
+    if first == b'"' || first == b'\'' || first == b'`' {
+        let rest = &t[1..];
+        let end = rest.find(first as char)?;
+        Some(&rest[..end])
+    } else {
+        let end = t
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | ')' | ';'))
+            .unwrap_or(t.len());
+        Some(&t[..end])
+    }
+}
+
+fn scan_html_tag_attr_url(html: &str, low: &str, tag: &str, attr: &str) -> Option<(usize, String)> {
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find(tag) {
+        let start = pos + rel;
+        let after_tag = start + tag.len();
+        let next_b = low.as_bytes().get(after_tag).copied().unwrap_or(b' ');
+        pos = after_tag;
+        if !(next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/') {
+            continue;
+        }
+        let Some(gt_rel) = find_html_tag_end(&low[after_tag..]) else {
+            break;
+        };
+        let tag_end = after_tag + gt_rel;
+        let tag_low = &low[after_tag..tag_end];
+        let tag_orig = &html[after_tag..tag_end];
+        let mut ap = 0usize;
+        while let Some(ar) = tag_low[ap..].find(attr) {
+            let a_idx = ap + ar;
+            let prev_ok = a_idx == 0 || tag_low.as_bytes()[a_idx - 1].is_ascii_whitespace();
+            let after_attr = tag_orig[a_idx + attr.len()..].trim_start();
+            ap = a_idx + attr.len();
+            if prev_ok
+                && let Some(after_eq) = after_attr.strip_prefix('=')
+                && let Some(val) = read_attr_or_quoted_value(after_eq)
+                && is_blocked_external_url(val)
+            {
+                return Some((line_number_at(html, start), val.trim().to_string()));
+            }
+        }
+        pos = tag_end + 1;
+    }
+    None
+}
+
+fn scan_keyword_external_url(html: &str, low: &str, kw: &str) -> Option<(usize, String)> {
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find(kw) {
+        let start = pos + rel;
+        pos = start + kw.len();
+        let after = html[pos..].trim_start();
+        let after_url = after
+            .strip_prefix("url(")
+            .or_else(|| after.strip_prefix("URL("))
+            .unwrap_or(after);
+        if let Some(val) = read_attr_or_quoted_value(after_url)
+            && is_blocked_external_url(val)
+        {
+            return Some((line_number_at(html, start), val.trim().to_string()));
+        }
+    }
+    None
+}
+
+fn scan_call_external_url(html: &str, low: &str, kw: &str) -> Option<(usize, String)> {
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find(kw) {
+        let start = pos + rel;
+        let prev_ok = start == 0
+            || kw.starts_with('.')
+            || !(low.as_bytes()[start - 1].is_ascii_alphanumeric()
+                || low.as_bytes()[start - 1] == b'_');
+        pos = start + kw.len();
+        if !prev_ok {
+            continue;
+        }
+        let window_end = (pos + 240).min(html.len());
+        let slice = &html[pos..window_end];
+        let upto_close = slice.split(')').next().unwrap_or(slice);
+        for (i, ch) in upto_close.char_indices() {
+            if matches!(ch, '"' | '\'' | '`')
+                && let Some(val) = read_attr_or_quoted_value(&upto_close[i..])
+                && is_blocked_external_url(val)
+            {
+                return Some((line_number_at(html, start), val.trim().to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn scan_es_module_from_url(html: &str, low: &str) -> Option<(usize, String)> {
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find("from") {
+        let start = pos + rel;
+        let prev_ok = start == 0 || low.as_bytes()[start - 1].is_ascii_whitespace();
+        let after = start + 4;
+        let next_ok = low
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\''));
+        pos = after;
+        if !(prev_ok && next_ok) {
+            continue;
+        }
+        let line_start = html[..start].rfind('\n').map_or(0, |i| i + 1);
+        if !low[line_start..start].contains("import") {
+            continue;
+        }
+        let trimmed = html[after..].trim_start();
+        if trimmed.starts_with(['"', '\''])
+            && let Some(val) = read_attr_or_quoted_value(trimmed)
+            && is_blocked_external_url(val)
+        {
+            return Some((line_number_at(html, start), val.trim().to_string()));
+        }
+    }
+    None
+}
+
+fn scan_svg_tag_attrs(tag_body: &str) -> Option<String> {
+    let bytes = tag_body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let raw_name = &tag_body[name_start..i];
+        let name_low = raw_name.to_ascii_lowercase();
+        let local_attr = name_low
+            .rsplit_once(':')
+            .map_or(name_low.as_str(), |(_, l)| l);
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            if local_attr.starts_with("on")
+                && local_attr.len() > 2
+                && local_attr.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                return Some(format!("inline event handler attribute `{raw_name}`"));
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val_slice = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let val = &tag_body[vs..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                val
+            } else {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                &tag_body[vs..i]
+            };
+            let is_xmlns = name_low == "xmlns" || name_low.starts_with("xmlns:");
+            if !is_xmlns {
+                let compact: String = val_slice
+                    .chars()
+                    .filter(|c| !c.is_control() && !c.is_whitespace())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if compact.contains("&#") {
+                    return Some(format!(
+                        "XML character reference inside attribute `{raw_name}`"
+                    ));
+                }
+                if compact.contains("javascript:")
+                    || compact.contains("vbscript:")
+                    || compact.contains("data:text/html")
+                    || compact.contains("data:image/svg")
+                {
+                    return Some(format!("active URI scheme in attribute `{raw_name}`"));
+                }
+                if is_blocked_external_url(val_slice)
+                    || compact.contains("url(http://")
+                    || compact.contains("url(https://")
+                    || compact.contains("url(//")
+                {
+                    return Some(format!("external resource URL in attribute `{raw_name}`"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Strictly scan an `.svg` file before copying into static HTML export (where it may be opened
+/// top-level without a server `Content-Security-Policy: sandbox` header). Rejects active scripts,
+/// SMIL animation/attribute mutators, `foreignObject`, event handlers, entity-obfuscated URIs,
+/// XML stylesheets, and external network fetches.
+pub(crate) fn find_unsafe_static_svg(svg: &str) -> Option<String> {
+    if let Some((line, url)) = find_blocked_external_resource(svg) {
+        return Some(format!("external resource `{url}` at line {line}"));
+    }
+    let bytes = svg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = svg[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel;
+        let rest = &svg[lt + 1..];
+        if rest.starts_with("!--") {
+            match rest.find("-->") {
+                Some(end) => {
+                    i = lt + 1 + end + 3;
+                    continue;
+                }
+                None => return Some("unterminated XML comment".into()),
+            }
+        }
+        if rest.starts_with("![CDATA[") {
+            match rest.find("]]>") {
+                Some(end) => {
+                    i = lt + 1 + end + 3;
+                    continue;
+                }
+                None => return Some("unterminated CDATA section".into()),
+            }
+        }
+        if rest.starts_with('?') {
+            let pi_low = rest.to_ascii_lowercase();
+            if pi_low.starts_with("?xml-stylesheet") {
+                return Some("`<?xml-stylesheet?>` processing instruction".into());
+            }
+            match rest.find("?>") {
+                Some(end) => {
+                    i = lt + 1 + end + 2;
+                    continue;
+                }
+                None => return Some("unterminated processing instruction".into()),
+            }
+        }
+        if rest.starts_with('!') {
+            let decl_low = rest.to_ascii_lowercase();
+            if decl_low.starts_with("!entity") {
+                return Some("`<!ENTITY>` declaration".into());
+            }
+            match find_html_tag_end(rest) {
+                Some(end) => {
+                    i = lt + 1 + end + 1;
+                    continue;
+                }
+                None => return Some("unterminated XML declaration".into()),
+            }
+        }
+        let Some(gt_rel) = find_html_tag_end(rest) else {
+            return Some("unterminated SVG tag".into());
+        };
+        let tag_inner = &rest[..gt_rel];
+        i = lt + 1 + gt_rel + 1;
+        let trimmed = tag_inner.trim_start();
+        if trimmed.starts_with('/') {
+            continue;
+        }
+        let name_end = trimmed
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(trimmed.len());
+        let raw_tag = &trimmed[..name_end];
+        let tag_low = raw_tag.to_ascii_lowercase();
+        let local_tag = tag_low
+            .rsplit_once(':')
+            .map_or(tag_low.as_str(), |(_, l)| l);
+        if matches!(
+            local_tag,
+            "script"
+                | "foreignobject"
+                | "animate"
+                | "animatemotion"
+                | "animatetransform"
+                | "set"
+                | "handler"
+                | "listener"
+                | "iframe"
+                | "object"
+                | "embed"
+        ) {
+            return Some(format!("disallowed active SVG element `<{raw_tag}>`"));
+        }
+        if let Some(reason) = scan_svg_tag_attrs(&trimmed[name_end..]) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 /// Locate an executable binary on `PATH` without spawning a shell subprocess.
 pub fn find_executable(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -549,4 +1077,84 @@ pub(crate) fn match_h2_keyword<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_blocked_external_resource_respects_quoted_gt_in_tag_attrs() {
+        let html = r#"<!doctype html><html><body><script data-x=">" src="https://evil.example/x.js"></script></body></html>"#;
+        let hit = find_blocked_external_resource(html)
+            .expect("must detect external script after quoted > in attribute");
+        assert_eq!(hit.1, "https://evil.example/x.js");
+    }
+
+    #[test]
+    fn find_unsafe_static_svg_rejects_active_constructs_and_allows_static_plot() {
+        let safe = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="50" fill="#224466"/><text x="10" y="20">x &lt; y</text></svg>"##;
+        assert_eq!(find_unsafe_static_svg(safe), None);
+
+        for (label, bad) in [
+            (
+                "namespaced script",
+                r#"<svg xmlns:x="http://www.w3.org/2000/svg"><x:script>alert(1)</x:script></svg>"#,
+            ),
+            ("spaced event handler", r#"<svg onload = "alert(1)"></svg>"#),
+            (
+                "entity obfuscated uri",
+                r#"<svg><a href="&#x6a;avascript:alert(1)">x</a></svg>"#,
+            ),
+            (
+                "smil animate",
+                r#"<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>"#,
+            ),
+            (
+                "xml stylesheet pi",
+                r#"<?xml-stylesheet type="text/xsl" href="https://evil.example/a.xsl"?><svg/>"#,
+            ),
+            (
+                "external image href",
+                r#"<svg><image href="https://evil.example/p.png"/></svg>"#,
+            ),
+            (
+                "foreignObject",
+                r#"<svg><foreignObject><div>hi</div></foreignObject></svg>"#,
+            ),
+        ] {
+            assert!(
+                find_unsafe_static_svg(bad).is_some(),
+                "expected `{label}` SVG to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_join_anchored_allows_symlinked_root_but_rejects_symlinked_intermediate() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        let real_root = outer.path().join("real-ws");
+        fs::create_dir_all(real_root.join("threads/t1/notes")).unwrap();
+        let link_root = outer.path().join("link-ws");
+        symlink(&real_root, &link_root).unwrap();
+
+        let outside = outer.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.svg"), b"<svg/>").unwrap();
+        symlink(&outside, real_root.join("threads/t1/notes/figures")).unwrap();
+
+        // Symlinked root itself works for clean subdirs.
+        let ok = safe_join_anchored(&link_root, "threads/t1/notes", "scratch.md").unwrap();
+        assert!(ok.ends_with("threads/t1/notes/scratch.md"));
+
+        // Symlinked intermediate `figures` dir under symlinked root must be rejected.
+        let err = safe_join_anchored(&link_root, "threads/t1/notes/figures", "secret.svg")
+            .expect_err("symlinked intermediate dir must be rejected");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error: {err}"
+        );
+    }
 }

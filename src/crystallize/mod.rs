@@ -262,7 +262,7 @@ pub fn stage_plan_from_draft(ws: &Workspace, draft: CrystallizeDraft) -> Result<
         .get(&draft.thread)
         .ok_or_else(|| anyhow!("unknown thread `{}`", draft.thread))?;
     let trail_name = sanitize_flat_note_name(&draft.trail_file)?;
-    let trail_path = safe_join(&td.dir.join("notes"), &trail_name)?;
+    let trail_path = crate::fsutil::safe_join_strict_child_anchored(&td.dir, "notes", &trail_name)?;
     if !trail_path.is_file() {
         bail!("trail note `notes/{trail_name}` not found");
     }
@@ -279,6 +279,9 @@ pub fn stage_plan_from_draft(ws: &Workspace, draft: CrystallizeDraft) -> Result<
             }
             CrystallizeRow::UpdateProof { slug, .. }
             | CrystallizeRow::LinkExisting { slug, .. } => {
+                if !is_valid_slug(slug) {
+                    bail!("invalid card slug `{slug}`");
+                }
                 let card_path = td.dir.join("cards").join(format!("{slug}.md"));
                 if card_path.is_file() {
                     pre.existing_cards
@@ -291,6 +294,9 @@ pub fn stage_plan_from_draft(ws: &Workspace, draft: CrystallizeDraft) -> Result<
                 dest_name,
                 ..
             } => {
+                if !is_valid_slug(target_slug) {
+                    bail!("invalid target card slug `{target_slug}`");
+                }
                 let card_path = td.dir.join("cards").join(format!("{target_slug}.md"));
                 if card_path.is_file() {
                     pre.existing_cards
@@ -437,7 +443,16 @@ fn check_preconditions(
     };
 
     for (slug, want_sha) in &plan.preconditions.existing_cards {
-        let p = td_dir.join("cards").join(format!("{slug}.md"));
+        if !is_valid_slug(slug) {
+            stale.push(format!("invalid card slug `{slug}` in plan preconditions"));
+            continue;
+        }
+        let Ok(p) =
+            crate::fsutil::safe_join_strict_child_anchored(td_dir, "cards", &format!("{slug}.md"))
+        else {
+            stale.push(format!("card `{slug}` path escapes cards/"));
+            continue;
+        };
         match fs::read(&p) {
             Ok(b) if sha256_bytes(&b) == *want_sha => {}
             _ => stale.push(format!("card `{slug}` changed on disk since staging")),
@@ -472,7 +487,7 @@ fn simulate_plan(
         .get(&plan.thread)
         .ok_or_else(|| anyhow!("unknown thread `{}`", plan.thread))?;
     let trail_name = sanitize_flat_note_name(&plan.trail_file)?;
-    let trail_path = safe_join(&td.dir.join("notes"), &trail_name)?;
+    let trail_path = crate::fsutil::safe_join_strict_child_anchored(&td.dir, "notes", &trail_name)?;
     let (stale_preconditions, disk_trail_raw) = check_preconditions(&td.dir, plan, &trail_path);
     let mut trail_raw = opts
         .trail_buffer_override
@@ -571,7 +586,14 @@ fn simulate_plan(
         file_writes.push((p, bytes, true));
     }
     for (slug, (raw, is_new)) in card_buffers {
-        let path = td.dir.join("cards").join(format!("{slug}.md"));
+        if !is_valid_slug(&slug) {
+            bail!("invalid card slug `{slug}` in crystallize plan");
+        }
+        let path = crate::fsutil::safe_join_strict_child_anchored(
+            &td.dir,
+            "cards",
+            &format!("{slug}.md"),
+        )?;
         file_writes.push((path, raw.into_bytes(), is_new));
     }
     if trail_path.is_file() {
@@ -788,6 +810,10 @@ fn simulate_update_proof(
     ctx: &mut RowSimCtx<'_>,
 ) -> CrystallizeRowPreview {
     let mut blockers = Vec::new();
+    if !is_valid_slug(slug) {
+        blockers.push(format!("invalid card slug `{slug}`"));
+        return empty_row_preview(index, "update_proof", slug, blockers);
+    }
     let Some(existing) = ctx.ws_clone.card(ctx.thread, slug).cloned() else {
         blockers.push(format!("card `{}/{slug}` does not exist", ctx.thread));
         return empty_row_preview(index, "update_proof", slug, blockers);
@@ -863,6 +889,10 @@ fn simulate_link_existing(
     ctx: &mut RowSimCtx<'_>,
 ) -> CrystallizeRowPreview {
     let mut blockers = Vec::new();
+    if !is_valid_slug(slug) {
+        blockers.push(format!("invalid card slug `{slug}`"));
+        return empty_row_preview(index, "link_existing", slug, blockers);
+    }
     let field = match CardLinkField::parse(field_raw) {
         Ok(f) => f,
         Err(e) => {
@@ -960,6 +990,10 @@ fn simulate_attach_check(
     let description = args.description;
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
+    if !is_valid_slug(target_slug) {
+        blockers.push(format!("invalid target card slug `{target_slug}`"));
+        return empty_row_preview(index, "attach_check", target_slug, blockers);
+    }
     let Some(existing) = ctx.ws_clone.card(ctx.thread, target_slug).cloned() else {
         blockers.push(format!(
             "target card `{}/{target_slug}` does not exist",
@@ -980,7 +1014,14 @@ fn simulate_attach_check(
         }
     };
     let dest_rel = format!("checks/{safe_dest}");
-    let dest_abs = td_dir.join(&dest_rel);
+    let dest_abs =
+        match crate::fsutil::safe_join_strict_child_anchored(&td_dir, "checks", &safe_dest) {
+            Ok(p) => p,
+            Err(e) => {
+                blockers.push(e.to_string());
+                return empty_row_preview(index, "attach_check", target_slug, blockers);
+            }
+        };
     if dest_abs.exists() || ctx.check_copies.iter().any(|(p, _)| p == &dest_abs) {
         blockers.push(format!("destination check `{dest_rel}` already exists"));
     }

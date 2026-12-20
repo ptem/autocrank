@@ -479,3 +479,51 @@ fn crystallize_commit_writes_atomically_rolls_back_and_blocks_stale_precondition
         "blocked apply_plan must not create any card file"
     );
 }
+
+#[test]
+fn crystallize_rejects_path_traversal_slugs_and_tampered_fig_rev_index() {
+    let ws_dir = tempfile::tempdir().unwrap();
+    crate::workspace::init_workspace(
+        ws_dir.path(),
+        "demo",
+        "t1",
+        crate::model::VerificationMode::Hybrid,
+    )
+    .unwrap();
+    let trail_path = ws_dir.path().join("threads/t1/notes/explore-sec.md");
+    fs::write(&trail_path, "# Sec\n\nBody.\n").unwrap();
+    let ws = crate::workspace::Workspace::load(ws_dir.path()).unwrap();
+
+    // Invalid slug in CreateNew / UpdateProof must fail closed during stage_plan_from_draft.
+    let err = stage_plan_from_draft(
+        &ws,
+        CrystallizeDraft {
+            thread: "t1".into(),
+            trail_file: "explore-sec.md".into(),
+            triage_ref: None,
+            rows: vec![CrystallizeRow::UpdateProof {
+                slug: "../../README".into(),
+                proof: "pwned".into(),
+            }],
+        },
+    )
+    .expect_err("traversal slug must be rejected");
+    assert!(err.to_string().contains("invalid card slug"), "got: {err}");
+
+    // Tampered figure revision index with traversal sha256 or bad ext must be rejected.
+    let rev_dir = ws_dir.path().join(".autocrank/lab/fig-revs");
+    fs::create_dir_all(&rev_dir).unwrap();
+    fs::create_dir_all(ws_dir.path().join("threads/t1/notes/figures")).unwrap();
+    fs::write(
+        rev_dir.join("index.json"),
+        r#"{"entries":[{"sha256":"../../../etc/passwd","ext":"svg","rel_path":"t1/a.svg","saved_unix_ms":1,"size_bytes":10}]}"#,
+    )
+    .unwrap();
+    let rev_err =
+        revert_figure_to_revision(ws_dir.path(), "t1", "a.svg", Some("../../../etc/passwd"))
+            .expect_err("tampered fig-rev sha256 must be rejected");
+    assert!(
+        rev_err.to_string().contains("invalid figure revision hash"),
+        "got: {rev_err}"
+    );
+}

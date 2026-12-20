@@ -20,7 +20,12 @@ pub(super) fn collect_lab_assets(
     td: &ThreadData,
     note_raw: &str,
 ) -> Vec<LabAssetItem> {
-    let fig_dir = td.dir.join("notes/figures");
+    let Ok(fig_dir) = crate::fsutil::verify_anchored_dir_chain(
+        &ws.root,
+        &format!("threads/{}/notes/figures", td.slug),
+    ) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     collect_lab_assets_rec(ws, td, &fig_dir, &fig_dir, note_raw, 0, &mut out);
     out.sort_by(|a, b| b.referenced.cmp(&a.referenced).then(a.rel.cmp(&b.rel)));
@@ -95,7 +100,13 @@ fn collect_lab_assets_rec(
 }
 
 pub(super) fn collect_lab_scripts(ws: &Workspace, td: &ThreadData) -> Vec<LabScriptItem> {
-    let script_dir = td.dir.join("notes/scripts");
+    use std::io::Read;
+    let Ok(script_dir) = crate::fsutil::verify_anchored_dir_chain(
+        &ws.root,
+        &format!("threads/{}/notes/scripts", td.slug),
+    ) else {
+        return Vec::new();
+    };
     let Ok(rd) = fs::read_dir(&script_dir) else {
         return Vec::new();
     };
@@ -105,7 +116,10 @@ pub(super) fn collect_lab_scripts(ws: &Workspace, td: &ThreadData) -> Vec<LabScr
     let has_flake = ws.root.join("flake.nix").is_file();
     let mut out = Vec::new();
     for p in paths {
-        if !p.is_file() {
+        let Ok(md) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if md.file_type().is_symlink() || !md.is_file() {
             continue;
         }
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
@@ -116,10 +130,12 @@ pub(super) fn collect_lab_scripts(ws: &Workspace, td: &ThreadData) -> Vec<LabScr
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let Ok(md) = fs::metadata(&p) else {
-            continue;
-        };
-        let raw_bytes = fs::read(&p).unwrap_or_default();
+        let mut raw_bytes = Vec::new();
+        if let Ok(f) = fs::File::open(&p) {
+            let _ = f
+                .take((MAX_SCRIPT_PREVIEW_BYTES + 1) as u64)
+                .read_to_end(&mut raw_bytes);
+        }
         let truncated = raw_bytes.len() > MAX_SCRIPT_PREVIEW_BYTES;
         let slice = if truncated {
             &raw_bytes[..MAX_SCRIPT_PREVIEW_BYTES]

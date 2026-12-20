@@ -5,8 +5,8 @@ use super::ingest::{
 };
 use super::scan::{dir_has_tex_files, scan_source_artifacts, try_extract_pdf_pages};
 use super::{
-    has_pdf_magic, load_library, resolve_local_pdf_blob, safe_join_strict_child,
-    validate_library_subpath, validate_library_tex_dir,
+    has_pdf_magic, load_library, resolve_local_pdf_blob, validate_library_subpath,
+    validate_library_tex_dir,
 };
 use crate::fsutil::{atomic_write_bytes, is_valid_slug, sha256_bytes};
 use crate::model::*;
@@ -29,7 +29,7 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         bail!("source `{slug}` has invalid arxiv_id `{raw_arxiv_id}`");
     };
     let lib_dir = root.join("library");
-    let blobs_dir = lib_dir.join("blobs");
+    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     fs::create_dir_all(&blobs_dir)?;
     let client = build_safe_library_http_client(LibraryHttpPolicy::Arxiv, 60)?;
 
@@ -38,7 +38,7 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         .clone()
         .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
     let pdf_sub = validate_library_subpath(&pdf_rel, "blobs")?;
-    let pdf_path = safe_join_strict_child(&blobs_dir, &pdf_sub)?;
+    let pdf_path = crate::fsutil::safe_join_strict_child_anchored(root, "library/blobs", &pdf_sub)?;
     let mut has_pdf = pdf_path.is_file();
     if !has_pdf {
         let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
@@ -58,9 +58,10 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         .clone()
         .unwrap_or_else(|| format!("blobs/{slug}-src"));
     let (tex_root_name, tex_sub) = validate_library_tex_dir(&tex_rel)?;
-    let tex_root_dir = lib_dir.join(tex_root_name);
+    let tex_root_rel = format!("library/{tex_root_name}");
+    let tex_root_dir = crate::fsutil::verify_anchored_dir_chain(root, &tex_root_rel)?;
     fs::create_dir_all(&tex_root_dir)?;
-    let tex_dir = safe_join_strict_child(&tex_root_dir, &tex_sub)?;
+    let tex_dir = crate::fsutil::safe_join_strict_child_anchored(root, &tex_root_rel, &tex_sub)?;
     let mut has_tex = tex_dir.is_dir() && dir_has_tex_files(&tex_dir);
     if !has_tex && src.tex_dir.is_some() {
         let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
@@ -115,13 +116,13 @@ pub async fn hydrate_url_pdf(
     }
 
     let lib_dir = root.join("library");
-    let blobs_dir = lib_dir.join("blobs");
+    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     fs::create_dir_all(&blobs_dir)?;
     let pdf_rel = src
         .effective_pdf_blob(slug)
         .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
     let pdf_sub = validate_library_subpath(&pdf_rel, "blobs")?;
-    let dest = safe_join_strict_child(&blobs_dir, &pdf_sub)?;
+    let dest = crate::fsutil::safe_join_strict_child_anchored(root, "library/blobs", &pdf_sub)?;
 
     let client = build_safe_library_http_client(LibraryHttpPolicy::PublicHttps, 60)?;
     let resp = client

@@ -4,7 +4,7 @@ use crate::model::{CardKind, ClaimDoc, ClaimFrontmatter, default_runners};
 use crate::referee::MAX_INLINED_CHECK_BYTES;
 use crate::workspace::{
     CardLinkField, FenceState, Workspace, demote_h2_outside_fences, is_h2_heading, is_valid_slug,
-    match_h2_keyword, parse_claim_file, read_evidence_strict, safe_join, sanitize_flat_note_name,
+    match_h2_keyword, parse_claim_file, read_evidence_strict, sanitize_flat_note_name,
     serialize_toml_frontmatter, split_body_sections_for_kind,
 };
 use anyhow::{Context, Result, bail};
@@ -28,8 +28,8 @@ pub(super) fn verify_triage_ref(td_dir: &Path, triage_ref: Option<&str>) -> bool
     let Ok(safe) = sanitize_flat_note_name(clean) else {
         return false;
     };
-    safe_join(&td_dir.join("notes"), &safe)
-        .map(|p| p.is_file())
+    crate::fsutil::safe_join_strict_child_anchored(td_dir, "notes", &safe)
+        .map(|p| fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()))
         .unwrap_or(false)
 }
 
@@ -39,14 +39,12 @@ pub(super) fn resolve_script_source(td_dir: &Path, source_script: &str) -> Resul
     if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
         bail!("source script `{source_script}` must reside under `notes/scripts/`");
     }
-    let scripts_dir = td_dir.join("notes/scripts");
-    let raw_candidate = scripts_dir.join(rel);
-    let raw_meta = fs::symlink_metadata(&raw_candidate)
+    let path = crate::fsutil::safe_join_strict_child_anchored(td_dir, "notes/scripts", rel)?;
+    let raw_meta = fs::symlink_metadata(&path)
         .with_context(|| format!("source script `{source_script}` not found"))?;
     if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
         bail!("source script `{source_script}` must be a regular non-symlink file");
     }
-    let path = safe_join(&scripts_dir, rel)?;
     Ok(path)
 }
 

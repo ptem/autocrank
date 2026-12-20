@@ -446,8 +446,18 @@ pub(super) async fn unpack_arxiv_eprint_safe(raw_bytes: &[u8], tex_dir: &Path) -
     if raw_bytes.is_empty() || raw_bytes.starts_with(b"%PDF") {
         return Ok(false);
     }
-    if tex_dir.exists() {
-        fs::remove_dir_all(tex_dir)?;
+    if let Ok(md) = fs::symlink_metadata(tex_dir) {
+        if md.file_type().is_symlink() {
+            bail!(
+                "refusing to unpack arXiv e-print into symlinked path {}",
+                tex_dir.display()
+            );
+        }
+        if md.is_dir() {
+            fs::remove_dir_all(tex_dir)?;
+        } else {
+            fs::remove_file(tex_dir)?;
+        }
     }
     fs::create_dir_all(tex_dir)?;
 
@@ -616,7 +626,11 @@ pub async fn add_arxiv_source(
 
     // 2. PDF download
     let pdf_rel = format!("blobs/{slug}.pdf");
-    let pdf_path = safe_join_strict_child(&blobs_dir, &format!("{slug}.pdf"))?;
+    let pdf_path = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        "library/blobs",
+        &format!("{slug}.pdf"),
+    )?;
     let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
     let mut sha256 = None;
     let mut has_pdf = false;
@@ -633,7 +647,11 @@ pub async fn add_arxiv_source(
 
     // 3. Raw TeX e-print download & safe unpack
     let tex_rel = format!("blobs/{slug}-src");
-    let tex_dir = safe_join_strict_child(&blobs_dir, &format!("{slug}-src"))?;
+    let tex_dir = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        "library/blobs",
+        &format!("{slug}-src"),
+    )?;
     let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
     let mut has_tex = false;
     if let Ok(resp) = client.get(&eprint_url).send().await
@@ -961,11 +979,15 @@ pub(super) async fn persist_url_pdf_bytes(
     opts: &PdfAddOptions<'_>,
 ) -> Result<LibrarySource> {
     let lib_dir = root.join("library");
-    let blobs_dir = lib_dir.join("blobs");
+    let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     fs::create_dir_all(&blobs_dir)?;
     let sha = sha256_bytes(bytes);
     let pdf_rel = format!("blobs/{slug}.pdf");
-    let dest = safe_join_strict_child(&blobs_dir, &format!("{slug}.pdf"))?;
+    let dest = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        "library/blobs",
+        &format!("{slug}.pdf"),
+    )?;
     atomic_write_bytes(&dest, bytes)?;
 
     let text_cache = if opts.scanned {
@@ -2036,11 +2058,14 @@ pub fn attach_transcript(root: &Path, source_id: &str, src_path: &Path) -> Resul
         bail!("unknown library source `{source_id}` (check `autocrank source list`)");
     }
 
-    let lib_dir = root.join("library");
-    let tr_dir = lib_dir.join("transcripts");
+    let tr_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/transcripts")?;
     fs::create_dir_all(&tr_dir)?;
     let tr_rel = format!("transcripts/{source_id}.md");
-    let dest = safe_join_strict_child(&tr_dir, &format!("{source_id}.md"))?;
+    let dest = crate::fsutil::safe_join_strict_child_anchored(
+        root,
+        "library/transcripts",
+        &format!("{source_id}.md"),
+    )?;
     let same_file = dest.is_file()
         && src_path
             .canonicalize()

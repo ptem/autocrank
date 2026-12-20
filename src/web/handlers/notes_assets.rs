@@ -66,29 +66,19 @@ fn sanitize_upload_name(raw_name: &str) -> Result<(String, String), &'static str
 /// Verify `threads/<thread>/notes/figures` is a real non-symlink directory confined within the
 /// canonical workspace root, creating `notes/` and `notes/figures/` when absent.
 fn ensure_confined_figures_dir(root: &Path, thread: &str) -> Result<PathBuf, &'static str> {
-    let canon_root = root.canonicalize().map_err(|_| "workspace root missing")?;
-    let thread_dir = root.join("threads").join(thread);
+    let thread_rel = format!("threads/{thread}");
+    let thread_dir = crate::fsutil::verify_anchored_dir_chain(root, &thread_rel)
+        .map_err(|_| "refusing symlinked thread directory")?;
     if !thread_dir.is_dir() {
         return Err("thread not found");
     }
-    let notes_dir = thread_dir.join("notes");
-    if notes_dir.exists() {
-        let md = fs::symlink_metadata(&notes_dir).map_err(|_| "cannot stat notes dir")?;
-        if md.file_type().is_symlink() || !md.is_dir() {
-            return Err("refusing symlinked notes directory");
-        }
-    } else {
-        fs::create_dir_all(&notes_dir).map_err(|_| "failed to create notes directory")?;
-    }
-    let fig_dir = notes_dir.join("figures");
-    if fig_dir.exists() {
-        let md = fs::symlink_metadata(&fig_dir).map_err(|_| "cannot stat figures dir")?;
-        if md.file_type().is_symlink() || !md.is_dir() {
-            return Err("refusing symlinked figures directory");
-        }
-    } else {
+    let fig_rel = format!("threads/{thread}/notes/figures");
+    let fig_dir = crate::fsutil::verify_anchored_dir_chain(root, &fig_rel)
+        .map_err(|_| "refusing symlinked notes or figures directory")?;
+    if !fig_dir.exists() {
         fs::create_dir_all(&fig_dir).map_err(|_| "failed to create figures directory")?;
     }
+    let canon_root = root.canonicalize().map_err(|_| "workspace root missing")?;
     let canon_fig = fig_dir
         .canonicalize()
         .map_err(|_| "cannot resolve figures dir")?;

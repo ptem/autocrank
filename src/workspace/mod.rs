@@ -173,19 +173,27 @@ impl Workspace {
 
         let mut threads = BTreeMap::new();
         let threads_dir = root.join("threads");
-        if threads_dir.is_dir() {
+        if fs::symlink_metadata(&threads_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
             let mut entries: Vec<_> = fs::read_dir(&threads_dir)?.filter_map(|e| e.ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
-                let path = entry.path();
-                if !path.is_dir() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
                     continue;
                 }
+                let path = entry.path();
                 let slug = entry.file_name().to_string_lossy().to_string();
                 if slug.starts_with('.') {
                     continue;
                 }
-                if !path.join("thread.toml").is_file() {
+                let tc_path = path.join("thread.toml");
+                if !fs::symlink_metadata(&tc_path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                {
                     continue;
                 }
                 let td = Self::load_thread(&root, &slug, &path)?;
@@ -232,10 +240,17 @@ impl Workspace {
 
         let mut claims = BTreeMap::new();
         let cards_dir = dir.join("cards");
-        if cards_dir.is_dir() {
+        if fs::symlink_metadata(&cards_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
             let mut entries: Vec<_> = fs::read_dir(&cards_dir)?.filter_map(|e| e.ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = entry.path();
                 if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("md") {
                     continue;
@@ -246,9 +261,14 @@ impl Workspace {
                     .unwrap_or_default()
                     .to_string();
                 let rel = format!("threads/{slug}/cards/{id}.md");
-                match fs::read_to_string(&p)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|raw| parse_claim_file(&raw))
+                match crate::fsutil::read_regular_file_bounded(
+                    &p,
+                    crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+                )
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|e| anyhow!("invalid UTF-8: {e}"))
+                })
+                .and_then(|raw| parse_claim_file(&raw))
                 {
                     Ok(doc) => {
                         claims.insert(id, doc);
@@ -263,9 +283,16 @@ impl Workspace {
         // Load CLI-owned evidence files
         let mut evidence = BTreeMap::new();
         let mut invalid_evidence = BTreeMap::new();
-        let ev_dir = root.join(".evidence").join(slug);
-        if ev_dir.is_dir() {
+        let ev_root = root.join(".evidence");
+        let ev_dir = ev_root.join(slug);
+        if fs::symlink_metadata(&ev_root).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && fs::symlink_metadata(&ev_dir)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
             for entry in fs::read_dir(&ev_dir)?.filter_map(|e| e.ok()) {
+                if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                    continue;
+                }
                 let p = entry.path();
                 if p.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
@@ -275,7 +302,13 @@ impl Workspace {
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_string();
-                let raw = match fs::read_to_string(&p) {
+                let raw = match crate::fsutil::read_regular_file_bounded(
+                    &p,
+                    crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+                )
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|e| anyhow!("invalid UTF-8: {e}"))
+                }) {
                     Ok(raw) => raw,
                     Err(e) => {
                         let msg = e.to_string();
@@ -310,10 +343,14 @@ impl Workspace {
         // Load thread scratch / reading notes (explicitly outside the epistemic state machine)
         let mut notes = Vec::new();
         let notes_dir = dir.join("notes");
-        if notes_dir.is_dir() {
+        if fs::symlink_metadata(&notes_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
             let mut entries: Vec<_> = fs::read_dir(&notes_dir)?.filter_map(|e| e.ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
+                if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                    continue;
+                }
                 let p = entry.path();
                 if !p.is_file() {
                     continue;
@@ -328,7 +365,12 @@ impl Workspace {
                 let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     continue;
                 };
-                let raw_text = fs::read_to_string(&p).unwrap_or_default();
+                let raw_text = crate::fsutil::read_regular_file_bounded(
+                    &p,
+                    crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,
+                )
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
                 notes.push(NoteDoc {
                     slug: fname,
                     raw_text,

@@ -178,6 +178,100 @@ fn unique_ref_sentinel(input: &str) -> String {
     s
 }
 
+fn strip_html_tags_to_plain(snippet: &str) -> String {
+    let mut out = String::with_capacity(snippet.len());
+    let mut in_tag = false;
+    for ch in snippet.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_url_attr_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "href" | "src" | "action" | "formaction" | "xlink:href" | "poster" | "data"
+    )
+}
+
+/// Inspect the HTML prefix `html[..target_idx]` to determine whether `target_idx` falls inside
+/// an open HTML tag `<...>`, and if so return the current attribute name (if inside an attribute
+/// value) so `restore_ref_slots` never injects raw HTML tags or `javascript:` URLs into attributes.
+fn html_tag_context_at(html: &str, target_idx: usize) -> Option<Option<String>> {
+    let bytes = html.as_bytes();
+    let end = target_idx.min(bytes.len());
+    let mut i = 0usize;
+    let mut in_tag = false;
+    let mut quote: Option<u8> = None;
+    let mut last_attr: Option<String> = None;
+    while i < end {
+        let b = bytes[i];
+        if !in_tag {
+            if b == b'<' {
+                in_tag = true;
+                quote = None;
+                last_attr = None;
+                i += 1;
+                // Skip tag name
+                while i < end && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+                last_attr = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'>' {
+            in_tag = false;
+            last_attr = None;
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b':' || b == b'-' {
+            let start = i;
+            while i < end
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+            {
+                i += 1;
+            }
+            let name = &html[start..i];
+            let mut j = i;
+            while j < end && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < end && bytes[j] == b'=' {
+                last_attr = Some(name.to_string());
+                i = j + 1;
+                while i < end && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                continue;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if in_tag { Some(last_attr) } else { None }
+}
+
 fn restore_ref_slots(html: &str, sentinel: &str, slots: &[String]) -> String {
     if !html.contains(sentinel) {
         return html.to_string();
@@ -192,7 +286,17 @@ fn restore_ref_slots(html: &str, sentinel: &str, slots: &[String]) -> String {
             && let Ok(idx) = html[after..after + end_rel].parse::<usize>()
             && let Some(snip) = slots.get(idx)
         {
-            out.push_str(snip);
+            match html_tag_context_at(html, start) {
+                None => out.push_str(snip),
+                Some(Some(ref attr)) if is_url_attr_name(attr) => {
+                    // Never expand card titles/labels into URL attributes (`href`/`src`),
+                    // preventing stored `javascript:` XSS after `sanitize_markdown_url`.
+                }
+                Some(_) => {
+                    let plain = strip_html_tags_to_plain(snip);
+                    out.push_str(&escape_html(&plain));
+                }
+            }
             pos = after + end_rel + 1;
             continue;
         }
@@ -860,6 +964,38 @@ mod tests {
         assert!(
             html.contains("[han-2008, Theorem 5.12]"),
             "expected resolved excerpt slug: {html}"
+        );
+    }
+
+    #[test]
+    fn restore_ref_slots_blocks_url_attr_xss_and_escapes_text_attrs() {
+        let mut rmap = CanvasRefMap::default();
+        rmap.by_label.insert(
+            "thm:evil".into(),
+            CanvasCardTarget {
+                env_label: "Theorem".into(),
+                display_num: "1".into(),
+                slot_id: None,
+                card_ref: "t1/evil".into(),
+                title: "javascript:alert(1)".into(),
+            },
+        );
+        // Simulate a Markdown link whose URL or title contains a ref-slot sentinel.
+        let sentinel = "ACXREF0Z";
+        let html_in_href = format!(r#"<a href="{sentinel}" title="{sentinel}">click</a>"#);
+        let slots = vec![r#"<span title="t1/evil">javascript:alert(1)</span>"#.to_string()];
+        let out = restore_ref_slots(&html_in_href, "ACXREF", &slots);
+        assert!(
+            out.contains(r#"href="""#),
+            "ref slot inside href must be dropped to prevent javascript: XSS, got: {out}"
+        );
+        assert!(
+            out.contains(r#"title="javascript:alert(1)""#),
+            "ref slot inside non-URL attr should expand to escaped plain text, got: {out}"
+        );
+        assert!(
+            !out.contains("<span"),
+            "HTML tags from slot must not be injected inside attributes: {out}"
         );
     }
 }
