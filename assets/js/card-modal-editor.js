@@ -17,6 +17,7 @@
   var previewTimer = null;
   var saving = false;
   var editorSetDirty = false;
+  var cmAc = null;
 
   function syncGlobalDirty(st) {
     var isDirty = !!(editMode && draft && st && analyzeChanges(st).dirty);
@@ -598,6 +599,12 @@
     scheduleLivePreview(dlg);
   }
 
+  function attachRawHighlight(dlg) {
+    if (!dlg || typeof window.Autocrank.attachMdHighlight !== "function") return;
+    var rawTa = dlg.querySelector('textarea[data-cm-draft="raw"]');
+    if (rawTa) window.Autocrank.attachMdHighlight(rawTa);
+  }
+
   function startEdit(dlg, mode) {
     var st = cm().getState && cm().getState();
     if (!st || st.readOnly) return;
@@ -647,6 +654,7 @@
     if (docCol2) {
       docCol2.classList.add("is-editing");
       docCol2.innerHTML = renderFullEditorLeftHtml(st);
+      attachRawHighlight(dlg);
     }
     setAuditControlsDisabled(dlg, true);
     updateFootSlots(dlg);
@@ -799,6 +807,55 @@
       closePicker(false);
     });
 
+    if (!cmAc && typeof window.Autocrank.attachAc === "function") {
+      cmAc = window.Autocrank.attachAc(dlg, {
+        selector: "textarea.cm-ed-ta",
+        match: function (_ta, ctx) {
+          if (ctx.inCode || ctx.inFrontmatter) return null;
+          var st = cm().getState && cm().getState();
+          var cat = (st && st.catalog) || {};
+          var before = ctx.before;
+          var pos = ctx.pos;
+
+          var wikiM = /\[\[([^\]\n]*)$/.exec(before);
+          if (wikiM && !ctx.inMath) {
+            var q = wikiM[1].toLowerCase();
+            var items = [];
+            (cat.deps || []).forEach(function (slug) {
+              if (!q || slug.toLowerCase().indexOf(q) !== -1) {
+                items.push({ lead: slug, sub: "Card", key: "CARD", insert: slug + "]]", dedupClose: "]]" });
+              }
+            });
+            (cat.sources || []).forEach(function (ref) {
+              if (!q || ref.toLowerCase().indexOf(q) !== -1) {
+                items.push({ lead: ref, sub: "Source excerpt", key: "SRC", insert: ref + "]]", dedupClose: "]]" });
+              }
+            });
+            if (!items.length) return null;
+            return { kind: "wiki", header: "CARDS & EXCERPTS ([[)", start: pos - wikiM[1].length, end: pos, items: items.slice(0, 12) };
+          }
+
+          if (ctx.inMath && typeof window.Autocrank.buildMacroAcItems === "function") {
+            var macM = /(?:^|[^\\])\\([A-Za-z][A-Za-z0-9]*)$/.exec(before);
+            if (macM) {
+              var mItems = window.Autocrank.buildMacroAcItems(macM[1]);
+              if (mItems.length) {
+                return {
+                  kind: "macro",
+                  header: "MACROS (\\)",
+                  start: pos - macM[1].length - 1,
+                  end: pos,
+                  items: mItems,
+                  enterAccepts: false
+                };
+              }
+            }
+          }
+          return null;
+        }
+      });
+    }
+
     dlg.addEventListener("keydown", function (ev) {
       if (ev.target && ev.target.id === "cm-chip-picker-inp") {
         if (ev.key === "Enter") {
@@ -872,7 +929,10 @@
         editMode = "raw";
         saveConfirmPending = null;
         var docCol = dlg.querySelector("[data-cm-doc-col]");
-        if (docCol) docCol.innerHTML = renderFullEditorLeftHtml(st);
+        if (docCol) {
+          docCol.innerHTML = renderFullEditorLeftHtml(st);
+          attachRawHighlight(dlg);
+        }
         updateFootSlots(dlg);
         scheduleLivePreview(dlg);
       }
@@ -944,7 +1004,10 @@
       st.locked = !!isLockedNow;
       statementUnlockedInDraft = !isLockedNow;
       var docCol = dlg.querySelector("[data-cm-doc-col]");
-      if (docCol) docCol.innerHTML = renderFullEditorLeftHtml(st);
+      if (docCol) {
+        docCol.innerHTML = renderFullEditorLeftHtml(st);
+        attachRawHighlight(dlg);
+      }
       autoGrowAll();
     },
     confirmDiscardIfDirty: function () {
@@ -972,6 +1035,7 @@
     },
     reset: function () {
       clearTimeout(previewTimer);
+      if (cmAc) cmAc.close();
       closePicker(true);
       editMode = null;
       draft = null;

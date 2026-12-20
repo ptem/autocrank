@@ -34,8 +34,15 @@ function renderAutocrankMath(root, extraMacros) {
   var target = root || document.body;
   if (!target) return;
   var txt = target.textContent || "";
-  if (txt.indexOf("$") === -1 && txt.indexOf("\\") === -1) return;
   var isScope = !!(target.classList && target.classList.contains("katex-macro-scope"));
+  if (txt.indexOf("$") === -1 && txt.indexOf("\\") === -1) {
+    if (!isScope) {
+      try {
+        document.dispatchEvent(new CustomEvent("autocrank:math-rendered", { detail: { target: target } }));
+      } catch (_) {}
+    }
+    return;
+  }
   var scopeMacros = isScope ? readScopeMacros(target) : null;
   var macros = scopeMacros ? Object.assign({}, scopeMacros, extraMacros || {}) : (extraMacros ? Object.assign({}, window.Autocrank.macros || {}, extraMacros) : (window.Autocrank.macros || {}));
   var skippedDetails = [];
@@ -51,7 +58,7 @@ function renderAutocrankMath(root, extraMacros) {
     window.renderMathInElement(target, {
       delimiters: txt.indexOf("\\begin{") === -1 ? KATEX_DELIMS_FAST : KATEX_DELIMS_FULL,
       ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? ["ac-math-skip", "katex"] : ["ac-math-skip", "katex", "katex-macro-scope"]),
-      macros: macros, throwOnError: false, errorColor: "var(--muted)"
+      macros: macros, throwOnError: false, errorColor: "var(--error)"
     });
   } catch (_) {}
   for (var i = 0; i < skippedDetails.length; i++) skippedDetails[i].classList.remove("ac-math-skip");
@@ -59,6 +66,11 @@ function renderAutocrankMath(root, extraMacros) {
     target.querySelectorAll(".katex-macro-scope").forEach(function (scEl) {
       if (!(scEl.closest && scEl.closest("details:not([open])"))) renderAutocrankMath(scEl);
     });
+  }
+  if (!isScope) {
+    try {
+      document.dispatchEvent(new CustomEvent("autocrank:math-rendered", { detail: { target: target } }));
+    } catch (_) {}
   }
 }
 window.Autocrank.renderMath = renderAutocrankMath;
@@ -921,16 +933,17 @@ document.addEventListener("DOMContentLoaded", function () {
   var isHalfScreen = window.innerWidth <= 1200 && window.innerWidth > 820;
   var shell = document.querySelector(".shell-3col");
   if (shell) {
+    var defaultHideRight = shell.getAttribute("data-default-hide-right") === "1";
     if (isHalfScreen) {
       applyRailState("left", true, false);
-      applyRailState("right", false, false);
+      applyRailState("right", defaultHideRight, false);
     } else {
       try {
         applyRailState("left", localStorage.getItem("autocrank_hide_left") === "1", false);
-        applyRailState("right", localStorage.getItem("autocrank_hide_right") === "1", false);
+        applyRailState("right", defaultHideRight ? true : (localStorage.getItem("autocrank_hide_right") === "1"), false);
       } catch (_) {
         applyRailState("left", false, false);
-        applyRailState("right", false, false);
+        applyRailState("right", defaultHideRight, false);
       }
     }
   }

@@ -10,6 +10,7 @@
 
   var fetchSeq = 0;
   var currentCard = null;
+  var currentItem = null;
   var currentState = null;
   var navStack = [];
   var activeTab = "audit";
@@ -69,6 +70,29 @@
     var c = s.slice(idx + 1).trim();
     if (!t || !c || c.indexOf("/") !== -1) return null;
     return { thread: t, card: c };
+  }
+
+  function parseExcerptRef(raw) {
+    if (!raw) return null;
+    var s = String(raw).trim();
+    var idx = s.indexOf("#");
+    if (idx <= 0 || idx >= s.length - 1) return null;
+    var src = s.slice(0, idx).trim();
+    var ex = s.slice(idx + 1).trim();
+    if (!src || !ex) return null;
+    return { source: src, excerpt: ex };
+  }
+
+  function detectActiveThread(trigger) {
+    if (trigger && trigger.getAttribute && trigger.getAttribute("data-thread")) {
+      return trigger.getAttribute("data-thread");
+    }
+    var labShell = document.getElementById("lab-shell") || document.querySelector("[data-lab-thread]");
+    if (labShell && labShell.getAttribute("data-lab-thread")) {
+      return labShell.getAttribute("data-lab-thread");
+    }
+    var m = /^\/t\/([^/]+)/.exec(window.location.pathname || "");
+    return m ? decodeURIComponent(m[1]) : "";
   }
 
   function parseHref(href) {
@@ -266,6 +290,8 @@
     if (typeof window.Autocrank.softRefreshLab === "function" && window.Autocrank.softRefreshLab()) return;
     if (typeof window.Autocrank.reloadPreservingScroll === "function") {
       window.Autocrank.reloadPreservingScroll();
+    } else if (typeof window.reloadPreservingScroll === "function") {
+      window.reloadPreservingScroll();
     } else {
       window.location.reload();
     }
@@ -618,6 +644,26 @@
         return;
       }
 
+      var cbJump = el.getAttribute("data-cb-jump");
+      if (cbJump && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.button === 0) {
+        if (cbJump.indexOf("card:") === 0) {
+          var cref = parseRef(cbJump.slice(5));
+          if (cref) {
+            ev.preventDefault();
+            openCardModal(cref.thread, cref.card, { pushHistory: true });
+            return;
+          }
+        } else if (cbJump.indexOf("excerpt:") === 0) {
+          var eref = parseExcerptRef(cbJump.slice(8));
+          if (eref) {
+            ev.preventDefault();
+            var th = (currentItem && currentItem.thread) || detectActiveThread(el);
+            openExcerptModal(eref.source, eref.excerpt, th, { pushHistory: true });
+            return;
+          }
+        }
+      }
+
       var wiki = el.matches("a.wikilink-card") ? el : null;
       if (wiki && wiki.closest(".cm-doc-col") && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.button === 0) {
         var ref = parseHref(wiki.getAttribute("href"));
@@ -652,6 +698,7 @@
       var ed = editorApi();
       if (ed && ed.reset) ed.reset();
       currentCard = null;
+      currentItem = null;
       currentState = null;
       navStack = [];
       activeTab = "audit";
@@ -669,7 +716,11 @@
     var ed = editorApi();
     if (ed && ed.confirmDiscardIfDirty && !ed.confirmDiscardIfDirty()) return;
     var prev = navStack.pop();
-    openCardModal(prev.thread, prev.card, { pushHistory: false });
+    if (prev && prev.kind === "excerpt") {
+      openExcerptModal(prev.source, prev.excerpt, prev.thread || "", { pushHistory: false });
+    } else if (prev) {
+      openCardModal(prev.thread, prev.card, { pushHistory: false });
+    }
   }
 
   function renderErrorInModal(dlg, thread, card, statusText) {
@@ -741,15 +792,19 @@
     }
     bindDialog(dlg);
 
-    if (opts.pushHistory && currentCard && (currentCard.thread !== thread || currentCard.card !== card)) {
-      navStack.push(currentCard);
-      if (navStack.length > 24) navStack.shift();
+    if (opts.pushHistory && currentItem) {
+      var sameCard = currentItem.kind === "card" && currentItem.thread === thread && currentItem.card === card;
+      if (!sameCard) {
+        navStack.push(currentItem);
+        if (navStack.length > 24) navStack.shift();
+      }
     } else if (!opts.pushHistory && !opts.isRefresh && !dlg.open) {
       navStack = [];
     }
 
     var seq = ++fetchSeq;
     currentCard = { thread: thread, card: card };
+    currentItem = { kind: "card", thread: thread, card: card };
     if (opts.hostNeedsRefresh) modalMutated = true;
     if (!opts.isRefresh) {
       diffLoadedFor = null;
@@ -786,6 +841,90 @@
       });
   }
 
+  function openExcerptModal(source, excerpt, thread, opts) {
+    var dlg = getDialog();
+    var mount = getMount(dlg);
+    if (!dlg || !mount || !source || !excerpt) return Promise.resolve(false);
+    var o = opts || {};
+    var ed = editorApi();
+    if (ed && ed.confirmDiscardIfDirty && !ed.confirmDiscardIfDirty()) return Promise.resolve(false);
+    bindDialog(dlg);
+
+    var th = thread || detectActiveThread(null);
+    if (o.pushHistory && currentItem) {
+      var sameEx = currentItem.kind === "excerpt" && currentItem.source === source && currentItem.excerpt === excerpt;
+      if (!sameEx) {
+        navStack.push(currentItem);
+        if (navStack.length > 24) navStack.shift();
+      }
+    } else if (!o.pushHistory && !dlg.open) {
+      navStack = [];
+    }
+
+    var seq = ++fetchSeq;
+    stopLocalJobES();
+    if (ed && ed.reset) ed.reset();
+    currentCard = null;
+    currentState = null;
+    currentItem = { kind: "excerpt", source: source, excerpt: excerpt, thread: th };
+    diffLoadedFor = null;
+    expandedRight = false;
+
+    if (!dlg.open) {
+      mount.innerHTML = '<div class="cm-shell"><div class="cm-loading">Loading ' + escHtml(source + "#" + excerpt) + "...</div></div>";
+      dlg.showModal();
+    } else {
+      dlg.classList.add("is-loading");
+    }
+
+    var q = th ? ("?t=" + encodeURIComponent(th)) : "";
+    var url = "/library/" + encodeURIComponent(source) + "/e/" + encodeURIComponent(excerpt) + "/preview-drawer" + q;
+    var libHref = "/library/" + encodeURIComponent(source) + "/e/" + encodeURIComponent(excerpt) + q;
+    return fetch(url, { cache: "no-store", headers: { "X-Requested-With": "autocrank-card-modal" } })
+      .then(function (r) {
+        return r.text().then(function (text) { return { ok: r.ok, status: r.status, html: text }; });
+      })
+      .then(function (res) {
+        if (seq !== fetchSeq || !dlg.open) return false;
+        dlg.classList.remove("is-loading");
+        if (!res.ok) {
+          renderErrorInModal(dlg, source, excerpt, "Failed to load source excerpt (HTTP " + res.status + ").");
+          return false;
+        }
+        var tmp = document.createElement("div");
+        tmp.innerHTML = res.html;
+        var rootEl = tmp.firstElementChild;
+        var exTitle = (rootEl && rootEl.getAttribute("data-excerpt-title")) || (source + "#" + excerpt);
+        // Hide the drawer's inner close/header title if redundant, while preserving all content cleanly.
+        var drawerHead = tmp.querySelector(".cb-dr-head");
+        if (drawerHead) drawerHead.remove();
+        mount.innerHTML =
+          '<div class="cm-shell cm-excerpt-shell">'
+          + '<div class="cm-head">'
+          + '<div class="cm-head-main">'
+          + '<button type="button" class="btn ctrl-sm ghost" data-cm-back="1" aria-label="Back"' + (navStack.length ? "" : " hidden") + '>&larr; Back</button>'
+          + '<span class="kind-tag kind-source">SRC</span>'
+          + '<h2 class="cm-title" id="card-modal-title">' + escHtml(exTitle) + "</h2>"
+          + '<span class="cm-sub mono subtle">' + escHtml(source + "#" + excerpt) + "</span>"
+          + "</div>"
+          + '<div class="cm-head-acts">'
+          + '<a class="btn ctrl-sm ghost" href="' + escHtml(libHref) + '">Open in Library</a>'
+          + '<button type="button" class="btn ctrl-sm ghost cm-close-btn" data-cm-close="1" aria-label="Close">&times;</button>'
+          + "</div></div>"
+          + '<div class="cm-excerpt-body"><div class="cm-excerpt-grid">' + tmp.innerHTML + "</div></div>"
+          + "</div>";
+        syncBackBtn(dlg);
+        renderMathIn(mount);
+        return true;
+      })
+      .catch(function () {
+        if (seq !== fetchSeq || !dlg.open) return false;
+        dlg.classList.remove("is-loading");
+        renderErrorInModal(dlg, source, excerpt, "Network error loading source excerpt.");
+        return false;
+      });
+  }
+
   // Shared bridge for card-modal-editor.js (loaded in LocalEdit only)
   window.Autocrank._cm = {
     getDialog: getDialog,
@@ -808,6 +947,18 @@
       if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       var target = ev.target;
       if (!target || !target.closest) return;
+      var exTrig = target.closest("[data-excerpt-modal]");
+      if (exTrig) {
+        var eref = parseExcerptRef(exTrig.getAttribute("data-excerpt-modal"));
+        var dlgEx = getDialog();
+        if (eref && dlgEx) {
+          ev.preventDefault();
+          var fromInsideEx = !!exTrig.closest("#card-modal");
+          var thEx = detectActiveThread(exTrig);
+          openExcerptModal(eref.source, eref.excerpt, thEx, { pushHistory: fromInsideEx });
+          return;
+        }
+      }
       var trigger = target.closest("[data-card-modal]");
       if (!trigger) return;
       var ref = parseRef(trigger.getAttribute("data-card-modal")) || parseHref(trigger.getAttribute("href"));
@@ -820,6 +971,7 @@
     });
   }
 
+  window.Autocrank.openExcerptModal = openExcerptModal;
   window.Autocrank.openCardModal = function (thread, card, opts) {
     if (typeof thread === "string" && (card == null || typeof card === "object")) {
       var ref = parseRef(thread);

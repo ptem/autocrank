@@ -39,6 +39,14 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
     ("core.js", include_str!("../../assets/js/core.js")),
     ("nav.js", include_str!("../../assets/js/nav.js")),
     (
+        "textarea-ac.js",
+        include_str!("../../assets/js/textarea-ac.js"),
+    ),
+    (
+        "md-highlight.js",
+        include_str!("../../assets/js/md-highlight.js"),
+    ),
+    (
         "card-modal.js",
         include_str!("../../assets/js/card-modal.js"),
     ),
@@ -237,6 +245,8 @@ pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, S
         &["card-modal.js"]
     } else if active_tab == "settings" {
         &[
+            "textarea-ac.js",
+            "md-highlight.js",
             "card-modal.js",
             "card-modal-editor.js",
             "swarm-strip.js",
@@ -245,6 +255,8 @@ pub fn shell_head_assets(mode: AccessMode, active_tab: &str) -> (&'static str, S
         ]
     } else {
         &[
+            "textarea-ac.js",
+            "md-highlight.js",
             "card-modal.js",
             "card-modal-editor.js",
             "swarm-strip.js",

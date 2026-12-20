@@ -204,6 +204,9 @@ document.addEventListener("DOMContentLoaded", function () {
       return typeof window.Autocrank.isLibTreeEditing === "function" && window.Autocrank.isLibTreeEditing();
     }
     function isTypingInput(el) {
+      if (window.Autocrank.dom && window.Autocrank.dom.isTypingInput) {
+        return window.Autocrank.dom.isTypingInput(el);
+      }
       if (!el) return false;
       var tag = el.tagName;
       return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
@@ -249,9 +252,13 @@ document.addEventListener("DOMContentLoaded", function () {
             } else if (openDialog || isSwarmLogOpen() || isLibTreeEditing()) {
               window.Autocrank.pendingReload = true;
             } else if (window.Autocrank.dirty || typing || openPop) {
-              var b = document.getElementById("sync-banner");
-              if (b) b.classList.add("visible");
-              else window.Autocrank.pendingReload = true;
+              if (typeof window.Autocrank.softRefreshLab === "function") {
+                window.Autocrank.softRefreshLab();
+              } else {
+                var b = document.getElementById("sync-banner");
+                if (b) b.classList.add("visible");
+                else window.Autocrank.pendingReload = true;
+              }
             } else {
               if (typeof window.Autocrank.softRefreshLab === "function" && window.Autocrank.softRefreshLab()) {
                 return;

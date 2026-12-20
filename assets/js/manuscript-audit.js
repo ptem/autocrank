@@ -11,34 +11,12 @@
     function bridge() { return window.Autocrank.manuscript || null; }
     var esc = window.Autocrank.dom.esc;
 
-    // ---- 1. Undo-safe textarea insertion (preserves native browser Ctrl/Cmd+Z stack) ----
+    // ---- 1. Undo-safe textarea insertion (shared via textarea-ac.js) ----
     function insertTextareaText(ta, start, end, text) {
-      if (!ta) return;
-      var s = start == null ? (ta.selectionStart != null ? ta.selectionStart : ta.value.length) : start;
-      var e = end == null ? (ta.selectionEnd != null ? ta.selectionEnd : s) : end;
-      var prevScroll = ta.scrollTop;
-      ta.focus({ preventScroll: true });
-      ta.setSelectionRange(s, e);
-      var usedExec = false;
-      try {
-        if (typeof document.execCommand === "function") {
-          usedExec = !!document.execCommand("insertText", false, text);
-        }
-      } catch (_) {
-        usedExec = false;
+      if (typeof window.Autocrank.insertTextareaText === "function") {
+        window.Autocrank.insertTextareaText(ta, start, end, text);
       }
-      if (!usedExec) {
-        if (typeof ta.setRangeText === "function") {
-          ta.setRangeText(text, s, e, "end");
-        } else {
-          ta.value = ta.value.slice(0, s) + text + ta.value.slice(e);
-          ta.setSelectionRange(s + text.length, s + text.length);
-        }
-        ta.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      ta.scrollTop = prevScroll;
     }
-    window.Autocrank.insertTextareaText = insertTextareaText;
 
     // ---- 2. Rich XSS-safe LaTeX preview (nested enumerate/itemize, balanced braces, math-safe) ----
     function findBalancedBrace(s, openIdx) {
@@ -320,116 +298,79 @@
       }
     });
 
-    // ---- 4. Inline \ref{ and \cite{ autocomplete across all manuscript textareas ----
-    var acPop = document.createElement("div");
-    acPop.id = "ms-ac-pop";
-    acPop.className = "ms-ac-pop";
-    acPop.setAttribute("role", "listbox");
-    acPop.hidden = true;
-    document.body.appendChild(acPop);
+    // ---- 4. Inline \ref{, \cite{, and \ macro autocomplete via shared textarea-ac.js ----
+    var msAc = typeof window.Autocrank.attachAc === "function"
+      ? window.Autocrank.attachAc(shell, {
+          popId: "ms-ac-pop",
+          rowAttr: "data-ms-ac-idx",
+          match: function (_ta, ctx) {
+            var before = ctx.before;
+            var pos = ctx.pos;
+            var b = bridge();
+            var graph = (b && b.cfg && b.cfg.loomGraph) || {};
 
-    var acState = { ta: null, kind: "", start: 0, end: 0, items: [], idx: 0 };
+            var refM = /(?:\\(?:ref|eqref|autoref|cref|Cref))\{([^{}\s]*)$/.exec(before);
+            if (refM) {
+              var q = refM[1].toLowerCase();
+              var seen = Object.create(null);
+              var slots = (graph.slots || []).filter(function (sl) {
+                if (!sl.labelKey || sl.mode === "proof" || seen[sl.labelKey]) return false;
+                seen[sl.labelKey] = true;
+                if (!q) return true;
+                return (sl.labelKey + " " + sl.envLabel + " " + sl.num + " " + sl.title + " " + sl.cardRef).toLowerCase().indexOf(q) >= 0;
+              }).slice(0, 10).map(function (sl) {
+                return { lead: sl.envLabel + " " + sl.num, sub: sl.title, key: sl.labelKey, insert: sl.labelKey, kind: "brace" };
+              });
+              if (!slots.length) return null;
+              return { kind: "ref", header: "THEOREMS & LABELS (\\ref)", start: pos - refM[1].length, end: pos, items: slots };
+            }
 
-    function closeAc() {
-      acPop.hidden = true;
-      acPop.innerHTML = "";
-      acState.ta = null;
-      acState.items = [];
-      acState.idx = 0;
-    }
+            var citeM = /\\cite(?:\[[^\]]*\])?\{([^}]*)$/.exec(before);
+            if (citeM) {
+              var rawInside = citeM[1];
+              var lastComma = rawInside.lastIndexOf(",");
+              var tok = lastComma >= 0 ? rawInside.slice(lastComma + 1) : rawInside;
+              var trimmedTok = tok.replace(/^\s+/, "");
+              var cq = trimmedTok.toLowerCase();
+              var cites = (graph.citeKeys || []).filter(function (c) {
+                if (!cq) return true;
+                return (c.key + " " + c.sourceId + " " + c.title).toLowerCase().indexOf(cq) >= 0;
+              }).slice(0, 10).map(function (c) {
+                return { lead: c.key, sub: c.title || c.sourceId, key: c.key, insert: c.key, kind: "brace" };
+              });
+              if (!cites.length) return null;
+              return { kind: "cite", header: "CITATIONS (\\cite)", start: pos - trimmedTok.length, end: pos, items: cites };
+            }
 
-    function positionAc(ta) {
-      var r = ta.getBoundingClientRect();
-      var vw = window.innerWidth || 1280;
-      var vh = window.innerHeight || 800;
-      var w = Math.min(420, Math.max(280, Math.round(r.width * 0.72)));
-      var left = Math.max(10, Math.min(r.left, vw - w - 12));
-      var belowSpace = vh - r.bottom - 12;
-      acPop.style.width = w + "px";
-      acPop.style.left = Math.round(left) + "px";
-      if (belowSpace >= 170) {
-        acPop.style.top = Math.round(r.bottom + 4) + "px";
-        acPop.style.bottom = "auto";
-      } else {
-        acPop.style.top = "auto";
-        acPop.style.bottom = Math.round(vh - r.top + 4) + "px";
-      }
-    }
-
-    function renderAcList() {
-      if (!acState.items.length) { closeAc(); return; }
-      var hdr = acState.kind === "cite" ? "CITATIONS (\\cite)" : "THEOREMS & LABELS (\\ref)";
-      var rows = acState.items.map(function (it, idx) {
-        var act = idx === acState.idx ? " is-active" : "";
-        return '<button type="button" class="ms-ac-row' + act + '" data-ms-ac-idx="' + idx + '" role="option">'
-          + '<span class="ms-ac-lead">' + esc(it.lead) + "</span>"
-          + '<span class="ms-ac-title truncate">' + esc(it.sub) + "</span>"
-          + '<span class="ms-ac-key mono">' + esc(it.insert) + "</span></button>";
-      }).join("");
-      acPop.innerHTML = '<div class="ms-pop-head mono">' + hdr + ' <span class="subtle">&middot; Tab/Enter</span></div>' + rows;
-      acPop.hidden = false;
-      if (acState.ta) positionAc(acState.ta);
-      var activeRow = acPop.querySelector(".ms-ac-row.is-active");
-      if (activeRow && activeRow.scrollIntoView) activeRow.scrollIntoView({ block: "nearest" });
-    }
-
-    function acceptAc(index) {
-      var it = acState.items[index];
-      var ta = acState.ta;
-      if (!it || !ta) { closeAc(); return; }
-      var afterChar = ta.value.slice(acState.end, acState.end + 1);
-      var text = it.insert + (afterChar === "}" || afterChar === "," ? "" : "}");
-      insertTextareaText(ta, acState.start, acState.end, text);
-      closeAc();
-    }
-
-    function refreshAcForTextarea(ta) {
-      if (!ta || !shell.contains(ta) || ta.tagName !== "TEXTAREA") { closeAc(); return; }
-      var pos = ta.selectionStart;
-      if (pos == null || pos !== ta.selectionEnd) { closeAc(); return; }
-      var before = ta.value.slice(Math.max(0, pos - 120), pos);
-      var b = bridge();
-      var graph = (b && b.cfg && b.cfg.loomGraph) || {};
-
-      var refM = /(?:\\(?:ref|eqref|autoref|cref|Cref))\{([^{}\s]*)$/.exec(before);
-      if (refM) {
-        var q = refM[1].toLowerCase();
-        var seen = Object.create(null);
-        var slots = (graph.slots || []).filter(function (sl) {
-          if (!sl.labelKey || sl.mode === "proof" || seen[sl.labelKey]) return false;
-          seen[sl.labelKey] = true;
-          if (!q) return true;
-          return (sl.labelKey + " " + sl.envLabel + " " + sl.num + " " + sl.title + " " + sl.cardRef).toLowerCase().indexOf(q) >= 0;
-        }).slice(0, 10).map(function (sl) {
-          return { lead: sl.envLabel + " " + sl.num, sub: sl.title, insert: sl.labelKey };
-        });
-        if (!slots.length) { closeAc(); return; }
-        acState = { ta: ta, kind: "ref", start: pos - refM[1].length, end: pos, items: slots, idx: 0 };
-        renderAcList();
-        return;
-      }
-
-      var citeM = /\\cite(?:\[[^\]]*\])?\{([^}]*)$/.exec(before);
-      if (citeM) {
-        var rawInside = citeM[1];
-        var lastComma = rawInside.lastIndexOf(",");
-        var tok = lastComma >= 0 ? rawInside.slice(lastComma + 1) : rawInside;
-        var trimmedTok = tok.replace(/^\s+/, "");
-        var cq = trimmedTok.toLowerCase();
-        var cites = (graph.citeKeys || []).filter(function (c) {
-          if (!cq) return true;
-          return (c.key + " " + c.sourceId + " " + c.title).toLowerCase().indexOf(cq) >= 0;
-        }).slice(0, 10).map(function (c) {
-          return { lead: c.key, sub: c.title || c.sourceId, insert: c.key };
-        });
-        if (!cites.length) { closeAc(); return; }
-        acState = { ta: ta, kind: "cite", start: pos - trimmedTok.length, end: pos, items: cites, idx: 0 };
-        renderAcList();
-        return;
-      }
-
-      closeAc();
-    }
+            if (ctx.inMath && typeof window.Autocrank.buildMacroAcItems === "function") {
+              var macM = /(?:^|[^\\])\\([A-Za-z][A-Za-z0-9]*)$/.exec(before);
+              if (macM && !/^(ref|eqref|autoref|cref|Cref|cite)$/.test(macM[1])) {
+                var mItems = window.Autocrank.buildMacroAcItems(macM[1]);
+                if (mItems.length) {
+                  return {
+                    kind: "macro",
+                    header: "MACROS (\\)",
+                    start: pos - macM[1].length - 1,
+                    end: pos,
+                    items: mItems,
+                    enterAccepts: false
+                  };
+                }
+              }
+            }
+            return null;
+          },
+          onAccept: function (ta, it, st, insertFn) {
+            if (it.kind === "brace") {
+              var afterChar = ta.value.slice(st.end, st.end + 1);
+              var text = it.insert + (afterChar === "}" || afterChar === "," ? "" : "}");
+              insertFn(ta, st.start, st.end, text);
+              return true;
+            }
+            return false;
+          }
+        })
+      : null;
 
     var prosePreviewTimers = Object.create(null);
     var proseLastRunAt = Object.create(null);
@@ -454,39 +395,8 @@
     shell.addEventListener("input", function (ev) {
       var ta = ev.target && ev.target.tagName === "TEXTAREA" ? ev.target : null;
       if (!ta) return;
-      refreshAcForTextarea(ta);
       var pid = ta.getAttribute("data-ms-prose-ta");
       if (pid) scheduleProseLivePreview(pid);
-    });
-
-    shell.addEventListener("keydown", function (ev) {
-      if (acPop.hidden || !acState.ta || ev.target !== acState.ta) return;
-      if (ev.key === "ArrowDown") {
-        ev.preventDefault(); ev.stopPropagation();
-        acState.idx = (acState.idx + 1) % acState.items.length;
-        renderAcList();
-      } else if (ev.key === "ArrowUp") {
-        ev.preventDefault(); ev.stopPropagation();
-        acState.idx = (acState.idx - 1 + acState.items.length) % acState.items.length;
-        renderAcList();
-      } else if (ev.key === "Enter" || ev.key === "Tab") {
-        ev.preventDefault(); ev.stopPropagation();
-        acceptAc(acState.idx);
-      } else if (ev.key === "Escape") {
-        ev.preventDefault(); ev.stopPropagation();
-        closeAc();
-      }
-    }, true);
-
-    acPop.addEventListener("mousedown", function (ev) {
-      var row = ev.target && ev.target.closest ? ev.target.closest("[data-ms-ac-idx]") : null;
-      if (!row) return;
-      ev.preventDefault();
-      acceptAc(parseInt(row.getAttribute("data-ms-ac-idx") || "0", 10));
-    });
-
-    document.addEventListener("click", function (ev) {
-      if (!acPop.hidden && !acPop.contains(ev.target) && ev.target !== acState.ta) closeAc();
     });
 
     // ---- 5. Inline Prose Preview toggle + +\ref / +\cite triggers ----
@@ -517,7 +427,7 @@
         if (ta) {
           var prefix = kind === "cite" ? "\\cite{" : "\\ref{";
           insertTextareaText(ta, ta.selectionStart, ta.selectionEnd, prefix);
-          refreshAcForTextarea(ta);
+          if (msAc) msAc.refresh(ta);
         }
         return;
       }

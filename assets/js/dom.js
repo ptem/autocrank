@@ -167,10 +167,17 @@
     return { push: push, flushNow: flushNow, cancel: cancel };
   }
 
+  function isTypingInput(el) {
+    if (!el) return false;
+    var tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
+  }
+
   window.Autocrank.dom = {
     esc: esc,
     byId: byId,
     el: el,
+    isTypingInput: isTypingInput,
     csrf: csrf,
     csrfHeaders: csrfHeaders,
     extractHttpError: extractHttpError,
