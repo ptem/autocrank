@@ -136,6 +136,13 @@ def seed_stress_workspace(target: Path, ac_bin: Path) -> None:
                 p.write_text(p.read_text(encoding="utf-8") + "\nRefined constant bound.\n", encoding="utf-8")
 
     run_cmd([str(ac_bin), "--root", str(target), "check"])
+    status = json.loads(run_cmd([str(ac_bin), "--root", str(target), "status", "--json"]))
+    sg = status["spectral-gap"]
+    assert sg["cheeger-bound"]["state"] == "human_verified" and sg["cheeger-bound"]["human_current"] is True
+    assert sg["l2-flattening"]["state"] == "refereed_pass" and sg["l2-flattening"]["referee_current"] is True
+    assert sg["trace-decay"]["state"] == "stale"
+    assert sg["small-prime-gap"]["state"] == "referee_abstain"
+    assert sg["uniform-gap"]["state"] == "referee_gap"
 
 
 def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:

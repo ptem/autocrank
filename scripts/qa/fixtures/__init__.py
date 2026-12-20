@@ -69,6 +69,47 @@ def seed_showcase(target: Path, ac_bin: Path, *, require_lean: bool = False) -> 
         f"expected {run_count} ledger runs in stats --json, got {stats_summary.get('total_runs')!r}"
     )
 
+    # Assert derived epistemic states via `status --json` so synthetic receipt schema drift fails loudly
+    # instead of being silently absorbed into `#[serde(flatten)] pub extra`.
+    status_out = run_cmd([str(ac_bin), "--root", str(target), "status", "--json"])
+    status = json.loads(status_out)
+    sg = status["spectral-gap"]
+    cs = status["character-sums"]
+    rw = status["random-walks"]
+
+    def _taint_kinds(card_state: dict) -> set[str]:
+        return {e.get("kind", "") for e in card_state.get("taint_entries", [])}
+
+    assert sg["cheeger-inequality"]["state"] == "human_verified", sg["cheeger-inequality"]
+    assert sg["cheeger-inequality"]["human_current"] is True
+    assert sg["cheeger-inequality"]["referee_current"] is True
+    assert sg["cheeger-inequality"]["has_passed_formal"] is True
+    assert sg["cheeger-inequality"]["statement_locked"] is True
+    assert sg["cheeger-inequality"]["is_clean_green"] is True
+
+    assert sg["flattening-lemma"]["state"] == "refereed_pass", sg["flattening-lemma"]
+    assert sg["flattening-lemma"]["referee_current"] is True
+    fl_tainted_refs = {
+        tuple(e.get("excerpt_ref") or ())
+        for e in sg["flattening-lemma"].get("taint_entries", [])
+    }
+    assert ("bourgain-gamburd-2008", "thm-3-4-flattening") not in fl_tainted_refs, sg["flattening-lemma"]
+    assert ("bourgain-gamburd-2008", "prop-4-1-trace") in fl_tainted_refs, sg["flattening-lemma"]
+
+    assert sg["quasirandom-multiplicity"]["state"] == "stale", sg["quasirandom-multiplicity"]
+    assert sg["quasirandom-multiplicity"]["referee_stale"] is True
+    assert sg["quasirandom-multiplicity"]["statement_locked"] is True
+
+    assert sg["small-prime-constant"]["state"] == "referee_abstain", sg["small-prime-constant"]
+    assert sg["mixing-time-corollary"]["state"] == "referee_gap", sg["mixing-time-corollary"]
+
+    assert cs["weil-kloosterman-bound"]["state"] == "human_verified", cs["weil-kloosterman-bound"]
+    assert cs["weil-kloosterman-bound"]["human_current"] is True
+    assert cs["weil-kloosterman-bound"]["statement_locked"] is True
+    assert "unverified_excerpt" not in _taint_kinds(cs["weil-kloosterman-bound"])
+    assert cs["kloosterman-cancellation"]["referee_current"] is True
+    assert rw["l2-to-l1-reduction"]["referee_current"] is True
+
 
 __all__ = [
     "SCENARIOS",

@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-import time
 from pathlib import Path
 
 from qa.cdp import (
@@ -194,28 +193,35 @@ def _suite_b_notes_promotion(cdp: SimpleCDPClient, mut_url: str, failures: list[
         "document.getElementById('lab-single-submit')?.click()",
         return_by_value=False,
     )
-    deadline = time.time() + 5.0
-    receipt_state: dict[str, Any] = {}
-    while time.time() < deadline:
-        receipt_state = eval_js(
-            cdp,
-            """(() => {
-                  const bar = document.getElementById('lab-receipt-bar');
-                  const dlg = document.getElementById('lab-single-modal');
-                  const link = bar ? bar.querySelector('a[href*="/c/promoted-scratch-lemma"]') : null;
-                  const boardLink = bar ? bar.querySelector('a[href*="/graph?select=promoted-scratch-lemma"]') : null;
-                  return {
-                    done: !!(bar && !bar.hidden && dlg && !dlg.open && link && boardLink),
-                    href: link ? link.getAttribute('href') : '',
-                    hasModalAttr: !!(link && link.getAttribute('data-card-modal') === 'spectral-gap/promoted-scratch-lemma'),
-                    boardHref: boardLink ? boardLink.getAttribute('href') : '',
-                    text: bar ? bar.textContent : '',
-                  };
-                })()""",
-        ) or {}
-        if receipt_state.get("done"):
-            break
-        time.sleep(0.1)
+    wait_until(
+        cdp,
+        """(() => {
+              const bar = document.getElementById('lab-receipt-bar');
+              const dlg = document.getElementById('lab-single-modal');
+              return !!(
+                bar && !bar.hidden && dlg && !dlg.open
+                && bar.querySelector('a[href*="/c/promoted-scratch-lemma"]')
+                && bar.querySelector('a[href*="/graph?select=promoted-scratch-lemma"]')
+              );
+            })()""",
+        timeout=5.0,
+    )
+    receipt_state = eval_js(
+        cdp,
+        """(() => {
+              const bar = document.getElementById('lab-receipt-bar');
+              const dlg = document.getElementById('lab-single-modal');
+              const link = bar ? bar.querySelector('a[href*="/c/promoted-scratch-lemma"]') : null;
+              const boardLink = bar ? bar.querySelector('a[href*="/graph?select=promoted-scratch-lemma"]') : null;
+              return {
+                done: !!(bar && !bar.hidden && dlg && !dlg.open && link && boardLink),
+                href: link ? link.getAttribute('href') : '',
+                hasModalAttr: !!(link && link.getAttribute('data-card-modal') === 'spectral-gap/promoted-scratch-lemma'),
+                boardHref: boardLink ? boardLink.getAttribute('href') : '',
+                text: bar ? bar.textContent : '',
+              };
+            })()""",
+    ) or {}
     wait_raf_settled(cdp, frames=2)
     errs = _check_errors(cdp, mut_url, "flow-b-notes-promote", failures)
     if not sel_state.get("ok") or not receipt_state.get("done") or not receipt_state.get("hasModalAttr"):
@@ -283,27 +289,26 @@ def _suite_b_notes_promotion(cdp: SimpleCDPClient, mut_url: str, failures: list[
             })()""",
         return_by_value=False,
     )
-    run_deadline = time.time() + 10.0
-    run_state: dict[str, Any] = {}
-    while time.time() < run_deadline:
-        run_state = eval_js(
-            cdp,
-            """(() => {
-                  const st = document.getElementById('lab-script-out-status');
-                  const log = document.getElementById('lab-script-out-log');
-                  const btn = document.getElementById('lab-script-run-btn');
-                  const stText = st ? st.textContent || '' : '';
-                  return {
-                    done: stText.includes('exit=0'),
-                    status: stText,
-                    logLen: log ? (log.textContent || '').length : 0,
-                    btnText: btn ? btn.textContent || '' : '',
-                  };
-                })()""",
-        ) or {}
-        if run_state.get("done"):
-            break
-        time.sleep(0.15)
+    wait_until(
+        cdp,
+        "(document.getElementById('lab-script-out-status')?.textContent || '').includes('exit=0')",
+        timeout=10.0,
+    )
+    run_state = eval_js(
+        cdp,
+        """(() => {
+              const st = document.getElementById('lab-script-out-status');
+              const log = document.getElementById('lab-script-out-log');
+              const btn = document.getElementById('lab-script-run-btn');
+              const stText = st ? st.textContent || '' : '';
+              return {
+                done: stText.includes('exit=0'),
+                status: stText,
+                logLen: log ? (log.textContent || '').length : 0,
+                btnText: btn ? btn.textContent || '' : '',
+              };
+            })()""",
+    ) or {}
     r_errs = _check_errors(cdp, mut_url, "flow-b-lab-script-run", failures)
     if not run_state.get("done") or run_state.get("logLen", 0) < 10:
         failures.append(f"flow-b-lab-script-run: {run_state!r}")
@@ -436,6 +441,85 @@ def _suite_e_board_and_ledger_keyboard(cdp: SimpleCDPClient, mut_url: str, failu
             f"[PASS] flow-e-keyboard-nav                -> Board /+s+Space+Esc+Enter -> #card-modal, "
             f"Ledger ArrowDown {first_active}->{second_active}"
         )
+
+    # Ledger dirty-edit discard guard (`confirmDiscardConvEdits`) + two-click Confirm delete
+    ledger_guard = eval_js(
+        cdp,
+        """(() => {
+              document.querySelector('.rr-tab[data-conv-tab="edit"]')?.click();
+              const sym = document.getElementById('conv-edit-symbol');
+              if (!sym) return { ok: false, step: 'no-edit-sym' };
+              sym.value = sym.value + ' ';
+              sym.dispatchEvent(new Event('input', { bubbles: true }));
+              const origConfirm = window.confirm;
+              let confirms = 0;
+              window.confirm = () => { confirms++; return false; };
+              document.querySelector('.rr-tab[data-conv-tab="details"]')?.click();
+              const stayedEdit = document.querySelector('.rr-tab[data-conv-tab="edit"]')?.classList.contains('active') || false;
+              window.confirm = () => { confirms++; return true; };
+              document.querySelector('.rr-tab[data-conv-tab="details"]')?.click();
+              const backDetails = document.querySelector('.rr-tab[data-conv-tab="details"]')?.classList.contains('active') || false;
+              window.confirm = origConfirm;
+              return { ok: stayedEdit && backDetails && confirms >= 2, stayedEdit, backDetails, confirms };
+            })()""",
+    ) or {}
+    # Create a disposable unused thread-local convention, verify two-click delete arming + submission
+    eval_js(
+        cdp,
+        """(() => {
+              document.getElementById('conv-new-btn')?.click();
+              const k = document.getElementById('conv-new-key');
+              const s = document.getElementById('conv-new-symbol');
+              const d = document.getElementById('conv-new-def');
+              const f = document.getElementById('conv-new-form');
+              if (!k || !s || !d || !f) return;
+              k.value = 'qa_tmp_del';
+              s.value = '\\\\eta';
+              d.value = 'Disposable QA convention.';
+              window.Autocrank.clearAllDirtyScopes();
+              f.submit();
+            })()""",
+        return_by_value=False,
+    )
+    created_ok = wait_until(
+        cdp,
+        "document.querySelector('#conv-index-root .conv-entry[data-conv-key=\"qa_tmp_del\"]') !== null",
+        timeout=5.0,
+    )
+    del_arm = eval_js(
+        cdp,
+        """(() => {
+              document.querySelector('#conv-index-root .conv-entry[data-conv-key="qa_tmp_del"]')?.click();
+              const btn1 = document.getElementById('conv-del-btn');
+              const before = btn1 ? btn1.textContent.trim() : '';
+              if (btn1) btn1.click();
+              const btn2 = document.getElementById('conv-del-btn');
+              const armed = btn2 ? btn2.textContent.trim() : '';
+              const isOn = !!(btn2 && btn2.classList.contains('is-on'));
+              return { before, armed, isOn };
+            })()""",
+    ) or {}
+    eval_js(cdp, "document.getElementById('conv-del-btn')?.click()", return_by_value=False)
+    deleted_ok = wait_until(
+        cdp,
+        "document.querySelector('#conv-index-root .conv-entry[data-conv-key=\"qa_tmp_del\"]') === null",
+        timeout=5.0,
+    )
+    l_errs = _check_errors(cdp, mut_url, "flow-e-ledger-guards", failures)
+    if (
+        not ledger_guard.get("ok")
+        or not created_ok
+        or del_arm.get("before") != "Delete"
+        or del_arm.get("armed") != "Confirm delete"
+        or not del_arm.get("isOn")
+        or not deleted_ok
+    ):
+        failures.append(
+            f"flow-e-ledger-guards: guard={ledger_guard!r} created={created_ok} del_arm={del_arm!r} deleted={deleted_ok}"
+        )
+        print(f"[FAIL] flow-e-ledger-guards               -> guard={ledger_guard!r} del_arm={del_arm!r} deleted={deleted_ok}")
+    elif not l_errs:
+        print("[PASS] flow-e-ledger-guards               -> dirty-edit discard confirm + two-click Confirm delete ok")
 
 
 def _suite_f_hostile_fixture(
