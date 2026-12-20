@@ -2,12 +2,12 @@
 
 ## Local verification loop
 
-1. **Tight iteration:** `./scripts/check.sh --fast [test_filter]` (uses `mold` inside the Nix devShell; runs unit tests only and does not update `target/debug/autocrank`).
+1. **Tight and hardware-friendly iteration:** `./scripts/check.sh --light [test_filter]` caps Cargo and test threads to 2 (`AUTOCRANK_JOBS`) at low CPU/IO priority (`nice` + `ionice`) and runs `fmt` + `cargo check --all-targets` (or targeted unit tests when a filter is passed) + `repo-health.py`. Prefix any mode with `--low-power` (or export `AUTOCRANK_LOW_POWER=1`) to apply the same CPU/IO throttle to full CI, `--qa`, `--visual`, or `--release`. `./scripts/check.sh --fast [test_filter]` runs unthrottled unit tests only (uses `mold` inside the Nix devShell and does not update `target/debug/autocrank`).
 2. **Core offline CI (before committing):** `./scripts/check.sh` (`fmt` + `clippy --all-targets -D warnings` + unit/HTML/security invariants + E2E tests + `scripts/repo-health.py` ratchets). Inspect live file-size and suppression debt anytime with `python3 ./scripts/repo-health.py --report`.
 3. **Pre-push QA (`--qa`), release gate (`--release`), and remote dry CI:**
    `./scripts/check.sh --qa` runs core CI, symlinked-`TMPDIR` tests, and `visual-qa.py --fast --interactive` (auto-entering `nix develop .#qa` when needed). `./scripts/check.sh --release` runs the full multi-viewport/theme/Balmer visual matrix plus `nix flake check --all-systems`. Before tagging a formal `v*` release, run `./scripts/dry-ci.sh --watch` on the pushed candidate branch to dispatch remote `ci.yml`, `release.yml` (Ubuntu + macOS test matrix and 4-target binary smoke tests, publish skipped), and `nix-check.yml` via `workflow_dispatch`.
 4. **Targeted visual QA and local branch diffing (after UI, CSS, or template changes):**
-   `nix develop .#qa -c python3 ./scripts/visual-qa.py --fast --views <views>` checks `1728x1080` dark against the `spectral-expansion` showcase (`scripts/seed-demo.sh` / `scripts/seed_showcase.py`, plus `--scenario hostile` for fail-closed browser diagnostics).
+   `./scripts/check.sh --visual --fast --views <views>` (auto-entering the cached QA shell when needed) checks `1728x1080` dark against the `spectral-expansion` showcase (`scripts/seed-demo.sh` / `scripts/seed_showcase.py`, plus `--scenario hostile` for fail-closed browser diagnostics).
    Before a wide UI refactor, capture a local baseline with `--save-baseline` and compare afterward with `--diff-baseline` (pass `--fail-on-diff` to gate on pixel changes; contact sheet writes to `<out-dir>/diff-report.html`).
    To refresh all 18 GitHub Pages screenshots in `docs/images/*.png`, run `nix develop .#qa -c python3 ./scripts/capture-docs-screenshots.py`.
 5. **CLI driver contract check (after driver or prompt changes):** `./scripts/cli-contract-check.sh` (Tier 2 zero-token; pass `--live` for a 1-turn canary).
