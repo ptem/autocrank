@@ -21,7 +21,7 @@ pub async fn stats_page_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<StatsQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let td = match q.t.as_deref() {
         Some(slug) if cw.ws.threads.contains_key(slug) => require_thread(&cw.ws, slug)?,
         _ => require_default_thread_or_redirect(&cw.ws)?,
@@ -39,10 +39,10 @@ pub async fn stats_page_handler(
     let sync_ind = state.sync_indicator().await;
     let swarm_strip = state.swarm_strip_summary();
 
+    let ws_eval = cw.eval().await;
+    let drivers = cw.drivers().await;
     let html = tokio::task::spawn_blocking(move || {
         let ws = &cw.ws;
-        let ws_eval = cw.eval();
-        let drivers = cw.drivers();
         let thread_filter = if scope_thread_only {
             Some(td_slug.as_str())
         } else {

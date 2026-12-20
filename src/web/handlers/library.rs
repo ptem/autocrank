@@ -75,10 +75,13 @@ pub async fn library_index_handler(
     Query(q): Query<LibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
-    let snap = cw.library_snapshot(td, state.mode);
+    let snap = cw
+        .library_snapshot(&td.slug, state.mode)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Thread not found").into_response())?;
     if is_partial_request(&headers) {
         return Ok(json_partial_vary(snap.as_ref()));
     }
@@ -112,7 +115,7 @@ pub async fn library_source_handler(
     if !is_valid_slug(&source) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
     }
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     if !ws.library.index.sources.contains_key(&source) {
         return Err((
@@ -122,12 +125,16 @@ pub async fn library_source_handler(
             .into_response());
     }
     let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
-    let snap = cw.library_snapshot(td, state.mode);
+    let snap = cw
+        .library_snapshot(&td.slug, state.mode)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Thread not found").into_response())?;
     if is_partial_request(&headers) {
         return Ok(json_partial_vary(snap.as_ref()));
     }
     let detail = cw
-        .source_detail(td, &source, state.mode)
+        .source_detail(&td.slug, &source, state.mode)
+        .await
         .map(|d| (*d).clone());
     let chrome = state.page_chrome().await;
     Ok(html_partial_vary(views::render_library_page_cached(
@@ -159,7 +166,7 @@ pub async fn library_excerpt_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
     }
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     if !ws
         .library
@@ -174,12 +181,16 @@ pub async fn library_excerpt_handler(
             .into_response());
     }
     let td = resolve_library_thread(ws, q.t.as_deref(), !is_partial_request(&headers))?;
-    let snap = cw.library_snapshot(td, state.mode);
+    let snap = cw
+        .library_snapshot(&td.slug, state.mode)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Thread not found").into_response())?;
     if is_partial_request(&headers) {
         return Ok(json_partial_vary(snap.as_ref()));
     }
     let detail = cw
-        .source_detail(td, &source, state.mode)
+        .source_detail(&td.slug, &source, state.mode)
+        .await
         .map(|d| (*d).clone());
     let chrome = state.page_chrome().await;
     Ok(html_partial_vary(views::render_library_page_cached(
@@ -209,7 +220,7 @@ pub async fn library_excerpt_context_prompt_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     let Some(prompt) = crate::workspace_ops::build_excerpt_context_prompt(&ws, &source, &excerpt)
     else {
         return Err((StatusCode::NOT_FOUND, "Excerpt not found").into_response());
@@ -347,7 +358,7 @@ pub async fn library_audit_excerpt_handler(
             (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response()
         };
     }
-    let ws = match load_ws(&state) {
+    let ws = match load_ws(&state).await {
         Ok(ws) => ws,
         Err(resp) => return resp,
     };

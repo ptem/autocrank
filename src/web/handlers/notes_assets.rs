@@ -256,10 +256,10 @@ pub async fn lab_ac_index_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let td = require_thread(ws, &thread)?;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
 
     let mut cards = Vec::new();
     let mut dead_ends = Vec::new();
@@ -398,7 +398,7 @@ pub async fn note_brief_handler(
     AxPath(thread): AxPath<String>,
     Query(q): Query<NoteBriefQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let td = require_thread(ws, &thread)?;
     let file_name = q
@@ -408,7 +408,7 @@ pub async fn note_brief_handler(
         .unwrap_or_else(|| "scratch.md".to_string());
     let mode = q.mode.as_deref().map(str::trim).unwrap_or("");
     let out = if matches!(mode, "closure" | "questions") {
-        let ws_eval = cw.eval();
+        let ws_eval = cw.eval().await;
         build_graph_closure_brief(ws, td, &ws_eval, &file_name, mode)
     } else {
         let mut s = format!("Thread: `{thread}`\nTrail: `threads/{thread}/notes/{file_name}`\n");

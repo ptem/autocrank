@@ -2,8 +2,8 @@ use super::types::{AccessMode, ActiveJobInfo, PageChrome, SwarmStripSummary, Syn
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast, watch};
 
 pub(crate) const MAX_JOBS_RETAINED: usize = 50;
 pub(crate) const MAX_JOB_LOG_LINES: usize = 4_000;
@@ -168,8 +168,8 @@ type FidelityAutoLabelCache = HashMap<(String, String, Option<String>), Option<S
 pub(crate) struct CachedWorkspace {
     pub fingerprint: u64,
     pub ws: Arc<crate::workspace::Workspace>,
-    eval: OnceLock<Arc<crate::merkle::WorkspaceEvaluation>>,
-    drivers: OnceLock<Arc<crate::drivers::DriversFile>>,
+    eval: OnceCell<Arc<crate::merkle::WorkspaceEvaluation>>,
+    drivers: OnceCell<Arc<crate::drivers::DriversFile>>,
     library_snapshots: Mutex<LibrarySnapshotCache>,
     source_details: Mutex<SourceDetailCache>,
     fidelity_auto_labels: Mutex<FidelityAutoLabelCache>,
@@ -180,33 +180,58 @@ impl CachedWorkspace {
         Self {
             fingerprint,
             ws: Arc::new(ws),
-            eval: OnceLock::new(),
-            drivers: OnceLock::new(),
+            eval: OnceCell::new(),
+            drivers: OnceCell::new(),
             library_snapshots: Mutex::new(HashMap::new()),
             source_details: Mutex::new(HashMap::new()),
             fidelity_auto_labels: Mutex::new(HashMap::new()),
         }
     }
 
-    pub(crate) fn eval(&self) -> Arc<crate::merkle::WorkspaceEvaluation> {
+    pub(crate) async fn eval(&self) -> Arc<crate::merkle::WorkspaceEvaluation> {
+        let ws = Arc::clone(&self.ws);
         Arc::clone(
             self.eval
-                .get_or_init(|| Arc::new(crate::merkle::evaluate_workspace(&self.ws))),
+                .get_or_init(|| async move {
+                    let ws_bg = Arc::clone(&ws);
+                    match tokio::task::spawn_blocking(move || {
+                        Arc::new(crate::merkle::evaluate_workspace(&ws_bg))
+                    })
+                    .await
+                    {
+                        Ok(ev) => ev,
+                        Err(_) => Arc::new(crate::merkle::evaluate_workspace(&ws)),
+                    }
+                })
+                .await,
         )
     }
 
-    pub(crate) fn drivers(&self) -> Arc<crate::drivers::DriversFile> {
-        Arc::clone(self.drivers.get_or_init(|| {
-            Arc::new(crate::drivers::load_drivers(&self.ws.root).unwrap_or_default())
-        }))
+    pub(crate) async fn drivers(&self) -> Arc<crate::drivers::DriversFile> {
+        let root = self.ws.root.clone();
+        Arc::clone(
+            self.drivers
+                .get_or_init(|| async move {
+                    let root_bg = root.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        Arc::new(crate::drivers::load_drivers(&root_bg).unwrap_or_default())
+                    })
+                    .await
+                    {
+                        Ok(d) => d,
+                        Err(_) => Arc::new(crate::drivers::load_drivers(&root).unwrap_or_default()),
+                    }
+                })
+                .await,
+        )
     }
 
-    fn library_snapshot_entry(
+    async fn library_snapshot_entry(
         &self,
-        td: &crate::workspace::ThreadData,
+        thread_slug: &str,
         mode: AccessMode,
-    ) -> LibrarySnapshotEntry {
-        let key = (td.slug.clone(), mode.is_read_only());
+    ) -> Option<LibrarySnapshotEntry> {
+        let key = (thread_slug.to_string(), mode.is_read_only());
         if let Some(hit) = self
             .library_snapshots
             .lock()
@@ -214,48 +239,63 @@ impl CachedWorkspace {
             .get(&key)
             .cloned()
         {
-            return hit;
+            return Some(hit);
         }
-        let eval = self.eval();
-        let snap = Arc::new(crate::web::views::build_library_snapshot_with_eval(
-            &self.ws, &eval, td, mode, 0,
-        ));
-        let etag = format!("\"{}\"", snap.version_etag);
-        let json: Arc<[u8]> = serde_json::to_vec(snap.as_ref())
-            .unwrap_or_else(|_| b"{}".to_vec())
-            .into();
-        let entry = (snap, etag, json);
+        let eval = self.eval().await;
+        let ws = Arc::clone(&self.ws);
+        let slug_owned = thread_slug.to_string();
+        let built = tokio::task::spawn_blocking(move || {
+            let td = ws.threads.get(&slug_owned)?;
+            let snap = Arc::new(crate::web::views::build_library_snapshot_with_eval(
+                &ws, &eval, td, mode, 0,
+            ));
+            let etag = format!("\"{}\"", snap.version_etag);
+            let json: Arc<[u8]> = serde_json::to_vec(snap.as_ref())
+                .unwrap_or_else(|_| b"{}".to_vec())
+                .into();
+            Some((snap, etag, json))
+        })
+        .await
+        .ok()
+        .flatten()?;
         self.library_snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, entry.clone());
-        entry
+            .insert(key, built.clone());
+        Some(built)
     }
 
-    pub(crate) fn library_snapshot(
+    pub(crate) async fn library_snapshot(
         &self,
-        td: &crate::workspace::ThreadData,
+        thread_slug: &str,
         mode: AccessMode,
-    ) -> Arc<crate::web::views::LibraryWorkspaceSnapshot> {
-        self.library_snapshot_entry(td, mode).0
+    ) -> Option<Arc<crate::web::views::LibraryWorkspaceSnapshot>> {
+        self.library_snapshot_entry(thread_slug, mode)
+            .await
+            .map(|(snap, _, _)| snap)
     }
 
-    pub(crate) fn library_snapshot_json(
+    pub(crate) async fn library_snapshot_json(
         &self,
-        td: &crate::workspace::ThreadData,
+        thread_slug: &str,
         mode: AccessMode,
-    ) -> (String, Arc<[u8]>) {
-        let (_, etag, json) = self.library_snapshot_entry(td, mode);
-        (etag, json)
+    ) -> Option<(String, Arc<[u8]>)> {
+        self.library_snapshot_entry(thread_slug, mode)
+            .await
+            .map(|(_, etag, json)| (etag, json))
     }
 
-    pub(crate) fn source_detail(
+    pub(crate) async fn source_detail(
         &self,
-        td: &crate::workspace::ThreadData,
+        thread_slug: &str,
         sid: &str,
         mode: AccessMode,
     ) -> Option<Arc<crate::web::views::SourceDetailPayload>> {
-        let key = (sid.to_string(), td.slug.clone(), mode.is_read_only());
+        let key = (
+            sid.to_string(),
+            thread_slug.to_string(),
+            mode.is_read_only(),
+        );
         if let Some(hit) = self
             .source_details
             .lock()
@@ -265,8 +305,16 @@ impl CachedWorkspace {
         {
             return hit;
         }
-        let built =
-            crate::web::views::build_source_detail(&self.ws, td, sid, mode, 0).map(Arc::new);
+        let ws = Arc::clone(&self.ws);
+        let slug_owned = thread_slug.to_string();
+        let sid_owned = sid.to_string();
+        let built = tokio::task::spawn_blocking(move || {
+            let td = ws.threads.get(&slug_owned)?;
+            crate::web::views::build_source_detail(&ws, td, &sid_owned, mode, 0).map(Arc::new)
+        })
+        .await
+        .ok()
+        .flatten();
         self.source_details
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -274,8 +322,13 @@ impl CachedWorkspace {
         built
     }
 
-    pub(crate) fn fidelity_auto_label(&self, thread: &str, card: &str) -> Option<String> {
-        let head_oid = crate::git::read_head_oid_fast(&self.ws.root);
+    pub(crate) async fn fidelity_auto_label(&self, thread: &str, card: &str) -> Option<String> {
+        let root_oid = self.ws.root.clone();
+        let head_oid =
+            tokio::task::spawn_blocking(move || crate::git::read_head_oid_fast(&root_oid))
+                .await
+                .ok()
+                .flatten();
         let key = (thread.to_string(), card.to_string(), head_oid);
         if let Some(hit) = self
             .fidelity_auto_labels
@@ -286,13 +339,26 @@ impl CachedWorkspace {
         {
             return hit;
         }
-        let computed = crate::referee::resolve_fidelity_auto_label(&self.ws, thread, card, 15);
+        let ws = Arc::clone(&self.ws);
+        let thread_owned = thread.to_string();
+        let card_owned = card.to_string();
+        let computed = tokio::task::spawn_blocking(move || {
+            crate::referee::resolve_fidelity_auto_label(&ws, &thread_owned, &card_owned, 15)
+        })
+        .await
+        .ok()
+        .flatten();
         self.fidelity_auto_labels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, computed.clone());
         computed
     }
+}
+
+struct WorkspaceCacheState {
+    epoch: u64,
+    entry: Option<Arc<CachedWorkspace>>,
 }
 
 pub struct AppState {
@@ -323,7 +389,8 @@ pub struct AppState {
     pub(crate) pdf_page_cache: PdfPageCache,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: crate::subprocess::ActiveTaskTracker,
-    workspace_cache: Mutex<Option<Arc<CachedWorkspace>>>,
+    workspace_cache: Mutex<WorkspaceCacheState>,
+    workspace_load_lock: AsyncMutex<()>,
     sync_indicator_cache: Mutex<Option<(String, String, crate::sync::SyncNavIndicator)>>,
 }
 
@@ -359,7 +426,11 @@ impl AppState {
             pdf_page_cache: PdfPageCache::new(MAX_PDF_PAGE_CACHE_ENTRIES),
             shutdown_tx,
             bg_tasks,
-            workspace_cache: Mutex::new(None),
+            workspace_cache: Mutex::new(WorkspaceCacheState {
+                epoch: 0,
+                entry: None,
+            }),
+            workspace_load_lock: AsyncMutex::new(()),
             sync_indicator_cache: Mutex::new(None),
         }
     }
@@ -424,30 +495,74 @@ impl AppState {
     }
 
     pub(crate) fn invalidate_workspace_cache(&self) {
-        *self
+        let mut cache = self
             .workspace_cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner());
+        cache.epoch = cache.epoch.wrapping_add(1);
+        cache.entry = None;
     }
 
-    pub(crate) fn cached_workspace(&self) -> anyhow::Result<Arc<CachedWorkspace>> {
-        let fp = super::fingerprint::workspace_fingerprint(&self.root);
+    pub(crate) async fn cached_workspace(&self) -> anyhow::Result<Arc<CachedWorkspace>> {
+        let root_fp = self.root.clone();
+        let fp = tokio::task::spawn_blocking(move || {
+            super::fingerprint::workspace_fingerprint(&root_fp)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("workspace fingerprint task failed: {e}"))?;
         if let Some(hit) = self
             .workspace_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entry
             .as_ref()
             .filter(|c| c.fingerprint == fp)
             .cloned()
         {
             return Ok(hit);
         }
-        let ws = crate::workspace::Workspace::load(&self.root)?;
-        let entry = Arc::new(CachedWorkspace::new(fp, ws));
-        *self
+
+        let _load_guard = self.workspace_load_lock.lock().await;
+        let epoch_before = self
             .workspace_cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&entry));
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch;
+        let root_recheck = self.root.clone();
+        let fp_before = tokio::task::spawn_blocking(move || {
+            super::fingerprint::workspace_fingerprint(&root_recheck)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("workspace fingerprint task failed: {e}"))?;
+        if let Some(hit) = self
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry
+            .as_ref()
+            .filter(|c| c.fingerprint == fp_before)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+
+        let root_load = self.root.clone();
+        let (ws, fp_after) = tokio::task::spawn_blocking(move || {
+            let ws = crate::workspace::Workspace::load(&root_load)?;
+            let fp_after = super::fingerprint::workspace_fingerprint(&root_load);
+            Ok::<_, anyhow::Error>((ws, fp_after))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("workspace load task failed: {e}"))??;
+
+        let entry = Arc::new(CachedWorkspace::new(fp_before, ws));
+        let mut cache = self
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.epoch == epoch_before && fp_before == fp_after {
+            cache.entry = Some(Arc::clone(&entry));
+        }
         Ok(entry)
     }
 
@@ -885,5 +1000,46 @@ mod tests {
         let resp_link =
             crate::web::http::serve_pdf_file(&link_pdf, &axum::http::HeaderMap::new(), true).await;
         assert_eq!(resp_link.status(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn cached_workspace_offloads_async_eval_and_invalidates_across_epochs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "async-cache",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Claim 1", crate::model::CardKind::Claim)
+            .unwrap();
+        let state = Arc::new(AppState::new(
+            root.to_path_buf(),
+            AccessMode::LocalEdit,
+            "tok".into(),
+            vec!["127.0.0.1".into()],
+        ));
+
+        let (cw1, cw2) = tokio::join!(state.cached_workspace(), state.cached_workspace());
+        let cw1 = cw1.unwrap();
+        let cw2 = cw2.unwrap();
+        assert!(
+            Arc::ptr_eq(&cw1, &cw2),
+            "concurrent cold loads should coalesce onto one CachedWorkspace"
+        );
+        let ev1 = cw1.eval().await;
+        let ev2 = cw1.eval().await;
+        assert!(Arc::ptr_eq(&ev1, &ev2));
+        assert!(ev1.card("t1", "c1").is_some());
+
+        // Invalidate cache and confirm next load allocates a fresh CachedWorkspace.
+        state.invalidate_workspace_cache();
+        let cw3 = state.cached_workspace().await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&cw1, &cw3),
+            "invalidate_workspace_cache must bump epoch and force fresh load"
+        );
     }
 }

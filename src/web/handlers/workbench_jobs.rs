@@ -134,21 +134,24 @@ pub async fn run_referee_handler(
     } else {
         driver_name.clone()
     };
-    let next_pass_num = crate::web::http::load_ws_cached_api(&state)
-        .ok()
-        .and_then(|cw| {
-            let ws_eval = cw.eval();
-            let st = ws_eval.card(&thread, &claim)?;
-            let td = cw.ws.threads.get(&thread)?;
-            let ev = td.evidence.get(&claim)?;
-            let n = ev
-                .all_referee_passes()
-                .into_iter()
-                .filter(|p| st.matches_receipt_hash(&p.claim_hash))
-                .count();
-            Some(n + 1)
-        })
-        .unwrap_or(1);
+    let next_pass_num = if let Ok(cw) = crate::web::http::load_ws_cached_api(&state).await {
+        let ws_eval = cw.eval().await;
+        ws_eval
+            .card(&thread, &claim)
+            .and_then(|st| {
+                let td = cw.ws.threads.get(&thread)?;
+                let ev = td.evidence.get(&claim)?;
+                let n = ev
+                    .all_referee_passes()
+                    .into_iter()
+                    .filter(|p| st.matches_receipt_hash(&p.claim_hash))
+                    .count();
+                Some(n + 1)
+            })
+            .unwrap_or(1)
+    } else {
+        1
+    };
     let stage_code = if next_pass_num > 1 {
         format!("REF {next_pass_num}")
     } else {
@@ -437,7 +440,7 @@ pub async fn run_fidelity_handler(
             }
         };
 
-    let ws_init = match load_ws(&state) {
+    let ws_init = match load_ws(&state).await {
         Ok(w) => w,
         Err(e) => return e,
     };
@@ -805,7 +808,7 @@ pub async fn record_referee_handler(
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
     let _guard = state.evidence_lock.lock().await;
-    let ws = load_ws(&state)?;
+    let ws = load_ws(&state).await?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
@@ -994,7 +997,7 @@ pub async fn preview_claim_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
     }
-    let ws = crate::web::http::load_ws_api(&state).ok();
+    let ws = crate::web::http::load_ws_api(&state).await.ok();
     if let Some(ref deps_json) = form.deps {
         let deps: Vec<String> = match serde_json::from_str(deps_json) {
             Ok(d) => d,
@@ -1052,9 +1055,9 @@ pub async fn preview_md_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
     }
-    let html = match crate::web::http::load_ws_cached(&state) {
+    let html = match crate::web::http::load_ws_cached(&state).await {
         Ok(cw) => {
-            let eval = cw.eval();
+            let eval = cw.eval().await;
             let runnable = cw
                 .ws
                 .threads

@@ -34,9 +34,12 @@ pub async fn library_state_handler(
     Query(q): Query<LibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let td = resolve_library_thread(&cw.ws, q.t.as_deref(), false)?;
-    let (etag, json_bytes) = cw.library_snapshot_json(td, state.mode);
+    let (etag, json_bytes) = cw
+        .library_snapshot_json(&td.slug, state.mode)
+        .await
+        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Thread not found"))?;
 
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
@@ -70,18 +73,9 @@ pub async fn library_source_detail_handler(
     if !is_valid_slug(&source) {
         return Err(json_error(StatusCode::BAD_REQUEST, "Invalid source slug"));
     }
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let td = resolve_library_thread(&cw.ws, q.t.as_deref(), false)?;
-    let mode = state.mode;
-    let source_owned = source.clone();
-    let td_slug = td.slug.clone();
-    let detail = tokio::task::spawn_blocking(move || {
-        let td_ref = cw.ws.threads.get(&td_slug)?;
-        cw.source_detail(td_ref, &source_owned, mode)
-    })
-    .await
-    .ok()
-    .flatten();
+    let detail = cw.source_detail(&td.slug, &source, state.mode).await;
     let Some(detail) = detail else {
         return Err(json_error(
             StatusCode::NOT_FOUND,
@@ -101,7 +95,7 @@ pub async fn library_search_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LibrarySearchQuery>,
 ) -> Result<Response, Response> {
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     let trimmed = q.q.trim().to_string();
     if trimmed.is_empty() {
         return Ok(axum::Json(crate::library::SearchReport::default()).into_response());
@@ -193,7 +187,7 @@ pub async fn library_hydrate_source_handler(
     if !is_valid_slug(&source) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid source slug");
     }
-    let ws = match load_ws_api(&state) {
+    let ws = match load_ws_api(&state).await {
         Ok(ws) => ws,
         Err(resp) => return resp,
     };

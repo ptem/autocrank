@@ -425,12 +425,12 @@ pub async fn structure_manuscript_handler(
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let dir = match manuscript_dir(&ws.root, &slug) {
         Ok(d) => d,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),

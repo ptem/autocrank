@@ -98,12 +98,12 @@ async fn apply_history_step(
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
@@ -223,12 +223,12 @@ pub async fn save_section_tex_handler(
         return json_error(StatusCode::BAD_REQUEST, "Invalid slug or sec_id");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let before = capture_before_snapshot(&ws.root, &slug);
     let exp = (!req.expected_source_sha256.trim().is_empty())
         .then_some(req.expected_source_sha256.as_str());

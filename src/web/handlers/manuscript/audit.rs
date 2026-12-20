@@ -125,7 +125,7 @@ pub async fn verify_workspace_manuscript_handler(
             &jid_bg,
             format!("Starting blind standalone seam audit on `{rel_bg}`..."),
         );
-        match state_bg.cached_workspace() {
+        match state_bg.cached_workspace().await {
             Ok(cw) => {
                 let ws = &cw.ws;
                 let eff = crate::settings::load_effective_settings(ws);
@@ -249,7 +249,7 @@ impl SlotAuditKind {
     }
 }
 
-fn run_slot_audit_job(
+async fn run_slot_audit_job(
     state: Arc<AppState>,
     headers: HeaderMap,
     slug: String,
@@ -267,12 +267,12 @@ fn run_slot_audit_job(
     if validate_manuscript_slug(&slug).is_err() {
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let insp = match inspect_manuscript(ws, &ws_eval, &slug) {
         Ok(i) => i,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
@@ -328,7 +328,7 @@ fn run_slot_audit_job(
             &jid_bg,
             format!("Starting blind {} on `{slot_bg}`...", kind.label()),
         );
-        let cw = match state_bg.cached_workspace() {
+        let cw = match state_bg.cached_workspace().await {
             Ok(c) => c,
             Err(e) => {
                 append_job_line(&state_bg, &jid_bg, format!("[error] workspace load: {e:#}"));
@@ -336,7 +336,7 @@ fn run_slot_audit_job(
             }
         };
         let ws = &cw.ws;
-        let ws_eval = cw.eval();
+        let ws_eval = cw.eval().await;
         let insp = match inspect_manuscript(ws, &ws_eval, &slug_bg) {
             Ok(i) => i,
             Err(e) => {
@@ -465,7 +465,7 @@ pub async fn slot_fidelity_handler(
     AxPath(slug): AxPath<String>,
     Form(form): Form<SlotAuditForm>,
 ) -> Response {
-    run_slot_audit_job(state, headers, slug, form, SlotAuditKind::Fidelity)
+    run_slot_audit_job(state, headers, slug, form, SlotAuditKind::Fidelity).await
 }
 
 pub async fn slot_audit_proof_handler(
@@ -474,7 +474,7 @@ pub async fn slot_audit_proof_handler(
     AxPath(slug): AxPath<String>,
     Form(form): Form<SlotAuditForm>,
 ) -> Response {
-    run_slot_audit_job(state, headers, slug, form, SlotAuditKind::Proof)
+    run_slot_audit_job(state, headers, slug, form, SlotAuditKind::Proof).await
 }
 
 #[derive(Deserialize)]
@@ -580,12 +580,12 @@ pub async fn manuscript_audit_report_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let insp = match inspect_manuscript(ws, &ws_eval, &slug) {
         Ok(i) => i,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),

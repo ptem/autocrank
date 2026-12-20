@@ -31,13 +31,13 @@ pub async fn project_map_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ProjectMapQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let td = match q.thread.as_deref().filter(|s| ws.threads.contains_key(*s)) {
         Some(t) => require_thread(ws, t)?,
         None => require_default_thread_or_redirect(ws)?,
     };
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let chrome = state.page_chrome().await;
     let html = views::render_project_map_page(ws, td, &ws_eval, chrome);
     Ok(Html(html).into_response())
@@ -51,10 +51,10 @@ pub async fn thread_inspector_drawer_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let ws = &cw.ws;
     let _td = require_thread(ws, &thread)?;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let html =
         views::render_thread_inspector_drawer(ws, &ws_eval, &thread, state.mode, &state.csrf_token);
     Ok(Html(html).into_response())
@@ -90,13 +90,13 @@ pub async fn card_modal_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let ws = &cw.ws;
     let td = require_thread(ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let drivers = if state.mode.is_read_only() {
         None
     } else {
@@ -134,7 +134,7 @@ pub async fn card_modal_handler(
             }
         }
     }
-    let auto_fid = cw.fidelity_auto_label(&thread, &claim);
+    let auto_fid = cw.fidelity_auto_label(&thread, &claim).await;
     let default_referee_driver = if state.mode.is_read_only() {
         None
     } else {

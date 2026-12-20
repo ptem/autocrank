@@ -24,10 +24,10 @@ pub async fn ledger_handler(
     AxPath(thread): AxPath<String>,
     Query(q): Query<FlashQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let td = require_thread(ws, &thread)?;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let chrome = state
         .page_chrome()
         .await
@@ -154,7 +154,7 @@ pub async fn delete_convention_handler(
             "Convention key is required",
         );
     }
-    let ws = match load_ws(&state) {
+    let ws = match load_ws(&state).await {
         Ok(ws) => ws,
         Err(resp) => return resp,
     };

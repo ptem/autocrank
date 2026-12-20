@@ -26,7 +26,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
+    let ws = load_ws(&state).await?;
     if let Some(first) = crate::workspace_ops::default_landing_thread_slug(&ws) {
         let has_cards = ws
             .threads
@@ -71,7 +71,7 @@ pub async fn thread_workbench_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let _td = require_thread(&cw.ws, &thread)?;
     let dest = append_flash_query(
         &format!("/t/{thread}/graph"),
@@ -96,7 +96,7 @@ async fn render_graph_for_scope(
     thread: Option<&str>,
     ws_opts: crate::graph::WorkspaceViewOpts,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(state)?;
+    let cw = load_ws_cached(state).await?;
     let ws = &cw.ws;
     let (td, scope) = match thread {
         Some(t) => (require_thread(ws, t)?, crate::graph::GraphScope::Thread(t)),
@@ -105,7 +105,7 @@ async fn render_graph_for_scope(
             crate::graph::GraphScope::Workspace,
         ),
     };
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let (drivers, active_refs, active_details, swarm_snap) = if state.mode.is_read_only() {
         (None, None, None, None)
     } else {
@@ -115,7 +115,7 @@ async fn render_graph_for_scope(
             .map(|(k, v)| (k.clone(), v.job_id.clone()))
             .collect();
         (
-            Some(cw.drivers()),
+            Some(cw.drivers().await),
             Some(refs),
             Some(det),
             state.swarm.snapshot(),
@@ -173,13 +173,13 @@ pub async fn card_preview_drawer_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let ws = &cw.ws;
     let td = require_thread(ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let html = views::render_card_preview_drawer(ws, td, &ws_eval, &claim);
     Ok(Html(html).into_response())
 }
@@ -191,13 +191,13 @@ pub async fn card_signoff_modal_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let ws = &cw.ws;
     let td = require_thread(ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let html = views::render_signoff_modal_fragment(
         ws,
         &ws_eval,
@@ -218,10 +218,10 @@ pub async fn thread_signoff_modal_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let ws = &cw.ws;
     let _td = require_thread(ws, &thread)?;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let html = views::render_signoff_modal_fragment(
         ws,
         &ws_eval,
@@ -235,9 +235,9 @@ pub async fn thread_signoff_modal_handler(
 pub async fn workspace_signoff_modal_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let html = views::render_signoff_modal_fragment(
         ws,
         &ws_eval,
@@ -256,7 +256,7 @@ pub async fn workbench_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let td = require_thread(&cw.ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
@@ -269,7 +269,7 @@ pub async fn workbench_handler(
     Ok(Redirect::temporary(&dest).into_response())
 }
 
-fn render_card_prompt(
+async fn render_card_prompt(
     state: &AppState,
     thread: &str,
     claim: &str,
@@ -278,10 +278,12 @@ fn render_card_prompt(
     if !is_valid_slug(thread) || !is_valid_slug(claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws_api(state)?;
+    let ws = load_ws_api(state).await?;
     let td = require_thread(&ws, thread)?;
     if !td.claims.contains_key(claim) {
-        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
+        if !state.mode.is_read_only()
+            && crate::web::http::is_git_merge_in_progress_async(&state.root).await
+        {
             return Err(merge_conflict_api_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
@@ -307,14 +309,14 @@ pub async fn referee_prompt_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, claim)): AxPath<(String, String)>,
 ) -> Result<Response, Response> {
-    render_card_prompt(&state, &thread, &claim, PromptRole::Referee)
+    render_card_prompt(&state, &thread, &claim, PromptRole::Referee).await
 }
 
 pub async fn context_prompt_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, claim)): AxPath<(String, String)>,
 ) -> Result<Response, Response> {
-    render_card_prompt(&state, &thread, &claim, PromptRole::Context)
+    render_card_prompt(&state, &thread, &claim, PromptRole::Context).await
 }
 
 #[derive(Deserialize, Default)]

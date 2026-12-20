@@ -100,24 +100,33 @@ pub(crate) fn verify_settings_mutation(
     }
 }
 
-fn load_ws_for_settings(state: &AppState, headers: &HeaderMap) -> Result<Arc<Workspace>, Response> {
+async fn load_ws_for_settings(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Arc<Workspace>, Response> {
     if !wants_json(headers) {
-        return load_ws(state);
+        return load_ws(state).await;
     }
-    state
-        .cached_workspace()
-        .map(|cw| Arc::clone(&cw.ws))
-        .map_err(|e| {
-            if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
-                save_err_response(
+    match state.cached_workspace().await {
+        Ok(cw) => Ok(Arc::clone(&cw.ws)),
+        Err(e) => {
+            if !state.mode.is_read_only()
+                && crate::web::http::is_git_merge_in_progress_async(&state.root).await
+            {
+                Err(save_err_response(
                     headers,
                     StatusCode::CONFLICT,
                     "Workspace has an unresolved Git merge conflict. Open /sync to resolve.",
-                )
+                ))
             } else {
-                save_err_response(headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                Err(save_err_response(
+                    headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                ))
             }
-        })
+        }
+    }
 }
 
 fn effective_appearance_json(eff: &EffectiveSettings) -> serde_json::Value {
@@ -186,10 +195,10 @@ pub async fn settings_page_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SettingsQuery>,
 ) -> Result<Response, Response> {
-    let cw = crate::web::http::load_ws_cached(&state)?;
+    let cw = crate::web::http::load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let (td, section, scope) = resolve_settings_target(ws, &q, true)?;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let chrome = state
         .page_chrome()
         .await
@@ -210,7 +219,7 @@ pub async fn settings_overlay_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SettingsQuery>,
 ) -> Result<Response, Response> {
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     let (td, section, scope) = resolve_settings_target(&ws, &q, false)?;
     let html = views::render_settings_overlay(
         &ws,
@@ -729,7 +738,7 @@ pub async fn save_workspace_settings_handler(
     if let Err(resp) = verify_settings_mutation(&state, &headers, &form.csrf) {
         return resp;
     }
-    let ws = match load_ws_for_settings(&state, &headers) {
+    let ws = match load_ws_for_settings(&state, &headers).await {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -843,7 +852,7 @@ pub async fn save_runner_handler(
     if let Err(resp) = verify_settings_mutation(&state, &headers, &form.csrf) {
         return resp;
     }
-    let ws = match load_ws_for_settings(&state, &headers) {
+    let ws = match load_ws_for_settings(&state, &headers).await {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -924,7 +933,7 @@ pub async fn save_thread_settings_handler(
     if let Err(resp) = verify_settings_mutation(&state, &headers, &form.csrf) {
         return resp;
     }
-    let ws = match load_ws_for_settings(&state, &headers) {
+    let ws = match load_ws_for_settings(&state, &headers).await {
         Ok(w) => w,
         Err(r) => return r,
     };

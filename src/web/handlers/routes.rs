@@ -16,7 +16,7 @@ pub async fn routes_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let _td = require_thread(&cw.ws, &thread)?;
     Ok(Redirect::temporary(&format!("/t/{thread}/graph")).into_response())
 }

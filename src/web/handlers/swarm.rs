@@ -57,7 +57,7 @@ pub async fn start_swarm_handler(
         return resp;
     }
 
-    let ws = match crate::web::http::load_ws_json(&state) {
+    let ws = match crate::web::http::load_ws_json(&state).await {
         Ok(ws) => ws,
         Err(resp) => return resp,
     };
@@ -179,12 +179,12 @@ pub async fn swarm_preflight_handler(
     Query(q): Query<PreflightQuery>,
 ) -> Response {
     let force_refresh = matches!(q.refresh.as_deref(), Some("1" | "true" | "yes"));
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let mut cookable_targets: Vec<(String, String)> = Vec::new();
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
@@ -209,7 +209,7 @@ pub async fn swarm_preflight_handler(
         apply_cooldowns_to_catalog(&mut entries, &cooldowns);
         entries
     } else {
-        let drivers_cfg = cw.drivers();
+        let drivers_cfg = cw.drivers().await;
         let ledger_entries = crate::ledger::load_run_ledger(&state.root, None);
         let probed =
             probe_driver_catalog(&state.root, &drivers_cfg, &cooldowns, &ledger_entries).await;

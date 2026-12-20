@@ -74,7 +74,7 @@ pub async fn manuscript_index_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ManuscriptQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let (list, list_err) = match list_manuscripts(&ws.root) {
         Ok(l) => (l, None),
@@ -96,8 +96,8 @@ pub async fn manuscript_index_handler(
     let Some(td) = pick_active_thread(ws, q.t.as_deref()) else {
         return Ok(Redirect::to("/").into_response());
     };
-    let ws_eval = cw.eval();
-    let drivers = cw.drivers();
+    let ws_eval = cw.eval().await;
+    let drivers = cw.drivers().await;
     let chrome = state.page_chrome().await;
     let err = q.err.as_deref().or(list_err.as_deref());
     let html = render_manuscript_page(
@@ -125,13 +125,13 @@ pub async fn manuscript_page_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return Err((StatusCode::BAD_REQUEST, "Invalid manuscript slug").into_response());
     }
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let Some(td) = pick_active_thread(ws, q.t.as_deref()) else {
         return Ok(Redirect::to("/").into_response());
     };
-    let ws_eval = cw.eval();
-    let drivers = cw.drivers();
+    let ws_eval = cw.eval().await;
+    let drivers = cw.drivers().await;
     let active_job = if state.mode.is_read_only() {
         None
     } else {
@@ -167,10 +167,10 @@ pub async fn manuscript_partial_handler(
             "Invalid manuscript slug",
         ));
     }
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
-    let drivers = cw.drivers();
+    let ws_eval = cw.eval().await;
+    let drivers = cw.drivers().await;
     let active_job = if state.mode.is_read_only() {
         None
     } else {
@@ -226,9 +226,9 @@ pub async fn manuscript_diff_handler(
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid slug").into_response());
     }
-    let cw = load_ws_cached_api(&state)?;
+    let cw = load_ws_cached_api(&state).await?;
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let insp = inspect_manuscript(ws, &ws_eval, &slug)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()).into_response())?;
     let card_ref = format!("{thread}/{card}");
@@ -276,12 +276,12 @@ pub async fn new_manuscript_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let raw_slug = if form.slug.trim().is_empty() {
         slugify(form.title.trim())
     } else {
@@ -374,12 +374,12 @@ pub async fn save_prose_handler(
         return json_error(StatusCode::BAD_REQUEST, "Invalid slug or prose_id");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let before = history::capture_before_snapshot(&ws.root, &slug);
     let exp =
         (!req.expected_source_sha256.is_empty()).then_some(req.expected_source_sha256.as_str());
@@ -441,12 +441,12 @@ pub async fn sync_cards_handler(
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let before = history::capture_before_snapshot(&ws.root, &slug);
     let (act, hist_label) = match req.action.as_str() {
         "accept_slot" => (CardSyncAction::AcceptSlot(req.slot), "Accept card update"),
@@ -523,12 +523,12 @@ pub async fn save_paper_format_handler(
         return (StatusCode::BAD_REQUEST, "Invalid manuscript slug").into_response();
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let parsed_fmt = match parse_format_config_fields(form.to_fields()) {
         Ok(f) => f,
         Err(e) => {
@@ -709,12 +709,12 @@ pub async fn save_source_handler(
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let before = history::capture_before_snapshot(&ws.root, &slug);
     let manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
@@ -786,12 +786,12 @@ pub async fn export_gerby_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let dir = match manuscript_dir(&ws.root, &slug) {
         Ok(d) => d,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
@@ -842,12 +842,12 @@ pub async fn compile_manuscript_handler(
     if validate_manuscript_slug(&slug).is_err() {
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     match compile_manuscript_pdf_cancellable(ws, &slug, Some(state.shutdown_rx())).await {
         Ok((pdf_path, log_tail)) => {
             let pdf_version = fs::metadata(&pdf_path)

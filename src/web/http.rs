@@ -316,25 +316,35 @@ pub(crate) fn internal_err_msg(
     }
 }
 
+pub(crate) async fn is_git_merge_in_progress_async(root: &std::path::Path) -> bool {
+    let root_owned = root.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::git::is_git_merge_in_progress(&root_owned))
+        .await
+        .unwrap_or(false)
+}
+
 /// Full-page GET and HTML form POST workspace loader (fingerprint-cached in `AppState`):
 /// redirects with `303 See Other` to `/sync` while an active Git merge conflict (`MERGE_HEAD`)
 /// breaks workspace TOML/card parsing.
-pub(crate) fn load_ws_cached(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
-    state.cached_workspace().map_err(|e| {
-        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
-            Redirect::to("/sync").into_response()
-        } else {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                internal_err_msg(state, e, "Internal server error"),
-            )
-                .into_response()
+pub(crate) async fn load_ws_cached(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
+    match state.cached_workspace().await {
+        Ok(cw) => Ok(cw),
+        Err(e) => {
+            if !state.mode.is_read_only() && is_git_merge_in_progress_async(&state.root).await {
+                Err(Redirect::to("/sync").into_response())
+            } else {
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    internal_err_msg(state, e, "Internal server error"),
+                )
+                    .into_response())
+            }
         }
-    })
+    }
 }
 
-pub(crate) fn load_ws(state: &AppState) -> Result<Arc<Workspace>, Response> {
-    load_ws_cached(state).map(|cw| Arc::clone(&cw.ws))
+pub(crate) async fn load_ws(state: &AppState) -> Result<Arc<Workspace>, Response> {
+    load_ws_cached(state).await.map(|cw| Arc::clone(&cw.ws))
 }
 
 pub(crate) fn merge_conflict_api_response() -> Response {
@@ -348,44 +358,55 @@ pub(crate) fn merge_conflict_api_response() -> Response {
 /// Non-page API, prompt, drawer, modal, PDF, and HTMX workspace loader (fingerprint-cached in
 /// `AppState`): returns `409 Conflict` instead of redirecting to `/sync` HTML when `MERGE_HEAD`
 /// breaks workspace parsing.
-pub(crate) fn load_ws_cached_api(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
-    state.cached_workspace().map_err(|e| {
-        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
-            merge_conflict_api_response()
-        } else {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                internal_err_msg(state, e, "Internal server error"),
-            )
-                .into_response()
+pub(crate) async fn load_ws_cached_api(state: &AppState) -> Result<Arc<CachedWorkspace>, Response> {
+    match state.cached_workspace().await {
+        Ok(cw) => Ok(cw),
+        Err(e) => {
+            if !state.mode.is_read_only() && is_git_merge_in_progress_async(&state.root).await {
+                Err(merge_conflict_api_response())
+            } else {
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    internal_err_msg(state, e, "Internal server error"),
+                )
+                    .into_response())
+            }
         }
-    })
+    }
 }
 
-pub(crate) fn load_ws_api(state: &AppState) -> Result<Arc<Workspace>, Response> {
-    load_ws_cached_api(state).map(|cw| Arc::clone(&cw.ws))
+pub(crate) async fn load_ws_api(state: &AppState) -> Result<Arc<Workspace>, Response> {
+    load_ws_cached_api(state).await.map(|cw| Arc::clone(&cw.ws))
 }
 
 /// Fresh (uncached) workspace loader for JSON mutation handlers: returns `409 Conflict` JSON
 /// when an active Git merge conflict (`MERGE_HEAD`) breaks workspace parsing.
-pub(crate) fn load_ws_json(state: &AppState) -> Result<Workspace, Response> {
-    Workspace::load(&state.root).map_err(|e| {
-        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
-            json_error(
-                StatusCode::CONFLICT,
-                "Workspace has an unresolved Git merge conflict. Open /sync to resolve.",
-            )
-        } else {
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                if state.mode.is_read_only() {
-                    "Internal server error".to_string()
-                } else {
-                    format!("workspace load failed: {e:#}")
-                },
-            )
+pub(crate) async fn load_ws_json(state: &AppState) -> Result<Workspace, Response> {
+    let root = state.root.clone();
+    let loaded = tokio::task::spawn_blocking(move || Workspace::load(&root))
+        .await
+        .map_err(|e| anyhow::anyhow!("workspace load task failed: {e}"))
+        .and_then(|r| r);
+    match loaded {
+        Ok(ws) => Ok(ws),
+        Err(e) => {
+            if !state.mode.is_read_only() && is_git_merge_in_progress_async(&state.root).await {
+                Err(json_error(
+                    StatusCode::CONFLICT,
+                    "Workspace has an unresolved Git merge conflict. Open /sync to resolve.",
+                ))
+            } else {
+                Err(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    if state.mode.is_read_only() {
+                        "Internal server error".to_string()
+                    } else {
+                        format!("workspace load failed: {e:#}")
+                    },
+                ))
+            }
         }
-    })
+    }
 }
 
 pub(crate) fn require_thread<'a>(

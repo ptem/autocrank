@@ -51,11 +51,11 @@ pub async fn notes_handler(
     AxPath(thread): AxPath<String>,
     Query(q): Query<NotesQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
+    let cw = load_ws_cached(&state).await?;
     let ws = &cw.ws;
     let td = require_thread(ws, &thread)?;
-    let ws_eval = cw.eval();
-    let drivers = cw.drivers();
+    let ws_eval = cw.eval().await;
+    let drivers = cw.drivers().await;
     let active_job = if state.mode.is_read_only() {
         None
     } else {
@@ -86,7 +86,7 @@ pub async fn pdf_handler(
     AxPath((thread, rel)): AxPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     let td = require_thread(&ws, &thread)?;
     let clean = rel.trim_start_matches('/');
     let resolved = safe_join(&td.dir, clean)
@@ -246,7 +246,7 @@ pub async fn compile_pdf_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "invalid thread slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     match compile_pdf_cancellable(&ws, &thread, &form.source, Some(state.shutdown_rx())).await {
         Ok((pdf, _)) => {
             let pdf_rel = ws
@@ -441,7 +441,7 @@ pub async fn note_asset_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, rel)): AxPath<(String, String)>,
 ) -> Result<Response, Response> {
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     let _td = require_thread(&ws, &thread)?;
     let clean = rel.trim_start_matches('/');
     if clean.is_empty() || clean.contains("..") || clean.contains('\\') {
@@ -593,21 +593,24 @@ pub async fn lab_status_handler(
     )
     .map(|fig_dir| collect_figure_mtimes(&fig_dir))
     .unwrap_or_default();
-    let staged = load_staged_plan(&state.root, &thread, &file_name)
+    let staged = if let Some(p) = load_staged_plan(&state.root, &thread, &file_name)
         .ok()
         .flatten()
-        .map(|p| {
-            let prev = load_ws_cached(&state)
-                .ok()
-                .and_then(|cw| preview_plan(&cw.ws, &p, CrystallizeOpts::default()).ok());
-            serde_json::json!({
-                "row_count": p.rows.len(),
-                "trail_sha256": p.trail_sha256,
-                "triage_ref": p.triage_ref,
-                "plan": p,
-                "preview": prev,
-            })
-        });
+    {
+        let prev = match load_ws_cached(&state).await {
+            Ok(cw) => preview_plan(&cw.ws, &p, CrystallizeOpts::default()).ok(),
+            Err(_) => None,
+        };
+        Some(serde_json::json!({
+            "row_count": p.rows.len(),
+            "trail_sha256": p.trail_sha256,
+            "triage_ref": p.triage_ref,
+            "plan": p,
+            "preview": prev,
+        }))
+    } else {
+        None
+    };
 
     let payload = serde_json::json!({
         "thread": thread,
@@ -645,7 +648,7 @@ pub async fn lab_touchpoints_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-    let cw = crate::web::http::load_ws_cached_api(&state)?;
+    let cw = crate::web::http::load_ws_cached_api(&state).await?;
     let td = require_thread(&cw.ws, &thread)?;
     let file_name = q
         .file
@@ -658,8 +661,9 @@ pub async fn lab_touchpoints_handler(
         .find(|n| n.slug == file_name)
         .map(|n| n.raw_text.as_str())
         .unwrap_or("");
+    let ws_eval = cw.eval().await;
     let (html, count) =
-        views::render_lab_touchpoints_fragment(&cw.ws, td, &cw.eval(), note_raw, true);
+        views::render_lab_touchpoints_fragment(&cw.ws, td, &ws_eval, note_raw, true);
     Ok(axum::Json(serde_json::json!({
         "ok": true,
         "count": count,
@@ -1006,7 +1010,7 @@ pub async fn crystallize_single_handler(
     ) {
         return resp;
     }
-    let ws = match crate::web::http::load_ws_json(&state) {
+    let ws = match crate::web::http::load_ws_json(&state).await {
         Ok(w) => w,
         Err(resp) => return resp,
     };
@@ -1120,7 +1124,7 @@ pub async fn crystallize_apply_handler(
     ) {
         return resp;
     }
-    let ws = match crate::web::http::load_ws_json(&state) {
+    let ws = match crate::web::http::load_ws_json(&state).await {
         Ok(w) => w,
         Err(resp) => return resp,
     };
@@ -1233,7 +1237,7 @@ pub async fn run_lab_script_handler(
     if !is_valid_slug(&thread) {
         return json_error(StatusCode::BAD_REQUEST, "invalid thread slug");
     }
-    let ws = match crate::web::http::load_ws_json(&state) {
+    let ws = match crate::web::http::load_ws_json(&state).await {
         Ok(w) => w,
         Err(resp) => return resp,
     };

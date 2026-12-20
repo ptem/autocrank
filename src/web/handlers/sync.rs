@@ -57,23 +57,22 @@ pub async fn sync_page_handler(
             theirs_text,
         });
     }
-    let loaded_cw = state.cached_workspace().ok();
+    let loaded_cw = state.cached_workspace().await.ok();
     let loaded_ws = loaded_cw.as_ref().map(|cw| cw.ws.as_ref());
-    let broken_locks: Vec<String> = loaded_cw
-        .as_ref()
-        .map(|cw| {
-            let eval = cw.eval();
-            let mut out = Vec::new();
-            for (t_slug, tev) in &eval.threads {
-                for (c_id, ev) in &tev.states {
-                    if ev.statement_lock_broken {
-                        out.push(format!("{t_slug}/{c_id}"));
-                    }
+    let broken_locks: Vec<String> = if let Some(ref cw) = loaded_cw {
+        let eval = cw.eval().await;
+        let mut out = Vec::new();
+        for (t_slug, tev) in &eval.threads {
+            for (c_id, ev) in &tev.states {
+                if ev.statement_lock_broken {
+                    out.push(format!("{t_slug}/{c_id}"));
                 }
             }
-            out
-        })
-        .unwrap_or_default();
+        }
+        out
+    } else {
+        Vec::new()
+    };
     let active_thread = loaded_ws.as_ref().and_then(|ws| {
         q.t.as_deref()
             .and_then(|slug| ws.threads.get(slug))

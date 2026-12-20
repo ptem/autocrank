@@ -45,12 +45,12 @@ pub async fn update_meta_handler(
         return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let before = capture_before_snapshot(&ws.root, &slug);
     let mut manifest = match load_paper_manifest(&ws.root, &slug) {
         Ok(m) => m,
@@ -130,12 +130,12 @@ pub async fn slot_editor_handler(
     if validate_manuscript_slug(&slug).is_err() || q.slot.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "Invalid slug or slot id").into_response();
     }
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let insp = match inspect_manuscript(ws, &ws_eval, &slug) {
         Ok(i) => i,
         Err(e) => return (StatusCode::NOT_FOUND, e.to_string()).into_response(),
@@ -254,12 +254,12 @@ pub async fn edit_slot_handler(
         return json_error(StatusCode::BAD_REQUEST, "Invalid slug or slot id");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let before = capture_before_snapshot(&ws.root, &slug);
     let slot_id = req.slot.trim();
 
@@ -337,12 +337,12 @@ pub async fn splice_backing_handler(
         return json_error(StatusCode::BAD_REQUEST, "Invalid slug or slot id");
     }
     let _ms_guard = state.manuscript_lock.lock().await;
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let ws = &cw.ws;
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let before = capture_before_snapshot(&ws.root, &slug);
     let expected = (!req.expected_source_sha256.trim().is_empty())
         .then_some(req.expected_source_sha256.as_str());

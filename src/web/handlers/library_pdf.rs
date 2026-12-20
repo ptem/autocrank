@@ -41,7 +41,7 @@ pub async fn library_pdf_handler(
     if !is_valid_slug(&source) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
     }
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     let Some(src) = ws.library.index.sources.get(&source) else {
         return Err((StatusCode::NOT_FOUND, "No local PDF for this source").into_response());
     };
@@ -72,7 +72,7 @@ pub async fn library_pdf_page_handler(
     if !is_valid_slug(&source) || page == 0 || page > 5000 {
         return Err((StatusCode::BAD_REQUEST, "Invalid source id or page number").into_response());
     }
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     let Some(src) = ws.library.index.sources.get(&source) else {
         return Err((StatusCode::NOT_FOUND, "No local PDF for this source").into_response());
     };

@@ -148,7 +148,7 @@ pub async fn claim_referee_report_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return json_error(StatusCode::BAD_REQUEST, "Invalid thread or claim slug");
     }
-    let cw = match load_ws_cached_api(&state) {
+    let cw = match load_ws_cached_api(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -160,7 +160,7 @@ pub async fn claim_referee_report_handler(
     if !td.claims.contains_key(&claim) {
         return json_error(StatusCode::NOT_FOUND, "Claim not found");
     }
-    let ws_eval = cw.eval();
+    let ws_eval = cw.eval().await;
     let body = match build_referee_report_payload(td, &ws_eval, &claim) {
         Some(payload) => serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
         None => serde_json::json!({

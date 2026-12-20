@@ -140,7 +140,7 @@ pub async fn excerpt_preview_drawer_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     if !ws
         .library
         .excerpts
@@ -166,7 +166,7 @@ pub async fn source_preview_drawer_handler(
     if !is_valid_slug(&source) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source slug").into_response());
     }
-    let ws = load_ws_api(&state)?;
+    let ws = load_ws_api(&state).await?;
     if !ws.library.index.sources.contains_key(&source) {
         return Err((
             StatusCode::NOT_FOUND,
