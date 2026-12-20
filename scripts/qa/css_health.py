@@ -125,7 +125,8 @@ def _extract_selectors(clean_css: str) -> tuple[set[str], dict[str, list[int]]]:
     for ch in clean_css:
         if ch == "\n":
             line += 1
-            buf.append(ch)
+            if buf:
+                buf.append(ch)
             continue
         if ch == "{":
             header = "".join(buf).strip()
@@ -158,7 +159,9 @@ def _extract_selectors(clean_css: str) -> tuple[set[str], dict[str, list[int]]]:
             buf.clear()
             buf_start_line = line
         else:
-            if not buf and not ch.isspace():
+            if not buf:
+                if ch.isspace():
+                    continue
                 buf_start_line = line
             buf.append(ch)
 

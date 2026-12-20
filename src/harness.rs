@@ -2823,4 +2823,25 @@ mod tests {
             "card_slug_from_rel must handle uppercase .MD consistently with is_card_path"
         );
     }
+
+    #[test]
+    fn default_agents_md_documents_all_agent_facing_human_only_gates() {
+        let agents_md = default_agents_md("demo");
+        // Maintenance-only schema migrations are not part of agent day-to-day workflows.
+        let maintenance_only = ["migrate-hashes"];
+        for (label, _) in HUMAN_ONLY_GATES {
+            if maintenance_only.contains(label) {
+                continue;
+            }
+            let expected_cmd = if *label == "card set-kind downgrade" {
+                "autocrank card set-kind"
+            } else {
+                label
+            };
+            assert!(
+                agents_md.contains(expected_cmd),
+                "default_agents_md is missing human-only gate `{label}` (expected `{expected_cmd}`)"
+            );
+        }
+    }
 }

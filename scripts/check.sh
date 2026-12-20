@@ -96,7 +96,8 @@ run_core_ci() {
     TMPDIR="$sym_tmp" cargo test --offline
   )
 
-  echo "==> [4/4] python3 ./scripts/repo-health.py"
+  echo "==> [4/4] python3 ./scripts/repo-health.py + qa unit tests"
+  python3 -m unittest discover -s scripts/qa -t scripts -p 'test_*.py'
   python3 ./scripts/repo-health.py
 }
 

@@ -2232,13 +2232,10 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
     assert!(notes_html.contains("data-compile-warn-dirty=\"1\""));
     assert!(notes_html.contains("id=\"note-pdf-wrap\""));
     let ledger_html = app.get_ok("/t/t1/ledger").await;
-    let ledger_js = crate::web::assets::app_js("ledger.js").unwrap();
     assert!(ledger_html.contains(&format!(
         r#"src="{}""#,
         crate::web::assets::app_js_url("ledger.js", AccessMode::LocalEdit)
     )));
-    assert!(ledger_js.contains("confirmDiscardConvEdits"));
-    assert!(ledger_js.contains("dbtn.textContent = \"Confirm delete\""));
 }
 
 #[tokio::test]

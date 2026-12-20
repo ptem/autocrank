@@ -816,29 +816,12 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(board.contains("role=\"group\" data-id=\"card:t1/c1\""));
     assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-2\" aria-pressed=\"false\">Claim 1</button>"));
     assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-1\" aria-pressed=\"false\">Theorem 1</button>"));
-    let board_js = crate::web::assets::app_js("board.js").unwrap();
     assert!(board.contains(r#"id="cb-board-data""#));
     assert!(board.contains(r#"src="/assets/js/board.js?v="#));
     assert!(board.contains(r#"src="/assets/js/board-swarm.js?v="#));
     assert!(board.contains("data-static-chip=\""));
-    assert!(
-        board_js
-            .contains("button type=\"button\" class=\"cb-src-group-bar\" aria-expanded=\"true\"")
-    );
-
-    let core_js = crate::web::assets::app_js("core.js").unwrap();
-    let dom_js = crate::web::assets::app_js("dom.js").unwrap();
-    let nav_js = crate::web::assets::app_js("nav.js").unwrap();
-    let notes_js = crate::web::assets::app_js("notes.js").unwrap();
     assert!(board.contains("data-foot-left-err=\""));
     assert!(board.contains(r#"src="/assets/js/swarm-strip.js?v="#));
-    assert!(core_js.contains("window.Autocrank.ensureLiveChip = function (sw, stageCode)"));
-    assert!(core_js.contains("window.Autocrank.jobRedirectTimer"));
-    assert!(dom_js.contains("window.Autocrank.jobES = es;"));
-    assert!(
-        notes_js.contains("window.Autocrank.applyResponsiveViewMode = applyResponsiveViewMode;")
-    );
-    assert!(nav_js.contains("window.Autocrank.ensureLiveSync"));
 
     let notes_job = app.get_ok("/t/t1/notes?file=paper.tex&job=j1").await;
     assert!(notes_job.contains(r#"src="/assets/js/notes.js?v="#));

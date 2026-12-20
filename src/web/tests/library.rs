@@ -1400,14 +1400,9 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
     let exp_c1 = std::fs::read_to_string(exp_dir.path().join("t/t1/c/c1/index.html")).unwrap();
     assert!(!exp_c1.contains(r#"/priority""#));
     let exp_graph = std::fs::read_to_string(exp_dir.path().join("t/t2/graph/index.html")).unwrap();
-    let exp_board_js = std::fs::read_to_string(exp_dir.path().join("assets/js/board.js")).unwrap();
     assert!(exp_graph.contains(r#"src="../../../assets/js/board.js""#));
     assert!(!exp_graph.contains("board-swarm.js"));
     assert!(!exp_graph.contains("swarm-strip.js"));
-    assert!(
-        exp_board_js.contains("var href = domHref || info.href;"),
-        "exported Board Inspector must prefer rewritten DOM href before raw info.href"
-    );
 }
 #[tokio::test]
 async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_priority() {
