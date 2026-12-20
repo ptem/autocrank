@@ -266,6 +266,7 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/manuscript/{slug}/structure" => (json, r#"{"op":"add_section","title":"Intro"}"#.into()),
         "/manuscript/{slug}/undo" => (json, "{}".into()),
         "/manuscript/{slug}/redo" => (json, "{}".into()),
+        "/manuscript/{slug}/preview-tex" => (json, r#"{"blocks":["Hello $x$"]}"#.into()),
         "/manuscript/{slug}/section/save" => (json, r#"{"sec_id":"sec-1","blocks":[]}"#.into()),
         "/manuscript/{slug}/meta" => (json, r#"{"title":"Paper One"}"#.into()),
         "/manuscript/{slug}/slot/edit" => {

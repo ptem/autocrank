@@ -1,8 +1,31 @@
 (function () {
-  var renderLatexPreview = null;
+  function renderPlainTexFallback(raw) {
+    var esc = window.Autocrank.dom.esc;
+    var trimmed = String(raw || "").replace(/\r\n/g, "\n").trim();
+    if (!trimmed) return "";
+    return "<p>" + esc(trimmed).replace(/\n\n+/g, "</p><p>").replace(/\n/g, "<br>") + "</p>";
+  }
+
+  function fetchServerTexPreview(slug, blocks) {
+    var hasAny = blocks.some(function (b) { return b && String(b).trim(); });
+    if (!slug || !hasAny) {
+      return Promise.resolve({ ok: true, html: blocks.map(function () { return ""; }) });
+    }
+    return window.Autocrank.dom
+      .postJson("/manuscript/" + encodeURIComponent(slug) + "/preview-tex", { blocks: blocks })
+      .then(function (res) {
+        if (res && res.ok && res.body && res.body.ok && Array.isArray(res.body.html)) {
+          return { ok: true, html: res.body.html };
+        }
+        return { ok: false, html: null };
+      })
+      .catch(function () {
+        return { ok: false, html: null };
+      });
+  }
 
   // Manuscript writing assistant: undo-safe textarea insertion, unified Ctrl/Cmd+S saving,
-  // \ref{ / \cite{ autocomplete, rich XSS-safe LaTeX preview (shared by Split preview & Prose),
+  // \ref{ / \cite{ autocomplete, server-backed LaTeX preview (shared by Split preview & Prose),
   // inline prose Preview + +\ref/+\cite triggers, and keyboard-navigable / Jump palette.
   (function () {
     var shell = document.getElementById("ms-shell");
@@ -18,239 +41,7 @@
       }
     }
 
-    // ---- 2. Rich XSS-safe LaTeX preview (nested enumerate/itemize, balanced braces, math-safe) ----
-    function findBalancedBrace(s, openIdx) {
-      var depth = 1;
-      var i = openIdx + 1;
-      while (i < s.length) {
-        if (s[i] === "\\" && i + 1 < s.length) { i += 2; continue; }
-        if (s[i] === "{") depth++;
-        else if (s[i] === "}") { depth--; if (depth === 0) return i; }
-        i++;
-      }
-      return -1;
-    }
-
-    function stripOptBracket(s, pos) {
-      var i = pos;
-      while (i < s.length && (s[i] === " " || s[i] === "\t")) i++;
-      if (s[i] !== "[") return { opt: null, next: pos };
-      var depth = 1;
-      var j = i + 1;
-      while (j < s.length) {
-        if (s[j] === "\\" && j + 1 < s.length) { j += 2; continue; }
-        if (s[j] === "[") depth++;
-        else if (s[j] === "]") { depth--; if (depth === 0) return { opt: s.slice(i + 1, j), next: j + 1 }; }
-        j++;
-      }
-      return { opt: null, next: pos };
-    }
-
-    function buildLabelLookup(graph) {
-      var map = Object.create(null);
-      var slots = (graph && graph.slots) || [];
-      for (var i = 0; i < slots.length; i++) {
-        var sl = slots[i];
-        if (sl.mode !== "proof" && sl.labelKey && !map[sl.labelKey]) {
-          map[sl.labelKey] = sl;
-        }
-      }
-      return map;
-    }
-
-    function endsWithEnvWord(txt, envLabel) {
-      var m = txt.replace(/[\s\u00A0]+$/, "").match(/([A-Za-z]+)$/);
-      if (!m) return false;
-      var w = m[1].toLowerCase();
-      if (envLabel && w === envLabel.toLowerCase()) return true;
-      return /^(theorems?|thm|lemmas?|lem|propositions?|prop|corollaries|corollary|cor|definitions?|def|example|remark|conjecture|section|appendix)$/.test(w);
-    }
-
-    function renderLatexInline(raw, labelMap) {
-      var out = "";
-      var i = 0;
-      while (i < raw.length) {
-        // Protect math spans verbatim (HTML-escaped so KaTeX renders safely).
-        if (raw[i] === "$" && raw[i + 1] === "$") {
-          var endD = raw.indexOf("$$", i + 2);
-          var stopD = endD >= 0 ? endD + 2 : raw.length;
-          out += esc(raw.slice(i, stopD));
-          i = stopD;
-          continue;
-        }
-        if (raw[i] === "$" && (i === 0 || raw[i - 1] !== "\\")) {
-          var j = i + 1;
-          while (j < raw.length) {
-            if (raw[j] === "\\" && j + 1 < raw.length) { j += 2; continue; }
-            if (raw[j] === "$") { j++; break; }
-            j++;
-          }
-          out += esc(raw.slice(i, j));
-          i = j;
-          continue;
-        }
-        if (raw[i] === "\\" && (raw[i + 1] === "(" || raw[i + 1] === "[")) {
-          var closeSeq = raw[i + 1] === "(" ? "\\)" : "\\]";
-          var endM = raw.indexOf(closeSeq, i + 2);
-          var stopM = endM >= 0 ? endM + 2 : raw.length;
-          out += esc(raw.slice(i, stopM));
-          i = stopM;
-          continue;
-        }
-        if (raw[i] === "\\") {
-          var rest = raw.slice(i);
-          var fmtMatch = /^\\(textbf|emph|textit|texttt)\{/.exec(rest);
-          if (fmtMatch) {
-            var endB = findBalancedBrace(raw, i + fmtMatch[0].length - 1);
-            if (endB >= 0) {
-              var inner = raw.slice(i + fmtMatch[0].length, endB);
-              var cmd = fmtMatch[1];
-              if (cmd === "textbf") out += "<strong>" + renderLatexInline(inner, labelMap) + "</strong>";
-              else if (cmd === "emph" || cmd === "textit") out += "<em>" + renderLatexInline(inner, labelMap) + "</em>";
-              else out += "<code>" + esc(inner.replace(/\\([_%#&])/g, "$1")) + "</code>";
-              i = endB + 1;
-              continue;
-            }
-          }
-          var refMatch = /^\\(ref|eqref|autoref|cref|Cref)\{/.exec(rest);
-          if (refMatch) {
-            var endR = findBalancedBrace(raw, i + refMatch[0].length - 1);
-            if (endR >= 0) {
-              var rKey = raw.slice(i + refMatch[0].length, endR).trim();
-              var rCmd = refMatch[1];
-              var tgt = labelMap[rKey];
-              if (tgt) {
-                var fullLbl = (rCmd !== "ref" && rCmd !== "eqref") || !endsWithEnvWord(out.replace(/<[^>]*>/g, ""), tgt.envLabel);
-                var disp = fullLbl ? (tgt.envLabel + " " + tgt.num) : String(tgt.num);
-                if (rCmd === "eqref") disp = "(" + disp + ")";
-                out += '<span class="ms-inline-ref">' + esc(disp) + "</span>";
-              } else {
-                out += "<code>" + esc(rCmd === "eqref" ? ("(" + rKey + ")") : rKey) + "</code>";
-              }
-              i = endR + 1;
-              continue;
-            }
-          }
-          if (rest.indexOf("\\cite") === 0 && (rest[5] === "{" || rest[5] === "[")) {
-            var optC = stripOptBracket(raw, i + 5);
-            if (raw[optC.next] === "{") {
-              var endC = findBalancedBrace(raw, optC.next);
-              if (endC >= 0) {
-                var cKey = raw.slice(optC.next + 1, endC).trim();
-                var note = optC.opt && optC.opt.trim() ? (", " + optC.opt.trim()) : "";
-                out += '<span class="ms-inline-cite">[' + esc(cKey + note) + "]</span>";
-                i = endC + 1;
-                continue;
-              }
-            }
-          }
-          var escMatch = /^\\([_&%#])/.exec(rest);
-          if (escMatch) { out += esc(escMatch[1]); i += 2; continue; }
-        }
-        if (raw[i] === "~") { out += "&nbsp;"; i++; continue; }
-        if (raw[i] === "\n") {
-          if (raw[i + 1] === "\n") {
-            while (i < raw.length && raw[i] === "\n") i++;
-            out += "</p><p>";
-            continue;
-          }
-          out += " ";
-          i++;
-          continue;
-        }
-        out += esc(raw[i]);
-        i++;
-      }
-      return out;
-    }
-
-    function renderLatexBlock(rawTex, graph) {
-      var s = String(rawTex || "").replace(/\r\n/g, "\n").trim();
-      if (!s) return "";
-      var labelMap = buildLabelLookup(graph);
-      var out = "";
-      var listStack = [];
-      var buf = "";
-
-      function flushBuf() {
-        var trimmed = buf.trim();
-        buf = "";
-        if (!trimmed) return;
-        out += "<p>" + renderLatexInline(trimmed, labelMap) + "</p>";
-      }
-
-      var i = 0;
-      while (i < s.length) {
-        if (s[i] === "$" && s[i + 1] === "$") {
-          var endD = s.indexOf("$$", i + 2);
-          var stopD = endD >= 0 ? endD + 2 : s.length;
-          buf += s.slice(i, stopD);
-          i = stopD;
-          continue;
-        }
-        if (s[i] === "$" && (i === 0 || s[i - 1] !== "\\")) {
-          var j = i + 1;
-          while (j < s.length) {
-            if (s[j] === "\\" && j + 1 < s.length) { j += 2; continue; }
-            if (s[j] === "$") { j++; break; }
-            j++;
-          }
-          buf += s.slice(i, j);
-          i = j;
-          continue;
-        }
-        var rest = s.slice(i);
-        if (rest.indexOf("\\begin{enumerate}") === 0 || rest.indexOf("\\begin{itemize}") === 0) {
-          flushBuf();
-          var isEnum = rest.indexOf("\\begin{enumerate}") === 0;
-          var tag = isEnum ? "ol" : "ul";
-          var afterBeg = i + (isEnum ? 17 : 15);
-          var optB = stripOptBracket(s, afterBeg);
-          listStack.push({ tag: tag, hasLi: false });
-          out += "<" + tag + ">";
-          i = optB.next;
-          continue;
-        }
-        if (rest.indexOf("\\end{enumerate}") === 0 || rest.indexOf("\\end{itemize}") === 0) {
-          flushBuf();
-          var isEndEnum = rest.indexOf("\\end{enumerate}") === 0;
-          var popped = listStack.pop();
-          if (popped) {
-            if (popped.hasLi) out += "</li>";
-            out += "</" + popped.tag + ">";
-          }
-          i += isEndEnum ? 15 : 13;
-          continue;
-        }
-        if (rest.indexOf("\\item") === 0 && !/[A-Za-z]/.test(rest[5] || "")) {
-          flushBuf();
-          var optI = stripOptBracket(s, i + 5);
-          var top = listStack[listStack.length - 1];
-          if (top) {
-            if (top.hasLi) out += "</li>";
-            top.hasLi = true;
-            out += "<li>";
-          }
-          if (optI.opt && optI.opt.trim()) {
-            buf += "\\textbf{" + optI.opt.trim() + "} ";
-          }
-          i = optI.next;
-          continue;
-        }
-        buf += s[i];
-        i++;
-      }
-      flushBuf();
-      while (listStack.length) {
-        var rem = listStack.pop();
-        if (rem.hasLi) out += "</li>";
-        out += "</" + rem.tag + ">";
-      }
-      return out;
-    }
-    renderLatexPreview = renderLatexBlock;
-
-    // ---- 3. Unified Ctrl/Cmd+S save across all Manuscript editors ----
+    // ---- 2. Unified Ctrl/Cmd+S save across all Manuscript editors ----
     document.addEventListener("keydown", function (ev) {
       if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
       if ((ev.key || "").toLowerCase() !== "s") return;
@@ -407,10 +198,27 @@
       var ta = blk.querySelector('[data-ms-prose-ta="' + CSS.escape(pid) + '"]');
       if (!prev || prev.hidden || !ta) return;
       var b = bridge();
-      var graph = (b && b.cfg && b.cfg.loomGraph) || {};
-      var html = renderLatexBlock(ta.value, graph);
-      prev.innerHTML = html || '<span class="small subtle">Empty prose block.</span>';
-      if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(prev);
+      var slug = (b && b.cfg && b.cfg.slug) || shell.getAttribute("data-ms-slug") || "";
+      var raw = ta.value || "";
+      var seq = (prev._msPrevSeq || 0) + 1;
+      prev._msPrevSeq = seq;
+      if (!raw.trim()) {
+        prev.innerHTML = '<span class="small subtle">Empty prose block.</span>';
+        if (b && typeof b.redrawBrackets === "function") b.redrawBrackets();
+        return;
+      }
+      if (!prev.innerHTML.trim()) {
+        prev.innerHTML = renderPlainTexFallback(raw);
+        if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(prev);
+      }
+      fetchServerTexPreview(slug, [raw]).then(function (res) {
+        if (prev._msPrevSeq !== seq || prev.hidden) return;
+        var html = (res.ok && res.html && res.html[0]) ? res.html[0] : renderPlainTexFallback(raw);
+        prev.innerHTML = html || '<span class="small subtle">Empty prose block.</span>';
+        if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(prev);
+        var br = bridge();
+        if (br && typeof br.redrawBrackets === "function") br.redrawBrackets();
+      });
     }
 
     shell.addEventListener("click", function (ev) {
@@ -769,25 +577,80 @@
       return out;
     }
 
-    // Strictly XSS-safe preview formatter: shares the rich list + balanced-brace LaTeX renderer
-    // shared with the writing assistant section above (fallback escapes raw input safely), then delegates math to KaTeX.
-    function renderSafeLatexPreview(stmtTex, proofTex, mode) {
-      var b = bridge();
-      var graph = (b && b.cfg && b.cfg.loomGraph) || {};
-      function blockHtml(raw, cls, lead) {
-        if (!raw || !raw.trim()) return "";
-        var body = typeof renderLatexPreview === "function"
-          ? renderLatexPreview(raw, graph)
-          : ("<p>" + esc(raw.trim()).replace(/\n\n+/g, "</p><p>").replace(/\n/g, "<br>") + "</p>");
-        var leadHtml = lead ? ('<div class="ms-proof-lead-ro">' + esc(lead) + "</div>") : "";
-        return '<div class="' + cls + '">' + leadHtml + body + "</div>";
-      }
+    function assembleSlotPreviewHtml(stmtHtml, proofHtml, mode) {
       var html = "";
-      if (mode !== "proof") html += blockHtml(stmtTex, "ms-comp-stmt", "");
-      if (mode !== "statement") {
-        html += blockHtml(proofTex, "ms-comp-proof", mode === "sketch" ? "Proof sketch." : "Proof.");
+      if (mode !== "proof" && stmtHtml) {
+        html += '<div class="ms-comp-stmt">' + stmtHtml + "</div>";
+      }
+      if (mode !== "statement" && proofHtml) {
+        var lead = mode === "sketch" ? "Proof sketch." : "Proof.";
+        html += '<div class="ms-comp-proof"><div class="ms-proof-lead-ro">' + esc(lead) + "</div>" + proofHtml + "</div>";
       }
       return html || '<div class="small muted">Empty wording.</div>';
+    }
+
+    function requestSlotPreviewPane(pane, stmtTex, proofTex, mode, isCanonical) {
+      var wantStmt = mode !== "proof" && stmtTex && stmtTex.trim();
+      var wantProof = mode !== "statement" && proofTex && proofTex.trim();
+      if (!wantStmt && !wantProof) {
+        pane._msPrevSeq = (pane._msPrevSeq || 0) + 1;
+        pane.innerHTML = '<div class="small muted">Empty wording.</div>';
+        if (isCanonical) pane.dataset.msCanonDone = "1";
+        markPreviewOverfullMath(pane);
+        return;
+      }
+      if (isCanonical && (pane.dataset.msCanonDone === "1" || pane._msCanonLoading)) {
+        markPreviewOverfullMath(pane);
+        return;
+      }
+      var dispatch = function () {
+        var seq = (pane._msPrevSeq || 0) + 1;
+        pane._msPrevSeq = seq;
+        if (isCanonical) pane._msCanonLoading = true;
+        if (!pane.innerHTML.trim()) {
+          pane.innerHTML = assembleSlotPreviewHtml(
+            wantStmt ? renderPlainTexFallback(stmtTex) : "",
+            wantProof ? renderPlainTexFallback(proofTex) : "",
+            mode
+          );
+          if (typeof renderAutocrankMath === "function") renderAutocrankMath(pane);
+        }
+        var blocks = [wantStmt ? stmtTex : "", wantProof ? proofTex : ""];
+        fetchServerTexPreview(getSlug(), blocks).then(function (res) {
+          if (isCanonical) pane._msCanonLoading = false;
+          if (pane._msPrevSeq !== seq) return;
+          var stmtHtml = wantStmt
+            ? ((res.ok && res.html && res.html[0]) || renderPlainTexFallback(stmtTex))
+            : "";
+          var proofHtml = wantProof
+            ? ((res.ok && res.html && res.html[1]) || renderPlainTexFallback(proofTex))
+            : "";
+          pane.innerHTML = assembleSlotPreviewHtml(stmtHtml, proofHtml, mode);
+          if (typeof renderAutocrankMath === "function") renderAutocrankMath(pane);
+          if (isCanonical && res.ok) pane.dataset.msCanonDone = "1";
+          markPreviewOverfullMath(pane);
+          redrawLoom();
+        });
+      };
+
+      if (isCanonical) {
+        dispatch();
+        return;
+      }
+      var now = Date.now();
+      var last = pane._msPrevLastAt || 0;
+      if (pane._msPrevTimer) clearTimeout(pane._msPrevTimer);
+      if (now - last >= 120) {
+        pane._msPrevLastAt = now;
+        pane._msPrevTimer = null;
+        dispatch();
+      } else {
+        pane._msPrevTimer = setTimeout(function () {
+          pane._msPrevTimer = null;
+          pane._msPrevLastAt = Date.now();
+          dispatch();
+        }, 120);
+      }
     }
 
     function renderSimpleLineDiff(beforeTxt, afterTxt) {
@@ -848,17 +711,10 @@
       var diffPane = comp.querySelector('[data-ms-split-pane="' + CSS.escape(slotId + "|diff") + '"]');
 
       if (prevPane && !prevPane.hidden) {
-        prevPane.innerHTML = renderSafeLatexPreview(curStmt, curProof, meta.mode);
-        if (typeof renderAutocrankMath === "function") renderAutocrankMath(prevPane);
-        markPreviewOverfullMath(prevPane);
+        requestSlotPreviewPane(prevPane, curStmt, curProof, meta.mode, false);
       }
-      if (canonPane && !canonPane.hidden && canonPane.dataset.msCanonDone !== "1") {
-        canonPane.innerHTML = renderSafeLatexPreview(meta.canonicalStmt, meta.canonicalProof, meta.mode);
-        if (typeof renderAutocrankMath === "function") renderAutocrankMath(canonPane);
-        canonPane.dataset.msCanonDone = "1";
-        markPreviewOverfullMath(canonPane);
-      } else if (canonPane && !canonPane.hidden) {
-        markPreviewOverfullMath(canonPane);
+      if (canonPane && !canonPane.hidden) {
+        requestSlotPreviewPane(canonPane, meta.canonicalStmt, meta.canonicalProof, meta.mode, true);
       }
       if (diffPane && !diffPane.hidden) {
         var beforeAll = [meta.canonicalStmt, meta.canonicalProof].filter(Boolean).join("\n\n");

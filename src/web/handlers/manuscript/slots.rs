@@ -9,6 +9,7 @@ use crate::web::http::{json_error, load_ws_cached_api, verify_mutation};
 use crate::web::state::AppState;
 use crate::web::views::manuscript::{
     SlotEditorFragmentSpec, render_manuscript_slot_editor_fragment,
+    render_manuscript_tex_preview_blocks,
 };
 use axum::{
     Json,
@@ -18,6 +19,46 @@ use axum::{
 };
 use serde::Deserialize;
 use std::sync::Arc;
+
+#[derive(Deserialize)]
+pub struct PreviewTexRequest {
+    #[serde(default)]
+    blocks: Vec<String>,
+}
+
+const MAX_PREVIEW_TEX_BLOCKS: usize = 8;
+const MAX_PREVIEW_TEX_BYTES: usize = 512 * 1024;
+
+pub async fn preview_tex_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(slug): AxPath<String>,
+    Json(req): Json<PreviewTexRequest>,
+) -> Response {
+    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
+        return json_error(code, msg);
+    }
+    if validate_manuscript_slug(&slug).is_err() {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid manuscript slug");
+    }
+    if req.blocks.len() > MAX_PREVIEW_TEX_BLOCKS {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("At most {MAX_PREVIEW_TEX_BLOCKS} preview blocks allowed"),
+        );
+    }
+    let total_bytes: usize = req.blocks.iter().map(String::len).sum();
+    if total_bytes > MAX_PREVIEW_TEX_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Preview payload too large");
+    }
+    let cw = match load_ws_cached_api(&state).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let ws_eval = cw.eval().await;
+    let html = render_manuscript_tex_preview_blocks(&cw.ws, &ws_eval, &slug, &req.blocks);
+    Json(serde_json::json!({ "ok": true, "html": html })).into_response()
+}
 
 #[derive(Deserialize)]
 pub struct UpdateMetaRequest {

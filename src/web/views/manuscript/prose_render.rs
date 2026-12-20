@@ -39,6 +39,7 @@ pub(crate) struct CanvasRefMap {
     pub by_cite: BTreeMap<String, CanvasCiteTarget>,
     pub by_excerpt: BTreeMap<String, CanvasExcerptTarget>,
     pub is_static_export: bool,
+    pub inert_chips: bool,
 }
 
 impl CanvasRefMap {
@@ -407,7 +408,12 @@ fn push_ref_slot(out: &mut String, sentinel: &str, slots: &mut Vec<String>, html
     out.push_str(&format!("{sentinel}{idx}Z"));
 }
 
-fn render_placed_card_ref_html(tgt: &CanvasCardTarget, include_env: bool, paren: bool) -> String {
+fn render_placed_card_ref_html(
+    tgt: &CanvasCardTarget,
+    include_env: bool,
+    paren: bool,
+    inert: bool,
+) -> String {
     let label = if include_env && !tgt.env_label.is_empty() {
         format!("{} {}", tgt.env_label, tgt.display_num)
     } else {
@@ -418,6 +424,13 @@ fn render_placed_card_ref_html(tgt: &CanvasCardTarget, include_env: bool, paren:
         "Jump to {} {}: {}",
         tgt.env_label, tgt.display_num, tgt.title
     );
+    if inert {
+        return format!(
+            r#"<span class="ms-inline-ref" title="{}">{}</span>"#,
+            escape_html(&tip),
+            escape_html(&disp),
+        );
+    }
     let sid = tgt.slot_id.as_deref().unwrap_or("");
     format!(
         r#"<button type="button" class="ms-inline-ref" data-ms-jump-slot="{}" title="{}">{}</button>"#,
@@ -473,7 +486,7 @@ fn render_cite_html(refs: &CanvasRefMap, keys_raw: &str, opt_note: Option<&str>)
         } else {
             format!("{} — {}", ct.source_id, ct.title)
         };
-        if refs.is_static_export {
+        if refs.is_static_export || refs.inert_chips {
             return format!(
                 r#"<span class="ms-inline-cite" title="{}">{}</span>"#,
                 escape_html(&tip),
@@ -597,7 +610,7 @@ fn try_consume_inline_cmd(
                 && tgt.slot_id.is_some()
             {
                 let include_env = force_env || !ends_with_env_word(out, &tgt.env_label);
-                let html = render_placed_card_ref_html(tgt, include_env, paren);
+                let html = render_placed_card_ref_html(tgt, include_env, paren, rmap.inert_chips);
                 push_ref_slot(out, sentinel, ref_slots, html);
             } else if paren {
                 out.push_str(&format!("`({key})`"));
@@ -619,15 +632,16 @@ fn try_consume_inline_cmd(
             .replace("\\&", "&");
         let trimmed = clean.trim();
         let resolved_html = refs.and_then(|rmap| {
+            let inert = rmap.is_static_export || rmap.inert_chips;
             if let Some(ex) = rmap.by_excerpt.get(trimmed) {
-                Some(render_excerpt_ref_html(ex, rmap.is_static_export))
+                Some(render_excerpt_ref_html(ex, inert))
             } else {
                 rmap.by_card_key.get(trimmed).map(|tgt| {
                     if tgt.slot_id.is_some() {
                         let include_env = !ends_with_env_word(out, &tgt.env_label);
-                        render_placed_card_ref_html(tgt, include_env, false)
+                        render_placed_card_ref_html(tgt, include_env, false, rmap.inert_chips)
                     } else {
-                        render_unplaced_card_ref_html(tgt, rmap.is_static_export)
+                        render_unplaced_card_ref_html(tgt, inert)
                     }
                 })
             }

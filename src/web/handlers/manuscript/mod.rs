@@ -9,7 +9,8 @@ pub use audit::{
 };
 pub use history::{redo_manuscript_handler, save_section_tex_handler, undo_manuscript_handler};
 pub use slots::{
-    edit_slot_handler, slot_editor_handler, splice_backing_handler, update_meta_handler,
+    edit_slot_handler, preview_tex_handler, slot_editor_handler, splice_backing_handler,
+    update_meta_handler,
 };
 pub use structure::structure_manuscript_handler;
 

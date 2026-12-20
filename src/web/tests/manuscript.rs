@@ -1201,3 +1201,75 @@ async fn card_modal_endpoint_tooltips_and_fisheye_collapse_markup() {
     assert!(!exp_ms.contains(r#"id="card-modal""#));
     assert!(!exp_ms.contains("card-modal.js"));
 }
+
+#[tokio::test]
+async fn manuscript_preview_tex_renders_lists_inert_refs_escapes_html_and_preserves_cache() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "preview-tex", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Core Lemma", CardKind::Claim).unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let ws_eval = evaluate_workspace(&ws);
+    crate::manuscript::create_manuscript(
+        &ws,
+        &ws_eval,
+        "paper",
+        "Paper",
+        Vec::new(),
+        crate::manuscript::ManuscriptEngine::Tex,
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let place = app
+        .post_json(
+            "/manuscript/paper/structure",
+            r#"{"op":"place_card","container":"sec:sec-1","card_ref":"t1/c1","mode":"full"}"#,
+        )
+        .await;
+    assert_eq!(place.status(), StatusCode::OK);
+
+    // Prime CachedWorkspace and resolve the placed slot's real label key before calling /preview-tex.
+    let cw_before = app.state.cached_workspace().await.unwrap();
+    let eval_before = cw_before.eval().await;
+    let insp = crate::manuscript::inspect_manuscript(&cw_before.ws, &eval_before, "paper").unwrap();
+    let label_key = insp
+        .slots
+        .values()
+        .find(|s| !s.label_key.is_empty())
+        .expect("placed slot label_key")
+        .label_key
+        .clone();
+    let req_body = serde_json::json!({
+        "blocks": [
+            format!(
+                "See \\ref{{{label_key}}} and \\cite{{ref1}} <script>alert(1)</script>\n\\begin{{enumerate}}\\item A\\begin{{itemize}}\\item B\\end{{itemize}}\\end{{enumerate}}"
+            ),
+            ""
+        ]
+    })
+    .to_string();
+    let resp = app
+        .post_json("/manuscript/paper/preview-tex", &req_body)
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = TestApp::body_json(resp).await;
+    assert_eq!(body["ok"], true);
+    let html0 = body["html"][0].as_str().unwrap();
+    assert!(html0.contains("<ol>") && html0.contains("<ul>"));
+    assert!(
+        html0.contains(r#"<span class="ms-inline-ref""#),
+        "live edit preview must render placed refs as inert spans: {html0}"
+    );
+    assert!(
+        !html0.contains("data-ms-jump-slot") && !html0.contains("<script>"),
+        "live edit preview must stay non-navigating and XSS-safe: {html0}"
+    );
+    assert_eq!(body["html"][1].as_str().unwrap(), "");
+
+    let cw_after = app.state.cached_workspace().await.unwrap();
+    assert!(
+        Arc::ptr_eq(&cw_before, &cw_after),
+        "/preview-tex must not invalidate CachedWorkspace"
+    );
+}

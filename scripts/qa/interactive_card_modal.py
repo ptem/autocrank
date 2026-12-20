@@ -379,20 +379,36 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
     if not ed_checks or ed_checks["clippedTas"] > 0:
         problems.append(f"Edit LaTeX textareas clipped after Split preview toggle: {ed_checks}")
 
-    # Test Split preview renders nested \begin{enumerate} / \begin{itemize} cleanly AND undo-safe ref insert + autocomplete.
+    # Test Split preview renders nested \begin{enumerate} / \begin{itemize} cleanly via server preview
+    # AND undo-safe ref insert + autocomplete.
+    injected_ok = eval_js(
+        cdp,
+        r"""(() => {
+              const ed = document.querySelector('.ms-card-slab.is-editing .ms-slab-editor');
+              const ta = ed && ed.querySelector('[data-ms-slot-stmt]');
+              if (!ta) return false;
+              const orig = ta.value;
+              const sample = orig + '\n\\begin{enumerate}\\item \\textbf{(Part $1$)} A\\begin{itemize}\\item B\\end{itemize}\\item C\\end{enumerate} ';
+              ta.focus();
+              ta.setSelectionRange(0, ta.value.length);
+              window.Autocrank.insertTextareaText(ta, 0, ta.value.length, sample);
+              return true;
+            })()""",
+    )
+    has_list = bool(injected_ok) and wait_until(
+        cdp,
+        r"""(() => {
+              const prev = document.querySelector('.ms-card-slab.is-editing .ms-slab-editor [data-ms-split-pane$="|preview"]');
+              return !!(prev && prev.querySelector('ol') && prev.querySelector('ul') && !prev.textContent.includes('\\begin{enumerate}'));
+            })()""",
+        timeout=4.0,
+    )
     undo_and_preview = eval_js(
         cdp,
         r"""(() => {
               const ed = document.querySelector('.ms-card-slab.is-editing .ms-slab-editor');
               const ta = ed && ed.querySelector('[data-ms-slot-stmt]');
               if (!ta) return { ok: false, reason: 'no stmt ta' };
-              const orig = ta.value;
-              const sample = orig + '\n\\begin{enumerate}\\item \\textbf{(Part $1$)} A\\begin{itemize}\\item B\\end{itemize}\\item C\\end{enumerate} ';
-              ta.focus();
-              ta.setSelectionRange(0, ta.value.length);
-              window.Autocrank.insertTextareaText(ta, 0, ta.value.length, sample);
-              const prev = ed.querySelector('[data-ms-split-pane$="|preview"]');
-              const hasList = !!(prev && prev.querySelector('ol') && prev.querySelector('ul') && !prev.textContent.includes('\\begin{enumerate}'));
               // Type \ref{ to open autocomplete, accept first option, then undo with execCommand('undo')!
               const beforeRef = ta.value;
               window.Autocrank.insertTextareaText(ta, ta.value.length, ta.value.length, '\\ref{');
@@ -407,17 +423,19 @@ def check_tooltips_collapse_and_card_modal(cdp, problems: list[str]) -> None:
               document.execCommand('undo');
               const afterUndo2 = ta.value;
               const undoWorked = afterUndo1 !== afterAccept && (afterUndo1 === beforeRef || afterUndo2 === beforeRef);
-              return { ok: true, hasList, acOpen, accepted, undoWorked };
+              return { ok: true, acOpen, accepted, undoWorked };
             })()""",
     )
     if not (
-        undo_and_preview
-        and undo_and_preview.get("hasList")
+        has_list
+        and undo_and_preview
         and undo_and_preview.get("acOpen")
         and undo_and_preview.get("accepted")
         and undo_and_preview.get("undoWorked")
     ):
-        problems.append(f"Split preview / autocomplete / undo-safe ref insert check failed: {undo_and_preview}")
+        problems.append(
+            f"Split preview / autocomplete / undo-safe ref insert check failed: has_list={has_list}, {undo_and_preview}"
+        )
 
     eval_js(
         cdp,

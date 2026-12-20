@@ -38,8 +38,9 @@ async fn security_headers_middleware(
         return err.into_response();
     }
 
-    let is_read_only_preview =
-        req.uri().path().ends_with("/api/preview") || req.uri().path().ends_with("/api/preview-md");
+    let is_read_only_preview = req.uri().path().ends_with("/api/preview")
+        || req.uri().path().ends_with("/api/preview-md")
+        || req.uri().path().ends_with("/preview-tex");
     let is_mutating = !matches!(*req.method(), Method::GET | Method::HEAD) && !is_read_only_preview;
     let mut resp = next.run(req).await;
     if is_mutating && !resp.status().is_client_error() {
@@ -462,6 +463,11 @@ fn manuscript_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc
             "/manuscript/{slug}/redo",
             Method::POST,
             post(manuscript::redo_manuscript_handler),
+        ),
+        (
+            "/manuscript/{slug}/preview-tex",
+            Method::POST,
+            post(manuscript::preview_tex_handler),
         ),
         (
             "/manuscript/{slug}/section/save",

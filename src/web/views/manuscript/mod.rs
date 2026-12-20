@@ -73,6 +73,33 @@ pub fn render_manuscript_prose_preview_for_slug(
     prose_render::render_tex_prose_preview(input)
 }
 
+/// Render one or more manuscript LaTeX blocks (inline prose or slot statement/proof previews)
+/// against a single `inspect_manuscript` + `CanvasRefMap::build` pass with inert non-navigating
+/// `\ref`/`\cite` chips so clicking preview badges while editing cannot discard unsaved text.
+pub fn render_manuscript_tex_preview_blocks(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    slug: &str,
+    blocks: &[String],
+) -> Vec<String> {
+    let rmap = inspect_manuscript(ws, ws_eval, slug).ok().map(|insp| {
+        let mut map =
+            prose_render::CanvasRefMap::build(ws, &insp, crate::web::types::AccessMode::LocalEdit);
+        map.inert_chips = true;
+        map
+    });
+    blocks
+        .iter()
+        .map(|raw| {
+            if raw.trim().is_empty() {
+                String::new()
+            } else {
+                prose_render::render_tex_prose_preview_with_refs(raw, rmap.as_ref())
+            }
+        })
+        .collect()
+}
+
 struct AssembledManuscriptView {
     history: ManuscriptHistorySummary,
     loom_graph: serde_json::Value,
