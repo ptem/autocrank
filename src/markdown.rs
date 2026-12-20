@@ -2,8 +2,11 @@ use crate::katex_lint::{
     advance_code_or_fence, is_escaped_backslash_parity, scan_markdown_math_spans,
 };
 pub use crate::katex_lint::{lint_card_markdown_file, lint_katex_conventions, lint_katex_markdown};
+use crate::merkle::WorkspaceEvaluation;
+use crate::model::{CardKind, TaintCategory};
 use crate::workspace::Workspace;
-use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, html};
+use std::collections::BTreeSet;
 
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -20,11 +23,41 @@ pub fn escape_html(s: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoteRenderMode {
+    LocalEdit,
+    #[default]
+    ReadOnly,
+    StaticExport,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct NoteRenderOpts<'a> {
+    pub eval: Option<&'a WorkspaceEvaluation>,
+    pub mode: NoteRenderMode,
+    pub runnable_scripts: Option<&'a BTreeSet<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct WikiCtx<'a> {
+    ws: &'a Workspace,
+    active_thread: &'a str,
+    active_deps: &'a [String],
+    eval: Option<&'a WorkspaceEvaluation>,
+    interactive_peeks: bool,
+}
+
+struct HeadingSpan {
+    id: String,
+    line_start: usize,
+    line_end: usize,
+}
+
 /// Render Markdown safely to HTML while preserving `$$...$$`, `$...$`, `\[...\]`, and `\(...\)`
 /// verbatim (HTML-escaped) so vendored KaTeX auto-render can typeset them cleanly without
 /// CommonMark mangling underscores or backslashes.
 pub fn render_markdown_with_math(input: &str) -> String {
-    render_markdown_inner(input, None, false)
+    render_markdown_inner(input, None, None, 0, 0)
 }
 
 /// Render Markdown safely to HTML with KaTeX math protection AND nLab-style `[[slug]]` wiki-links
@@ -37,23 +70,54 @@ pub fn render_markdown_with_math(input: &str) -> String {
 /// Math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) and code spans/fences are skipped so
 /// formal power series rings such as `$\mathbb{Z}_p[[T]]$` are never touched.
 pub fn render_markdown_in_workspace(input: &str, ws: &Workspace, active_thread: &str) -> String {
-    render_markdown_inner(input, Some((ws, active_thread, &[])), false)
+    let ctx = WikiCtx {
+        ws,
+        active_thread,
+        active_deps: &[],
+        eval: None,
+        interactive_peeks: false,
+    };
+    render_markdown_inner(input, Some(ctx), None, 0, 0)
 }
 
 /// Render Research Lab note Markdown: strips optional `+++` trail frontmatter and rewrites
 /// verified `figures/<rel>` image links into script-safe `<img>` (`.svg`/`.png`) or sandboxed
 /// `<iframe sandbox="allow-scripts">` (`.html`) embeds. Never used on formal card sections.
+#[cfg(test)]
 pub fn render_note_markdown_in_workspace(
     input: &str,
     ws: &Workspace,
     active_thread: &str,
 ) -> String {
-    let norm = input.replace("\r\n", "\n");
-    let body = match crate::model::strip_frontmatter_block(&norm) {
-        Ok(Some((_, b, _))) => b,
-        _ => norm.as_str(),
+    render_note_markdown_with_opts(input, ws, active_thread, NoteRenderOpts::default())
+}
+
+/// Rich Research Lab note Markdown renderer supporting transitive suspect/dead-end wikilinks,
+/// interactive excerpt peeks/modals, standalone vs inline `scripts/<rel>` chips, and exact
+/// top-level `h2`/`h3` line-span attributes (`data-sec-line-start`/`data-sec-line-end`).
+pub fn render_note_markdown_with_opts(
+    input: &str,
+    ws: &Workspace,
+    active_thread: &str,
+    opts: NoteRenderOpts<'_>,
+) -> String {
+    let norm = input
+        .strip_prefix('\u{feff}')
+        .unwrap_or(input)
+        .replace("\r\n", "\n");
+    let total_lines = norm.lines().count().max(1);
+    let (body, line_offset) = match crate::model::strip_frontmatter_block(&norm) {
+        Ok(Some((_, b, lo))) => (b, lo),
+        _ => (norm.as_str(), 0),
     };
-    render_markdown_inner(body, Some((ws, active_thread, &[])), true)
+    let ctx = WikiCtx {
+        ws,
+        active_thread,
+        active_deps: &[],
+        eval: opts.eval,
+        interactive_peeks: opts.mode != NoteRenderMode::StaticExport,
+    };
+    render_markdown_inner(body, Some(ctx), Some(opts), line_offset, total_lines)
 }
 
 /// Variant of `render_markdown_in_workspace` using an explicit dependency list so unsaved card
@@ -64,7 +128,14 @@ pub fn render_markdown_with_deps(
     active_thread: &str,
     deps: &[String],
 ) -> String {
-    render_markdown_inner(input, Some((ws, active_thread, deps)), false)
+    let ctx = WikiCtx {
+        ws,
+        active_thread,
+        active_deps: deps,
+        eval: None,
+        interactive_peeks: false,
+    };
+    render_markdown_inner(input, Some(ctx), None, 0, 0)
 }
 
 /// Variant of `render_markdown_in_workspace` scoped to a specific card so bare `[[slug]]` links
@@ -177,8 +248,10 @@ fn parse_slot_marker(text: &str, after_prefix: usize) -> Option<(u8, usize, usiz
 
 fn render_markdown_inner(
     input: &str,
-    ctx: Option<(&Workspace, &str, &[String])>,
-    allow_note_figures: bool,
+    ctx: Option<WikiCtx<'_>>,
+    note_opts: Option<NoteRenderOpts<'_>>,
+    line_offset: usize,
+    total_lines: usize,
 ) -> String {
     let norm = input.replace("\r\n", "\n");
     let mut sentinel = "ACSLOT".to_string();
@@ -187,13 +260,26 @@ fn render_markdown_inner(
     }
     let mut math_slots: Vec<(String, String)> = Vec::new();
     let mut wiki_slots: Vec<(String, String)> = Vec::new();
-    let protected =
-        protect_math_and_wikilinks(&norm, &sentinel, ctx, &mut math_slots, &mut wiki_slots);
+    let mut nl_deltas: Vec<(usize, usize)> = Vec::new();
+    let protected = protect_math_and_wikilinks(
+        &norm,
+        &sentinel,
+        ctx,
+        &mut math_slots,
+        &mut wiki_slots,
+        &mut nl_deltas,
+    );
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
+
+    let heading_spans = if note_opts.is_some() {
+        collect_top_level_heading_spans(&protected, opts, line_offset, total_lines, &nl_deltas)
+    } else {
+        Vec::new()
+    };
 
     let mut events: Vec<Event<'_>> = Vec::new();
     let mut link_drop_stack: Vec<bool> = Vec::new();
@@ -283,87 +369,241 @@ fn render_markdown_inner(
                 } else if !text.contains(&sentinel) {
                     events.push(Event::Text(text));
                 } else {
-                    // Single linear left-to-right pass: substituted HTML is never re-scanned.
-                    let mut pos = 0usize;
-                    while let Some(rel) = text[pos..].find(&sentinel) {
-                        let start = pos + rel;
-                        if start > pos {
-                            events.push(Event::Text(CowStr::Boxed(
-                                text[pos..start].to_string().into_boxed_str(),
-                            )));
-                        }
-                        let after_prefix = start + sentinel.len();
-                        if let Some((kind, idx, end)) = parse_slot_marker(&text, after_prefix) {
-                            match kind {
-                                b'M' => {
-                                    if let Some((raw_src, snippet)) = math_slots.get(idx) {
-                                        if active_image_depth > 0 {
-                                            events.push(Event::Text(CowStr::Boxed(
-                                                raw_src.clone().into_boxed_str(),
-                                            )));
-                                        } else {
-                                            events.push(Event::Html(CowStr::Boxed(
-                                                snippet.clone().into_boxed_str(),
-                                            )));
-                                        }
-                                        pos = end;
-                                        continue;
-                                    }
-                                }
-                                b'W' => {
-                                    if let Some((raw_src, snippet)) = wiki_slots.get(idx) {
-                                        if active_link_depth > 0 || active_image_depth > 0 {
-                                            events.push(Event::Text(CowStr::Boxed(
-                                                raw_src.clone().into_boxed_str(),
-                                            )));
-                                        } else {
-                                            events.push(Event::Html(CowStr::Boxed(
-                                                snippet.clone().into_boxed_str(),
-                                            )));
-                                        }
-                                        pos = end;
-                                        continue;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        events.push(Event::Text(CowStr::Boxed(
-                            sentinel.clone().into_boxed_str(),
-                        )));
-                        pos = after_prefix;
-                    }
-                    if pos < text.len() {
-                        events.push(Event::Text(CowStr::Boxed(
-                            text[pos..].to_string().into_boxed_str(),
-                        )));
-                    }
+                    expand_text_slots(
+                        &text,
+                        &sentinel,
+                        &math_slots,
+                        &wiki_slots,
+                        active_link_depth > 0,
+                        active_image_depth > 0,
+                        &mut events,
+                    );
                 }
             }
             other => events.push(other),
         }
     }
 
-    let final_events = finalize_markdown_events(events, ctx, allow_note_figures);
+    let final_events = finalize_markdown_events(events, ctx, note_opts, &heading_spans);
 
     let mut rendered = String::new();
     html::push_html(&mut rendered, final_events.into_iter());
     rendered
 }
 
+fn expand_text_slots<'a>(
+    text: &str,
+    sentinel: &str,
+    math_slots: &[(String, String)],
+    wiki_slots: &[(String, String)],
+    in_link: bool,
+    in_image: bool,
+    events: &mut Vec<Event<'a>>,
+) {
+    // Single linear left-to-right pass: substituted HTML is never re-scanned.
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find(sentinel) {
+        let start = pos + rel;
+        if start > pos {
+            events.push(Event::Text(CowStr::Boxed(
+                text[pos..start].to_string().into_boxed_str(),
+            )));
+        }
+        let after_prefix = start + sentinel.len();
+        if let Some((kind, idx, end)) = parse_slot_marker(text, after_prefix) {
+            let slot = match kind {
+                b'M' => math_slots.get(idx).map(|s| (s, in_image)),
+                b'W' => wiki_slots.get(idx).map(|s| (s, in_link || in_image)),
+                _ => None,
+            };
+            if let Some(((raw_src, snippet), emit_raw)) = slot {
+                let ev = if emit_raw {
+                    Event::Text(CowStr::Boxed(raw_src.clone().into_boxed_str()))
+                } else {
+                    Event::Html(CowStr::Boxed(snippet.clone().into_boxed_str()))
+                };
+                events.push(ev);
+                pos = end;
+                continue;
+            }
+        }
+        events.push(Event::Text(CowStr::Boxed(
+            sentinel.to_string().into_boxed_str(),
+        )));
+        pos = after_prefix;
+    }
+    if pos < text.len() {
+        events.push(Event::Text(CowStr::Boxed(
+            text[pos..].to_string().into_boxed_str(),
+        )));
+    }
+}
+
 fn finalize_markdown_events<'a>(
     events: Vec<Event<'a>>,
-    ctx: Option<(&Workspace, &str, &[String])>,
-    allow_note_figures: bool,
+    ctx: Option<WikiCtx<'_>>,
+    note_opts: Option<NoteRenderOpts<'_>>,
+    heading_spans: &[HeadingSpan],
 ) -> Vec<Event<'a>> {
-    let Some((ws, active_thread, _)) = ctx else {
+    let Some(c) = ctx else {
         return events;
     };
-    if allow_note_figures {
-        rewrite_note_figure_events(events, ws, active_thread)
+    if let Some(nopts) = note_opts {
+        let rewritten = rewrite_note_figure_events(events, c.ws, c.active_thread, nopts);
+        stamp_note_heading_spans(rewritten, heading_spans)
     } else {
-        rewrite_promoted_note_backlinks(events, ws, active_thread)
+        rewrite_promoted_note_backlinks(events, c.ws, c.active_thread)
     }
+}
+
+fn protected_offset_to_orig_line(
+    protected: &str,
+    byte_off: usize,
+    line_offset: usize,
+    nl_deltas: &[(usize, usize)],
+) -> usize {
+    let clamped = byte_off.min(protected.len());
+    let prot_nls = protected.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    let collapsed: usize = nl_deltas
+        .iter()
+        .take_while(|&&(pos, _)| pos < clamped)
+        .map(|&(_, n)| n)
+        .sum();
+    line_offset + 1 + prot_nls + collapsed
+}
+
+fn collect_top_level_heading_spans(
+    protected: &str,
+    opts: Options,
+    line_offset: usize,
+    total_lines: usize,
+    nl_deltas: &[(usize, usize)],
+) -> Vec<HeadingSpan> {
+    let mut spans: Vec<HeadingSpan> = Vec::new();
+    let mut used_ids: BTreeSet<String> = BTreeSet::new();
+    let mut bq_depth = 0usize;
+    let mut list_depth = 0usize;
+    let mut cur_start: Option<usize> = None;
+    let mut cur_text = String::new();
+
+    for (ev, range) in Parser::new_ext(protected, opts).into_offset_iter() {
+        match ev {
+            Event::Start(Tag::BlockQuote(_)) => bq_depth += 1,
+            Event::End(TagEnd::BlockQuote(_)) => bq_depth = bq_depth.saturating_sub(1),
+            Event::Start(Tag::List(_)) => list_depth += 1,
+            Event::End(TagEnd::List(_)) => list_depth = list_depth.saturating_sub(1),
+            Event::Start(Tag::Heading {
+                level: HeadingLevel::H2 | HeadingLevel::H3,
+                ..
+            }) if bq_depth == 0 && list_depth == 0 => {
+                cur_start = Some(protected_offset_to_orig_line(
+                    protected,
+                    range.start,
+                    line_offset,
+                    nl_deltas,
+                ));
+                cur_text.clear();
+            }
+            Event::Text(t) | Event::Code(t) if cur_start.is_some() => cur_text.push_str(&t),
+            Event::End(TagEnd::Heading(HeadingLevel::H2 | HeadingLevel::H3))
+                if cur_start.is_some() =>
+            {
+                if let Some(ls) = cur_start.take() {
+                    let base = crate::workspace::slugify(&cur_text);
+                    let base = if base.is_empty() {
+                        format!("section-{}", spans.len() + 1)
+                    } else {
+                        format!("sec-{base}")
+                    };
+                    let mut id = base.clone();
+                    let mut suffix = 2usize;
+                    while !used_ids.insert(id.clone()) {
+                        id = format!("{base}-{suffix}");
+                        suffix += 1;
+                    }
+                    spans.push(HeadingSpan {
+                        id,
+                        line_start: ls,
+                        line_end: total_lines.max(ls),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for idx in 0..spans.len() {
+        if let Some(next) = spans.get(idx + 1) {
+            spans[idx].line_end = next.line_start.saturating_sub(1).max(spans[idx].line_start);
+        }
+    }
+    spans
+}
+
+fn stamp_note_heading_spans<'a>(events: Vec<Event<'a>>, spans: &[HeadingSpan]) -> Vec<Event<'a>> {
+    if spans.is_empty() {
+        return events;
+    }
+    let mut out = Vec::with_capacity(events.len());
+    let mut bq_depth = 0usize;
+    let mut list_depth = 0usize;
+    let mut span_idx = 0usize;
+    let mut open_tag: Option<&'static str> = None;
+
+    for ev in events {
+        match ev {
+            Event::Start(Tag::BlockQuote(_)) => {
+                bq_depth += 1;
+                out.push(ev);
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                bq_depth = bq_depth.saturating_sub(1);
+                out.push(ev);
+            }
+            Event::Start(Tag::List(_)) => {
+                list_depth += 1;
+                out.push(ev);
+            }
+            Event::End(TagEnd::List(_)) => {
+                list_depth = list_depth.saturating_sub(1);
+                out.push(ev);
+            }
+            Event::Start(Tag::Heading {
+                level: level @ (HeadingLevel::H2 | HeadingLevel::H3),
+                ..
+            }) if bq_depth == 0 && list_depth == 0 && span_idx < spans.len() => {
+                let sp = &spans[span_idx];
+                span_idx += 1;
+                let tag = if level == HeadingLevel::H2 {
+                    "h2"
+                } else {
+                    "h3"
+                };
+                open_tag = Some(tag);
+                let html = format!(
+                    r#"<{tag} id="{}" data-sec-line-start="{}" data-sec-line-end="{}">"#,
+                    escape_html(&sp.id),
+                    sp.line_start,
+                    sp.line_end,
+                );
+                out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
+            }
+            Event::End(TagEnd::Heading(HeadingLevel::H2 | HeadingLevel::H3))
+                if open_tag.is_some() =>
+            {
+                if let Some(tag) = open_tag.take() {
+                    out.push(Event::Html(CowStr::Boxed(
+                        format!("</{tag}>").into_boxed_str(),
+                    )));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn rewrite_promoted_note_backlinks<'a>(
@@ -432,11 +672,76 @@ fn validate_note_figure_rel(dest: &str) -> Option<&str> {
     Some(rel)
 }
 
+fn validate_note_script_rel(dest: &str) -> Option<&str> {
+    let rel = dest
+        .trim()
+        .strip_prefix("./")
+        .unwrap_or(dest.trim())
+        .strip_prefix("scripts/")?;
+    if rel.is_empty()
+        || rel.contains('/')
+        || rel.contains("..")
+        || rel.contains('%')
+        || rel.contains('\\')
+        || rel.contains('?')
+        || rel.contains('#')
+        || rel.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    Some(rel)
+}
+
+fn render_note_script_bar_html(
+    ws: &Workspace,
+    active_thread: &str,
+    rel: &str,
+    label: &str,
+    opts: NoteRenderOpts<'_>,
+) -> String {
+    let exists = ws
+        .threads
+        .get(active_thread)
+        .and_then(|td| crate::workspace::safe_join(&td.dir.join("notes/scripts"), rel).ok())
+        .is_some_and(|p| p.is_file());
+    let rel_esc = escape_html(rel);
+    if !exists {
+        return format!(
+            r#"<div class="lab-fig-missing">Script not found: <code>notes/scripts/{rel_esc}</code></div>"#
+        );
+    }
+    let name_esc = escape_html(if label.trim().is_empty() {
+        rel
+    } else {
+        label.trim()
+    });
+    let can_run = opts.mode == NoteRenderMode::LocalEdit
+        && opts.runnable_scripts.is_some_and(|set| set.contains(rel));
+    let run_btn = if can_run {
+        format!(
+            r#"<button type="button" class="ctrl-sm lab-script-bar-run" data-lab-run-script="{rel_esc}">&#9654; Run</button>"#
+        )
+    } else {
+        String::new()
+    };
+    let inspect_btn = if opts.mode != NoteRenderMode::StaticExport {
+        format!(
+            r#"<button type="button" class="ctrl-sm lab-script-bar-btn" data-lab-select-script="{rel_esc}">Output &amp; code</button>"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<div class="lab-script-bar" data-script-rel="{rel_esc}"><div class="lab-script-bar-top"><span class="lab-script-bar-name">{name_esc}</span><span class="lab-script-bar-meta">Sandboxed script</span><span class="lab-script-bar-st"></span><div class="lab-script-bar-acts">{run_btn}{inspect_btn}</div></div><pre class="lab-script-bar-tray" hidden></pre></div>"#
+    )
+}
+
 fn render_note_figure_html(
     ws: &Workspace,
     active_thread: &str,
     rel: &str,
     caption: &str,
+    opts: NoteRenderOpts<'_>,
 ) -> String {
     let ext = std::path::Path::new(rel)
         .extension()
@@ -471,81 +776,166 @@ fn render_note_figure_html(
             .join("/")
     );
     let url_esc = escape_html(&url);
-    if ext == "html" {
+    let manage_btn = if opts.mode != NoteRenderMode::StaticExport {
         format!(
-            r#"<figure class="lab-inline-fig" data-fig-rel="{rel_esc}" data-fig-kind="html"><div class="lab-inline-fig-bar"><span class="lab-inline-fig-cap">{cap_esc}</span><code>notes/figures/{rel_esc}</code><button type="button" class="ctrl-sm lab-pop-fig-btn" data-pop-fig="{rel_esc}">Side Bench</button></div><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" class="lab-fig-frame" src="{url_esc}" title="{cap_esc}"></iframe></figure>"#
+            r#"<button type="button" class="ctrl-sm lab-pop-fig-btn" data-pop-fig="{rel_esc}">Manage</button>"#
         )
     } else {
+        String::new()
+    };
+    if ext == "html" {
         format!(
-            r#"<figure class="lab-inline-fig" data-fig-rel="{rel_esc}" data-fig-kind="static"><div class="lab-inline-fig-bar"><span class="lab-inline-fig-cap">{cap_esc}</span><code>notes/figures/{rel_esc}</code><button type="button" class="ctrl-sm lab-pop-fig-btn" data-pop-fig="{rel_esc}">Inspect</button></div><img class="lab-inline-img" src="{url_esc}" alt="{cap_esc}" /></figure>"#
+            r#"<figure class="lab-inline-fig" data-fig-rel="{rel_esc}" data-fig-kind="html" data-fig-ext="html"><div class="lab-inline-fig-bar"><span class="lab-inline-fig-cap">{cap_esc}</span>{manage_btn}</div><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" class="lab-fig-frame" src="{url_esc}" title="{cap_esc}"></iframe></figure>"#
+        )
+    } else {
+        let svg_toggle = if ext == "svg" {
+            format!(
+                r#"<div class="lab-svg-mode-seg" data-svg-mode-for="{rel_esc}" role="group" aria-label="SVG display mode"><button type="button" class="lab-svg-mode-btn is-active" data-svg-mode="auto">Auto</button><button type="button" class="lab-svg-mode-btn" data-svg-mode="invert">Invert</button><button type="button" class="lab-svg-mode-btn" data-svg-mode="paper">Paper</button></div>"#
+            )
+        } else {
+            String::new()
+        };
+        let ext_esc = escape_html(&ext);
+        format!(
+            r#"<figure class="lab-inline-fig" data-fig-rel="{rel_esc}" data-fig-kind="static" data-fig-ext="{ext_esc}"><div class="lab-inline-fig-bar"><span class="lab-inline-fig-cap">{cap_esc}</span>{svg_toggle}{manage_btn}</div><div class="lab-inline-img-wrap"><img class="lab-inline-img" src="{url_esc}" alt="{cap_esc}" /></div></figure>"#
         )
     }
+}
+
+fn try_extract_standalone_script_para<'a>(
+    events: &[Event<'a>],
+    start_idx: usize,
+) -> Option<(String, String, usize)> {
+    if !matches!(events.get(start_idx), Some(Event::Start(Tag::Paragraph))) {
+        return None;
+    }
+    let Event::Start(Tag::Link { dest_url, .. }) = events.get(start_idx + 1)? else {
+        return None;
+    };
+    let rel = validate_note_script_rel(dest_url)?.to_string();
+    let mut label = String::new();
+    let mut j = start_idx + 2;
+    while j < events.len() {
+        match &events[j] {
+            Event::Text(t) | Event::Code(t) => label.push_str(t),
+            Event::End(TagEnd::Link) => {
+                if matches!(events.get(j + 1), Some(Event::End(TagEnd::Paragraph))) {
+                    return Some((rel, label, j + 2));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+        j += 1;
+    }
+    None
 }
 
 fn rewrite_note_figure_events<'a>(
     events: Vec<Event<'a>>,
     ws: &Workspace,
     active_thread: &str,
+    opts: NoteRenderOpts<'_>,
 ) -> Vec<Event<'a>> {
     let td_opt = ws.threads.get(active_thread);
     let mut out = Vec::with_capacity(events.len());
-    let mut iter = events.into_iter();
-    while let Some(ev) = iter.next() {
-        if let Event::Start(Tag::Link {
-            link_type,
-            dest_url,
-            title,
-            id,
-        }) = ev
-        {
-            let clean = dest_url
-                .trim()
-                .strip_prefix("./")
-                .unwrap_or(dest_url.trim());
-            let mapped = if let Some(td) = td_opt
-                && !clean.contains('/')
-                && td.notes.iter().any(|n| n.slug == clean)
-            {
-                format!(
-                    "/t/{}/notes?file={}",
-                    escape_html(active_thread),
-                    percent_encode_asset_segment(clean)
-                )
-            } else {
-                dest_url.to_string()
-            };
-            out.push(Event::Start(Tag::Link {
+    let mut idx = 0usize;
+    while idx < events.len() {
+        if let Some((rel, label, next_idx)) = try_extract_standalone_script_para(&events, idx) {
+            let html = render_note_script_bar_html(ws, active_thread, &rel, &label, opts);
+            out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
+            idx = next_idx;
+            continue;
+        }
+        match &events[idx] {
+            Event::Start(Tag::Link {
                 link_type,
-                dest_url: CowStr::Boxed(mapped.into_boxed_str()),
+                dest_url,
                 title,
                 id,
-            }));
-            continue;
-        }
-        if let Event::Start(Tag::Image { ref dest_url, .. }) = ev
-            && let Some(rel) = validate_note_figure_rel(dest_url)
-        {
-            let rel_owned = rel.to_string();
-            let mut caption = String::new();
-            let mut depth = 1usize;
-            for inner in iter.by_ref() {
-                match inner {
-                    Event::Start(Tag::Image { .. }) => depth += 1,
-                    Event::End(TagEnd::Image) => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
+            }) => {
+                if let Some(rel) = validate_note_script_rel(dest_url) {
+                    let rel_owned = rel.to_string();
+                    let mut label = String::new();
+                    idx += 1;
+                    while idx < events.len() {
+                        match &events[idx] {
+                            Event::End(TagEnd::Link) => {
+                                idx += 1;
+                                break;
+                            }
+                            Event::Text(t) | Event::Code(t) => {
+                                label.push_str(t);
+                                idx += 1;
+                            }
+                            _ => idx += 1,
                         }
                     }
-                    Event::Text(t) | Event::Code(t) => caption.push_str(&t),
-                    _ => {}
+                    let shown = if label.trim().is_empty() {
+                        rel_owned.as_str()
+                    } else {
+                        label.trim()
+                    };
+                    let html = if opts.mode == NoteRenderMode::StaticExport {
+                        format!("<code>{}</code>", escape_html(shown))
+                    } else {
+                        format!(
+                            r#"<button type="button" class="lab-script-inline" data-lab-select-script="{rel}">{lbl}</button>"#,
+                            rel = escape_html(&rel_owned),
+                            lbl = escape_html(shown),
+                        )
+                    };
+                    out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
+                    continue;
                 }
+                let clean = dest_url
+                    .trim()
+                    .strip_prefix("./")
+                    .unwrap_or(dest_url.trim());
+                let mapped = if let Some(td) = td_opt
+                    && !clean.contains('/')
+                    && td.notes.iter().any(|n| n.slug == clean)
+                {
+                    format!(
+                        "/t/{}/notes?file={}",
+                        escape_html(active_thread),
+                        percent_encode_asset_segment(clean)
+                    )
+                } else {
+                    dest_url.to_string()
+                };
+                out.push(Event::Start(Tag::Link {
+                    link_type: *link_type,
+                    dest_url: CowStr::Boxed(mapped.into_boxed_str()),
+                    title: title.clone(),
+                    id: id.clone(),
+                }));
+                idx += 1;
             }
-            let html = render_note_figure_html(ws, active_thread, &rel_owned, &caption);
-            out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
-            continue;
+            Event::Start(Tag::Image { dest_url, .. })
+                if validate_note_figure_rel(dest_url).is_some() =>
+            {
+                let rel_owned = validate_note_figure_rel(dest_url).unwrap_or("").to_string();
+                let mut caption = String::new();
+                let mut depth = 1usize;
+                idx += 1;
+                while idx < events.len() && depth > 0 {
+                    match &events[idx] {
+                        Event::Start(Tag::Image { .. }) => depth += 1,
+                        Event::End(TagEnd::Image) => depth -= 1,
+                        Event::Text(t) | Event::Code(t) => caption.push_str(t),
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                let html = render_note_figure_html(ws, active_thread, &rel_owned, &caption, opts);
+                out.push(Event::Html(CowStr::Boxed(html.into_boxed_str())));
+            }
+            _ => {
+                out.push(events[idx].clone());
+                idx += 1;
+            }
         }
-        out.push(ev);
     }
     out
 }
@@ -557,12 +947,62 @@ fn is_valid_wikilink_target(target: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'#'))
 }
 
-fn resolve_wikilink_html(
-    raw_inner: &str,
-    ws: &Workspace,
-    active_thread: &str,
-    active_deps: &[String],
-) -> Option<String> {
+fn card_wikilink_status(
+    ctx: WikiCtx<'_>,
+    thread: &str,
+    card: &str,
+    doc: &crate::model::ClaimDoc,
+) -> (&'static str, &'static str) {
+    if doc.frontmatter.kind == CardKind::DeadEnd {
+        return (
+            " wikilink-dead",
+            r#"<span class="wlink-suf">(dead end)</span>"#,
+        );
+    }
+    let suspect = ctx
+        .eval
+        .and_then(|ev| ev.threads.get(thread))
+        .and_then(|ts| ts.states.get(card))
+        .is_some_and(|st| {
+            st.taint_entries
+                .iter()
+                .any(|te| te.category == TaintCategory::SuspectSource)
+        });
+    if suspect {
+        (
+            " wikilink-suspect",
+            r#"<span class="wlink-suf susp">&middot; suspect</span>"#,
+        )
+    } else {
+        ("", "")
+    }
+}
+
+fn format_card_wikilink(
+    ctx: WikiCtx<'_>,
+    t_slug: &str,
+    c_slug: &str,
+    doc: &crate::model::ClaimDoc,
+    custom_label: Option<&str>,
+) -> String {
+    let href = format!("/t/{}/c/{}", escape_html(t_slug), escape_html(c_slug));
+    let text = custom_label.unwrap_or(doc.frontmatter.title.as_str());
+    let tip = format!("{t_slug}/{c_slug} — {}", doc.frontmatter.title);
+    let cross_attr = if t_slug != ctx.active_thread {
+        r#" data-cross-thread="1""#
+    } else {
+        ""
+    };
+    let modal_ref = format!("{}/{}", escape_html(t_slug), escape_html(c_slug));
+    let (extra_cls, suffix) = card_wikilink_status(ctx, t_slug, c_slug, doc);
+    format!(
+        r#"<a class="wikilink wikilink-card{extra_cls}" href="{href}" data-card-modal="{modal_ref}"{cross_attr} title="{tip}">{label}{suffix}</a>"#,
+        tip = escape_html(&tip),
+        label = escape_html(text),
+    )
+}
+
+fn resolve_wikilink_html(raw_inner: &str, ctx: WikiCtx<'_>) -> Option<String> {
     let (raw_target, raw_label) = match raw_inner.split_once('|') {
         Some((t, l)) => (t.trim(), Some(l.trim())),
         None => (raw_inner.trim(), None),
@@ -571,6 +1011,8 @@ fn resolve_wikilink_html(
         return None;
     }
     let custom_label = raw_label.filter(|l| !l.is_empty());
+    let ws = ctx.ws;
+    let active_thread = ctx.active_thread;
 
     // 1. Library source#excerpt link
     if let Some((sid, ex_slug)) = raw_target.split_once('#') {
@@ -587,8 +1029,26 @@ fn resolve_wikilink_html(
                     .short_label(),
                 ex_doc.frontmatter.title
             );
+            let (extra_cls, suffix) = if ex_doc.frontmatter.suspect {
+                (
+                    " wikilink-suspect",
+                    r#"<span class="wlink-suf susp">&middot; suspect</span>"#,
+                )
+            } else {
+                ("", "")
+            };
+            let modal_attrs = if ctx.interactive_peeks {
+                let s_esc = escape_html(sid);
+                let e_esc = escape_html(ex_slug);
+                let t_esc = escape_html(active_thread);
+                format!(
+                    r#" data-excerpt-modal="{s_esc}#{e_esc}" data-peek-url="/library/{s_esc}/e/{e_esc}/preview-drawer?t={t_esc}""#
+                )
+            } else {
+                String::new()
+            };
             return Some(format!(
-                r#"<a class="wikilink wikilink-src" href="{href}" title="{tip}">{label}</a>"#,
+                r#"<a class="wikilink wikilink-src{extra_cls}" href="{href}"{modal_attrs} title="{tip}">{label}{suffix}</a>"#,
                 tip = escape_html(&tip),
                 label = escape_html(text),
             ));
@@ -607,20 +1067,7 @@ fn resolve_wikilink_html(
             && !c_slug.is_empty()
             && let Some(doc) = ws.card(t_slug, c_slug)
         {
-            let href = format!("/t/{}/c/{}", escape_html(t_slug), escape_html(c_slug));
-            let text = custom_label.unwrap_or(doc.frontmatter.title.as_str());
-            let tip = format!("{t_slug}/{c_slug} — {}", doc.frontmatter.title);
-            let cross_attr = if t_slug != active_thread {
-                r#" data-cross-thread="1""#
-            } else {
-                ""
-            };
-            let modal_ref = format!("{}/{}", escape_html(t_slug), escape_html(c_slug));
-            return Some(format!(
-                r#"<a class="wikilink wikilink-card" href="{href}" data-card-modal="{modal_ref}"{cross_attr} title="{tip}">{label}</a>"#,
-                tip = escape_html(&tip),
-                label = escape_html(text),
-            ));
+            return Some(format_card_wikilink(ctx, t_slug, c_slug, doc, custom_label));
         }
         let shown = custom_label.unwrap_or(raw_target);
         return Some(format!(
@@ -632,25 +1079,19 @@ fn resolve_wikilink_html(
 
     // 3. Local card in active thread (`card-slug`)
     if let Some(doc) = ws.card(active_thread, raw_target) {
-        let href = format!(
-            "/t/{}/c/{}",
-            escape_html(active_thread),
-            escape_html(raw_target)
-        );
-        let text = custom_label.unwrap_or(doc.frontmatter.title.as_str());
-        let tip = format!("{active_thread}/{raw_target} — {}", doc.frontmatter.title);
-        let modal_ref = format!("{}/{}", escape_html(active_thread), escape_html(raw_target));
-        return Some(format!(
-            r#"<a class="wikilink wikilink-card" href="{href}" data-card-modal="{modal_ref}" title="{tip}">{label}</a>"#,
-            tip = escape_html(&tip),
-            label = escape_html(text),
+        return Some(format_card_wikilink(
+            ctx,
+            active_thread,
+            raw_target,
+            doc,
+            custom_label,
         ));
     }
 
     // 3b. Unique cross-thread dependency match on the active card (`[[slug]]` preserved after relocation)
-    if !active_deps.is_empty() {
+    if !ctx.active_deps.is_empty() {
         let mut dep_matches: Vec<(&str, &str)> = Vec::new();
-        for raw_dep in active_deps {
+        for raw_dep in ctx.active_deps {
             let (dt, dc) = crate::merkle::parse_card_ref(active_thread, raw_dep);
             if dc == raw_target && ws.card(dt, dc).is_some() && !dep_matches.contains(&(dt, dc)) {
                 dep_matches.push((dt, dc));
@@ -659,20 +1100,7 @@ fn resolve_wikilink_html(
         if dep_matches.len() == 1 {
             let (dt, dc) = dep_matches[0];
             if let Some(doc) = ws.card(dt, dc) {
-                let href = format!("/t/{}/c/{}", escape_html(dt), escape_html(dc));
-                let text = custom_label.unwrap_or(doc.frontmatter.title.as_str());
-                let tip = format!("{dt}/{dc} — {}", doc.frontmatter.title);
-                let cross_attr = if dt != active_thread {
-                    r#" data-cross-thread="1""#
-                } else {
-                    ""
-                };
-                let modal_ref = format!("{}/{}", escape_html(dt), escape_html(dc));
-                return Some(format!(
-                    r#"<a class="wikilink wikilink-card" href="{href}" data-card-modal="{modal_ref}"{cross_attr} title="{tip}">{label}</a>"#,
-                    tip = escape_html(&tip),
-                    label = escape_html(text),
-                ));
+                return Some(format_card_wikilink(ctx, dt, dc, doc, custom_label));
             }
         }
     }
@@ -737,9 +1165,10 @@ fn match_top_level_math_env(src: &str, start: usize) -> Option<usize> {
 fn protect_math_and_wikilinks(
     src: &str,
     sentinel: &str,
-    ctx: Option<(&Workspace, &str, &[String])>,
+    ctx: Option<WikiCtx<'_>>,
     math_slots: &mut Vec<(String, String)>,
     wiki_slots: &mut Vec<(String, String)>,
+    nl_deltas: &mut Vec<(usize, usize)>,
 ) -> String {
     let spans = scan_markdown_math_spans(src, None);
     let bytes = src.as_bytes();
@@ -754,6 +1183,10 @@ fn protect_math_and_wikilinks(
             let sp = &spans[span_idx];
             let idx = math_slots.len();
             let raw = &src[sp.start..sp.end];
+            let collapsed_nls = raw.bytes().filter(|&b| b == b'\n').count();
+            if collapsed_nls > 0 {
+                nl_deltas.push((out.len(), collapsed_nls));
+            }
             math_slots.push((raw.to_string(), escape_html(raw)));
             out.push_str(&format!("{sentinel}M{idx}E"));
             i = sp.end;
@@ -775,6 +1208,10 @@ fn protect_math_and_wikilinks(
         {
             let idx = math_slots.len();
             let raw = &src[i..env_end];
+            let collapsed_nls = raw.bytes().filter(|&b| b == b'\n').count();
+            if collapsed_nls > 0 {
+                nl_deltas.push((out.len(), collapsed_nls));
+            }
             math_slots.push((raw.to_string(), escape_html(raw)));
             out.push_str(&format!("{sentinel}M{idx}E"));
             i = env_end;
@@ -782,7 +1219,7 @@ fn protect_math_and_wikilinks(
         }
 
         // nLab-style wiki-links [[target]] / [[target|label]] (skip when backslash-escaped)
-        if let Some((ws, active_thread, active_deps)) = ctx
+        if let Some(wctx) = ctx
             && src[i..].starts_with("[[")
             && !is_escaped_backslash_parity(bytes, i)
             && let Some(rel_end) = src[i + 2..].find("]]")
@@ -791,8 +1228,7 @@ fn protect_math_and_wikilinks(
             if !inner.contains('\n')
                 && !inner.contains('[')
                 && !inner.contains(']')
-                && let Some(html_link) =
-                    resolve_wikilink_html(inner, ws, active_thread, active_deps)
+                && let Some(html_link) = resolve_wikilink_html(inner, wctx)
             {
                 let idx = wiki_slots.len();
                 let raw_wiki = &src[i..i + 2 + rel_end + 2];
@@ -810,6 +1246,89 @@ fn protect_math_and_wikilinks(
         i += ch.len_utf8();
     }
     out
+}
+
+/// Extract canonical `[[target]]` (with optional `|label`) and legacy `DEF:`/`CLAIM:`/`DEAD:`/`SRC:`
+/// references from a Research Lab note while skipping math spans (`$...$`, `$$...$$`, `\begin{...}`)
+/// and code blocks/spans so `$\mathbb{Z}_p[[T]]$` and `$A = [[1, 2], [0, 1]]$` are never extracted.
+pub fn extract_trail_refs(raw: &str) -> Vec<String> {
+    let norm = raw
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw)
+        .replace("\r\n", "\n");
+    let body = match crate::model::strip_frontmatter_block(&norm) {
+        Ok(Some((_, b, _))) => b,
+        _ => norm.as_str(),
+    };
+    let spans = scan_markdown_math_spans(body, None);
+    let bytes = body.as_bytes();
+    let n = bytes.len();
+    let mut prose = String::with_capacity(n);
+    let mut seen = BTreeSet::new();
+    let mut i = 0usize;
+    let mut span_idx = 0usize;
+    let mut fence: Option<(u8, usize)> = None;
+
+    while i < n {
+        if span_idx < spans.len() && i == spans[span_idx].start {
+            prose.push(' ');
+            i = spans[span_idx].end;
+            span_idx += 1;
+            continue;
+        }
+        while span_idx < spans.len() && spans[span_idx].start < i {
+            span_idx += 1;
+        }
+        if let Some(next_i) = advance_code_or_fence(body, i, &mut fence) {
+            prose.push(' ');
+            i = next_i;
+            continue;
+        }
+        if !is_escaped_backslash_parity(bytes, i)
+            && let Some(env_end) = match_top_level_math_env(body, i)
+        {
+            prose.push(' ');
+            i = env_end;
+            continue;
+        }
+        if body[i..].starts_with("[[")
+            && !is_escaped_backslash_parity(bytes, i)
+            && let Some(rel_end) = body[i + 2..].find("]]")
+        {
+            let inner = &body[i + 2..i + 2 + rel_end];
+            if !inner.contains('\n') && !inner.contains('[') && !inner.contains(']') {
+                let target = inner.split('|').next().unwrap_or("").trim();
+                if is_valid_wikilink_target(target) && target.len() <= 120 {
+                    seen.insert(target.to_string());
+                }
+                i = i + 2 + rel_end + 2;
+                continue;
+            }
+        }
+        let Some(ch) = body[i..].chars().next() else {
+            break;
+        };
+        prose.push(ch);
+        i += ch.len_utf8();
+    }
+
+    for tok in prose.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | ',' | ';' | '.' | '`' | '"' | '\''
+            )
+        });
+        for prefix in ["DEF:", "CLAIM:", "DEAD:", "SRC:"] {
+            if let Some(rest) = clean.strip_prefix(prefix)
+                && is_valid_wikilink_target(rest)
+                && rest.len() <= 120
+            {
+                seen.insert(rest.to_string());
+            }
+        }
+    }
+    seen.into_iter().collect()
 }
 
 pub(crate) fn note_file_slug(note_slug: &str) -> String {
@@ -1113,5 +1632,153 @@ mod tests {
         assert!(html.contains(">Card One</a>"));
         assert!(html.contains("[[bad target!!]]"));
         assert!(html.contains("<code>[[c1]]\n</code>"));
+    }
+
+    #[test]
+    fn note_heading_line_spans_exact_across_multiline_math_fences_and_unicode() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "spans", "t1", VerificationMode::Informal).unwrap();
+        let ws = Workspace::load(root).unwrap();
+        // Line numbers (1-based):
+        // 1: +++
+        // 2: title = "Test"
+        // 3: +++
+        // 4:
+        // 5: Intro with λ₁ and 𝔽_p.
+        // 6:
+        // 7: $$
+        // 8: g(G_p) \ge
+        // 9: \lfloor \log_3 p \rfloor + 1
+        // 10: $$
+        // 11:
+        // 12: ## First Section
+        // 13:
+        // 14: \begin{align}
+        // 15: a &= b \\
+        // 16: c &= d
+        // 17: \end{align}
+        // 18:
+        // 19: > ## Quoted Heading Ignored
+        // 20:
+        // 21: ```python
+        // 22: ## Not a heading
+        // 23: ```
+        // 24:
+        // 25: ## Second Section
+        // 26: Final line.
+        let md = concat!(
+            "\u{feff}+++\n",
+            "title = \"Test\"\n",
+            "+++\n",
+            "\n",
+            "Intro with λ₁ and 𝔽_p.\n",
+            "\n",
+            "$$\n",
+            "g(G_p) \\ge\n",
+            "\\lfloor \\log_3 p \\rfloor + 1\n",
+            "$$\n",
+            "\n",
+            "## First Section\n",
+            "\n",
+            "\\begin{align}\n",
+            "a &= b \\\\\n",
+            "c &= d\n",
+            "\\end{align}\n",
+            "\n",
+            "> ## Quoted Heading Ignored\n",
+            "\n",
+            "```python\n",
+            "## Not a heading\n",
+            "```\n",
+            "\n",
+            "## Second Section\n",
+            "Final line.\n",
+        );
+        let html = render_note_markdown_with_opts(
+            md,
+            &ws,
+            "t1",
+            NoteRenderOpts {
+                eval: None,
+                mode: NoteRenderMode::LocalEdit,
+                runnable_scripts: None,
+            },
+        );
+        assert!(
+            html.contains(r#"<h2 id="sec-first-section" data-sec-line-start="12" data-sec-line-end="24">First Section</h2>"#),
+            "expected exact First Section span 12..=24, got:\n{html}"
+        );
+        assert!(
+            html.contains(r#"<h2 id="sec-second-section" data-sec-line-start="25" data-sec-line-end="26">Second Section</h2>"#),
+            "expected exact Second Section span 25..=26, got:\n{html}"
+        );
+        assert!(
+            !html.contains(r#"data-sec-line-start="19""#),
+            "blockquoted heading must not get section edit attributes: {html}"
+        );
+    }
+
+    #[test]
+    fn note_script_chips_svg_toggle_and_math_safe_trail_refs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "chips", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "dead-one", "Dead Idea", CardKind::DeadEnd).unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/notes/scripts")).unwrap();
+        std::fs::write(
+            root.join("threads/t1/notes/scripts/probe.py"),
+            "print('ok')\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/notes/figures")).unwrap();
+        std::fs::write(
+            root.join("threads/t1/notes/figures/sketch.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let mut runnable = BTreeSet::new();
+        runnable.insert("probe.py".to_string());
+        let md = concat!(
+            "See [[dead-one]] and $A = [[1, 2], [0, 1]]$ and $\\mathbb{Z}_p[[T]]$.\n\n",
+            "[probe.py](scripts/probe.py)\n\n",
+            "Inline ref to [probe.py](scripts/probe.py) mid-sentence.\n\n",
+            "![Sketch](figures/sketch.svg)\n",
+        );
+        let html = render_note_markdown_with_opts(
+            md,
+            &ws,
+            "t1",
+            NoteRenderOpts {
+                eval: None,
+                mode: NoteRenderMode::LocalEdit,
+                runnable_scripts: Some(&runnable),
+            },
+        );
+        assert!(html.contains("wikilink-dead"));
+        assert!(html.contains("(dead end)"));
+        assert!(html.contains(r#"<div class="lab-script-bar" data-script-rel="probe.py">"#));
+        assert!(!html.contains(r#"<p><div class="lab-script-bar""#));
+        assert!(html.contains(r#"data-lab-run-script="probe.py""#));
+        assert!(html.contains(r#"class="lab-script-inline""#));
+        assert!(html.contains(r#"data-svg-mode-for="sketch.svg""#));
+
+        // ReadOnly suppresses Run button.
+        let ro_html = render_note_markdown_with_opts(
+            md,
+            &ws,
+            "t1",
+            NoteRenderOpts {
+                eval: None,
+                mode: NoteRenderMode::ReadOnly,
+                runnable_scripts: Some(&runnable),
+            },
+        );
+        assert!(!ro_html.contains("data-lab-run-script"));
+
+        // Math-safe ref extraction skips math matrices and power series.
+        let refs = extract_trail_refs(md);
+        assert_eq!(refs, vec!["dead-one".to_string()]);
     }
 }

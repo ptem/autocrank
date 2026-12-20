@@ -1,8 +1,9 @@
 use crate::crystallize::{
     CrystallizeDraft, CrystallizeOpts, CrystallizePlan, CrystallizeRow, SpawnTrailArgs,
-    TrailStatus, apply_plan, dismiss_staged_plan, load_staged_plan, preview_plan,
-    revert_figure_to_revision, route_snippet_for_single_card, set_trail_status_in_raw,
+    TrailMetaPatch, TrailStatus, apply_plan, dismiss_staged_plan, load_staged_plan,
+    parse_trail_meta, preview_plan, revert_figure_to_revision, route_snippet_for_single_card,
     snapshot_figure_revision, spawn_trail_from_note, stage_plan_from_draft,
+    update_trail_meta_in_raw,
 };
 use crate::manuscript::{VerifyManuscriptOptions, verify_manuscript_with_options};
 use crate::markdown::escape_html;
@@ -60,7 +61,10 @@ pub async fn notes_handler(
     } else {
         q.job.as_deref()
     };
-    let chrome = state.page_chrome().await;
+    let chrome = state
+        .page_chrome()
+        .await
+        .with_thread_board_attention(&td.slug, &ws_eval);
     let selected = q.file.as_deref().or(q.trail.as_deref()).or(q.f.as_deref());
     let html = views::render_notes_workbench(views::NotesViewReq {
         ws,
@@ -421,7 +425,7 @@ pub async fn verify_manuscript_handler(
 
 // ---------- Research Lab figure assets, status polling, Copy brief & Crystallize ----------
 
-const MAX_FIGURE_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) const MAX_FIGURE_BYTES: u64 = 5 * 1024 * 1024;
 const HTML_FIGURE_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 const SVG_FIGURE_CSP: &str =
     "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
@@ -857,96 +861,6 @@ fn collect_figure_mtimes_rec(base: &Path, dir: &Path, out: &mut Vec<serde_json::
     }
 }
 
-#[derive(Deserialize, Default)]
-pub struct NoteBriefQuery {
-    file: Option<String>,
-    q: Option<String>,
-    fig: Option<String>,
-    script: Option<String>,
-}
-
-/// Emit a compact, file-anchored plain-text brief for pasting into Claude Code / Codex /
-/// Antigravity (reusing the `data-copy-prompt-url` pattern from Library and Workbench).
-pub async fn note_brief_handler(
-    State(state): State<Arc<AppState>>,
-    AxPath(thread): AxPath<String>,
-    Query(q): Query<NoteBriefQuery>,
-) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state)?;
-    let ws = &cw.ws;
-    let td = require_thread(ws, &thread)?;
-    let file_name = q
-        .file
-        .as_deref()
-        .and_then(|f| sanitize_flat_note_name(f).ok())
-        .unwrap_or_else(|| "scratch.md".to_string());
-    let mut out = format!("Thread: `{thread}`\nTrail: `threads/{thread}/notes/{file_name}`\n");
-    if let Some(fig) = q.fig.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("Figure: `threads/{thread}/notes/figures/{fig}`\n"));
-    }
-    if let Some(script) = q.script.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!(
-            "Script: `threads/{thread}/notes/scripts/{script}`\n"
-        ));
-    }
-    if let Some(question) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("\nFocus:\n{question}\n"));
-    }
-    if let Some(note) = td.notes.iter().find(|n| n.slug == file_name) {
-        let refs = extract_explicit_trail_refs(&note.raw_text);
-        if !refs.is_empty() {
-            out.push_str(&format!("\nLinked Board/SRC refs: {}\n", refs.join(", ")));
-        }
-    }
-    let mut hdrs = HeaderMap::new();
-    hdrs.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    Ok((hdrs, out).into_response())
-}
-
-pub(crate) fn extract_explicit_trail_refs(raw: &str) -> Vec<String> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut i = 0usize;
-    let bytes = raw.as_bytes();
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'['
-            && bytes[i + 1] == b'['
-            && let Some(end) = raw[i + 2..].find("]]")
-        {
-            let inner = raw[i + 2..i + 2 + end]
-                .split('|')
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !inner.is_empty() && inner.len() <= 120 {
-                seen.insert(inner.to_string());
-            }
-            i += 2 + end + 2;
-            continue;
-        }
-        i += 1;
-    }
-    for tok in raw.split_whitespace() {
-        let clean = tok.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | '[' | ']' | ',' | ';' | '.' | '`' | '"' | '\''
-            )
-        });
-        for prefix in ["DEF:", "CLAIM:", "DEAD:", "SRC:"] {
-            if let Some(rest) = clean.strip_prefix(prefix)
-                && !rest.is_empty()
-                && rest.len() <= 120
-            {
-                seen.insert(rest.to_string());
-            }
-        }
-    }
-    seen.into_iter().collect()
-}
-
 #[derive(Deserialize)]
 pub struct SpawnTrailReq {
     source_note: String,
@@ -1011,7 +925,12 @@ pub async fn spawn_trail_handler(
 #[derive(Deserialize)]
 pub struct SetTrailStatusReq {
     file: String,
-    status: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    hunch: Option<String>,
     #[serde(default)]
     expected_sha256: Option<String>,
     #[serde(default)]
@@ -1034,13 +953,26 @@ pub async fn set_trail_status_handler(
         )
             .into_response();
     }
-    let Some(new_status) = TrailStatus::parse(&req.status) else {
+    let parsed_status = match req.status.as_deref() {
+        Some(raw) => match TrailStatus::parse(raw) {
+            Some(st) => Some(st),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid trail status (expected active|succeeded|pruned)" })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    if parsed_status.is_none() && req.title.is_none() && req.hunch.is_none() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid trail status (expected active|succeeded|pruned)" })),
+            Json(serde_json::json!({ "error": "at least one of status, title, or hunch is required" })),
         )
             .into_response();
-    };
+    }
     let Ok(fname) = sanitize_flat_note_name(&req.file) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1054,7 +986,7 @@ pub async fn set_trail_status_handler(
     {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "trail status is only supported on Markdown (.md) notes" })),
+            Json(serde_json::json!({ "error": "trail metadata is only supported on Markdown (.md) notes" })),
         )
             .into_response();
     }
@@ -1101,7 +1033,15 @@ pub async fn set_trail_status_handler(
         Some(buf) => buf.replace("\r\n", "\n"),
         None => String::from_utf8_lossy(&bytes).into_owned(),
     };
-    let updated = match set_trail_status_in_raw(&fname, &raw_owned, new_status) {
+    let updated = match update_trail_meta_in_raw(
+        &fname,
+        &raw_owned,
+        TrailMetaPatch {
+            title: req.title,
+            status: parsed_status,
+            hunch: req.hunch,
+        },
+    ) {
         Ok(u) => u,
         Err(e) => {
             return (
@@ -1118,10 +1058,13 @@ pub async fn set_trail_status_handler(
         )
             .into_response();
     }
+    let meta = parse_trail_meta(&fname, &updated);
     let new_sha = crate::merkle::sha256_bytes(updated.as_bytes());
     Json(serde_json::json!({
         "ok": true,
-        "status": new_status.as_str(),
+        "status": meta.status.as_str(),
+        "title": meta.title,
+        "hunch": meta.hunch.unwrap_or_default(),
         "raw_text": updated,
         "sha256": new_sha,
     }))

@@ -229,6 +229,7 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
             r#"{"file":"scratch.md","status":"active"}"#.into(),
         ),
         "/t/{thread}/notes/asset/revert" => (json, r#"{"rel":"plot.html"}"#.into()),
+        "/t/{thread}/notes/asset/upload" => ("application/octet-stream", "<svg/>".into()),
         "/t/{thread}/notes/scripts/run" => (json, r#"{"rel":"probe.py"}"#.into()),
         "/t/{thread}/notes/crystallize/single" => (
             json,

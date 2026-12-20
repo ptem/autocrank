@@ -1,5 +1,5 @@
 use crate::crystallize::list_figure_revisions;
-use crate::markdown::escape_html;
+use crate::markdown::{escape_html, extract_trail_refs};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, EpistemicState, NoteDoc};
 use crate::web::types::{
@@ -151,45 +151,20 @@ fn build_script_run_cmd(ext: &str, rel_path: &str, has_direnv: bool, has_flake: 
     }
 }
 
-pub(super) fn extract_trail_refs(raw: &str) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'['
-            && bytes[i + 1] == b'['
-            && let Some(end) = raw[i + 2..].find("]]")
-        {
-            let inner = raw[i + 2..i + 2 + end]
-                .split('|')
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !inner.is_empty() && inner.len() <= 120 {
-                seen.insert(inner.to_string());
-            }
-            i += 2 + end + 2;
-            continue;
-        }
-        i += 1;
-    }
-    for tok in raw.split_whitespace() {
-        let clean = tok.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | '[' | ']' | ',' | ';' | '.' | '`' | '"' | '\''
-            )
-        });
-        for prefix in ["DEF:", "CLAIM:", "DEAD:", "SRC:"] {
-            if let Some(rest) = clean.strip_prefix(prefix)
-                && !rest.is_empty()
-                && rest.len() <= 120
-            {
-                seen.insert(rest.to_string());
-            }
-        }
-    }
-    seen.into_iter().collect()
+pub(crate) fn collect_lab_assets_public(ws: &Workspace, td: &ThreadData) -> Vec<LabAssetItem> {
+    collect_lab_assets(ws, td, "")
+}
+
+pub(crate) fn collect_lab_scripts_public(ws: &Workspace, td: &ThreadData) -> Vec<LabScriptItem> {
+    collect_lab_scripts(ws, td)
+}
+
+pub(crate) fn collect_runnable_scripts_set(ws: &Workspace, td: &ThreadData) -> BTreeSet<String> {
+    collect_lab_scripts(ws, td)
+        .into_iter()
+        .filter(|s| s.runnable)
+        .map(|s| s.rel)
+        .collect()
 }
 
 pub(super) fn collect_lab_touchpoints(
@@ -288,11 +263,7 @@ pub(super) fn collect_lab_touchpoints(
             .and_then(|te| te.states.get(c_slug));
         let status_lbl = st.map(|s| s.label.as_str()).unwrap_or("draft");
         let href = format!("/t/{}/c/{}", escape_html(t_slug), escape_html(c_slug));
-        let peek = Some(format!(
-            "/t/{}/c/{}/modal",
-            escape_html(t_slug),
-            escape_html(c_slug)
-        ));
+        let peek = Some(format!("{}/{}", escape_html(t_slug), escape_html(c_slug)));
         let is_dead = doc.frontmatter.kind == CardKind::DeadEnd;
         let is_bad = st.is_some_and(|s| {
             s.has_failed_check
@@ -353,6 +324,7 @@ pub(super) fn collect_lab_touchpoints(
             .notes_section
             .to_ascii_lowercase()
             .contains("erratum");
+        let ex_modal = Some(format!("excerpt:{sid}#{ex}"));
         if is_suspect || has_erratum {
             warnings.push(LabTouchpointItem {
                 kind: LabTouchpointKind::Warning,
@@ -364,7 +336,7 @@ pub(super) fn collect_lab_touchpoints(
                     "Published erratum noted".to_string()
                 },
                 href,
-                peek_url: None,
+                peek_url: ex_modal,
                 tone: if is_suspect { "error" } else { "warning" },
             });
         } else {
@@ -377,7 +349,7 @@ pub(super) fn collect_lab_touchpoints(
                     ws.library.effective_excerpt_status(sid, ex).short_label()
                 ),
                 href,
-                peek_url: None,
+                peek_url: ex_modal,
                 tone: "muted",
             });
         }
@@ -442,35 +414,43 @@ pub(super) fn render_side_bench(ctx: SideBenchCtx<'_>) -> String {
 
     let fig_panel = render_figure_panel(&td.slug, assets, mode, default_tab == "figure");
     let scr_panel = render_script_panel(scripts, mode, default_tab == "script");
-    let tp_panel = render_touchpoints_panel(touchpoints, default_tab == "touchpoints");
+    let tp_panel = render_touchpoints_panel(&td.slug, touchpoints, default_tab == "touchpoints");
+    let out_panel = r#"<div class="lab-bench-panel" data-bench-panel="outline" hidden>
+  <div id="lab-outline-list" class="lab-outline-list">
+    <div class="small muted" style="padding:8px">No sections in this note yet.</div>
+  </div>
+</div>"#;
 
-    let fig_lbl = if fig_cnt > 0 {
-        format!("Figure ({fig_cnt})")
+    let fig_cnt_html = if fig_cnt > 0 {
+        format!(r#" <span class="lab-tab-cnt">({fig_cnt})</span>"#)
     } else {
-        "Figure".to_string()
+        r#" <span class="lab-tab-cnt"></span>"#.to_string()
     };
-    let scr_lbl = if scr_cnt > 0 {
-        format!("Script ({scr_cnt})")
+    let scr_cnt_html = if scr_cnt > 0 {
+        format!(r#" <span class="lab-tab-cnt">({scr_cnt})</span>"#)
     } else {
-        "Script".to_string()
+        r#" <span class="lab-tab-cnt"></span>"#.to_string()
     };
-    let tp_lbl = if warn_cnt > 0 {
-        format!("Touchpoints ({tp_cnt} · {warn_cnt}!)")
+    let tp_cnt_html = if warn_cnt > 0 {
+        format!(r#" <span class="lab-tab-cnt">({tp_cnt} &middot; {warn_cnt})</span>"#)
     } else if tp_cnt > 0 {
-        format!("Touchpoints ({tp_cnt})")
+        format!(r#" <span class="lab-tab-cnt">({tp_cnt})</span>"#)
     } else {
-        "Touchpoints".to_string()
+        r#" <span class="lab-tab-cnt"></span>"#.to_string()
     };
 
     format!(
         r#"<aside class="right-rail lab-bench" id="lab-side-bench" data-default-bench="{default_tab}">
   {job_stream_html}
   <div class="lab-bench-tabs" role="tablist" aria-label="Side Bench">
-    <button type="button" class="lab-bench-tab{f_act}" role="tab" aria-selected="{f_sel}" data-bench-tab="figure">{fig_lbl}</button>
-    <button type="button" class="lab-bench-tab{s_act}" role="tab" aria-selected="{s_sel}" data-bench-tab="script">{scr_lbl}</button>
-    <button type="button" class="lab-bench-tab{t_act}" role="tab" aria-selected="{t_sel}" data-bench-tab="touchpoints">{tp_lbl}</button>
+    <button type="button" class="lab-bench-tab" role="tab" aria-selected="false" data-bench-tab="outline">Outline</button>
+    <button type="button" class="lab-bench-tab{f_act}" role="tab" aria-selected="{f_sel}" data-bench-tab="figure">Figures{fig_cnt_html}</button>
+    <button type="button" class="lab-bench-tab{s_act}" role="tab" aria-selected="{s_sel}" data-bench-tab="script">Scripts{scr_cnt_html}</button>
+    <button type="button" class="lab-bench-tab{t_act}" role="tab" aria-selected="{t_sel}" data-bench-tab="touchpoints">Links{tp_cnt_html}</button>
+    <button type="button" class="lab-bench-close" id="lab-bench-close-btn" data-lab-close-bench="1" title="Close panel (Esc)" aria-label="Close panel">&times;</button>
   </div>
   <div class="lab-bench-body">
+    {out_panel}
     {fig_panel}
     {scr_panel}
     {tp_panel}
@@ -525,12 +505,23 @@ fn render_figure_panel(
     active: bool,
 ) -> String {
     let hidden = if active { "" } else { " hidden" };
+    let drop_zone = if mode.is_read_only() {
+        String::new()
+    } else {
+        r#"<div id="lab-drop-zone" class="lab-drop-zone" tabindex="0" role="button" aria-label="Drop or select external drawing or plot">
+  <strong>Drop or paste drawing / plot</strong>
+  <div class="small muted">.svg, .png, or offline .html &rarr; <code>notes/figures/</code></div>
+  <input type="file" id="lab-fig-file-inp" accept=".svg,.png,.html,image/svg+xml,image/png,text/html" hidden />
+</div>"#
+            .to_string()
+    };
     if assets.is_empty() {
         return format!(
             r#"<div class="lab-bench-panel" data-bench-panel="figure"{hidden}>
+  {drop_zone}
   <div class="lab-bench-empty">
     <div class="small"><strong>No figures in this thread yet.</strong></div>
-    <div class="small muted">Drop <code>.svg</code>, <code>.png</code>, or single-file offline <code>.html</code> plots into <code>notes/figures/</code> and embed with <code>![caption](figures/plot.html)</code>.</div>
+    <div class="small muted">Drop <code>.svg</code>, <code>.png</code>, or single-file offline <code>.html</code> plots here and embed with <code>![caption](figures/plot.html)</code>.</div>
   </div>
 </div>"#
         );
@@ -607,6 +598,7 @@ fn render_figure_panel(
 
     format!(
         r#"<div class="lab-bench-panel" data-bench-panel="figure"{hidden}>
+  {drop_zone}
   <div class="lab-stage-head">
     <code id="lab-fig-name" class="truncate">notes/figures/{first_rel_esc}</code>
     <div class="lab-stage-actions">
@@ -696,27 +688,40 @@ fn render_script_panel(scripts: &[LabScriptItem], mode: AccessMode, active: bool
     )
 }
 
-fn render_touchpoints_panel(items: &[LabTouchpointItem], active: bool) -> String {
+fn render_touchpoints_panel(thread: &str, items: &[LabTouchpointItem], active: bool) -> String {
     let hidden = if active { "" } else { " hidden" };
     if items.is_empty() {
         return format!(
             r#"<div class="lab-bench-panel" data-bench-panel="touchpoints"{hidden}>
   <div class="lab-bench-empty">
-    <div class="small"><strong>No Board touchpoints yet.</strong></div>
-    <div class="small muted">Reference a card with <code>[[slug]]</code> or cite a library excerpt with <code>SRC:source#slug</code> to surface linked cards, notation lookups, and dead-end warnings here.</div>
+    <div class="small"><strong>No linked cards or sources yet.</strong></div>
+    <div class="small muted">Reference a card with <code>[[slug]]</code> or cite a library excerpt with <code>[[source#slug]]</code> to surface linked cards, notation lookups, and dead-end warnings here.</div>
   </div>
 </div>"#
         );
     }
+    let t_esc = escape_html(thread);
     let mut warn_html = String::new();
     let mut card_html = String::new();
     let mut not_html = String::new();
     for item in items {
-        let peek_attr = item
-            .peek_url
-            .as_deref()
-            .map(|u| format!(r#" data-card-modal="{}""#, escape_html(u)))
-            .unwrap_or_default();
+        let peek_attr = match item.peek_url.as_deref() {
+            Some(raw) if raw.starts_with("excerpt:") => {
+                let ex_key = &raw["excerpt:".len()..];
+                let ex_esc = escape_html(ex_key);
+                if let Some((sid, ex)) = ex_key.split_once('#') {
+                    format!(
+                        r#" data-excerpt-modal="{ex_esc}" data-peek-url="/library/{}/e/{}/preview-drawer?t={t_esc}""#,
+                        escape_html(sid),
+                        escape_html(ex)
+                    )
+                } else {
+                    format!(r#" data-excerpt-modal="{ex_esc}""#)
+                }
+            }
+            Some(card_ref) => format!(r#" data-card-modal="{}""#, escape_html(card_ref)),
+            None => String::new(),
+        };
         let row = format!(
             r#"<div class="lab-tp-row tone-{tone}">
   <a class="lab-tp-link" href="{href}"{peek_attr}>
@@ -766,6 +771,6 @@ pub(crate) fn render_lab_touchpoints_fragment(
 ) -> (String, usize) {
     let items = collect_lab_touchpoints(ws, td, ws_eval, note_raw);
     let count = items.len();
-    let html = render_touchpoints_panel(&items, active);
+    let html = render_touchpoints_panel(&td.slug, &items, active);
     (html, count)
 }

@@ -81,7 +81,10 @@ pub struct TrailMeta {
 /// Parse optional 3-field `+++` frontmatter on a trail note, falling back cleanly to the first
 /// `# ` heading or filename stem and `status = "active"` for headerless notes created in Vim.
 pub fn parse_trail_meta(filename: &str, raw_text: &str) -> TrailMeta {
-    let norm = raw_text.replace("\r\n", "\n");
+    let norm = raw_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_text)
+        .replace("\r\n", "\n");
     if let Ok(Some((fm_str, body, _))) = strip_frontmatter_block(&norm)
         && let Ok(parsed) = toml::from_str::<TrailFrontmatterRaw>(fm_str)
     {
@@ -128,34 +131,100 @@ fn fallback_trail_title(filename: &str, body: &str) -> String {
         .to_string()
 }
 
-/// Update `status` inside a trail's `+++` frontmatter, or prepend a clean 3-line `+++` header
-/// when flipping status on a headerless Vim-created trail.
-pub fn set_trail_status_in_raw(
+#[derive(Debug, Clone, Default)]
+pub struct TrailMetaPatch {
+    pub title: Option<String>,
+    pub status: Option<TrailStatus>,
+    /// `None` = leave unchanged; `Some(s)` with empty/whitespace removes `hunch`.
+    pub hunch: Option<String>,
+}
+
+/// Update `title`, `status`, and/or `hunch` inside a trail's `+++` frontmatter while preserving
+/// all unknown TOML keys, or prepend a clean `+++` header on headerless Vim-created trails.
+/// Fails closed on unterminated or invalid TOML frontmatter.
+pub fn update_trail_meta_in_raw(
     filename: &str,
     raw_text: &str,
-    new_status: TrailStatus,
+    patch: TrailMetaPatch,
 ) -> Result<String> {
-    let norm = raw_text.replace("\r\n", "\n");
-    let meta = parse_trail_meta(filename, &norm);
-    let body = match strip_frontmatter_block(&norm) {
-        Ok(Some((_, b, _))) => b.trim_start_matches('\n'),
-        _ => norm.as_str(),
+    let norm = raw_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_text)
+        .replace("\r\n", "\n");
+    let (mut tbl, body) = match strip_frontmatter_block(&norm) {
+        Ok(Some((fm_str, b, _))) => {
+            let parsed: toml::Table = toml::from_str(fm_str)
+                .context("cannot update frontmatter: invalid TOML syntax in existing header")?;
+            (parsed, b.trim_start_matches('\n'))
+        }
+        Ok(None) => (toml::Table::new(), norm.as_str()),
+        Err(delim) => bail!("cannot update frontmatter: unterminated `{delim}` header"),
     };
-    let mut fm = toml::map::Map::new();
-    fm.insert("title".to_string(), toml::Value::String(meta.title));
-    fm.insert(
-        "status".to_string(),
-        toml::Value::String(new_status.as_str().to_string()),
-    );
-    if let Some(hunch) = meta.hunch {
-        fm.insert("hunch".to_string(), toml::Value::String(hunch));
+
+    if let Some(t) = patch.title {
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            bail!("trail title cannot be empty");
+        }
+        tbl.insert(
+            "title".to_string(),
+            toml::Value::String(trimmed.to_string()),
+        );
+    } else if !tbl.contains_key("title") {
+        tbl.insert(
+            "title".to_string(),
+            toml::Value::String(fallback_trail_title(filename, body)),
+        );
     }
-    let header = serialize_toml_frontmatter(&fm, "")?;
+
+    if let Some(st) = patch.status {
+        tbl.insert(
+            "status".to_string(),
+            toml::Value::String(st.as_str().to_string()),
+        );
+    } else if !tbl.contains_key("status") {
+        tbl.insert(
+            "status".to_string(),
+            toml::Value::String(TrailStatus::Active.as_str().to_string()),
+        );
+    }
+
+    if let Some(h) = patch.hunch {
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            tbl.remove("hunch");
+        } else {
+            tbl.insert(
+                "hunch".to_string(),
+                toml::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+
+    let header = serialize_toml_frontmatter(&tbl, "")?;
     if body.is_empty() {
         Ok(header)
     } else {
         Ok(format!("{header}\n{body}"))
     }
+}
+
+/// Update `status` inside a trail's `+++` frontmatter, or prepend a clean 3-line `+++` header
+/// when flipping status on a headerless Vim-created trail.
+#[cfg(test)]
+pub fn set_trail_status_in_raw(
+    filename: &str,
+    raw_text: &str,
+    new_status: TrailStatus,
+) -> Result<String> {
+    update_trail_meta_in_raw(
+        filename,
+        raw_text,
+        TrailMetaPatch {
+            status: Some(new_status),
+            ..TrailMetaPatch::default()
+        },
+    )
 }
 
 pub struct SpawnTrailArgs<'a> {
@@ -2336,6 +2405,76 @@ mod tests {
         assert!(
             prev.has_blockers(),
             "indirect audited_excerpt cycle via upstream helper with whitespace must be blocked"
+        );
+    }
+
+    #[test]
+    fn update_trail_meta_preserves_unknown_keys_and_fails_closed() {
+        let raw = "+++\ntitle = \"Old\"\nstatus = \"active\"\ntags = [\"girth\", \"sl2\"]\ntriage_ref = \"notes/triage-x.md\"\n+++\n\nBody text.\n";
+        let updated = update_trail_meta_in_raw(
+            "explore-x.md",
+            raw,
+            TrailMetaPatch {
+                title: Some("New Title".into()),
+                status: Some(TrailStatus::Succeeded),
+                hunch: Some("Check p = 13".into()),
+            },
+        )
+        .unwrap();
+        assert!(updated.contains("title = \"New Title\""));
+        assert!(updated.contains("status = \"succeeded\""));
+        assert!(updated.contains("hunch = \"Check p = 13\""));
+        assert!(updated.contains("triage_ref = \"notes/triage-x.md\""));
+        assert!(updated.contains("girth"));
+        assert!(updated.ends_with("Body text.\n"));
+
+        // Whitespace hunch removes the key without losing unknown keys.
+        let cleared = update_trail_meta_in_raw(
+            "explore-x.md",
+            &updated,
+            TrailMetaPatch {
+                hunch: Some("   ".into()),
+                ..TrailMetaPatch::default()
+            },
+        )
+        .unwrap();
+        assert!(!cleared.contains("hunch ="));
+        assert!(cleared.contains("triage_ref = \"notes/triage-x.md\""));
+
+        // Fail closed on unterminated or invalid TOML.
+        assert!(
+            update_trail_meta_in_raw(
+                "explore-x.md",
+                "+++\ntitle = \"Broken\nBody\n",
+                TrailMetaPatch {
+                    status: Some(TrailStatus::Pruned),
+                    ..TrailMetaPatch::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            update_trail_meta_in_raw(
+                "explore-x.md",
+                "+++\ntitle = [unclosed\n+++\nBody\n",
+                TrailMetaPatch {
+                    status: Some(TrailStatus::Pruned),
+                    ..TrailMetaPatch::default()
+                },
+            )
+            .is_err()
+        );
+        // Reject empty title patch.
+        assert!(
+            update_trail_meta_in_raw(
+                "explore-x.md",
+                raw,
+                TrailMetaPatch {
+                    title: Some("  ".into()),
+                    ..TrailMetaPatch::default()
+                },
+            )
+            .is_err()
         );
     }
 }

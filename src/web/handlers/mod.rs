@@ -8,6 +8,7 @@ pub(super) mod library_sources;
 pub(super) mod library_verify;
 pub(super) mod manuscript;
 pub(super) mod notes;
+pub(super) mod notes_assets;
 pub(super) mod routes;
 pub(super) mod settings;
 pub(super) mod stats;

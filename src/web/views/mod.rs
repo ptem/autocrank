@@ -31,8 +31,11 @@ pub use library::{
     render_library_page_with_catalog,
 };
 pub use manuscript::{ManuscriptViewOpts, render_manuscript_page};
-pub(crate) use notes::render_lab_touchpoints_fragment;
 pub use notes::{NotesViewReq, render_notes_workbench};
+pub(crate) use notes::{
+    collect_lab_assets_public, collect_lab_scripts_public, collect_runnable_scripts_set,
+    render_lab_touchpoints_fragment,
+};
 pub use project_map::{render_project_map_page, render_thread_inspector_drawer};
 pub use settings::{
     normalize_settings_section, render_settings_overlay, render_settings_page, repo_override_keys,

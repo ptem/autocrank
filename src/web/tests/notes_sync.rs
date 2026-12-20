@@ -1208,3 +1208,168 @@ async fn lab_script_run_sentinel_dedup_semaphore_and_board_cards_drawer() {
         .post_json(j2["cancel_url"].as_str().unwrap(), "{}")
         .await;
 }
+
+#[tokio::test]
+async fn calm_lab_upload_ac_index_trail_meta_and_closure_brief() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "calm-lab", "t1", VerificationMode::Hybrid).unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Spectral bound\"\nkind = \"claim\"\n+++\n\n## Statement\n\n$\\lambda_2 > 0$.\n",
+    )
+    .unwrap();
+    let trail_path = root.join("threads/t1/notes/explore-calm.md");
+    let initial_trail = "+++\ntitle = \"Calm Trail\"\nstatus = \"active\"\nhunch = \"Initial hunch\"\ncustom_tag = \"keep-me\"\n+++\n\n## Setup\n\nSee [[c1]] and [probe](scripts/probe.py).\n\n## Open questions\n\n- [?] Does spectral gap persist?\n";
+    fs::write(&trail_path, initial_trail).unwrap();
+    fs::create_dir_all(root.join("threads/t1/notes/scripts")).unwrap();
+    fs::write(
+        root.join("threads/t1/notes/scripts/probe.py"),
+        "print('ok')\n",
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+
+    // 1. Upload valid SVG (replace=0 creates diagram.svg, second upload creates diagram-2.svg).
+    let svg_v1 = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"5\"/></svg>";
+    let svg_v2 =
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"8\" height=\"8\"/></svg>";
+    let up1 = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/notes/asset/upload?name=diagram.svg")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .body(Body::from(svg_v1.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up1.status(), StatusCode::OK);
+    let up1_json: serde_json::Value = serde_json::from_str(&TestApp::body_text(up1).await).unwrap();
+    assert_eq!(up1_json["ok"], true);
+    assert_eq!(up1_json["rel"], "diagram.svg");
+
+    let up2 = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/notes/asset/upload?name=diagram.svg")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .body(Body::from(svg_v2.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up2.status(), StatusCode::OK);
+    let up2_json: serde_json::Value = serde_json::from_str(&TestApp::body_text(up2).await).unwrap();
+    assert_eq!(up2_json["rel"], "diagram-2.svg");
+
+    // 2. replace=1 snapshots previous revision before overwrite, so revert restores svg_v1.
+    let up_rep = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/notes/asset/upload?name=diagram.svg&replace=1")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .body(Body::from(svg_v2.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_rep.status(), StatusCode::OK);
+    assert_eq!(
+        fs::read(root.join("threads/t1/notes/figures/diagram.svg")).unwrap(),
+        svg_v2
+    );
+    let rev = app
+        .post_json("/t/t1/notes/asset/revert", r#"{"rel":"diagram.svg"}"#)
+        .await;
+    assert_eq!(rev.status(), StatusCode::OK);
+    assert_eq!(
+        fs::read(root.join("threads/t1/notes/figures/diagram.svg")).unwrap(),
+        svg_v1
+    );
+
+    // 3. Upload rejects HTML referencing external CDN scripts.
+    let bad_html = b"<html><script src=\"https://cdn.example/x.js\"></script></html>";
+    let up_bad = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/notes/asset/upload?name=bad.html")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header("x-autocrank-csrf", &app.state.csrf_token)
+                .body(Body::from(bad_html.as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_bad.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Autocomplete index returns cards, figures, and scripts.
+    let ac_txt = app.get_ok("/t/t1/notes/ac-index").await;
+    let ac_json: serde_json::Value = serde_json::from_str(&ac_txt).unwrap();
+    assert!(
+        ac_json["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["slug"] == "c1")
+    );
+    assert!(
+        ac_json["figures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rel"] == "diagram.svg")
+    );
+    assert!(
+        ac_json["scripts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["rel"] == "probe.py")
+    );
+
+    // 5. Trail meta update patches `hunch` while preserving unknown TOML key `custom_tag`.
+    let sha = crate::merkle::sha256_bytes(initial_trail.as_bytes());
+    let patch_body = serde_json::json!({
+        "file": "explore-calm.md",
+        "hunch": "Updated hunch",
+        "expected_sha256": sha,
+    })
+    .to_string();
+    let r_meta = app.post_json("/t/t1/notes/status", &patch_body).await;
+    assert_eq!(r_meta.status(), StatusCode::OK);
+    let updated = fs::read_to_string(&trail_path).unwrap();
+    assert!(updated.contains("Updated hunch"));
+    assert!(updated.contains("custom_tag = \"keep-me\""));
+
+    // 6. Brief closure and questions modes return expected sections.
+    let closure = app
+        .get_ok("/t/t1/notes/brief?file=explore-calm.md&mode=closure")
+        .await;
+    assert!(closure.contains("Referenced Board cards:"));
+    assert!(closure.contains("t1/c1"));
+    let qs = app
+        .get_ok("/t/t1/notes/brief?file=explore-calm.md&mode=questions")
+        .await;
+    assert!(qs.contains("Does spectral gap persist?"));
+}

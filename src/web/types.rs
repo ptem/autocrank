@@ -205,6 +205,7 @@ pub struct PageChrome<'a> {
     pub csrf_token: &'a str,
     pub sync_indicator: crate::sync::SyncNavIndicator,
     pub swarm_strip: Option<SwarmStripSummary>,
+    pub board_attention: Option<String>,
 }
 
 impl<'a> PageChrome<'a> {
@@ -218,12 +219,27 @@ impl<'a> PageChrome<'a> {
             csrf_token,
             sync_indicator,
             swarm_strip: None,
+            board_attention: None,
         }
     }
 
     pub fn with_swarm_strip(mut self, swarm_strip: Option<SwarmStripSummary>) -> Self {
         self.swarm_strip = swarm_strip;
         self
+    }
+
+    pub fn with_board_attention(mut self, summary: Option<String>) -> Self {
+        self.board_attention = summary;
+        self
+    }
+
+    pub fn with_thread_board_attention(
+        self,
+        thread_slug: &str,
+        ws_eval: &crate::merkle::WorkspaceEvaluation,
+    ) -> Self {
+        let summary = thread_board_attention_summary(thread_slug, ws_eval);
+        self.with_board_attention(summary)
     }
 
     pub const fn local_edit(
@@ -247,6 +263,54 @@ impl<'a> PageChrome<'a> {
             "",
             crate::sync::SyncNavIndicator::Clean,
         )
+    }
+}
+
+/// Summarize Board attention items (failed checks/gaps, stale claims, suspect sources) for a
+/// thread so the topbar `Board` link can display a quiet ambient dot without loud banners.
+pub fn thread_board_attention_summary(
+    thread_slug: &str,
+    ws_eval: &crate::merkle::WorkspaceEvaluation,
+) -> Option<String> {
+    use crate::model::{EpistemicState, TaintCategory};
+    let te = ws_eval.threads.get(thread_slug)?;
+    let mut stale = 0usize;
+    let mut failed = 0usize;
+    let mut suspect = 0usize;
+    for st in te.states.values() {
+        if st.state == EpistemicState::Stale {
+            stale += 1;
+        }
+        if st.has_failed_check
+            || matches!(
+                st.state,
+                EpistemicState::Falsified | EpistemicState::RefereeGap | EpistemicState::Cycle
+            )
+        {
+            failed += 1;
+        }
+        if st
+            .taint_entries
+            .iter()
+            .any(|t| t.category == TaintCategory::SuspectSource)
+        {
+            suspect += 1;
+        }
+    }
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("{failed} gap/failed"));
+    }
+    if stale > 0 {
+        parts.push(format!("{stale} stale"));
+    }
+    if suspect > 0 {
+        parts.push(format!("{suspect} suspect"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("Board attention: {}", parts.join(" · ")))
     }
 }
 

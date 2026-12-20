@@ -1,6 +1,6 @@
 use crate::web::http::{
-    FlashQuery, form_error_response, load_ws, require_thread, save_err_response, save_ok_response,
-    verify_mutation, verify_mutation_json, wants_json,
+    FlashQuery, form_error_response, load_ws, load_ws_cached, require_thread, save_err_response,
+    save_ok_response, verify_mutation, verify_mutation_json, wants_json,
 };
 use crate::web::state::AppState;
 use crate::web::types::percent_encode_query;
@@ -23,11 +23,16 @@ pub async fn ledger_handler(
     AxPath(thread): AxPath<String>,
     Query(q): Query<FlashQuery>,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
-    let td = require_thread(&ws, &thread)?;
-    let chrome = state.page_chrome().await;
+    let cw = load_ws_cached(&state)?;
+    let ws = &cw.ws;
+    let td = require_thread(ws, &thread)?;
+    let ws_eval = cw.eval();
+    let chrome = state
+        .page_chrome()
+        .await
+        .with_thread_board_attention(&td.slug, &ws_eval);
     Ok(Html(views::render_ledger_page(
-        &ws,
+        ws,
         td,
         q.msg.as_deref(),
         q.err.as_deref(),

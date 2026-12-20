@@ -1074,7 +1074,7 @@ async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers
         .collect();
     assert_eq!(
         post_specs.len(),
-        87,
+        88,
         "update sample_post_payload when adding or removing LocalEdit POST routes"
     );
 

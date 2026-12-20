@@ -186,11 +186,16 @@ pub async fn settings_page_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SettingsQuery>,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
-    let (td, section, scope) = resolve_settings_target(&ws, &q, true)?;
-    let chrome = state.page_chrome().await;
+    let cw = crate::web::http::load_ws_cached(&state)?;
+    let ws = &cw.ws;
+    let (td, section, scope) = resolve_settings_target(ws, &q, true)?;
+    let ws_eval = cw.eval();
+    let chrome = state
+        .page_chrome()
+        .await
+        .with_thread_board_attention(&td.slug, &ws_eval);
     let html = views::render_settings_page(
-        &ws,
+        ws,
         td,
         section,
         scope,

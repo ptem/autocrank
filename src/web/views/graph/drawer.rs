@@ -474,7 +474,7 @@ pub fn render_excerpt_preview_drawer(
         for raw in &ex_doc.frontmatter.context {
             let (cs, ce) = crate::library::resolve_excerpt_context_ref(source_id, raw);
             ctx_html.push_str(&format!(
-                r#"<a class="chip-hairline" href="/library/{s}/e/{e}{t_q}">{s}#{e}</a>"#,
+                r#"<a class="chip-hairline" href="/library/{s}/e/{e}{t_q}" data-excerpt-modal="{s}#{e}">{s}#{e}</a>"#,
                 s = escape_html(cs),
                 e = escape_html(ce),
             ));
@@ -482,8 +482,11 @@ pub fn render_excerpt_preview_drawer(
         ctx_html.push_str("</div>");
     }
 
+    let title_esc = escape_html(&ex_doc.frontmatter.title);
+    let src_esc = escape_html(source_id);
+    let ex_esc = escape_html(excerpt_slug);
     format!(
-        r#"<div class="cb-preview-math-col prose">
+        r#"<div class="cb-preview-math-col prose" data-excerpt-title="{title_esc}" data-excerpt-source="{src_esc}" data-excerpt-slug="{ex_esc}">
   <div class="cb-prev-sec-lbl mono">VERBATIM EXCERPT{pg}</div>
   {rendered}
   {notes_html}

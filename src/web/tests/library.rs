@@ -1849,9 +1849,10 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
     assert_eq!(citer_doc.frontmatter.deps, vec!["ramification-bound"]);
     assert!(citer_doc.frontmatter.sources.is_empty());
 
-    // 6. Notes page keeps editor visible (`data-keep-editor="1"`) and redirects >64KB seed cleanly to ?err=
+    // 6. Notes page defaults to Calm Lab Read mode (`data-view-mode="preview"`, right bench closed) and redirects >64KB seed cleanly to ?err=
     let notes_html = app.get_ok("/t/t1/notes").await;
-    assert!(notes_html.contains("data-keep-editor=\"1\""));
+    assert!(notes_html.contains("data-view-mode=\"preview\""));
+    assert!(notes_html.contains("data-default-hide-right=\"1\""));
     let huge = "a".repeat(66_000);
     let resp_huge = app
         .post_form(

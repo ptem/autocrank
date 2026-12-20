@@ -9,17 +9,24 @@ use crate::drivers::{DriversFile, runnable_drivers};
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_for_path,
 };
-use crate::markdown::{escape_html, render_note_markdown_in_workspace};
+use crate::markdown::{
+    NoteRenderMode, NoteRenderOpts, escape_html, render_note_markdown_with_opts,
+};
 use crate::merkle::{WorkspaceEvaluation, sha256_bytes, sha256_file};
-use crate::model::{EpistemicState, NoteDoc, TaintCategory, strip_frontmatter_block};
-use crate::web::types::{LabStagedBanner, json_for_script, percent_encode_query};
+use crate::model::NoteDoc;
+use crate::web::types::{
+    LabStagedBanner, LabTouchpointKind, json_for_script, percent_encode_query,
+};
 use crate::web::urls;
 use crate::workspace::{ThreadData, Workspace, extract_open_questions_from_markdown};
 use crystallize_modal::render_lab_modals;
-pub(crate) use side_bench::render_lab_touchpoints_fragment;
 use side_bench::{
     SideBenchCtx, collect_lab_assets, collect_lab_scripts, collect_lab_touchpoints,
     render_side_bench,
+};
+pub(crate) use side_bench::{
+    collect_lab_assets_public, collect_lab_scripts_public, collect_runnable_scripts_set,
+    render_lab_touchpoints_fragment,
 };
 
 pub struct NotesViewReq<'a> {
@@ -64,7 +71,7 @@ fn classify_notes(
         if n.slug == "scratch.md" {
             active_trails.push(TrailRow {
                 slug: n.slug.clone(),
-                title: "scratch.md".to_string(),
+                title: "Scratchpad".to_string(),
                 status: TrailStatus::Active,
                 open_q: extract_open_questions_from_markdown(&n.raw_text).len(),
                 is_scratch: true,
@@ -117,7 +124,10 @@ fn render_trail_rail_item(thread: &str, row: &TrailRow, active_slug: Option<&str
     } else {
         String::new()
     };
-    let sub = if row.is_explore && row.title != row.slug {
+    let sub = if row.is_scratch {
+        r#"<div class="lab-rail-sub small muted truncate">Quick thoughts &amp; sketches</div>"#
+            .to_string()
+    } else if row.is_explore && row.title != row.slug {
         format!(
             r#"<div class="lab-rail-sub mono small muted truncate">{}</div>"#,
             escape_html(&row.slug)
@@ -125,8 +135,9 @@ fn render_trail_rail_item(thread: &str, row: &TrailRow, active_slug: Option<&str
     } else {
         String::new()
     };
+    let search_key = escape_html(&format!("{} {}", row.title, row.slug).to_ascii_lowercase());
     format!(
-        r#"<a href="{href}" class="rail-item lab-rail-item{act}">
+        r#"<a href="{href}" class="rail-item lab-rail-item{act}" data-rail-search="{search_key}">
   <div class="lab-rail-row">
     <span class="rail-item-title truncate">{title}</span>
     <span class="lab-rail-badges">{q_badge}{st_tag}</span>
@@ -143,13 +154,22 @@ fn render_lab_left_rail(
     csrf_token: &str,
 ) -> (String, String) {
     let (active_trails, folded_trails, other_notes) = classify_notes(td, mode);
+    let mut inbox_html = String::new();
     let mut trails_html = String::new();
+    let mut active_trail_cnt = 0usize;
     for r in &active_trails {
-        trails_html.push_str(&render_trail_rail_item(&td.slug, r, active_slug));
+        let item_html = render_trail_rail_item(&td.slug, r, active_slug);
+        if r.is_scratch {
+            inbox_html.push_str(&item_html);
+        } else {
+            active_trail_cnt += 1;
+            trails_html.push_str(&item_html);
+        }
     }
     if trails_html.is_empty() {
-        trails_html
-            .push_str(r#"<div class="small muted" style="padding:4px 6px">No trails yet.</div>"#);
+        trails_html.push_str(
+            r#"<div class="small muted" style="padding:4px 6px">No active trails yet.</div>"#,
+        );
     }
     let folded_html = if folded_trails.is_empty() {
         String::new()
@@ -159,7 +179,7 @@ fn render_lab_left_rail(
             inner.push_str(&render_trail_rail_item(&td.slug, r, active_slug));
         }
         format!(
-            r#"<details class="lab-folded-trails">
+            r#"<details class="lab-folded-trails" data-rail-group="archived">
   <summary class="small muted">Completed / Pruned ({})</summary>
   <div class="rail-list">{inner}</div>
 </details>"#,
@@ -167,7 +187,10 @@ fn render_lab_left_rail(
         )
     };
 
-    let mut other_html = String::new();
+    let mut docs_html = String::new();
+    let mut drafts_html = String::new();
+    let mut docs_cnt = 0usize;
+    let mut drafts_cnt = 0usize;
     for n in &other_notes {
         let act = if active_slug == Some(n.slug.as_str()) {
             " active"
@@ -175,35 +198,77 @@ fn render_lab_left_rail(
             ""
         };
         let href = escape_html(&urls::thread_notes_url(&td.slug, Some(&n.slug)));
-        let ext_tag = if n.is_manuscript() {
+        let search_key = escape_html(&n.slug.to_ascii_lowercase());
+        if n.is_manuscript() {
             let ext = if n.is_typ() { "typ" } else { "tex" };
-            format!(r#"<span class="mono small muted">{ext}</span>"#)
-        } else {
-            String::new()
-        };
-        other_html.push_str(&format!(
-            r#"<a href="{href}" class="rail-item lab-rail-item{act}">
+            drafts_cnt += 1;
+            drafts_html.push_str(&format!(
+                r#"<a href="{href}" class="rail-item lab-rail-item{act}" data-rail-search="{search_key}">
   <div class="lab-rail-row">
-    <span class="rail-item-title truncate">{f}</span>{ext_tag}
+    <span class="rail-item-title truncate">{f}</span>
+    <span class="mono small muted">{ext}</span>
   </div>
 </a>"#,
-            f = escape_html(&n.slug),
-        ));
+                f = escape_html(&n.slug),
+            ));
+        } else {
+            docs_cnt += 1;
+            docs_html.push_str(&format!(
+                r#"<a href="{href}" class="rail-item lab-rail-item{act}" data-rail-search="{search_key}">
+  <div class="lab-rail-row">
+    <span class="rail-item-title truncate">{f}</span>
+  </div>
+</a>"#,
+                f = escape_html(&n.slug),
+            ));
+        }
     }
-    if other_html.is_empty() {
-        other_html
-            .push_str(r#"<div class="small muted" style="padding:4px 6px">No other notes.</div>"#);
-    }
+    let docs_group = if docs_cnt > 0 {
+        let open = if other_notes
+            .iter()
+            .any(|n| !n.is_manuscript() && active_slug == Some(n.slug.as_str()))
+        {
+            " open"
+        } else {
+            ""
+        };
+        format!(
+            r#"<details class="lab-folded-trails" data-rail-group="docs"{open}>
+  <summary class="small muted">Thread docs ({docs_cnt})</summary>
+  <div class="rail-list">{docs_html}</div>
+</details>"#
+        )
+    } else {
+        String::new()
+    };
+    let drafts_group = if drafts_cnt > 0 {
+        let open = if other_notes
+            .iter()
+            .any(|n| n.is_manuscript() && active_slug == Some(n.slug.as_str()))
+        {
+            " open"
+        } else {
+            ""
+        };
+        format!(
+            r#"<details class="lab-folded-trails" data-rail-group="drafts"{open}>
+  <summary class="small muted">Drafts ({drafts_cnt})</summary>
+  <div class="rail-list">{drafts_html}</div>
+</details>"#
+        )
+    } else {
+        String::new()
+    };
 
     let slug_esc = escape_html(&td.slug);
     let new_note_form = if mode.is_read_only() {
         String::new()
     } else {
         format!(
-            r#"<form method="post" action="/t/{slug_esc}/notes/new" class="quick-add" data-no-dirty="1">
+            r#"<form method="post" action="/t/{slug_esc}/notes/new" class="quick-add lab-quick-new" data-no-dirty="1">
   <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="text" name="name" placeholder="New note (.md, .tex, .typ)..." required />
-  <button type="submit">+</button>
+  <input type="text" name="name" placeholder="New file (.md, .tex, .typ)..." required />
+  <button type="submit" title="Create file">+</button>
 </form>"#,
             csrf = escape_html(csrf_token)
         )
@@ -211,94 +276,54 @@ fn render_lab_left_rail(
     let new_trail_btn = if mode.is_read_only() {
         String::new()
     } else {
-        r#"<button type="button" class="lab-mini-btn" data-lab-open-spawn="1" title="Spawn new exploration trail">+ Trail</button>"#.to_string()
+        r#"<button type="button" class="lab-mini-btn" data-lab-open-spawn="1" title="Start a new exploration trail">+ Trail</button>"#.to_string()
+    };
+    let inbox_block = if inbox_html.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="rail-section lab-rail-inbox">
+    <div class="rail-head"><span>Inbox</span></div>
+    <div class="rail-list">{inbox_html}</div>
+  </div>"#
+        )
     };
 
     let rail = format!(
         r#"<aside class="left-rail lab-left-rail">
-  <div class="rail-section">
-    <div class="rail-head">
-      <span>Trails ({})</span>
-      {new_trail_btn}
-    </div>
-    <div class="rail-list">{trails_html}</div>
-    {folded_html}
+  <div class="lab-rail-top">
+    <input type="search" id="lab-rail-filter" class="lab-rail-filter" placeholder="Filter notes..." aria-label="Filter notes" />
+    {new_trail_btn}
   </div>
-  <div class="rail-section" style="border-bottom:0">
-    <div class="rail-head"><span>Other notes ({})</span></div>
-    <div class="rail-list">{other_html}</div>
-    {new_note_form}
+  <div class="lab-rail-scroll">
+    {inbox_block}
+    <div class="rail-section">
+      <div class="rail-head"><span>Active trails ({active_trail_cnt})</span></div>
+      <div class="rail-list">{trails_html}</div>
+      {folded_html}
+    </div>
+    <div class="rail-section" style="border-bottom:0">
+      {docs_group}
+      {drafts_group}
+      {new_note_form}
+    </div>
   </div>
 </aside>"#,
-        active_trails.len() + folded_trails.len(),
-        other_notes.len(),
     );
 
-    // Compact popover copy for <= 1160px half-screen 2-pane ceiling.
     let active_label = active_slug.unwrap_or("notes");
     let pop = format!(
         r#"<details class="lab-rail-pop">
-  <summary class="lab-pop-btn" aria-label="Switch trail"><span class="truncate">{lbl}</span><span aria-hidden="true">&#9662;</span></summary>
+  <summary class="lab-pop-btn" aria-label="Switch note"><span class="truncate">{lbl}</span><span aria-hidden="true">&#9662;</span></summary>
   <div class="lab-pop-menu">
-    <div class="lab-group-lbl">Trails</div>
-    {trails_html}{folded_html}
-    <div class="lab-group-lbl" style="margin-top:8px">Other notes</div>
-    {other_html}
+    <div class="lab-group-lbl">Inbox &amp; Trails</div>
+    {inbox_html}{trails_html}{folded_html}
+    {docs_group}{drafts_group}
   </div>
 </details>"#,
         lbl = escape_html(active_label),
     );
     (rail, pop)
-}
-
-fn render_lab_merkle_strip(td: &ThreadData, ws_eval: &WorkspaceEvaluation) -> String {
-    if td.claims.is_empty() {
-        return String::new();
-    }
-    let Some(te) = ws_eval.threads.get(&td.slug) else {
-        return String::new();
-    };
-    let (mut stale, mut failed, mut susp) = (0usize, 0usize, 0usize);
-    for st in te.states.values() {
-        if st.state == EpistemicState::Stale {
-            stale += 1;
-        } else if st.has_failed_check
-            || matches!(
-                st.state,
-                EpistemicState::Falsified | EpistemicState::RefereeGap | EpistemicState::Cycle
-            )
-        {
-            failed += 1;
-        }
-        if st
-            .taint_entries
-            .iter()
-            .any(|t| t.category == TaintCategory::SuspectSource)
-        {
-            susp += 1;
-        }
-    }
-    if stale == 0 && failed == 0 && susp == 0 {
-        return String::new();
-    }
-    let mut parts = Vec::new();
-    if failed > 0 {
-        parts.push(format!("{failed} failed"));
-    }
-    if stale > 0 {
-        parts.push(format!("{stale} stale"));
-    }
-    if susp > 0 {
-        parts.push(format!("{susp} suspect"));
-    }
-    format!(
-        r#"<div class="lab-merkle-strip" role="status">
-  <span>Board attention: {}</span>
-  <a href="/t/{}/graph">Open Board &rarr;</a>
-</div>"#,
-        parts.join(" · "),
-        escape_html(&td.slug),
-    )
 }
 
 fn render_manuscript_note_main(
@@ -390,56 +415,175 @@ fn render_manuscript_note_main(
     )
 }
 
-fn render_markdown_note_main(
-    ws: &Workspace,
-    td: &ThreadData,
-    note: &NoteDoc,
-    slug: &str,
+struct MarkdownMainCtx<'a> {
+    ws: &'a Workspace,
+    td: &'a ThreadData,
+    ws_eval: &'a WorkspaceEvaluation,
+    note: &'a NoteDoc,
+    slug: &'a str,
     mode: AccessMode,
-    csrf_token: &str,
-) -> (String, String) {
+    csrf_token: &'a str,
+    runnable_scripts: &'a std::collections::BTreeSet<String>,
+    triage_ref: Option<&'a str>,
+}
+
+fn render_markdown_note_main(ctx: MarkdownMainCtx<'_>) -> (String, String) {
+    let MarkdownMainCtx {
+        ws,
+        td,
+        ws_eval,
+        note,
+        slug,
+        mode,
+        csrf_token,
+        runnable_scripts,
+        triage_ref,
+    } = ctx;
     let f_esc = escape_html(&note.slug);
     let raw_sha = sha256_bytes(note.raw_text.as_bytes());
-    let body_for_md = strip_frontmatter_block(&note.raw_text)
-        .ok()
-        .flatten()
-        .map(|(_, b, _)| b)
-        .unwrap_or(note.raw_text.as_str());
-    let rendered = render_note_markdown_in_workspace(body_for_md, ws, &td.slug);
-    let title = if note.slug.starts_with("explore-") {
-        parse_trail_meta(&note.slug, &note.raw_text).title
+    let render_mode = if mode.is_static_export() {
+        NoteRenderMode::StaticExport
+    } else if mode.is_read_only() {
+        NoteRenderMode::ReadOnly
+    } else {
+        NoteRenderMode::LocalEdit
+    };
+    let rendered = render_note_markdown_with_opts(
+        &note.raw_text,
+        ws,
+        &td.slug,
+        NoteRenderOpts {
+            eval: Some(ws_eval),
+            mode: render_mode,
+            runnable_scripts: Some(runnable_scripts),
+        },
+    );
+    let is_scratch = note.slug == "scratch.md";
+    let is_explore = is_explore_note(&note.slug);
+    let trail_meta = parse_trail_meta(&note.slug, &note.raw_text);
+    let title = if is_scratch {
+        "Scratchpad".to_string()
+    } else if is_explore {
+        trail_meta.title.clone()
     } else {
         note.slug.clone()
     };
+    let title_esc = escape_html(&title);
+
+    let goal_block = if is_explore {
+        let hunch_val = escape_html(trail_meta.hunch.as_deref().unwrap_or(""));
+        if mode.is_read_only() {
+            if hunch_val.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="lab-goal-ro muted">Goal: {hunch_val}</div>"#)
+            }
+        } else {
+            format!(
+                r#"<div class="lab-goal-row">
+      <label class="lab-goal-lbl" for="lab-goal-inp">Goal:</label>
+      <input type="text" id="lab-goal-inp" class="lab-goal-inp" value="{hunch_val}" placeholder="What are you testing or trying to understand?" data-no-dirty="1" />
+      <span id="lab-goal-saved" class="lab-goal-saved small muted"></span>
+    </div>"#
+            )
+        }
+    } else if is_scratch {
+        r#"<div class="small muted">Loose ideas, quick sketches, and imported notes or plots. Turn anything promising into a trail or claim whenever it earns structure.</div>"#.to_string()
+    } else {
+        String::new()
+    };
+
+    let triage_link = triage_ref
+        .map(|tr| {
+            let clean = tr.strip_prefix("notes/").unwrap_or(tr);
+            let href = escape_html(&urls::thread_notes_url(&td.slug, Some(clean)));
+            format!(
+                r#"<div class="lab-head-meta-row"><a class="lab-meta-link" href="{href}">Triage report ({}) &nearr;</a></div>"#,
+                escape_html(clean)
+            )
+        })
+        .unwrap_or_default();
+
+    let quick_jot = if is_scratch && !mode.is_read_only() {
+        r#"<div id="lab-quick-jot" class="lab-jot-box">
+      <input type="text" id="lab-quick-jot-inp" class="lab-jot-inp" placeholder="Jot a quick thought, equation, or - [?] question (Enter to add)..." data-no-dirty="1" />
+      <button type="button" id="lab-quick-jot-btn" class="lab-mini-btn primary">Add note</button>
+    </div>"#
+    } else {
+        ""
+    };
+
+    let steer_box = if !is_scratch && !mode.is_read_only() {
+        r#"<div id="lab-steer-row" class="lab-jot-box lab-steer-box">
+      <span class="lab-q-mark" aria-hidden="true">?</span>
+      <input type="text" id="lab-steer-inp" class="lab-jot-inp" placeholder="Ask a question or leave a steering note..." data-no-dirty="1" />
+      <button type="button" id="lab-steer-btn" class="lab-mini-btn">Post</button>
+    </div>"#
+    } else {
+        ""
+    };
+
+    let doc_prop_head = format!(
+        r#"<div class="lab-doc-prop-head">
+      <h1 class="lab-doc-h1">{title_esc}</h1>
+      {goal_block}
+      {triage_link}
+    </div>
+    {quick_jot}"#
+    );
 
     let body = if mode.is_read_only() {
         format!(
             r#"<div id="split-ws" class="split-workspace" data-view-mode="preview" data-readonly="1">
-  <div class="ws-preview-col"><div id="note-preview-body" class="prose">{rendered}</div></div>
+  <div class="ws-preview-col"><div class="lab-doc-spine">{doc_prop_head}<div id="note-preview-body" class="prose">{rendered}</div></div></div>
 </div>"#
         )
     } else {
+        let raw_toml_btn = if is_explore {
+            r#"<button type="button" class="lab-mini-btn" id="lab-raw-toml-btn" title="Show or hide +++ trail frontmatter">Raw TOML</button>"#
+        } else {
+            ""
+        };
         format!(
-            r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split" data-keep-editor="1" data-save-form="1" data-inline-save="1">
+            r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="preview" data-save-form="1" data-inline-save="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
   <input type="hidden" name="expected_sha256" id="lab-expected-sha" value="{raw_sha}" />
   <div class="ws-editor-col">
     <div class="col-bar lab-ed-bar">
       <div class="lab-ed-tools">
-        <button type="button" class="lab-mini-btn" data-lab-insert="math" title="Insert display math block">+ Math</button>
-        <button type="button" class="lab-mini-btn" data-lab-insert="question" title="Insert open question bullet">+ [?]</button>
+        <button type="button" class="lab-mini-btn" data-lab-insert="link" title="Insert [[card]] or [[source#excerpt]]">[[ Link</button>
+        <button type="button" class="lab-mini-btn" data-lab-insert="macro" title="Insert convention or KaTeX macro">\ Macro</button>
+        <button type="button" class="lab-mini-btn" data-lab-insert="slash" title="Insert math, figure, or script block">/ Block</button>
+        <button type="button" class="lab-mini-btn" data-lab-insert="math" title="Insert display math block">$$ Math</button>
+        <button type="button" class="lab-mini-btn" data-lab-insert="question" title="Insert open question bullet">- [?]</button>
         <span id="lab-sel-hint" class="small muted truncate"></span>
       </div>
-      <button type="submit" class="primary" id="lab-save-btn">Save</button>
+      <div class="lab-ed-right">
+        {raw_toml_btn}
+        <button type="submit" class="primary" id="lab-save-btn">Save</button>
+      </div>
     </div>
-    <textarea name="raw_text" id="lab-editor" class="code-ed" spellcheck="false"
-      hx-post="/t/{slug}/api/preview-md"
-      hx-trigger="input changed delay:250ms"
-      hx-target="#note-preview-body"
-      hx-swap="innerHTML">{raw}</textarea>
+    <div class="lab-ed-area-wrap" id="lab-ed-area-wrap">
+      <textarea name="raw_text" id="lab-editor" class="code-ed" spellcheck="false"
+        hx-post="/t/{slug}/api/preview-md"
+        hx-trigger="input changed delay:250ms, lab-preview-now"
+        hx-target="#note-preview-body"
+        hx-swap="innerHTML">{raw}</textarea>
+    </div>
+    <div id="lab-err-bar" class="lab-err-bar" role="status" hidden>
+      <span id="lab-err-loc" class="lab-err-loc mono"></span>
+      <span id="lab-err-msg" class="lab-err-msg truncate"></span>
+      <button type="button" id="lab-err-jump" class="lab-mini-btn">Jump</button>
+    </div>
   </div>
-  <div class="ws-preview-col"><div id="note-preview-body" class="prose">{rendered}</div></div>
+  <div class="ws-preview-col">
+    <div class="lab-doc-spine">
+      {doc_prop_head}
+      <div id="note-preview-body" class="prose">{rendered}</div>
+      {steer_box}
+    </div>
+  </div>
 </form>"##,
             csrf = escape_html(csrf_token),
             raw = escape_html(&note.raw_text),
@@ -671,64 +815,112 @@ fn load_staged_banner(ws: &Workspace, td: &ThreadData, file_name: &str) -> Optio
     })
 }
 
-fn render_lab_header_controls(
-    note: Option<&NoteDoc>,
+struct HeaderControlsCtx<'a> {
+    note: Option<&'a NoteDoc>,
     is_explore: bool,
     trail_status: TrailStatus,
     mode: AccessMode,
-) -> String {
-    let Some(note) = note else {
+    fig_cnt: usize,
+    scr_cnt: usize,
+    tp_cnt: usize,
+    warn_cnt: usize,
+}
+
+fn render_lab_header_controls(ctx: HeaderControlsCtx<'_>) -> String {
+    let Some(note) = ctx.note else {
         return String::new();
     };
     if note.is_manuscript() {
         return String::new();
     }
     let mut parts = Vec::new();
-    if is_explore {
-        if mode.is_read_only() {
+    if ctx.is_explore {
+        if ctx.mode.is_read_only() {
             parts.push(format!(
                 r#"<span class="lab-status-txt mono small muted">{}</span>"#,
-                trail_status.as_str()
+                ctx.trail_status.as_str()
             ));
         } else {
             parts.push(format!(
                 r#"<button type="button" id="lab-status-btn" class="lab-ctrl-btn" data-trail-status="{st}" title="Click to cycle trail status (active / succeeded / pruned)">{st}</button>"#,
-                st = trail_status.as_str()
+                st = ctx.trail_status.as_str()
             ));
         }
     }
-    if !mode.is_read_only() {
+    if !ctx.mode.is_read_only() {
+        if note.slug == "scratch.md" {
+            parts.push(
+                r#"<button type="button" class="lab-ctrl-btn" data-lab-open-spawn="1">Turn into trail</button>"#
+                    .to_string(),
+            );
+        }
         parts.push(
             r#"<div class="seg" role="group" aria-label="Editor view mode">
-  <button type="button" data-mode-btn="edit">Edit</button>
-  <button type="button" data-mode-btn="split" class="active">Split</button>
-  <button type="button" data-mode-btn="preview">Preview</button>
+  <button type="button" data-mode-btn="preview" class="active">Read</button>
+  <button type="button" data-mode-btn="split">Split</button>
+  <button type="button" data-mode-btn="edit">Raw</button>
 </div>"#
                 .to_string(),
         );
     }
-    if !mode.is_static_export() {
+    if !ctx.mode.is_static_export() {
         parts.push(
-            r#"<button type="button" id="lab-copy-brief-btn" class="lab-ctrl-btn" data-lab-copy-brief="1" title="Copy file-anchored brief for your terminal harness">Copy brief</button>"#
+            r#"<div class="lab-ctx-menu-wrap">
+  <button type="button" id="lab-copy-brief-btn" class="lab-ctrl-btn" data-lab-copy-brief="1" title="Copy context for your terminal harness">Copy context</button>
+  <button type="button" class="lab-ctrl-btn lab-ctx-caret" id="lab-ctx-menu-btn" aria-haspopup="menu" aria-expanded="false" title="Choose context scope">&#9662;</button>
+  <div id="lab-ctx-menu" class="lab-ctx-menu" role="menu" hidden>
+    <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="closure">Full math closure (conventions + cards + dead ends)</button>
+    <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="questions">Open [?] questions only</button>
+    <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="brief">Short file-anchored brief</button>
+    <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="path">Copy relative file path</button>
+  </div>
+</div>"#
                 .to_string(),
         );
     }
-    if !mode.is_read_only() {
-        if note.slug == "scratch.md" {
-            parts.push(
-                r#"<button type="button" class="lab-ctrl-btn" data-lab-open-spawn="1">Spawn trail</button>"#
-                    .to_string(),
-            );
-        }
+    if !ctx.mode.is_read_only() {
         parts.push(
             r#"<button type="button" id="lab-open-single-btn" class="primary lab-ctrl-btn" data-lab-open-single="1">+ Card</button>"#
                 .to_string(),
         );
     }
-    parts.push(
-        r#"<button type="button" id="lab-bench-toggle" class="lab-ctrl-btn" data-lab-toggle-bench="1" title="Toggle Side Bench (])">]</button>"#
-            .to_string(),
-    );
+    parts.push(r#"<span class="lab-bar-vsep" aria-hidden="true"></span>"#.to_string());
+    let fig_cnt = if ctx.fig_cnt > 0 {
+        format!(
+            r#" <span class="mono muted" id="lab-bar-fig-cnt">({})</span>"#,
+            ctx.fig_cnt
+        )
+    } else {
+        r#" <span class="mono muted" id="lab-bar-fig-cnt"></span>"#.to_string()
+    };
+    let scr_cnt = if ctx.scr_cnt > 0 {
+        format!(
+            r#" <span class="mono muted" id="lab-bar-scr-cnt">({})</span>"#,
+            ctx.scr_cnt
+        )
+    } else {
+        r#" <span class="mono muted" id="lab-bar-scr-cnt"></span>"#.to_string()
+    };
+    let lnk_cnt = if ctx.warn_cnt > 0 {
+        format!(
+            r#" <span class="mono muted" id="lab-bar-lnk-cnt">({} <span class="lab-bar-flag">&middot; {} flagged</span>)</span>"#,
+            ctx.tp_cnt, ctx.warn_cnt
+        )
+    } else if ctx.tp_cnt > 0 {
+        format!(
+            r#" <span class="mono muted" id="lab-bar-lnk-cnt">({})</span>"#,
+            ctx.tp_cnt
+        )
+    } else {
+        r#" <span class="mono muted" id="lab-bar-lnk-cnt"></span>"#.to_string()
+    };
+    parts.push(format!(
+        r#"<button type="button" class="lab-drawer-btn" data-open-bench="outline">Outline</button>
+<button type="button" class="lab-drawer-btn" data-open-bench="figure">Figures{fig_cnt}</button>
+<button type="button" class="lab-drawer-btn" data-open-bench="script">Scripts{scr_cnt}</button>
+<button type="button" class="lab-drawer-btn" data-open-bench="touchpoints">Links{lnk_cnt}</button>
+<button type="button" id="lab-bench-toggle" class="lab-drawer-btn" data-lab-toggle-bench="1" title="Toggle Side Bench (])" hidden>]</button>"#
+    ));
     format!(r#"<div class="lab-head-controls">{}</div>"#, parts.join(""))
 }
 
@@ -751,7 +943,6 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
     let slug = escape_html(&td.slug);
 
     let (left_rail, rail_popover) = render_lab_left_rail(td, active_slug, mode, csrf_token);
-    let merkle_strip = render_lab_merkle_strip(td, ws_eval);
 
     let mut flash_html = String::new();
     if let Some(m) = req.flash.map(str::trim).filter(|s| !s.is_empty()) {
@@ -790,16 +981,6 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
         })
         .unwrap_or_default();
 
-    let (title_str, center_main) = match active_note {
-        None => (
-            "Lab".to_string(),
-            r#"<div style="padding:28px" class="muted">No notes in this thread yet.</div>"#
-                .to_string(),
-        ),
-        Some(n) if n.is_manuscript() => render_manuscript_note_main(td, n, &slug, mode, csrf_token),
-        Some(n) => render_markdown_note_main(ws, td, n, &slug, mode, csrf_token),
-    };
-
     let note_raw = active_note.map(|n| n.raw_text.as_str()).unwrap_or("");
     let is_explore = is_explore_note(active_file);
     let trail_meta = parse_trail_meta(active_file, note_raw);
@@ -813,10 +994,49 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
     } else {
         collect_lab_scripts(ws, td)
     };
+    let runnable_set: std::collections::BTreeSet<String> = scripts
+        .iter()
+        .filter(|s| s.runnable)
+        .map(|s| s.rel.clone())
+        .collect();
     let touchpoints = if mode.static_omits_notes() {
         Vec::new()
     } else {
         collect_lab_touchpoints(ws, td, ws_eval, note_raw)
+    };
+    let staged = if mode.is_read_only() {
+        None
+    } else {
+        load_staged_banner(ws, td, active_file)
+    };
+    let staged_triage_ref = staged
+        .as_ref()
+        .and_then(|b| serde_json::from_str::<serde_json::Value>(&b.plan_json).ok())
+        .and_then(|v| {
+            v.get("triage_ref")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        });
+
+    let is_markdown_note = active_note.is_some_and(|n| !n.is_manuscript());
+    let (title_str, center_main) = match active_note {
+        None => (
+            "Lab".to_string(),
+            r#"<div style="padding:28px" class="muted">No notes in this thread yet.</div>"#
+                .to_string(),
+        ),
+        Some(n) if n.is_manuscript() => render_manuscript_note_main(td, n, &slug, mode, csrf_token),
+        Some(n) => render_markdown_note_main(MarkdownMainCtx {
+            ws,
+            td,
+            ws_eval,
+            note: n,
+            slug: &slug,
+            mode,
+            csrf_token,
+            runnable_scripts: &runnable_set,
+            triage_ref: staged_triage_ref.as_deref(),
+        }),
     };
 
     let manuscript_block = active_note
@@ -835,34 +1055,56 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
         manuscript_block: &manuscript_block,
     });
 
-    let staged = if mode.is_read_only() {
-        None
+    let warn_cnt = touchpoints
+        .iter()
+        .filter(|t| t.kind == LabTouchpointKind::Warning)
+        .count();
+    let staged_hidden = if staged.is_some() { "" } else { " hidden" };
+    let staged_cnt = staged.as_ref().map_or(0, |b| b.row_count);
+    let suspect_hidden = if warn_cnt > 0 { "" } else { " hidden" };
+    let soundness_hidden = if staged.is_some() || warn_cnt > 0 {
+        ""
     } else {
-        load_staged_banner(ws, td, active_file)
+        " hidden"
     };
-    let staged_banner = match staged.as_ref() {
-        Some(b) => format!(
-            r#"<div id="lab-staged-banner" class="lab-staged-banner" role="status">
-  <span>Staged plan ready: <strong id="lab-staged-count">{}</strong> row(s)</span>
-  <div class="lab-banner-actions">
-    <button type="button" class="lab-mini-btn primary" id="lab-review-plan-btn">Review</button>
-    <button type="button" class="lab-mini-btn" id="lab-dismiss-plan-btn">Dismiss</button>
+    let soundness_strip = format!(
+        r#"<div id="lab-soundness-strip" class="lab-soundness-strip" role="status"{soundness_hidden}>
+  <div id="lab-staged-banner" class="lab-soundness-slot"{staged_hidden}>
+    <span class="lab-dot warn" aria-hidden="true"></span>
+    <span><strong id="lab-staged-count">{staged_cnt}</strong> suggested update(s) ready to review</span>
+    <div class="lab-banner-actions">
+      <button type="button" class="lab-mini-btn tinted" id="lab-review-plan-btn">Review updates</button>
+      <button type="button" class="lab-mini-btn" id="lab-dismiss-plan-btn">Dismiss</button>
+    </div>
   </div>
-</div>"#,
-            b.row_count
-        ),
-        None => r#"<div id="lab-staged-banner" class="lab-staged-banner" role="status" hidden>
-  <span>Staged plan ready: <strong id="lab-staged-count">0</strong> row(s)</span>
+  <div id="lab-suspect-slot" class="lab-soundness-slot"{suspect_hidden}>
+    <span class="lab-dot warn" aria-hidden="true"></span>
+    <span><strong id="lab-suspect-count">{warn_cnt}</strong> cited item(s) need a check in this note</span>
+    <div class="lab-banner-actions">
+      <button type="button" class="lab-mini-btn" data-open-bench="touchpoints">Inspect flagged</button>
+    </div>
+  </div>
+</div>
+<div id="lab-sync-strip" class="lab-sync-strip" role="status" hidden>
+  <span class="lab-dot info" aria-hidden="true"></span>
+  <span id="lab-sync-msg">Updated on disk by external tool</span>
   <div class="lab-banner-actions">
-    <button type="button" class="lab-mini-btn primary" id="lab-review-plan-btn">Review</button>
-    <button type="button" class="lab-mini-btn" id="lab-dismiss-plan-btn">Dismiss</button>
+    <button type="button" class="lab-mini-btn" id="lab-sync-reload-btn">Reload view</button>
+    <button type="button" class="lab-mini-btn" id="lab-sync-dismiss-btn">Dismiss</button>
   </div>
 </div>"#
-            .to_string(),
-    };
+    );
 
-    let head_controls =
-        render_lab_header_controls(active_note, is_explore, trail_meta.status, mode);
+    let head_controls = render_lab_header_controls(HeaderControlsCtx {
+        note: active_note,
+        is_explore,
+        trail_status: trail_meta.status,
+        mode,
+        fig_cnt: assets.len(),
+        scr_cnt: scripts.len(),
+        tp_cnt: touchpoints.len(),
+        warn_cnt,
+    });
     let modals = render_lab_modals(td, active_file, &scripts, mode);
 
     let scripts_json: Vec<serde_json::Value> = scripts
@@ -906,23 +1148,40 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
     });
     let meta_json = json_for_script(&meta_payload);
 
+    let head_title_el = if is_markdown_note {
+        format!(
+            r#"<span class="lab-crumb-title truncate" title="notes/{file_esc}">{title_esc}</span>"#,
+            file_esc = escape_html(active_file),
+            title_esc = escape_html(&title_str),
+        )
+    } else {
+        format!(
+            r#"<h1 class="truncate">{title_esc}</h1><code class="lab-head-path muted small">notes/{file_esc}</code>"#,
+            file_esc = escape_html(active_file),
+            title_esc = escape_html(&title_str),
+        )
+    };
+    let default_hide_right_attrs = if is_markdown_note {
+        r#" data-default-hide-right="1" data-hide-right="1""#
+    } else {
+        ""
+    };
+
     let body_inner = format!(
-        r#"<div class="shell-3col lab-shell" data-lab-thread="{slug}" data-lab-file="{file_esc}">
+        r#"<div class="shell-3col lab-shell" data-lab-thread="{slug}" data-lab-file="{file_esc}"{default_hide_right_attrs}>
   {left_rail}
   <div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize trails sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>
   <main class="center-pane lab-center">
-    {merkle_strip}
     <div class="center-head lab-head">
       <div class="center-head-row lab-head-row">
         <div class="lab-head-title-wrap">
           {rail_popover}
-          <h1 class="truncate">{title_esc}</h1>
-          <code class="lab-head-path muted small">notes/{file_esc}</code>
+          {head_title_el}
         </div>
         {head_controls}
       </div>
     </div>
-    {staged_banner}
+    {soundness_strip}
     <div id="lab-conflict-bar" class="lab-conflict-bar" role="alert" hidden>
       <span>Trail changed on disk while you had unsaved edits.</span>
       <div class="lab-banner-actions">
@@ -942,7 +1201,6 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
 <script type="application/json" id="lab-note-meta">{meta_json}</script>
 <script src="/assets/js/notes.js" defer></script>"#,
         file_esc = escape_html(active_file),
-        title_esc = escape_html(&title_str),
     );
 
     page_shell(

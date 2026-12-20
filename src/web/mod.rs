@@ -72,7 +72,7 @@ async fn security_headers_middleware(
 fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
     use handlers::{
         jobs, ledger, library, library_api, library_erratum, library_sources, library_verify,
-        notes, threads, workbench, workbench_jobs,
+        notes, notes_assets, threads, workbench, workbench_jobs,
     };
 
     let mut routes = vec![
@@ -280,6 +280,13 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             "/t/{thread}/notes/asset/revert",
             Method::POST,
             post(notes::revert_figure_handler),
+        ),
+        (
+            "/t/{thread}/notes/asset/upload",
+            Method::POST,
+            post(notes_assets::upload_figure_handler).layer(axum::extract::DefaultBodyLimit::max(
+                5 * 1024 * 1024 + 64 * 1024,
+            )),
         ),
         (
             "/t/{thread}/notes/scripts/run",
@@ -571,7 +578,7 @@ fn local_edit_route_specs() -> Vec<(&'static str, Method)> {
 pub fn build_router(state: Arc<AppState>) -> Router {
     use handlers::{
         jobs, ledger, library, library_api, library_erratum, library_pdf, manuscript, notes,
-        routes, threads, workbench,
+        notes_assets, routes, threads, workbench,
     };
 
     let read_routes = Router::new()
@@ -638,7 +645,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/t/{thread}/notes/touchpoints",
             get(notes::lab_touchpoints_handler),
         )
-        .route("/t/{thread}/notes/brief", get(notes::note_brief_handler))
+        .route(
+            "/t/{thread}/notes/brief",
+            get(notes_assets::note_brief_handler),
+        )
+        .route(
+            "/t/{thread}/notes/ac-index",
+            get(notes_assets::lab_ac_index_handler),
+        )
         .route("/t/{thread}/routes", get(routes::routes_handler))
         .route("/t/{thread}/ledger", get(ledger::ledger_handler))
         .route("/t/{thread}/pdf/{*path}", get(notes::pdf_handler))

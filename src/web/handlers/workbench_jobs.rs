@@ -1,8 +1,7 @@
 use super::workbench::{format_web_fidelity_error, parse_web_fidelity_target};
 use crate::drivers::load_drivers;
 use crate::markdown::{
-    escape_html, render_markdown_in_workspace, render_markdown_with_deps,
-    render_markdown_with_math, render_note_markdown_in_workspace,
+    escape_html, render_markdown_in_workspace, render_markdown_with_deps, render_markdown_with_math,
 };
 use crate::model::*;
 use crate::referee::{
@@ -992,6 +991,21 @@ pub async fn preview_claim_handler(
     }
 }
 
+fn escape_non_ascii_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch as u32 <= 0x7e && ch >= ' ' {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
 pub async fn preview_md_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1004,11 +1018,46 @@ pub async fn preview_md_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "invalid thread slug").into_response();
     }
-    let html = match crate::web::http::load_ws_api(&state) {
-        Ok(w) => render_note_markdown_in_workspace(&form.raw_text, &w, &thread),
+    let html = match crate::web::http::load_ws_cached(&state) {
+        Ok(cw) => {
+            let eval = cw.eval();
+            let runnable = cw
+                .ws
+                .threads
+                .get(&thread)
+                .map(|td| crate::web::views::collect_runnable_scripts_set(&cw.ws, td));
+            crate::markdown::render_note_markdown_with_opts(
+                &form.raw_text,
+                &cw.ws,
+                &thread,
+                crate::markdown::NoteRenderOpts {
+                    eval: Some(&eval),
+                    mode: crate::markdown::NoteRenderMode::LocalEdit,
+                    runnable_scripts: runnable.as_ref(),
+                },
+            )
+        }
         Err(_) => render_markdown_with_math(&form.raw_text),
     };
-    Html(html).into_response()
+    let lint_issues: Vec<serde_json::Value> =
+        crate::markdown::lint_card_markdown_file(&form.raw_text)
+            .into_iter()
+            .filter(|w| w.code == "unclosed_math_delimiter")
+            .take(5)
+            .map(|w| {
+                serde_json::json!({
+                    "line": w.line,
+                    "message": w.message,
+                })
+            })
+            .collect();
+    let trigger_raw = serde_json::json!({ "lab-math-warn": lint_issues }).to_string();
+    let trigger_ascii = escape_non_ascii_json(&trigger_raw);
+    let mut resp_hdrs = HeaderMap::new();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&trigger_ascii) {
+        resp_hdrs.insert("hx-trigger", val);
+    }
+    (resp_hdrs, Html(html)).into_response()
 }
 
 pub async fn preview_excerpt_handler(

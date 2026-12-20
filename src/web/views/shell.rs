@@ -365,7 +365,7 @@ pub fn page_shell(
         {new_thread_pop}
         <nav class="nav" aria-label="Main navigation">
           {lab_nav}
-          <a href="{board_href}" data-nav="board" class="{gr_cls}"{gr_cur}>Board</a>
+          <a href="{board_href}" data-nav="board" class="{gr_cls}"{gr_cur}{board_tip}>Board{board_dot}</a>
           <a href="{ledger_href}" class="{led_cls}"{led_cur}>Conventions</a>
           <a href="{lib_href}" class="{lib_cls}"{lib_cur}>Library</a>
           <a href="{ms_href}" class="{ms_cls}"{ms_cur}>Manuscript</a>
@@ -411,6 +411,16 @@ pub fn page_shell(
         },
         gr_cls = if matches!(active_tab, "graph" | "workbench") {
             "active"
+        } else {
+            ""
+        },
+        board_tip = chrome
+            .board_attention
+            .as_deref()
+            .map(|s| format!(r#" title="{}""#, escape_html(s)))
+            .unwrap_or_default(),
+        board_dot = if chrome.board_attention.is_some() {
+            r#"<span class="nav-dot warn" aria-hidden="true"></span>"#
         } else {
             ""
         },
