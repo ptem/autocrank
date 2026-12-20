@@ -18,7 +18,6 @@ pub const FAVICON_PNG: &[u8] = include_bytes!("../../assets/brand/favicon-32.png
 pub const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../../assets/brand/apple-touch-icon.png");
 pub const WORDMARK_SVG_STR: &str =
     include_str!("../../assets/brand/autocrank-wordmark-compact.svg");
-pub const ICON_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-icon.svg");
 pub const KATEX_JS: &[u8] = include_bytes!("../../assets/vendor/katex.min.js");
 pub const KATEX_CSS: &[u8] = include_bytes!("../../assets/vendor/katex.min.css");
 pub const KATEX_AUTORENDER_JS: &[u8] = include_bytes!("../../assets/vendor/auto-render.min.js");
@@ -441,15 +440,6 @@ pub(super) async fn serve_apple_touch_icon() -> impl IntoResponse {
             (header::CACHE_CONTROL, VENDOR_CACHE),
         ],
         APPLE_TOUCH_ICON,
-    )
-}
-pub(super) async fn serve_icon_svg() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "image/svg+xml"),
-            (header::CACHE_CONTROL, VENDOR_CACHE),
-        ],
-        ICON_SVG,
     )
 }
 pub(super) async fn serve_katex_js() -> impl IntoResponse {

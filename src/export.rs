@@ -331,7 +331,6 @@ fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
         ("favicon.svg", assets::FAVICON_SVG),
         ("apple-touch-icon.png", assets::APPLE_TOUCH_ICON),
         ("assets/favicon-32.png", assets::FAVICON_PNG),
-        ("assets/icon.svg", assets::ICON_SVG),
         ("assets/app.css", assets::APP_CSS.as_bytes()),
         ("assets/katex.min.js", assets::KATEX_JS),
         ("assets/katex.min.css", assets::KATEX_CSS),

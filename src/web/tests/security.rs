@@ -92,7 +92,6 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         ("/favicon.svg", "image/svg+xml"),
         ("/assets/favicon-32.png", "image/png"),
         ("/apple-touch-icon.png", "image/png"),
-        ("/assets/icon.svg", "image/svg+xml"),
         ("/assets/katex.min.js", "application/javascript"),
         ("/assets/katex.min.css", "text/css"),
         ("/assets/fonts/KaTeX_Main-Regular.woff2", "font/woff2"),

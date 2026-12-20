@@ -106,7 +106,18 @@
           rustSrc = mkRustSrc pkgs;
         in
         {
-          autocrank = self.packages.${system}.autocrank;
+          # Fold clippy into the build+test check derivation so Cargo dependencies compile once.
+          autocrank = self.packages.${system}.autocrank.overrideAttrs (old: {
+            pname = "autocrank-check";
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clippy ];
+            postCheck = ''
+              ${old.postCheck or ""}
+              ${pkgs.rust.envVars.setEnv} cargo clippy -j "$NIX_BUILD_CORES" \
+                --profile "$cargoCheckType" \
+                --target "${pkgs.stdenv.hostPlatform.rust.rustcTargetSpec}" \
+                --offline --all-targets -- -D warnings
+            '';
+          });
           fmt = pkgs.runCommand "autocrank-fmt-check" {
             nativeBuildInputs = [ pkgs.rustfmt ];
           } ''
@@ -114,24 +125,6 @@
             find src tests -name '*.rs' -exec rustfmt --edition 2024 --check {} +
             mkdir -p $out
           '';
-          clippy = pkgs.rustPlatform.buildRustPackage {
-            pname = "autocrank-clippy";
-            inherit version;
-            src = rustSrc;
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-            };
-            nativeBuildInputs = [ pkgs.clippy pkgs.git ];
-            buildPhase = ''
-              runHook preBuild
-              cargo clippy --offline --all-targets -- -D warnings
-              runHook postBuild
-            '';
-            installPhase = ''
-              mkdir -p $out
-            '';
-            doCheck = false;
-          };
         });
 
       apps = forAllSystems (system: _pkgs: {

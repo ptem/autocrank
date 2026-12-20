@@ -1,3 +1,17 @@
+/* =========================================================================
+   autocrank Workbench Stylesheet (`assets/app.css`)
+   Table of Contents:
+     1. Design Tokens & Color Schemes (Standard, Custom, Balmer)
+     2. Base Shell, Topbar, Settings, Stats, & Unified Controls
+     3. Crank Board, Graph Canvas, Multi-Thread Lanes & Swarm
+     4. Conventions Index & Inspector (`/t/<thread>/ledger`)
+     5. Manuscript Workbench (Proof Loom Studio)
+     6. Card Studio Modal & Workbench Preview
+     7. Library Workbench (Sources | Reader | Verify)
+     8. Research Lab (`/t/<thread>/notes`)
+     9. Shared Markdown + TOML + KaTeX Editor Highlighter (`.ac-hl-*`)
+   ========================================================================= */
+
 :root {
   color-scheme: light dark;
   --ctrl-h-sm: 28px;
@@ -34,6 +48,12 @@
   --primary-tint: #dbeafe;
   --muted-bg: #f1f3f5;
   --brand-accent: #d94e18;
+  --settings-backdrop: rgba(15, 20, 30, 0.34);
+  --card-modal-backdrop: rgba(15, 20, 30, 0.36);
+  --ac-hl-h: #0b0e14;
+  --ac-hl-mdelim: #5a968a;
+  --ac-hl-math-bg: rgba(15, 110, 92, 0.065);
+  --ac-hl-math: #0f6e5c;
   --prose-max-w: 104ch;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --serif: ui-serif, "Charter", "Iowan Old Style", Georgia, Cambria, "Times New Roman", serif;
@@ -47,39 +67,6 @@
 
 :root[data-color-scheme="light"] {
   color-scheme: light;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-color-scheme="light"]) {
-    --bg: #111317;
-    --surface: #15181e;
-    --card: #181b21;
-    --card-hover: #1e222b;
-    --border: #262b35;
-    --border-strong: #394252;
-    --fg: #e7ebf0;
-    --fg-soft: #cfd6e0;
-    --muted: #939eab;
-    --subtle: #8792a4;
-    --primary: #3b82f6;
-    --live: #60a5fa;
-    --live-bg: rgba(96, 165, 250, 0.12);
-    --ink-bg: #e7ebf0;
-    --ink-fg: #111317;
-    --link: #60a5fa;
-    --accent-bg: #202530;
-    --active-row: rgba(59, 130, 246, 0.14);
-    --success: #4ade80;
-    --success-bg: rgba(74, 222, 128, 0.14);
-    --warning: #fbbf24;
-    --warning-bg: rgba(251, 191, 36, 0.15);
-    --error: #f87171;
-    --error-border: rgba(248, 113, 113, 0.72);
-    --error-bg: rgba(248, 113, 113, 0.13);
-    --primary-tint: rgba(96, 165, 250, 0.16);
-    --muted-bg: rgba(147, 158, 171, 0.14);
-    --brand-accent: #e85d26;
-  }
 }
 
 :root[data-color-scheme="dark"] {
@@ -112,6 +99,51 @@
   --primary-tint: rgba(96, 165, 250, 0.16);
   --muted-bg: rgba(147, 158, 171, 0.14);
   --brand-accent: #e85d26;
+  --settings-backdrop: rgba(8, 10, 14, 0.56);
+  --card-modal-backdrop: rgba(8, 10, 14, 0.6);
+  --ac-hl-h: #f8fafc;
+  --ac-hl-mdelim: #5f9e89;
+  --ac-hl-math-bg: rgba(74, 222, 128, 0.065);
+  --ac-hl-math: #9be2c8;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-scheme="light"]) {
+    --bg: #111317;
+    --surface: #15181e;
+    --card: #181b21;
+    --card-hover: #1e222b;
+    --border: #262b35;
+    --border-strong: #394252;
+    --fg: #e7ebf0;
+    --fg-soft: #cfd6e0;
+    --muted: #939eab;
+    --subtle: #8792a4;
+    --primary: #3b82f6;
+    --live: #60a5fa;
+    --live-bg: rgba(96, 165, 250, 0.12);
+    --ink-bg: #e7ebf0;
+    --ink-fg: #111317;
+    --link: #60a5fa;
+    --accent-bg: #202530;
+    --active-row: rgba(59, 130, 246, 0.14);
+    --success: #4ade80;
+    --success-bg: rgba(74, 222, 128, 0.14);
+    --warning: #fbbf24;
+    --warning-bg: rgba(251, 191, 36, 0.15);
+    --error: #f87171;
+    --error-border: rgba(248, 113, 113, 0.72);
+    --error-bg: rgba(248, 113, 113, 0.13);
+    --primary-tint: rgba(96, 165, 250, 0.16);
+    --muted-bg: rgba(147, 158, 171, 0.14);
+    --brand-accent: #e85d26;
+    --settings-backdrop: rgba(8, 10, 14, 0.56);
+    --card-modal-backdrop: rgba(8, 10, 14, 0.6);
+    --ac-hl-h: #f8fafc;
+    --ac-hl-mdelim: #5f9e89;
+    --ac-hl-math-bg: rgba(74, 222, 128, 0.065);
+    --ac-hl-math: #9be2c8;
+  }
 }
 
 :root[data-theme="custom"] {
@@ -164,6 +196,9 @@
   --error-bg: rgba(255, 0, 0, 0.09);
   --primary-tint: rgba(40, 0, 255, 0.10);
   --muted-bg: rgba(82, 92, 117, 0.10);
+  --balmer-edge-clean: #00b8c9;
+  --balmer-edge-warn: #7d00db;
+  --balmer-grid-dot: var(--border);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -172,6 +207,9 @@
     --balmer-bar-bg: #05060a;
     --balmer-active-line: #00efff;
     --brand-accent: #00efff;
+    --balmer-edge-clean: #00efff;
+    --balmer-edge-warn: #b46cff;
+    --balmer-grid-dot: rgba(255, 255, 255, 0.08);
 
     --bg: #08090e;
     --surface: #0d0f17;
@@ -209,6 +247,9 @@
   --balmer-bar-bg: #05060a;
   --balmer-active-line: #00efff;
   --brand-accent: #00efff;
+  --balmer-edge-clean: #00efff;
+  --balmer-edge-warn: #b46cff;
+  --balmer-grid-dot: rgba(255, 255, 255, 0.08);
 
   --bg: #08090e;
   --surface: #0d0f17;
@@ -238,6 +279,10 @@
   --primary-tint: rgba(40, 0, 255, 0.24);
   --muted-bg: rgba(139, 149, 173, 0.14);
 }
+
+/* =========================================================================
+   Base Shell, Topbar, Settings, & Global Controls
+   ========================================================================= */
 
 * {
   box-sizing: border-box;
@@ -1310,15 +1355,7 @@ dialog.settings-dialog[open] {
   flex-direction: column;
 }
 dialog.settings-dialog::backdrop {
-  background: rgba(15, 20, 30, 0.34);
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-color-scheme="light"]) dialog.settings-dialog::backdrop {
-    background: rgba(8, 10, 14, 0.56);
-  }
-}
-:root[data-color-scheme="dark"] dialog.settings-dialog::backdrop {
-  background: rgba(8, 10, 14, 0.56);
+  background: var(--settings-backdrop);
 }
 .settings-dialog-loading {
   padding: 28px;
@@ -2905,6 +2942,23 @@ textarea.code-ed {
 .wikilink-broken:hover {
   border-bottom-color: var(--error);
 }
+a.wikilink-dead {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+a.wikilink-suspect {
+  color: var(--warning);
+  border-bottom: 1px dashed var(--warning);
+}
+.wlink-suf {
+  font-family: var(--mono);
+  font-size: 0.78em;
+  font-weight: 600;
+  margin-left: 3px;
+  text-decoration: none;
+  display: inline-block;
+  color: var(--warning);
+}
 
 /* Right rail sections (hairline dividers, no nested cages) */
 .rail-block {
@@ -3529,25 +3583,12 @@ pre.log-out {
 
 html[data-theme="balmer"] .cb-edge.edge-blocker { stroke: #ff2a2a; }
 html[data-theme="balmer"] .cb-arr-blocker       { fill: #ff2a2a; }
-html[data-theme="balmer"] .cb-edge.edge-clean   { stroke: color-mix(in srgb, #00b8c9 68%, var(--muted)); }
-html[data-theme="balmer"] .cb-arr-clean         { fill: color-mix(in srgb, #00b8c9 68%, var(--muted)); }
-html[data-theme="balmer"] .cb-edge.edge-warn    { stroke: color-mix(in srgb, #7d00db 70%, var(--muted)); }
-html[data-theme="balmer"] .cb-arr-warn          { fill: color-mix(in srgb, #7d00db 70%, var(--muted)); }
-@media (prefers-color-scheme: dark) {
-  html[data-theme="balmer"]:not([data-color-scheme="light"]) .cb-edge.edge-clean { stroke: color-mix(in srgb, #00efff 68%, var(--muted)); }
-  html[data-theme="balmer"]:not([data-color-scheme="light"]) .cb-arr-clean       { fill: color-mix(in srgb, #00efff 68%, var(--muted)); }
-  html[data-theme="balmer"]:not([data-color-scheme="light"]) .cb-edge.edge-warn  { stroke: color-mix(in srgb, #b46cff 70%, var(--muted)); }
-  html[data-theme="balmer"]:not([data-color-scheme="light"]) .cb-arr-warn        { fill: color-mix(in srgb, #b46cff 70%, var(--muted)); }
-  html[data-theme="balmer"]:not([data-color-scheme="light"]) .cb-viewport {
-    background-image: radial-gradient(circle, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
-  }
-}
-html[data-theme="balmer"][data-color-scheme="dark"] .cb-edge.edge-clean { stroke: color-mix(in srgb, #00efff 68%, var(--muted)); }
-html[data-theme="balmer"][data-color-scheme="dark"] .cb-arr-clean       { fill: color-mix(in srgb, #00efff 68%, var(--muted)); }
-html[data-theme="balmer"][data-color-scheme="dark"] .cb-edge.edge-warn  { stroke: color-mix(in srgb, #b46cff 70%, var(--muted)); }
-html[data-theme="balmer"][data-color-scheme="dark"] .cb-arr-warn        { fill: color-mix(in srgb, #b46cff 70%, var(--muted)); }
-html[data-theme="balmer"][data-color-scheme="dark"] .cb-viewport {
-  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+html[data-theme="balmer"] .cb-edge.edge-clean   { stroke: color-mix(in srgb, var(--balmer-edge-clean) 68%, var(--muted)); }
+html[data-theme="balmer"] .cb-arr-clean         { fill: color-mix(in srgb, var(--balmer-edge-clean) 68%, var(--muted)); }
+html[data-theme="balmer"] .cb-edge.edge-warn    { stroke: color-mix(in srgb, var(--balmer-edge-warn) 70%, var(--muted)); }
+html[data-theme="balmer"] .cb-arr-warn          { fill: color-mix(in srgb, var(--balmer-edge-warn) 70%, var(--muted)); }
+html[data-theme="balmer"] .cb-viewport {
+  background-image: radial-gradient(circle, var(--balmer-grid-dot) 1px, transparent 1px);
 }
 
 /* Source provenance & excerpts column: hidden by default (zero layout jump), 130ms peek on Shift.
@@ -8987,15 +9028,7 @@ dialog.card-modal:focus {
   outline: none;
 }
 dialog.card-modal::backdrop {
-  background: rgba(15, 20, 30, 0.36);
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-color-scheme="light"]) dialog.card-modal::backdrop {
-    background: rgba(8, 10, 14, 0.6);
-  }
-}
-:root[data-color-scheme="dark"] dialog.card-modal::backdrop {
-  background: rgba(8, 10, 14, 0.6);
+  background: var(--card-modal-backdrop);
 }
 dialog.card-modal.is-loading .cm-body {
   opacity: 0.55;
@@ -11824,9 +11857,8 @@ dialog.lab-modal::backdrop {
 }
 
 /* =========================================================================
-   Calm Lab Phase 1: topbar attention dot, excerpt modal, 760px doc spine,
-   borderless drawer toggles, inline section editing, SVG modes, script bars,
-   figure drop zone, hover peeks, and semantic wikilink states.
+   Research Lab Extensions: topbar attention dot, excerpt modal, doc spine,
+   drawer toggles, inline section editing, SVG modes, script bars, and peeks
    ========================================================================= */
 
 .nav-dot.warn {
@@ -12477,26 +12509,9 @@ dialog.lab-modal::backdrop {
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
 }
 
-/* Semantic wikilink states (dead-end + suspect source) */
-a.wikilink-dead {
-  text-decoration: line-through;
-  color: var(--muted);
-}
-a.wikilink-suspect {
-  color: var(--warning);
-  border-bottom: 1px dashed var(--warning);
-}
-.wlink-suf {
-  font-family: var(--mono);
-  font-size: 0.78em;
-  font-weight: 600;
-  margin-left: 3px;
-  text-decoration: none;
-  display: inline-block;
-  color: var(--warning);
-}
-
-/* Strict-metric editorial Markdown + TOML + KaTeX backdrop highlighter */
+/* =========================================================================
+   Shared Markdown + TOML + KaTeX Editor Highlighter (`.ac-hl-*`)
+   ========================================================================= */
 .ac-hl-wrap {
   position: relative;
   display: flex;
@@ -12596,40 +12611,18 @@ textarea.ac-hl-ta::selection {
   color: var(--brand-accent);
 }
 .ac-hl-h {
-  color: #0b0e14;
+  color: var(--ac-hl-h);
   box-shadow: inset 0 -1px 0 var(--border-strong);
 }
 .ac-hl-delim {
   color: var(--subtle);
 }
 .ac-hl-mdelim {
-  color: #5a968a;
+  color: var(--ac-hl-mdelim);
 }
 .ac-hl-math {
-  background: rgba(15, 110, 92, 0.065);
-  color: #0f6e5c;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-color-scheme="light"]) .ac-hl-h {
-    color: #f8fafc;
-  }
-  :root:not([data-color-scheme="light"]) .ac-hl-mdelim {
-    color: #5f9e89;
-  }
-  :root:not([data-color-scheme="light"]) .ac-hl-math {
-    background: rgba(74, 222, 128, 0.065);
-    color: #9be2c8;
-  }
-}
-:root[data-color-scheme="dark"] .ac-hl-h {
-  color: #f8fafc;
-}
-:root[data-color-scheme="dark"] .ac-hl-mdelim {
-  color: #5f9e89;
-}
-:root[data-color-scheme="dark"] .ac-hl-math {
-  background: rgba(74, 222, 128, 0.065);
-  color: #9be2c8;
+  background: var(--ac-hl-math-bg);
+  color: var(--ac-hl-math);
 }
 .ac-hl-link {
   color: var(--link);

@@ -698,7 +698,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/favicon.svg", get(assets::serve_favicon_svg))
         .route("/apple-touch-icon.png", get(assets::serve_apple_touch_icon))
         .route("/assets/favicon-32.png", get(assets::serve_favicon_png))
-        .route("/assets/icon.svg", get(assets::serve_icon_svg))
         .route("/assets/app.css", get(assets::serve_app_css))
         .route("/assets/js/{name}", get(assets::serve_app_js))
         .route("/assets/katex.min.js", get(assets::serve_katex_js))
