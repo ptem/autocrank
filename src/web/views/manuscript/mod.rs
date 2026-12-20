@@ -304,8 +304,13 @@ pub fn render_manuscript_page(
     } else {
         " hidden"
     };
+    let engine_str = if insp.manifest.engine == crate::manuscript::ManuscriptEngine::Typst {
+        "typst"
+    } else {
+        "tex"
+    };
     let body = format!(
-        r##"<div class="ms-loom-shell ms-shell" id="ms-shell" data-ms-slug="{slug_esc}" data-static-prefix="">
+        r##"<div class="ms-loom-shell ms-shell" id="ms-shell" data-ms-slug="{slug_esc}" data-ms-engine="{engine_str}" data-static-prefix="">
   <main class="ms-loom-main" id="ms-center">{center_html}</main>
   <div class="ms-gates-backdrop" id="ms-gates-backdrop"{drawer_hidden}></div>
   <div class="ms-gates-drawer" id="ms-right" role="dialog" aria-modal="true" tabindex="-1"{drawer_hidden} aria-label="Publication gates">{right_html}</div>

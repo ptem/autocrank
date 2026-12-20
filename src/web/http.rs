@@ -334,6 +334,24 @@ pub(crate) fn load_ws_api(state: &AppState) -> Result<Arc<Workspace>, Response> 
     load_ws_cached_api(state).map(|cw| Arc::clone(&cw.ws))
 }
 
+/// Fresh (uncached) workspace loader for JSON mutation handlers: returns `409 Conflict` JSON
+/// when an active Git merge conflict (`MERGE_HEAD`) breaks workspace parsing.
+pub(crate) fn load_ws_json(state: &AppState) -> Result<Workspace, Response> {
+    Workspace::load(&state.root).map_err(|e| {
+        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
+            json_error(
+                StatusCode::CONFLICT,
+                "Workspace has an unresolved Git merge conflict. Open /sync to resolve.",
+            )
+        } else {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("workspace load failed: {e:#}"),
+            )
+        }
+    })
+}
+
 pub(crate) fn require_thread<'a>(
     ws: &'a Workspace,
     thread: &str,

@@ -89,7 +89,7 @@ pub async fn library_pdf_page_handler(
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|inm| inm.trim() == etag || inm.split(',').any(|p| p.trim() == etag))
+        .is_some_and(|inm| crate::web::types::etag_matches(inm, &etag))
     {
         let mut hdrs = HeaderMap::new();
         hdrs.insert(

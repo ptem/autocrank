@@ -7,7 +7,7 @@ use crate::swarm::{
 };
 use crate::web::http::{json_error, load_ws_cached_api, verify_mutation_json};
 use crate::web::state::AppState;
-use crate::workspace::{Workspace, is_valid_slug};
+use crate::workspace::is_valid_slug;
 use axum::{
     Json,
     extract::{Path as AxPath, Query, State},
@@ -57,15 +57,9 @@ pub async fn start_swarm_handler(
         return resp;
     }
 
-    let ws = match Workspace::load(&state.root) {
+    let ws = match crate::web::http::load_ws_json(&state) {
         Ok(ws) => ws,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("workspace load failed: {e:#}") })),
-            )
-                .into_response();
-        }
+        Err(resp) => return resp,
     };
     let eff = crate::settings::load_effective_settings(&ws);
     let (def_dev_effort, def_ref_effort) = (eff.default_dev_effort, eff.default_referee_effort);

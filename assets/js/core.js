@@ -361,8 +361,50 @@ function reloadPreservingScroll() {
   } catch (_) {}
   location.reload();
 }
+window.Autocrank.reloadPreservingScroll = reloadPreservingScroll;
 
-window.Autocrank.dirty = false;
+window.Autocrank.toast = function (msg, isErr) {
+  var existing = document.querySelector("#cm-toast, #lib-toast, #ms-toast, #ac-global-toast");
+  var host = existing;
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "ac-global-toast";
+    host.className = "cm-toast";
+    host.setAttribute("role", "status");
+    host.setAttribute("aria-live", "polite");
+    document.body.appendChild(host);
+  }
+  host.textContent = String(msg || "");
+  host.classList.toggle("is-err", !!isErr);
+  host.classList.add("is-show");
+  host.hidden = false;
+  clearTimeout(host._acToastTimer);
+  host._acToastTimer = setTimeout(function () {
+    host.classList.remove("is-show");
+  }, isErr ? 4500 : 2600);
+};
+
+var _acLegacyDirty = false;
+var _acDirtyScopes = Object.create(null);
+Object.defineProperty(window.Autocrank, "dirty", {
+  configurable: true,
+  enumerable: true,
+  get: function () {
+    if (_acLegacyDirty) return true;
+    for (var k in _acDirtyScopes) {
+      if (_acDirtyScopes[k]) return true;
+    }
+    return false;
+  },
+  set: function (v) {
+    _acLegacyDirty = !!v;
+  }
+});
+window.Autocrank.dirtyScope = function (id, isDirty) {
+  if (!id) return;
+  if (isDirty) _acDirtyScopes[id] = true;
+  else delete _acDirtyScopes[id];
+};
 window.addEventListener("beforeunload", function (e) {
   if (window.Autocrank.dirty) {
     e.preventDefault();

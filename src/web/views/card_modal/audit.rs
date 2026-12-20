@@ -787,7 +787,7 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
         let mut conv_rows = String::new();
         for key in &ctx.doc.frontmatter.conventions {
             if let Some((cv, _, _)) = eff_convs.get(key) {
-                let sym = render_markdown_with_math(&cv.symbol);
+                let sym = crate::web::views::ledger_sym::render_convention_symbol_html(&cv.symbol);
                 let def = render_markdown_with_math(&cv.definition);
                 let sn = cv
                     .source_notation

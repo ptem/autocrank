@@ -628,59 +628,8 @@ fn fold_accent_to_ascii(c: char) -> char {
     }
 }
 
-/// Strip outer trusted LaTeX theorem environments (`\begin{lemma}[...]\label{...}...\end{lemma}`)
-/// at display time only so Reader/Verify/Preview never print raw wrapper commands in prose.
-/// Keeps `\begin{conjecture}` explicit by prefixing `**Conjecture.** `.
-pub(super) fn unwrap_tex_env_for_display(verbatim: &str) -> String {
-    let trimmed = verbatim.trim();
-    let Some(rest) = trimmed.strip_prefix("\\begin{") else {
-        return trimmed.to_string();
-    };
-    let Some(close_brace) = rest.find('}') else {
-        return trimmed.to_string();
-    };
-    let env_name = rest[..close_brace].trim();
-    let end_tag = format!("\\end{{{env_name}}}");
-    let Some(inner_with_opt) = rest[close_brace + 1..].strip_suffix(&end_tag) else {
-        return trimmed.to_string();
-    };
-    let env_lower = env_name.to_ascii_lowercase();
-    let is_conjecture = env_lower.contains("conj") || env_lower.contains("open");
-    let is_theorem_like = is_conjecture
-        || matches!(
-            env_lower.trim_end_matches('*'),
-            "theorem"
-                | "thm"
-                | "lemma"
-                | "lem"
-                | "proposition"
-                | "prop"
-                | "corollary"
-                | "cor"
-                | "definition"
-                | "defn"
-                | "def"
-                | "remark"
-                | "rem"
-                | "claim"
-                | "fact"
-                | "example"
-                | "ex"
-                | "observation"
-                | "obs"
-                | "sublemma"
-                | "scholium"
-        );
-    if !is_theorem_like {
-        return trimmed.to_string();
-    }
-    let clean = crate::library::clean_tex_env_inner(inner_with_opt);
-    if is_conjecture {
-        format!("**Conjecture.** {clean}")
-    } else {
-        clean
-    }
-}
+#[cfg(test)]
+use crate::library::unwrap_tex_env_for_display;
 
 /// Remove the `- Suspect (...): <reason>` line already surfaced in `suspect_reason` from
 /// display `notes_html` so Verify/Preview/Reader never print the same sentence twice.

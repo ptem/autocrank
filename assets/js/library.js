@@ -2090,6 +2090,7 @@
         if (st.openDepPeeks.size) { st.openDepPeeks.clear(); L.renderAll({ preserveScroll: true, skipUrl: true }); return; }
         if ((st.editingFullKey || st.editingNoteKey) && !L.isAnyDialogOpen()) {
           if (inInput) { ev.target.blur(); L.showToast("Press Esc again to cancel edit"); return; }
+          if (!L.confirmDiscardDirty()) return;
           st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.Autocrank.dirty = false;
           L.renderAll({ preserveScroll: true, skipUrl: true });
           return;
@@ -2209,7 +2210,10 @@
       if (!L.patchNotesInPlace || !L.patchNotesInPlace(nk)) L.renderAll({ preserveScroll: true, skipUrl: true });
     } else if (a === "edit-full") { st.editingFullKey = el.getAttribute("data-key"); st.editingNoteKey = null; L.renderAll({ preserveScroll: true, skipUrl: true }); var ta = L.byId("lib-he-stmt"); if (ta) ta.focus(); }
     else if (a === "edit-note") { st.editingNoteKey = el.getAttribute("data-key"); st.editingFullKey = null; L.renderAll({ preserveScroll: true, skipUrl: true }); var nta = L.byId("lib-quick-note-ta"); if (nta) nta.focus(); }
-    else if (a === "cancel-edit") { st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.Autocrank.dirty = false; L.renderAll({ preserveScroll: true, skipUrl: true }); }
+    else if (a === "cancel-edit") {
+      if (!L.confirmDiscardDirty()) return;
+      st.editingFullKey = null; st.editingNoteKey = null; st.activeDraft = null; window.Autocrank.dirty = false; L.renderAll({ preserveScroll: true, skipUrl: true });
+    }
     else if (a === "toggle-dark-paper") {
       st.darkPaper = !st.darkPaper;
       L.savePref("autocrank_lib_dark_paper", st.darkPaper);

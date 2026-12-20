@@ -338,6 +338,216 @@
     return out;
   }
 
+  function findBalancedBraceClose(text, openIdx, len) {
+    var depth = 0;
+    for (var k = openIdx; k < len; k++) {
+      var c = text[k];
+      if (c === "\\" && k + 1 < len) { k++; continue; }
+      if (c === "\n") return -1;
+      if (c === "{") depth++;
+      else if (c === "}") {
+        depth--;
+        if (depth === 0) return k;
+      }
+    }
+    return -1;
+  }
+
+  function highlightTex(raw) {
+    var text = String(raw || "").replace(/\r\n/g, "\n");
+    var len = text.length;
+    var out = "";
+    var i = 0;
+    while (i < len) {
+      var ch = text[i];
+      if (ch === "%") {
+        var nl = text.indexOf("\n", i);
+        var end = nl === -1 ? len : nl;
+        out += sp("ac-hl-fm-delim", text.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (ch === "$" && i + 1 < len && text[i + 1] === "$") {
+        var closeD = findClosingDoubleDollar(text, i + 2, len);
+        if (closeD !== -1) {
+          out += sp("ac-hl-mdelim", "$$") + sp("ac-hl-math", text.slice(i + 2, closeD)) + sp("ac-hl-mdelim", "$$");
+          i = closeD + 2;
+          continue;
+        }
+        out += sp("ac-hl-err", "$$");
+        i += 2;
+        continue;
+      }
+      if (ch === "$") {
+        var lineEnd = text.indexOf("\n\n", i + 1);
+        var lim = lineEnd === -1 ? len : lineEnd;
+        var closeS = findClosingSingleDollar(text, i + 1, lim);
+        if (closeS !== -1) {
+          out += sp("ac-hl-mdelim", "$") + sp("ac-hl-math", text.slice(i + 1, closeS)) + sp("ac-hl-mdelim", "$");
+          i = closeS + 1;
+          continue;
+        }
+        out += sp("ac-hl-err", "$");
+        i += 1;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < len) {
+        var nxt = text[i + 1];
+        if (nxt === "(" || nxt === "[") {
+          var closeSeq = nxt === "(" ? "\\)" : "\\]";
+          var closeM = text.indexOf(closeSeq, i + 2);
+          if (closeM !== -1) {
+            out += sp("ac-hl-mdelim", text.slice(i, i + 2)) + sp("ac-hl-math", text.slice(i + 2, closeM)) + sp("ac-hl-mdelim", closeSeq);
+            i = closeM + 2;
+            continue;
+          }
+          out += sp("ac-hl-err", text.slice(i, i + 2));
+          i += 2;
+          continue;
+        }
+        if (/[A-Za-z]/.test(nxt)) {
+          var j = i + 2;
+          while (j < len && /[A-Za-z*]/.test(text[j])) j++;
+          var cmd = text.slice(i, j);
+          if ((cmd === "\\begin" || cmd === "\\end" || cmd === "\\section" || cmd === "\\section*" || cmd === "\\subsection" || cmd === "\\subsection*" || cmd === "\\label" || cmd === "\\ref" || cmd === "\\eqref" || cmd === "\\cref" || cmd === "\\cite" || cmd === "\\citep" || cmd === "\\citet") && text[j] === "{") {
+            var cb = findBalancedBraceClose(text, j, len);
+            if (cb !== -1) {
+              var isSec = cmd.indexOf("\\section") === 0 || cmd.indexOf("\\subsection") === 0;
+              var isRef = cmd === "\\label" || cmd === "\\ref" || cmd === "\\eqref" || cmd === "\\cref" || cmd.indexOf("\\cite") === 0;
+              var innerHtml = isSec
+                ? '<span class="ac-hl-h">' + renderInlineRange(text, j + 1, cb) + "</span>"
+                : sp(isRef ? "ac-hl-link" : "ac-hl-fm-key", text.slice(j + 1, cb));
+              out += sp("ac-hl-fm-key", cmd) + sp("ac-hl-delim", "{") + innerHtml + sp("ac-hl-delim", "}");
+              i = cb + 1;
+              continue;
+            }
+          }
+          out += sp("ac-hl-fm-key", cmd);
+          i = j;
+          continue;
+        }
+        out += esc(text.slice(i, i + 2));
+        i += 2;
+        continue;
+      }
+      var nextSpecial = i + 1;
+      while (nextSpecial < len && text[nextSpecial] !== "%" && text[nextSpecial] !== "$" && text[nextSpecial] !== "\\") {
+        nextSpecial++;
+      }
+      out += esc(text.slice(i, nextSpecial));
+      i = nextSpecial;
+    }
+    if (text.endsWith("\n")) out += "\u200b";
+    return out;
+  }
+
+  function highlightTypst(raw) {
+    var text = String(raw || "").replace(/\r\n/g, "\n");
+    var len = text.length;
+    var out = "";
+    var i = 0;
+    var atLineStart = true;
+    while (i < len) {
+      var ch = text[i];
+      if (ch === "\n") {
+        out += "\n";
+        i++;
+        atLineStart = true;
+        continue;
+      }
+      if (atLineStart && ch === "=") {
+        var eqEnd = i;
+        while (eqEnd < len && text[eqEnd] === "=") eqEnd++;
+        if (eqEnd < len && text[eqEnd] === " ") {
+          var hNl = text.indexOf("\n", eqEnd);
+          var hEnd = hNl === -1 ? len : hNl;
+          out += sp("ac-hl-h-mark", text.slice(i, eqEnd)) + sp("ac-hl-h", text.slice(eqEnd, hEnd));
+          i = hEnd;
+          atLineStart = false;
+          continue;
+        }
+      }
+      atLineStart = false;
+      if (ch === "/" && text[i + 1] === "/") {
+        var cNl = text.indexOf("\n", i);
+        var cEnd = cNl === -1 ? len : cNl;
+        out += sp("ac-hl-fm-delim", text.slice(i, cEnd));
+        i = cEnd;
+        continue;
+      }
+      if (ch === "/" && text[i + 1] === "*") {
+        var bClose = text.indexOf("*/", i + 2);
+        var bEnd = bClose === -1 ? len : bClose + 2;
+        out += sp("ac-hl-fm-delim", text.slice(i, bEnd));
+        i = bEnd;
+        continue;
+      }
+      if (ch === "`") {
+        var ticks = 1;
+        while (i + ticks < len && text[i + ticks] === "`") ticks++;
+        var delim = text.slice(i, i + ticks);
+        var rClose = text.indexOf(delim, i + ticks);
+        if (rClose !== -1) {
+          var rEnd = rClose + ticks;
+          out += sp(ticks >= 3 ? "ac-hl-fence" : "ac-hl-code", text.slice(i, rEnd));
+          i = rEnd;
+          continue;
+        }
+        out += esc(delim);
+        i += ticks;
+        continue;
+      }
+      if (ch === "$") {
+        var mEnd = i + 1;
+        while (mEnd < len) {
+          if (text[mEnd] === "\\" && mEnd + 1 < len) { mEnd += 2; continue; }
+          if (text[mEnd] === "$") break;
+          mEnd++;
+        }
+        if (mEnd < len && text[mEnd] === "$") {
+          out += sp("ac-hl-mdelim", "$") + sp("ac-hl-math", text.slice(i + 1, mEnd)) + sp("ac-hl-mdelim", "$");
+          i = mEnd + 1;
+          continue;
+        }
+        out += sp("ac-hl-err", "$");
+        i++;
+        continue;
+      }
+      if (ch === "#" && i + 1 < len && /[A-Za-z_]/.test(text[i + 1])) {
+        var idEnd = i + 2;
+        while (idEnd < len && /[A-Za-z0-9_-]/.test(text[idEnd])) idEnd++;
+        out += sp("ac-hl-fm-key", text.slice(i, idEnd));
+        i = idEnd;
+        continue;
+      }
+      if (ch === "@" && i + 1 < len && /[A-Za-z0-9_-]/.test(text[i + 1])) {
+        var refEnd = i + 2;
+        while (refEnd < len && /[A-Za-z0-9_.:-]/.test(text[refEnd])) refEnd++;
+        out += sp("ac-hl-link", text.slice(i, refEnd));
+        i = refEnd;
+        continue;
+      }
+      if (ch === "<" && i + 1 < len && /[A-Za-z_]/.test(text[i + 1])) {
+        var lblEnd = text.indexOf(">", i + 1);
+        if (lblEnd !== -1 && /^[A-Za-z0-9_.:-]+$/.test(text.slice(i + 1, lblEnd))) {
+          out += sp("ac-hl-link", text.slice(i, lblEnd + 1));
+          i = lblEnd + 1;
+          continue;
+        }
+      }
+      out += esc(ch);
+      i++;
+    }
+    if (text.endsWith("\n")) out += "\u200b";
+    return out;
+  }
+
+  function highlightByMode(raw, mode) {
+    if (mode === "tex") return highlightTex(raw);
+    if (mode === "typst") return highlightTypst(raw);
+    return highlightMarkdownToml(raw);
+  }
+
   // ---- Strict-metric backdrop attachment ----
   var SYNC_PROPS = [
     "fontFamily", "fontSize", "lineHeight", "letterSpacing", "wordSpacing",
@@ -348,10 +558,12 @@
   function attachMdHighlight(ta, opts) {
     if (!ta || ta.tagName !== "TEXTAREA") return null;
     var autoHeight = !!(opts && opts.autoHeight);
+    var mode = (opts && opts.mode) || "md";
     if (ta.__acHlCtrl) {
       if (ta.parentNode && ta.parentNode.classList && ta.parentNode.classList.contains("ac-hl-wrap")) {
         ta.parentNode.classList.toggle("is-auto", autoHeight);
       }
+      ta.__acHlCtrl.setMode(mode);
       ta.__acHlCtrl.sync();
       return ta.__acHlCtrl;
     }
@@ -380,6 +592,7 @@
     ta.classList.add("ac-hl-ta");
 
     var lastRendered = null;
+    var curMode = mode;
     function syncMetrics() {
       var cs = window.getComputedStyle(ta);
       for (var i = 0; i < SYNC_PROPS.length; i++) {
@@ -401,7 +614,7 @@
       var val = ta.value;
       if (force || val !== lastRendered) {
         lastRendered = val;
-        inner.innerHTML = highlightMarkdownToml(val);
+        inner.innerHTML = highlightByMode(val, curMode);
       }
       syncMetrics();
     }
@@ -426,6 +639,10 @@
 
     var ctrl = {
       sync: function () { syncContent(true); },
+      setMode: function (nextMode) {
+        var m = nextMode || "md";
+        if (m !== curMode) { curMode = m; lastRendered = null; }
+      },
       syncMetrics: syncMetrics,
       destroy: function () {
         ta.removeEventListener("input", onInput);

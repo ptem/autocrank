@@ -1,7 +1,6 @@
 use super::{
-    WORKSPACE_MANUSCRIPT_NAMESPACE, evaluate_all_slot_audits, extract_document_body,
-    inspect_manuscript, load_manuscript_slot_receipts, run_manuscript_prechecks_with_slot_evals,
-    strip_autocrank_fence_comments,
+    WORKSPACE_MANUSCRIPT_NAMESPACE, extract_document_body, inspect_manuscript,
+    run_manuscript_prechecks_with_slot_evals, strip_autocrank_fence_comments,
 };
 use crate::drivers::{DriverInvocation, load_drivers};
 use crate::merkle::sha256_bytes;
@@ -379,7 +378,7 @@ pub async fn verify_manuscript_with_options(
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("failed reading manuscript {}", abs.display()))?;
     let file_hash = sha256_bytes(raw.as_bytes());
-    let (ms_insp, ms_slot_evals) = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE
+    let ms_insp = if thread_slug == WORKSPACE_MANUSCRIPT_NAMESPACE
         && let Some((slug, _)) = rel_path
             .strip_prefix("manuscripts/")
             .and_then(|rest| rest.split_once('/'))
@@ -387,11 +386,9 @@ pub async fn verify_manuscript_with_options(
         let ws_eval = crate::merkle::evaluate_workspace(ws);
         let insp = inspect_manuscript(ws, &ws_eval, slug)
             .with_context(|| format!("inspect workspace manuscript `{slug}`"))?;
-        let receipts = load_manuscript_slot_receipts(&ws.root, slug);
-        let evals = evaluate_all_slot_audits(ws, &ws_eval, &insp, &receipts);
-        (Some(insp), Some(evals))
+        Some(insp)
     } else {
-        (None, None)
+        None
     };
     let pre = run_manuscript_prechecks_with_slot_evals(
         &raw,
@@ -399,7 +396,7 @@ pub async fn verify_manuscript_with_options(
         Some(ws),
         td_opt,
         ms_insp.as_ref(),
-        ms_slot_evals.as_ref(),
+        None,
     );
 
     let verify_blockers = pre.seam_audit_blockers();

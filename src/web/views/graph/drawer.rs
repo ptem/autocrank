@@ -374,7 +374,11 @@ pub fn render_excerpt_preview_drawer(
         .display_locator()
         .map(|loc| format!(" &middot; {}", escape_html(&loc)))
         .unwrap_or_default();
-    let rendered = render_markdown_in_workspace(&ex_doc.verbatim_body, ws, default_thread);
+    let rendered = crate::web::views::ui::render_excerpt_display_html(
+        &ex_doc.verbatim_body,
+        ws,
+        default_thread,
+    );
     let notes_html = if ex_doc.notes_section.trim().is_empty() {
         String::new()
     } else {

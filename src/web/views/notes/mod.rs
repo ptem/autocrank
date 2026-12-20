@@ -363,6 +363,7 @@ fn render_manuscript_note_main(
             r##"<button type="button" data-compile-pdf-url="/t/{slug}/compile-pdf" data-compile-pdf-source="{src_rel}" data-compile-pdf-btn="1" data-compile-warn-dirty="1">{compile_label}</button>"##
         )
     };
+    let ed_mode = if is_typ { "typst" } else { "tex" };
     let editor_col = if mode.is_read_only() {
         format!(
             r#"<div class="ws-editor-col"><pre class="log-out">{}</pre></div>"#,
@@ -378,7 +379,7 @@ fn render_manuscript_note_main(
     <span><code>notes/{f_esc}</code></span>
     <div style="display:flex;gap:6px">{compile_btn}<button type="submit" class="primary">{save_label}</button></div>
   </div>
-  <textarea name="raw_text" class="code-ed" spellcheck="false">{raw}</textarea>
+  <textarea name="raw_text" id="lab-editor" class="code-ed" data-editor-mode="{ed_mode}" spellcheck="false">{raw}</textarea>
 </form>"#,
             csrf = escape_html(csrf_token),
             raw = escape_html(&note.raw_text)

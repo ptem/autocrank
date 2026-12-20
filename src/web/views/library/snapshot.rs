@@ -1,7 +1,6 @@
 use super::meta::{
     assign_canonical_ref_codes, extract_latest_suspect_reason, has_doubt_marker, is_stub_excerpt,
     parse_rosetta_for_source, parse_source_meta, strip_suspect_bullet_from_notes,
-    unwrap_tex_env_for_display,
 };
 use crate::library::{
     EffectiveExcerptStatus, IndexedTexEnvs, MAX_TRANSCRIPT_BYTES, TexDiffLine,
@@ -704,7 +703,9 @@ fn build_library_snapshot_inner(
             SharedConventionItem {
                 key: key.clone(),
                 symbol: cv.symbol.clone(),
-                symbol_html: render_md(&cv.symbol),
+                symbol_html: crate::web::views::ledger_sym::render_convention_symbol_html(
+                    &cv.symbol,
+                ),
                 definition: cv.definition.clone(),
                 definition_html: render_md(&cv.definition),
                 source_notation_html: sn.as_deref().map(render_md),
@@ -828,9 +829,8 @@ pub fn build_source_detail(
             for ck in &doc.frontmatter.conventions {
                 cited_convs.insert(ck.clone());
             }
-            let display_verbatim = unwrap_tex_env_for_display(&doc.verbatim_body);
-            let verbatim_html = rw(render_markdown_in_workspace(
-                &display_verbatim,
+            let verbatim_html = rw(crate::web::views::ui::render_excerpt_display_html(
+                &doc.verbatim_body,
                 ws,
                 &active_thread.slug,
             ));
@@ -964,7 +964,8 @@ fn build_source_notation_maps(
         let is_cited = cited_convs.contains(key);
         let Some(m) = matched else {
             if is_cited {
-                let symbol_html = rw(render_markdown_in_workspace(&cv.symbol, ws, thread_slug));
+                let symbol_html =
+                    crate::web::views::ledger_sym::render_convention_symbol_html(&cv.symbol);
                 notation_maps.push(SourceNotationMapItem {
                     key: key.to_string(),
                     symbol: cv.symbol.clone(),
@@ -982,7 +983,7 @@ fn build_source_notation_maps(
         if !m.applies_specifically && !is_cited {
             continue;
         }
-        let symbol_html = rw(render_markdown_in_workspace(&cv.symbol, ws, thread_slug));
+        let symbol_html = crate::web::views::ledger_sym::render_convention_symbol_html(&cv.symbol);
         let expr_html = rw(render_markdown_in_workspace(&m.expr, ws, thread_slug));
         notation_maps.push(SourceNotationMapItem {
             key: key.to_string(),

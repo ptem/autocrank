@@ -896,11 +896,15 @@
   var labEditorScope = null;
   var labAc = null;
   if (editor && !isReadOnly) {
-    editor.addEventListener("focus", function () { ensureAcIndex(); }, { once: true });
+    var editorMode = editor.getAttribute("data-editor-mode") || "md";
+    if (editorMode === "md") {
+      editor.addEventListener("focus", function () { ensureAcIndex(); }, { once: true });
+    }
     if (window.Autocrank.mdEditor) {
       labEditorScope = window.Autocrank.mdEditor.mount(editor, {
+        mode: editorMode,
         autoHeight: false,
-        ac: labMdAcOpts
+        ac: editorMode === "md" ? labMdAcOpts : { slash: false, macros: editorMode === "tex" }
       });
       labAc = labEditorScope ? labEditorScope.ac : null;
     }
@@ -1299,9 +1303,14 @@
       firstText = kInfo.firstText;
     } else if (lints.length > 0) {
       var lw = lints[0];
-      firstText = String(lw);
-      var lm = /line\s+(\d+)/i.exec(firstText);
-      if (lm) jumpLine = parseInt(lm[1], 10);
+      if (lw && typeof lw === "object") {
+        firstText = (lw.line ? ("Line " + lw.line + ": ") : "") + String(lw.message || "Math lint warning");
+        if (typeof lw.line === "number" && lw.line > 0) jumpLine = lw.line;
+      } else {
+        firstText = String(lw);
+        var lm = /line\s+(\d+)/i.exec(firstText);
+        if (lm) jumpLine = parseInt(lm[1], 10);
+      }
     }
     bar.appendChild(dom.el("span", {
       class: "lab-err-msg",
@@ -1340,6 +1349,9 @@
     if (sec.scope && sec.scope.destroy) sec.scope.destroy();
     if (sec.wrapEl && sec.wrapEl.parentNode) sec.wrapEl.parentNode.removeChild(sec.wrapEl);
     (sec.hiddenEls || []).forEach(function (el) { el.hidden = false; });
+    if (typeof window.Autocrank.dirtyScope === "function") {
+      window.Autocrank.dirtyScope("lab-inline-sec", false);
+    }
     state.inlineSec = null;
     return true;
   }
@@ -1403,6 +1415,7 @@
     var ta = dom.el("textarea", {
       class: "lab-inline-sec-ta mono",
       spellcheck: "false",
+      "data-no-dirty": "1",
       "aria-label": "Edit section markdown",
     });
     ta.value = origText;
@@ -1457,6 +1470,9 @@
     ta.addEventListener("input", function () {
       autoResizeTextarea(ta);
       if (secScope) secScope.refreshMetrics();
+      if (typeof window.Autocrank.dirtyScope === "function") {
+        window.Autocrank.dirtyScope("lab-inline-sec", ta.value !== origText);
+      }
     });
     ta.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape") {
@@ -2118,6 +2134,16 @@
   var spawnText = document.getElementById("lab-spawn-text");
   var spawnErr = document.getElementById("lab-spawn-err");
 
+  var spawnEditorScope = null;
+  if (spawnDlg) {
+    spawnDlg.addEventListener("close", function () {
+      if (spawnEditorScope) {
+        spawnEditorScope.destroy();
+        spawnEditorScope = null;
+      }
+    });
+  }
+
   document.querySelectorAll("[data-lab-open-spawn]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       if (!spawnDlg || isReadOnly) return;
@@ -2126,6 +2152,15 @@
       if (spawnSlug) spawnSlug.value = "";
       if (spawnText) spawnText.value = state.selectedText || "";
       spawnDlg.showModal();
+      if (spawnEditorScope) spawnEditorScope.destroy();
+      if (window.Autocrank.mdEditor) {
+        ensureAcIndex();
+        spawnEditorScope = window.Autocrank.mdEditor.mount(spawnDlg, {
+          selector: "#lab-spawn-text",
+          autoHeight: true,
+          ac: labMdAcOpts
+        });
+      }
       if (spawnTitle) spawnTitle.focus();
     });
   });

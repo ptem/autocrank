@@ -1,7 +1,7 @@
 use super::super::shell::AccessMode;
 use crate::frontier::compute_signoff_queue;
 use crate::library::parse_source_ref;
-use crate::markdown::{escape_html, render_markdown_in_workspace};
+use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::TaintCategory;
 use crate::workspace::Workspace;
@@ -65,7 +65,11 @@ fn render_excerpt_signoff_row(
             .get(sid)
             .map(|s| s.citation.as_str())
             .unwrap_or(sid);
-        let body_html = render_markdown_in_workspace(&ex_doc.body, ws, thread_slug);
+        let body_html = crate::web::views::ui::render_excerpt_display_html(
+            &ex_doc.verbatim_body,
+            ws,
+            thread_slug,
+        );
         let verify_btn = if !mode.is_read_only() && !is_verified && !ex_doc.frontmatter.suspect {
             let orig_status =
                 if ex_doc.frontmatter.status == crate::model::ExcerptStatus::OcrUnverified {
@@ -204,7 +208,11 @@ fn render_suspect_source_row(
     <summary class="small muted">Preview excerpt text</summary>
     <div class="prose cb-modal-excerpt-body">{}</div>
   </details>"#,
-                render_markdown_in_workspace(&d.body, ws, thread_slug)
+                crate::web::views::ui::render_excerpt_display_html(
+                    &d.verbatim_body,
+                    ws,
+                    thread_slug,
+                )
             )
         })
         .unwrap_or_default();

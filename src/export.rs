@@ -344,6 +344,7 @@ fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
     const EDIT_ONLY_JS: &[&str] = &[
         "textarea-ac.js",
         "md-highlight.js",
+        "md-editor.js",
         "card-modal.js",
         "card-modal-editor.js",
         "swarm-strip.js",
@@ -450,7 +451,7 @@ fn copy_thread_pdfs(
     Ok(())
 }
 
-const EXPORTED_FIG_META_CSP: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">"#;
+const EXPORTED_FIG_META_CSP: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">"#;
 
 fn inject_figure_meta_csp(raw_html: &str) -> String {
     let lower = raw_html.to_ascii_lowercase();
@@ -500,8 +501,14 @@ fn copy_note_figures_rec(
         return Ok(());
     };
     for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             copy_note_figures_rec(base, &p, asset_root, stats)?;
             continue;
         }

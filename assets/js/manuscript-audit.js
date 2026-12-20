@@ -680,6 +680,9 @@
       ta.style.minHeight = h + "px";
       ta.style.height = h + "px";
       ta.style.flex = prevFlex;
+      if (ta.__acHlCtrl && typeof ta.__acHlCtrl.syncMetrics === "function") {
+        ta.__acHlCtrl.syncMetrics();
+      }
     }
 
     function growDrawerTextareas(drawer) {
@@ -872,7 +875,14 @@
         slab.classList.remove("is-editing");
         if (host) host.hidden = true;
         var oldDrawer = slab.querySelector(".ms-slab-editor");
-        if (oldDrawer) oldDrawer.hidden = true;
+        if (oldDrawer) {
+          oldDrawer.querySelectorAll("textarea").forEach(function (ta) {
+            if (ta.__acHlCtrl && typeof ta.__acHlCtrl.destroy === "function") {
+              try { ta.__acHlCtrl.destroy(); } catch (_) {}
+            }
+          });
+          oldDrawer.hidden = true;
+        }
         if (body) body.hidden = false;
         window.Autocrank.dirty = !!shell.querySelector(".is-editing");
         redrawLoom();
@@ -894,6 +904,12 @@
         if (drawer) {
           observeEditorWidth(drawer);
           growDrawerTextareas(drawer);
+          if (typeof window.Autocrank.attachMdHighlight === "function") {
+            var msMode = shell.getAttribute("data-ms-engine") === "typst" ? "typst" : "tex";
+            drawer.querySelectorAll("textarea.ms-tex-ta").forEach(function (ta) {
+              window.Autocrank.attachMdHighlight(ta, { mode: msMode, autoHeight: true });
+            });
+          }
           refreshEditorFeedback(drawer);
           var firstTa = drawer.querySelector("textarea");
           if (firstTa) {

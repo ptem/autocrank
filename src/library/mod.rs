@@ -19,6 +19,7 @@ pub use lock::*;
 pub use ops::*;
 pub use scan::*;
 pub use search::*;
+pub use tex::unwrap_tex_env_for_display;
 use tex::*;
 
 pub(crate) use crate::fsutil::safe_join_strict_child;

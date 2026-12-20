@@ -760,22 +760,22 @@ pub async fn lab_status_handler(
     });
     let raw = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
     let etag = format!("\"{}\"", &crate::merkle::sha256_bytes(&raw)[..16]);
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        hdrs.insert(header::ETAG, hv);
+    }
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|inm| etag_matches(inm, &etag))
     {
-        return Ok(StatusCode::NOT_MODIFIED.into_response());
+        return Ok((StatusCode::NOT_MODIFIED, hdrs).into_response());
     }
-    let mut hdrs = HeaderMap::new();
     hdrs.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(hv) = HeaderValue::from_str(&etag) {
-        hdrs.insert(header::ETAG, hv);
-    }
     Ok((hdrs, raw).into_response())
 }
 
@@ -1177,15 +1177,9 @@ pub async fn crystallize_single_handler(
     ) {
         return resp;
     }
-    let ws = match Workspace::load(&state.root) {
+    let ws = match crate::web::http::load_ws_json(&state) {
         Ok(w) => w,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(resp) => return resp,
     };
     let routed = route_snippet_for_single_card(&req.statement);
     let mut notes_merged = req.notes.trim().to_string();
@@ -1312,15 +1306,9 @@ pub async fn crystallize_apply_handler(
     ) {
         return resp;
     }
-    let ws = match Workspace::load(&state.root) {
+    let ws = match crate::web::http::load_ws_json(&state) {
         Ok(w) => w,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(resp) => return resp,
     };
     let opts = CrystallizeOpts {
         allow_human_suspect_override: req.allow_suspect_override,
@@ -1473,15 +1461,9 @@ pub async fn run_lab_script_handler(
         )
             .into_response();
     }
-    let ws = match Workspace::load(&state.root) {
+    let ws = match crate::web::http::load_ws_json(&state) {
         Ok(w) => w,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(resp) => return resp,
     };
     let Some(td) = ws.threads.get(&thread) else {
         return (

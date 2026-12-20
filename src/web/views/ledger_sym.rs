@@ -238,7 +238,7 @@ fn split_inline_math_lists(line: &str) -> String {
 /// Render a convention's symbol cell: honors explicit newlines (one `<div class="conv-sym-line">`
 /// per non-empty line) and splits comma/semicolon-separated inline math lists into breakable
 /// KaTeX spans so multi-symbol entries wrap cleanly onto new lines.
-pub(super) fn render_convention_symbol_html(raw: &str) -> String {
+pub(crate) fn render_convention_symbol_html(raw: &str) -> String {
     let lines: Vec<&str> = raw
         .lines()
         .map(str::trim)

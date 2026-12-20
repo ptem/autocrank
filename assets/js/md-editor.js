@@ -229,12 +229,63 @@
     return true;
   }
 
+  var WRAP_PAIRS = { "$": "$", "{": "}", "(": ")" };
+
+  function handleEditorKeydown(ev, ta, acCtrl) {
+    if (!ta || ta.readOnly || ta.disabled) return;
+    if (acCtrl && acCtrl.isOpen && acCtrl.isOpen()) return;
+    var ins = window.Autocrank.insertTextareaText;
+    if (!ins) return;
+
+    // Tab / Shift+Tab line indent/dedent (preserve native undo)
+    if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      var val = ta.value;
+      var s = ta.selectionStart != null ? ta.selectionStart : 0;
+      var e = ta.selectionEnd != null ? ta.selectionEnd : s;
+      if (s === e && !ev.shiftKey) {
+        ins(ta, s, e, "  ");
+        return;
+      }
+      var lineStart = val.lastIndexOf("\n", Math.max(0, s - 1)) + 1;
+      var block = val.slice(lineStart, e);
+      var lines = block.split("\n");
+      var nextLines = lines.map(function (ln) {
+        if (ev.shiftKey) return ln.replace(/^(?:  |\t)/, "");
+        return "  " + ln;
+      });
+      var replaced = nextLines.join("\n");
+      ins(ta, lineStart, e, replaced);
+      try {
+        ta.setSelectionRange(lineStart, lineStart + replaced.length);
+      } catch (_) {}
+      return;
+    }
+
+    // Wrap non-empty selection with $...$, {...}, or (...)
+    if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && WRAP_PAIRS[ev.key]) {
+      var ws = ta.selectionStart;
+      var we = ta.selectionEnd;
+      if (typeof ws === "number" && typeof we === "number" && we > ws) {
+        ev.preventDefault();
+        var openCh = ev.key;
+        var closeCh = WRAP_PAIRS[openCh];
+        var sel = ta.value.slice(ws, we);
+        ins(ta, ws, we, openCh + sel + closeCh);
+        try {
+          ta.setSelectionRange(ws + 1, ws + 1 + sel.length);
+        } catch (_) {}
+      }
+    }
+  }
+
   function mount(root, opts) {
     if (!root) return null;
     var cfg = opts || {};
     var isSingleTa = root.tagName === "TEXTAREA";
     var selector = cfg.selector || "textarea";
     var highlight = cfg.highlight !== false;
+    var mode = cfg.mode || "md";
     var autoHeight = !!cfg.autoHeight;
     var autoGrow = !!cfg.autoGrow;
     var hlCtrls = [];
@@ -252,7 +303,8 @@
       for (var i = 0; i < tas.length; i++) {
         var ta = tas[i];
         var ah = typeof cfg.autoHeightFor === "function" ? !!cfg.autoHeightFor(ta) : autoHeight;
-        var ctrl = window.Autocrank.attachMdHighlight(ta, { autoHeight: ah });
+        var m = typeof cfg.modeFor === "function" ? (cfg.modeFor(ta) || mode) : mode;
+        var ctrl = window.Autocrank.attachMdHighlight(ta, { autoHeight: ah, mode: m });
         if (ctrl) hlCtrls.push(ctrl);
         if (autoGrow && (!cfg.autoGrowSelector || (ta.matches && ta.matches(cfg.autoGrowSelector)))) {
           (function (el) {
@@ -272,6 +324,8 @@
     var matchFn = cfg.match || null;
     if (!matchFn && cfg.ac !== false) {
       var acOpts = typeof cfg.ac === "object" && cfg.ac ? Object.assign({}, cfg.ac) : {};
+      if (acOpts.slash === undefined && mode !== "md") acOpts.slash = false;
+      if (acOpts.macros === undefined && mode === "typst") acOpts.macros = false;
       acOpts.onIndexReady = function (ta) {
         if (acCtrl && ta === document.activeElement) acCtrl.refresh(ta);
       };
@@ -279,6 +333,16 @@
     }
     if (matchFn && typeof window.Autocrank.attachAc === "function") {
       acCtrl = window.Autocrank.attachAc(root, isSingleTa ? { match: matchFn } : { selector: selector, match: matchFn });
+    }
+
+    function onKeyDown(ev) {
+      var t = ev.target;
+      if (!t || t.tagName !== "TEXTAREA") return;
+      if (isSingleTa ? t !== root : !(t.matches && t.matches(selector))) return;
+      handleEditorKeydown(ev, t, acCtrl);
+    }
+    if (cfg.keyHelpers !== false) {
+      root.addEventListener("keydown", onKeyDown);
     }
 
     function onFocusIn(ev) {
@@ -337,6 +401,7 @@
         for (var i = 0; i < hlCtrls.length; i++) hlCtrls[i].syncMetrics();
       },
       destroy: function () {
+        if (cfg.keyHelpers !== false) root.removeEventListener("keydown", onKeyDown);
         if (!isSingleTa) root.removeEventListener("focusin", onFocusIn);
         if (toolbarRoot) {
           toolbarRoot.removeEventListener("mousedown", onToolbarMouseDown);

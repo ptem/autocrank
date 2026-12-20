@@ -661,12 +661,27 @@
     updateFormPreview(symEl, defEl, macEl, document.getElementById("conv-edit-preview"));
   }
 
+  var sandboxEditorScope = null;
+  var formEditorScope = null;
+
   function renderMacrosPanel() {
     var panel = document.getElementById("conv-macros-panel");
     if (!panel) return;
+    if (sandboxEditorScope) {
+      sandboxEditorScope.destroy();
+      sandboxEditorScope = null;
+    }
     var withMac = items.filter(function (x) { return x.macro_cmd && x.macro_exp; });
     var preamble = withMac.map(function (x) {
-      return "\\newcommand{" + x.macro_cmd + "}{" + x.macro_exp + "} % " + x.key;
+      var maxArg = 0;
+      var argRe = /#([1-9])/g;
+      var am;
+      while ((am = argRe.exec(x.macro_exp)) !== null) {
+        var n = parseInt(am[1], 10);
+        if (n > maxArg) maxArg = n;
+      }
+      var arity = maxArg > 0 ? ("[" + maxArg + "]") : "";
+      return "\\newcommand{" + x.macro_cmd + "}" + arity + "{" + x.macro_exp + "} % " + x.key;
     }).join("\n");
 
     if (!state.formula && withMac.length) {
@@ -714,7 +729,15 @@
       renderMath(sout);
     }
     drawSandbox();
-    if (sin) sin.addEventListener("input", drawSandbox);
+    if (sin) {
+      sin.addEventListener("input", drawSandbox);
+      if (window.Autocrank.mdEditor) {
+        sandboxEditorScope = window.Autocrank.mdEditor.mount(sin, {
+          autoHeight: true,
+          ac: { slash: false, macros: true }
+        });
+      }
+    }
   }
 
   function syncToolbar() {
@@ -808,6 +831,7 @@
     state.armedAction = null;
     ensureRightRailOpen();
     syncTabs();
+    if (formEditorScope) formEditorScope.syncAll();
     var sym = document.getElementById("conv-edit-symbol");
     if (sym) sym.focus();
   }
@@ -819,6 +843,7 @@
     state.armedAction = null;
     ensureRightRailOpen();
     syncTabs();
+    if (formEditorScope) formEditorScope.syncAll();
     syncSelectedRow();
     var k = document.getElementById("conv-new-key");
     if (k) k.focus();
@@ -989,6 +1014,14 @@
   if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") document.fonts.ready.then(resyncGutter);
   function boot() {
     initSelection(); syncToolbar(); renderIndex(); syncTabs();
+    if (!readOnly && window.Autocrank.mdEditor) {
+      var railRoot = document.getElementById("conv-right-rail") || document.body;
+      formEditorScope = window.Autocrank.mdEditor.mount(railRoot, {
+        selector: "#conv-edit-symbol, #conv-edit-def, #conv-new-symbol, #conv-new-def",
+        autoHeight: true,
+        ac: { slash: false, macros: true }
+      });
+    }
     var hk = parseHashKey(), el = hk ? document.querySelector('.conv-entry[data-conv-key="' + CSS.escape(hk) + '"]') : null;
     if (el) el.scrollIntoView({ block: "center" });
   }

@@ -838,8 +838,13 @@
       if (row) row.hidden = true;
       if (wrap) wrap.hidden = false;
       if (ta) {
+        ta.dataset.msOrigText = ta.value;
         ta.style.height = "auto";
         ta.style.height = Math.max(66, ta.scrollHeight + 4) + "px";
+        if (typeof window.Autocrank.attachMdHighlight === "function") {
+          var msMode = shell.getAttribute("data-ms-engine") === "typst" ? "typst" : "tex";
+          window.Autocrank.attachMdHighlight(ta, { mode: msMode, autoHeight: true });
+        }
         ta.focus();
         ta.setSelectionRange(ta.value.length, ta.value.length);
       }
@@ -871,6 +876,9 @@
             if (typeof renderAutocrankMath === "function") renderAutocrankMath(ren);
           }
           if (closeAfter) {
+            if (ta.__acHlCtrl && typeof ta.__acHlCtrl.destroy === "function") {
+              try { ta.__acHlCtrl.destroy(); } catch (_) {}
+            }
             blk.classList.remove("is-editing");
             var row = blk.querySelector(".ms-prose-row");
             var wrap = blk.querySelector(".ms-prose-edit-wrap");
@@ -894,6 +902,10 @@
       if (saveFirst) { saveProseBlock(proseId, true); return; }
       var blk = shell.querySelector('.ms-prose-block[data-ms-prose-id="' + CSS.escape(proseId) + '"]');
       if (!blk) return;
+      var closeTa = blk.querySelector("textarea[data-ms-prose-ta]");
+      if (closeTa && closeTa.__acHlCtrl && typeof closeTa.__acHlCtrl.destroy === "function") {
+        try { closeTa.__acHlCtrl.destroy(); } catch (_) {}
+      }
       blk.classList.remove("is-editing");
       var row = blk.querySelector(".ms-prose-row");
       var wrap = blk.querySelector(".ms-prose-edit-wrap");
@@ -914,6 +926,9 @@
           window.Autocrank.dirty = true;
           ta.style.height = "auto";
           ta.style.height = Math.max(66, ta.scrollHeight + 4) + "px";
+          if (ta.__acHlCtrl && typeof ta.__acHlCtrl.syncMetrics === "function") {
+            ta.__acHlCtrl.syncMetrics();
+          }
           var stEl = shell.querySelector('[data-ms-prose-status="' + CSS.escape(pid) + '"]');
           if (stEl) stEl.textContent = "unsaved...";
           if (proseSaveTimers[pid]) clearTimeout(proseSaveTimers[pid]);
@@ -921,7 +936,15 @@
           ctx.redrawBrackets();
         });
         ta.addEventListener("keydown", function (ev) {
-          if (ev.key === "Escape" || ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter")) {
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            var orig = ta.dataset.msOrigText != null ? ta.dataset.msOrigText : ta.value;
+            if (ta.value !== orig && !window.confirm("Discard unsaved prose edits?")) return;
+            ta.value = orig;
+            closeProseEditor(pid, false);
+            return;
+          }
+          if ((ev.metaKey || ev.ctrlKey) && (ev.key === "Enter" || ev.key.toLowerCase() === "s")) {
             ev.preventDefault();
             closeProseEditor(pid, true);
           }
@@ -1246,7 +1269,17 @@
     var rawSaveBtn = document.getElementById("ms-raw-save-btn");
     var rawEditBtn = document.getElementById("ms-raw-edit-toggle");
     if (codePane) codePane.hidden = ui.rawEditing;
-    if (rawTa) rawTa.hidden = !ui.rawEditing;
+    if (rawTa) {
+      rawTa.hidden = !ui.rawEditing;
+      if (ui.view === "tex" && ui.rawEditing) {
+        if (typeof window.Autocrank.attachMdHighlight === "function") {
+          var msMode = shell.getAttribute("data-ms-engine") === "typst" ? "typst" : "tex";
+          window.Autocrank.attachMdHighlight(rawTa, { mode: msMode, autoHeight: false });
+        }
+      } else if (rawTa.__acHlCtrl && typeof rawTa.__acHlCtrl.destroy === "function") {
+        try { rawTa.__acHlCtrl.destroy(); } catch (_) {}
+      }
+    }
     if (rawSaveBtn) rawSaveBtn.hidden = !ui.rawEditing;
     if (rawEditBtn) rawEditBtn.textContent = ui.rawEditing ? "Cancel edit" : "Edit raw TeX";
     if (ui.view === "tex" && texCtl) texCtl.ensureCodePane();

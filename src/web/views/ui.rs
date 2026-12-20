@@ -90,3 +90,14 @@ pub fn render_live_chip(stage_code: &str) -> String {
         code = escape_html(stage_code),
     )
 }
+
+/// Render a Library excerpt verbatim body for HTML display, stripping trusted outer theorem
+/// environments (`\begin{lemma}...\end{lemma}`) before workspace Markdown/KaTeX rendering.
+pub(crate) fn render_excerpt_display_html(
+    verbatim: &str,
+    ws: &crate::workspace::Workspace,
+    default_thread: &str,
+) -> String {
+    let display = crate::library::unwrap_tex_env_for_display(verbatim);
+    crate::markdown::render_markdown_in_workspace(&display, ws, default_thread)
+}

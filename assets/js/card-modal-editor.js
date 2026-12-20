@@ -22,7 +22,10 @@
 
   function syncGlobalDirty(st) {
     var isDirty = !!(editMode && draft && st && analyzeChanges(st).dirty);
-    if (isDirty) {
+    if (typeof window.Autocrank.dirtyScope === "function") {
+      window.Autocrank.dirtyScope("card-modal", isDirty);
+      editorSetDirty = isDirty;
+    } else if (isDirty) {
       window.Autocrank.dirty = true;
       editorSetDirty = true;
     } else if (editorSetDirty) {
