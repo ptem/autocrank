@@ -1950,6 +1950,8 @@ where
 {
     let t0 = Instant::now();
     let (ws_root_canon, notes_canon, figures_canon) = prepare_safe_notes_and_figures(ws, td)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&ws_root_canon, &figures_canon);
     let run_tmp = tempfile::Builder::new()
         .prefix("autocrank-lab-")
         .tempdir()

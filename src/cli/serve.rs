@@ -283,6 +283,7 @@ pub(crate) fn cmdline_looks_like_autocrank_serve(argv: &[String]) -> bool {
     !matches!(next_arg, Some("status" | "stop" | "restart"))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_linux_stat_start_ticks(stat: &str) -> Option<(char, u64)> {
     let (_, after_comm) = stat.rsplit_once(')')?;
     let fields: Vec<&str> = after_comm.split_whitespace().collect();
@@ -357,17 +358,20 @@ pub(crate) fn is_live_autocrank_server(pid: u32) -> bool {
     inspect_process_cmdline(pid).is_some_and(|argv| cmdline_looks_like_autocrank_serve(&argv))
 }
 
-fn is_live_server_entry(entry: &ServerEntry) -> bool {
-    if !is_live_autocrank_server(entry.pid) {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(expected_ticks) = entry.process_start_ticks
-        && read_linux_process_start_ticks(entry.pid) != Some(expected_ticks)
-    {
-        return false;
-    }
+#[cfg(target_os = "linux")]
+fn matches_expected_start_ticks(entry: &ServerEntry) -> bool {
+    entry
+        .process_start_ticks
+        .is_none_or(|expected| read_linux_process_start_ticks(entry.pid) == Some(expected))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn matches_expected_start_ticks(_entry: &ServerEntry) -> bool {
     true
+}
+
+fn is_live_server_entry(entry: &ServerEntry) -> bool {
+    is_live_autocrank_server(entry.pid) && matches_expected_start_ticks(entry)
 }
 
 fn send_unix_signal(pid: u32, sig: &str) -> bool {
