@@ -16,7 +16,7 @@ autocrank init my-research --theme balmer
 cd my-research
 ```
 
-Override the install folder with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.3.2`. On Windows, run inside WSL2 (the Linux `musl` binary runs without extra system libraries).
+Override the install folder with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.4.0`. On Windows, run inside WSL2 (the Linux `musl` binary runs without extra system libraries).
 
 When `nix` is not on `PATH` (or you pass `--no-nix`), `init` skips `flake.nix` and `.envrc`. Your workspace uses whatever `python3`, `elan`/`lean`, `sage`, `gp`, or `pdflatex` is already installed on your machine.
 
@@ -90,7 +90,6 @@ CLAUDE.md                            # pointer + slash-skill index for Claude Co
 .agents/hooks.json                   # PostToolUse check + .evidence guard for Antigravity
 project.toml                         # runners, PDF compiler, default drivers/effort, optional theme
 conventions.toml                     # optional workspace-wide shared notation inherited by all threads
-.autocrank/local.toml                # git-ignored per-repo settings overrides (theme, effort, width)
 .ledger/runs/                        # git-ignored local token & run stats (`autocrank stats`)
 library/
   index.toml                         # papers, books, DOIs, and formal references catalog
@@ -115,7 +114,7 @@ threads/<thread>/
 .evidence/                           # CLI-owned JSON receipts & statement locks (never edit by hand)
 ```
 
-`.gitignore` ignores `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts, **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`.
+`.gitignore` ignores `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts, **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`. Per-repo machine overrides (`local.toml`, `drivers.toml`, and trusted command approvals) live outside the repository under `~/.config/autocrank/repos/<repo-key>/`.
 
 ## 3. Check your environment and optional math tools
 
@@ -148,6 +147,8 @@ gp = ["gp", "-q"]
 sh = ["bash"]
 lean = ["lean"]
 ```
+
+Standard math runners and PDF compilers work out of the box. Any custom `[runners]` or `pdf_compiler` command committed in `project.toml` or `thread.toml` requires one-time local machine approval via `autocrank trust show` and `autocrank trust approve` before `autocrank` executes it.
 
 ## 4. Start and manage the local workbench
 

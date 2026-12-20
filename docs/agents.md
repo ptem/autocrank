@@ -143,7 +143,7 @@ You do not need an Anthropic or OpenAI API key, or a coding-agent CLI, to discus
 
 ## 7. External drivers, unattended `cook`, and local token stats
 
-On `autocrank init`, installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) are always preferred over metered API keys (choosing a cross-family CLI for the referee when multiple are installed, and falling back to direct HTTP APIs only when no CLI is present). You can customize drivers in `~/.config/autocrank/drivers.toml`, per-repo `drivers.toml`, or `/settings`.
+On `autocrank init`, installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) are always preferred over metered API keys (choosing a cross-family CLI for the referee when multiple are installed, and falling back to direct HTTP APIs only when no CLI is present). You can customize drivers in `~/.config/autocrank/drivers.toml`, per-repo `~/.config/autocrank/repos/<repo-key>/drivers.toml`, or `/settings`.
 
 Built-in driver defaults:
 
@@ -232,13 +232,13 @@ Headless Dev workers have no interactive terminal to answer approval prompts. Wi
 #### Your options for managing permissions
 
 1. **Per-workspace first-time opt-in (default):** Unattended Dev permissions start **off** (`allow_unattended_workers = false`). The first time you run Cook in a repository, `autocrank` shows the exact flag for the selected driver and asks you to opt in:
-   - **Web UI (Board Cook modal):** check the inline consent box; submitting saves `allow_unattended_workers = true` to gitignored `.autocrank/local.toml`.
+   - **Web UI (Board Cook modal):** check the inline consent box; submitting saves `allow_unattended_workers = true` to your out-of-repo machine config (`~/.config/autocrank/repos/<repo-key>/local.toml`).
    - **CLI (`autocrank cook`):** answer `[y/N]` once on an interactive terminal, or pass `--allow-unattended` once in non-interactive shells.
    - Consent is **never** read from committed `project.toml`, so cloning someone else's repository cannot pre-enable unattended shell execution on your machine.
 2. **Global opt-in or per-repo revoke in Settings:** Open **Settings** -> **Drivers & Sync** (or `/settings?section=drivers`) and use **Unattended Cook worker permissions**:
    - Under **Global** (`~/.config/autocrank/settings.toml`), switch to **Allow automatically** if you want all workspaces on this machine opted in.
-   - Under **This repo** (`.autocrank/local.toml`), allow a single repo or set **Require opt-in** to override a global opt-in and block unattended workers for an untrusted repo.
-3. **Narrower custom permissions in `drivers.toml`:** If you do not want `--dangerously-skip-permissions` or `--approval-mode yolo`, configure your own permission flags in `~/.config/autocrank/drivers.toml` or gitignored repo `drivers.toml`. When `autocrank` sees an explicit permission flag on a driver (`--permission-mode`, `--allowedTools`/`--allowed-tools`, `--mode`, `--sandbox`/`-s`, `--approval-mode`, `--yolo`/`-y`), it leaves your flags intact, does **not** inject its default flag, and does not prompt for the default override:
+   - Under **This repo** (out-of-repo `~/.config/autocrank/repos/<repo-key>/local.toml`), allow a single repo or set **Require opt-in** to override a global opt-in and block unattended workers for an untrusted repo.
+3. **Narrower custom permissions in `drivers.toml`:** If you do not want `--dangerously-skip-permissions` or `--approval-mode yolo`, configure your own permission flags in `~/.config/autocrank/drivers.toml` or per-repo `~/.config/autocrank/repos/<repo-key>/drivers.toml`. When `autocrank` sees an explicit permission flag on a driver (`--permission-mode`, `--allowedTools`/`--allowed-tools`, `--mode`, `--sandbox`/`-s`, `--approval-mode`, `--yolo`/`-y`), it leaves your flags intact, does **not** inject its default flag, and does not prompt for the default override:
 
 ```toml
 # Example: restrict Claude Code workers to file tools + specific math runners
