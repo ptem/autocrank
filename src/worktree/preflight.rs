@@ -819,3 +819,102 @@ pub async fn commit_workspace_changes_checked(
         skipped_tracked: wt.skipped_tracked,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CardKind, VerificationMode};
+    use crate::test_support::{git_ok, init_git_repo};
+    use crate::workspace::{create_card, init_workspace};
+    use std::fs;
+
+    #[test]
+    fn env_preflight_reports_missing_check_script_and_missing_runner_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "pf-env", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("project.toml"),
+            "name = \"pf-env\"\n\n[runners]\nfake = [\"autocrank_nonexistent_runner_xyz\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n\n[[checks]]\nid = \"missing-script\"\nkind = \"falsification\"\npath = \"checks/does_not_exist.fake\"\nrunner = \"fake\"\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nP.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let report = inspect_targets_env_preflight(&ws, &[("t1".into(), "c1".into())]);
+        let codes: Vec<&str> = report.blockers.iter().map(|b| b.code.as_str()).collect();
+        assert!(
+            codes.contains(&"missing_check_file"),
+            "expected missing_check_file blocker, got {codes:?}"
+        );
+        assert!(
+            codes.contains(&"missing_runner:autocrank_nonexistent_runner_xyz"),
+            "expected missing_runner blocker, got {codes:?}"
+        );
+    }
+
+    #[test]
+    fn env_preflight_passes_when_check_script_and_runner_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "pf-ok", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("project.toml"),
+            "name = \"pf-ok\"\n\n[runners]\nsh = [\"sh\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        fs::write(root.join("threads/t1/checks/ok.sh"), "exit 0\n").unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n\n[[checks]]\nid = \"ok-sh\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nP.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let report = inspect_targets_env_preflight(&ws, &[("t1".into(), "c1".into())]);
+        assert!(
+            report.blockers.is_empty(),
+            "expected zero blockers, got {:?}",
+            report.blockers
+        );
+    }
+
+    #[tokio::test]
+    async fn git_preflight_counts_ignored_untracked_files_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "pf-ign", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        init_git_repo(root);
+        fs::write(root.join(".gitignore"), "*.scratch\n").unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-m", "init"]);
+
+        // Create both an ignored scratch file and an allowlisted untracked file.
+        fs::write(root.join("temp.scratch"), "ignored").unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let report = inspect_git_preflight(&ws, &[("t1".into(), "c1".into())]).await;
+        assert!(
+            report.blockers.is_empty(),
+            "ignored untracked files must not block preflight: {:?}",
+            report.blockers
+        );
+        assert_eq!(report.untracked_ignored_count, 0);
+
+        // Now create a non-gitignored file outside allowlisted workspace paths (e.g. stray.tmp).
+        fs::write(root.join("stray.tmp"), "untracked").unwrap();
+        let report2 = inspect_git_preflight(&ws, &[("t1".into(), "c1".into())]).await;
+        assert!(report2.blockers.is_empty());
+        assert_eq!(
+            report2.untracked_ignored_count, 1,
+            "stray non-allowlisted untracked file should be counted as untracked_ignored_count"
+        );
+    }
+}

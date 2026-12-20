@@ -817,4 +817,47 @@ mod tests {
         assert!(!is_safe_git_oid_or_head("abc123")); // < 7 chars
         assert!(!is_safe_git_oid_or_head(""));
     }
+
+    #[tokio::test]
+    async fn git_show_bytes_opt_and_count_behind_ref_async_cover_binary_and_ref_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let raw_bytes: &[u8] = &[0x00, 0xFF, b'a', b'\n', 0x7F];
+        fs::write(repo.join("bin.dat"), raw_bytes).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c1"]);
+        git(&["branch", "ahead"]);
+        git(&["checkout", "ahead"]);
+        fs::write(repo.join("extra1.txt"), "1").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c2"]);
+        fs::write(repo.join("extra2.txt"), "2").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c3"]);
+        git(&["checkout", "main"]);
+
+        assert_eq!(
+            git_show_bytes_opt(repo, "HEAD:bin.dat").await.as_deref(),
+            Some(raw_bytes)
+        );
+        assert_eq!(git_show_bytes_opt(repo, "HEAD:missing.dat").await, None);
+        assert_eq!(count_behind_ref_async(repo, "main").await, Some(0));
+        assert_eq!(count_behind_ref_async(repo, "ahead").await, Some(2));
+        assert_eq!(
+            count_behind_ref_async(repo, "refs/heads/does-not-exist").await,
+            None
+        );
+    }
 }

@@ -1333,3 +1333,143 @@ pub async fn execute_fidelity_pass(
         },
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CardKind, VerificationMode};
+    use crate::test_support::{git_ok, init_git_repo};
+    use crate::workspace::{create_card, init_workspace};
+    use std::fs;
+
+    #[test]
+    fn git_ref_baseline_merges_root_and_thread_conventions_and_flags_root_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "fid-conv", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("conventions.toml"),
+            "[symbols.gap]\nsymbol = \"\\\\lambda\"\ndefinition = \"Original shared gap.\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\nconventions = [\"gap\"]\n+++\n\n## Statement\n\n$\\lambda > 0$.\n\n## Proof\n\nTrivial.\n",
+        )
+        .unwrap();
+        init_git_repo(root);
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-m", "v1"]);
+
+        // Edit shared root convention AND claim statement.
+        fs::write(
+            root.join("conventions.toml"),
+            "[symbols.gap]\nsymbol = \"\\\\lambda\"\ndefinition = \"Redefined shared gap.\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\nconventions = [\"gap\"]\n+++\n\n## Statement\n\n$\\lambda \\ge 0$.\n\n## Proof\n\nTrivial.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let base =
+            resolve_fidelity_baseline(&ws, "t1", "c1", &FidelityTarget::GitRef("HEAD".into()), 15)
+                .unwrap();
+        assert!(
+            base.convention_diffs
+                .iter()
+                .any(|d| d.contains("gap") && d.contains("Original shared gap")),
+            "expected root convention diff in baseline, got {:?}",
+            base.convention_diffs
+        );
+    }
+
+    #[test]
+    fn git_ref_and_auto_baselines_fail_cleanly_on_non_git_or_unborn_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "fid-nogit", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        let ws = Workspace::load(root).unwrap();
+
+        assert!(
+            resolve_fidelity_baseline(&ws, "t1", "c1", &FidelityTarget::GitRef("HEAD".into()), 15)
+                .is_err()
+        );
+        assert!(resolve_fidelity_baseline(&ws, "t1", "c1", &FidelityTarget::Auto, 15).is_err());
+
+        // Unborn HEAD (git init without any commit) also fails cleanly without panicking.
+        init_git_repo(root);
+        assert!(
+            resolve_fidelity_baseline(&ws, "t1", "c1", &FidelityTarget::GitRef("HEAD".into()), 15)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn excerpt_baseline_flags_thread_shadowing_root_convention_and_missing_excerpt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "fid-ex", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Audited Claim", CardKind::Claim).unwrap();
+
+        // Missing audited_excerpt fails with actionable message.
+        let ws0 = Workspace::load(root).unwrap();
+        let err0 =
+            resolve_fidelity_baseline(&ws0, "t1", "c1", &FidelityTarget::Excerpt, 15).unwrap_err();
+        assert!(err0.to_string().contains("no `audited_excerpt`"));
+
+        // Register source + excerpt + root convention shadowed in thread.
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("ref1"),
+                kind: crate::model::SourceKind::Paper,
+                citation: "Author (2024). Paper.",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/ref1")).unwrap();
+        fs::write(
+            root.join("library/excerpts/ref1/thm1.md"),
+            "+++\ntitle = \"Thm 1\"\nconventions = [\"gap\"]\n+++\n\nEvery $G$ has $\\lambda > 0$.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("conventions.toml"),
+            "[symbols.gap]\nsymbol = \"\\\\lambda\"\ndefinition = \"Shared spectral gap.\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/conventions.toml"),
+            "[symbols.gap]\nsymbol = \"\\\\lambda\"\ndefinition = \"Thread-overridden spectral gap.\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Audited Claim\"\naudited_excerpt = \"ref1#thm1\"\nconventions = [\"gap\"]\n+++\n\n## Statement\n\nEvery $G$ has $\\lambda > 0$.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let base =
+            resolve_fidelity_baseline(&ws1, "t1", "c1", &FidelityTarget::Excerpt, 15).unwrap();
+        assert!(
+            base.convention_diffs
+                .iter()
+                .any(|d| d.contains("shadowed") && d.contains("gap")),
+            "expected thread-shadowed convention warning, got {:?}",
+            base.convention_diffs
+        );
+    }
+}

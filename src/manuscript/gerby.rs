@@ -840,3 +840,140 @@ pub fn export_workspace_to_gerby(
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manuscript::{ManuscriptEngine, PlaceCardOpts, create_manuscript, place_card_op};
+    use crate::merkle::evaluate_workspace;
+    use crate::model::{CardKind, VerificationMode};
+    use crate::workspace::{create_card, init_workspace};
+
+    #[test]
+    fn base36_roundtrip_and_exhaustion_bounds() {
+        assert_eq!(encode_base36_4(0).unwrap(), "0000");
+        assert_eq!(decode_base36_4("0000"), Some(0));
+        assert_eq!(encode_base36_4(35).unwrap(), "000Z");
+        assert_eq!(decode_base36_4("000z"), Some(35));
+        assert_eq!(encode_base36_4(MAX_BASE36_4 - 1).unwrap(), "ZZZZ");
+        assert_eq!(decode_base36_4("ZZZZ"), Some(MAX_BASE36_4 - 1));
+        assert!(encode_base36_4(MAX_BASE36_4).is_err());
+        assert_eq!(decode_base36_4("ABC"), None);
+        assert_eq!(decode_base36_4("AB!D"), None);
+    }
+
+    #[test]
+    fn tag_ledger_preserves_existing_rows_skips_comments_and_mints_without_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let tags_path = dir.path().join("tags/tags");
+        fs::create_dir_all(tags_path.parent().unwrap()).unwrap();
+        fs::write(
+            &tags_path,
+            "# comment line\n\n0002,thm-alpha\nmalformed-line-no-comma\n,empty-tag\n0005,\n0004,thm-beta\n",
+        )
+        .unwrap();
+
+        let mut ledger = GerbyTagLedger::load(&tags_path).unwrap();
+        // Existing labels return their original tag unchanged.
+        assert_eq!(ledger.mint_or_get("thm-alpha").unwrap(), "0002");
+        assert_eq!(ledger.mint_or_get("thm-beta").unwrap(), "0004");
+        assert_eq!(ledger.newly_minted, 0);
+        // New mint advances past the max existing counter (0004 -> 0005).
+        let minted = ledger.mint_or_get("thm-gamma").unwrap();
+        assert_eq!(minted, "0005");
+        assert_eq!(ledger.newly_minted, 1);
+
+        ledger.save(&tags_path).unwrap();
+        let reloaded = GerbyTagLedger::load(&tags_path).unwrap();
+        assert_eq!(
+            reloaded.by_label.get("thm-alpha").map(String::as_str),
+            Some("0002")
+        );
+        assert_eq!(
+            reloaded.by_label.get("thm-gamma").map(String::as_str),
+            Some("0005")
+        );
+    }
+
+    #[test]
+    fn gerby_export_with_backing_includes_helper_appendix_and_mints_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "gerby-bak", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "helper", "Helper Lemma", CardKind::Claim).unwrap();
+        create_card(root, "t1", "main", "Main Theorem", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/main.md"),
+            "+++\ntitle = \"Main Theorem\"\ndeps = [\"t1/helper\"]\n+++\n\n## Statement\n\nMain result.\n\n## Proof\n\nUses [[helper]].\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ws_eval = evaluate_workspace(&ws);
+        create_manuscript(
+            &ws,
+            &ws_eval,
+            "p1",
+            "Paper 1",
+            Vec::new(),
+            ManuscriptEngine::Tex,
+        )
+        .unwrap();
+        let mut manifest = crate::manuscript::load_paper_manifest(root, "p1").unwrap();
+        place_card_op(
+            &ws,
+            &mut manifest,
+            "t1/main",
+            PlaceCardOpts {
+                sec_id: Some("sec-1"),
+                index: None,
+                mode: CardRenderMode::Full,
+                env: CardEnvKind::Auto,
+                allow_duplicate: false,
+            },
+        )
+        .unwrap();
+        // Attach t1/helper as a backing helper on t1/main.
+        let mut attached = false;
+        for sec in &mut manifest.sections {
+            for item in &mut sec.items {
+                if let crate::manuscript::PaperItem::Card { card, backing, .. } = item
+                    && card == "t1/main"
+                {
+                    backing.push("t1/helper".into());
+                    attached = true;
+                }
+            }
+        }
+        assert!(attached, "expected placed t1/main card in manifest");
+        crate::manuscript::save_paper_manifest(root, "p1", &manifest).unwrap();
+        crate::manuscript::sync_manuscript_files(
+            &ws,
+            &ws_eval,
+            "p1",
+            &crate::manuscript::CardSyncAction::PreserveExisting,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let ws2 = Workspace::load(root).unwrap();
+        let eval2 = evaluate_workspace(&ws2);
+        let out_without = dir.path().join("gerby-no-backing");
+        let rep_without =
+            export_manuscript_to_gerby_with_backing(&ws2, &eval2, "p1", &out_without, false, false)
+                .unwrap();
+        let out_with = dir.path().join("gerby-with-backing");
+        let rep_with =
+            export_manuscript_to_gerby_with_backing(&ws2, &eval2, "p1", &out_with, false, true)
+                .unwrap();
+
+        assert_eq!(rep_without.cards_exported, 1);
+        assert_eq!(
+            rep_with.cards_exported, 2,
+            "include_backing=true must export attached backing helper card"
+        );
+        let tags_with = fs::read_to_string(out_with.join("tags/tags")).unwrap();
+        assert!(tags_with.contains("t1-helper"));
+        assert!(tags_with.contains("t1-main"));
+    }
+}

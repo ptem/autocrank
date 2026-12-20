@@ -909,3 +909,135 @@ pub fn merge_thread(
         deleted_src,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CardKind, VerificationMode};
+    use crate::workspace::{
+        create_card, create_thread_with_imports, init_workspace, lock_card_statement,
+    };
+
+    #[test]
+    fn merge_thread_refuses_settled_source_or_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "m-guard", "t1", VerificationMode::Informal).unwrap();
+        create_thread_with_imports(
+            root,
+            "t2",
+            "Thread 2",
+            "Q2",
+            VerificationMode::Informal,
+            Vec::new(),
+        )
+        .unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        settle_thread(root, "t1", true).unwrap();
+
+        let err_src = merge_thread(root, "t1", "t2", false, false).unwrap_err();
+        assert!(
+            err_src
+                .to_string()
+                .contains("source thread `t1` is settled")
+        );
+        let err_dst = merge_thread(root, "t2", "t1", false, false).unwrap_err();
+        assert!(
+            err_dst
+                .to_string()
+                .contains("destination thread `t1` is settled")
+        );
+    }
+
+    #[test]
+    fn set_thread_parked_and_settle_thread_enforce_status_and_formal_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "st-guard", "t1", VerificationMode::Formal).unwrap();
+        create_card(root, "t1", "c1", "Formal Claim", CardKind::Claim).unwrap();
+
+        // Formal thread without a formal_proof check cannot settle even with allow_unrefereed.
+        let formal_err = settle_thread(root, "t1", true).unwrap_err();
+        assert!(
+            formal_err.to_string().contains("formal_proof")
+                || formal_err.to_string().contains("formal"),
+            "unexpected error: {formal_err:#}"
+        );
+
+        // Parking blocks direct settle; unparking then settling blocks direct park.
+        create_thread_with_imports(
+            root,
+            "t2",
+            "Informal",
+            "Q",
+            VerificationMode::Informal,
+            Vec::new(),
+        )
+        .unwrap();
+        set_thread_parked(root, "t2", true).unwrap();
+        let parked_settle_err = settle_thread(root, "t2", true).unwrap_err();
+        assert!(parked_settle_err.to_string().contains("parked"));
+
+        set_thread_parked(root, "t2", false).unwrap();
+        settle_thread(root, "t2", true).unwrap();
+        let park_settled_err = set_thread_parked(root, "t2", true).unwrap_err();
+        assert!(park_settled_err.to_string().contains("settled"));
+    }
+
+    #[test]
+    fn extract_thread_preserves_locked_statement_hash_on_moved_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "ext-lock", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Locked Claim", CardKind::Claim).unwrap();
+        let ws = Workspace::load(root).unwrap();
+        lock_card_statement(&ws, "t1", "c1", false).unwrap();
+        let ws_before = Workspace::load(root).unwrap();
+        let orig_lock = ws_before.threads["t1"].evidence["c1"]
+            .locked_statement_hash
+            .clone()
+            .expect("locked hash before extract");
+
+        extract_thread(
+            root,
+            ExtractThreadOptions {
+                src_thread: "t1",
+                card_inputs: &["c1".into()],
+                new_slug: "t2",
+                title: Some("Extracted"),
+                question: None,
+                mode: None,
+                with_upstream: false,
+                settle: false,
+                allow_unrefereed: false,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+
+        let ws_after = Workspace::load(root).unwrap();
+        assert_eq!(
+            ws_after.threads["t2"].evidence["c1"].locked_statement_hash,
+            Some(orig_lock),
+            "extract_thread must preserve pre-existing locked_statement_hash"
+        );
+    }
+
+    #[test]
+    fn promote_convention_moves_thread_symbol_to_shared_conventions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "conv-prom", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            root.join("threads/t1/conventions.toml"),
+            "[symbols.eps]\nsymbol = \"\\\\varepsilon\"\ndefinition = \"Spectral gap parameter.\"\n",
+        )
+        .unwrap();
+
+        promote_convention(root, "t1", "eps").unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        assert!(ws.conventions.symbols.contains_key("eps"));
+        assert!(!ws.threads["t1"].conventions.symbols.contains_key("eps"));
+    }
+}
