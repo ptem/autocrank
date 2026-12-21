@@ -686,6 +686,24 @@ impl SubcheckStatus {
     }
 }
 
+/// Bounded record of one sandboxed Python/Sage scratchpad execution during a blind referee pass.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RefereeEvalRun {
+    pub lang: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stdout_tail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr_tail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefereeRecord {
     pub verdict: RefereeVerdict,
@@ -717,6 +735,9 @@ pub struct RefereeRecord {
     /// Structured `EXCERPT_COVERAGE` sub-check status when emitted by a blind referee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt_coverage: Option<SubcheckStatus>,
+    /// Sandboxed Python/Sage scratchpad executions run during this blind referee pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eval_runs: Vec<RefereeEvalRun>,
 }
 
 /// Canonical reviewer identifier for deterministic pre-check blockers recorded before invoking an LLM.
@@ -1033,6 +1054,8 @@ pub struct RefereeHistoryEntry {
     pub check_audit: Option<SubcheckStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt_coverage: Option<SubcheckStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eval_runs: Vec<RefereeEvalRun>,
 }
 
 impl RefereeHistoryEntry {
@@ -1074,6 +1097,7 @@ impl RefereeHistoryEntry {
             proof_audit: rec.proof_audit,
             check_audit: rec.check_audit,
             excerpt_coverage: rec.excerpt_coverage,
+            eval_runs: rec.eval_runs.clone(),
         }
     }
 
@@ -1112,6 +1136,7 @@ impl RefereeHistoryEntry {
             .then_with(|| self.proof_audit.cmp(&other.proof_audit))
             .then_with(|| self.check_audit.cmp(&other.check_audit))
             .then_with(|| self.excerpt_coverage.cmp(&other.excerpt_coverage))
+            .then_with(|| self.eval_runs.cmp(&other.eval_runs))
     }
 }
 
@@ -2199,6 +2224,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         }
     }
 
@@ -2799,5 +2825,44 @@ mod tests {
         );
         ex_loc.pages = None;
         assert_eq!(ex_loc.display_locator().as_deref(), Some("Tag 004Z"));
+    }
+
+    #[test]
+    fn legacy_evidence_json_without_eval_runs_deserializes_and_omits_empty_field() {
+        let frozen_v040_json = r#"{
+  "checks": {},
+  "referee": {
+    "verdict": "PASS",
+    "claim_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "reviewer": "driver:claude-code",
+    "driver": "claude-code",
+    "model": "claude-opus-4-6",
+    "model_family": "anthropic",
+    "effort": "high",
+    "notes": "Verified step by step.",
+    "recorded_at": "2026-12-20T12:00:00Z",
+    "proof_audit": "pass",
+    "check_audit": "na",
+    "excerpt_coverage": "na"
+  },
+  "referee_history": [
+    {
+      "claim_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "verdict": "PASS",
+      "reviewer": "driver:claude-code",
+      "recorded_at": "2026-12-20T12:00:00Z",
+      "summary": "Verified step by step."
+    }
+  ]
+}"#;
+        let ev: EvidenceFile = serde_json::from_str(frozen_v040_json).unwrap();
+        let rec = ev.referee.as_ref().unwrap();
+        assert!(rec.eval_runs.is_empty());
+        assert!(ev.referee_history[0].eval_runs.is_empty());
+        let round = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !round.contains("eval_runs"),
+            "empty eval_runs must be skipped on serialization: {round}"
+        );
     }
 }

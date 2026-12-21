@@ -649,6 +649,7 @@ mod tests {
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             });
             Ok((true, ()))
         })

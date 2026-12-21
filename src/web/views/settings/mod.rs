@@ -71,6 +71,12 @@ pub fn repo_override_keys(cfg: &LocalSettingsFile) -> Vec<&'static str> {
     if cfg.manuscript_char_cap.is_some() {
         out.push("manuscript_char_cap");
     }
+    if cfg.referee_eval.is_some() {
+        out.push("referee_eval");
+    }
+    if cfg.referee_eval_max_rounds.is_some() {
+        out.push("referee_eval_max_rounds");
+    }
     out
 }
 

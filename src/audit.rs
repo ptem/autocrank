@@ -2204,6 +2204,7 @@ mod tests {
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             },
             &[],
             Some("oldstmt0000".into()),
@@ -2225,6 +2226,7 @@ mod tests {
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             },
             &st1.all_legacy_hashes(),
             Some(st1.statement_hash.clone()),
@@ -2360,6 +2362,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let pass_stale = RefereeRecord {
             verdict: RefereeVerdict::Pass,
@@ -2376,6 +2379,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let ev = EvidenceFile {
             referee: Some(pass_cur.clone()),
@@ -2767,6 +2771,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -2810,6 +2815,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -2863,6 +2869,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let mk_st = |sh: &str| DerivedClaimState {
             merkle_hash: "h".into(),
@@ -2983,6 +2990,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let chks_one = BTreeMap::from([("c1".into(), "sha1".into())]);
         let ev_removed = EvidenceFile {
@@ -3110,6 +3118,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let p_oai = RefereeRecord {
             reviewer: "r2".into(),

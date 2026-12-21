@@ -245,6 +245,8 @@ pub async fn run_referee_handler(
         }
         let eff_settings = crate::settings::load_effective_settings(&ws);
         let eff_level = effort_bg.unwrap_or(eff_settings.default_referee_effort);
+        let enable_eval = eff_settings.referee_eval != crate::settings::RefereeEvalMode::Off
+            && eff_settings.referee_eval_max_rounds > 0;
         let (ref_tx, stream_pump) = spawn_job_stream_pump(Arc::clone(&state_bg), jid_bg.clone());
         let exec_opts = RefereeExecOptions {
             ws_root: &state_bg.root,
@@ -257,6 +259,8 @@ pub async fn run_referee_handler(
             log_tx: Some(&ref_tx),
             cancel_rx: Some(cancel_rx),
             evidence_lock: Some(&state_bg.evidence_lock),
+            enable_eval,
+            max_eval_rounds: eff_settings.referee_eval_max_rounds,
         };
         let ref_res = execute_prepared_referee_pass(&prepared, &exec_opts).await;
         drop(ref_tx);

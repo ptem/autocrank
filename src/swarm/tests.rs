@@ -1049,6 +1049,7 @@ async fn land_branch_runs_semantic_evidence_merge_even_when_git_text_merges_clea
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     ws0.save_evidence("t1", "c1", &br_ev).unwrap();
     run_git_raw(root, &["add", ".evidence"]).await.unwrap();
@@ -1119,6 +1120,7 @@ async fn swarm_second_opinion_cooldown_attributes_to_second_opinion_not_primary(
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 

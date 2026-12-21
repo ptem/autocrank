@@ -211,6 +211,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: good_hash,
@@ -243,6 +244,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -333,6 +335,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: t_hash,
@@ -366,6 +369,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },

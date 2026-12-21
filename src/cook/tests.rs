@@ -630,6 +630,7 @@ fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         }),
         ..Default::default()
     };
@@ -1625,6 +1626,7 @@ fn worker_direct_commit_collapses_reverts_out_of_scope_and_drift_flags_def_and_p
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     std::fs::create_dir_all(root.join(".evidence/t1")).unwrap();
     std::fs::write(

@@ -9,8 +9,8 @@ use crate::manuscript::{VerifyManuscriptOptions, verify_manuscript_with_options}
 use crate::markdown::escape_html;
 use crate::model::{CardKind, CheckKind};
 use crate::runners::{
-    LabScriptOutcome, LabScriptResolveError, LabScriptRunOpts, bwrap_sandbox_available,
-    compile_pdf_cancellable, resolve_lab_script_path, run_lab_script,
+    LabScriptOutcome, LabScriptResolveError, LabScriptRunOpts, compile_pdf_cancellable,
+    resolve_lab_script_path, run_lab_script,
 };
 use crate::web::http::{
     form_error_response, json_error, load_ws_api, load_ws_cached, require_thread,
@@ -1247,11 +1247,12 @@ pub async fn run_lab_script_handler(
         }
     };
 
-    let sandboxed = bwrap_sandbox_available();
+    let backend = crate::sandbox::detect_backend();
+    let sandboxed = backend != crate::sandbox::SandboxBackend::None;
     if !sandboxed && !crate::settings::load_effective_settings(&ws).allow_unsandboxed_lab_scripts {
         return json_error(
             StatusCode::FORBIDDEN,
-            "Lab script sandbox (`bwrap`) is unavailable on this host. Install `bubblewrap` on Linux, enable \"Unsandboxed Research Lab scripts\" in Settings -> Drivers & Sync, or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml`.",
+            "Lab script sandbox is unavailable on this host. Install `bubblewrap` on Linux, enable \"Unsandboxed Research Lab scripts\" in Settings -> Drivers & Sync, or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml`.",
         );
     }
 
@@ -1284,9 +1285,9 @@ pub async fn run_lab_script_handler(
         "[autocrank] running notes/scripts/{} ({})",
         resolved.norm_rel,
         if sandboxed {
-            "sandbox: bwrap (ro-fs, no-net)"
+            format!("sandbox: {} (ro-fs, no-net)", backend.label())
         } else {
-            "sandbox: off (env allowlist + limits only)"
+            "sandbox: off (env allowlist + limits only)".to_string()
         }
     );
     let rel_resp = resolved.norm_rel.clone();
@@ -1337,7 +1338,11 @@ pub async fn run_lab_script_handler(
             let terminal = match res {
                 Ok(report) => match report.outcome {
                     LabScriptOutcome::Exited(0) => {
-                        let mode_tag = if report.sandboxed { "bwrap" } else { "local" };
+                        let mode_tag = if report.sandboxed {
+                            backend.label()
+                        } else {
+                            "local"
+                        };
                         format!("[done] exit=0 ({}ms, {mode_tag})", report.duration_ms)
                     }
                     LabScriptOutcome::Exited(code) => {

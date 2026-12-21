@@ -2257,6 +2257,7 @@ mod tests {
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             }),
             human_signoff: Some(HumanSignoff {
                 claim_hash: hash_abst,
@@ -2481,6 +2482,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h_v2,
@@ -2530,6 +2532,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h_cm,

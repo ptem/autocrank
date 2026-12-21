@@ -305,6 +305,10 @@ pub struct SaveLocalSettingsForm {
     pub allow_unsandboxed_lab_scripts: Option<String>,
     #[serde(default)]
     pub manuscript_char_cap: String,
+    #[serde(default)]
+    pub referee_eval: Option<String>,
+    #[serde(default)]
+    pub referee_eval_max_rounds: Option<String>,
 }
 
 fn parse_palette(
@@ -411,6 +415,25 @@ fn parse_local_settings_form(
         manuscript_char_cap: crate::settings::parse_manuscript_char_cap_input(
             &form.manuscript_char_cap,
         )?,
+        referee_eval: match form.referee_eval.as_deref() {
+            Some(raw) => parse_opt(raw).and_then(crate::settings::RefereeEvalMode::parse),
+            None => existing.referee_eval,
+        },
+        referee_eval_max_rounds: match form.referee_eval_max_rounds.as_deref() {
+            Some(raw) => match raw.trim() {
+                "" | "inherit" => None,
+                n_raw => match n_raw.parse::<u8>() {
+                    Ok(n) if n <= crate::settings::MAX_REFEREE_EVAL_ROUNDS => Some(n),
+                    _ => {
+                        return Err(format!(
+                            "Invalid referee eval round cap `{n_raw}` (expected 0..={}).",
+                            crate::settings::MAX_REFEREE_EVAL_ROUNDS
+                        ));
+                    }
+                },
+            },
+            None => existing.referee_eval_max_rounds,
+        },
     })
 }
 

@@ -83,6 +83,7 @@ async fn seed_cited_draft_excerpt(root: &Path) -> (String, String, String) {
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     fs::create_dir_all(root.join(".evidence/t1")).unwrap();
     fs::write(

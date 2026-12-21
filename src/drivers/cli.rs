@@ -287,10 +287,12 @@ fn apply_claude_cli_policy(
                 draft.args.push("--no-session-persistence".into());
                 draft.policy_flags.push("no_session_persistence".into());
             }
-            draft
-                .env_overrides
-                .push(("DISABLE_PROMPT_CACHING".into(), "1".into()));
-            draft.policy_flags.push("disable_prompt_caching".into());
+            if !opts.allow_prompt_caching {
+                draft
+                    .env_overrides
+                    .push(("DISABLE_PROMPT_CACHING".into(), "1".into()));
+                draft.policy_flags.push("disable_prompt_caching".into());
+            }
             draft.policy_flags.push("locked_down_referee".into());
         }
         DriverRole::Dev => {

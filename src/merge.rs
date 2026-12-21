@@ -425,6 +425,7 @@ fn cmp_referee_pass_tie(a: &RefereeRecord, b: &RefereeRecord) -> std::cmp::Order
         .then_with(|| a.proof_audit.cmp(&b.proof_audit))
         .then_with(|| a.check_audit.cmp(&b.check_audit))
         .then_with(|| a.excerpt_coverage.cmp(&b.excerpt_coverage))
+        .then_with(|| a.eval_runs.cmp(&b.eval_runs))
         .then_with(|| a.is_check_only_gap().cmp(&b.is_check_only_gap()))
 }
 
@@ -1050,6 +1051,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         });
 
         let mut theirs = EvidenceFile::default();
@@ -1071,6 +1073,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         });
 
         let MergeOutcome::Clean(merged) = merge_evidence_3way(
@@ -1112,6 +1115,7 @@ mod tests {
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             }),
             ..Default::default()
         };
@@ -1285,6 +1289,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let e2 = RefereeHistoryEntry {
             claim_hash: "H2".into(),
@@ -1304,6 +1309,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let s1 = StatementHistoryEntry {
             from_statement_hash: None,
@@ -1619,6 +1625,7 @@ mod tests {
             proof_audit,
             check_audit,
             excerpt_coverage: Some(SubcheckStatus::Na),
+            eval_runs: Vec::new(),
         };
 
         // 1. Check-only GAP on old check hash is superseded by newer PASS on new check hash (commutatively)
@@ -1870,6 +1877,7 @@ mod tests {
             check_audit: None,
             excerpt_coverage: None,
             check_file_hashes: BTreeMap::new(),
+            eval_runs: Vec::new(),
         }
     }
 
@@ -2275,6 +2283,20 @@ mod tests {
         if rng.bool() {
             check_file_hashes.insert("c1".into(), (*rng.pick(&["F1", "F2"])).into());
         }
+        let eval_runs = if rng.bool() {
+            vec![crate::model::RefereeEvalRun {
+                lang: (*rng.pick(&["python", "sage"])).into(),
+                code: (*rng.pick(&["print(1+1)", "assert False"])).into(),
+                exit_code: *rng.pick(&[Some(0), Some(1), None]),
+                timed_out: rng.bool(),
+                duration_ms: (rng.usize(4) * 50) as u64,
+                stdout_tail: (*rng.pick(&["", "2\n", "cx=5\n"])).into(),
+                stderr_tail: (*rng.pick(&["", "AssertionError"])).into(),
+                sandbox: (*rng.pick(&["bwrap", "seatbelt"])).into(),
+            }]
+        } else {
+            Vec::new()
+        };
         RefereeRecord {
             verdict: *rng.pick(&verdicts),
             claim_hash: (*rng.pick(&hashes)).into(),
@@ -2290,6 +2312,7 @@ mod tests {
             proof_audit: *rng.pick(&subchecks),
             check_audit: *rng.pick(&subchecks),
             excerpt_coverage: *rng.pick(&subchecks),
+            eval_runs,
         }
     }
 
@@ -2839,6 +2862,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         for i in 0..6 {
             let mut r_other = r_base.clone();

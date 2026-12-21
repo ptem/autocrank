@@ -411,6 +411,7 @@ async fn board_cook_non_frontier_toolbar_scope_and_preflight() {
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     ws0.save_evidence("t1", "leaf-abst", &ev_abst).unwrap();
 

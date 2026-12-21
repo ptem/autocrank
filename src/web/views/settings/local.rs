@@ -684,6 +684,119 @@ fn build_effort_radios(
     format!(r#"<div class="settings-radio-group">{r}</div>"#)
 }
 
+fn render_referee_eval_rows(
+    active_cfg: &LocalSettingsFile,
+    repo_cfg: &LocalSettingsFile,
+    inherited_for_repo: &EffectiveSettings,
+    is_repo: bool,
+) -> (String, String) {
+    let ref_eval_ctrl = {
+        let cur = active_cfg.referee_eval;
+        let inh_lbl = match inherited_for_repo.referee_eval {
+            crate::settings::RefereeEvalMode::Auto => "Inherit (Auto)",
+            crate::settings::RefereeEvalMode::Off => "Inherit (Off)",
+        };
+        let mut r = String::new();
+        if is_repo {
+            r.push_str(&radio_opt(
+                "referee_eval",
+                "inherit",
+                inh_lbl,
+                cur.is_none(),
+                LOCAL_FORM_ID,
+            ));
+        }
+        let eff_mode = cur.unwrap_or(crate::settings::RefereeEvalMode::Auto);
+        for (mode, lbl) in [
+            (crate::settings::RefereeEvalMode::Auto, "Auto (sandboxed)"),
+            (crate::settings::RefereeEvalMode::Off, "Off"),
+        ] {
+            let chk = if is_repo {
+                cur == Some(mode)
+            } else {
+                eff_mode == mode
+            };
+            r.push_str(&radio_opt(
+                "referee_eval",
+                mode.as_str(),
+                lbl,
+                chk,
+                LOCAL_FORM_ID,
+            ));
+        }
+        format!(r#"<div class="settings-radio-group">{r}</div>"#)
+    };
+
+    let ref_eval_rounds_ctrl = {
+        let cur = active_cfg.referee_eval_max_rounds;
+        let mut r = String::new();
+        if is_repo {
+            r.push_str(&radio_opt(
+                "referee_eval_max_rounds",
+                "inherit",
+                &format!("Inherit ({})", inherited_for_repo.referee_eval_max_rounds),
+                cur.is_none(),
+                LOCAL_FORM_ID,
+            ));
+        }
+        let eff_rounds = cur.unwrap_or(crate::settings::DEFAULT_REFEREE_EVAL_MAX_ROUNDS);
+        let mut rounds_matched = is_repo && cur.is_none();
+        for val in [1u8, 2, 3, 5] {
+            let chk = if is_repo {
+                cur == Some(val)
+            } else {
+                eff_rounds == val
+            };
+            if chk {
+                rounds_matched = true;
+            }
+            r.push_str(&radio_opt(
+                "referee_eval_max_rounds",
+                &val.to_string(),
+                &format!("{val}"),
+                chk,
+                LOCAL_FORM_ID,
+            ));
+        }
+        if !rounds_matched && let Some(custom_val) = cur {
+            r.push_str(&radio_opt(
+                "referee_eval_max_rounds",
+                &custom_val.to_string(),
+                &format!("{custom_val}"),
+                true,
+                LOCAL_FORM_ID,
+            ));
+        }
+        format!(r#"<div class="settings-radio-group">{r}</div>"#)
+    };
+
+    let sb_detected = crate::sandbox::detect_backend().label();
+    let ref_eval_desc = format!(
+        "Allows automated blind referees to run isolated offline Python/SymPy and Sage snippets (zero workspace or network access) before emitting a verdict. Detected sandbox backend: <code>{sb_detected}</code> (fails closed when <code>none</code>). Local only."
+    );
+    let r_ref_eval = render_inline_row(
+        Some("referee_eval"),
+        RowOverrideState::for_local(is_repo, repo_cfg.referee_eval.is_some()),
+        "Blind referee Python/Sage scratchpad",
+        Some(&ref_eval_desc),
+        &ref_eval_ctrl,
+        "blind referee python sympy sage scratchpad eval sandbox bwrap seatbelt",
+        "",
+    );
+    let r_ref_eval_rounds = render_inline_row(
+        Some("referee_eval_max_rounds"),
+        RowOverrideState::for_local(is_repo, repo_cfg.referee_eval_max_rounds.is_some()),
+        "Referee scratchpad round cap",
+        Some(
+            "Maximum sandboxed evaluation rounds per blind referee pass (at most 4 snippets total). Local only.",
+        ),
+        &ref_eval_rounds_ctrl,
+        "blind referee scratchpad max rounds python sage eval budget",
+        "",
+    );
+    (r_ref_eval, r_ref_eval_rounds)
+}
+
 pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: bool) -> String {
     let LocalRenderCtx {
         ws,
@@ -785,13 +898,13 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         false,
         (
             "Inherit (Allowed)",
-            "Inherit (Require bwrap)",
+            "Inherit (Require sandbox)",
             if is_repo {
                 "Allow unsandboxed here"
             } else {
                 "Allow unsandboxed"
             },
-            "Require Linux bwrap",
+            "Require OS sandbox",
         ),
     );
 
@@ -900,12 +1013,14 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         RowOverrideState::for_local(is_repo, repo_cfg.allow_unsandboxed_lab_scripts.is_some()),
         "Unsandboxed Lab scripts",
         Some(
-            "Lab scripts run inside Linux <code>bwrap</code> when available and fail closed otherwise. Enable this on macOS or Linux hosts without user namespaces to run <code>notes/scripts/</code> unsandboxed. Local only.",
+            "Lab scripts run inside Linux <code>bwrap</code> or macOS Seatbelt when available and fail closed otherwise. Enable this on hosts without a sandbox backend to run <code>notes/scripts/</code> unsandboxed. Local only.",
         ),
         &lab_unsandboxed_ctrl,
-        "research lab scripts sandbox bwrap bubblewrap unsandboxed macos permissions",
+        "research lab scripts sandbox bwrap seatbelt bubblewrap unsandboxed macos permissions",
         "",
     );
+    let (r_ref_eval, r_ref_eval_rounds) =
+        render_referee_eval_rows(active_cfg, repo_cfg, inherited_for_repo, is_repo);
     let r_sync = render_inline_row(
         Some("sync_auto_check_secs"),
         RowOverrideState::for_local(is_repo, repo_cfg.sync_auto_check_secs.is_some()),
@@ -936,6 +1051,8 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
     {r_cap}
     {r_unatt}
     {r_lab_unsandboxed}
+    {r_ref_eval}
+    {r_ref_eval_rounds}
     {r_sync}
   </div>
 {configured_block}

@@ -363,6 +363,7 @@ fn referee_retry_recovers_malformed_first_output_and_aggregates_usage() {
         no_session_persistence: false,
         cook_worker: false,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let RefereeInvokeResult::Parsed {
@@ -447,6 +448,7 @@ fn fix_prompt_prepacks_check_sources_and_all_non_pass_referee_reports_without_fr
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     ev.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Gap,
@@ -463,6 +465,7 @@ fn fix_prompt_prepacks_check_sources_and_all_non_pass_referee_reports_without_fr
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -573,6 +576,8 @@ fn execute_prepared_referee_pass_separates_ledger_root_and_detects_mid_run_edits
                 log_tx: None,
                 cancel_rx: None,
                 evidence_lock: Some(&lock),
+                enable_eval: false,
+                max_eval_rounds: 0,
             },
         ))
         .unwrap();
@@ -662,6 +667,8 @@ fn stale_referee_pass_does_not_clobber_newer_revision_receipt() {
                 log_tx: None,
                 cancel_rx: None,
                 evidence_lock: None,
+                enable_eval: false,
+                max_eval_rounds: 0,
             },
         ))
         .unwrap()
@@ -724,6 +731,8 @@ fn parse_retry_failure_logs_ledger_without_writing_fake_gap_and_honors_cancel() 
                 log_tx: None,
                 cancel_rx: None,
                 evidence_lock: None,
+                enable_eval: false,
+                max_eval_rounds: 0,
             },
         ))
         .unwrap_err();
@@ -793,6 +802,8 @@ fn parse_retry_failure_logs_ledger_without_writing_fake_gap_and_honors_cancel() 
                 log_tx: None,
                 cancel_rx: Some(cancel_rx),
                 evidence_lock: None,
+                enable_eval: false,
+                max_eval_rounds: 0,
             },
         )
         .await;
@@ -889,6 +900,7 @@ fn skipped_clobber_and_manual_record_preserve_referee_history_and_prereq_git_sha
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     };
     let sum_h1 = rt
         .block_on(persist_referee_record(root, &snap_h1, rec_h1, None, true))
@@ -1160,6 +1172,7 @@ fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget
         no_session_persistence: false,
         cook_worker: false,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let mk_drv = |name: &str, body: &str| -> DriverConfig {
         let p = root.join(name);
@@ -1794,6 +1807,7 @@ fn multifile_lean_import_edit_stales_derive_card_and_surfaces_in_referee_check_m
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         },
         &[],
         Some(st0.statement_hash.clone()),
@@ -2067,6 +2081,7 @@ fn blind_referee_hides_unlinked_convs_and_prior_verdict_taints_and_fix_keeps_sha
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             }),
             human_signoff: Some(HumanSignoff {
                 claim_hash: h1,
@@ -2100,6 +2115,7 @@ fn blind_referee_hides_unlinked_convs_and_prior_verdict_taints_and_fix_keeps_sha
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             }),
             human_signoff: Some(HumanSignoff {
                 claim_hash: h2,
@@ -2253,6 +2269,7 @@ fn stale_check_hash_no_clobber_tail_truncation_quote_hardening_and_fidelity_def_
         proof_audit: Some(SubcheckStatus::Pass),
         check_audit: Some(SubcheckStatus::Pass),
         excerpt_coverage: Some(SubcheckStatus::Na),
+        eval_runs: Vec::new(),
     };
     let sum_f2 = rt
         .block_on(persist_referee_record(root, &snap_f2, rec_f2, None, true))
@@ -2274,6 +2291,7 @@ fn stale_check_hash_no_clobber_tail_truncation_quote_hardening_and_fidelity_def_
         proof_audit: Some(SubcheckStatus::Pass),
         check_audit: Some(SubcheckStatus::Fail),
         excerpt_coverage: Some(SubcheckStatus::Na),
+        eval_runs: Vec::new(),
     };
     let sum_f1 = rt
         .block_on(persist_referee_record(root, &snap_f1, rec_f1, None, true))
@@ -2619,4 +2637,72 @@ fn blind_prompts_use_dynamic_fences_against_triple_backtick_breakout() {
         "seam audit prompt must wrap manuscript in dynamic fence:\n{ms_prompt}"
     );
     assert!(ms_prompt.contains("untrusted mathematical data"));
+}
+
+#[test]
+fn referee_packet_exposes_check_stdout_tail_and_context_budget_report() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "budget-demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Budget Card", CardKind::Claim).unwrap();
+    std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+    let huge_script = format!(
+        "# header\n{}\nassert True\n",
+        "x = 1 # padding line for budget truncation\n".repeat(600)
+    );
+    assert!(huge_script.len() > MAX_INLINED_CHECK_BYTES);
+    std::fs::write(root.join("threads/t1/checks/huge.py"), &huge_script).unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Budget Card\"\n[[checks]]\nid = \"chk-huge\"\nkind = \"falsification\"\npath = \"checks/huge.py\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n > 0$.\n\n## Proof\n\nImmediate.\n",
+    )
+    .unwrap();
+
+    let ws0 = Workspace::load(root).unwrap();
+    let eval0 = crate::merkle::evaluate_workspace(&ws0);
+    let st0 = eval0.card("t1", "c1").unwrap();
+    let mut ev = EvidenceFile::default();
+    ev.checks.insert(
+        "chk-huge".into(),
+        CheckReceipt {
+            check_id: "chk-huge".into(),
+            kind: CheckKind::Falsification,
+            claim_hash: st0.merkle_hash.clone(),
+            file_hash: crate::merkle::sha256_bytes(huge_script.as_bytes()),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 42,
+            ran_at: Utc::now(),
+            stdout_tail: "Tested 1000 non-abelian cases; all passed\n".into(),
+            stderr_tail: String::new(),
+            lean_axioms: None,
+            lean_signature: None,
+            lean_import_hashes: BTreeMap::new(),
+            spec_hash: None,
+        },
+    );
+    ws0.save_evidence("t1", "c1", &ev).unwrap();
+
+    let ws = Workspace::load(root).unwrap();
+    let (prompt, corpus, budget) =
+        compose_referee_packet_with_budget(&ws, "t1", "c1", None).unwrap();
+    assert!(
+        prompt.contains("Tested 1000 non-abelian cases; all passed"),
+        "blind referee packet must expose bounded check stdout_tail for CHECK_AUDIT:\n{prompt}"
+    );
+    assert!(
+        corpus
+            .section_lines("CHK")
+            .unwrap_or(&[])
+            .iter()
+            .any(|l| l.contains("Tested 1000 non-abelian cases")),
+        "check stdout_tail must be anchored under CHK"
+    );
+    assert_eq!(budget.truncated_items.len(), 1);
+    assert_eq!(budget.truncated_items[0].kind, "check_source");
+    assert_eq!(budget.truncated_items[0].label, "checks/huge.py");
+    assert!(prompt.contains("### Packet truncation notice"));
+    assert!(prompt.contains("CHECK_AUDIT: ABSTAIN"));
+    // HITL compose_prompt must NOT advertise autocrank-eval blocks.
+    assert!(!prompt.contains("autocrank-eval"));
 }

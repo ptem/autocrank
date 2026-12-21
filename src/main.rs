@@ -28,6 +28,7 @@ mod proof_file;
 mod refactor;
 mod referee;
 mod runners;
+mod sandbox;
 mod settings;
 mod subprocess;
 mod swarm;

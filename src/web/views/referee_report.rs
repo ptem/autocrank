@@ -1,8 +1,8 @@
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{
-    CardKind, DerivedClaimState, EvidenceFile, RefereeHistoryEntry, RefereeRecord, RefereeVerdict,
-    SubcheckStatus,
+    CardKind, DerivedClaimState, EvidenceFile, RefereeEvalRun, RefereeHistoryEntry, RefereeRecord,
+    RefereeVerdict, SubcheckStatus,
 };
 use crate::workspace::ThreadData;
 use serde::Serialize;
@@ -12,6 +12,18 @@ struct RefereeSubcheckView {
     label: &'static str,
     status: &'static str,
     tone: &'static str,
+}
+
+#[derive(Serialize)]
+struct RefereeEvalRunView {
+    lang: String,
+    code: String,
+    status_label: String,
+    tone: &'static str,
+    duration_ms: u64,
+    stdout_tail: String,
+    stderr_tail: String,
+    sandbox: String,
 }
 
 #[derive(Serialize)]
@@ -25,6 +37,7 @@ struct RefereePassView {
     subchecks: Vec<RefereeSubcheckView>,
     notes_md: String,
     notes_html: String,
+    eval_runs: Vec<RefereeEvalRunView>,
 }
 
 #[derive(Serialize)]
@@ -41,6 +54,7 @@ struct RefereeHistoryView {
     notes_md: String,
     notes_html: String,
     summary_only: bool,
+    eval_runs: Vec<RefereeEvalRunView>,
 }
 
 #[derive(Serialize)]
@@ -113,6 +127,87 @@ fn render_subchecks_html(subchecks: &[RefereeSubcheckView]) -> String {
     format!(r#"<div class="rr-subchecks">{}</div>"#, items.join(""))
 }
 
+fn map_eval_run_views(runs: &[RefereeEvalRun]) -> Vec<RefereeEvalRunView> {
+    runs.iter()
+        .map(|r| {
+            let (status_label, tone) = if r.timed_out {
+                ("timed out".to_string(), "warning")
+            } else if r.exit_code == Some(0) {
+                ("exit 0".to_string(), "success")
+            } else if let Some(code) = r.exit_code {
+                (format!("exit {code}"), "error")
+            } else {
+                ("error".to_string(), "error")
+            };
+            RefereeEvalRunView {
+                lang: r.lang.clone(),
+                code: r.code.clone(),
+                status_label,
+                tone,
+                duration_ms: r.duration_ms,
+                stdout_tail: r.stdout_tail.clone(),
+                stderr_tail: r.stderr_tail.clone(),
+                sandbox: r.sandbox.clone(),
+            }
+        })
+        .collect()
+}
+
+fn render_eval_runs_html(runs: &[RefereeEvalRunView]) -> String {
+    if runs.is_empty() {
+        return String::new();
+    }
+    let sb = runs
+        .first()
+        .map(|r| r.sandbox.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sandbox");
+    let mut items = String::new();
+    for (idx, r) in runs.iter().enumerate() {
+        let out_block = if !r.stdout_tail.trim().is_empty() {
+            format!(
+                r#"<pre class="cm-ref-eval-pre"><code>{}</code></pre>"#,
+                escape_html(r.stdout_tail.trim())
+            )
+        } else {
+            String::new()
+        };
+        let err_block = if !r.stderr_tail.trim().is_empty() {
+            format!(
+                r#"<pre class="cm-ref-eval-pre tone-error"><code>{}</code></pre>"#,
+                escape_html(r.stderr_tail.trim())
+            )
+        } else {
+            String::new()
+        };
+        items.push_str(&format!(
+            r#"<div class="cm-ref-eval-item">
+  <div class="cm-ref-eval-head">
+    <span class="mono">#{idx1} {lang}</span>
+    <span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>{st}</span>
+    <span class="small muted">{ms}ms</span>
+  </div>
+  <pre class="cm-ref-eval-pre"><code>{code}</code></pre>
+  {out_block}{err_block}
+</div>"#,
+            idx1 = idx + 1,
+            lang = escape_html(&r.lang),
+            tone = r.tone,
+            st = escape_html(&r.status_label),
+            ms = r.duration_ms,
+            code = escape_html(r.code.trim()),
+        ));
+    }
+    format!(
+        r#"<details class="cm-ref-evals">
+  <summary class="cm-ref-evals-sum mono">COMPUTATION LOG ({n} run(s) &middot; {sb})</summary>
+  <div class="cm-ref-evals-list">{items}</div>
+</details>"#,
+        n = runs.len(),
+        sb = escape_html(sb),
+    )
+}
+
 fn build_pass_view(index: usize, r: &RefereeRecord) -> RefereePassView {
     RefereePassView {
         index,
@@ -124,6 +219,7 @@ fn build_pass_view(index: usize, r: &RefereeRecord) -> RefereePassView {
         subchecks: collect_subchecks(r.proof_audit, r.check_audit, r.excerpt_coverage),
         notes_md: r.notes.clone(),
         notes_html: render_markdown_with_math(&r.notes),
+        eval_runs: map_eval_run_views(&r.eval_runs),
     }
 }
 
@@ -180,6 +276,11 @@ fn build_history_views(
                 ),
                 None => (e.proof_audit, e.check_audit, e.excerpt_coverage),
             };
+            let raw_evals: &[RefereeEvalRun] = if !e.eval_runs.is_empty() {
+                &e.eval_runs
+            } else {
+                matched_pass.map(|p| p.eval_runs.as_slice()).unwrap_or(&[])
+            };
             RefereeHistoryView {
                 index: total - i,
                 verdict: e.verdict.to_string(),
@@ -193,6 +294,7 @@ fn build_history_views(
                 notes_md: raw_text,
                 notes_html,
                 summary_only,
+                eval_runs: map_eval_run_views(raw_evals),
             }
         })
         .collect()
@@ -261,6 +363,7 @@ pub(crate) fn render_referee_report_inline_html(payload: &RefereeReportPayload) 
                 ""
             };
             let subs = render_subchecks_html(&p.subchecks);
+            let evals_html = render_eval_runs_html(&p.eval_runs);
             let notes = if p.notes_html.is_empty() {
                 r#"<p class="muted">No notes recorded.</p>"#.to_string()
             } else {
@@ -274,6 +377,7 @@ pub(crate) fn render_referee_report_inline_html(payload: &RefereeReportPayload) 
   </div>
   {subs}
   <div class="wb-ref-pass-notes md-rendered">{notes}</div>
+  {evals_html}
 </section>"#,
                 tone = p.tone,
                 idx = p.index,
@@ -314,6 +418,7 @@ pub(crate) fn render_referee_report_inline_html(payload: &RefereeReportPayload) 
                 ""
             };
             let subs = render_subchecks_html(&h.subchecks);
+            let evals_html = render_eval_runs_html(&h.eval_runs);
             let notes = if h.notes_html.is_empty() {
                 r#"<p class="muted">No notes recorded.</p>"#.to_string()
             } else {
@@ -330,6 +435,7 @@ pub(crate) fn render_referee_report_inline_html(payload: &RefereeReportPayload) 
   </div>
   {subs}{sum_hint}
   <div class="wb-ref-pass-notes md-rendered">{notes}</div>
+  {evals_html}
 </section>"#,
                 tone = h.tone,
                 idx = h.index,

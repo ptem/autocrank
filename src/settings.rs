@@ -344,6 +344,39 @@ impl CustomThemeColors {
     }
 }
 
+/// Policy for sandboxed Python/Sage scratchpad execution during automated blind referee passes.
+/// Stored strictly in machine-local/global settings (never in committed `project.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefereeEvalMode {
+    /// Automatically enable sandboxed Python/Sage eval when an OS sandbox backend is available;
+    /// fail closed (disable eval cleanly) on hosts without a sandbox backend.
+    #[default]
+    Auto,
+    /// Disable blind referee scratchpad execution.
+    Off,
+}
+
+impl RefereeEvalMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "on" | "true" | "1" => Some(Self::Auto),
+            "off" | "false" | "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+}
+
+pub const DEFAULT_REFEREE_EVAL_MAX_ROUNDS: u8 = 3;
+pub const MAX_REFEREE_EVAL_ROUNDS: u8 = 5;
+
 /// Optional local overrides stored in `~/.config/autocrank/settings.toml` (global)
 /// or gitignored `<repo>/.autocrank/local.toml` (per-repo).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -398,6 +431,12 @@ pub struct LocalSettingsFile {
     /// Whole-manuscript Seam Audit character cap (`0` = unlimited; omitted = inherit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manuscript_char_cap: Option<usize>,
+    /// Policy for sandboxed Python/Sage scratchpad evaluation inside automated blind referees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referee_eval: Option<RefereeEvalMode>,
+    /// Maximum sandboxed eval rounds per blind referee pass (`0..=5`, default `3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referee_eval_max_rounds: Option<u8>,
 }
 
 impl LocalSettingsFile {
@@ -440,6 +479,8 @@ impl LocalSettingsFile {
             && self.allow_unattended_workers.is_none()
             && self.allow_unsandboxed_lab_scripts.is_none()
             && self.manuscript_char_cap.is_none()
+            && self.referee_eval.is_none()
+            && self.referee_eval_max_rounds.is_none()
     }
 }
 
@@ -463,6 +504,8 @@ pub struct EffectiveSettings {
     pub allow_unsandboxed_lab_scripts: bool,
     /// Resolved whole-manuscript Seam Audit character cap (`None` = unlimited).
     pub manuscript_char_cap: Option<usize>,
+    pub referee_eval: RefereeEvalMode,
+    pub referee_eval_max_rounds: u8,
 }
 
 /// Format an integer with comma thousands separators (`886275` -> `"886,275"`).
@@ -651,6 +694,7 @@ pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
         return LocalSettingsFile {
             allow_unattended_workers: Some(false),
             allow_unsandboxed_lab_scripts: Some(false),
+            referee_eval: Some(RefereeEvalMode::Off),
             ..LocalSettingsFile::default()
         };
     };
@@ -661,6 +705,7 @@ pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
             // `local.toml` can never defeat a revocation of global `true`.
             allow_unattended_workers: Some(false),
             allow_unsandboxed_lab_scripts: Some(false),
+            referee_eval: Some(RefereeEvalMode::Off),
             ..LocalSettingsFile::default()
         },
     }
@@ -817,6 +862,17 @@ pub fn resolve_effective_settings(
         .unwrap_or(DEFAULT_MANUSCRIPT_CHAR_CAP);
     let manuscript_char_cap = (raw_cap > 0).then_some(raw_cap);
 
+    // Strictly local/global machine policy (never inherited from committed `project.toml`).
+    let referee_eval = repo
+        .referee_eval
+        .or(global.referee_eval)
+        .unwrap_or(RefereeEvalMode::Auto);
+    let referee_eval_max_rounds = repo
+        .referee_eval_max_rounds
+        .or(global.referee_eval_max_rounds)
+        .unwrap_or(DEFAULT_REFEREE_EVAL_MAX_ROUNDS)
+        .min(MAX_REFEREE_EVAL_ROUNDS);
+
     EffectiveSettings {
         sync_auto_check_secs,
         default_dev_driver,
@@ -834,6 +890,8 @@ pub fn resolve_effective_settings(
         allow_unattended_workers,
         allow_unsandboxed_lab_scripts,
         manuscript_char_cap,
+        referee_eval,
+        referee_eval_max_rounds,
     }
 }
 
@@ -1662,5 +1720,33 @@ mod tests {
             parse_env_manuscript_char_cap(Some("not-a-number")),
             EnvCharCapState::Invalid("not-a-number".to_string())
         );
+    }
+
+    #[test]
+    fn referee_eval_settings_not_empty_clamped_and_fail_closed_on_parse_error() {
+        let off = LocalSettingsFile {
+            referee_eval: Some(RefereeEvalMode::Off),
+            ..LocalSettingsFile::default()
+        };
+        assert!(!off.is_empty());
+
+        let rounds = LocalSettingsFile {
+            referee_eval_max_rounds: Some(99),
+            ..LocalSettingsFile::default()
+        };
+        assert!(!rounds.is_empty());
+        let eff = resolve_effective_settings(
+            &ProjectConfig::default(),
+            &LocalSettingsFile::default(),
+            &rounds,
+        );
+        assert_eq!(eff.referee_eval, RefereeEvalMode::Auto);
+        assert_eq!(eff.referee_eval_max_rounds, MAX_REFEREE_EVAL_ROUNDS);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_toml = dir.path().join("local.toml");
+        fs::write(&bad_toml, "referee_eval = [broken\n").unwrap();
+        let loaded = load_local_settings_file(&bad_toml);
+        assert_eq!(loaded.referee_eval, Some(RefereeEvalMode::Off));
     }
 }

@@ -1,7 +1,11 @@
+use super::eval::{
+    MIN_STEP_TIMEOUT_FOR_EVAL_SECS, RefereeEvalLoopOutcome, RefereeEvalLoopParams,
+    run_referee_eval_loop,
+};
 use super::{
-    AuditCorpus, MAX_QUOTE_RETRY_CORPUS_BYTES, QUOTE_RETRY_MAX_SECS,
-    QUOTE_RETRY_MIN_REMAINING_SECS, compose_referee_packet, parse_referee_output_detailed,
-    verify_anchored_quotes,
+    AuditCorpus, ContextBudgetReport, MAX_QUOTE_RETRY_CORPUS_BYTES, QUOTE_RETRY_MAX_SECS,
+    QUOTE_RETRY_MIN_REMAINING_SECS, compose_referee_packet_with_budget,
+    parse_referee_output_detailed, verify_anchored_quotes,
 };
 use crate::drivers::{
     DriverConfig, DriverInvocation, DriverRole, InvokeOptions, infer_model_family,
@@ -136,6 +140,7 @@ pub(crate) async fn invoke_blind_referee_once(
         no_session_persistence: true,
         cook_worker: true,
         system_prompt: Some(params.system_prompt.into()),
+        allow_prompt_caching: false,
     };
     let timeout = params.step_timeout.unwrap_or(Duration::from_secs(900));
     let inv_res = tokio::time::timeout(
@@ -239,6 +244,7 @@ where
                 no_session_persistence: true,
                 cook_worker: true,
                 system_prompt: Some(system_prompt.into()),
+                allow_prompt_caching: false,
             };
             let call2_fut = invoke_driver_with_options_streaming(
                 driver,
@@ -322,9 +328,33 @@ pub(super) fn truncate_head_and_tail(text: &str, head_chars: usize, tail_chars: 
 pub async fn invoke_referee_with_retry_streaming(
     params: RefereeRetryParams<'_>,
 ) -> Result<RefereeInvokeResult> {
+    let started = Instant::now();
+    let call1_fut = invoke_driver_with_options_streaming(
+        params.driver,
+        params.prompt,
+        params.cwd,
+        params.opts,
+        params.log_tx,
+        params.cancel_rx.clone(),
+    );
+    let inv = match params.step_timeout {
+        Some(dur) => match tokio::time::timeout(dur, call1_fut).await {
+            Ok(res) => res?,
+            Err(_) => bail!("referee step timed out"),
+        },
+        None => call1_fut.await?,
+    };
+    finalize_referee_invocation_with_retry(inv, started, params).await
+}
+
+async fn finalize_referee_invocation_with_retry(
+    mut inv: DriverInvocation,
+    started: Instant,
+    params: RefereeRetryParams<'_>,
+) -> Result<RefereeInvokeResult> {
     let RefereeRetryParams {
         driver,
-        prompt,
+        prompt: _,
         cwd,
         opts,
         corpus,
@@ -332,19 +362,11 @@ pub async fn invoke_referee_with_retry_streaming(
         log_tx,
         cancel_rx,
     } = params;
-    let started = Instant::now();
-    let call1_fut =
-        invoke_driver_with_options_streaming(driver, prompt, cwd, opts, log_tx, cancel_rx.clone());
-    let mut inv = match step_timeout {
-        Some(dur) => match tokio::time::timeout(dur, call1_fut).await {
-            Ok(res) => res?,
-            Err(_) => bail!("referee step timed out"),
-        },
-        None => call1_fut.await?,
-    };
 
     let mut retry_opts = opts.clone();
     retry_opts.effort = Some(EffortLevel::Low);
+    retry_opts.system_prompt = None;
+    retry_opts.allow_prompt_caching = false;
 
     if let Ok(parsed1) = parse_referee_output_detailed(&inv.text) {
         let Some(c) = corpus.filter(|c| !c.is_empty()) else {
@@ -620,6 +642,7 @@ pub struct PreparedRefereePass {
     pub precheck: PrecheckReport,
     pub prompt: String,
     pub corpus: AuditCorpus,
+    pub budget: ContextBudgetReport,
 }
 
 /// Stage-1 result of preparing a blind referee pass.
@@ -650,6 +673,11 @@ pub struct RefereeExecOptions<'a> {
     /// Optional lock acquired only around workspace reload + `.evidence/` persistence (never held
     /// while the referee model call runs).
     pub evidence_lock: Option<&'a tokio::sync::Mutex<()>>,
+    /// When `true` (and an OS sandbox + Python/Sage runtime are live), allow bounded `autocrank-eval`
+    /// scratchpad turns before the final verdict.
+    pub enable_eval: bool,
+    /// Maximum sandboxed eval rounds per blind referee pass (`0..=5`).
+    pub max_eval_rounds: u8,
 }
 
 /// Completed stage-2 blind referee audit persisted to `.evidence/` and `.ledger/runs/`.
@@ -659,6 +687,7 @@ pub struct RefereePassOutcome {
     pub governing_verdict: RefereeVerdict,
     pub pass_count: usize,
     pub notes: String,
+    pub eval_runs: Vec<RefereeEvalRun>,
     pub invocation: DriverInvocation,
     pub snapshot: RefereeTargetSnapshot,
     pub changed_during_run: bool,
@@ -917,6 +946,7 @@ pub fn record_manual_referee_pass_with_subchecks(
                 proof_audit,
                 check_audit,
                 excerpt_coverage,
+                eval_runs: Vec::new(),
             },
             &legacy_refs,
             Some(snapshot.statement_hash),
@@ -977,6 +1007,7 @@ pub async fn prepare_referee_pass_with_diff_base(
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let recorded =
             persist_referee_record(&ws.root, &snapshot, rec, evidence_lock, false).await?;
@@ -987,12 +1018,14 @@ pub async fn prepare_referee_pass_with_diff_base(
             recorded,
         });
     }
-    let (prompt, corpus) = compose_referee_packet(ws, thread, claim, explicit_check_diff_base)?;
+    let (prompt, corpus, budget) =
+        compose_referee_packet_with_budget(ws, thread, claim, explicit_check_diff_base)?;
     Ok(RefereePrep::Ready(PreparedRefereePass {
         snapshot,
         precheck,
         prompt,
         corpus,
+        budget,
     }))
 }
 
@@ -1021,6 +1054,23 @@ pub async fn execute_prepared_referee_pass(
     prepared: &PreparedRefereePass,
     opts: &RefereeExecOptions<'_>,
 ) -> Result<RefereeExecResult> {
+    if !prepared.budget.is_empty()
+        && let Some(tx) = opts.log_tx
+    {
+        let items: Vec<String> = prepared
+            .budget
+            .truncated_items
+            .iter()
+            .map(|it| format!("{} ({}/{}B)", it.label, it.included_bytes, it.total_bytes))
+            .collect();
+        let _ = tx.send(format!(
+            "[referee] packet truncated {} item(s): {}",
+            items.len(),
+            items.join(", ")
+        ));
+    }
+
+    let started = Instant::now();
     let invoke_opts = InvokeOptions {
         role: DriverRole::Referee,
         model: opts.model.clone(),
@@ -1028,18 +1078,107 @@ pub async fn execute_prepared_referee_pass(
         no_session_persistence: true,
         cook_worker: true,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
-    let invoke_res = invoke_referee_with_retry_streaming(RefereeRetryParams {
-        driver: opts.driver,
-        prompt: &prepared.prompt,
-        cwd: opts.ws_root,
-        opts: &invoke_opts,
-        corpus: Some(&prepared.corpus),
-        step_timeout: opts.step_timeout,
-        log_tx: opts.log_tx,
-        cancel_rx: opts.cancel_rx.clone(),
-    })
-    .await;
+
+    let eval_budget_ok = opts.enable_eval
+        && opts.max_eval_rounds > 0
+        && opts
+            .step_timeout
+            .is_none_or(|d| d >= Duration::from_secs(MIN_STEP_TIMEOUT_FOR_EVAL_SECS));
+    let probed_runtime = if eval_budget_ok
+        && !is_cancelled(opts.cancel_rx.as_ref())
+        && let Ok(ws_probe) = Workspace::load(opts.ws_root)
+    {
+        crate::runners::probe_referee_eval_runtime(
+            &ws_probe,
+            &prepared.snapshot.thread,
+            opts.cancel_rx.clone(),
+        )
+        .await
+    } else {
+        None
+    };
+
+    let mut eval_runs: Vec<RefereeEvalRun> = Vec::new();
+    let invoke_res = if let Some(ref rt) = probed_runtime {
+        if let Some(tx) = opts.log_tx {
+            let _ = tx.send(format!(
+                "[referee:eval] sandbox={} runtimes={} (max {} rounds)",
+                rt.backend.label(),
+                rt.available_langs_csv(),
+                opts.max_eval_rounds,
+            ));
+        }
+        match run_referee_eval_loop(RefereeEvalLoopParams {
+            ws_root: opts.ws_root,
+            driver: opts.driver,
+            base_prompt: &prepared.prompt,
+            base_opts: &invoke_opts,
+            runtime: rt,
+            max_rounds: opts.max_eval_rounds as usize,
+            step_timeout: opts.step_timeout,
+            started,
+            log_tx: opts.log_tx,
+            cancel_rx: opts.cancel_rx.clone(),
+        })
+        .await
+        {
+            Ok(RefereeEvalLoopOutcome::FinalTurn {
+                invocation,
+                eval_runs: runs,
+            }) => {
+                eval_runs = runs;
+                finalize_referee_invocation_with_retry(
+                    invocation,
+                    started,
+                    RefereeRetryParams {
+                        driver: opts.driver,
+                        prompt: &prepared.prompt,
+                        cwd: opts.ws_root,
+                        opts: &invoke_opts,
+                        corpus: Some(&prepared.corpus),
+                        step_timeout: opts.step_timeout,
+                        log_tx: opts.log_tx,
+                        cancel_rx: opts.cancel_rx.clone(),
+                    },
+                )
+                .await
+            }
+            Ok(RefereeEvalLoopOutcome::Aborted {
+                invocation: Some(invocation),
+                cancelled,
+                error,
+            }) => Ok(RefereeInvokeResult::RetryAborted {
+                invocation,
+                cancelled,
+                error,
+            }),
+            Ok(RefereeEvalLoopOutcome::Aborted {
+                invocation: None,
+                cancelled: true,
+                ..
+            }) => return Ok(RefereeExecResult::Cancelled),
+            Ok(RefereeEvalLoopOutcome::Aborted {
+                invocation: None,
+                cancelled: false,
+                error,
+            }) => Err(anyhow!(error)),
+            Err(e) => Err(e),
+        }
+    } else {
+        invoke_referee_with_retry_streaming(RefereeRetryParams {
+            driver: opts.driver,
+            prompt: &prepared.prompt,
+            cwd: opts.ws_root,
+            opts: &invoke_opts,
+            corpus: Some(&prepared.corpus),
+            step_timeout: opts.step_timeout,
+            log_tx: opts.log_tx,
+            cancel_rx: opts.cancel_rx.clone(),
+        })
+        .await
+    };
     let (verdict, notes, unanchored_quote, proof_audit, check_audit, excerpt_coverage, inv) =
         match invoke_res {
             Ok(RefereeInvokeResult::Parsed {
@@ -1155,6 +1294,7 @@ pub async fn execute_prepared_referee_pass(
         proof_audit,
         check_audit,
         excerpt_coverage,
+        eval_runs: eval_runs.clone(),
     };
     let recorded = persist_referee_record(
         opts.ws_root,
@@ -1170,6 +1310,7 @@ pub async fn execute_prepared_referee_pass(
         governing_verdict: recorded.governing_verdict,
         pass_count: recorded.pass_count,
         notes,
+        eval_runs,
         invocation: inv,
         snapshot: prepared.snapshot.clone(),
         changed_during_run: recorded.changed_during_run,

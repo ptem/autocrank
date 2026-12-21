@@ -795,6 +795,7 @@ impl CookRunCtx<'_> {
             no_session_persistence: false,
             cook_worker: true,
             system_prompt: None,
+            allow_prompt_caching: false,
         };
         let inv = match timeout(
             self.step_dur,
@@ -1033,6 +1034,9 @@ impl CookRunCtx<'_> {
                 prepared_ref.snapshot.short_hash
             ),
         );
+        let eff_eval = crate::settings::load_effective_settings(&Workspace::load(self.ws_root)?);
+        let enable_eval = eff_eval.referee_eval != crate::settings::RefereeEvalMode::Off
+            && eff_eval.referee_eval_max_rounds > 0;
         let so_exec_opts = RefereeExecOptions {
             ws_root: self.wt_dir,
             ledger_root: self.ws_root,
@@ -1044,6 +1048,8 @@ impl CookRunCtx<'_> {
             log_tx: self.log_tx.as_ref(),
             cancel_rx: self.cancel_rx.clone(),
             evidence_lock: None,
+            enable_eval,
+            max_eval_rounds: eff_eval.referee_eval_max_rounds,
         };
         // Reuse the exact pre-primary blind `&prepared_ref` so the second opinion stays
         // strictly blind to the primary PASS and still sees any `CHECK_MODIFIED` diff.
@@ -1331,6 +1337,9 @@ impl CookRunCtx<'_> {
                 self.opts.referee_driver, prepared_ref.snapshot.short_hash
             ),
         );
+        let eff_eval = crate::settings::load_effective_settings(&Workspace::load(self.ws_root)?);
+        let enable_eval = eff_eval.referee_eval != crate::settings::RefereeEvalMode::Off
+            && eff_eval.referee_eval_max_rounds > 0;
         let exec_opts = RefereeExecOptions {
             ws_root: self.wt_dir,
             ledger_root: self.ws_root,
@@ -1342,6 +1351,8 @@ impl CookRunCtx<'_> {
             log_tx: self.log_tx.as_ref(),
             cancel_rx: self.cancel_rx.clone(),
             evidence_lock: None,
+            enable_eval,
+            max_eval_rounds: eff_eval.referee_eval_max_rounds,
         };
         let out = match execute_prepared_referee_pass(&prepared_ref, &exec_opts).await {
             Ok(RefereeExecResult::Completed(o)) => o,

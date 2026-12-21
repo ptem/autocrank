@@ -68,6 +68,7 @@ fn claude_referee_is_locked_down_and_uncached_while_dev_keeps_tools_and_cache() 
         no_session_persistence: true,
         cook_worker: false,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let prep_ref = prepare_cli_invocation(&cmd, true, &ref_opts, true).unwrap();
     assert_eq!(prep_ref.bin, "claude");
@@ -118,6 +119,7 @@ fn claude_referee_is_locked_down_and_uncached_while_dev_keeps_tools_and_cache() 
         no_session_persistence: false,
         cook_worker: false,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let prep_dev = prepare_cli_invocation(&cmd, true, &dev_opts, false).unwrap();
     assert!(prep_dev.args.contains(&"--strict-mcp-config".to_string()));
@@ -175,6 +177,7 @@ fn blind_referee_runs_in_empty_isolated_tempdir_and_resolves_relative_bin() {
         no_session_persistence: true,
         cook_worker: true,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let inv = rt
         .block_on(invoke_driver_with_options(
@@ -270,6 +273,7 @@ fn agy_cli_prepares_stream_json_roles_effort_legacy_dash_p_and_parses_ndjson() {
         no_session_persistence: true,
         cook_worker: false,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let prep_ref = prepare_cli_invocation(&legacy_cmd, true, &ref_opts, false).unwrap();
     assert_eq!(prep_ref.harness, "cli:agy");
@@ -321,6 +325,7 @@ fn agy_cli_prepares_stream_json_roles_effort_legacy_dash_p_and_parses_ndjson() {
         no_session_persistence: false,
         cook_worker: false,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let prep_dev = prepare_cli_invocation(cmd, *stdin_prompt, &dev_opts, false).unwrap();
     assert!(prep_dev.stdin_stream_json);
@@ -503,6 +508,7 @@ fn claude_dev_stream_json_cook_worker_env_and_path_prepend() {
         no_session_persistence: false,
         cook_worker: true,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let prep = prepare_cli_invocation(&cmd, true, &opts, false).unwrap();
     assert!(
@@ -669,6 +675,7 @@ fn streaming_driver_emits_live_logs_and_cancel_kills_inflight_child() {
             no_session_persistence: false,
             cook_worker: true,
             system_prompt: None,
+            allow_prompt_caching: false,
         };
         let (tx, mut rx) = broadcast::channel::<String>(32);
         let inv =
@@ -818,6 +825,7 @@ fn parses_agy_models_claude_auth_and_skips_effort_for_baked_agy_slugs() {
         no_session_persistence: false,
         cook_worker: true,
         system_prompt: None,
+        allow_prompt_caching: false,
     };
     let prep = prepare_cli_invocation(&cmd, true, &baked_opts, false).unwrap();
     assert!(
@@ -979,6 +987,7 @@ fn shim_invoke_opts(role: DriverRole, model: &str, effort: EffortLevel) -> Invok
         no_session_persistence: role == DriverRole::Referee,
         cook_worker: role == DriverRole::Dev,
         system_prompt: None,
+        allow_prompt_caching: false,
     }
 }
 
@@ -1376,6 +1385,7 @@ fn emitted_flags_for(cfg: &DriverConfig, model: &str) -> Vec<String> {
                     no_session_persistence: role == DriverRole::Referee,
                     cook_worker: role == DriverRole::Dev,
                     system_prompt,
+                    allow_prompt_caching: false,
                 };
                 let prep = prepare_cli_invocation(cmd, *stdin_prompt, &opts, false).unwrap();
                 flags.extend(
@@ -1644,6 +1654,7 @@ async fn live_cli_canary_one_turn() {
                 no_session_persistence: true,
                 cook_worker: false,
                 system_prompt: None,
+                allow_prompt_caching: false,
             };
             let ref_inv = invoke_driver_with_options_streaming(
                 cfg,
@@ -1679,6 +1690,7 @@ async fn live_cli_canary_one_turn() {
                 no_session_persistence: false,
                 cook_worker: true,
                 system_prompt: None,
+                allow_prompt_caching: false,
             };
             let dev_inv = invoke_driver_with_options_streaming(
                 cfg,
@@ -1762,6 +1774,7 @@ async fn live_cli_canary_one_turn() {
                 no_session_persistence: true,
                 cook_worker: false,
                 system_prompt: None,
+                allow_prompt_caching: false,
             };
             let ref_inv = invoke_driver_with_options_streaming(
                 cfg,
@@ -1805,6 +1818,7 @@ async fn live_cli_canary_one_turn() {
                 no_session_persistence: false,
                 cook_worker: true,
                 system_prompt: None,
+                allow_prompt_caching: false,
             };
             let dev_inv = invoke_driver_with_options_streaming(
                 cfg,

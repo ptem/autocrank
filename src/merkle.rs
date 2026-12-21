@@ -1948,6 +1948,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 referee_passes: Vec::new(),
                 human_signoff: Some(HumanSignoff {
@@ -2046,6 +2047,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -2377,6 +2379,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -2410,6 +2413,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h1,
@@ -2447,6 +2451,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let gap_fp = gap_rec.finding_hash();
         ws3.save_evidence(
@@ -2493,6 +2498,7 @@ mod tests {
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: st4.merkle_hash.clone(),
@@ -2529,6 +2535,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let fail_fp = fail_rec.finding_hash();
         ws5.save_evidence(
@@ -2763,6 +2770,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         });
         ev_gap.human_signoff = Some(HumanSignoff {
             claim_hash: h_a4,
@@ -2825,6 +2833,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         });
         ws0.save_evidence("t1", "lem1", &ev).unwrap();
 
@@ -3177,6 +3186,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         });
         ev.human_signoff = Some(HumanSignoff {
             claim_hash: pinned1_hash.clone(),
@@ -3305,6 +3315,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let mk_human = |hash: &str| HumanSignoff {
             claim_hash: hash.into(),
@@ -3496,6 +3507,7 @@ Formal.
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -3547,6 +3559,7 @@ Formal.
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -3666,6 +3679,7 @@ Formal.
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -3711,6 +3725,7 @@ Formal.
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 ..Default::default()
             },
@@ -3950,6 +3965,7 @@ Formal.
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let old_fh = leg_ref.finding_hash();
         ws_w0
@@ -4233,6 +4249,7 @@ Formal.
                     proof_audit: None,
                     check_audit: None,
                     excerpt_coverage: None,
+                    eval_runs: Vec::new(),
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h_mod,
@@ -4512,6 +4529,7 @@ Formal.
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             };
 
         // Stamp a FAIL verdict under `extra_legacy_hashes[0]`.

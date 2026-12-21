@@ -1605,6 +1605,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let gap_fh = gap_rec.finding_hash();
         let pass_rec = RefereeRecord {
@@ -1622,6 +1623,7 @@ mod tests {
             proof_audit: None,
             check_audit: None,
             excerpt_coverage: None,
+            eval_runs: Vec::new(),
         };
         let mut w_ev = EvidenceFile::default();
         w_ev.record_referee_pass(gap_rec);

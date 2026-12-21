@@ -396,12 +396,39 @@ pub(crate) async fn run_command_bounded(
     .await
 }
 
+/// Controls whether `run_command_bounded*` tears down the child's process group immediately on
+/// clean exit (reaping detached grandchildren like `sage-cleaner` that closed stdio pipes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostExitTeardown {
+    GraceOnly,
+    KillGroup,
+}
+
 pub(crate) async fn run_command_bounded_with_policy(
     cmd: Command,
     stdin_bytes: Option<Vec<u8>>,
     timeout: Option<Duration>,
     cancel_rx: Option<watch::Receiver<bool>>,
     capture_policy: CapturePolicy,
+) -> Result<RunOutcome> {
+    run_command_bounded_with_teardown(
+        cmd,
+        stdin_bytes,
+        timeout,
+        cancel_rx,
+        capture_policy,
+        PostExitTeardown::GraceOnly,
+    )
+    .await
+}
+
+pub(crate) async fn run_command_bounded_with_teardown(
+    cmd: Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    capture_policy: CapturePolicy,
+    teardown: PostExitTeardown,
 ) -> Result<RunOutcome> {
     run_command_bounded_with_grace(
         cmd,
@@ -410,6 +437,7 @@ pub(crate) async fn run_command_bounded_with_policy(
         cancel_rx,
         POST_EXIT_PIPE_GRACE,
         capture_policy,
+        teardown,
     )
     .await
 }
@@ -421,6 +449,7 @@ async fn run_command_bounded_with_grace(
     mut cancel_rx: Option<watch::Receiver<bool>>,
     pipe_grace: Duration,
     capture_policy: CapturePolicy,
+    teardown: PostExitTeardown,
 ) -> Result<RunOutcome> {
     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Ok(RunOutcome::Cancelled);
@@ -536,6 +565,9 @@ async fn run_command_bounded_with_grace(
 
     match drained {
         Some((stdout, stderr)) => {
+            if teardown == PostExitTeardown::KillGroup {
+                guard.kill_group_only();
+            }
             guard.disarm();
             Ok(RunOutcome::Completed {
                 status,
@@ -1044,6 +1076,7 @@ mod tests {
             None,
             Duration::from_millis(150),
             CapturePolicy::default(),
+            PostExitTeardown::GraceOnly,
         )
         .await
         .unwrap();
@@ -1077,6 +1110,7 @@ mod tests {
             Some(rx),
             Duration::from_secs(10),
             CapturePolicy::default(),
+            PostExitTeardown::GraceOnly,
         ));
         let gc_drain_pid = wait_for_pid_file(&gc_drain).await;
         let parent_pid = wait_for_pid_file(&parent_file).await;
@@ -1086,6 +1120,36 @@ mod tests {
         let drain_outcome = handle.await.unwrap().unwrap();
         assert!(matches!(drain_outcome, RunOutcome::Cancelled));
         wait_until_dead(&gc_drain_pid).await;
+
+        // 3. `PostExitTeardown::KillGroup` immediately reaps detached grandchildren that closed
+        //    stdio (matching `sage-cleaner >/dev/null 2>&1 &`).
+        let gc_detached = dir.path().join("detached_gc.pid");
+        let mut detached_cmd = Command::new("/bin/sh");
+        detached_cmd.args([
+            "-c",
+            "printf 'clean-ok'; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"$1\"",
+            "_",
+            gc_detached.to_str().unwrap(),
+        ]);
+        let detached_out = run_command_bounded_with_teardown(
+            detached_cmd,
+            None,
+            Some(Duration::from_secs(10)),
+            None,
+            CapturePolicy::default(),
+            PostExitTeardown::KillGroup,
+        )
+        .await
+        .unwrap();
+        match detached_out {
+            RunOutcome::Completed { status, stdout, .. } => {
+                assert!(status.success());
+                assert_eq!(stdout, b"clean-ok");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        let gc_det_pid = wait_for_pid_file(&gc_detached).await;
+        wait_until_dead(&gc_det_pid).await;
     }
 
     #[cfg(unix)]

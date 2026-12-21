@@ -714,6 +714,7 @@ fn sync_conflict_resume_merges_both_changed_evidence_history() {
                 proof_audit: None,
                 check_audit: None,
                 excerpt_coverage: None,
+                eval_runs: Vec::new(),
             },
             Some("SA".into()),
             None,

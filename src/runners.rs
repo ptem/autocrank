@@ -4,9 +4,15 @@ use crate::lean::{
 };
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::*;
+use crate::sandbox::{
+    NetworkPolicy, SandboxBackend, SandboxSpec, collect_workspace_mask_paths, detect_backend,
+    prepare_sandboxed_command,
+};
+pub(crate) use crate::sandbox::{RunnerEnvProfile, apply_scrubbed_env};
 use crate::subprocess::{
-    DEFAULT_COMPILE_PDF_TIMEOUT, RunOutcome, StreamCaps, StreamKind, StreamOutcome,
-    run_command_bounded, run_command_streaming,
+    CapturePolicy, DEFAULT_COMPILE_PDF_TIMEOUT, PostExitTeardown, RunOutcome, StreamCaps,
+    StreamKind, StreamOutcome, run_command_bounded, run_command_bounded_with_teardown,
+    run_command_streaming,
 };
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use crate::workspace_ops::git_head_if_card_prereqs_clean;
@@ -1456,147 +1462,6 @@ pub(crate) async fn compile_pdf_cancellable(
 /// Default wall-clock cap for exploratory `notes/scripts/*` runs from Research Lab.
 pub const DEFAULT_LAB_SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 
-const LAB_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "LOCALE_ARCHIVE",
-    "LOCALE_ARCHIVE_2_27",
-    "TZ",
-    "TZDIR",
-    "TERM",
-    "LD_LIBRARY_PATH",
-    "DYLD_LIBRARY_PATH",
-    "NIX_LD",
-    "NIX_LD_LIBRARY_PATH",
-    "PYTHONPATH",
-    "VIRTUAL_ENV",
-    "CONDA_PREFIX",
-    "NIX_SSL_CERT_FILE",
-    "SAGE_ROOT",
-    "GP_DATA_DIR",
-];
-
-const CHECK_EXTRA_ENV_ALLOWLIST: &[&str] = &[
-    "HOME",
-    "DOT_SAGE",
-    "TMPDIR",
-    "XDG_CACHE_HOME",
-    "NIX_PATH",
-    "NIX_PROFILES",
-    "NIX_CONF_DIR",
-    "NIX_REMOTE",
-    "USER",
-];
-
-const LEAN_EXTRA_ENV_ALLOWLIST: &[&str] = &[
-    "HOME",
-    "ELAN_HOME",
-    "ELAN_TOOLCHAIN",
-    "LEAN_PATH",
-    "LEAN_SRC_PATH",
-    "LAKE_HOME",
-    "LAKE_CACHE_DIR",
-    "CC",
-    "CXX",
-    "C_INCLUDE_PATH",
-    "LIBRARY_PATH",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-];
-
-const PDF_EXTRA_ENV_ALLOWLIST: &[&str] = &[
-    "HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "FONTCONFIG_FILE",
-    "FONTCONFIG_PATH",
-    "TYPST_PACKAGE_CACHE_PATH",
-    "TYPST_FONT_PATHS",
-    "TEXINPUTS",
-    "BIBINPUTS",
-    "BSTINPUTS",
-    "OSFONTDIR",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunnerEnvProfile {
-    LabScript,
-    CheckScript,
-    LeanFormal,
-    PdfCompiler,
-}
-
-/// Clear the subprocess environment and forward only profile-appropriate non-secret toolchain
-/// variables, scrubbing API keys, tokens, and agent sockets from all checks, Lean builds, and compilers.
-pub(crate) fn apply_scrubbed_env(
-    cmd: &mut Command,
-    profile: RunnerEnvProfile,
-    ephemeral_tmp: Option<&Path>,
-) -> Result<()> {
-    cmd.env_clear();
-    for key in LAB_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    match profile {
-        RunnerEnvProfile::LabScript => {
-            let run_tmp_canon =
-                ephemeral_tmp.ok_or_else(|| anyhow!("LabScript profile requires ephemeral_tmp"))?;
-            let tmp_dir = run_tmp_canon.join("tmp");
-            let home_dir = run_tmp_canon.join("home");
-            let mpl_dir = run_tmp_canon.join("mpl");
-            let cache_dir = run_tmp_canon.join("cache");
-            for d in [&tmp_dir, &home_dir, &mpl_dir, &cache_dir] {
-                std::fs::create_dir_all(d)?;
-            }
-            cmd.env("TMPDIR", &tmp_dir)
-                .env("HOME", &home_dir)
-                .env("MPLCONFIGDIR", &mpl_dir)
-                .env("XDG_CACHE_HOME", &cache_dir)
-                .env("PYTHONUNBUFFERED", "1")
-                .env("MPLBACKEND", "Agg");
-        }
-        RunnerEnvProfile::CheckScript => {
-            for key in CHECK_EXTRA_ENV_ALLOWLIST {
-                if let Some(val) = std::env::var_os(key) {
-                    cmd.env(key, val);
-                }
-            }
-        }
-        RunnerEnvProfile::LeanFormal => {
-            for key in CHECK_EXTRA_ENV_ALLOWLIST
-                .iter()
-                .chain(LEAN_EXTRA_ENV_ALLOWLIST.iter())
-            {
-                if let Some(val) = std::env::var_os(key) {
-                    cmd.env(key, val);
-                }
-            }
-        }
-        RunnerEnvProfile::PdfCompiler => {
-            for key in CHECK_EXTRA_ENV_ALLOWLIST
-                .iter()
-                .chain(PDF_EXTRA_ENV_ALLOWLIST.iter())
-            {
-                if let Some(val) = std::env::var_os(key) {
-                    cmd.env(key, val);
-                }
-            }
-            for (k, v) in std::env::vars_os() {
-                if let Some(ks) = k.to_str()
-                    && ks.starts_with("TEXMF")
-                {
-                    cmd.env(k, v);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 pub struct LabScriptRunOpts {
     pub timeout: Duration,
@@ -1775,134 +1640,10 @@ pub fn resolve_lab_script_path(
     })
 }
 
-#[cfg(target_os = "linux")]
-fn push_bwrap_base_args(args: &mut Vec<std::ffi::OsString>) {
-    for a in [
-        "--unshare-net",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--unshare-cgroup-try",
-        "--die-with-parent",
-        "--new-session",
-        "--cap-drop",
-        "ALL",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--tmpfs",
-        "/var/tmp",
-        "--tmpfs",
-        "/home",
-        "--tmpfs",
-        "/run",
-    ] {
-        args.push(a.into());
-    }
-    if Path::new("/root").is_dir() {
-        args.push("--tmpfs".into());
-        args.push("/root".into());
-    }
-    // Preserve NixOS `/run/current-system` binaries without exposing `/run/user/$UID/bus` or docker sockets.
-    if Path::new("/run/current-system").exists() {
-        args.push("--ro-bind".into());
-        args.push("/run/current-system".into());
-        args.push("/run/current-system".into());
-    }
-    // Mask `/var/run` only when it is a real directory (not a symlink to `/run`).
-    if let Ok(md) = std::fs::symlink_metadata("/var/run")
-        && md.is_dir()
-        && !md.file_type().is_symlink()
-    {
-        args.push("--tmpfs".into());
-        args.push("/var/run".into());
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn collect_bwrap_toolchain_ro_binds(bin: &str) -> Vec<PathBuf> {
-    let home_canon = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|p| p.canonicalize().ok());
-    let mut cands: Vec<PathBuf> = Vec::new();
-    let bin_path = Path::new(bin);
-    if bin_path.is_absolute() {
-        if let Some(parent) = bin_path.parent() {
-            cands.push(parent.to_path_buf());
-        }
-    } else if let Some(found) = crate::workspace::find_executable(bin)
-        && let Some(parent) = found.parent()
-    {
-        cands.push(parent.to_path_buf());
-    }
-    for env_key in ["VIRTUAL_ENV", "CONDA_PREFIX", "SAGE_ROOT"] {
-        if let Some(val) = std::env::var_os(env_key)
-            && !val.is_empty()
-        {
-            cands.push(PathBuf::from(val));
-        }
-    }
-    let mut out: Vec<PathBuf> = Vec::new();
-    for raw in cands {
-        if !raw.is_dir() {
-            continue;
-        }
-        let is_masked_tree = raw.starts_with("/home/")
-            || raw.starts_with("/root/")
-            || raw.starts_with("/tmp/")
-            || raw.starts_with("/var/tmp/");
-        if !is_masked_tree {
-            continue;
-        }
-        let canon = raw.canonicalize().unwrap_or_else(|_| raw.clone());
-        // Never re-expose `$HOME` itself, `/home`, `/root`, or `/tmp`.
-        if home_canon.as_ref().is_some_and(|h| h == &canon)
-            || matches!(
-                canon.to_str(),
-                Some("/home" | "/root" | "/tmp" | "/var/tmp")
-            )
-        {
-            continue;
-        }
-        if !out.contains(&raw) {
-            out.push(raw);
-        }
-    }
-    out
-}
-
-/// Probe Linux `bwrap` once with the exact hardened runtime flags and process-group setup.
+/// True when an OS-enforced sandbox (`bwrap` on Linux or `sandbox-exec` on macOS) is available.
+#[cfg(test)]
 pub fn bwrap_sandbox_available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *AVAILABLE.get_or_init(|| {
-            use std::os::unix::process::CommandExt;
-            let mut bwrap_args = Vec::new();
-            push_bwrap_base_args(&mut bwrap_args);
-            bwrap_args.push("--".into());
-            bwrap_args.push("/bin/sh".into());
-            bwrap_args.push("-c".into());
-            bwrap_args.push(":".into());
-            let mut cmd = std::process::Command::new("bwrap");
-            cmd.args(&bwrap_args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .process_group(0);
-            cmd.status().is_ok_and(|s| s.success())
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    crate::sandbox::is_sandbox_available()
 }
 
 fn prepare_safe_notes_and_figures(
@@ -1950,8 +1691,6 @@ where
 {
     let t0 = Instant::now();
     let (ws_root_canon, notes_canon, figures_canon) = prepare_safe_notes_and_figures(ws, td)?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = (&ws_root_canon, &figures_canon);
     let run_tmp = tempfile::Builder::new()
         .prefix("autocrank-lab-")
         .tempdir()
@@ -1970,62 +1709,35 @@ where
         .unwrap_or_default();
     crate::settings::verify_or_require_runner_trust(&ws.root, &ext, &resolved.runner_cmd, false)?;
 
-    let sandboxed = bwrap_sandbox_available();
+    let backend = detect_backend();
+    let sandboxed = backend != SandboxBackend::None;
     if !sandboxed
         && !opts.allow_unsandboxed
         && !crate::settings::load_effective_settings(ws).allow_unsandboxed_lab_scripts
     {
         bail!(
-            "refusing to run Lab script unsandboxed (`bwrap` sandbox is unavailable on this host); install `bubblewrap` on Linux or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml` (or per-repo local settings)"
+            "refusing to run Lab script unsandboxed (no OS sandbox backend available on this host); install `bubblewrap` on Linux or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml` (or per-repo local settings)"
         );
     }
 
-    #[cfg(target_os = "linux")]
-    let mut cmd = if sandboxed {
-        let mut bwrap_args = Vec::new();
-        push_bwrap_base_args(&mut bwrap_args);
-        for dir in collect_bwrap_toolchain_ro_binds(bin) {
-            bwrap_args.push("--ro-bind".into());
-            bwrap_args.push(dir.clone().into_os_string());
-            bwrap_args.push(dir.into_os_string());
-        }
-        let mut c = Command::new("bwrap");
-        c.args(&bwrap_args)
-            .arg("--ro-bind")
-            .arg(&ws_root_canon)
-            .arg(&ws_root_canon)
-            .arg("--bind")
-            .arg(&figures_canon)
-            .arg(&figures_canon)
-            .arg("--bind")
-            .arg(&run_tmp_canon)
-            .arg(&run_tmp_canon)
-            .arg("--chdir")
-            .arg(&notes_canon)
-            .arg("--")
-            .arg(bin)
-            .args(args)
-            .arg(&resolved.script_canon);
-        c
-    } else {
-        let mut c = Command::new(bin);
-        c.args(args)
-            .arg(&resolved.script_canon)
-            .current_dir(&notes_canon);
-        c
+    let mut full_args: Vec<String> = args.to_vec();
+    full_args.push(resolved.script_canon.to_string_lossy().into_owned());
+    let spec = SandboxSpec {
+        network: NetworkPolicy::Deny,
+        chdir: notes_canon,
+        ro_paths: vec![ws_root_canon],
+        rw_paths: vec![figures_canon, run_tmp_canon.clone()],
+        ro_file_mounts: Vec::new(),
+        mask_paths: Vec::new(),
+        work_tmpfs: None,
+        env_profile: RunnerEnvProfile::LabScript,
+        env_root: Some(run_tmp_canon),
     };
-    #[cfg(not(target_os = "linux"))]
-    let mut cmd = {
-        let mut c = Command::new(bin);
-        c.args(args)
-            .arg(&resolved.script_canon)
-            .current_dir(&notes_canon);
-        c
-    };
-    apply_scrubbed_env(&mut cmd, RunnerEnvProfile::LabScript, Some(&run_tmp_canon))?;
+    let prepared = prepare_sandboxed_command(&spec, bin, &full_args)?;
+    let _sb_guard = prepared.temp_guard;
 
     let stream_outcome = run_command_streaming(
-        cmd,
+        prepared.command,
         opts.timeout,
         opts.cancel_rx,
         StreamCaps::default(),
@@ -2039,7 +1751,8 @@ where
     )
     .await?;
 
-    // Keep `run_tmp` alive until after child exit and pipe teardown.
+    // Keep `run_tmp` and Seatbelt `.sb` profile alive until after child exit and pipe teardown.
+    drop(_sb_guard);
     drop(run_tmp);
 
     let outcome = match stream_outcome {
@@ -2060,6 +1773,684 @@ where
         sandboxed,
         duration_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+const REFEREE_EVAL_WORK_TMPFS_BYTES: u64 = 64 * 1024 * 1024;
+const REFEREE_EVAL_STREAM_HEAD_BYTES: usize = 32 * 1024;
+const REFEREE_EVAL_STREAM_TAIL_BYTES: usize = 32 * 1024;
+const REFEREE_EVAL_MAX_PERSISTED_CODE_BYTES: usize = 4_096;
+const REFEREE_EVAL_MAX_PERSISTED_STDOUT_BYTES: usize = 2_048;
+const REFEREE_EVAL_MAX_PERSISTED_STDERR_BYTES: usize = 1_024;
+const REFEREE_EVAL_MAX_PROMPT_STDOUT_BYTES: usize = 4_096;
+const REFEREE_EVAL_MAX_PROMPT_STDERR_BYTES: usize = 2_048;
+const REFEREE_EVAL_PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const REFEREE_EVAL_SAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefereeEvalLang {
+    Python,
+    Sage,
+}
+
+impl RefereeEvalLang {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::Sage => "sage",
+        }
+    }
+
+    pub const fn file_ext(self) -> &'static str {
+        match self {
+            Self::Python => "py",
+            Self::Sage => "sage",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "python" | "py" | "python3" => Some(Self::Python),
+            "sage" | "sagemath" => Some(Self::Sage),
+            _ => None,
+        }
+    }
+
+    pub const fn default_timeout(self) -> Duration {
+        match self {
+            Self::Python => Duration::from_secs(15),
+            Self::Sage => Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefereePythonRuntime {
+    pub cmd: Vec<String>,
+    pub version: String,
+    pub has_sympy: bool,
+    pub has_numpy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefereeSageRuntime {
+    pub cmd: Vec<String>,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefereeEvalRuntime {
+    pub backend: SandboxBackend,
+    pub python: Option<RefereePythonRuntime>,
+    pub sage: Option<RefereeSageRuntime>,
+}
+
+impl RefereeEvalRuntime {
+    pub fn has_any(&self) -> bool {
+        self.python.is_some() || self.sage.is_some()
+    }
+
+    pub fn available_langs_csv(&self) -> String {
+        let mut langs = Vec::new();
+        if self.python.is_some() {
+            langs.push("python");
+        }
+        if self.sage.is_some() {
+            langs.push("sage");
+        }
+        if langs.is_empty() {
+            "none".to_string()
+        } else {
+            langs.join(", ")
+        }
+    }
+
+    pub fn prompt_capabilities_summary(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(ref py) = self.python {
+            let mut pkgs = Vec::new();
+            if py.has_sympy {
+                pkgs.push("sympy");
+            }
+            if py.has_numpy {
+                pkgs.push("numpy");
+            }
+            let pkg_note = if pkgs.is_empty() {
+                "stdlib only".to_string()
+            } else {
+                format!("packages: {}", pkgs.join(", "))
+            };
+            lines.push(format!(
+                "- `python` (Python {}, {pkg_note}, timeout {}s)",
+                py.version,
+                RefereeEvalLang::Python.default_timeout().as_secs()
+            ));
+        }
+        if let Some(ref sage) = self.sage {
+            lines.push(format!(
+                "- `sage` (SageMath {}, timeout {}s)",
+                sage.version,
+                RefereeEvalLang::Sage.default_timeout().as_secs()
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RefereeEvalSnippetOpts {
+    pub timeout: Duration,
+    pub cancel_rx: Option<watch::Receiver<bool>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefereeEvalSnippetOutput {
+    pub record: RefereeEvalRun,
+    pub prompt_stdout: String,
+    pub prompt_stderr: String,
+}
+
+#[derive(Debug)]
+pub enum RefereeEvalExecOutcome {
+    Completed(RefereeEvalSnippetOutput),
+    Cancelled,
+}
+
+fn truncate_head_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let suffix = "\n... [truncated]";
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut cut = budget.min(raw.len());
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{suffix}", &raw[..cut])
+}
+
+fn is_python_exe_stem(stem: &str) -> bool {
+    if matches!(stem, "python" | "python3") {
+        return true;
+    }
+    if let Some(rest) = stem.strip_prefix("python3.") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_direct_eval_flag_safe(arg: &str) -> bool {
+    matches!(arg, "-u" | "-B" | "-S" | "-I" | "-q")
+        || arg.starts_with("-W")
+        || arg.starts_with("-X")
+}
+
+fn path_is_explicit_ws_venv_bin(exe_path: &Path) -> bool {
+    let Some(parent) = exe_path.parent() else {
+        return false;
+    };
+    let parent_canon = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    parent_canon.file_name().and_then(|n| n.to_str()) == Some("bin")
+        && parent_canon
+            .parent()
+            .is_some_and(|g| g.join("pyvenv.cfg").is_file() || g.join("conda-meta").is_dir())
+}
+
+fn exe_is_inside_ws_non_venv(bin_path: &Path, ws_root_canon: &Path) -> bool {
+    let parent_canon = bin_path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .unwrap_or_else(|| bin_path.to_path_buf());
+    let raw_in_ws = bin_path.starts_with(ws_root_canon) || parent_canon.starts_with(ws_root_canon);
+    if raw_in_ws && !path_is_explicit_ws_venv_bin(bin_path) {
+        return true;
+    }
+    let canon = bin_path
+        .canonicalize()
+        .unwrap_or_else(|_| bin_path.to_path_buf());
+    if canon.starts_with(ws_root_canon) && !path_is_explicit_ws_venv_bin(&canon) {
+        return true;
+    }
+    false
+}
+
+/// Strictly allowlist direct `python`/`python3`/`sage` interpreter invocations for blind referee
+/// eval (rejecting wrappers like `nix develop`, `direnv`, `uv run`, `conda run`, or repo scripts).
+pub(crate) fn is_direct_eval_interpreter(
+    lang: RefereeEvalLang,
+    argv: &[String],
+    ws_root_canon: &Path,
+) -> bool {
+    let Some((bin, extra)) = argv.split_first() else {
+        return false;
+    };
+    let trimmed = bin.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    if !extra.iter().all(|a| is_direct_eval_flag_safe(a)) {
+        return false;
+    }
+    let bin_path = Path::new(trimmed);
+    let is_bare = !trimmed.contains('/') && !trimmed.contains('\\');
+    if !is_bare && !bin_path.is_absolute() {
+        return false;
+    }
+    let Some(base) = bin_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let name_ok = match lang {
+        RefereeEvalLang::Python => is_python_exe_stem(stem),
+        RefereeEvalLang::Sage => stem == "sage",
+    };
+    if !name_ok {
+        return false;
+    }
+    if bin_path.is_absolute() && exe_is_inside_ws_non_venv(bin_path, ws_root_canon) {
+        return false;
+    }
+    true
+}
+
+fn resolve_referee_eval_cmd(
+    ws: &Workspace,
+    td: Option<&ThreadData>,
+    ws_root_canon: &Path,
+    lang: RefereeEvalLang,
+) -> Option<Vec<String>> {
+    let key = lang.file_ext();
+    let configured = match td {
+        Some(t) => ws.resolve_runner(t, key),
+        None => ws.config.runners.get(key).cloned(),
+    };
+    if let Some(cmd) = configured
+        && crate::settings::verify_or_require_runner_trust(&ws.root, key, &cmd, false).is_ok()
+        && is_direct_eval_interpreter(lang, &cmd, ws_root_canon)
+    {
+        let bin = &cmd[0];
+        let exists = if Path::new(bin).is_absolute() {
+            Path::new(bin).is_file()
+        } else {
+            crate::workspace::find_executable(bin).is_some()
+        };
+        if exists {
+            return Some(cmd);
+        }
+    }
+    match lang {
+        RefereeEvalLang::Python => {
+            if crate::workspace::find_executable("python3").is_some() {
+                Some(vec!["python3".into()])
+            } else if crate::workspace::find_executable("python").is_some() {
+                Some(vec!["python".into()])
+            } else {
+                None
+            }
+        }
+        RefereeEvalLang::Sage => {
+            crate::workspace::find_executable("sage").map(|_| vec!["sage".into()])
+        }
+    }
+}
+
+async fn run_raw_eval_in_sandbox(
+    ws_root_canon: &Path,
+    backend: SandboxBackend,
+    cmd_parts: &[String],
+    lang: RefereeEvalLang,
+    code: &str,
+    timeout: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<RunOutcome> {
+    if backend == SandboxBackend::None {
+        bail!("refusing to run blind referee eval without an OS sandbox backend");
+    }
+    let (bin, extra) = cmd_parts
+        .split_first()
+        .ok_or_else(|| anyhow!("empty eval interpreter command"))?;
+
+    let run_tmp = tempfile::Builder::new()
+        .prefix("autocrank-ref-eval-")
+        .tempdir()
+        .context("failed to create ephemeral referee eval tempdir")?;
+    let run_tmp_canon = run_tmp.path().canonicalize()?;
+    let script_name = format!("eval.{}", lang.file_ext());
+    let host_script = run_tmp_canon.join(&script_name);
+    std::fs::write(&host_script, code)?;
+
+    let mask_paths = collect_workspace_mask_paths(ws_root_canon);
+    let mut full_args: Vec<String> = extra.to_vec();
+
+    let spec = if backend == SandboxBackend::Bwrap {
+        let sandbox_work = PathBuf::from("/tmp/work");
+        let sandbox_script = sandbox_work.join(&script_name);
+        full_args.push(sandbox_script.to_string_lossy().into_owned());
+        SandboxSpec {
+            network: NetworkPolicy::Deny,
+            chdir: sandbox_work.clone(),
+            ro_paths: Vec::new(),
+            rw_paths: Vec::new(),
+            ro_file_mounts: vec![(host_script, sandbox_script)],
+            mask_paths,
+            work_tmpfs: Some((
+                sandbox_work.clone(),
+                REFEREE_EVAL_WORK_TMPFS_BYTES,
+                vec!["tmp", "home", "dot_sage", "mpl", "cache"],
+            )),
+            env_profile: RunnerEnvProfile::RefereeEval,
+            env_root: Some(sandbox_work),
+        }
+    } else {
+        for sub in ["tmp", "home", "dot_sage", "mpl", "cache"] {
+            std::fs::create_dir_all(run_tmp_canon.join(sub))?;
+        }
+        full_args.push(host_script.to_string_lossy().into_owned());
+        SandboxSpec {
+            network: NetworkPolicy::Deny,
+            chdir: run_tmp_canon.clone(),
+            ro_paths: Vec::new(),
+            rw_paths: vec![run_tmp_canon.clone()],
+            ro_file_mounts: Vec::new(),
+            mask_paths,
+            work_tmpfs: None,
+            env_profile: RunnerEnvProfile::RefereeEval,
+            env_root: Some(run_tmp_canon),
+        }
+    };
+
+    let prepared = prepare_sandboxed_command(&spec, bin, &full_args)?;
+    let _sb_guard = prepared.temp_guard;
+    if prepared.backend == SandboxBackend::None {
+        bail!("OS sandbox backend unavailable at execution time");
+    }
+
+    // Linux `bwrap --unshare-pid --die-with-parent` reaps all sandbox descendants before PID 1
+    // exits; reserve eager `KillGroup` for Seatbelt (no PID namespace, where `sage-cleaner` survives).
+    let teardown = if prepared.backend == SandboxBackend::Seatbelt {
+        PostExitTeardown::KillGroup
+    } else {
+        PostExitTeardown::GraceOnly
+    };
+    let outcome = run_command_bounded_with_teardown(
+        prepared.command,
+        None,
+        Some(timeout),
+        cancel_rx,
+        CapturePolicy::HeadAndTail {
+            head: REFEREE_EVAL_STREAM_HEAD_BYTES,
+            tail: REFEREE_EVAL_STREAM_TAIL_BYTES,
+        },
+        teardown,
+    )
+    .await?;
+
+    drop(_sb_guard);
+    drop(run_tmp);
+    Ok(outcome)
+}
+
+#[derive(Debug, Clone)]
+enum CachedProbeValue {
+    Python(Option<RefereePythonRuntime>),
+    Sage(Option<RefereeSageRuntime>),
+}
+
+type EvalProbeCache = std::sync::Mutex<
+    std::collections::HashMap<(RefereeEvalLang, Vec<String>, SandboxBackend), CachedProbeValue>,
+>;
+
+fn eval_probe_cache() -> &'static EvalProbeCache {
+    static CACHE: std::sync::OnceLock<EvalProbeCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn parse_python_probe_stdout(cmd: Vec<String>, stdout: &str) -> Option<RefereePythonRuntime> {
+    let line = stdout.lines().find(|l| l.starts_with("AUTOCRANK_PY "))?;
+    let mut parts = line.split_whitespace();
+    let _tag = parts.next()?;
+    let version = parts.next()?.to_string();
+    let mut has_sympy = false;
+    let mut has_numpy = false;
+    for tok in parts {
+        if let Some(v) = tok.strip_prefix("sympy=") {
+            has_sympy = v == "1";
+        } else if let Some(v) = tok.strip_prefix("numpy=") {
+            has_numpy = v == "1";
+        }
+    }
+    Some(RefereePythonRuntime {
+        cmd,
+        version,
+        has_sympy,
+        has_numpy,
+    })
+}
+
+fn parse_sage_probe_stdout(cmd: Vec<String>, stdout: &str) -> Option<RefereeSageRuntime> {
+    let line = stdout.lines().find(|l| l.starts_with("AUTOCRANK_SAGE "))?;
+    let version = line
+        .strip_prefix("AUTOCRANK_SAGE ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    Some(RefereeSageRuntime { cmd, version })
+}
+
+async fn probe_python_cached(
+    ws_root_canon: &Path,
+    backend: SandboxBackend,
+    cmd: Vec<String>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Option<RefereePythonRuntime> {
+    let key = (RefereeEvalLang::Python, cmd.clone(), backend);
+    if let Ok(guard) = eval_probe_cache().lock()
+        && let Some(CachedProbeValue::Python(hit)) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    const PROBE: &str = "import sys, importlib.util\n\
+s = int(importlib.util.find_spec('sympy') is not None)\n\
+n = int(importlib.util.find_spec('numpy') is not None)\n\
+print(f'AUTOCRANK_PY {sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]} sympy={s} numpy={n}')\n";
+    let res = run_raw_eval_in_sandbox(
+        ws_root_canon,
+        backend,
+        &cmd,
+        RefereeEvalLang::Python,
+        PROBE,
+        REFEREE_EVAL_PYTHON_PROBE_TIMEOUT,
+        cancel_rx,
+    )
+    .await;
+    let probed = match res {
+        Ok(RunOutcome::Completed { status, stdout, .. }) => {
+            if status.success() {
+                parse_python_probe_stdout(cmd, &String::from_utf8_lossy(&stdout))
+            } else {
+                None
+            }
+        }
+        // Do not permanently cache transient cancellations, timeouts, or spawn errors.
+        Ok(RunOutcome::Cancelled | RunOutcome::TimedOut) | Err(_) => return None,
+    };
+    if let Ok(mut guard) = eval_probe_cache().lock() {
+        guard.insert(key, CachedProbeValue::Python(probed.clone()));
+    }
+    probed
+}
+
+async fn probe_sage_cached(
+    ws_root_canon: &Path,
+    backend: SandboxBackend,
+    cmd: Vec<String>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Option<RefereeSageRuntime> {
+    let key = (RefereeEvalLang::Sage, cmd.clone(), backend);
+    if let Ok(guard) = eval_probe_cache().lock()
+        && let Some(CachedProbeValue::Sage(hit)) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    const PROBE: &str =
+        "import sage.version\nassert 2^3 == 8\nprint('AUTOCRANK_SAGE', sage.version.version)\n";
+    let res = run_raw_eval_in_sandbox(
+        ws_root_canon,
+        backend,
+        &cmd,
+        RefereeEvalLang::Sage,
+        PROBE,
+        REFEREE_EVAL_SAGE_PROBE_TIMEOUT,
+        cancel_rx,
+    )
+    .await;
+    let probed = match res {
+        Ok(RunOutcome::Completed { status, stdout, .. }) => {
+            if status.success() {
+                parse_sage_probe_stdout(cmd, &String::from_utf8_lossy(&stdout))
+            } else {
+                None
+            }
+        }
+        // Do not permanently cache transient cancellations, timeouts, or spawn errors.
+        Ok(RunOutcome::Cancelled | RunOutcome::TimedOut) | Err(_) => return None,
+    };
+    if let Ok(mut guard) = eval_probe_cache().lock() {
+        guard.insert(key, CachedProbeValue::Sage(probed.clone()));
+    }
+    probed
+}
+
+/// Probe which sandboxed Python and Sage interpreters are live inside the OS sandbox.
+/// Fails closed (returns `None`) whenever no OS sandbox backend is available.
+pub async fn probe_referee_eval_runtime(
+    ws: &Workspace,
+    thread_slug: &str,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Option<RefereeEvalRuntime> {
+    let backend = detect_backend();
+    if backend == SandboxBackend::None {
+        return None;
+    }
+    let ws_root_canon = ws.root.canonicalize().ok()?;
+    let td = ws.threads.get(thread_slug);
+    let py_cmd = resolve_referee_eval_cmd(ws, td, &ws_root_canon, RefereeEvalLang::Python);
+    let sage_cmd = resolve_referee_eval_cmd(ws, td, &ws_root_canon, RefereeEvalLang::Sage);
+
+    let python = match py_cmd {
+        Some(cmd) => probe_python_cached(&ws_root_canon, backend, cmd, cancel_rx.clone()).await,
+        None => None,
+    };
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return None;
+    }
+    let sage = match sage_cmd {
+        Some(cmd) => probe_sage_cached(&ws_root_canon, backend, cmd, cancel_rx).await,
+        None => None,
+    };
+    let rt = RefereeEvalRuntime {
+        backend,
+        python,
+        sage,
+    };
+    rt.has_any().then_some(rt)
+}
+
+/// Execute one blind-referee Python or Sage snippet strictly inside the OS sandbox.
+/// Never returns transport `Err` on local sandbox/interpreter failures so Swarm never misclassifies
+/// local sandbox errors as LLM provider outages; records structured failure tails instead.
+pub async fn run_referee_eval_snippet(
+    ws_root: &Path,
+    runtime: &RefereeEvalRuntime,
+    lang: RefereeEvalLang,
+    code: &str,
+    opts: RefereeEvalSnippetOpts,
+) -> RefereeEvalExecOutcome {
+    let t0 = Instant::now();
+    let persisted_code = truncate_head_utf8(code, REFEREE_EVAL_MAX_PERSISTED_CODE_BYTES);
+    let sandbox_lbl = runtime.backend.label().to_string();
+
+    let make_err = |msg: String, duration_ms: u64, timed_out: bool| {
+        let prompt_stderr = tail_string(&msg, REFEREE_EVAL_MAX_PROMPT_STDERR_BYTES);
+        let stderr_tail = tail_string(&msg, REFEREE_EVAL_MAX_PERSISTED_STDERR_BYTES);
+        RefereeEvalExecOutcome::Completed(RefereeEvalSnippetOutput {
+            record: RefereeEvalRun {
+                lang: lang.as_str().to_string(),
+                code: persisted_code.clone(),
+                exit_code: None,
+                timed_out,
+                duration_ms,
+                stdout_tail: String::new(),
+                stderr_tail,
+                sandbox: sandbox_lbl.clone(),
+            },
+            prompt_stdout: String::new(),
+            prompt_stderr,
+        })
+    };
+
+    if runtime.backend == SandboxBackend::None {
+        return make_err(
+            "OS sandbox backend is unavailable; blind referee eval failed closed.".into(),
+            0,
+            false,
+        );
+    }
+
+    let cmd_parts: &[String] = match lang {
+        RefereeEvalLang::Python => match runtime.python.as_ref() {
+            Some(p) => &p.cmd,
+            None => {
+                return make_err(
+                    format!(
+                        "runtime `python` is unavailable in this sandbox (available: {})",
+                        runtime.available_langs_csv()
+                    ),
+                    0,
+                    false,
+                );
+            }
+        },
+        RefereeEvalLang::Sage => match runtime.sage.as_ref() {
+            Some(s) => &s.cmd,
+            None => {
+                return make_err(
+                    format!(
+                        "runtime `sage` is unavailable in this sandbox (available: {})",
+                        runtime.available_langs_csv()
+                    ),
+                    0,
+                    false,
+                );
+            }
+        },
+    };
+
+    let ws_root_canon = match ws_root.canonicalize() {
+        Ok(p) => p,
+        Err(e) => {
+            return make_err(
+                format!("sandbox workspace canonicalization failed: {e}"),
+                t0.elapsed().as_millis() as u64,
+                false,
+            );
+        }
+    };
+
+    match run_raw_eval_in_sandbox(
+        &ws_root_canon,
+        runtime.backend,
+        cmd_parts,
+        lang,
+        code,
+        opts.timeout,
+        opts.cancel_rx,
+    )
+    .await
+    {
+        Ok(RunOutcome::Cancelled) => RefereeEvalExecOutcome::Cancelled,
+        Ok(RunOutcome::TimedOut) => make_err(
+            format!(
+                "{} snippet timed out after {}s",
+                lang.as_str(),
+                opts.timeout.as_secs()
+            ),
+            t0.elapsed().as_millis() as u64,
+            true,
+        ),
+        Ok(RunOutcome::Completed {
+            status,
+            stdout,
+            stderr,
+        }) => {
+            let out_s = String::from_utf8_lossy(&stdout);
+            let err_s = String::from_utf8_lossy(&stderr);
+            let prompt_stdout = tail_string(&out_s, REFEREE_EVAL_MAX_PROMPT_STDOUT_BYTES);
+            let prompt_stderr = tail_string(&err_s, REFEREE_EVAL_MAX_PROMPT_STDERR_BYTES);
+            RefereeEvalExecOutcome::Completed(RefereeEvalSnippetOutput {
+                record: RefereeEvalRun {
+                    lang: lang.as_str().to_string(),
+                    code: persisted_code,
+                    exit_code: Some(status.code().unwrap_or(-1)),
+                    timed_out: false,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                    stdout_tail: tail_string(&out_s, REFEREE_EVAL_MAX_PERSISTED_STDOUT_BYTES),
+                    stderr_tail: tail_string(&err_s, REFEREE_EVAL_MAX_PERSISTED_STDERR_BYTES),
+                    sandbox: sandbox_lbl,
+                },
+                prompt_stdout,
+                prompt_stderr,
+            })
+        }
+        Err(e) => make_err(
+            format!("sandbox execution error: {e}"),
+            t0.elapsed().as_millis() as u64,
+            false,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -3184,8 +3575,8 @@ Formalized in Lean.
             ]
         );
         assert!(
-            CHECK_EXTRA_ENV_ALLOWLIST.contains(&"HOME")
-                && CHECK_EXTRA_ENV_ALLOWLIST.contains(&"DOT_SAGE"),
+            crate::sandbox::env::CHECK_EXTRA_ENV_ALLOWLIST.contains(&"HOME")
+                && crate::sandbox::env::CHECK_EXTRA_ENV_ALLOWLIST.contains(&"DOT_SAGE"),
             "CheckScript profile must forward HOME and DOT_SAGE for sage/nix wrappers"
         );
 
@@ -3214,5 +3605,256 @@ Formalized in Lean.
             out.contains("openin=p openout=p key=\n"),
             "expected openin_any=p, openout_any=p, and scrubbed secrets, got: {out}"
         );
+    }
+
+    #[test]
+    fn referee_eval_direct_interpreter_allowlist_and_probe_parsers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws").canonicalize().unwrap_or_else(|_| {
+            std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+            dir.path().join("ws").canonicalize().unwrap()
+        });
+        let venv = ws.join(".venv");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let venv_py = venv.join("bin/python3");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/bin/sh", &venv_py).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&venv_py, "#!/bin/sh\n").unwrap();
+
+        let sneaky_dir = ws.join("bin");
+        std::fs::create_dir_all(&sneaky_dir).unwrap();
+        let sneaky_py = sneaky_dir.join("python3");
+        std::fs::write(&sneaky_py, "#!/bin/sh\n").unwrap();
+
+        assert!(is_direct_eval_interpreter(
+            RefereeEvalLang::Python,
+            &["python3".into()],
+            &ws
+        ));
+        assert!(is_direct_eval_interpreter(
+            RefereeEvalLang::Python,
+            &["python3.12".into(), "-u".into()],
+            &ws
+        ));
+        assert!(is_direct_eval_interpreter(
+            RefereeEvalLang::Python,
+            &[venv_py.to_string_lossy().into_owned()],
+            &ws
+        ));
+        assert!(is_direct_eval_interpreter(
+            RefereeEvalLang::Sage,
+            &["sage".into()],
+            &ws
+        ));
+
+        // Reject wrappers, workspace non-venv scripts, relative paths, and code-exec flags.
+        assert!(!is_direct_eval_interpreter(
+            RefereeEvalLang::Python,
+            &[
+                "nix".into(),
+                "develop".into(),
+                "--command".into(),
+                "python3".into()
+            ],
+            &ws
+        ));
+        assert!(!is_direct_eval_interpreter(
+            RefereeEvalLang::Python,
+            &["uv".into(), "run".into(), "python3".into()],
+            &ws
+        ));
+        assert!(!is_direct_eval_interpreter(
+            RefereeEvalLang::Python,
+            &["./scripts/python3".into()],
+            &ws
+        ));
+        assert!(!is_direct_eval_interpreter(
+            RefereeEvalLang::Python,
+            &[sneaky_py.to_string_lossy().into_owned()],
+            &ws
+        ));
+        assert!(!is_direct_eval_interpreter(
+            RefereeEvalLang::Python,
+            &["python3".into(), "-c".into(), "print(1)".into()],
+            &ws
+        ));
+
+        let py = parse_python_probe_stdout(
+            vec!["python3".into()],
+            "noise\nAUTOCRANK_PY 3.12.7 sympy=1 numpy=0\n",
+        )
+        .unwrap();
+        assert_eq!(py.version, "3.12.7");
+        assert!(py.has_sympy);
+        assert!(!py.has_numpy);
+
+        let sage = parse_sage_probe_stdout(vec!["sage".into()], "AUTOCRANK_SAGE 10.9\n").unwrap();
+        assert_eq!(sage.version, "10.9");
+    }
+
+    #[tokio::test]
+    async fn referee_eval_snippet_fails_closed_without_sandbox_and_on_missing_lang() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt_none = RefereeEvalRuntime {
+            backend: SandboxBackend::None,
+            python: Some(RefereePythonRuntime {
+                cmd: vec!["python3".into()],
+                version: "3.12".into(),
+                has_sympy: false,
+                has_numpy: false,
+            }),
+            sage: None,
+        };
+        let RefereeEvalExecOutcome::Completed(out_none) = run_referee_eval_snippet(
+            dir.path(),
+            &rt_none,
+            RefereeEvalLang::Python,
+            "print(1+1)",
+            RefereeEvalSnippetOpts {
+                timeout: Duration::from_secs(5),
+                cancel_rx: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected Completed error record");
+        };
+        assert_eq!(out_none.record.exit_code, None);
+        assert!(out_none.record.stderr_tail.contains("failed closed"));
+
+        let rt_py_only = RefereeEvalRuntime {
+            backend: SandboxBackend::Bwrap,
+            python: Some(RefereePythonRuntime {
+                cmd: vec!["python3".into()],
+                version: "3.12".into(),
+                has_sympy: false,
+                has_numpy: false,
+            }),
+            sage: None,
+        };
+        let RefereeEvalExecOutcome::Completed(out_no_sage) = run_referee_eval_snippet(
+            dir.path(),
+            &rt_py_only,
+            RefereeEvalLang::Sage,
+            "print(2^3)",
+            RefereeEvalSnippetOpts {
+                timeout: Duration::from_secs(5),
+                cancel_rx: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected Completed error record");
+        };
+        assert_eq!(out_no_sage.record.exit_code, None);
+        assert!(
+            out_no_sage
+                .record
+                .stderr_tail
+                .contains("`sage` is unavailable")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_sandbox_executes_python_and_sage_and_blocks_workspace_and_net() {
+        if !bwrap_sandbox_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "live-eval", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        let canary = root.join("threads/t1/cards/secret-canary.md");
+        std::fs::write(&canary, "TOP_SECRET_CANARY").unwrap();
+        let canary_canon = canary.canonicalize().unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let has_host_interp = crate::workspace::find_executable("python3").is_some()
+            || crate::workspace::find_executable("sage").is_some();
+        let rt_opt = probe_referee_eval_runtime(&ws, "t1", None).await;
+        if !has_host_interp {
+            return;
+        }
+        let rt = rt_opt.expect(
+            "probe_referee_eval_runtime must succeed when OS sandbox and python3/sage are available",
+        );
+
+        if rt.python.is_some() {
+            let py_code = format!(
+                concat!(
+                    "import os, socket\n",
+                    "print('MATH_OK', 40*40 + 40 + 41)\n",
+                    "print('CANARY_EXISTS', os.path.exists({:?}))\n",
+                    "net_blocked = False\n",
+                    "try:\n",
+                    "    s = socket.socket()\n",
+                    "    s.settimeout(0.5)\n",
+                    "    s.connect(('127.0.0.1', 1))\n",
+                    "except OSError:\n",
+                    "    net_blocked = True\n",
+                    "print('NET_BLOCKED', net_blocked)\n",
+                ),
+                canary_canon.to_string_lossy()
+            );
+            let RefereeEvalExecOutcome::Completed(out) = run_referee_eval_snippet(
+                root,
+                &rt,
+                RefereeEvalLang::Python,
+                &py_code,
+                RefereeEvalSnippetOpts {
+                    timeout: Duration::from_secs(15),
+                    cancel_rx: None,
+                },
+            )
+            .await
+            else {
+                panic!("expected Completed python eval");
+            };
+            assert_eq!(
+                out.record.exit_code,
+                Some(0),
+                "stderr: {}",
+                out.record.stderr_tail
+            );
+            assert!(out.record.stdout_tail.contains("MATH_OK 1681"));
+            assert!(
+                out.record.stdout_tail.contains("CANARY_EXISTS False"),
+                "workspace canary leaked into blind python sandbox: {}",
+                out.record.stdout_tail
+            );
+            assert!(out.record.stdout_tail.contains("NET_BLOCKED True"));
+        }
+
+        if rt.sage.is_some() {
+            let sage_code = "R.<x> = QQ[]\nprint('SAGE_FACTOR', factor(x^4 - 1))\n";
+            let RefereeEvalExecOutcome::Completed(out) = run_referee_eval_snippet(
+                root,
+                &rt,
+                RefereeEvalLang::Sage,
+                sage_code,
+                RefereeEvalSnippetOpts {
+                    timeout: Duration::from_secs(30),
+                    cancel_rx: None,
+                },
+            )
+            .await
+            else {
+                panic!("expected Completed sage eval");
+            };
+            assert_eq!(
+                out.record.exit_code,
+                Some(0),
+                "stderr: {}",
+                out.record.stderr_tail
+            );
+            assert!(
+                out.record.stdout_tail.contains("SAGE_FACTOR"),
+                "unexpected sage stdout: {}",
+                out.record.stdout_tail
+            );
+        }
     }
 }

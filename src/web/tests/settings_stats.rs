@@ -179,6 +179,7 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     ws.save_evidence("t1", "c1", &ev1).unwrap();
 
@@ -198,6 +199,7 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
         proof_audit: None,
         check_audit: None,
         excerpt_coverage: None,
+        eval_runs: Vec::new(),
     });
     ws.save_evidence("t2", "c2", &ev2).unwrap();
 
@@ -626,6 +628,7 @@ async fn stats_script_json_escapes_html5_comment_and_workbench_handles_non_ascii
             check_audit: None,
             excerpt_coverage: None,
             check_file_hashes: Default::default(),
+            eval_runs: Vec::new(),
         }),
         check_failure_history: vec![crate::model::CheckFailureEntry {
             check_id: "c1".into(),
