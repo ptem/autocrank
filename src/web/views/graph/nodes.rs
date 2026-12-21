@@ -483,7 +483,7 @@ pub(super) fn collect_board_dead_ends(
             let glyph_code = st_opt
                 .map(|s| crate::graph::card_status_glyph(s).quiet_code)
                 .unwrap_or("");
-            let has_cx = glyph_code == "cx";
+            let has_cx = st_opt.is_some_and(|s| s.has_cx_witness);
             let state_lbl = st_opt.map(|s| s.label.as_str()).unwrap_or("Dead end");
             let short_hash = st_opt.map(|s| s.short_hash.as_str()).unwrap_or("");
             let href = if mode.is_static_export() {

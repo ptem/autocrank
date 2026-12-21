@@ -85,7 +85,7 @@
   }
 
   function staticPrefix() {
-    var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
+    var sel = document.querySelector('header.topbar select[data-switch-thread="1"]');
     return (sel && sel.getAttribute("data-static-prefix")) || "";
   }
 

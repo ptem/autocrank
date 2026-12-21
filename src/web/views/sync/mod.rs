@@ -456,10 +456,8 @@ pub fn render_sync_page(
         &csrf_esc,
         &thread_hidden,
     );
-    let suppress_duplicate_pause_report = status.in_merge_conflict
-        && last_report
-            .map(|r| !r.ok && r.headline.starts_with("Sync paused on "))
-            .unwrap_or(false);
+    let suppress_duplicate_pause_report =
+        status.in_merge_conflict && last_report.is_some_and(|r| r.paused_on_conflict);
     let bands = render_sync_bands(
         status,
         last_probe,

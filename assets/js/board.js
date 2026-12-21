@@ -1231,20 +1231,24 @@
           var prefix = (det && det.label) ? (det.label + " \u00b7 ") : "";
           refLogStatus.textContent = prefix + "Running\u2026";
         }
+        var refStreamRunning = true;
         var refStream = window.Autocrank.dom.streamJob(refLogPre, {
           streamUrl: "/api/jobs/" + encodeURIComponent(jid) + "/stream",
           localOnly: true,
           stickToBottom: true,
           onDone: function (_line, wasCancelled) {
+            refStreamRunning = false;
             if (refLogCancel) refLogCancel.hidden = true;
             if (refLogStatus) refLogStatus.textContent = wasCancelled ? "Cancelled" : "Finished";
             ctx.markBoardReloadPending();
             refLogEs = null;
           },
           onError: function (line) {
+            var wasRunning = refStreamRunning;
+            refStreamRunning = false;
             if (refLogCancel) refLogCancel.hidden = true;
             if (line === "[error] stream closed") {
-              if (refLogStatus && refLogStatus.textContent.indexOf("Running") !== -1) {
+              if (refLogStatus && wasRunning) {
                 refLogStatus.textContent = "Stream closed";
               }
             } else {

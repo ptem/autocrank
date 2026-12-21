@@ -317,6 +317,7 @@ pub fn thread_board_attention_summary(
 #[derive(Debug, Clone)]
 pub struct SyncWebReport {
     pub ok: bool,
+    pub paused_on_conflict: bool,
     pub headline: String,
     pub committed_message: Option<String>,
     pub auto_resolved: Vec<String>,

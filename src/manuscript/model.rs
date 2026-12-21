@@ -181,12 +181,8 @@ impl CardEnvKind {
         }
     }
 
-    pub fn resolve(
-        self,
-        card_kind: CardKind,
-        title: &str,
-    ) -> (&'static str, &'static str, &'static str) {
-        let eff = match self {
+    pub fn resolve_kind(self, card_kind: CardKind, title: &str) -> Self {
+        match self {
             Self::Auto => match card_kind {
                 CardKind::Definition => Self::Definition,
                 CardKind::Example => Self::Example,
@@ -207,8 +203,15 @@ impl CardEnvKind {
                 }
             },
             other => other,
-        };
-        match eff {
+        }
+    }
+
+    pub fn resolve(
+        self,
+        card_kind: CardKind,
+        title: &str,
+    ) -> (&'static str, &'static str, &'static str) {
+        match self.resolve_kind(card_kind, title) {
             Self::Theorem | Self::Auto => ("theorem", "Theorem", "THM"),
             Self::Lemma => ("lemma", "Lemma", "LEM"),
             Self::Proposition => ("proposition", "Proposition", "PROP"),
@@ -648,8 +651,8 @@ pub struct CardSlotInspection {
     pub card_ref: String,
     pub mode: CardRenderMode,
     pub env: CardEnvKind,
+    pub resolved_env: Option<CardEnvKind>,
     pub env_label: String,
-    pub kind_code: String,
     pub display_number: String,
     pub label_key: String,
     pub direct_deps: Vec<String>,

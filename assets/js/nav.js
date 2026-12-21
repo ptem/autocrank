@@ -1,6 +1,6 @@
 window.Autocrank.syncTopbarThread = function (target) {
   if (!target || !document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return false;
-  var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
+  var sel = document.querySelector('header.topbar select[data-switch-thread="1"]');
   if (!sel) return false;
   var valid = Array.from(sel.options).some(function (o) { return o.value === target; });
   if (!valid) return false;
@@ -65,7 +65,7 @@ window.Autocrank.syncLibraryThread = function () {
 
 window.Autocrank.syncBoardScope = function () {
   if (!document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return;
-  var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
+  var sel = document.querySelector('header.topbar select[data-switch-thread="1"]');
   if (!sel || sel.options.length <= 1) return;
   var p = location.pathname || "";
   try {
@@ -386,7 +386,7 @@ document.addEventListener("DOMContentLoaded", function () {
       && url.pathname.indexOf("/library/pdf/") !== 0
       && !url.searchParams.has("t")
     ) {
-      var tSel = document.querySelector('header.topbar select[aria-label="Select thread"]');
+      var tSel = document.querySelector('header.topbar select[data-switch-thread="1"]');
       var libT = (tSel && tSel.value) ? tSel.value : "";
       if (!libT) {
         try { libT = sessionStorage.getItem("autocrank_last_thread") || ""; } catch (_) {}

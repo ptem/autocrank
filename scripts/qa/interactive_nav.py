@@ -311,7 +311,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
         """(() => {
               const sp = document.getElementById('lib-split-two');
               const splitPct = sp ? sp.style.getPropertyValue('--lib-split-pct').trim() : '';
-              const selT = document.querySelector('header.topbar select[aria-label="Select thread"]')?.value || '';
+              const selT = document.querySelector('header.topbar select[data-switch-thread="1"]')?.value || '';
               localStorage.removeItem('autocrank_lib_split_pct');
               return { splitPct, selT, jsBoot: document.documentElement.classList.contains('js-boot') };
             })()""",

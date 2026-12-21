@@ -140,8 +140,7 @@ pub fn render_card_preview_drawer(
     let is_dead_end = doc.frontmatter.kind == CardKind::DeadEnd;
     if is_dead_end {
         ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono">DEAD END</div>"#);
-        let glyph = crate::graph::card_status_glyph(st);
-        let st_msg = if glyph.quiet_code == "cx" {
+        let st_msg = if st.has_cx_witness {
             "Confirmed counterexample witness (excluded from Frontier &amp; Referee)."
         } else {
             "Pruned approach (excluded from Frontier &amp; Referee)."

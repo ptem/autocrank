@@ -281,6 +281,7 @@ pub async fn sync_run_handler(
                     }
                     views::SyncWebReport {
                         ok: true,
+                        paused_on_conflict: false,
                         headline: format!(
                             "Synced branch `{branch}` ({}).",
                             if pushed {
@@ -320,6 +321,7 @@ pub async fn sync_run_handler(
                     }
                     views::SyncWebReport {
                         ok: false,
+                        paused_on_conflict: true,
                         headline: format!(
                             "Sync paused on `{branch}`: {} conflict(s) need resolution below.",
                             conflicts.len()
@@ -333,6 +335,7 @@ pub async fn sync_run_handler(
                 }
                 Err(e) => views::SyncWebReport {
                     ok: false,
+                    paused_on_conflict: false,
                     headline: e.to_string(),
                     committed_message: None,
                     auto_resolved: Vec::new(),
@@ -347,6 +350,7 @@ pub async fn sync_run_handler(
     {
         *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(views::SyncWebReport {
             ok: false,
+            paused_on_conflict: false,
             headline: format!("Sync task failed: {e}"),
             committed_message: None,
             auto_resolved: Vec::new(),
@@ -378,7 +382,7 @@ pub async fn sync_commit_handler(
     if state.swarm.snapshot().is_some_and(|s| s.active) {
         return (
             StatusCode::CONFLICT,
-            "Cannot commit local changes while a Swarm wave is active; wait for it to finish or cancel it first.",
+            "Cannot commit local changes while a Cook run is active; wait for it to finish or cancel it first.",
         )
             .into_response();
     }
@@ -411,6 +415,7 @@ pub async fn sync_commit_handler(
                         .unwrap_or_default();
                     views::SyncWebReport {
                         ok: true,
+                        paused_on_conflict: false,
                         headline: format!(
                             "Committed {} local file(s){sha_part}.",
                             outcome.files_committed.len()
@@ -424,6 +429,7 @@ pub async fn sync_commit_handler(
                 }
                 Ok(outcome) => views::SyncWebReport {
                     ok: true,
+                    paused_on_conflict: false,
                     headline: "Working tree is already clean; nothing to commit.".into(),
                     committed_message: None,
                     auto_resolved: Vec::new(),
@@ -433,6 +439,7 @@ pub async fn sync_commit_handler(
                 },
                 Err(e) => views::SyncWebReport {
                     ok: false,
+                    paused_on_conflict: false,
                     headline: e.to_string(),
                     committed_message: None,
                     auto_resolved: Vec::new(),
@@ -447,6 +454,7 @@ pub async fn sync_commit_handler(
     {
         *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(views::SyncWebReport {
             ok: false,
+            paused_on_conflict: false,
             headline: format!("Sync task failed: {e}"),
             committed_message: None,
             auto_resolved: Vec::new(),

@@ -245,8 +245,8 @@ pub fn inspect_manuscript(
                         card_ref: card.clone(),
                         mode: *mode,
                         env: *env,
+                        resolved_env: None,
                         env_label: "Missing".to_string(),
-                        kind_code: "MISS".to_string(),
                         display_number: disp_num,
                         label_key: String::new(),
                         direct_deps: Vec::new(),
@@ -270,7 +270,8 @@ pub fn inspect_manuscript(
                 continue;
             };
 
-            let (env_name, env_label, kind_code) =
+            let resolved_env = env.resolve_kind(claim.frontmatter.kind, &claim.frontmatter.title);
+            let (env_name, env_label, _) =
                 env.resolve(claim.frontmatter.kind, &claim.frontmatter.title);
             let label_key = link_ctx.label_key_for(card, env_name, card_slug);
             let backing_set: BTreeSet<&str> = card_backing_map
@@ -358,8 +359,8 @@ pub fn inspect_manuscript(
                     card_ref: card.clone(),
                     mode: *mode,
                     env: *env,
+                    resolved_env: Some(resolved_env),
                     env_label: env_label.to_string(),
-                    kind_code: kind_code.to_string(),
                     display_number: disp_num,
                     label_key,
                     direct_deps,

@@ -1,8 +1,8 @@
 use super::prose_render::{CanvasRefMap, render_tex_prose_preview_with_refs};
 use super::slab_editor::render_slot_audit_bar;
 use crate::manuscript::{
-    CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptInspection, SlotAuditEval,
-    make_proof_sketch,
+    CardEnvKind, CardRenderMode, CardSlotInspection, CardSyncState, ManuscriptInspection,
+    SlotAuditEval, make_proof_sketch,
 };
 use crate::markdown::escape_html;
 use crate::web::types::AccessMode;
@@ -131,7 +131,7 @@ pub(super) fn render_card_beat(
     let title_esc = escape_html(&slot.effective_title);
     let env_esc = escape_html(&slot.env_label);
     let num_esc = escape_html(&slot.display_number);
-    let is_def = slot.kind_code == "DEF";
+    let is_def = slot.resolved_env == Some(CardEnvKind::Definition);
     let is_proof_only = slot.mode == CardRenderMode::Proof;
     let deferred_slot = ctx.deferred_proof_by_card.get(&slot.card_ref);
     let has_deferred_proof = !is_proof_only && deferred_slot.is_some();
