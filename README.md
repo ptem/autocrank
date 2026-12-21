@@ -27,7 +27,7 @@ At the same time, a good chunk of research work is mechanical enough to automate
 - You lock fixed theorem statements (`autocrank lock-statement`) so an agent cannot weaken what it is trying to prove. `autocrank` blocks agent shells from running human signoff or excerpt verification.
 - You bind computation or verification scripts to any card, and `autocrank` writes JSON receipts under `.evidence/` tied to the exact card hash. When you run a blind referee, it starts in a fresh process with no prior chat history and reads both your proof and the check script source.
 - You explore open questions in the **Research Lab** (`threads/<thread>/notes/`) with Read-first Markdown/KaTeX trails, offline interactive figures (`notes/figures/`), and browser-runnable probe scripts (`notes/scripts/`, isolated with Linux `bwrap` by default and failing closed when unavailable unless opted in via Settings), then graduate surviving ideas into `cards/` and `checks/` atomically via `autocrank crystallize` with diff and blast-radius review.
-- You assemble verified cards across threads into compilable LaTeX or Typst papers in the **Manuscript** Proof Loom workbench (`manuscripts/<slug>/`) with inline prose, hash-tracked card sync, blind per-slot fidelity and proof audits, offline prechecks, blind whole-paper seam audits, and one-way Gerby / Stacks Project chapter + tag exports.
+- You assemble verified cards across threads into compilable LaTeX or Typst papers in the **Manuscript** editor (`manuscripts/<slug>/`) with inline prose, hash-tracked card sync, blind per-slot fidelity and proof audits, offline prechecks, blind whole-paper seam audits, and one-way Gerby / Stacks Project chapter + tag exports.
 - You can export a static offline Crank Board (or run `autocrank serve --read-only`) so collaborators see which frontier cards are open before they clone. When working with a group, `autocrank sync` merges Git history, TOML registries, and `.evidence/` receipts conservatively.
 
 ## Quick start
@@ -84,7 +84,7 @@ Library source verifier (side-by-side comparison of transcribed `SRC` excerpts a
   <img alt="autocrank Library" src="./docs/images/library-verifier.png" width="960" />
 </p>
 
-Manuscript workbench (Proof Loom canvas with Fisheye section ribs, orthogonal dependency brackets, inline LaTeX editing synced bidirectionally to `paper.tex`, per-slot fidelity and proof audits, Split PDF preview, offline prechecks, and one-way Gerby export):
+Manuscript editor (full-bleed paper canvas with Fisheye section ribs, orthogonal dependency brackets, inline LaTeX editing synced bidirectionally to `paper.tex`, per-slot fidelity and proof audits, Split PDF preview, offline prechecks, and one-way Gerby export):
 
 <p align="center">
   <img alt="autocrank Manuscript" src="./docs/images/manuscript-editor.png" width="960" />

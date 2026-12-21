@@ -1,4 +1,4 @@
-"""Interactive browser suite for the Proof Loom Manuscript workbench (/manuscript)."""
+"""Interactive browser suite for the Manuscript editor (/manuscript)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def run_manuscript_interactive_suite(
     mut_ws: Path,
     failures: list[str],
 ) -> None:
-    """Verify Proof Loom flows: Fisheye/Full Stream, zero-jump beat focus + SVG brackets,
+    """Verify Manuscript editor flows: Fisheye/Full Stream, zero-jump beat focus + SVG brackets,
     zero-shift Floating Pin Stack, Ghosts placement + Undo/Redo, pointer drag ghost,
     on-demand diff, inline prose + stash, Edit LaTeX + Split preview, Section TeX,
     Raw TeX card-edit guard, Format modal + overfull math, Split PDF Follow, and Gates/Gerby."""
@@ -490,5 +490,5 @@ def run_manuscript_interactive_suite(
             print(f"[FAIL] {suite:34s} -> {p}")
     else:
         print(
-            f"[PASS] {suite:34s} -> Proof Loom Fisheye/Full, zero-jump focus, brackets, pins, drag+Undo/Redo, Ghosts, Section TeX, Split PDF, Gates/Gerby ok"
+            f"[PASS] {suite:34s} -> Manuscript Fisheye/Full, zero-jump focus, brackets, pins, drag+Undo/Redo, Ghosts, Section TeX, Split PDF, Gates/Gerby ok"
         )

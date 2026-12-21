@@ -851,7 +851,7 @@
   };
 })();
 
-// Proof Loom overlay engine: viewport-windowed orthogonal SVG brackets,
+// Manuscript overlay engine: viewport-windowed orthogonal SVG brackets,
 // Ghosts popover + inline Ghost Beat projection, Floating Pin Stack, and Focus dim.
 (function () {
   window.Autocrank.createManuscriptLoom = function (ctx) {

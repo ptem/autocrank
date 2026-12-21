@@ -177,7 +177,7 @@ pub(super) fn render_tex_view(insp: &ManuscriptInspection, mode: AccessMode) -> 
     format!(
         r##"<div class="ms-tex-subbar">
   <div class="ms-tex-subbar-left">
-    <button type="button" class="btn ms-xs ghost" data-ms-toggle-raw="1" title="Return to structured Proof Loom view">&larr; Back to Paper</button>
+    <button type="button" class="btn ms-xs ghost" data-ms-toggle-raw="1" title="Return to structured paper view">&larr; Back to Paper</button>
     <span class="mono">{rel_esc}</span>
     <span class="ms-jump-chip" id="ms-jump-chip" hidden><span id="ms-jump-chip-lbl"></span><button type="button" class="ms-jump-chip-x" id="ms-jump-clear" aria-label="Clear highlight" title="Clear highlight (Esc)">&times;</button></span>
   </div>

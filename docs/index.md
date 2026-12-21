@@ -24,7 +24,7 @@ Most math projects break down in the same way: you edit a definition in lemma 2,
 
 ## One continuous research loop
 
-Most real math work mixes reading dense papers with pushing past them into new claims and writing them up. `autocrank` keeps the whole loop in one workspace: pull in arXiv papers, DOIs, `.bib` files, Stacks/Kerodon/Mathlib references, local PDFs, or Markdown transcripts (with offline hygiene scanning on import), map awkward paper symbols into shared or thread-local `conventions.toml`, explore open hunches with plots and probe scripts in **Research Lab**, extract setups into `definition` cards, test ideas and edge cases in `example` cards and falsification scripts, prove new `claim` cards across threads, lock fixed theorem statements against drift, audit every proof plus its check scripts with a fresh blind referee, and assemble finished cards into compilable LaTeX/Typst manuscripts in the Proof Loom workbench or one-way Gerby / Stacks Project chapter trees.
+Most real math work mixes reading dense papers with pushing past them into new claims and writing them up. `autocrank` keeps the whole loop in one workspace: pull in arXiv papers, DOIs, `.bib` files, Stacks/Kerodon/Mathlib references, local PDFs, or Markdown transcripts (with offline hygiene scanning on import), map awkward paper symbols into shared or thread-local `conventions.toml`, explore open hunches with plots and probe scripts in **Research Lab**, extract setups into `definition` cards, test ideas and edge cases in `example` cards and falsification scripts, prove new `claim` cards across threads, lock fixed theorem statements against drift, audit every proof plus its check scripts with a fresh blind referee, and assemble finished cards into compilable LaTeX/Typst manuscripts in the Manuscript editor or one-way Gerby / Stacks Project chapter trees.
 
 ## Where to go next
 
@@ -32,6 +32,6 @@ Most real math work mixes reading dense papers with pushing past them into new c
 - [Cards & sources](./cards.md): direct guide to Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`), Library cards (`SRC`), states, visual cues, and automation vs human-only actions.
 - [Workflows](./workflows.md): the 4-step daily loop, five ways to work (from zero AI to coding agents), reading papers, checks, and blind audits.
 - [Agents](./agents.md): point Claude Code, OpenAI Codex, or Antigravity at your math repo using the seven built-in skills and deterministic hooks.
-- [Workbench](./workbench.md): tour of the Crank Board and Project Map, Card Studio modal, Research Lab, Conventions Index of Notation, Proof Loom manuscript workbench, Library verifier, and themes.
+- [Workbench](./workbench.md): tour of the Crank Board and Project Map, Card Studio modal, Research Lab, Conventions Index of Notation, Manuscript editor, Library verifier, and themes.
 - [Team workflow & sharing](./sharing.md): set up a shared math repo, onboard collaborators, sync via `autocrank sync` / `/sync` (with conflict resolution screenshots), add PR CI, export static HTML, or host `--read-only`.
 - [CLI reference](./cli-reference.md): exact syntax for every subcommand and flag.

@@ -5,7 +5,7 @@
      2. Base Shell, Topbar, Settings, Stats, & Unified Controls
      3. Crank Board, Graph Canvas, Multi-Thread Lanes & Swarm
      4. Conventions Index & Inspector (`/t/<thread>/ledger`)
-     5. Manuscript Workbench (Proof Loom Studio)
+     5. Manuscript Editor
      6. Card Studio Modal & Workbench Preview
      7. Library Workbench (Sources | Reader | Verify)
      8. Research Lab (`/t/<thread>/notes`)
@@ -6601,7 +6601,7 @@ button:disabled,
 }
 
 /* =========================================================================
-   Manuscript workbench (Proof Loom full-bleed studio)
+   Manuscript editor (full-bleed paper stream)
    ========================================================================= */
 .ms-loom-shell {
   position: relative;

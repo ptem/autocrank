@@ -1487,7 +1487,7 @@ async fn hostile_fixture_html_escaping_json_ids_and_iframes_hold() {
         .unwrap();
     assert!(git_init.success());
 
-    // Seed a manuscript containing the hostile card & prose so Proof Loom + JSON graph escaping are checked.
+    // Seed a manuscript containing the hostile card & prose so Manuscript + JSON graph escaping are checked.
     {
         let ws_hostile = Workspace::load(root).unwrap();
         let eval_hostile = evaluate_workspace(&ws_hostile);

@@ -204,7 +204,7 @@ fn compute_missing_cone_sizes(unplaced_refs: &[String], ws: &Workspace) -> Vec<u
         .collect()
 }
 
-/// Build deterministic unplaced card pool metadata for the Proof Loom `Ghosts` popover and
+/// Build deterministic unplaced card pool metadata for the Manuscript `Ghosts` popover and
 /// inline Ghost Beat topological projection.
 pub fn compute_unplaced_pool(
     ws: &Workspace,

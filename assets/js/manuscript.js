@@ -1,4 +1,4 @@
-// Proof Loom manuscript controller: Fisheye/Full Stream, zero-jump beat focus,
+// Manuscript editor controller: Fisheye/Full Stream, zero-jump beat focus,
 // server Undo/Redo, / Jump filter, Gates drawer, Stash/Ghosts popovers, and Split PDF bridge.
 (function () {
   var cfgEl = document.getElementById("autocrank-manuscript-config");
@@ -112,7 +112,7 @@
     });
   }
 
-  // Proof Loom drag-and-drop: handle-initiated pointer drag with floating ghost,
+  // Manuscript drag-and-drop: handle-initiated pointer drag with floating ghost,
   // edge auto-scrolling, magnetic upper/lower-half drop snapping, click-Move labeled slots,
   // and section subtree drag.
   function initManuscriptDnd(shell, opts) {
