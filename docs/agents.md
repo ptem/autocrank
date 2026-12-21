@@ -1,10 +1,10 @@
-[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Workbench](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
+[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
 
 # Working with agents
 
-`autocrank` does not try to replace your coding agent with an in-browser chat window. Open your **math repository folder itself** (e.g. `my-math-project`, not `ptem/autocrank`) directly in **Claude Code**, **OpenAI Codex**, or **Antigravity**, and keep `autocrank serve` open in a browser beside it.
+Open your **math repository folder itself** (e.g. `my-math-project`, not `ptem/autocrank`) directly in **Claude Code**, **OpenAI Codex**, or **Antigravity**, and keep `autocrank serve` open in a browser beside it. `autocrank` works alongside your coding agent rather than replacing it with an in-browser chat window.
 
-As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on disk, the browser workbench polls `/api/version` and refreshes automatically.
+As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on disk, the browser app polls `/api/version` and refreshes automatically.
 
 ## 1. Pointing each harness at your math repo
 
@@ -23,7 +23,7 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
    claude
    ```
 2. Run `/autocrank-orient` at the start of a session to get the bottom-up frontier (`autocrank next`), blockers, and logged dead ends without burning tokens reading every file.
-3. Use `/autocrank-ingest` to register background papers as `SRC` excerpts taken as given, `/autocrank-decompile` to unpack and audit a paper's proofs into `CLAIM` cards and checks, `/autocrank-explore` to push past known results in `notes/` without premature cards, `/autocrank-triage` to audit exploration dossiers, cards, or external slop dumps into `S / A / B / C / D / F` tiers, `/autocrank-referee` to run a fresh-context blind proof audit, and `/autocrank-manuscript` to assemble and audit cross-thread manuscripts.
+3. Use `/autocrank-ingest` to register background papers as `SRC` excerpts taken as given, `/autocrank-decompile` to unpack and audit a paper's proofs into `CLAIM` cards and checks, `/autocrank-explore` to explore open directions in `notes/` without premature cards, `/autocrank-triage` to audit exploration trails, cards, or external drafts into `S / A / B / C / D / F` tiers, `/autocrank-referee` to run a fresh-context blind proof audit, and `/autocrank-manuscript` to assemble and audit cross-thread manuscripts.
 4. Direct edits to `.evidence/`, edits flipping `status = "verified"` in `library/excerpts/`, and shell calls to `source verify-excerpt` are blocked automatically by `.claude/settings.json` (`exit 2`), and every card/convention edit automatically triggers `autocrank check`.
 
 ### OpenAI Codex (CLI / desktop app) quickstart
@@ -34,15 +34,15 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
    ```
 2. Codex automatically reads `AGENTS.md` (directory map, Nix/non-Nix shell rules, hard rules, CLI recipes) and the seven skills under `.agents/skills/autocrank-{orient,ingest,decompile,explore,triage,referee,manuscript}/SKILL.md`.
 3. Good opening prompts in Codex:
-   - *"Use `autocrank-orient` to inspect this workspace and tell me the highest-leverage unblocked card."*
+   - *"Use `autocrank-orient` to inspect this workspace and tell me the most impactful unblocked card."*
    - *"Use `autocrank-ingest` on arXiv `2412.04241` to capture the main theorem as an `SRC` excerpt."*
    - *"Use `autocrank-decompile` on `kott5` pages 76-83 and add checks."*
    - *"Use `autocrank-explore` in full-cycle sweep mode on open questions from `anible-keith-2018` and bring back a clean tiered report."*
-   - *"Use `autocrank-triage` to audit this draft preprint / LLM dump and grade every claim on S/A/B/C/D/F."*
+   - *"Use `autocrank-triage` to audit this draft preprint and grade every claim on S/A/B/C/D/F."*
    - *"Use `autocrank-referee` to run a blind audit on `cocycles/transfer-twist-commutation`."*
    - *"Use `autocrank-manuscript` to seed a cross-thread draft from `main/main-theorem` and run per-slot fidelity checks."*
 4. **Two Codex-specific notes:**
-   - **Hooks:** Codex does not execute `.claude/settings.json` or `.agents/hooks.json`. Have Codex run `autocrank check` after edits (instructed in `AGENTS.md`) and enforce `autocrank check` in PR CI (see [Team workflow & sharing](./sharing.md#gate-pull-requests-with-github-actions-ci-and-optional-static-crank-board)).
+   - **Hooks:** Codex does not execute `.claude/settings.json` or `.agents/hooks.json`. Have Codex run `autocrank check` after edits (instructed in `AGENTS.md`) and enforce `autocrank check` in PR CI (see [Team workflow & sharing](./sharing.md#gate-pull-requests-with-github-actions-ci-and-optional-static-board)).
    - **Zero-history blind refereeing:** Do not grade a proof in the same Codex session that drafted it. Either run `autocrank referee run <thread> <card> --driver codex-cli` (which invokes a fresh zero-history `codex exec -` subprocess with only the stripped blind prompt), run a cross-family referee (`--driver claude-code` or `--driver gemini-cli`), or spawn a fresh zero-history read-only subagent with `autocrank prompt referee <thread> <card>`.
 
 ### Antigravity quickstart
@@ -51,7 +51,7 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
 
 ---
 
-## 2. Scaffold or refresh the harness pack
+## 2. Install or refresh the harness pack
 
 `autocrank init` creates the full harness pack automatically. For an existing workspace (or after upgrading `autocrank`), run:
 
@@ -95,23 +95,27 @@ Use at the start of any fresh chat so the agent does not burn context reading ev
 Default workflow for background papers taken as fact: registers the PDF or arXiv source, adds workspace-root shared `conventions.toml` entries (`--source-notation`) and optional `DEF` cards, captures verbatim `SRC` excerpts with `--context`, `--conv`, and unhashed `## Notes` (leaving them `draft`/`ocr_unverified` for human verification), and optionally adds `EX` sanity checks. Creates zero `claim` cards.
 
 ### `autocrank-decompile`
-Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding shared or thread `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs (leaving them `draft`/`ocr_unverified` for owner verification; agents never call `source verify-excerpt` or set `status = "verified"`), promoting excerpts into audited `claim` cards via `autocrank card from-excerpt` or creating atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wiring local or cross-thread dependencies, locking fixed statements (`autocrank lock-statement`), binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
+Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, and adding shared or thread `conventions.toml` entries with `--source-notation`. Verbatim excerpts are saved via single-quoted `--stdin` heredocs (staying `draft` or `ocr_unverified` for human verification; agents never call `source verify-excerpt` or set `status = "verified"`). From there, the agent promotes excerpts via `autocrank card from-excerpt` or creates atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wires local or cross-thread dependencies, locks fixed statements (`autocrank lock-statement`), binds Python falsification and Lean 4 proofs, and logs printed paper typos in `## Notes`.
 
 ### `autocrank-explore`
-Runs structured, computationally grounded divergent research inside `threads/<thread>/notes/` without creating premature `CLAIM` cards. Optionally calibrates a short `threads/<thread>/notes/charter.md` (goal shape, native dialect, taste priors, anti-goals, neighboring fields, and databases) via the harness's native interactive question setup, fans out 2 to 4 complementary exploration lenses (boundary/obstruction, mechanism/dual representation, negative space/defects, uniqueness/phase change, cross-field probes) with probe scripts under `notes/scripts/`, and writes a readable report with minimal inline diagrams (`notes/explore-<topic>.md`). Supports an optional **full-cycle sweep** mode that pipes stripped explorer candidates straight into a fresh zero-history `/autocrank-triage` pass and returns one clean report with surviving `S`/`A` signal on top and `C`/`D`/`F` items tucked into a compact graveyard appendix.
+Runs structured, computationally grounded exploration inside `threads/<thread>/notes/` without creating premature `CLAIM` cards. Optionally calibrates a short `threads/<thread>/notes/charter.md` (goal shape, notation, taste priors, anti-goals, neighboring fields, and databases), fans out 2 to 4 complementary exploration lenses with probe scripts under `notes/scripts/`, and writes a readable report with minimal inline diagrams (`notes/explore-<topic>.md`). Supports an optional **full-cycle sweep** mode that pipes stripped candidate claims straight into a fresh zero-history `/autocrank-triage` pass and returns one clean report with surviving `S`/`A` findings on top and filtered `C`/`D`/`F` items archived at the end.
 
 ### `autocrank-triage`
-Standalone adversarial audit for `autocrank-explore` dossiers, existing `threads/<thread>/cards/`, or arbitrary external preprints and LLM slop dumps without mutating `cards/`, `library/`, or `.evidence/`. Runs in strict cheap-to-expensive order on an `S / A / B / C / D / F` scale: Stage 1 atomizes claims and runs fast small-case/vacuity falsification (`F`); Stage 2 runs a fresh blind deflation pass (naked-object reduction, 5-line kill attempt from baselines, and an eliminative low-taste checklist catching machinery cosplay, tautologies, parameter-turning, definition inflation, dialect drift, and headline inflation -> `D`); Stage 3 computes language-independent fingerprints, queries domain databases (OEIS, LMFDB, FindStat, zbMATH, Stacks, Mathlib, arXiv TeX), and runs separate single-dialect prior-art searches across neighboring subfields (`S`, `A [New]`, `A [Bridge]`, `B`, `C`), ending with a 2 to 3 question jargon-free shortlist for human folklore vetting.
+Standalone adversarial audit for `autocrank-explore` trails, existing `threads/<thread>/cards/`, or external preprints and drafts without mutating `cards/`, `library/`, or `.evidence/`. Runs in cheap-to-expensive order on an `S / A / B / C / D / F` scale:
+
+1. **Fast falsification (`F`):** atomizes claims and runs small-case and vacuity checks.
+2. **Blind deflation (`D`):** strips framing in a fresh pass, attempts a short direct proof from standard baselines, and filters out tautologies, trivial parameter tweaks, bloated definitions, and overstated headlines.
+3. **Prior-art search (`S`, `A [New]`, `A [Bridge]`, `B`, `C`):** computes notation-independent fingerprints, queries domain databases (OEIS, LMFDB, FindStat, zbMATH, Stacks, Mathlib, arXiv TeX), and runs separate single-dialect searches across neighboring fields, ending with 2 to 3 plain questions for human folklore vetting.
 
 ### `autocrank-referee`
 Runs a strict blind adversarial audit without confirmation bias:
 
-1. Runs zero-token deterministic pre-checks (`autocrank referee precheck <thread> <card>`), blocking broken statement locks, stubs, and handwaves, and warning on unverified excerpts or unlinked convention macros.
+1. Runs offline deterministic prechecks (`autocrank referee precheck <thread> <card>`), blocking broken statement locks, stubs, and handwaves, and warning on unverified excerpts or unlinked convention macros.
 2. Never grades a proof inside the chat that drafted it. If a CLI or API driver is configured (for example `claude-code`, `codex-cli`, or `gemini-cli`), it runs `autocrank referee run <thread> <card> --driver <driver> [--model <m>] [--effort <e>]`.
    - For `claude-code`, `autocrank` invokes `claude -p` locked down and single-turn: `--tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --system-prompt <short> --output-format json --no-session-persistence`, passes `--effort` (default `high`) and optional `--model`, and sets `DISABLE_PROMPT_CACHING=1` (avoiding wasted 1.25× cache writes on 1-turn calls). It never passes `--bare` (which breaks Claude Pro/Max subscription OAuth) and warns if `ANTHROPIC_API_KEY` is exported in the shell.
-   - For `codex-cli`, `autocrank` passes `--sandbox read-only --skip-git-repo-check` plus effort/model flags; all blind CLI referees spawn in an isolated empty temporary directory so they cannot read workspace `## Notes`, `routes.toml`, or `.evidence/`. Malformed outputs or unanchored `GAP`/`FAIL` findings share a strict 1-retry budget at `EffortLevel::Low` (without allowing a retry to soften a prior verdict).
-   - `parse_referee_output` enforces structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`), accepts explicit `ABSTAIN` (requiring a concrete `ABSTAIN_REASON:`), checks anchored `[SECTION:LINE]` quotes against the exact packet corpus, and mechanically demotes `VERDICT: PASS` to `GAP` or `ABSTAIN` when any sub-check fails or abstains.
-3. Otherwise (harness-native fallback), it calls `autocrank prompt referee <thread> <card>` (which strips unhashed `## Notes` and route history, inlines anchored bound check script sources plus unified `CHECK_MODIFIED` diffs, and inlines cross-thread upstream conventions), pastes the entire packet inline into a fresh zero-history read-only subagent with tool calls forbidden (completing in 1 turn), and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
+   - For `codex-cli`, `autocrank` passes `--sandbox read-only --skip-git-repo-check` plus effort/model flags. All blind CLI referees spawn in an isolated empty temporary directory so they cannot read workspace `## Notes`, dead ends, or `.evidence/`. Malformed outputs or unanchored `GAP`/`FAIL` findings share a strict 1-retry budget at low effort (without allowing a retry to soften a prior verdict).
+   - The verdict parser enforces structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`), accepts explicit `ABSTAIN` (requiring a concrete `ABSTAIN_REASON:`), checks anchored `[SECTION:LINE]` quotes against the exact packet corpus, and mechanically demotes `VERDICT: PASS` to `GAP` or `ABSTAIN` when any sub-check fails or abstains.
+3. Otherwise (harness-native fallback), it calls `autocrank prompt referee <thread> <card>` (which strips unhashed `## Notes` and dead ends, inlines anchored bound check script sources plus unified `CHECK_MODIFIED` diffs, and inlines cross-thread prerequisite conventions), pastes the entire packet inline into a fresh zero-history read-only subagent with tool calls forbidden (completing in 1 turn), and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
 
 ### `autocrank-manuscript`
 Handles cross-thread manuscript assembly, local wording adaptation, and blind per-slot verification under `manuscripts/<slug>/`. Creates and seeds drafts (`manuscript new|seed|inspect|meta|set-prose|set-slot|sync`), attaches reference-only `backing` helper cards, runs blind per-slot Statement Fidelity and Proof Audits (`fidelity`, `audit-proof`, or `prompt` + `record-*`), and runs full-manuscript `precheck`, `compile`, and standalone `verify` passes without altering `threads/` Merkle hashes.
@@ -135,9 +139,9 @@ Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq
 
 You do not need an Anthropic or OpenAI API key, or a coding-agent CLI, to discuss cards or run blind referee passes:
 
-- **Discuss or draft a card in any web chatbot (ChatGPT, Claude.ai, Gemini web):** open the card in **Card Studio** and click **Copy card context** in the **Audit** tab (backed by `GET /t/{thread}/c/{claim}/context-prompt`, or run `autocrank prompt --role context <thread> <card>`). It is available on every card kind (including `DEF` and `DEAD`) and in live `--read-only` mode, and packs scoped conventions, the full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and linked dead ends into one clipboard paste.
+- **Discuss or draft a card in any web chatbot (ChatGPT, Claude.ai, Gemini web):** open the card in the **Card** modal and click **Copy card context** in the **Audit** tab (backed by `GET /t/{thread}/c/{claim}/context-prompt`, or run `autocrank prompt --role context <thread> <card>`). It is available on every card kind (including `DEF` and `DEAD`) and in live `--read-only` mode, and packs scoped conventions, the full card plus `## Notes`, prerequisites, cited excerpts, bound check results and sources, prior referee reports, and linked dead ends into one clipboard paste.
 - **Run a blind referee inside Claude Code, Codex, or Antigravity:** invoke `autocrank-referee` (runs a fresh `codex exec -` / `claude -p` subprocess or spawns a fresh read-only subagent with only the stripped referee packet).
-- **Run a blind referee in a plain web chatbot:** click **Copy blind referee prompt** in Card Studio's **Audit** tab (backed by `GET /t/{thread}/c/{claim}/referee-prompt`; strips `## Notes` and dead ends). Paste it into a fresh chat, then paste the returned `autocrank-verdict` block into `autocrank referee record <thread> <claim>` or the **Record manual referee verdict** drawer inside Card Studio.
+- **Run a blind referee in a plain web chatbot:** click **Copy blind referee prompt** in the Card modal's **Audit** tab (backed by `GET /t/{thread}/c/{claim}/referee-prompt`; strips `## Notes` and dead ends). Paste it into a fresh chat, then paste the returned `autocrank-verdict` block into `autocrank referee record <thread> <claim>` or the **Record manual referee verdict** drawer inside the Card modal.
 
 ---
 
@@ -195,7 +199,7 @@ model = "qwen2.5:32b"
 max_tokens = 4096
 ```
 
-Unattended CLI `cook` and Board **Cook** run inside isolated git worktrees under `.autocrank-worktrees/`, enforce a per-step timeout, use the pre-packed scoped `fix` prompt on `RefereeGap` and `Falsified`, run bound checks plus a locked-down fresh-context referee after every step (with optional cross-family `--second-opinion-driver` verification when a card passes after prior `GAP`/`FAIL` attempts), halt immediately on `ABSTAIN` or `A -> B -> A` oscillation, block `.evidence/`, `sources.toml`, and excerpt tampering, revert unrelated tracked edits, and pause auto-landing in **Review** (`ReviewRequired`) whenever a worker alters a card's statement, kind, conventions, sources, excerpts, bound checks, or helper files (offering an opt-in **Check statement fidelity** button right beside **Land branch** / **Discard branch**):
+Unattended CLI `cook` and Board **Cook** run inside isolated Git worktrees under `.autocrank-worktrees/`, enforce a per-step timeout, and use the scoped `fix` prompt on `RefereeGap` and `Falsified` cards. After each step, `autocrank` runs bound checks and a locked-down fresh-context referee (with optional cross-family `--second-opinion-driver` verification when a card passes after prior `GAP`/`FAIL` attempts). Runs halt on `ABSTAIN` or `A -> B -> A` oscillation, block `.evidence/`, `sources.toml`, and excerpt tampering, revert unrelated tracked edits, and hold branches in **Review** whenever a worker alters a card's statement, kind, conventions, sources, excerpts, bound checks, or helper files (offering an opt-in **Check statement fidelity** button beside **Land branch** and **Discard branch**):
 
 ```bash
 autocrank cook --thread main --max-steps 4 \
@@ -208,7 +212,7 @@ autocrank cook diff cook/main/20261211-120000
 autocrank cook merge cook/main/20261211-120000
 ```
 
-`autocrank cook merge` refuses to run inside `AUTOCRANK_COOK_WORKER=1`, refuses dirty linked worktrees, blocks unauthorized `.evidence/` tampering unconditionally, blocks statement/convention/source/check drift unless `--accept-drift` is passed, records `StatementAction::AcceptedRevision` when accepted statements change, and cleans up the `.autocrank-worktrees/` checkout (pass `--keep-branch` to retain the local branch ref).
+`autocrank cook merge` refuses to run inside `AUTOCRANK_COOK_WORKER=1`, refuses dirty linked worktrees, blocks unauthorized `.evidence/` tampering unconditionally, blocks statement/convention/source/check drift unless `--accept-drift` is passed, records accepted statement revision history when statements change, and cleans up the `.autocrank-worktrees/` checkout (pass `--keep-branch` to retain the local branch ref).
 
 ### CLI permissions, what each mode needs, and how to manage them
 

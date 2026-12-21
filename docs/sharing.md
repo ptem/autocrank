@@ -1,4 +1,4 @@
-[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Workbench](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
+[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
 
 # Team workflow & sharing
 
@@ -29,13 +29,13 @@ cd my-math-project
 
 ### Seed papers, notation, and threads with your agent (recommended)
 
-You do not need to hand-type dozens of `source add` or `convention add` commands. Right after `init`, open `my-math-project/` in **Claude Code**, **OpenAI Codex**, or **Antigravity** (see [Agents](./agents.md)); the harness files (`AGENTS.md`, `CLAUDE.md`, skills, and hooks) are already scaffolded.
+You do not need to hand-type dozens of `source add` or `convention add` commands. Right after `init`, open `my-math-project/` in **Claude Code**, **OpenAI Codex**, or **Antigravity** (see [Agents](./agents.md)); the harness files (`AGENTS.md`, `CLAUDE.md`, skills, and hooks) are already created.
 
 Give the agent your list of arXiv IDs/URLs (or point it at a local folder of PDFs) plus a paragraph describing the project and desired threads:
 
 > *"Import all PDFs in `~/Downloads/project-papers/` plus arXiv `2412.04241` via `autocrank source add`. Inspect the notation sections of the main papers, draft shared workspace conventions in root `conventions.toml` with `--source-notation` mappings, and create threads for `cocycles` and `functoriality`."*
 
-Review the generated `conventions.toml` and `library/index.toml` in the browser workbench (`autocrank serve`), then commit and push.
+Review the generated `conventions.toml` and `library/index.toml` in the web app (`autocrank serve`), then commit and push.
 
 ### Manual CLI equivalents (for scripting or quick one-offs)
 
@@ -73,7 +73,7 @@ Clone your team's math repository directly (not `ptem/autocrank`).
    curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
    ```
    *(To build from source instead, run `cargo install --git https://github.com/ptem/autocrank --locked` with Rust 1.88+.)*
-2. Clone the math repo, check optional tools, and re-hydrate its sources:
+2. Clone the math repo, check optional tools, and fetch its sources:
    ```bash
    git clone git@github.com:<org>/my-math-project.git
    cd my-math-project
@@ -108,7 +108,7 @@ autocrank serve
 
 ## 3. Daily team workflow with `autocrank sync`
 
-Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, or `git push`. After one-time GitHub login (`gh auth login` or SSH key), open the **Sync** tab (`/sync`) in the browser workbench and click **Sync now** (or run `autocrank sync` in the terminal) before starting work and after finishing a card or check. In local-only repositories with no `origin` remote configured, `/sync` offers a **Commit local changes** action using the same allowlist and readable math commit summaries.
+Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, or `git push`. After one-time GitHub login (`gh auth login` or SSH key), open the **Sync** tab (`/sync`) in the web app and click **Sync now** (or run `autocrank sync` in the terminal) before starting work and after finishing a card or check. In local-only repositories with no `origin` remote configured, `/sync` offers a **Commit local changes** action using the same allowlist and readable math commit summaries.
 
 ![Team Sync page in dark mode after clicking Sync now, showing the flush status bar, clickable math changelog with new cards, Stale transitions, referee pass upgrades, missing local PDF fetch button, and Local vs. Upstream split panes](./images/sync-changelog.png)
 
@@ -118,10 +118,10 @@ Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, o
 2. **Local vs. Upstream split:**
    - **Local** lists unpushed commits and working-tree changes grouped by role (`card`, `notation`, collapsed `evidence` receipts), warns if `git config user.name`/`email` is unset, tucks skipped secrets/PDFs into a collapsible line, and shows the broken-lock override checkbox only when a lock is actually broken.
    - **Upstream (`origin/<branch>`)** previews incoming commits from collaborators (plus `origin/<default>` on feature branches) and flags **file overlap** before you click **Sync now** if both you and a teammate edited the same card. When a repository has no `origin` remote yet, this pane displays copyable setup commands.
-3. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline/auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `routes.toml`, and `sources.toml` (disjoint keys never conflict, even adjacent alphabetically), plus post-merge hash-aware, epistemically conservative merges on `.evidence/<t>/<card>.json` (`Falsified` and `Fail > Gap > Abstain > Pass` verdicts are never overwritten by stale or weaker runs, concurrent multi-verdict `referee_passes` on the same hash are unioned conservatively, and append-only `referee_history` and `statement_history` entries union commutatively) and `.evidence/_manuscripts/<t>/*.json` (with backward-compatible support for legacy `.evidence/<t>/manuscript-*.json` receipts).
+3. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline or auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, and `sources.toml` (disjoint keys never conflict, even when adjacent). It also merges `.evidence/` receipts conservatively after Git merges: `Falsified` and `Fail > Gap > Abstain > Pass` verdicts are never overwritten by stale or weaker runs, concurrent `referee_passes` on the same hash union conservatively, append-only `referee_history` and `statement_history` entries union commutatively, and `.evidence/_manuscripts/<t>/*.json` receipts merge cleanly alongside legacy `.evidence/<t>/manuscript-*.json` files.
 4. **Incoming math changelog:** appears as a flush band right under the header bar with clickable links to every affected card:
    - **`+ card` / `- card`:** cards added or removed by collaborators.
-   - **`! stale`:** cards whose upstream premise or statement changed and need checks + a fresh blind referee pass.
+   - **`! stale`:** cards whose prerequisite or statement changed and need checks plus a fresh blind referee pass.
    - **`~ state`:** state upgrades (for example `Untested -> Refereed pass`).
    - **`+ conv` / `+ source` / `fetched`:** newly synced notation and auto-hydrated arXiv/URL papers (downloaded read-only without touching `library/index.toml`).
    - **`pdf`:** unpublished PDFs registered by a teammate with their exact SHA-256 hash and a one-click **Copy fetch command** button (`autocrank source fetch --from <dir>`).
@@ -131,9 +131,9 @@ Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, o
 
 If two people rewrite the same paragraph of the same card (or redefine the same convention key differently), `autocrank sync` pauses cleanly without pushing and shows a red status dot on the **Sync** tab (an amber/violet dot appears whenever cached remote refs are behind upstream).
 
-![Conflict resolution view on /sync showing the red Sync status dot, Finish sync & push and Cancel sync actions, and full-bleed side-by-side Yours vs Theirs diff with differing lines highlighted and KaTeX-rendered math](./images/sync-conflict.png)
+![Conflict resolution view on /sync showing the red Sync status dot, Finish Sync & Push and Cancel sync actions, and full-bleed side-by-side Yours vs Theirs diff with differing lines highlighted and KaTeX-rendered math](./images/sync-conflict.png)
 
-Other workbench routes redirect straight to `/sync` while a merge conflict is open, and `/sync` itself renders without needing `project.toml`, `thread.toml`, or card frontmatter to parse. You have three conflict-safe exit paths:
+Other app routes redirect straight to `/sync` while a merge conflict is open, and `/sync` itself renders without needing `project.toml`, `thread.toml`, or card frontmatter to parse. You have three conflict-safe exit paths:
 
 - **In the browser (`/sync`):** inspect **Yours (local)** and **Theirs (remote)** side by side (files over 140 lines collapse into context-windowed hunks with 1-based line numbers). Click **Keep mine** or **Keep theirs** on each conflicted file, then click **Finish Sync & Push** (or **Finish pull** after a `--pull-only` conflict, or **Finish merge** in a local-only merge with no `origin`) to complete the merge (including `.evidence/` re-merge), or click **Cancel sync** to unwind the merge cleanly and restore your local edits.
 - **With Claude / Codex / Antigravity:** leave `/sync` open and ask your agent *"reconcile the conflict in `cocycles/transfer-twist-commutation` between my proof and Sasha's"*, then click **Finish Sync & Push** (or run `autocrank sync`).
@@ -151,7 +151,7 @@ Other workbench routes redirect straight to `/sync` while a merge conflict is op
   ```bash
   autocrank lock-statement <thread> <card>
   ```
-- Never hand-edit `.evidence/`. If a sync updates an upstream premise and marks your card `Stale`, simply re-run `autocrank run-check <thread> <card>` and a fresh blind referee pass.
+- Never hand-edit `.evidence/`. If a sync updates a prerequisite and marks your card `Stale`, simply re-run `autocrank run-check <thread> <card>` and a fresh blind referee pass.
 
 ### Private or unpublished local PDFs (automated for humans and bots)
 - `autocrank source fetch` automatically re-downloads **arXiv papers** and **public `https://...pdf` URLs** listed in `library/index.toml`, and prints any missing **local-only PDFs** with their source slug, citation, and recorded SHA-256 hash.
@@ -167,9 +167,9 @@ Other workbench routes redirect straight to `/sync` while a merge conflict is op
   ```
 - Load-bearing verbatim theorems saved under `library/excerpts/<id>/` are plain Markdown committed directly to Git, so collaborators and agents can read and verify cards against them even before attaching the raw PDF.
 
-### Gate pull requests with GitHub Actions CI (and optional static Crank Board)
+### Gate pull requests with GitHub Actions CI (and optional static Board)
 
-Drop this workflow into `.github/workflows/autocrank.yml` inside your **math repository** to run `autocrank check` on every PR (blocking cycles, broken statement locks, missing deps, and malformed frontmatter) and export a browsable static HTML workbench + Crank Board. Using the pinned prebuilt Linux binary runs in about 10 to 15 seconds instead of compiling Rust from scratch:
+Drop this workflow into `.github/workflows/autocrank.yml` inside your **math repository** to run `autocrank check` on every PR (blocking cycles, broken statement locks, missing deps, and malformed frontmatter) and export a browsable static HTML bundle + Board. Using the pinned prebuilt Linux binary runs in about 10 to 15 seconds instead of compiling Rust from scratch:
 
 ```yaml
 name: autocrank check
@@ -193,7 +193,7 @@ jobs:
           echo "$AUTOCRANK_INSTALL_DIR" >> "$GITHUB_PATH"
       - name: Verify DAG, links, and statement locks
         run: autocrank check
-      - name: Export static workbench & Crank Board
+      - name: Export static HTML bundle & Board
         run: autocrank export --out ./site
       - uses: actions/upload-artifact@v7
         with:
@@ -201,19 +201,19 @@ jobs:
           path: ./site
 ```
 
-To share a portable verification summary with collaborators or enforce clean green claims in CI, run `autocrank audit [--json] [--strict]` (`--strict` exits non-zero if any structural/integrity error or open blocker remains). Pinning `AUTOCRANK_VERSION` (and the matching `install.sh` tag) keeps new upstream releases from silently changing your repository's CI behavior. *(If your math repository has `flake.nix`, you can instead use `DeterminateSystems/nix-installer-action` + `nix develop --command autocrank check` so CI uses the exact version locked in `flake.lock`.)*
+To share a portable verification summary with collaborators or enforce verified claims in CI, run `autocrank audit [--json] [--strict]` (`--strict` exits non-zero if any structural/integrity error or open blocker remains). Pinning `AUTOCRANK_VERSION` (and the matching `install.sh` tag) keeps new upstream releases from silently changing your repository's CI behavior. *(If your math repository has `flake.nix`, you can instead use `DeterminateSystems/nix-installer-action` + `nix develop --command autocrank check` so CI uses the exact version locked in `flake.lock`.)*
 
 ---
 
 ## 4. Static offline HTML bundle (zero server)
 
-Export the entire workspace (all threads, cards including `DEAD` cards, interactive single-thread, workspace-wide, and Project Map Crank Boards with `Dead ends (D)` overlays, resolved `[[slug]]` wiki-links, two-pane Conventions Index of Notation, library excerpts, workspace manuscripts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
+Export the entire workspace (all threads, cards including `DEAD` cards, interactive single-thread, workspace-wide, and Project Map Boards with `Dead ends (D)` overlays, resolved `[[slug]]` wiki-links, two-pane Conventions index, library excerpts, workspace manuscripts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
 
 ```bash
 autocrank export --out ./site
 ```
 
-Pass `--include-pdfs` to embed local library PDF blobs from `library/blobs/`, and pass `--include-notes` to include raw Markdown Research Lab trails and `notes/figures/*` (with CSP-sandboxed interactive HTML figures; compiled `.tex`/`.typ` thread PDFs always export):
+Pass `--include-pdfs` to embed local library PDF blobs from `library/blobs/`, and pass `--include-notes` to include raw Markdown Lab trails and `notes/figures/*` (with CSP-sandboxed interactive HTML figures; compiled `.tex`/`.typ` thread PDFs always export):
 
 ```bash
 autocrank export --out ./site --include-pdfs --include-notes
@@ -247,6 +247,6 @@ autocrank serve --host 127.0.0.1 --port 8765 --read-only --allow-host math.examp
 
 What `--read-only` + server middleware enforce:
 
-- Every `POST` route, editor save handler, check runner, and Cook/worker route is omitted at the Axum router boundary (not merely hidden in HTML), leaving no outbound network endpoints exposed.
+- Every `POST` route, editor save handler, check runner, and Cook/worker route is omitted at the Axum router boundary, leaving no outbound network endpoints exposed.
 - Every request checks the `Host` header against the bound localhost addresses plus any `--allow-host` values (rejecting unknown hosts with `403`).
 - Every response sets strict headers: `Content-Security-Policy` (`default-src 'self'`, `frame-src 'self'`, `object-src 'self'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and `X-Frame-Options: SAMEORIGIN`.

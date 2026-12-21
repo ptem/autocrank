@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-`autocrank` is a local CLI and browser workbench for (a) understanding complex math papers and (b) developing your own proofs. Functional with any combination of working by hand, scripting tools, or coding agents.
+`autocrank` is a local CLI and browser app for understanding complex math papers and developing your own proofs. It works whether you write proofs by hand, run scripts, or pair with a coding agent.
 
-Inside your project's git repo, `autocrank` hashes every claim with its dependencies, conventions, and sources. You can lock statements to prevent claims from weakening. Proofs can utilize blind refereeing, check scripts, and formalization for verification, and will be marked stale by upstream changes to prevent gaps in logic.
+Inside your project's Git repo, `autocrank` hashes every claim with its dependencies, conventions, and sources. You can lock statements so claims cannot weaken silently. Proofs can use blind refereeing, check scripts, and optional Lean 4 formalization, and prerequisite edits mark dependent cards stale so gaps in logic do not accumulate.
 
 <p align="center">
   <img alt="autocrank Board" src="./docs/images/crank-board-workspace.png" width="960" />
@@ -22,13 +22,13 @@ At the same time, a good chunk of research work is mechanical enough to automate
 
 ## How it works
 
-- You split a project into small cards (`CLAIM`, `DEF`, `EX`, `DEAD`), and `autocrank` hashes each card with its dependencies, linked notation (`conventions.toml`), and cited excerpts. When you edit a definition or sign convention, `autocrank` marks downstream cards `STALE` or `DEPS`. You log refuted approaches as `DEAD` cards (with optional runnable counterexample scripts) and keep rough scratch work in `## Notes` and `scratch.md` outside the hash.
-- You store external literature (arXiv papers, DOIs, `.bib` entries, Stacks/Kerodon/Mathlib references, local PDFs, or Markdown transcripts) in the Library as `SRC` excerpts tied to exact pages or locators. Cite a theorem as accepted truth, record confirmed errata without breaking verbatim PDF verification, or unpack a proof into `CLAIM` cards to audit it yourself. Imported PDFs and TeX sources are scanned offline for leftover LLM artifacts or suspicious metadata (shown as non-blocking soft flags), and only you can mark excerpts verified or dismiss scan flags.
-- You lock fixed theorem statements (`autocrank lock-statement`) so an agent cannot weaken what it is trying to prove. `autocrank` blocks agent shells from running human signoff or excerpt verification.
-- You bind computation or verification scripts to any card, and `autocrank` writes JSON receipts under `.evidence/` tied to the exact card hash. When you run a blind referee, it starts in a fresh process with no prior chat history and reads both your proof and the check script source.
-- You explore open questions in the **Research Lab** (`threads/<thread>/notes/`) with Read-first Markdown/KaTeX trails, offline interactive figures (`notes/figures/`), and browser-runnable probe scripts (`notes/scripts/`, isolated with Linux `bwrap` by default and failing closed when unavailable unless opted in via Settings), then graduate surviving ideas into `cards/` and `checks/` atomically via `autocrank crystallize` with diff and blast-radius review.
-- You assemble verified cards across threads into compilable LaTeX or Typst papers in the **Manuscript** editor (`manuscripts/<slug>/`) with inline prose, hash-tracked card sync, blind per-slot fidelity and proof audits, offline prechecks, blind whole-paper seam audits, and one-way Gerby / Stacks Project chapter + tag exports.
-- You can export a static offline Crank Board (or run `autocrank serve --read-only`) so collaborators see which frontier cards are open before they clone. When working with a group, `autocrank sync` merges Git history, TOML registries, and `.evidence/` receipts conservatively.
+- Split a project into small cards (`CLAIM`, `DEF`, `EX`, `DEAD`). `autocrank` hashes each card with its dependencies, linked notation (`conventions.toml`), and cited excerpts. Editing a definition or sign convention marks dependent cards `STALE` or `DEPS`. Log refuted approaches as `DEAD` cards (with optional runnable counterexample scripts), and keep rough scratch work in `## Notes` and `scratch.md` outside the hash.
+- Store external literature (arXiv papers, DOIs, `.bib` entries, Stacks/Kerodon/Mathlib references, local PDFs, or Markdown transcripts) in the Library as `SRC` excerpts tied to exact pages or locators. Cite a theorem as accepted truth, record confirmed errata without breaking verbatim PDF verification, or unpack a proof into `CLAIM` cards to audit it yourself. Imported PDFs and TeX sources are scanned offline for leftover LLM artifacts or suspicious metadata (shown as soft flags), and only you can mark excerpts verified or dismiss scan flags.
+- Lock fixed theorem statements (`autocrank lock-statement`) so an agent cannot weaken what it is trying to prove. `autocrank` blocks agent shells from running human sign-off or excerpt verification.
+- Bind computation or verification scripts to any card, and `autocrank` writes JSON receipts under `.evidence/` tied to the exact card hash. A blind referee starts in a fresh process with no prior chat history and reads both your proof and the check script source.
+- Explore open questions in the **Lab** (`threads/<thread>/notes/`) using Markdown/KaTeX trails, offline interactive figures (`notes/figures/`), and browser-runnable probe scripts (`notes/scripts/`, isolated with Linux `bwrap` by default and failing closed when unavailable unless opted in via Settings). Graduate surviving ideas into `cards/` and `checks/` atomically via `autocrank crystallize` with diff and dependent-impact review.
+- Assemble verified cards across threads into compilable LaTeX or Typst papers in the **Manuscript** editor (`manuscripts/<slug>/`) with inline prose, hash-tracked card sync, blind per-slot fidelity and proof audits, offline prechecks, blind whole-manuscript audits, and one-way Gerby / Stacks Project chapter and tag exports.
+- Export a static offline Board (or run `autocrank serve --read-only`) so collaborators see which frontier cards are open before they clone. When working with a group, `autocrank sync` merges Git history, TOML registries, and `.evidence/` receipts conservatively.
 
 ## Quick start
 
@@ -66,16 +66,16 @@ autocrank next                           # list unblocked frontier cards
 
 ## Views
 
-Card Studio modal (structured Markdown/KaTeX reading and editing with syntax highlighting and caret autocomplete, bound Lean 4 and Python checks, statement locks, and blind referee verdicts):
+Card modal (structured Markdown/KaTeX reading and editing with syntax highlighting and caret autocomplete, bound Lean 4 and Python checks, statement locks, and blind referee verdicts):
 
 <p align="center">
-  <img alt="autocrank Card Studio" src="./docs/images/workbench-dark.png" width="960" />
+  <img alt="autocrank Card modal" src="./docs/images/workbench-dark.png" width="960" />
 </p>
 
-Research Lab (Read-first exploration trails, offline interactive figures, browser-runnable probe scripts, and atomic Crystallize promotion into cards):
+Lab (exploration trails, offline interactive figures, browser-runnable probe scripts, and atomic Crystallize promotion into cards):
 
 <p align="center">
-  <img alt="autocrank Research Lab" src="./docs/images/research-lab.png" width="960" />
+  <img alt="autocrank Lab" src="./docs/images/research-lab.png" width="960" />
 </p>
 
 Library source verifier (side-by-side comparison of transcribed `SRC` excerpts against the source page):
@@ -84,7 +84,7 @@ Library source verifier (side-by-side comparison of transcribed `SRC` excerpts a
   <img alt="autocrank Library" src="./docs/images/library-verifier.png" width="960" />
 </p>
 
-Manuscript editor (full-bleed paper canvas with Fisheye section ribs, orthogonal dependency brackets, inline LaTeX editing synced bidirectionally to `paper.tex`, per-slot fidelity and proof audits, Split PDF preview, offline prechecks, and one-way Gerby export):
+Manuscript editor (full-bleed paper canvas with Focus section and All sections views, dependency brackets, inline LaTeX editing synced bidirectionally to `paper.tex`, per-slot fidelity and proof audits, Split PDF preview, offline prechecks, and one-way Gerby export):
 
 <p align="center">
   <img alt="autocrank Manuscript" src="./docs/images/manuscript-editor.png" width="960" />
@@ -101,7 +101,7 @@ Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocran
 - [Cards & sources](./docs/cards.md): Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`), Library cards (`SRC`), states, and manual vs automated actions
 - [Workflows](./docs/workflows.md): the 4-step daily loop, five ways to work, reading papers, checks, and blind audits
 - [Working with agents](./docs/agents.md): Claude Code, OpenAI Codex, Antigravity, Gemini CLI, web chatbots, and worker permissions
-- [The web workbench](./docs/workbench.md): Board, Card Studio modal, Research Lab, Library verifier, Stats, and themes
+- [The web app](./docs/workbench.md): Board, Card modal, Lab, Library verifier, Stats, and themes
 - [Team workflow & sharing](./docs/sharing.md): collaborator setup, `autocrank sync`, CI, and static HTML export
 - [CLI reference](./docs/cli-reference.md)
 

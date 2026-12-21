@@ -1,4 +1,4 @@
-[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Workbench](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
+[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
 
 # Getting started
 
@@ -57,7 +57,7 @@ In one step, `autocrank init`:
 - Creates `my-research/` and infers the project name from the folder name (override with `--name`).
 - Writes `flake.nix` (`mkResearchShell` with your `--tools`) and a 1-line `.envrc` (`use flake`) when `nix` is on `PATH` (or `--nix`/`--tools` is passed).
 - Writes `project.toml` with `lean = ["lean"]` for standalone Lean 4 files (or `["lake", "env", "lean"]` if a `lakefile.lean` / `lakefile.toml` already exists) and auto-detected default drivers preferring installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) over metered API keys.
-- Scaffolds `README.md` (collaborator quickstart), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `library/blobs/`, `library/cache/`, `drivers.toml`, `.lake/`), and the initial thread under `threads/main/`.
+- Writes `README.md` (collaborator quickstart), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `library/blobs/`, `library/cache/`, `drivers.toml`, `.lake/`), and the initial thread under `threads/main/`.
 - Runs `git init -b main` (if not already inside a Git repo) and stages `flake.nix` (if created) so Nix sees it immediately.
 
 ### Upgrading `autocrank` later
@@ -90,13 +90,13 @@ CLAUDE.md                            # pointer + slash-skill index for Claude Co
 .agents/hooks.json                   # PostToolUse check + .evidence guard for Antigravity
 project.toml                         # runners, PDF compiler, default drivers/effort, optional theme
 conventions.toml                     # optional workspace-wide shared notation inherited by all threads
-.ledger/runs/                        # git-ignored local token & run stats (`autocrank stats`)
+.ledger/runs/                        # gitignored local token & run stats (`autocrank stats`)
 library/
   index.toml                         # papers, books, DOIs, and formal references catalog
   excerpts/                          # curated verbatim theorem/lemma SRC excerpts
   transcripts/                       # optional git-tracked Markdown/text transcripts
-  blobs/                             # git-ignored PDFs and unpacked arXiv .tex
-  cache/                             # git-ignored page text caches and rendered PNGs
+  blobs/                             # gitignored PDFs and unpacked arXiv .tex
+  cache/                             # gitignored page text caches and rendered PNGs
 manuscripts/<slug>/
   paper.toml                         # cross-thread manuscript outline, sections, slots, formatting
   paper.tex | paper.typ              # hash-fenced manuscript source
@@ -110,7 +110,7 @@ threads/<thread>/
   cards/                             # atomic cards (kind = claim | definition | example | dead_end)
   checks/                            # Python / Sage / Lean 4 scripts bound to cards
   formal/                            # optional Lean 4 files (hybrid and formal modes)
-  notes/                             # Research Lab: scratch.md, explore-*.md trails, figures/, scripts/
+  notes/                             # Lab: scratch.md, explore-*.md trails, figures/, scripts/
 .evidence/                           # CLI-owned JSON receipts & statement locks (never edit by hand)
 ```
 
@@ -150,7 +150,7 @@ lean = ["lean"]
 
 Standard math runners and PDF compilers work out of the box. Any custom `[runners]` or `pdf_compiler` command committed in `project.toml` or `thread.toml` requires one-time local machine approval via `autocrank trust show` and `autocrank trust approve` before `autocrank` executes it.
 
-## 4. Start and manage the local workbench
+## 4. Start and manage the local web app
 
 ```bash
 autocrank serve                 # foreground (Ctrl+C to stop)

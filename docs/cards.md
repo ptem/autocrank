@@ -1,4 +1,4 @@
-[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Workbench](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
+[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
 
 # Cards and sources
 
@@ -16,7 +16,7 @@
 | **Purpose** | Hold definitions, examples, claims you prove or audit, and refuted dead-end approaches (`DEAD`). | Hold one canonical verbatim excerpt of an external statement cited as given (or used to anchor a decompilation). |
 | **File path** | `threads/<thread>/cards/<slug>.md` | `library/excerpts/<source>/<slug>.md` |
 | **Visual rule** | `2px` top horizontal rule on a raised surface (`DEAD` uses muted dead-end styling). | `2.5px` left vertical rule on a recessed surface. |
-| **Board position** | Main dependency graph (`DEAD` cards hide by default behind **Dead ends (`D`)** flush-nest overlays). | Left source column, toggled by **Sources (`S`)**. |
+| **Board position** | Main dependency graph (`DEAD` cards hide by default behind **Dead ends (`D`)** inline overlays). | Left source column, toggled by **Sources (`S`)**. |
 | **Edges on Board** | Solid arrows within a thread; dashed arrows across threads. | Dashed arrows from the source column into citing thread cards. |
 | **Hashed content** | `## Statement` / `## Definition` / `## Example`, `## Proof`, `proof_file` (whole file or scoped `path#label` with transitive macros), linked `deps`, linked `sources`, linked `conventions`. | Verbatim body, linked `context` excerpts, and linked workspace-root `conventions`. |
 | **Unhashed content** | `## Notes` (excluded from hashes and hidden from blind referees). | `## Notes` (excluded from hashes and hidden from blind referees). |
@@ -32,11 +32,11 @@ In the Board view above:
 
 ![Expanded scrollable source container in the left Board column showing five visible SRC cards, live-bending dashed citation arrows, and a standalone red suspect SRC card](./images/cards-board-sources.png)
 
-When you expand a source stack that holds more than five excerpts, the Board opens a fixed-height scrollable container (five cards visible at once). As you scroll the container, the dashed citation arrows update in real time and clamp scrolled-out cards to the top or bottom edge of the frame.
+When you expand a source stack that holds more than five excerpts, the Board opens a fixed-height scrollable container (five cards visible at once). As you scroll the container, the dashed citation arrows update in real time and clamp cards scrolled out of view to the top or bottom edge of the frame.
 
 ---
 
-## Thread cards (Board and Card Studio)
+## Thread cards (Board and Card modal)
 
 Thread cards live in `threads/<thread>/cards/<slug>.md`. Each file has TOML frontmatter (`+++ ... +++`) followed by Markdown and LaTeX sections.
 
@@ -46,9 +46,9 @@ Every Thread card uses the same three-slot layout on the Board and in Board's **
 
 1. **Top slot (identity and status):** kind tag (`CLAIM`, `DEF`, `EX`), optional Frontier rank (`#1`, `#2`, ...) or statement lock icon, and a monospace status code on the right. Clean cards stay visually quiet (a green dot only, or `✓` after human sign-off).
 2. **Middle slot (title):** up to two lines of plain prose. Put formulas in `## Statement`, not the title.
-3. **Bottom slot (telemetry):** passing check counts (`1/1 chk`), referee passes (`1 pass`), downstream uses (`2 uses`), or active issue counts (`1 sgn`, `1 cav`, `1 inh`, `2 blk`).
+3. **Bottom slot (counts):** passing check counts (`1/1 chk`), referee passes (`1 pass`), dependent uses (`2 uses`), or active issue counts (`1 sgn`, `1 cav`, `1 inh`, `2 blk`).
 
-![Card Studio modal showing a GAP claim with rendered KaTeX statement and proof on the left, draggable sash, and Audit controls including Blockers, Checks, Premises, and Human Sign-off on the right](./images/cards-workbench-anatomy.png)
+![Card modal showing a GAP claim with rendered KaTeX statement and proof on the left, draggable divider, and Audit controls including Blockers, Checks, Prerequisites, and Human Sign-off on the right](./images/cards-workbench-anatomy.png)
 
 ### Card types (`kind`)
 
@@ -57,11 +57,11 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 | Kind | Code | Required sections | Checks | Blind referee | Statement lock | Role in graph |
 | --- | --- | --- | --- | --- | --- | --- |
 | `claim` (default) | `CLAIM` | `## Statement`, `## Proof` (or `proof_file`) | Optional (`falsification`, `formal_proof`, `sanity`) | Required (unless `formal_proof` passes in `formal`/`hybrid` mode) | Supported (`lock-statement`) | Enters Frontier (`autocrank next`) until proved and refereed. |
-| `definition` | `DEF` | `## Definition` | Optional (`sanity` or `formal_proof`) | Not required | Supported (`lock-statement`) | Hashes cleanly into downstream `deps`. Does not enter Frontier unless it has a structural blocker or failed check. |
+| `definition` | `DEF` | `## Definition` | Optional (`sanity` or `formal_proof`) | Not required | Supported (`lock-statement`) | Hashes cleanly into dependent `deps`. Does not enter Frontier unless it has a structural blocker or failed check. |
 | `example` | `EX` | `## Example` | Recommended (`sanity` or `falsification`) | Not required | Supported (`lock-statement`) | Runs toy models or concrete calculations. Clean (`OK`) after its bound checks pass, or `UNCK` before checks run. |
-| `dead_end` | `DEAD` | `## Approach`, `## Obstruction` (optional `## Revisit When`) | Optional counterexample `falsification` witness (`CX WITNESS` when exit is non-zero) | Excluded (hidden from blind referee packets) | Not used | Records refuted strategies attached via `targets` (attacked claims) and `deps` (premise branched from). Excluded from Frontier; toggles on Board via **Dead ends (`D`)**. |
+| `dead_end` | `DEAD` | `## Approach`, `## Obstruction` (optional `## Revisit When`) | Optional counterexample `falsification` witness (`CX WITNESS` when exit is non-zero) | Excluded (hidden from blind referee packets) | Not used | Records refuted strategies attached via `targets` (attacked claims) and `deps` (prerequisite branched from). Excluded from Frontier; toggles on Board via **Dead ends (`D`)**. |
 
-**Notes on statement locks and kind conversions:** `autocrank lock-statement <thread> <card>` records the SHA-256 hash of `kind` plus `## Statement` (or `## Definition` / `## Example`) inside `.evidence/`. If anyone edits the locked text or changes `kind` without unlocking first, the card turns `LOCK!` (red) and blocks verification. Use `autocrank card set-kind <thread> <card> <claim|definition|example|dead_end>` (or the Card Studio **Kind** control) to convert a card safely: it rewrites the first non-fenced primary heading while preserving suffixes and `## Notes`, refuses locked cards, requires `--force` before converting a `claim` with existing proof text or `proof_file`, and restricts `claim` downgrades to humans. To turn an ingested Library `SRC` excerpt into an audited `CLAIM` card without circular `sources` citations or `suspect` deadlocks, run `autocrank card from-excerpt <thread> <source>#<excerpt>` (which records `audited_excerpt` separately from `sources`).
+**Notes on statement locks and kind conversions:** `autocrank lock-statement <thread> <card>` records the SHA-256 hash of `kind` plus `## Statement` (or `## Definition` / `## Example`) inside `.evidence/`. If anyone edits the locked text or changes `kind` without unlocking first, the card turns `LOCK!` (red) and blocks verification. Use `autocrank card set-kind <thread> <card> <claim|definition|example|dead_end>` (or the Card modal **Kind** control) to convert a card safely: it rewrites the first non-fenced primary heading while preserving suffixes and `## Notes`, refuses locked cards, requires `--force` before converting a `claim` with existing proof text or `proof_file`, and restricts `claim` downgrades to humans. To turn an ingested Library `SRC` excerpt into an audited `CLAIM` card without circular `sources` citations or `suspect` deadlocks, run `autocrank card from-excerpt <thread> <source>#<excerpt>` (which records `audited_excerpt` separately from `sources`).
 
 ### Thread card states
 
@@ -74,26 +74,26 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 | `●` | `FORMAL` | Green | Top rule | Passing `formal_proof` (Lean 4) with clean axioms and no active flags. | None |
 | `●` | `OK` | Green | Top rule | Clean `DEF` card, or clean `EX` card with passing checks. | None |
 | `● SRC?` | `SRC?` | Amber | Top rule | Locally passing `CLAIM`, `DEF`, or `EX` waiting on a cited source: either human excerpt sign-off (`1 sgn` / `1 inh`, **agents stay unblocked**) or weak source provenance (`1 cav`, e.g. `abstract_only` or `unrefereed_preprint`). | Human verifies the cited `SRC` excerpt in Library (no referee re-run needed), or upgrades weak source provenance. |
-| `● DEPS` | `DEPS` | Amber | Top rule | Locally passing card waiting on an upstream `dep` that is not clean yet. | Resolve the cited upstream card. |
+| `● DEPS` | `DEPS` | Amber | Top rule | Locally passing card waiting on a prerequisite `dep` that is not clean yet. | Resolve the cited prerequisite card. |
 | `● LEAN?` | `LEAN?` | Amber | Top rule | Human-verified or prose-refereed card in a `formal`-mode thread missing a passing Lean `formal_proof` check. | Bind and pass a Lean 4 `formal_proof` check. |
-| `● STALE` | `STALE` | Amber | Top rule | Body, premise, convention, or bound check changed after the last pass. | Re-run checks and blind referee (`referee run`). |
+| `● STALE` | `STALE` | Amber | Top rule | Body, prerequisite, convention, or bound check changed after the last pass. | Re-run checks and blind referee (`referee run`). |
 | `● UNREF` | `UNREF` | Amber | Top rule | Bound checks passed on the current hash, but no blind referee has reviewed it yet. | Run a blind referee (`referee run`). |
 | `○ DRAFT` | `DRAFT` | Muted | Top rule | Untested `CLAIM` with no current check or referee pass. | Write proof, run checks, and run blind referee. |
 | `○ UNCK` | `UNCK` | Muted | Top rule | `EX` card whose bound checks have not run on the current hash. | Run checks (`run-check`). |
-| `● GAP` | `GAP` | Red | **4-sided red** | Blind referee returned `GAP` (missing step or justification), an unwaived gap remains on a signed-off card, or pre-check blocked the proof. | Fix the proof and re-run referee, or explicitly waive via `verify --waive-gap`. |
+| `● GAP` | `GAP` | Red | **4-sided red** | Blind referee returned `GAP` (missing step or justification), an unwaived gap remains on a signed-off card, or precheck blocked the proof. | Fix the proof and re-run referee, or explicitly waive via `verify --waive-gap`. |
 | `● ABST` | `ABST` | Amber | Top rule | Blind referee returned `ABSTAIN` (with concrete `ABSTAIN_REASON:`) because verification is impossible from the self-contained packet alone. Halts `cook` and holds worktree branches for human review. | Add the missing definition or computation and re-run referee, or sign off with an explicit non-empty override `--note` (cannot use `--waive-gap`). |
 | `● LINK` | `LINK` | Red | **4-sided red** | Direct broken reference on this card (missing `dep`, missing `#excerpt`, missing source, or undefined convention). | Fix the broken slug or add the missing target. |
 | `● FAIL` | `FAIL` | Red | **4-sided red** | Blind referee returned `FAIL` or a bound check exited non-zero. **Never waivable.** | Fix the error, re-run checks, and obtain a clean referee pass. |
 | `● LOCK!` | `LOCK!` | Red | **4-sided red** | Statement or `kind` changed while statement-locked. | Revert the edit or run `lock-statement --unlock`. |
-| `● SUSP` | `SUSP` | Red | **4-sided red** | Card (or an ancestor) cites a `SUSP` suspect Library card. | Human clears the suspect flag or card removes the citation. |
+| `● SUSP` | `SUSP` | Red | **4-sided red** | Card (or a prerequisite) cites a `SUSP` suspect Library card. | Human clears the suspect flag or card removes the citation. |
 | `● CYCLE` | `CYCLE` | Red | **4-sided red** | Dependency cycle in `deps`. | Break the cycle in frontmatter `deps`. |
 | `◌ REF` / `COOK` | Live | Blue | Animated top sweep | Active background referee or `cook` job running on this card. | Updates automatically when the run finishes. |
 
-**Multi-pass aggregation and history:** When a card receives multiple referee passes on the same Merkle hash (for example via **Get second opinion**), `autocrank` keeps every pass and uses the strictest verdict under `FAIL > GAP > ABSTAIN > PASS`. A later `PASS` on the same unchanged text never erases an earlier `GAP`, `ABSTAIN`, or `FAIL`. Receipts in `.evidence/` also retain append-only `referee_history` and `statement_history` logs (merged commutatively on `autocrank sync`) for the `autocrank audit` hand-off dossier.
+**Multi-pass aggregation and history:** When a card receives multiple referee passes on the same Merkle hash (for example via **Get second opinion**), `autocrank` keeps every pass and uses the strictest verdict under `FAIL > GAP > ABSTAIN > PASS`. A later `PASS` on the same unchanged text never erases an earlier `GAP`, `ABSTAIN`, or `FAIL`. Receipts in `.evidence/` also retain append-only `referee_history` and `statement_history` logs (merged commutatively on `autocrank sync`) for the `autocrank audit` report.
 
 ### Lifecycle states
 
-Lifecycle is separate from epistemic state. Set `lifecycle` in frontmatter or inside Card Studio's **Audit** tab:
+Lifecycle is separate from verification state. Set `lifecycle` in frontmatter or inside the Card modal's **Audit** tab:
 
 - `active` (default): shown on the Board, tracked by `autocrank check`, and eligible for `autocrank next`.
 - `parked`: paused route or lemma kept for later reference.
@@ -105,9 +105,9 @@ Non-active cards hide by default behind **Show archived** in Board's **Cards** d
 ### Board controls for Thread cards
 
 - **Click card:** selects the card and pins its dependency chain (prerequisites and dependents). Direct 1-hop arrows highlight at full weight; transitive dependency-chain arrows render at medium weight; unrelated cards dim. Click empty canvas or press `Escape` to unpin.
-- **`Open card →`, corner `↗` icon, double-click, or `Enter`:** opens the card in the **Card Studio** modal over the Board so you can read, edit, diff, run checks/referees, and sign off in place.
+- **`Open card →`, corner `↗` icon, double-click, or `Enter`:** opens the card in the **Card** modal over the Board so you can read, edit, diff, run checks/referees, and sign off in place.
 - **Preview drawer:** opens by default at the bottom of the Board so clicking any card shows its full-width KaTeX `Statement`/`Proof` beside blockers and links. Press `Space` or click the centered chevron in the footer bar to collapse or reopen it (change the default in **Settings**).
-- **`Frontier (F)`, `Sources (S)`, and `Dead ends (D)`:** toggle Frontier highlights, the left Library source column, or the flush-nested `DEAD` card overlay in place without moving the camera. Press `0` to fit the full Board or `/` to jump to a card.
+- **`Frontier (F)`, `Sources (S)`, and `Dead ends (D)`:** toggle Frontier highlights, the left Library source column, or the inline `DEAD` card overlay in place without moving the camera. Press `0` to fit the full Board or `/` to jump to a card.
 
 ---
 
@@ -143,7 +143,7 @@ a free $P(v_2)$-module on explicitly listed generators.
 Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before signing off.
 ```
 
-- **Verbatim body (hashed):** hashed directly into every downstream Thread card that cites `source#slug`, and inlined verbatim into blind referee prompts.
+- **Verbatim body (hashed):** hashed directly into every dependent Thread card that cites `source#slug`, and inlined verbatim into blind referee prompts.
 - **`## Notes` (unhashed):** excluded from hashes and hidden from blind referees. Use it for reading reminders or errata checks.
 - **`context = ["..."]`:** links prerequisite excerpts (such as a paper's Section 1 standing assumptions). `autocrank` hashes linked `context` excerpts into citing Thread cards and inlines them into blind referee prompts.
 - **`conventions = ["..."]`:** links workspace-root shared notation entries from `conventions.toml` (including `source_notation` mappings from paper symbols to workspace symbols).
@@ -153,13 +153,13 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 
 ### Library card states
 
-| Card code | Header code | Tone | Border | Meaning | Effect on downstream Thread cards and automation |
+| Card code | Header code | Tone | Border | Meaning | Effect on dependent Thread cards and automation |
 | --- | --- | --- | --- | --- | --- |
-| `●` | `VER` | Green | Left rule | Verified by exact arXiv `.tex` match (`OpenedTex`) or human check against the PDF (`HumanVerified`), bound by a receipt in `.evidence/_excerpts/`. | Clean. Zero downstream flag on citing cards. |
+| `●` | `VER` | Green | Left rule | Verified by exact arXiv `.tex` match (`OpenedTex`) or human check against the PDF (`HumanVerified`), bound by a receipt in `.evidence/_excerpts/`. | Clean. Zero dependent flag on citing cards. |
 | `● DRAFT` | `DRAFT` | Amber | Left rule | Newly added excerpt not yet verified against the PDF. | Marks citing cards `SRC?` (`sgn`, non-blocking). **Agents stay unblocked.** |
 | `● OCR` | `OCR` | Amber | Left rule | Transcribed from rendered PDF page images (`ocr_unverified`), awaiting human check. | Marks citing cards `SRC?` (`sgn`, non-blocking). **Agents stay unblocked.** |
 | `● MOD` | `MOD` | Amber | Left rule | Marked `verified` earlier, but the verbatim body changed after its `.evidence/_excerpts/` receipt was written. | Treated as unverified (`SRC?` / `sgn`) until re-verified by a human. |
-| `● SUSP` | `SUSP` | Red | **4-sided red** | Flagged suspect (`suspect = true`) because the published result or transcription may contain a mathematical error. | **Hard blocker.** Always shown on the Board (even with `Sources` off) and **pauses downstream Frontier and Cook** until a human clears the flag. |
+| `● SUSP` | `SUSP` | Red | **4-sided red** | Flagged suspect (`suspect = true`) because the published result or transcription may contain a mathematical error. | **Hard blocker.** Always shown on the Board (even with `Sources` off) and **pauses dependent Frontier and Cook** until a human clears the flag. |
 
 **Confirmed errata:** Once a published error in an excerpt is confirmed, record it via `autocrank source erratum <source> <slug> --note "..." [--superseded-by <thread>/<card>]` (or the **Erratum** dialog in Library). Recording an erratum preserves the verbatim PDF transcription and its verification receipt while flagging direct active citers until they are rewired to the replacement card (for example with `autocrank card from-excerpt <thread> <source>#<slug> --rewire`).
 
@@ -172,13 +172,13 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 ### Two queues: Agent Frontier vs Human Sign-off
 
 1. **Agent Frontier (`autocrank next`, `cook`, Board Cook):**
-   - Pulls active `CLAIM` Thread cards with structural work (`DRAFT`, `STALE`, `UNREF`, `GAP`, `FAIL`, `LOCK!`, failed checks) whose upstream dependencies have no structural blockers and no `SUSP` suspect Library cards.
-   - **Ignores passive human source sign-off (`SRC?` / `sgn`).** If a lemma passed its checks and blind referee while citing an `OCR` or `DRAFT` Library card, agents treat it as ready upstream context and keep proving downstream claims.
-   - **Stops at `SUSP` suspect sources.** If an agent or human flags a cited Library card as suspect, every downstream Thread card pauses and stays out of `next` and Cook until a human clears the flag or the dependency changes.
+   - Pulls active `CLAIM` Thread cards with structural work (`DRAFT`, `STALE`, `UNREF`, `GAP`, `FAIL`, `LOCK!`, failed checks) whose prerequisite dependencies have no structural blockers and no `SUSP` suspect Library cards.
+   - **Ignores passive human source sign-off (`SRC?` / `sgn`).** If a lemma passed its checks and blind referee while citing an `OCR` or `DRAFT` Library card, agents treat it as ready prerequisite context and keep proving dependent claims.
+   - **Stops at `SUSP` suspect sources.** If an agent or human flags a cited Library card as suspect, every dependent Thread card pauses and stays out of `next` and Cook until a human clears the flag or the dependency changes.
 
-2. **Human Sign-off Queue (**Sign-off (`V`)** on Board, Cards drawer `Sign-off` filter, and Library `Todo` / `Susp` filters):**
+2. **Human Sign-off Queue** (Board **Sign-off (`V`)**, Cards drawer `Sign-off` filter, and Library `Todo` / `Susp` filters):
    - Lists root Library cards that need human review, ordered with `SUSP` suspect sources first and then by dependent card count.
-   - Verifying an unchanged `DRAFT` or `OCR` Library card clears `SRC?` (`sgn`) across every downstream Thread card immediately **without re-running blind referees**, because `autocrank` hashes excerpt text independently of its verification status.
+   - Verifying an unchanged `DRAFT` or `OCR` Library card clears `SRC?` (`sgn`) across every dependent Thread card immediately **without re-running blind referees**, because `autocrank` hashes excerpt text independently of its verification status.
 
 ![Human sign-off queue modal on the Board listing a suspect source with Clear suspect and draft or OCR excerpts with Open PDF verifier and Mark verified controls](./images/cards-signoff-modal.png)
 
@@ -186,20 +186,20 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 
 | Action | CLI / UI control | Agents & automation | Humans | Enforcement |
 | --- | --- | --- | --- | --- |
-| Create or edit Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`) | `new-card`, `card extract`, `card from-excerpt`, file edit, Card Studio / Board Cards drawer | Allowed | Allowed | Statements locked via `lock-statement` fail check (`LOCK!`) if edited. |
-| Run checks (`python`, `sage`, `gp`, `lean`) | `run-check`, Card Studio **Run** | Allowed | Allowed | CLI writes `.evidence/` receipt bound to claim hash + script hash. |
-| Run blind referee audit | `referee run`, Board / Card Studio **Run referee**, `cook` | Allowed (must run in fresh zero-history process) | Allowed | Built-in CLI referees run locked down; never self-referee in the authoring chat. |
-| Run opt-in statement fidelity check | `referee fidelity`, Card Studio **Statement fidelity check**, Cook **Check statement fidelity** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Runs blind (`DriverRole::Referee`, proofs/notes stripped) and logs `StatementAction::FidelityCheck` without altering `EpistemicState`. |
-| Convert card kind (`definition`/`example` to `claim`) | `card set-kind <t> <c> claim`, Card Studio **Kind** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Refuses locked cards; preserves heading suffixes and `## Notes`. |
-| **Convert card kind (`claim` to `definition`/`example`)** | `card set-kind <t> <c> definition\|example [--force]`, Card Studio **Kind** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, fail-closed `claude-pre-bash` allowlist, and `--force` proof-preservation guard. |
+| Create or edit Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`) | `new-card`, `card extract`, `card from-excerpt`, file edit, Card modal / Board Cards drawer | Allowed | Allowed | Statements locked via `lock-statement` fail check (`LOCK!`) if edited. |
+| Run checks (`python`, `sage`, `gp`, `lean`) | `run-check`, Card modal **Run** | Allowed | Allowed | CLI writes `.evidence/` receipt bound to claim hash + script hash. |
+| Run blind referee audit | `referee run`, Board / Card modal **Run referee**, `cook` | Allowed (must run in fresh zero-history process) | Allowed | Built-in CLI referees run locked down; never self-referee in the authoring chat. |
+| Run opt-in statement fidelity check | `referee fidelity`, Card modal **Statement fidelity check**, Cook **Check statement fidelity** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Runs blind (proofs and notes stripped) and logs a fidelity check in `.evidence/` without changing verification state. |
+| Convert card kind (`definition`/`example` to `claim`) | `card set-kind <t> <c> claim`, Card modal **Kind** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Refuses locked cards; preserves heading suffixes and `## Notes`. |
+| **Convert card kind (`claim` to `definition`/`example`)** | `card set-kind <t> <c> definition\|example [--force]`, Card modal **Kind** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, fail-closed `claude-pre-bash` allowlist, and `--force` proof-preservation guard. |
 | Run automated build loops | `next`, `cook`, Board **Cook** | Allowed | Allowed | Respects structural blockers, `SUSP` pauses, and worktree tamper guards. |
 | Add Library sources, transcripts, and `draft`/`ocr_unverified` `SRC` cards | `source add`, `source attach-transcript`, `source add-excerpt` | Allowed | Allowed | Auto-verifies only on exact `OpenedTex` theorem environment match. |
-| Flag a Library `SRC` card as suspect or record confirmed erratum | `source suspect`, `source erratum`, Library **Flag as suspect** / **Erratum** | Allowed (recommended when an error is spotted) | Allowed | `suspect = true` pauses downstream Frontier/Cook; `erratum` flags direct active citers while preserving verbatim verification. |
+| Flag a Library `SRC` card as suspect or record confirmed erratum | `source suspect`, `source erratum`, Library **Flag as suspect** / **Erratum** | Allowed (recommended when an error is spotted) | Allowed | `suspect = true` pauses dependent Frontier/Cook; `erratum` flags direct active citers while preserving verbatim verification. |
 | **Verify a Library `SRC` card against PDF** | `source verify-excerpt`, Library **Verify excerpt against PDF**, Sign-off **Mark verified** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, hooks, `cook` guard, and `.evidence/_excerpts/` hash receipt. |
 | **Clear a `SUSP` suspect flag** | `source suspect --clear`, Library / Sign-off **Clear suspect** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, hooks, and `cook` guard. |
 | **Dismiss import scan flags on a source** | `source edit --clear-flags`, Library **Edit metadata** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and `claude-pre-bash` hook. |
-| **Human card sign-off / waive a `GAP`** | `verify [--waive-gap]`, Card Studio **Verify (human sign-off)** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. `FAIL` is never waivable. |
-| **Unlock a locked statement** | `lock-statement --unlock`, Card Studio **Unlock statement** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and `claude-pre-bash` hook. |
+| **Human card sign-off / waive a `GAP`** | `verify [--waive-gap]`, Card modal **Verify (human sign-off)** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. `FAIL` is never waivable. |
+| **Unlock a locked statement** | `lock-statement --unlock`, Card modal **Unlock statement** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and `claude-pre-bash` hook. |
 | **Reopen a settled thread** | `thread reopen`, Project Map **Reopen** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. |
 | Direct edits to `.evidence/` | Manual file edit | **Blocked** | **Do not edit** | Hooks and `cook` reject writes; only `autocrank` CLI/web handlers write receipts. |
 
