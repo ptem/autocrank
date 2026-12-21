@@ -12,10 +12,15 @@ const SEATBELT_SYSTEM_RO_ROOTS: &[&str] = &[
     "/bin",
     "/sbin",
     "/Library",
+    "/Applications",
     "/opt/homebrew",
+    "/opt/local",
     "/nix/store",
+    "/etc",
     "/private/etc",
+    "/var/db",
     "/private/var/db",
+    "/private/var/select",
     "/dev",
 ];
 
@@ -74,11 +79,25 @@ pub(crate) fn build_seatbelt_profile(
     out.push_str("(deny default)\n");
     out.push_str("(allow process-exec)\n");
     out.push_str("(allow process-fork)\n");
+    out.push_str("(allow process-info* (target same-sandbox))\n");
     out.push_str("(allow signal (target same-sandbox))\n");
+    out.push_str("(allow mach-priv-task-port (target same-sandbox))\n");
     out.push_str("(allow sysctl-read)\n");
+    out.push_str("(allow sysctl-write (sysctl-name \"kern.grade_cputype\") (sysctl-name \"kern.tcsm_enable\"))\n");
     out.push_str("(allow mach-lookup)\n");
+    out.push_str("(allow user-preference-read)\n");
+    out.push_str("(allow ipc-posix-sem)\n");
+    out.push_str("(allow ipc-posix-shm)\n");
+    out.push_str("(allow iokit-open (iokit-registry-entry-class \"RootDomainUserClient\"))\n");
+    out.push_str("(allow iokit-get-properties)\n");
+    out.push_str("(allow system-mac-syscall (mac-policy-name \"vnguard\"))\n");
+    out.push_str("(allow system-mac-syscall (require-all (mac-policy-name \"Sandbox\") (mac-syscall-number 67)))\n");
+    out.push_str("(allow system-fsctl (fsctl-command FSIOC_CAS_BSDFLAGS))\n");
     out.push_str("(allow file-read-metadata)\n");
+    out.push_str("(allow file-test-existence)\n");
     out.push_str("(allow file-map-executable)\n");
+    out.push_str("(allow file-read* (literal \"/\"))\n");
+    out.push_str("(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/dtracehelper\") (literal \"/dev/tty\"))\n");
 
     for root in SEATBELT_SYSTEM_RO_ROOTS {
         let esc = escape_sbpl_path(Path::new(root))?;
@@ -131,7 +150,9 @@ pub(crate) fn build_seatbelt_profile(
     }
 
     out.push_str("(allow file-read* file-write* (literal \"/dev/null\"))\n");
+    out.push_str("(allow file-read* file-write* (literal \"/dev/zero\"))\n");
     out.push_str("(allow file-read* file-write* (literal \"/dev/tty\"))\n");
+    out.push_str("(allow file-read-data file-write-data (subpath \"/dev/fd\"))\n");
 
     // Seatbelt denies network by default and operates on host `rw_paths` directly (no tmpfs/ro-file binds).
     let _ = (&spec.network, &spec.ro_file_mounts, &spec.work_tmpfs);
@@ -158,16 +179,4 @@ pub(super) fn seatbelt_available() -> bool {
     {
         false
     }
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn write_seatbelt_temp_profile(sbpl: &str) -> Result<tempfile::TempPath> {
-    use std::io::Write;
-    let mut tmp = tempfile::Builder::new()
-        .prefix("autocrank-sb-")
-        .suffix(".sb")
-        .tempfile()?;
-    tmp.write_all(sbpl.as_bytes())?;
-    tmp.flush()?;
-    Ok(tmp.into_temp_path())
 }

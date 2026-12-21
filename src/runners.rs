@@ -1734,7 +1734,6 @@ where
         env_root: Some(run_tmp_canon),
     };
     let prepared = prepare_sandboxed_command(&spec, bin, &full_args)?;
-    let _sb_guard = prepared.temp_guard;
 
     let stream_outcome = run_command_streaming(
         prepared.command,
@@ -1752,7 +1751,6 @@ where
     .await?;
 
     // Keep `run_tmp` and Seatbelt `.sb` profile alive until after child exit and pipe teardown.
-    drop(_sb_guard);
     drop(run_tmp);
 
     let outcome = match stream_outcome {
@@ -2116,7 +2114,6 @@ async fn run_raw_eval_in_sandbox(
     };
 
     let prepared = prepare_sandboxed_command(&spec, bin, &full_args)?;
-    let _sb_guard = prepared.temp_guard;
     if prepared.backend == SandboxBackend::None {
         bail!("OS sandbox backend unavailable at execution time");
     }
@@ -2141,7 +2138,6 @@ async fn run_raw_eval_in_sandbox(
     )
     .await?;
 
-    drop(_sb_guard);
     drop(run_tmp);
     Ok(outcome)
 }
@@ -3502,8 +3498,13 @@ Formalized in Lean.
         )
         .await
         .unwrap();
-        assert_eq!(report.outcome, LabScriptOutcome::Exited(0));
         let captured = lines.lock().unwrap().join("\n");
+        assert_eq!(
+            report.outcome,
+            LabScriptOutcome::Exited(0),
+            "lab script failed (sandboxed={}):\n{captured}",
+            report.sandboxed
+        );
         assert!(
             captured.contains("stdout:pyunbuf=1 mpl=Agg secret="),
             "unexpected env output: {captured}"

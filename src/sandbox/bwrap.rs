@@ -110,10 +110,15 @@ fn is_under_seatbelt_system_root(p: &Path) -> bool {
         "/bin",
         "/sbin",
         "/Library",
+        "/Applications",
         "/opt/homebrew",
+        "/opt/local",
         "/nix/store",
+        "/etc",
         "/private/etc",
+        "/var/db",
         "/private/var/db",
+        "/private/var/select",
         "/dev",
     ]
     .iter()

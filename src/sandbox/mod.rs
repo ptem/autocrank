@@ -49,8 +49,6 @@ pub struct SandboxSpec {
 pub struct PreparedSandboxCommand {
     pub command: Command,
     pub backend: SandboxBackend,
-    /// Keeps ephemeral macOS `.sb` Seatbelt profile alive until child exit.
-    pub temp_guard: Option<tempfile::TempPath>,
 }
 
 /// Detect the active OS process sandbox backend (`bwrap` on Linux, `sandbox-exec` on macOS, or `None`).
@@ -104,7 +102,7 @@ pub fn prepare_sandboxed_command(
     args: &[String],
 ) -> Result<PreparedSandboxCommand> {
     let backend = detect_backend();
-    let (mut command, temp_guard) = match backend {
+    let mut command = match backend {
         SandboxBackend::Bwrap => {
             #[cfg(target_os = "linux")]
             {
@@ -112,7 +110,7 @@ pub fn prepare_sandboxed_command(
                 let bwrap_args = bwrap::build_bwrap_args(spec, bin, args, use_size);
                 let mut c = Command::new("bwrap");
                 c.args(&bwrap_args);
-                (c, None)
+                c
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -132,15 +130,14 @@ pub fn prepare_sandboxed_command(
                 );
                 let sbpl =
                     seatbelt::build_seatbelt_profile(spec, home_canon.as_deref(), &tc_binds)?;
-                let guard = seatbelt::write_seatbelt_temp_profile(&sbpl)?;
                 let mut c = Command::new("/usr/bin/sandbox-exec");
-                c.arg("-f")
-                    .arg(&guard)
+                c.arg("-p")
+                    .arg(&sbpl)
                     .arg("--")
                     .arg(bin)
                     .args(args)
                     .current_dir(&spec.chdir);
-                (c, Some(guard))
+                c
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -150,16 +147,12 @@ pub fn prepare_sandboxed_command(
         SandboxBackend::None => {
             let mut c = Command::new(bin);
             c.args(args).current_dir(&spec.chdir);
-            (c, None)
+            c
         }
     };
 
     apply_scrubbed_env(&mut command, spec.env_profile, spec.env_root.as_deref())?;
-    Ok(PreparedSandboxCommand {
-        command,
-        backend,
-        temp_guard,
-    })
+    Ok(PreparedSandboxCommand { command, backend })
 }
 
 #[cfg(test)]
@@ -355,5 +348,64 @@ mod tests {
     fn seatbelt_rejects_control_chars_in_path() {
         let bad = Path::new("/tmp/bad\npath");
         assert!(seatbelt::escape_sbpl_path(bad).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_live_smoke_runs_sh_and_blocks_masked_file() {
+        use std::os::unix::process::ExitStatusExt;
+        if detect_backend() != SandboxBackend::Seatbelt {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let masked = tmp.path().join("masked_ws");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&masked).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let secret = masked.join("secret.txt");
+        std::fs::write(&secret, "CANARY").unwrap();
+        let secret_canon = secret.canonicalize().unwrap();
+        let spec = SandboxSpec {
+            network: NetworkPolicy::Deny,
+            chdir: work.canonicalize().unwrap(),
+            ro_paths: Vec::new(),
+            rw_paths: vec![work.canonicalize().unwrap()],
+            ro_file_mounts: Vec::new(),
+            mask_paths: vec![masked.canonicalize().unwrap()],
+            work_tmpfs: None,
+            env_profile: RunnerEnvProfile::RefereeEval,
+            env_root: Some(work.canonicalize().unwrap()),
+        };
+        let home_canon = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|p| p.canonicalize().ok());
+        let sbpl = seatbelt::build_seatbelt_profile(&spec, home_canon.as_deref(), &[]).unwrap();
+        let out = std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(&sbpl)
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "echo OK; if cat '{}' 2>/dev/null; then echo LEAK; else echo MASKED; fi",
+                secret_canon.display()
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "seatbelt live smoke failed: code={:?} signal={:?}\nstdout={}\nstderr={}\nsbpl:\n{}",
+            out.status.code(),
+            out.status.signal(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            sbpl
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("OK"), "unexpected stdout: {stdout}");
+        assert!(
+            stdout.contains("MASKED") && !stdout.contains("CANARY"),
+            "masked workspace file leaked: {stdout}"
+        );
     }
 }
