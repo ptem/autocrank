@@ -48,7 +48,7 @@ pub async fn resolve_sync_conflict(
 ) -> Result<String> {
     if crate::drivers::is_cook_worker_env() {
         bail!(
-            "refusing to run `autocrank sync --resolve` inside an automated cook/swarm worker (`{}=1`): workers must not mutate sync state",
+            "refusing to run `autocrank sync --resolve` inside an automated cook worker (`{}=1`): workers must not mutate sync state",
             crate::drivers::COOK_WORKER_ENV
         );
     }
@@ -153,7 +153,7 @@ pub async fn resolve_sync_conflict(
 pub async fn abort_sync(root: &Path) -> Result<String> {
     if crate::drivers::is_cook_worker_env() {
         bail!(
-            "refusing to run `autocrank sync --abort` inside an automated cook/swarm worker (`{}=1`): workers must not mutate sync state",
+            "refusing to run `autocrank sync --abort` inside an automated cook worker (`{}=1`): workers must not mutate sync state",
             crate::drivers::COOK_WORKER_ENV
         );
     }

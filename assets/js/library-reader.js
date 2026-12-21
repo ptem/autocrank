@@ -84,7 +84,7 @@
         + '<div class="lib-doc-head-right"><span class="mono subtle">hash ' + esc(ex ? (ex.body_hash || "").slice(0, 8) : "") + "</span></div></div>"
         + '<div class="lib-doc-canvas"><div class="lib-nosrc-card ext">'
         + "<h3>External source: " + esc(ex ? L.formatExcerptLoc(ex) : (src._ref || src.id)) + "</h3>"
-        + "<p>Check this statement against the online source or print edition, then confirm attestation on the left.</p>"
+        + "<p>Check this statement against the online source or print edition, then mark it verified on the left.</p>"
         + '<div class="lib-nosrc-cite">' + esc(src.citation) + "</div>"
         + '<div class="lib-btn-row">'
         + (extUrl ? '<a class="ctrl-sm primary lib-link-ctrl" href="' + esc(extUrl) + '" target="_blank" rel="noopener">Open online &#8599;</a>' : "")
@@ -1421,7 +1421,7 @@
       ["p", "Focus Jump to source in Excerpts rail"],
       ["j / k", "Move down / up in Sources or Verify"],
       ["Space", "Stage active excerpt in Verify"],
-      ["← / →", "Step witness page in Verify (or Quick-View PDF)"],
+      ["← / →", "Step PDF page in Verify (or Quick-View PDF)"],
       ["u", "Set excerpt page to currently viewed page in Verify"],
       ["Cmd/Ctrl+Enter", "Save active editor or open Review & sign"],
       ["Esc", "Close dialog, popover, editor, or preview"]

@@ -83,7 +83,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       </div>
       <label class="lib-check-row">
         <input type="checkbox" name="unrefereed" value="1" />
-        Mark as unrefereed preprint / draft (carries caveat taint)
+        Mark as unrefereed preprint / draft (adds unrefereed caveat)
       </label>
       <div class="lib-dlg-actions">
         <button type="submit" class="ctrl-sm primary">Add reference</button>
@@ -176,7 +176,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
       <input type="hidden" name="suspect" id="lib-suspect-val" value="1" />
-      <div class="small muted" id="lib-suspect-desc">Pauses downstream Frontier and Cook runs until cleared and blocks verification signing. Does not alter verbatim text or Merkle hashes.</div>
+      <div class="small muted" id="lib-suspect-desc">Pauses dependent Frontier and Cook runs until cleared and blocks verification signing. Does not alter verbatim text or Merkle hashes.</div>
       <label>Reason (optional, appended to unhashed <code>## Notes</code>)
         <input type="text" name="reason" id="lib-suspect-reason" placeholder="e.g. missing char 0 hypothesis, or [? check p = 2 case]" />
       </label>
@@ -200,7 +200,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
       <input type="hidden" name="action" id="lib-erratum-action" value="set" />
-      <div class="small muted">Marks a confirmed error in the published statement while keeping PDF verification intact. Blocks active cards citing this excerpt directly; stays calm once citers rewire.</div>
+      <div class="small muted">Marks a confirmed error in the published statement while keeping PDF verification intact. Blocks active cards citing this excerpt directly until those cards are rewired.</div>
       <label>Erratum summary
         <input type="text" name="note" id="lib-erratum-note" placeholder="e.g. Missing (-1)^c sign factor in published Theorem 2" required />
       </label>

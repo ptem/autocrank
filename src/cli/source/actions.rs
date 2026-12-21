@@ -161,7 +161,7 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
         println!("Unverified excerpts on `{source}` ({}):", pending.len());
         for (slug, d) in &pending {
             println!(
-                "  - `{source}#{slug}` [{}] — {} ({})",
+                "  - `{source}#{slug}` [{}]: {} ({})",
                 d.frontmatter.status.label(),
                 d.frontmatter.title,
                 d.frontmatter
@@ -206,7 +206,7 @@ pub(super) fn run_source_verify_excerpt(root: &Path, args: SourceVerifyArgs) -> 
         );
     }
     println!(
-        "Excerpt: `{source}#{excerpt}` — {} (status: {}, {})",
+        "Excerpt: `{source}#{excerpt}`: {} (status: {}, {})",
         ex.frontmatter.title,
         ex.frontmatter.status.label(),
         ex.frontmatter
@@ -372,7 +372,7 @@ pub(super) async fn run_source_fetch(root: &Path, args: SourceFetchArgs) -> Resu
         println!("\nMissing local-only PDF(s) (not downloadable automatically):");
         for (slug, cit, sha) in &rep.missing_local_pdfs {
             let sha_short = sha.as_deref().map_or("unknown", |h| &h[..12.min(h.len())]);
-            println!("  - `{slug}` (sha256 {sha_short}) — {cit}");
+            println!("  - `{slug}` (sha256 {sha_short}): {cit}");
         }
         println!(
             "Run `autocrank source fetch --from <dir>` (matches by SHA-256 regardless of filename) or `autocrank source attach <id> <file.pdf>`."

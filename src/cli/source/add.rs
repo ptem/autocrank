@@ -235,7 +235,7 @@ async fn run_source_add_local_path(
                 existing_shas.insert(sha, slug.clone());
                 if !args.json {
                     println!(
-                        "Added local PDF `{slug}` [{}] — {}",
+                        "Added local PDF `{slug}` [{}]: {}",
                         entry.provenance.label(),
                         entry.citation
                     );
@@ -274,7 +274,7 @@ async fn run_source_add_local_path(
             }
             if !args.json {
                 println!(
-                    "Added BibTeX source `{slug}` [{}, {}] — {}",
+                    "Added BibTeX source `{slug}` [{}, {}]: {}",
                     entry.effective_kind().label(),
                     entry.provenance.label(),
                     entry.citation
@@ -308,7 +308,7 @@ async fn run_source_add_local_path(
         .await?;
         if !args.json {
             println!(
-                "Added local PDF `{slug}` [{}] — {}",
+                "Added local PDF `{slug}` [{}]: {}",
                 entry.provenance.label(),
                 entry.citation
             );
@@ -354,7 +354,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
             )?;
             if !args.json {
                 println!(
-                    "Added reference `{slug}` [{}, {}] — {}",
+                    "Added reference `{slug}` [{}, {}]: {}",
                     entry.effective_kind().label(),
                     entry.provenance.label(),
                     entry.citation
@@ -388,7 +388,7 @@ pub(super) async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<(
             }
             if !args.json {
                 println!(
-                    "Added DOI source `{slug}` [{}, {}] — {}",
+                    "Added DOI source `{slug}` [{}, {}]: {}",
                     entry.effective_kind().label(),
                     entry.provenance.label(),
                     entry.citation
@@ -491,7 +491,7 @@ async fn add_single_cli_target(
             entry = apply_cli_post_add_overrides(root, &slug, entry, args)?;
             if !args.json {
                 println!(
-                    "Added arXiv source `{slug}` [{}] — {}",
+                    "Added arXiv source `{slug}` [{}]: {}",
                     entry.provenance.label(),
                     entry.citation
                 );
@@ -529,7 +529,7 @@ async fn add_single_cli_target(
                     println!("{verb} {label} excerpt `{}#{ex}` ({loc})", out.source_id);
                 } else {
                     println!(
-                        "Added {label} source `{}` [{}] — {}",
+                        "Added {label} source `{}` [{}]: {}",
                         out.source_id,
                         out.source.provenance.label(),
                         out.source.citation
@@ -550,7 +550,7 @@ async fn add_single_cli_target(
             entry = apply_cli_post_add_overrides(root, &slug, entry, args)?;
             if !args.json {
                 println!(
-                    "Added DOI source `{slug}` [{}, {}] — {}",
+                    "Added DOI source `{slug}` [{}, {}]: {}",
                     entry.effective_kind().label(),
                     entry.provenance.label(),
                     entry.citation
@@ -579,7 +579,7 @@ async fn add_single_cli_target(
             .await?;
             if !args.json {
                 println!(
-                    "Added URL PDF `{slug}` [{}] — {}",
+                    "Added URL PDF `{slug}` [{}]: {}",
                     entry.provenance.label(),
                     entry.citation
                 );
@@ -608,7 +608,7 @@ async fn add_single_cli_target(
             .await?;
             if !args.json {
                 println!(
-                    "Added local PDF `{slug}` [{}] — {}",
+                    "Added local PDF `{slug}` [{}]: {}",
                     entry.provenance.label(),
                     entry.citation
                 );

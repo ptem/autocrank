@@ -273,7 +273,7 @@ fn render_advanced_sections(
           <th>Thread</th>
           <th>Mode</th>
           <th class="num">Cards</th>
-          <th class="num">Clean green</th>
+          <th class="num">Verified</th>
           <th class="num">Flagged</th>
           <th class="num">Gaps</th>
           <th class="num">Checks</th>
@@ -468,7 +468,7 @@ fn render_stats_ledger_section(
   </div>
   <div class="stats-empty">
     <p>No local driver runs recorded for this scope yet.</p>
-    <p class="small muted">Runs from <code>autocrank referee run</code>, Card Studio <strong>Run referee</strong>, <code>autocrank cook</code>, and <code>autocrank manuscript verify</code> log raw token counts here automatically (no dollar-cost assumptions).</p>
+    <p class="small muted">Runs from <code>autocrank referee run</code>, card <strong>Run referee</strong>, <code>autocrank cook</code>, and <code>autocrank manuscript verify</code> log raw token counts here automatically (no dollar-cost assumptions).</p>
   </div>
 </div>"#
             .to_string();
@@ -686,14 +686,14 @@ fn render_stats_audit_bar(audit_report: Option<&AuditReport>) -> (String, String
         format!("{blocker_ct} open blockers")
     };
     let bar = format!(
-        r#"<div class="stats-audit-bar" aria-label="Hand-off audit dossier">
+        r#"<div class="stats-audit-bar" aria-label="Audit report">
       <div class="stats-audit-meta">
-        <span class="rr-status-inline {status_tone}"><span class="rr-dot {status_tone}"></span>Hand-off audit</span>
+        <span class="rr-status-inline {status_tone}"><span class="rr-dot {status_tone}"></span>Audit report</span>
         <span class="small muted tabular">{hv}/{total} human-verified &middot; {blocker_lbl} &middot; commit <code>{git}</code> &middot; root <code>{root}</code></span>
       </div>
       <div class="stats-actions">
-        <button type="button" title="Copy Merkle-bound hand-off audit dossier (Markdown)" data-copy-payload="stats-audit-md-payload" data-copy-unwrap="1">Copy Audit Markdown</button>
-        <button type="button" title="Copy Merkle-bound hand-off audit dossier (JSON)" data-copy-payload="stats-audit-json-payload">Copy Audit JSON</button>
+        <button type="button" title="Copy Merkle-bound audit report (Markdown)" data-copy-payload="stats-audit-md-payload" data-copy-unwrap="1">Copy Audit Markdown</button>
+        <button type="button" title="Copy Merkle-bound audit report (JSON)" data-copy-payload="stats-audit-json-payload">Copy Audit JSON</button>
       </div>
     </div>"#,
         hv = rep.counts.tier_2_clean_human_verified,
@@ -804,7 +804,7 @@ pub fn render_stats_page(
         };
         format!(
             r#"<div class="stats-bar" aria-label="Claim progress breakdown">{}{}{}{}</div>"#,
-            seg(clean, "success", "clean green"),
+            seg(clean, "success", "verified"),
             seg(warn, "warning", "gap, stale, or flagged"),
             seg(fail, "error", "falsified or cycle"),
             seg(rest, "muted", "untested or awaiting referee"),
@@ -916,7 +916,7 @@ pub fn render_stats_page(
 
       <div class="stats-section">
         <div class="stats-sec-head">
-          <h2>Epistemic progress</h2>
+          <h2>Verification progress</h2>
           <span class="small muted">{cards_sub}</span>
         </div>
         <div class="stats-kpi-grid">
@@ -926,7 +926,7 @@ pub fn render_stats_page(
             <div class="stats-kpi-sub">{claims} claims</div>
           </div>
           <div class="stats-kpi">
-            <div class="stats-kpi-lbl">Clean green</div>
+            <div class="stats-kpi-lbl">Verified</div>
             <div class="stats-kpi-val tabular {clean_tone}">{clean_green}</div>
             <div class="stats-kpi-sub tabular">{clean_sub}</div>
           </div>

@@ -16,11 +16,11 @@ pub(crate) enum CrystallizeAction {
     Stage {
         /// Path to draft JSON file (use `-` to read from stdin)
         plan: PathBuf,
-        /// Emit the staged CrystallizePlan JSON to stdout
+        /// Emit the staged plan JSON to stdout
         #[arg(long)]
         json: bool,
     },
-    /// Validate a staged or explicit CrystallizePlan and print row diffs, blockers, and affected dependents
+    /// Validate a staged or explicit crystallize plan and print row diffs, blockers, and affected dependents
     Preview {
         /// Thread slug (used with --trail to load a staged plan) or path to a plan JSON file
         target: String,
@@ -31,7 +31,7 @@ pub(crate) enum CrystallizeAction {
         #[arg(long)]
         json: bool,
     },
-    /// Atomically apply a validated CrystallizePlan to cards/, checks/, and the originating trail
+    /// Atomically apply a validated crystallize plan to cards/, checks/, and the originating trail
     Apply {
         /// Thread slug (used with --trail to load a staged plan) or path to a plan JSON file
         target: String,
@@ -116,7 +116,7 @@ fn run_stage(ws: &Workspace, plan_path: &PathBuf, json: bool) -> Result<()> {
             .with_context(|| format!("failed to read draft plan {}", plan_path.display()))?
     };
     let draft: CrystallizeDraft =
-        serde_json::from_str(&raw).context("invalid CrystallizeDraft JSON")?;
+        serde_json::from_str(&raw).context("invalid draft crystallize plan JSON")?;
     let staged = stage_plan_from_draft(ws, draft)?;
     let saved_path = save_staged_plan(&ws.root, &staged)?;
     if json {
@@ -136,7 +136,7 @@ fn run_stage(ws: &Workspace, plan_path: &PathBuf, json: bool) -> Result<()> {
 fn load_plan_arg(ws: &Workspace, target: &str, trail: Option<&str>) -> Result<CrystallizePlan> {
     if let Some(tfile) = trail {
         return load_staged_plan(&ws.root, target, tfile)?
-            .ok_or_else(|| anyhow!("no staged CrystallizePlan found for `{target}/{tfile}`"));
+            .ok_or_else(|| anyhow!("no staged crystallize plan found for `{target}/{tfile}`"));
     }
     let p = PathBuf::from(target);
     if p.is_file() {
@@ -146,7 +146,7 @@ fn load_plan_arg(ws: &Workspace, target: &str, trail: Option<&str>) -> Result<Cr
             return Ok(plan);
         }
         let draft: CrystallizeDraft = serde_json::from_str(&raw)
-            .context("expected CrystallizePlan or CrystallizeDraft JSON")?;
+            .context("expected a staged or draft crystallize plan JSON")?;
         return stage_plan_from_draft(ws, draft);
     }
     bail!(

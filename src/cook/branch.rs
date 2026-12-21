@@ -792,7 +792,7 @@ pub async fn merge_cook_branch(
 ) -> Result<CookMergeOutcome> {
     if is_cook_worker_env() {
         bail!(
-            "refusing to run `autocrank cook merge` inside an automated cook/swarm worker (`{}=1`)",
+            "refusing to run `autocrank cook merge` inside an automated cook worker (`{}=1`)",
             crate::drivers::COOK_WORKER_ENV
         );
     }

@@ -58,14 +58,14 @@ pub(crate) enum ThreadAction {
         question: Option<String>,
         #[arg(long, value_enum)]
         mode: Option<ModeArg>,
-        /// Add a declared upstream foundation thread import (repeatable)
+        /// Add a declared foundation thread import (repeatable)
         #[arg(long = "import", alias = "uses")]
         add_imports: Vec<String>,
-        /// Remove a declared upstream thread import (repeatable)
+        /// Remove a declared foundation thread import (repeatable)
         #[arg(long = "unimport")]
         remove_imports: Vec<String>,
     },
-    /// Inspect the derived inter-thread dependency graph, landscape layers, and coupling advisories
+    /// Inspect the derived inter-thread dependency graph, topological order, and coupling advisories
     Deps {
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -213,7 +213,7 @@ fn run_thread_list(
             String::new()
         };
         println!(
-            "  {:<26} ({:<8}){status_tag}  {}{fr}{exp}  — {}",
+            "  {:<26} ({:<8}){status_tag}  {}{fr}{exp}  {}",
             item.slug,
             item.mode,
             item.progress_label(),
@@ -239,7 +239,7 @@ fn run_thread_show(cli_root: Option<PathBuf>, thread: &str, json: bool) -> Resul
         return Ok(());
     }
     println!(
-        "Thread `{}` ({}, status: {}) — {}",
+        "Thread `{}` ({}, status: {}): {}",
         summary.slug, summary.mode, summary.status, summary.title
     );
     println!("Question: {}", summary.question);
@@ -263,14 +263,14 @@ fn run_thread_show(cli_root: Option<PathBuf>, thread: &str, json: bool) -> Resul
     }
     let up = tg.upstream_of(thread);
     if !up.is_empty() {
-        println!("Upstream threads:");
+        println!("Prerequisite threads:");
         for e in up {
             println!("  <- {} ({})", e.provider, e.summary());
         }
     }
     let down = tg.downstream_of(thread);
     if !down.is_empty() {
-        println!("Downstream threads:");
+        println!("Dependent threads:");
         for e in down {
             println!("  -> {} ({})", e.consumer, e.summary());
         }
@@ -290,7 +290,7 @@ fn run_thread_deps(cli_root: Option<PathBuf>, json: bool) -> Result<()> {
     if tg.edges.is_empty() {
         println!("No inter-thread dependencies or declared imports.");
     } else {
-        println!("Edges (upstream -> downstream):");
+        println!("Edges (prerequisite -> dependent):");
         for e in &tg.edges {
             println!("  {} -> {} ({})", e.provider, e.consumer, e.summary());
         }

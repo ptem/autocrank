@@ -167,7 +167,7 @@
         noteEl.className = "pm-life-note is-warn";
         noteEl.textContent =
           downCount +
-          " downstream thread" +
+          " dependent thread" +
           (downCount === 1 ? " depends" : "s depend") +
           " on this thread, so it will remain visible on Project map while those dependencies exist.";
       }
@@ -178,7 +178,7 @@
       titleEl.textContent = "Reopen " + slug;
       leadEl.innerHTML = "Return " + slugCode + " from settled foundation back to active work.";
       effEl.innerHTML =
-        "<li>Re-expands this thread by default in Active threads and marks downstream edges as active again.</li>" +
+        "<li>Re-expands this thread by default in Active threads and marks dependent edges as active again.</li>" +
         "<li>Keeps existing statement locks intact unless you choose to unlock them below.</li>";
       optWrap.hidden = false;
       optLbl.textContent = "Also unlock card statements in " + slug;

@@ -106,7 +106,7 @@ pub(super) fn render_board_swarm_modal(
         };
         format!(
             r#"<details id="cb-swarm-nonfrontier-wrap" class="cb-modal-section cb-modal-group"{open_attr}>
-      <summary class="cb-modal-sec-head"><span>Non-frontier claims &middot; upstream deps open</span><span class="tabular muted">({nnf})</span></summary>
+      <summary class="cb-modal-sec-head"><span>Non-frontier claims &middot; prerequisites open</span><span class="tabular muted">({nnf})</span></summary>
       <div class="cb-swarm-checklist">{nonfrontier_checklist_html}</div>
     </details>"#,
             nnf = non_frontier_claims.len(),
@@ -180,8 +180,8 @@ pub(super) fn render_board_swarm_modal(
     {frontier_section_html}
     {nonfrontier_section_html}
     <div id="cb-swarm-nf-warn" class="cb-swarm-nf-warn" hidden>
-      <div>Open upstream dependencies: passing cards remain DEPS until upstream settles; later upstream edits mark receipts Stale (proof text stays).</div>
-      <div id="cb-swarm-nf-lean-note" class="cb-swarm-nf-lean-note" hidden>Bound formal_proof check imports upstream Lean modules; upstream sorry triggers sorryAx until upstream is proved.</div>
+      <div>Open prerequisites: passing cards remain marked DEPS until prerequisites settle; later prerequisite edits mark receipts Stale without deleting proof text.</div>
+      <div id="cb-swarm-nf-lean-note" class="cb-swarm-nf-lean-note" hidden>Bound Lean proof imports prerequisite modules; any prerequisite sorry triggers sorryAx until proved.</div>
     </div>
     <div id="cb-swarm-dep-err" class="alert error inline" hidden></div>
     <div class="cb-swarm-grid">

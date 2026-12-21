@@ -15,17 +15,17 @@ use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub(crate) enum CookAction {
-    /// Inspect summary, drift/tamper checks, and unified diff for a cook/swarm branch
+    /// Inspect summary, drift/tamper checks, and unified diff for a cook branch
     Diff {
-        /// Local git branch name (e.g. cook/main/20261211-120000 or swarm/...)
+        /// Local git branch name (e.g. cook/main/20261211-120000)
         branch: String,
         /// Show only summary, touched cards, integrity findings, and diffstat (omit full patch)
         #[arg(long)]
         stat: bool,
     },
-    /// Safely merge a cook/swarm branch into the current workspace (auto-merges .evidence/ & TOMLs)
+    /// Safely merge a cook branch into the current workspace (auto-merges .evidence/ and TOMLs)
     Merge {
-        /// Local git branch name (e.g. cook/main/20261211-120000 or swarm/...)
+        /// Local git branch name (e.g. cook/main/20261211-120000)
         branch: String,
         /// Explicitly accept statement, convention, source, or check drift after reviewing `cook diff`
         #[arg(long)]
@@ -104,7 +104,7 @@ pub(crate) async fn run_cook_command(cli_root: Option<PathBuf>, args: CookCliArg
                         .map(|(t, c)| format!("{t}/{c}"))
                         .collect();
                     println!(
-                        "Recorded `AcceptedRevision` statement history for: {}",
+                        "Recorded accepted statement revision history for: {}",
                         list.join(", ")
                     );
                 }

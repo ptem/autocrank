@@ -2,11 +2,11 @@ pub fn default_claude_md() -> String {
     r#"Read and follow `AGENTS.md` for all `autocrank` rules, CLI commands, and workflows.
 
 Repo skills in `.claude/skills/`:
-- `/autocrank-orient`: cheap orientation dump, active blockers, dead ends, and next-step recommendation
+- `/autocrank-orient`: compact orientation summary, active blockers, dead ends, and next-step recommendation
 - `/autocrank-ingest`: literature ingest and triage (default for adopted papers, textbooks, notes, talks, Stacks/Kerodon/Mathlib): register sources, optional tracked transcripts, shared conventions, selective verbatim `SRC` excerpts, optional `EX` sanity checks, zero `claim` cards
 - `/autocrank-decompile`: proof audit and reconstruction (dedicated thread for 3+ audited lemmas or a full section/lecture): atomic prose-titled `claim` cards, `DEF`/`EX` cards, and Lean 4/Python falsification checks
-- `/autocrank-explore`: structured divergent exploration in `notes/` without premature `claim` cards (optional charter grilling, parallel lenses, optional full-cycle explore-and-triage sweep)
-- `/autocrank-triage`: standalone adversarial S/A/B/C/D/F triage for exploration dossiers, existing cards, or external preprint/LLM slop dumps (fast falsification, blind 5-line deflation, low-taste checks, invariant DB fingerprints, and single-dialect prior-art search)
+- `/autocrank-explore`: structured divergent exploration in `notes/` without premature `claim` cards (optional charter setup, parallel lenses, optional full-cycle explore-and-triage sweep)
+- `/autocrank-triage`: standalone adversarial S/A/B/C/D/F triage for exploration reports, existing cards, or external drafts and preprints (fast falsification, blind 5-line deflation, taste checks, invariant DB fingerprints, and single-dialect prior-art search)
 - `/autocrank-referee`: blind fresh-context adversarial proof audit and Merkle-bound verdict recording
 - `/autocrank-manuscript`: cross-thread manuscript assembly, local wording adaptation, and blind per-slot Statement Fidelity and Proof Audits
 "#
@@ -17,7 +17,7 @@ pub fn default_agents_md(project_name: &str) -> String {
     format!(
         r#"# {project_name}: Agent Instructions (`autocrank`)
 
-This repository is managed by `autocrank`. All epistemic claim states are derived from
+This repository is managed by `autocrank`. All card verification states are derived from
 SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 
 ## Environment & workspace navigation
@@ -64,15 +64,15 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    `autocrank lock-statement --unlock`. Never alter a card's `lifecycle` (`parked`/`superseded`/`abandoned`),
    downgrade a `claim` via `kind`, edit `status` or `mode` on a `settled` thread's `thread.toml`
    (reopening via `autocrank thread reopen` is human-only), or edit source `provenance` in `library/index.toml` or `sources.toml`.
-5. **Two-stage funnel, four card kinds, and unified `SRC` excerpts:** keep rough brainstorming in
+5. **Scratch-to-card workflow, four card kinds, and unified `SRC` excerpts:** keep rough brainstorming in
    `threads/<thread>/notes/scratch.md` or unhashed `## Notes`. Promote to `cards/` via
    `autocrank new-card <thread> "<title>" [--kind claim|definition|example|dead_end]` once concrete:
    - `claim` (default): theorems, lemmas, propositions **this project proves or audits** (requires checks + blind referee).
-   - `definition`: multi-paragraph setups/constructions hashed into downstream `deps` (no proof/referee required).
+   - `definition`: multi-paragraph setups/constructions hashed into dependent `deps` (no proof/referee required).
    - `example`: worked examples, toy models, or computational sanity checks (including numerical surveys of external theorems).
    - `dead_end` (`DEAD`): pruned approaches, obstructions, and counterexamples (`deps` = branched from, `targets` = claims attacked; excluded from Frontier/referee and auto-injected into proving prompts).
    **External literature taken as fact belongs once in `library/excerpts/<source>/<slug>.md` (`SRC`), never duplicated into `claim` cards.**
-   Cite `SRC` excerpts directly via `sources = ["<source>#<slug>"]`. Attach `context = [...]` (prerequisite excerpts in `library/`), workspace-root `conventions = [...]` (with `source_notation`), and unhashed `## Notes` on the excerpt. If you later suspect an error in a published result, flag it via `autocrank source suspect <source> <slug> [--reason "..."]` (pauses downstream Frontier/Swarm; clearing `--clear` is human-only) and escalate it to an audited claim via `autocrank card from-excerpt <thread> <source>#<slug> [--rewire]`.
+   Cite `SRC` excerpts directly via `sources = ["<source>#<slug>"]`. Attach `context = [...]` (prerequisite excerpts in `library/`), workspace-root `conventions = [...]` (with `source_notation`), and unhashed `## Notes` on the excerpt. If you later suspect an error in a published result, flag it via `autocrank source suspect <source> <slug> [--reason "..."]` (pauses dependent Frontier and Cook runs; clearing `--clear` is human-only) and escalate it to an audited claim via `autocrank card from-excerpt <thread> <source>#<slug> [--rewire]`.
    **When asked to "import a paper / book / notes":** default to `/autocrank-ingest` (zero `claim` cards) or ask one question first: *"Take these results as adopted facts or skim (`/autocrank-ingest`), or audit/reconstruct their proofs (`/autocrank-decompile`)?"*
    Keep card titles in clean prose (put dense formulas and heavy TeX inside `## Statement`, not the title).
 6. **Preserve working intuition before ending a chat:** `## Statement`/`## Definition`/`## Example`,
@@ -98,7 +98,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
     `autocrank new-card <thread> "<title>" --kind dead_end --target <claim>` (downgrading an existing
     `claim` card via `autocrank card set-kind` is human-only; ask the user if you want to convert one)
     and note errata in the affected card's `## Notes`.
-11. **Manuscript assembly, seam checks, Gerby export & team sync:** assemble cross-thread papers under `manuscripts/<slug>/` via `autocrank manuscript new|sync|compile|export-gerby` (or the Manuscript tab in `autocrank serve`), or export a whole workspace to Gerby via `autocrank export --gerby <dir>`. Before sharing or submitting any `.tex`/`.typ` writeup, run `autocrank manuscript precheck <slug>` and `autocrank manuscript verify <slug>` (or `<thread> notes/<paper>.tex` for standalone drafts) to audit with zero card side context. To sync with collaborators over Git without `.evidence/` or TOML registry conflicts, use `autocrank sync` (never force-push or hand-edit `.evidence/` during a merge).
+11. **Manuscript assembly, manuscript audits, Gerby export & team sync:** assemble cross-thread papers under `manuscripts/<slug>/` via `autocrank manuscript new|sync|compile|export-gerby` (or the Manuscript tab in `autocrank serve`), or export a whole workspace to Gerby via `autocrank export --gerby <dir>`. Before sharing or submitting any `.tex`/`.typ` writeup, run `autocrank manuscript precheck <slug>` and `autocrank manuscript verify <slug>` (or `<thread> notes/<paper>.tex` for standalone drafts) to audit with zero card side context. To sync with collaborators over Git without `.evidence/` or TOML registry conflicts, use `autocrank sync` (never force-push or hand-edit `.evidence/` during a merge).
 
 ## Workflows & repo skills
 
@@ -114,11 +114,11 @@ Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agen
   from a paper, textbook section, or handwritten lecture notes line-by-line, create a **dedicated thread** whenever auditing 3+
   lemmas/theorems from one source, split audited proofs into atomic prose-titled `claim` cards, and bind Lean 4 + Python falsification checks.
 - **`autocrank-explore`** (`/autocrank-explore`): **Divergent Research Exploration**; push past known results in `threads/<thread>/notes/`
-  without creating premature `claim` cards, with optional charter grilling (`notes/charter.md`), parallel computational lenses,
-  minimal inline visuals, and an optional full-cycle sweep that auto-triages explorer output into one non-garbage report.
-- **`autocrank-triage`** (`/autocrank-triage`): **Adversarial Novelty, Deflation, and Taste Triage**; audit exploration dossiers,
-  existing cards, or external preprint/LLM slop dumps into `S / A / B / C / D / F` tiers via fast falsification, blind 5-line deflation,
-  eliminative low-taste checks, invariant DB fingerprinting, and single-dialect prior-art fan-out without mutating `cards/`.
+  without creating premature `claim` cards, with optional charter setup (`notes/charter.md`), parallel computational lenses,
+  minimal inline visuals, and an optional full-cycle sweep that auto-triages explorer output into one filtered report.
+- **`autocrank-triage`** (`/autocrank-triage`): **Adversarial Novelty, Deflation, and Taste Triage**; audit exploration reports,
+  existing cards, or external drafts and preprints into `S / A / B / C / D / F` tiers via fast falsification, blind 5-line deflation,
+  taste checks, invariant DB fingerprinting, and single-dialect prior-art fan-out without mutating `cards/`.
 - **`autocrank-referee`** (`/autocrank-referee`): **Blind Adversarial Referee**; run prechecks, invoke a fresh
   zero-history reviewer (`autocrank referee run` or `autocrank prompt referee` in a fresh read-only subagent),
   and record the verdict via `autocrank referee record`.
@@ -129,9 +129,9 @@ Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agen
 
 ### Original research loop
 
-- **Explore (`/autocrank-explore`):** Calibrate `notes/charter.md` (optional grilling pass), check logged `dead_end` cards, and fan out computationally backed scouts in `threads/<thread>/notes/explore-<topic>.md` (zero `claim` cards yet). Use full-cycle sweep mode when you want automated explorers plus blind triage distilled into one non-garbage report.
+- **Explore (`/autocrank-explore`):** Calibrate `notes/charter.md` (optional setup pass), check logged `dead_end` cards, and fan out computationally backed scouts in `threads/<thread>/notes/explore-<topic>.md` (zero `claim` cards yet). Use full-cycle sweep mode when you want automated explorers plus blind triage distilled into one filtered report.
   - **Offline Lab figures (`notes/figures/`):** Embed static `.svg`/`.png` or self-contained single-file `.html` interactive plots in trail Markdown as `![caption](figures/plot.html)`. Keep HTML figures 100% offline with inline CSS/JS/Canvas/SVG only: zero external CDN `<script src="https://...">`, `<link href="https://...">`, `@import`, or `fetch()` calls (sandboxed CSP blocks all network traffic).
-- **Triage (`/autocrank-triage`) & Crystallize (`autocrank crystallize stage`):** Before promoting anything to `cards/` (or when auditing existing cards or an external slop dump), run cheap-to-expensive `S / A / B / C / D / F` triage: smoke-test (`F`), blind 5-line deflation and low-taste filter (`D`), invariant DB fingerprints and single-dialect prior-art search (`S / A / B / C`). For multi-card promotions from a trail, stage a reviewable plan with `autocrank crystallize stage <plan.json>` (`{{ "thread": "<t>", "trail_file": "explore-x.md", "triage_ref": "notes/triage-x.md", "rows": [{{ "action": "create_new", "slug": "...", "title": "...", "kind": "claim", "statement": "..." }}, {{ "action": "attach_check", "target_slug": "...", "source_script": "probe.py", "dest_name": "probe.py", "check_id": "sanity-probe", "kind": "sanity" }}] }}`) so the human reviews diffs and affected dependents in Lab (`autocrank crystallize preview` / `apply`), and ingest `A [Bridge]` / `C` prior art as `SRC` excerpts.
+- **Triage (`/autocrank-triage`) & Crystallize (`autocrank crystallize stage`):** Before promoting anything to `cards/` (or when auditing existing cards or an external draft), run cheap-to-expensive `S / A / B / C / D / F` triage: smoke-test (`F`), blind 5-line deflation and taste filter (`D`), invariant DB fingerprints and single-dialect prior-art search (`S / A / B / C`). For multi-card promotions from a trail, stage a reviewable plan with `autocrank crystallize stage <plan.json>` (`{{ "thread": "<t>", "trail_file": "explore-x.md", "triage_ref": "notes/triage-x.md", "rows": [{{ "action": "create_new", "slug": "...", "title": "...", "kind": "claim", "statement": "..." }}, {{ "action": "attach_check", "target_slug": "...", "source_script": "probe.py", "dest_name": "probe.py", "check_id": "sanity-probe", "kind": "sanity" }}] }}`) so the human reviews diffs and affected dependents in Lab (`autocrank crystallize preview` / `apply`), and ingest `A [Bridge]` / `C` prior art as `SRC` excerpts.
 - **Falsify:** Try to break each promoted claim on small, boundary, or degenerate cases. Bind a runnable script
   under `threads/<thread>/checks/` with `kind = "falsification"` and run `autocrank run-check`.
 - **Develop:** Develop the proof in `## Proof` (or `proof_file` `.tex`, or `formal/*.lean`), then run

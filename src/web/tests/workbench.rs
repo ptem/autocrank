@@ -204,7 +204,7 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
         "manuscript precheck should write receipt"
     );
     let nhtml = app.get_ok("/t/t1/notes?file=paper.tex").await;
-    assert!(nhtml.contains("Manuscript seam audit"));
+    assert!(nhtml.contains("Manuscript audit"));
     assert!(nhtml.contains("NEEDS_REVISION"));
     assert!(nhtml.contains("unfinished_marker"));
 }

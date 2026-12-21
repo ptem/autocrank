@@ -462,7 +462,7 @@ fn render_verify_and_fidelity(ctx: &CardModalCtx<'_>) -> String {
                 .is_some_and(|r| r.verdict == crate::model::RefereeVerdict::Fail);
         let has_gap = ctx.st.state == crate::model::EpistemicState::RefereeGap;
         let body_html = if is_fail {
-            r#"<div class="xs t-err">Current referee verdict is FAIL — human sign-off is blocked until the proof is revised.</div>"#.to_string()
+            r#"<div class="xs t-err">Current referee verdict is FAIL. Human sign-off is blocked until the proof is revised.</div>"#.to_string()
         } else {
             let waive_html = if has_gap {
                 r#"<label class="xs muted cm-check-lbl"><input type="checkbox" id="cm-waive-gap" name="waive_gap" data-cm-mut="1" /> Waive open referee GAP (requires note)</label>"#
@@ -487,7 +487,7 @@ fn render_verify_and_fidelity(ctx: &CardModalCtx<'_>) -> String {
                 )
             } else {
                 format!(
-                    r#"<div class="xs muted">Stamps a human sign-off receipt for revision <code class="mono">{}</code>.</div>"#,
+                    r#"<div class="xs muted">Records a human sign-off receipt for revision <code class="mono">{}</code>.</div>"#,
                     escape_html(&ctx.st.short_hash)
                 )
             };
@@ -495,7 +495,7 @@ fn render_verify_and_fidelity(ctx: &CardModalCtx<'_>) -> String {
                 r#"{signed_line}
     {waive_html}
     <input type="text" id="cm-signoff-note" class="cm-ed-input" placeholder="Optional sign-off note..." data-cm-mut="1" />
-    <button type="button" class="{btn_cls}" data-cm-act="signoff" data-cm-mut="1">Stamp sign-off</button>"#
+    <button type="button" class="{btn_cls}" data-cm-act="signoff" data-cm-mut="1">Record sign-off</button>"#
             )
         };
         out.push_str(&format!(
@@ -702,7 +702,11 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
         })
         .collect();
     groups.push_str(&render_capped_chip_group(
-        if is_dead { "Branched from" } else { "Premises" },
+        if is_dead {
+            "Branched from"
+        } else {
+            "Prerequisites"
+        },
         &dep_chips,
         "deps",
     ));
@@ -719,7 +723,11 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
                 make_card_chip(&ot, &oc, "", tone, &lbl)
             })
             .collect();
-    groups.push_str(&render_capped_chip_group("Used by", &down_chips, "usedby"));
+    groups.push_str(&render_capped_chip_group(
+        "Dependents",
+        &down_chips,
+        "usedby",
+    ));
 
     let from_card_key = (!is_static).then(|| format!("{}/{}", ctx.td.slug, ctx.card_id));
     let src_chips: Vec<String> = ctx
@@ -769,7 +777,7 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
             } else if ctx.td.sources.sources.contains_key(sid) {
                 let href = format!("/t/{}/ledger", escape_html(&ctx.td.slug));
                 format!(
-                    r#"<a class="cm-chip-link" href="{href}" title="Legacy thread source in Ledger"><span class="st-dot mute"></span><span>{}</span></a>"#,
+                    r#"<a class="cm-chip-link" href="{href}" title="Legacy thread source in Conventions"><span class="st-dot mute"></span><span>{}</span></a>"#,
                     escape_html(raw),
                 )
             } else {

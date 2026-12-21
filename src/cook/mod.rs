@@ -242,7 +242,7 @@ async fn run_cook_bound_check(
                         "bound check `{check_id}` unexpectedly modified Git HEAD ({pre_check_sha} -> {post_check_sha}); reverted and halted"
                     ),
                     Err(re) => bail!(
-                        "bound check `{check_id}` unexpectedly modified Git HEAD ({pre_check_sha} -> {post_check_sha}); `git reset --hard` failed ({re}) — worktree may be dirty"
+                        "bound check `{check_id}` unexpectedly modified Git HEAD ({pre_check_sha} -> {post_check_sha}); `git reset --hard` failed ({re}); worktree may be dirty"
                     ),
                 }
             }
@@ -452,7 +452,7 @@ async fn prepare_cook_worktree(
         let eff = crate::settings::load_effective_settings(&ws_pre);
         if !eff.allow_unattended_workers {
             bail!(
-                "unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Re-run with `--allow-unattended`, check the consent box in the Board Swarm modal, or enable it in /settings.",
+                "unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Re-run with `--allow-unattended`, check the consent box in the Board Cook modal, or enable it in /settings.",
                 opts.dev_driver
             );
         }
@@ -573,7 +573,7 @@ fn select_cook_step_target(
         };
         if doc.frontmatter.kind != CardKind::Claim {
             bail!(
-                "card `{}/{}` has `kind = \"{}\"` — `cook` only runs on `claim` cards",
+                "card `{}/{}` has `kind = \"{}\"` (`cook` only runs on `claim` cards)",
                 opts.thread,
                 c,
                 doc.frontmatter.kind.label()
@@ -585,7 +585,7 @@ fn select_cook_step_target(
             .ok_or_else(|| anyhow!("evaluation state for `{}/{}` missing", opts.thread, c))?;
         if card_state.has_suspect_taint() {
             bail!(
-                "card `{}/{}` depends on a `suspect` source excerpt — clear or resolve it before running `cook`",
+                "card `{}/{}` depends on a `suspect` source excerpt; clear or resolve it before running `cook`",
                 opts.thread,
                 c
             );
@@ -1580,7 +1580,7 @@ pub(crate) async fn run_cook_with_runtime_hooks(
     } = hooks;
     if crate::drivers::is_cook_worker_env() {
         bail!(
-            "refusing to run `autocrank cook` inside an automated cook/swarm worker (`{}=1`): workers must not spawn recursive cook loops",
+            "refusing to run `autocrank cook` inside an automated cook worker (`{}=1`): workers must not spawn recursive cook loops",
             crate::drivers::COOK_WORKER_ENV
         );
     }

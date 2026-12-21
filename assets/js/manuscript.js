@@ -998,7 +998,7 @@
       var pCt = parseInt(el.getAttribute("data-ms-prose-ct") || "0", 10);
       var cCt = parseInt(el.getAttribute("data-ms-card-ct") || "0", 10);
       var msg = 'Remove ' + kindLbl + ' "' + sTitle + '"' + (chCt > 0 ? (" (and " + chCt + " nested heading" + (chCt === 1 ? "" : "s") + ")") : "") + "? ";
-      if (cCt > 0) msg += cCt + " placed card(s) return to unplaced Ghosts (files under threads/ stay untouched). ";
+      if (cCt > 0) msg += cCt + " placed card(s) return to unplaced cards (files under threads/ stay untouched). ";
       if (pCt > 0) msg += pCt + " prose block(s) can be stashed or deleted.";
       openConfirmModal({
         title: "Remove " + kindLbl + "?",
@@ -1018,10 +1018,10 @@
       var localEd = el.getAttribute("data-ms-local-edit") === "1";
       openConfirmModal({
         title: "Remove card from manuscript?",
-        body: 'Return "' + cTitle + '" to unplaced Ghosts? The underlying card file under threads/ is untouched.'
+        body: 'Return "' + cTitle + '" to unplaced cards? The underlying card file under threads/ is untouched.'
           + (localEd ? " Local TeX wording override inside this block will be discarded (Undo restores it)." : ""),
         allowStash: false,
-        deleteLabel: "Remove from paper",
+        deleteLabel: "Remove from manuscript",
         softDelete: !localEd,
         onDelete: function () { ctx.sendStructure({ op: "remove_card", container: dc[0], index: parseInt(dc[1], 10) }); }
       });

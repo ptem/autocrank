@@ -260,11 +260,11 @@ pub(super) fn render_loom_workspace(
         " ghost"
     };
     let ghost_lbl = if missing_ct > 0 {
-        format!("Ghosts: Missing ({missing_ct})")
+        format!("Missing cards ({missing_ct})")
     } else if !insp.unplaced_pool.is_empty() {
-        format!("Ghosts ({})", insp.unplaced_pool.len())
+        format!("Unplaced ({})", insp.unplaced_pool.len())
     } else {
-        "Ghosts (0)".to_string()
+        "Unplaced (0)".to_string()
     };
 
     let stash_ctrl = if stash.entries.is_empty() {
@@ -310,34 +310,34 @@ pub(super) fn render_loom_workspace(
       <input type="text" id="ms-quick-jump" class="ms-inp ms-jump-inp" placeholder="/ Jump to &sect;, card, label..." aria-label="Jump to section or card" autocomplete="off" />
       <div class="ms-jump-pop" id="ms-jump-pop" role="listbox" hidden></div>
     </div>
-    <button type="button" class="btn" id="ms-gates-btn" data-ms-toggle-gates="1" aria-expanded="false" aria-controls="ms-right" title="Open publication gates (Checks, Seam audit, Export)">Gates{gates_badge}</button>
+    <button type="button" class="btn" id="ms-gates-btn" data-ms-toggle-gates="1" aria-expanded="false" aria-controls="ms-right" title="Open publication gates (Checks, Manuscript audit, Export)">Gates{gates_badge}</button>
     {compile_btn}
   </div>
 </div>
 {banner_html}
 <div class="ms-ws-bar">
   <div class="ms-ws-left">
-    <div class="ms-seg ms-seg-xs" id="ms-loom-mode-seg" role="group" aria-label="Loom display mode">
-      <button type="button" class="is-active" data-ms-loom-mode="fisheye" aria-pressed="true" title="Expand focal section, compress others to hairline ribs">Fisheye</button>
-      <button type="button" data-ms-loom-mode="all" aria-pressed="false" title="Expand every section in full stream">Full Stream</button>
+    <div class="ms-seg ms-seg-xs" id="ms-loom-mode-seg" role="group" aria-label="Manuscript display mode">
+      <button type="button" class="is-active" data-ms-loom-mode="fisheye" aria-pressed="true" title="Expand the active section and collapse others">Focus section</button>
+      <button type="button" data-ms-loom-mode="all" aria-pressed="false" title="Expand every section">All sections</button>
     </div>
     <div class="ms-ghost-anchor">
-      <button type="button" class="btn ms-xs{ghost_btn_cls}" id="ms-ghosts-btn" data-ms-toggle-ghosts="1" aria-expanded="false" title="Project unplaced workspace cards and missing prerequisites into the Loom">{ghost_lbl} &#9662;</button>
+      <button type="button" class="btn ms-xs{ghost_btn_cls}" id="ms-ghosts-btn" data-ms-toggle-ghosts="1" aria-expanded="false" title="Show unplaced workspace cards and missing prerequisites inline">{ghost_lbl} &#9662;</button>
       <div class="ms-ghost-pop" id="ms-ghost-pop" hidden></div>
     </div>
     <button type="button" class="btn ms-xs ghost is-toggled" id="ms-indent-btn" data-ms-toggle-indent="1" aria-pressed="true" title="Indent section bodies and nested subsections">Indent &sect;</button>
-    <button type="button" class="btn ms-xs ghost is-toggled" id="ms-fade-btn" data-ms-toggle-fade="1" aria-pressed="true" title="Dim unrelated sections, prose, and cards while a card is focused (blue edge = uses, green edge = used by; Esc clears focus)">Focus dim</button>
+    <button type="button" class="btn ms-xs ghost is-toggled" id="ms-fade-btn" data-ms-toggle-fade="1" aria-pressed="true" title="Dim unrelated sections and cards while a card is focused (Esc clears)">Focus dim</button>
     {stash_ctrl}
   </div>
   <div class="ms-ws-right">
     {page_measure_html}
-    <button type="button" class="btn ms-xs ghost" id="ms-width-btn" data-ms-cycle-width="1" title="Cycle editor width (Page / Wide / Full) or drag the paper edges freely (double-click edge to reset)">Width: Page</button>
+    <button type="button" class="btn ms-xs ghost" id="ms-width-btn" data-ms-cycle-width="1" title="Cycle column width or drag the paper edges (double-click edge to reset)">Width: Page</button>
     <button type="button" class="btn ms-xs ghost" id="ms-raw-toggle-btn" data-ms-toggle-raw="1" aria-pressed="false" title="Inspect or edit whole-file raw TeX source">Raw TeX</button>
     <button type="button" class="btn ms-xs" id="ms-split-pdf-btn" data-ms-toggle-pdf="1" aria-pressed="false" title="Open compiled PDF side-by-side">Split PDF</button>
   </div>
 </div>
 <div class="ms-move-banner" id="ms-move-banner" hidden>
-  <span>Moving <strong id="ms-move-label"></strong> &mdash; click any rib or insertion seam below</span>
+  <span>Moving <strong id="ms-move-label"></strong>: click a collapsed section or insertion point below</span>
   <button type="button" class="ms-txt-act" data-ms-cancel-move="1">Cancel (Esc)</button>
 </div>
 <div class="ms-view-host" data-ms-panel="paper">
@@ -632,14 +632,14 @@ fn render_loom_document(
         };
         let miss_chip = if sec_miss > 0 {
             format!(
-                r#"<button type="button" class="ms-txt-act warn mono" data-ms-show-missing="1" title="Show missing prerequisite ghost cards in the Loom">{sec_miss} missing</button>"#
+                r#"<button type="button" class="ms-txt-act warn mono" data-ms-show-missing="1" title="Show missing prerequisite cards inline">{sec_miss} missing</button>"#
             )
         } else {
             String::new()
         };
         let sec_acts = if ro {
             format!(
-                r#"<div class="ms-sec-acts"><button type="button" class="ms-txt-act ms-full-only" data-ms-focus-rib="{sid_esc}" title="Switch to Fisheye focused on this section">Focus &sect;{num_esc}</button></div>"#
+                r#"<div class="ms-sec-acts"><button type="button" class="ms-txt-act ms-full-only" data-ms-focus-rib="{sid_esc}" title="Switch to Focus section on this section">Focus &sect;{num_esc}</button></div>"#
             )
         } else {
             let child_ct = meta.subtree_end.saturating_sub(si + 1);
@@ -647,7 +647,7 @@ fn render_loom_document(
             let sub_lbl = if lvl == 1 { "+ Sub" } else { "+ Subsub" };
             format!(
                 r#"<div class="ms-sec-acts">
-  <button type="button" class="ms-txt-act ms-full-only" data-ms-focus-rib="{sid_esc}" title="Switch to Fisheye focused on this section">Focus &sect;{num_esc}</button>
+  <button type="button" class="ms-txt-act ms-full-only" data-ms-focus-rib="{sid_esc}" title="Switch to Focus section on this section">Focus &sect;{num_esc}</button>
   <button type="button" class="ms-txt-act" data-ms-sec-unfurl="{sid_esc}" title="Edit all fenced prose and card blocks in this section as LaTeX">Section TeX</button>
   <button type="button" class="ms-txt-act" data-ms-insert-prose="{ckey}|{item_len}" title="Append a prose block at the end of this section">+ Prose</button>
   <button type="button" class="ms-txt-act" data-ms-add-child="{sid_esc}|{next_lvl}" title="Add a nested subsection inside this section">{sub_lbl}</button>
@@ -709,7 +709,7 @@ fn render_loom_document(
             r##"<section class="ms-sec-block ms-sec-wrap is-lvl-{lvl}{app_cls}" id="ms-sec-{sid_esc}" data-ms-sec-id="{sid_esc}" data-ms-sec-idx="{si}">
   {rib_html}
   <div class="ms-sec-head">
-    <div class="ms-sec-head-left">{sec_grip}<button type="button" class="ms-sec-num mono" data-ms-collapse-sec="{sid_esc}" title="Collapse section to rib"><span class="ms-sec-chev" aria-hidden="true">&#9662;</span>&sect;{num_esc}</button>{title_ctrl}{miss_chip}</div>
+    <div class="ms-sec-head-left">{sec_grip}<button type="button" class="ms-sec-num mono" data-ms-collapse-sec="{sid_esc}" title="Collapse section"><span class="ms-sec-chev" aria-hidden="true">&#9662;</span>&sect;{num_esc}</button>{title_ctrl}{miss_chip}</div>
     {sec_acts}
   </div>
   {sec_tex_host}

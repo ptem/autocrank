@@ -180,7 +180,7 @@ pub(super) fn render_card_beat(
         String::new()
     } else {
         format!(
-            r#"<span class="ms-drag-grip" data-ms-ptr-drag="item|{ck_esc}|{idx}" data-ms-drag-title="{env_esc} {num_esc}: {title_esc}" title="Drag to move with live ghost">{DRAG_GRIP_SVG}</span>"#
+            r#"<span class="ms-drag-grip" data-ms-ptr-drag="item|{ck_esc}|{idx}" data-ms-drag-title="{env_esc} {num_esc}: {title_esc}" title="Drag to reorder">{DRAG_GRIP_SVG}</span>"#
         )
     };
 
@@ -193,7 +193,7 @@ pub(super) fn render_card_beat(
             )
         } else {
             format!(
-                r#"<a class="ms-txt-act" href="/t/{th_e}/c/{cid_e}" data-card-modal="{th_e}/{cid_e}" title="Inspect full card details in Card Studio (Ctrl/middle-click opens permalink)">Card</a>"#
+                r#"<a class="ms-txt-act" href="/t/{th_e}/c/{cid_e}" data-card-modal="{th_e}/{cid_e}" title="Open card (Ctrl/middle-click for permalink)">Card</a>"#
             )
         }
     } else {

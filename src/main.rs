@@ -61,7 +61,7 @@ use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env};
 #[command(
     name = "autocrank",
     version,
-    about = "Local-first, Merkle-verified iterative mathematics workbench"
+    about = "Local-first, Merkle-verified iterative mathematics tool"
 )]
 struct Cli {
     /// Path to workspace root (defaults to searching upward for project.toml)
@@ -94,10 +94,10 @@ enum Commands {
         /// Math tools for flake.nix mkResearchShell (comma-separated, e.g. python,lean4)
         #[arg(long, value_delimiter = ',')]
         tools: Vec<String>,
-        /// Scaffold flake.nix and .envrc (default: auto when `nix` is in PATH or --tools is passed)
+        /// Create flake.nix and .envrc (default: auto when `nix` is in PATH or --tools is passed)
         #[arg(long, conflicts_with = "no_nix")]
         nix: bool,
-        /// Skip scaffolding flake.nix and .envrc
+        /// Skip creating flake.nix and .envrc
         #[arg(long, conflicts_with = "nix")]
         no_nix: bool,
         /// Skip `git init` when creating a new directory
@@ -113,7 +113,7 @@ enum Commands {
         question: String,
         #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
         mode: ModeArg,
-        /// Optional declared upstream foundation thread(s) to import into context (repeatable)
+        /// Optional declared foundation thread(s) to import into context (repeatable)
         #[arg(long = "import", alias = "uses")]
         imports: Vec<String>,
     },
@@ -127,7 +127,7 @@ enum Commands {
     NewCard(crate::cli::cards::NewCardCliArgs),
     /// Migrate legacy `threads/<slug>/routes.toml` files into `DEAD` cards and `notes/scratch.md`
     MigrateRoutes,
-    /// Cryptographically re-stamp legacy `.evidence/` receipts and backfill `.evidence/_excerpts/` receipts
+    /// Re-stamp legacy `.evidence/` receipts and backfill `.evidence/_excerpts/` receipts
     MigrateHashes,
     /// Lock (or --unlock) a card's canonical statement hash inside CLI-owned `.evidence/`
     LockStatement {
@@ -158,7 +158,7 @@ enum Commands {
         #[arg(long)]
         strict_math: bool,
     },
-    /// Print derived epistemic status table
+    /// Print derived card verification status table
     Status {
         #[arg(long)]
         thread: Option<String>,
@@ -194,7 +194,7 @@ enum Commands {
         #[arg(long)]
         waive_gap: bool,
     },
-    /// Export a self-contained prompt packet for HITL paste or piping into an agent CLI
+    /// Export a self-contained prompt packet for manual paste or piping into an agent CLI
     #[command(
         override_usage = "autocrank prompt <ROLE> <THREAD> [CLAIM] [OPTIONS]\n       autocrank prompt <ROLE> <THREAD>/<CLAIM> [OPTIONS]\n       autocrank prompt <manuscript-fidelity|manuscript-proof> <MANUSCRIPT> <SLOT>\n       autocrank prompt --role <ROLE> <THREAD> [CLAIM] [OPTIONS]"
     )]
@@ -212,14 +212,14 @@ enum Commands {
         #[arg(long, conflicts_with = "against")]
         against_excerpt: bool,
     },
-    /// Compact, token-lean orientation dump for the whole workspace, a thread, or a single card
+    /// Compact orientation summary for the whole workspace, a thread, or a single card
     Context {
         /// Optional thread slug (omit for a workspace-wide multi-thread map)
         thread: Option<String>,
         /// Optional card slug or unique title substring (requires `<thread>`)
         claim: Option<String>,
     },
-    /// Link or unlink upstream cards, dead-end targets, sources/excerpts, or conventions on a card
+    /// Link or unlink prerequisites, dead-end targets, sources/excerpts, or conventions on a card
     Link {
         thread: String,
         claim: String,
@@ -273,7 +273,7 @@ enum Commands {
         #[arg(long)]
         thread: Option<String>,
     },
-    /// Generate a Merkle-bound hand-off audit dossier (Markdown or JSON)
+    /// Generate a Merkle-bound audit report (Markdown or JSON)
     Audit {
         /// Optional thread slug (positional)
         thread: Option<String>,
@@ -283,7 +283,7 @@ enum Commands {
         /// Emit machine-readable JSON audit report
         #[arg(long)]
         json: bool,
-        /// Exit non-zero if any structural/integrity error or open Section (0) blocker exists
+        /// Exit non-zero if any structural integrity error or open blocker exists
         #[arg(long)]
         strict: bool,
     },
@@ -345,12 +345,12 @@ enum Commands {
         #[command(subcommand)]
         action: RouteAction,
     },
-    /// Whole-manuscript standalone seam verification (.tex / .typ)
+    /// Manage manuscripts, outline sync, PDF compilation, and blind manuscript audits (.tex / .typ)
     Manuscript {
         #[command(subcommand)]
         action: ManuscriptAction,
     },
-    /// Launch or manage the local offline KaTeX web workbench
+    /// Launch or manage the local offline KaTeX web app
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Serve {
         #[command(subcommand)]
@@ -443,7 +443,7 @@ enum Commands {
         #[arg(long)]
         no_fetch_sources: bool,
     },
-    /// Stage, preview, or atomically apply a CrystallizePlan from notes/ into cards/ and checks/
+    /// Stage, preview, or atomically apply a crystallize plan from notes/ into cards/ and checks/
     Crystallize {
         #[command(subcommand)]
         action: CrystallizeAction,
@@ -469,7 +469,7 @@ enum Commands {
         #[arg(long, requires = "gerby")]
         verified_only: bool,
     },
-    /// Scaffold Claude Code and Antigravity repo skills, instructions, and fast hooks
+    /// Install Claude Code, Codex, and Antigravity repo skills, instructions, and hooks
     SetupHarness {
         /// Overwrite existing AGENTS.md, CLAUDE.md, skills, and hook configs
         #[arg(long)]
@@ -496,11 +496,11 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
     let refuse = |subcmd: &str, detail: &str| -> Result<()> {
         if detail.is_empty() {
             bail!(
-                "refusing to run `autocrank {subcmd}` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
+                "refusing to run `autocrank {subcmd}` inside an automated cook worker (`{COOK_WORKER_ENV}=1`)"
             );
         }
         bail!(
-            "refusing to run `autocrank {subcmd}` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): {detail}"
+            "refusing to run `autocrank {subcmd}` inside an automated cook worker (`{COOK_WORKER_ENV}=1`): {detail}"
         );
     };
 
@@ -534,7 +534,7 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
         Commands::Cook { action, .. } => match action {
             Some(CookAction::Diff { .. }) => Ok(()),
             Some(CookAction::Merge { .. }) => {
-                refuse("cook merge", "workers must not merge cook/swarm branches")
+                refuse("cook merge", "workers must not merge cook branches")
             }
             None => refuse("cook", "workers must not spawn recursive cook loops"),
         },

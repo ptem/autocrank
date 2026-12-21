@@ -205,7 +205,7 @@ fn render_workbench_and_board_blocks(
         Some("preview_width"),
         RowOverrideState::for_local(is_repo, repo_cfg.preview_width.is_some()),
         "Preview text width",
-        Some("Line measure for rendered mathematical prose in Lab and Notes."),
+        Some("Line measure for rendered mathematical prose in Lab."),
         &pw_ctrl,
         "preview text width sizing measure 76ch 104ch standard wide full prose layout",
         "",
@@ -222,12 +222,12 @@ fn render_workbench_and_board_blocks(
     let r_grp = render_inline_row(
         Some("board_group_sources"),
         RowOverrideState::for_local(is_repo, repo_cfg.board_group_sources.is_some()),
-        "Layer \u{2212}1 source grouping",
+        "Source stack grouping",
         Some(
-            "Groups 2+ excerpts from the same paper into a collapsible stack on the Crank Board; suspect excerpts always stay visible.",
+            "Groups 2+ excerpts from the same paper into a collapsible stack on the Board; suspect excerpts always stay visible.",
         ),
         &grp_ctrl,
-        "board layer -1 source grouping collapsible stacks expanded paper excerpts",
+        "board source grouping collapsible stacks expanded paper excerpts",
         "",
     );
     let r_prev = render_inline_row(
@@ -235,7 +235,7 @@ fn render_workbench_and_board_blocks(
         RowOverrideState::for_local(is_repo, repo_cfg.board_preview_default_open.is_some()),
         "Inline KaTeX preview drawer",
         Some(
-            "Keep the bottom preview drawer open by default on the Crank Board (toggle anytime with <code>Space</code>).",
+            "Keep the bottom preview drawer open by default on the Board (toggle anytime with <code>Space</code>).",
         ),
         &prev_ctrl,
         "board inline katex preview drawer open collapsed bottom space",
@@ -250,7 +250,7 @@ fn render_workbench_and_board_blocks(
     {r_slugs}
   </div>
   <div class="settings-group-block" data-search-group="1">
-    <div class="settings-subhead">Crank Board</div>
+    <div class="settings-subhead">Board</div>
     {r_grp}
     {r_prev}
   </div>"#
@@ -513,9 +513,9 @@ fn render_configured_drivers_block(
           <label class="settings-field">
             <span>Kind</span>
             <select name="kind" data-drv-kind-sel="1">
-              <option value="openai_compat">openai_compat (Ollama / vLLM / OpenAI / Gemini)</option>
-              <option value="cli">cli (local binary)</option>
-              <option value="anthropic">anthropic (Messages API)</option>
+              <option value="openai_compat">OpenAI-compatible (Ollama / vLLM / OpenAI / Gemini)</option>
+              <option value="cli">CLI (local binary)</option>
+              <option value="anthropic">Anthropic (Messages API)</option>
             </select>
           </label>
         </div>
@@ -588,9 +588,9 @@ fn render_seam_cap_row(
     render_inline_row(
         Some("manuscript_char_cap"),
         RowOverrideState::for_local(is_repo, repo_cfg.manuscript_char_cap.is_some()),
-        "Seam Audit char cap",
+        "Manuscript audit char cap",
         Some(
-            "Whole-manuscript body char cap for blind Seam Audit runs. Use <code>0</code> for unlimited or enter a custom count (e.g. <code>1.5M</code>). Overridden by <code>AUTOCRANK_MANUSCRIPT_CHAR_CAP</code>.",
+            "Whole-manuscript body char cap for blind manuscript audit runs. Use <code>0</code> for unlimited or enter a custom count (e.g. <code>1.5M</code>). Overridden by <code>AUTOCRANK_MANUSCRIPT_CHAR_CAP</code>.",
         ),
         &cap_ctrl,
         "manuscript seam audit char cap limit budget oversized unlimited context window tokens",
@@ -850,7 +850,7 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         RowOverrideState::for_local(is_repo, repo_cfg.default_dev_driver.is_some()),
         "Default dev / cook driver",
         Some(
-            "Preferred driver for Cook and Swarm dev workers without editing shared <code>project.toml</code>.",
+            "Preferred driver for Cook dev workers without editing shared <code>project.toml</code>.",
         ),
         &dev_sel,
         "default dev cook driver llm agent claude codex gemini agy ollama",
@@ -889,7 +889,7 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         RowOverrideState::for_local(is_repo, repo_cfg.allow_unattended_workers.is_some()),
         "Unattended Cook worker permissions",
         Some(
-            "Allows headless workers in isolated worktrees to pass non-interactive permission flags (<code>claude</code>/<code>agy --dangerously-skip-permissions</code> &middot; <code>codex --sandbox workspace-write</code> &middot; <code>gemini --approval-mode yolo</code>). Local only.",
+            "Allows headless Cook workers in isolated git worktrees to run with non-interactive tool flags for Claude, Codex, Gemini, and AGY. Local only.",
         ),
         &unatt_ctrl,
         "unattended cook worker permissions dangerously skip sandbox yolo headless opt-in",
@@ -898,7 +898,7 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
     let r_lab_unsandboxed = render_inline_row(
         Some("allow_unsandboxed_lab_scripts"),
         RowOverrideState::for_local(is_repo, repo_cfg.allow_unsandboxed_lab_scripts.is_some()),
-        "Unsandboxed Research Lab scripts",
+        "Unsandboxed Lab scripts",
         Some(
             "Lab scripts run inside Linux <code>bwrap</code> when available and fail closed otherwise. Enable this on macOS or Linux hosts without user namespaces to run <code>notes/scripts/</code> unsandboxed. Local only.",
         ),

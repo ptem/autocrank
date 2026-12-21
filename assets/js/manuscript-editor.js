@@ -1276,7 +1276,7 @@
         opts.push({ id: "thread:" + t, label: t + "  " + pl + "/" + (pl + un) });
       });
       opts.push({ id: "all", label: "All unplaced (" + pool.length + ")" });
-      opts.push({ id: "none", label: "Hide ghosts" });
+      opts.push({ id: "none", label: "Hide unplaced" });
       return opts;
     }
 
@@ -1292,12 +1292,12 @@
         var isOn = activeStrand !== "none";
         btn.classList.toggle("warn-quiet", isOn && (graph.unplacedPool || []).length > 0);
         btn.classList.toggle("ghost", !isOn || !(graph.unplacedPool || []).length);
-        btn.innerHTML = "Ghosts: " + esc(chosen.label) + " &#9662;";
+        btn.innerHTML = (isOn ? esc(chosen.label) : "Missing cards") + " &#9662;";
       }
       if (!pop || pop.hidden) return;
 
       var q = (searchQuery || "").trim().toLowerCase();
-      var html = '<div class="ms-pop-head mono">PROJECT UNPLACED CARDS INTO LOOM</div>';
+      var html = '<div class="ms-pop-head mono">UNPLACED CARDS</div>';
       opts.forEach(function (o) {
         var act = o.id === activeStrand ? " is-active" : "";
         html += '<button type="button" class="ms-ghost-pop-row mono' + act + '" data-ms-ghost-strand="' + esc(o.id) + '">'

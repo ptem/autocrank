@@ -21,9 +21,9 @@ Stay read-only during orientation unless the user asks for an edit.
    use `autocrank source search "<query>"` (searches excerpts, unpacked `.tex`, tracked transcripts, and PDF text caches).
 4. Check logged `dead_end` cards, `threads/<thread>/notes/charter.md` (if present), and any open `?` questions or exploration/triage notes under `threads/<thread>/notes/`.
 5. Report concisely:
-   - Current epistemic state of active cards and any blockers or flags.
+   - Current verification state of active cards and any blockers or flags.
    - Logged dead ends or source errata so we do not repeat refuted work.
-   - The single highest-leverage next action (e.g. explore, triage, falsify, formal check, blind referee, or decompile next section).
+   - The single most impactful next action (e.g. explore, triage, falsify, formal check, blind referee, or decompile next section).
 "#
 }
 
@@ -36,7 +36,7 @@ description: "Ingest or skim background mathematics literature (arXiv, DOIs, Bib
 # Literature Ingest and Triage (`autocrank`)
 
 Use this skill whenever external literature is **taken as fact** or **skimmed for triage**
-(zero proof re-auditing, zero `Needs referee` clutter on the Crank Board).
+(zero proof re-auditing, zero `Needs referee` clutter on the Board).
 If the user explicitly wants to audit, re-prove, or reconstruct proofs from the source line-by-line, use `/autocrank-decompile` instead.
 
 ## Choose the right depth first
@@ -63,7 +63,7 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
    - For born-digital PDFs without arXiv `.tex`, render target pages with `autocrank source render-page <slug> <pages> --dpi 180` and read the PNGs visually.
    - For handwritten or dense scans, use a quick two-pass read: skim batches of 8 to 10 pages at `--dpi 140` to build a page outline and handwriting glossary in `notes/scratch.md`, then re-render target pages at `--dpi 250` to `300`. Never guess illegible symbols silently; mark every unclear glyph inline as `[? <slug> p. N: unclear whether X or Y]`.
 3. **Map shared notation & ambient setups:**
-   - Add reusable notation to workspace-root `conventions.toml` with `--source-notation` as the Rosetta Stone:
+   - Add reusable notation to workspace-root `conventions.toml` with `--source-notation` mapping source symbols to workspace symbols:
      `autocrank convention add --shared <key> --symbol '$...$' --def '...' --source-notation '<source symbol and section>'`
    - Only if the source introduces a multi-paragraph ambient construction needed across cards, create a `DEF` card:
      `autocrank new-card <thread> "<clean prose title>" --kind definition`
@@ -85,7 +85,7 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
    - If helpful, add a `kind = "example"` card (`autocrank new-card <thread> "<title>" --kind example`) citing the `SRC` excerpts (`sources = ["<slug>#<ex>"]`) with a runnable Python/Sage `sanity` script to check concrete small cases.
 6. **Do NOT create `claim` cards for adopted background theorems:**
    - Cite `sources = ["<slug>#<ex>"]` directly from your own `claim` cards.
-   - If you later doubt a published result, flag it with `autocrank source suspect <slug> <ex> [--reason "..."]` (pauses downstream Frontier/Swarm) and escalate it to an audited claim via `autocrank card from-excerpt <audit-thread> <slug>#<ex> [--rewire]` (seeds `## Statement` from the excerpt, sets `audited_excerpt` without circular `sources`, copies root + transitive context conventions, and optionally rewires direct citers in one step) or `/autocrank-decompile`.
+   - If you later doubt a published result, flag it with `autocrank source suspect <slug> <ex> [--reason "..."]` (pauses dependent Frontier and Cook runs) and escalate it to an audited claim via `autocrank card from-excerpt <audit-thread> <slug>#<ex> [--rewire]` (seeds `## Statement` from the excerpt, sets `audited_excerpt` without circular `sources`, copies root + transitive context conventions, and optionally rewires direct citers in one step) or `/autocrank-decompile`.
 "#
 }
 
@@ -108,7 +108,7 @@ If the user only wants to skim a source or cite its theorems as adopted backgrou
 - **Auditing 3+ lemmas/theorems from one source (or a full section/lecture):** ALWAYS recommend and create
   a **dedicated thread** first (`autocrank new-thread "<Source short title or Lecture NN>" --slug <slug>`).
   Put shared notation in workspace-root `conventions.toml` (`--shared`) so your main research thread can depend on
-  audited cards cleanly via cross-thread `deps = ["<audit-thread>/<card>"]` without cluttering its Crank Board.
+  audited cards cleanly via cross-thread `deps = ["<audit-thread>/<card>"]` without cluttering its Board.
 
 ## Steps
 
@@ -119,7 +119,7 @@ If the user only wants to skim a source or cite its theorems as adopted backgrou
    - Register via `autocrank source add` (arXiv, DOI, `.bib`, `--kind book|notes`, `stacks:`/`kerodon:`/`mathlib:`, or local PDF with `--scanned` for scans/handwriting).
    - For non-PDF material (slides, `.docx`, images, talks), convert to PDF (`autocrank source attach <slug> <file.pdf> [--scanned]`) or attach an anchored Markdown transcript (`autocrank source attach-transcript <slug> <transcript.md>`).
    - For PDFs without arXiv `.tex`, render pages to PNG (`autocrank source render-page <slug> <range> --dpi 180`, or `--dpi 140` coarse map followed by `--dpi 250` to `300` for handwritten/cramped math) and inspect visually. Never trust `pdftotext` alone, never guess illegible handwriting silently (`[? <slug> p. N: unclear whether X or Y]`), and never edit `provenance` in `library/index.toml`.
-2. **Build the notation Rosetta stone (`conventions.toml`):**
+2. **Build the shared notation map (`conventions.toml`):**
    - Put cross-thread symbols in workspace-root `conventions.toml` (`autocrank convention add --shared ... --source-notation '...'`);
      put audit-local notation in `threads/<audit-thread>/conventions.toml`.
    - Keep definitions crisp and KaTeX-safe (avoid brace-less superscripts like `\,^{(x)}`; use `\,{}^{(x)}`, and use `\begin{CD}...\end{CD}` or explicit arrow equations rather than raw `tikz-cd` inside cards).
@@ -154,36 +154,36 @@ If the user only wants to skim a source or cite its theorems as adopted backgrou
 pub fn skill_explore_md() -> &'static str {
     r#"---
 name: autocrank-explore
-description: "Run structured, computationally grounded divergent math research in threads/<thread>/notes/ without creating premature claim cards: optional charter grilling, parallel exploration lenses, exact small-case probes, minimal inline diagrams, and an optional full-cycle explore-and-triage sweep returning a single non-garbage report."
+description: "Run structured, computationally grounded divergent math research in threads/<thread>/notes/ without creating premature claim cards: optional charter setup, parallel exploration lenses, exact small-case probes, minimal inline diagrams, and an optional full-cycle explore-and-triage sweep returning one filtered report."
 ---
 
 # Divergent Research Exploration (`autocrank`)
 
 Use this skill to push beyond known results, probe boundaries, and uncover mechanisms or obstructions before committing anything to `cards/`.
-To audit an existing dossier, card set, or external preprint/LLM slop dump directly, use `/autocrank-triage`.
+To audit an existing report, card set, or external draft directly, use `/autocrank-triage`.
 
 ## Hard rules
 
 1. **Zero `CLAIM` cards during exploration.** Write reports to flat `threads/<thread>/notes/explore-<topic>.md` (renders live in the Lab tab, stays unhashed and hidden from blind referees), probe scripts under `threads/<thread>/notes/scripts/`, and figure sources/renders under `threads/<thread>/notes/figures/`. Leave `cards/`, `checks/`, `library/`, and `.evidence/` untouched until the user approves promotions afterward.
-2. **Evidence over storytelling.** Every candidate must include an executed check or explicit construction, its **naked mathematical statement** (wrapper jargon removed), exact raw fingerprints (sequences, tables, polynomials, minimal witnesses), and an honest status tag: `[PROVED SKETCH]`, `[COMPUTED TO ...]`, `[OBSTRUCTION FOUND]`, or `[KILLED AT ...]`.
+2. **Evidence over storytelling.** Every candidate must include an executed check or explicit construction, its **stripped mathematical statement** (wrapper jargon removed), exact raw fingerprints (sequences, tables, polynomials, minimal witnesses), and an honest status tag: `[PROVED SKETCH]`, `[COMPUTED TO ...]`, `[OBSTRUCTION FOUND]`, or `[REFUTED AT ...]`.
 3. **Separate borrowed engines from new claims.** Tag any imported theorem or cross-field tool `[ENGINE / BORROWED]` on sight so it is never later misremembered as original.
-4. **Record killed hunches.** Log refuted conjectures with their minimal counterexample so future sweeps do not repeat them.
+4. **Record refuted hunches.** Log refuted conjectures with their minimal counterexample so future sweeps do not repeat them.
 
 ## Choose a mode first
 
 - **Interactive scout (default):** Run one exploration round, write `threads/<thread>/notes/explore-<topic>.md`, and stop so the user can steer or run `/autocrank-triage`.
-- **Full-cycle sweep (when asked to "cook en masse", dispatch automated explorers, or return only non-garbage):** Run parallel explorer subagents, automatically pipe their stripped raw candidates into a fresh zero-history `/autocrank-triage` pass (using the `S / A / B / C / D / F` scale), and deliver one clean report with surviving `S` and `A` signal on top and `C / D / F` items collapsed into a compact graveyard appendix.
+- **Full-cycle sweep (when asked to run automated parallel explorers and filter the results):** Run parallel explorer subagents, automatically pipe their stripped raw candidates into a fresh zero-history `/autocrank-triage` pass (using the `S / A / B / C / D / F` scale), and deliver one clean report with surviving `S` and `A` results on top and `C / D / F` items collapsed into a compact rejected-items appendix.
 
 ## Steps
 
 0. **Shell check and orient:** Use `direnv exec .` or `nix develop --command` if `flake.nix` + `nix` are present and tools are not on `PATH` (otherwise run natively). Run `autocrank context <thread>`, inspect `library/` baselines and logged `DEAD` cards, and read `threads/<thread>/notes/charter.md` if present.
-1. **Optional grilling loop (charter calibration):**
+1. **Optional charter calibration:**
    - Trigger ONLY if `threads/<thread>/notes/charter.md` does not exist (or the user asks to recalibrate) and the direction or taste bar is open. Skip immediately if the user gave a clear brief or says "just run it."
-   - Use the harness's native interactive question tool if available (otherwise plain-text Q&A) for 1 to 2 tight batches (3 to 5 questions total), proposing concrete defaults inferred from `library/` so the user can accept or override quickly:
+   - Use the harness's native interactive question tool if available (otherwise plain text Q&A) for 1 to 2 tight batches (3 to 5 questions total), proposing concrete defaults inferred from `library/` so the user can accept or override quickly:
      1. **Goal shape:** close a concrete open problem/obstruction, build a structural or constructive explanation (e.g., bijection, geometric model), push a family to its failure boundary, or map open territory.
      2. **Native dialect and audience:** target community's objects and terminology (and which neighboring formalisms belong only as hidden engines or `A [Bridge]` translations).
-     3. **Taste priors:** what counts as a high-value win here (sharp obstructions, phase transitions, explicit maps, exact collapses, structural invariants).
-     4. **Anti-goals:** low-taste sinks to kill early (parameter-turning, notation relabeling, asymptotics without finite mechanism, retreads).
+     3. **Quality criteria:** what counts as a high-value win here (sharp obstructions, phase transitions, explicit maps, exact collapses, structural invariants).
+     4. **Anti-goals:** low-value directions to drop early (routine parameter tweaks, notation relabeling, asymptotics without finite mechanism, retreads).
      5. **Baselines, neighboring dialects, and databases:** propose 3 to 5 adjacent communities and domain-appropriate invariant databases (e.g., OEIS, LMFDB, FindStat, Stacks/Kerodon, Mathlib, zbMATH) for the user to confirm or tweak.
    - Save the distilled 10 to 20 line charter to `threads/<thread>/notes/charter.md`.
 2. **Assign 2 to 4 complementary exploration lenses:**
@@ -201,29 +201,29 @@ To audit an existing dossier, card set, or external preprint/LLM slop dump direc
    - **Prose and reporting discipline:** Follow any prose, writing, or deslopping rules/skills active in the user's environment. Write clear, direct mathematical exposition in connected prose; lead with what actually survived, cut promotional fluff, and keep formulas KaTeX-safe.
    - **Harness-aware report delivery:** Always save the canonical note to `threads/<thread>/notes/explore-<topic>.md` (with figure sources in `threads/<thread>/notes/figures/`). If the active harness provides a user-facing Markdown artifact or rich report pane (such as Antigravity), also publish the finished report as a user-facing artifact (copying any embedded PNG/SVG figures into the artifact directory so images render inline) and keep the chat reply concise, pointing to the artifact and open decisions. In terminal harnesses without an artifact pane (such as Claude Code or Codex CLI), output a clean, readable summary directly in chat alongside the saved note. Never invoke this skill inside automated `autocrank cook` worker turns (`AUTOCRANK_COOK_WORKER=1`).
    - **Minimal inline visuals (where genuinely helpful):** Add 1 to 4 clean diagrams that illuminate a structure, bijection, graph, obstruction, or quantitative curve without replacing any exact statement or formula. Use inline KaTeX (`\begin{CD}...\end{CD}`, arrays) for commutative diagrams and small tables (renders in both `autocrank serve` and IDE viewers). For geometric, combinatorial, or plotted figures, generate `.svg`, `.png`, or self-contained single-file offline `.html` explorers in `threads/<thread>/notes/figures/` and embed them in trail Markdown with `![caption](figures/plot.html)` (or `.svg`/`.png`). Zero-CDN rule for `.html` figures: use inline `<style>`, `<script>`, `<svg>`, or `<canvas>` only; never emit `<script src="https://...">`, `<link href="https://...">`, `@import`, or `fetch()` (Lab serves `.html` figures inside a network-isolated sandboxed iframe).
-   - **In Interactive scout mode:** Write `threads/<thread>/notes/explore-<topic>.md` with: *Overview & Charter*, *Surviving Candidates*, *Borrowed Engines / Possible A [Bridge] Items*, *Killed Hunches & Minimal Obstructions*, and *Open Frontiers*. Stop and recommend `/autocrank-triage` before promoting any candidate to `cards/`.
+   - **In Interactive scout mode:** Write `threads/<thread>/notes/explore-<topic>.md` with: *Overview & Charter*, *Surviving Candidates*, *Borrowed Engines / Possible A [Bridge] Items*, *Refuted Hunches & Minimal Obstructions*, and *Open Frontiers*. Stop and recommend `/autocrank-triage` before promoting any candidate to `cards/`.
    - **In Full-cycle sweep mode:**
-     a. Collect all explorer candidates, strip narrative hype, and pass ONLY the numbered naked statements, script paths + raw fingerprints, `library/` baselines, and `notes/charter.md` to **fresh, zero-history triage subagent(s)** executing `/autocrank-triage`.
-     b. Write a single non-garbage report to `threads/<thread>/notes/explore-<topic>.md` ordered strictly by tier:
+     a. Collect all explorer candidates, strip narrative hype, and pass ONLY the numbered bare statements, script paths + raw fingerprints, `library/` baselines, and `notes/charter.md` to **fresh, zero-history triage subagent(s)** executing `/autocrank-triage`.
+     b. Write one filtered report to `threads/<thread>/notes/explore-<topic>.md` ordered strictly by tier:
         1. **Executive tier scorecard** (counts across `S / A / B / C / D / F` plus a 2 to 3 sentence takeaway).
         2. **`S` Flagship candidates and `A` Strong results (`A [New]` and `A [Bridge]`)** in native dialect with minimal illuminating diagrams, scripts, exact fingerprints, and dialects checked.
-        3. **`B` Modest observations** (concise list, if worth noting) and **Folklore calibration shortlist** (2 to 3 jargon-free questions ready for MathOverflow or boundary experts).
+        3. **`B` Modest observations** (concise list, if substantive) and **Folklore calibration shortlist** (2 to 3 jargon-free questions ready for MathOverflow or boundary experts).
         4. **Sharpest open frontiers** for a follow-up round.
-        5. **Compact graveyard and prior-art appendix (`C` / `D` / `F` / explorer dead ends):** 1 line per item with citation, 5-line derivation, or counterexample so nothing is re-walked.
-     c. Stop and wait for the user to approve which `A [Bridge]`/`C` sources to ingest (`autocrank source add`) and which `S`/`A [New]` candidates to promote (`autocrank new-card`). When promoting accepted results, keep each card atomic and factor supporting lemmas or definitions cleanly via `autocrank card extract` (internal helper lemmas with active downstream callers are evaluated on epistemic necessity rather than standalone novelty during triage).
+        5. **Compact rejected-items and prior-art appendix (`C` / `D` / `F` / explorer dead ends):** 1 line per item with citation, 5-line derivation, or counterexample so refuted directions are not repeated.
+     c. Stop and wait for the user to approve which `A [Bridge]`/`C` sources to ingest (`autocrank source add`) and which `S`/`A [New]` candidates to promote (`autocrank new-card`). When promoting accepted results, keep each card atomic and factor supporting lemmas or definitions cleanly via `autocrank card extract` (internal helper lemmas with active dependent callers are evaluated on logical necessity rather than standalone novelty during triage).
 "#
 }
 
 pub fn skill_triage_md() -> &'static str {
     r#"---
 name: autocrank-triage
-description: "Adversarially triage candidate math results from an explore dossier, existing autocrank cards, or an external preprint/LLM slop dump into S/A/B/C/D/F tiers via fast falsification, blind 5-line deflation, eliminative low-taste checks, invariant DB fingerprinting, and single-dialect prior-art fan-out without mutating cards."
+description: "Adversarially triage candidate math results from an exploration report, existing autocrank cards, or an external draft/preprint into S/A/B/C/D/F tiers via fast falsification, blind 5-line deflation, taste checks, invariant DB fingerprinting, and single-dialect prior-art fan-out without mutating cards."
 ---
 
 # Adversarial Novelty, Deflation, and Taste Triage (`autocrank`)
 
-Use this skill to separate real, high-value mathematics from false claims, disguised corollaries, low-taste slop, and known literature.
-Works standalone on any input: an `autocrank-explore` dossier (`threads/<thread>/notes/explore-*.md`), existing `threads/<thread>/cards/`, or an arbitrary **slop dump** (pasted LLM output, draft `.tex`, or preprint PDF).
+Use this skill to separate real, high-value mathematics from false claims, disguised corollaries, routine filler, and known literature.
+Works standalone on any input: an `autocrank-explore` report (`threads/<thread>/notes/explore-*.md`), existing `threads/<thread>/cards/`, or an external **unvetted draft** (pasted LLM output, draft `.tex`, or preprint PDF).
 
 ## Hard rules
 
@@ -232,21 +232,21 @@ Works standalone on any input: an `autocrank-explore` dossier (`threads/<thread>
 3. **Blind to hype.** Strip promotional framing ("unified framework", "deep duality", "groundbreaking") and `## Notes` commentary before evaluating any claim.
 4. **Fail cheap before searching.** Execute strictly in cost order: Stage 1 (`F` falsification) -> Stage 2 (`D` blind deflation and taste filter) -> Stage 3 (`S / A / B / C` fingerprinting and multi-dialect prior-art fan-out). Never spend web searches on false, vacuous, or 5-line-corollary claims.
 
-## Tier scale (`S` best to `F` garbage)
+## Tier scale (`S` flagship to `F` false)
 
 - **`S` (Flagship candidate, provisional novel):** Cleared all checks with a genuine mechanism (explicit bijection/construction, sharp obstruction/impossibility, phase transition, or unexpected exact collapse).
 - **`A` (Strong result):** Either **`A [New]`** (clean provisional novel proposition) or **`A [Bridge]`** (known in another field, unfamiliar in target community, high editorial value as a concise attributed translation/engine).
 - **`B` (Modest / serviceable):** True, survives 5-line deflation, yet narrow reach or limited mechanism (proposition, remark, or `EX` card rather than headline theorem).
 - **`C` (Known in target field):** Classical or published in the target literature; cite as `SRC` only if needed, zero `CLAIM` cards.
-- **`D` (Deflated / low-taste slop):** True, yet dies in 5 lines or fewer from baselines or fails eliminative taste checks; drop or demote to a brief remark.
-- **`F` (False / vacuous / circular / ill-posed):** Concrete counterexample, unsatisfiable hypotheses, circular check/proof, or broken definitions; killed at Stage 1.
+- **`D` (Deflated / routine):** True, yet follows in 5 lines or fewer from baselines or fails taste checks; drop or demote to a brief remark.
+- **`F` (False / vacuous / circular / ill-posed):** Concrete counterexample, unsatisfiable hypotheses, circular check/proof, or broken definitions; rejected at Stage 1.
 
 ## DAG-aware rule for existing workspace cards
 
 When triaging existing `threads/<thread>/cards/` inside an `autocrank` repository, distinguish endpoints from internal helper lemmas before grading:
-- **Endpoints, sinks, `explore` dossiers, and slop dumps** (cards with zero active downstream callers, thread `exports`, or external inputs): apply the full `S / A / B / C / D / F` novelty scale and 5-line kill attempt strictly.
-- **Internal helper `claim` cards** (cards with at least one active downstream caller in the DAG): judge on **epistemic necessity, load-bearing clarity, and statement/proof cleanliness** rather than standalone novelty. Never recommend demoting or killing a necessary helper lemma simply because it is small or routine.
-- **Zero-caller orphan `claim` cards** (no active downstream callers and not a target endpoint or export): flag for parking or pruning unless they stand on their own merits as an endpoint.
+- **Endpoints, terminal cards, `explore` reports, and external drafts** (cards with zero active dependents, thread `exports`, or external inputs): apply the full `S / A / B / C / D / F` novelty scale and 5-line deflation check strictly.
+- **Internal helper `claim` cards** (cards with at least one active dependent in the DAG): judge on **logical necessity, load-bearing clarity, and statement/proof cleanliness** rather than standalone novelty. Never recommend demoting or removing a necessary helper lemma simply because it is small or routine.
+- **Unreferenced orphan `claim` cards** (no active dependents and not a target endpoint or export): flag for parking or pruning unless they stand on their own merits as an endpoint.
 - **Bloated monolithic cards:** recommend factoring supporting steps cleanly via `autocrank card extract <thread> <card> "<title>"` rather than merging helpers into one unreadable statement.
 
 ## Steps
@@ -254,26 +254,26 @@ When triaging existing `threads/<thread>/cards/` inside an `autocrank` repositor
 0. **Shell check, input check, and minimal calibration:**
    - Use `direnv exec .` or `nix develop --command` if `flake.nix` + `nix` are present and tools are not on `PATH` (otherwise run natively).
    - Read `threads/<thread>/notes/charter.md` if inside a workspace. For dense or scanned PDFs, render key pages visually rather than trusting `pdftotext`.
-   - Skip long interviews on slop dumps or direct audit requests. Ask 1 to 2 quick questions (via the harness's native question tool if available, with defaults) ONLY if the target community/dialect or whether `A [Bridge]` translations count as valuable is genuinely unclear.
-1. **Stage 1: Atomize and smoke-test (`F` filter, essential for slop dumps):**
+   - Skip long interviews on unvetted drafts or direct audit requests. Ask 1 to 2 quick questions (via the harness's native question tool if available, with defaults) ONLY if the target community/dialect or whether `A [Bridge]` translations count as valuable is genuinely unclear.
+1. **Stage 1: Atomize and smoke-test (`F` filter, essential for unvetted drafts):**
    - Strip rhetorical prose and split the input into a numbered inventory of **atomic mathematical assertions** (separating definitions, borrowed machinery, and claimed results; discard vague non-claims).
-   - For unverified inputs (slop dumps, unscripted claims), run fast exact small-case, boundary, and hypothesis-satisfiability checks (Python/Sage/PARI) to verify each claim is well-posed and numerically consistent. For already-scripted cards or dossiers, confirm scripts test independent ground truth rather than a circular formula.
+   - For unverified inputs (external drafts, unscripted claims), run fast exact small-case, boundary, and hypothesis-satisfiability checks (Python/Sage/PARI) to verify each claim is well-posed and numerically consistent. For already-scripted cards or reports, confirm scripts test independent ground truth rather than a circular formula.
    - Immediately grade anything broken, vacuous, circular, or ill-posed **`F`** with its concrete witness, and exclude it from Stages 2 and 3.
-2. **Stage 2: Blind internal deflation and eliminative taste audit (`D` filter, offline before web search):**
+2. **Stage 2: Blind internal deflation and taste audit (`D` filter, offline before web search):**
    Run in a **fresh, zero-history, read-only subagent** (when supported) given ONLY the stripped atomic claims, `library/` baselines, and `notes/charter.md`. For every Stage 1 survivor:
-   - **Naked-object reduction:** Rewrite the claim as a bare sequence, bare generating function/equation, bare algebraic/geometric equality, or bare bijection with all wrapper jargon stripped away.
-   - **5-line kill attempt:** Actively try to derive the naked claim in 5 lines or fewer from baseline theorems (differentiating, specializing, conjugating, dualizing, taking log-derivatives, substituting standard identities). If it dies in 5 lines, grade **`D`** even if nobody printed that exact line.
-   - **Eliminative low-taste checklist:** Flag every hit explicitly (severe hits grade **`D`**; milder hits cap the claim at **`B`**):
-     - *Machinery cosplay ("weapons test"):* imports heavy formalism without using any weapon unavailable elementarily.
+   - **Bare-object reduction:** Rewrite the claim as a bare sequence, bare generating function/equation, bare algebraic/geometric equality, or bare bijection with all wrapper jargon stripped away.
+   - **5-line deflation test:** Actively try to derive the bare claim in 5 lines or fewer from baseline theorems (differentiating, specializing, conjugating, dualizing, taking log-derivatives, substituting standard identities). If it collapses in 5 lines, grade **`D`** even if nobody printed that exact line.
+   - **Taste checklist:** Flag every hit explicitly (severe hits grade **`D`**; milder hits cap the claim at **`B`**):
+     - *Unnecessary machinery:* imports heavy formalism without using any theorem unavailable elementarily.
      - *Tautological reformulation:* restates a known definition or identity in heavier symbols with no added constraint or consequence.
-     - *Parameter-turning:* copy-paste generalization adding indices or restrictions with no new obstruction, mechanism, or phase change.
+     - *Routine parameter tweaks:* copy-paste generalization adding indices or restrictions with no new obstruction, mechanism, or phase change.
      - *Definition inflation:* invents bespoke notation or terms chiefly to disguise triviality or evade standard keywords.
      - *Dialect drift:* framed in an alien subfield's vocabulary rather than the target domain (unless justified as an `A [Bridge]` translation).
      - *Headline inflation:* claims "Main Theorem" status for a small observation, numeric table, or short corollary lacking a genuine mechanism.
 3. **Stage 3: Invariant fingerprinting and multi-dialect prior-art fan-out (`S / A / B / C`, survivors only):**
    - **Compute language-independent fingerprints** via script (raw integer sequences, coefficient triangles, $q$-expansions, small-$n$ counts, canonical invariants, normalized algebraic skeletons with standard variable names, and boundary specializations).
    - **Check invariant and formula databases first** as appropriate to the field: OEIS, LMFDB, FindStat, zbMATH / Approach0 formula search, arXiv TeX search, Stacks Project, Kerodon, Mathlib, or Graded Ring Database. Separate "the sequence/object exists in a database" from "this specific realization, bijection, or obstruction is known."
-   - **Multi-dialect Rosetta Stone fan-out:** List 3 to 5 neighboring subfields studying the same object under different names, translate surviving claims into each field's native vocabulary, and run **separate, single-dialect searches** (in parallel subagents clustered by topic when supported). Never rely on mixed-dialect queries.
+   - **Multi-dialect terminology fan-out:** List 3 to 5 neighboring subfields studying the same object under different names, translate surviving claims into each field's native vocabulary, and run **separate, single-dialect searches** (in parallel subagents clustered by topic when supported). Never rely on mixed-dialect queries.
    - **Anchor citation and monograph check:** On the 3 to 5 closest anchor papers, inspect bibliographies, "Note added in proof" remarks, forward citations (OpenAlex, Semantic Scholar, zbMATH, MathSciNet), and canonical monographs or textbook exercises.
 4. **Stage 4: Readable triage report, minimal visuals, and stopping line:**
    - **Prose and visuals:** Follow any writing or deslopping skills/rules active in the user's environment. Write crisp, plain-English exposition with zero filler. Where a compact visual clarifies a counterexample, reduction chain, obstruction, or structural map (for example, a KaTeX `\begin{CD}` diagram, a small compiled TikZ/SVG structure, or a quick data plot for an `S`/`A` survivor or `F` counterexample), inline it cleanly as a supplement to the exact formulas and inspect rendered images visually.
@@ -379,8 +379,8 @@ Use this skill to structure, draft, refine, and audit a workspace manuscript und
        1. Print the blind packet with `autocrank prompt manuscript-fidelity <slug> <slot>` (or `manuscript-proof`).
        2. Spawn a fresh, zero-history, read-only subagent with the packet inline and forbid tool calls.
        3. Pipe the subagent's fenced output into `autocrank manuscript record-fidelity <slug> <slot> --stdin` (or `record-proof`).
-5. **Precheck, compile, and whole-draft seam audit:**
+5. **Precheck, compile, and whole-draft manuscript audit:**
    - Run `autocrank manuscript precheck <slug>` (catches recorded blocking slot drift/failures, unresolved refs/wikilinks, flagged sources, and LLM artifacts offline; unchecked overrides and `ABSTAIN` emit non-blocking warnings).
-   - Compile via `autocrank manuscript compile <slug>` and run the standalone whole-draft seam check via `autocrank manuscript verify <slug>`.
+   - Compile via `autocrank manuscript compile <slug>` and run the standalone whole-draft manuscript audit via `autocrank manuscript verify <slug>`.
 "#
 }

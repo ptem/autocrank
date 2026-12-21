@@ -175,7 +175,7 @@ pub(super) fn render_sync_conflicts_body(ctx: &SyncConflictsCtx<'_>) -> String {
         )
     } else if has_origin {
         format!(
-            r#"<div class="small muted">Choose <strong>Keep mine</strong> or <strong>Keep theirs</strong> per file, or ask Claude / Codex to combine both proofs on disk, then click <strong>{finish_label}</strong>. Nothing has been pushed.</div>"#
+            r#"<div class="small muted">Choose <strong>Keep mine</strong> or <strong>Keep theirs</strong> per file, or merge both proofs on disk (manually or with your coding agent), then click <strong>{finish_label}</strong>. Nothing has been pushed.</div>"#
         )
     } else {
         format!(

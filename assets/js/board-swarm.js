@@ -195,7 +195,7 @@
     if (swarmFidelityOut) {
       if (cardObj.fidelity_verdict) {
         swarmFidelityOut.hidden = false;
-        swarmFidelityOut.textContent = "Fidelity: " + String(cardObj.fidelity_verdict).toUpperCase() + (cardObj.fidelity_summary ? " \u2014 " + cardObj.fidelity_summary : "");
+        swarmFidelityOut.textContent = "Fidelity: " + String(cardObj.fidelity_verdict).toUpperCase() + (cardObj.fidelity_summary ? " \u00b7 " + cardObj.fidelity_summary : "");
       } else {
         swarmFidelityOut.hidden = true;
         swarmFidelityOut.textContent = "";
@@ -277,7 +277,7 @@
         swarmChips.appendChild(D.el("button", {
           type: "button",
           className: "cb-swarm-worker" + (c.key === swarmSelectedKey ? " active" : ""),
-          title: c.title + (c.summary ? " \u2014 " + c.summary : ""),
+          title: c.title + (c.summary ? " \u00b7 " + c.summary : ""),
           on: {
             click: function () {
               openSwarmLog(c);
@@ -780,10 +780,10 @@
         var msg = b.message;
         if (b.code && b.code.indexOf("missing_runner:") === 0) {
           var bin = b.code.slice("missing_runner:".length);
-          msg = "Check runner `" + bin + "` is not on PATH (required by " + matched.join(", ") + ").";
+          msg = "Check runner " + bin + " is not on PATH (required by " + matched.join(", ") + ").";
         } else if (b.code && b.code.indexOf("unconfigured_runner:") === 0) {
           var rkey = b.code.slice("unconfigured_runner:".length);
-          msg = "No runner configured for `." + rkey + "` in `project.toml` or `thread.toml` (required by " + matched.join(", ") + ").";
+          msg = "No runner configured for ." + rkey + " in project.toml or thread.toml (required by " + matched.join(", ") + ").";
         }
         blockers.push({ code: b.code, message: msg, fix_hint: b.fix_hint, cards: matched });
       });
@@ -916,7 +916,7 @@
       if (swarmConsentBox) {
         swarmConsentBox.hidden = !needsConsent;
         if (needsConsent && swarmConsentDetail) {
-          swarmConsentDetail.textContent = "Passes `" + unattendedFlag + "`. Saved in your out-of-repo machine config for this repository (never committed); revoke anytime in Settings.";
+          swarmConsentDetail.textContent = "Passes " + unattendedFlag + ". Saved in your out-of-repo machine config for this repository (never committed); revoke anytime in Settings.";
         }
       }
 

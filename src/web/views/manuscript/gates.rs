@@ -185,15 +185,15 @@ pub(super) fn render_gates_drawer_inner(
                 ""
             };
             checks_html.push_str(&format!(
-                r#"<div class="ms-gate-row is-err"><div class="ms-gate-top"><span class="t-err fw-500">BLOCKER &middot; {}</span>{strip_btn}</div><div class="muted ms-gate-sub">{}</div></div>"#,
-                escape_html(&b.code),
+                r#"<div class="ms-gate-row is-err"><div class="ms-gate-top"><span class="t-err fw-500">Blocker &middot; {}</span>{strip_btn}</div><div class="muted ms-gate-sub">{}</div></div>"#,
+                escape_html(&b.code.replace('_', " ")),
                 escape_html(&b.message)
             ));
         }
         for w in &pre.warnings {
             checks_html.push_str(&format!(
-                r#"<div class="ms-gate-row is-warn"><div class="fw-500">WARN &middot; {}</div><div class="muted ms-gate-sub">{}</div></div>"#,
-                escape_html(&w.code),
+                r#"<div class="ms-gate-row is-warn"><div class="fw-500">Warning &middot; {}</div><div class="muted ms-gate-sub">{}</div></div>"#,
+                escape_html(&w.code.replace('_', " ")),
                 escape_html(&w.message)
             ));
         }
@@ -252,7 +252,7 @@ pub(super) fn render_gates_drawer_inner(
 </div>
 <div class="ms-rail-tabs" role="tablist">
   <button type="button" class="ms-rail-tab{c_act}" data-ms-rtab="checks" role="tab" aria-selected="{c_sel}" title="Card sync status, dependency order, and offline prechecks">Checks{checks_badge}</button>
-  <button type="button" class="ms-rail-tab{s_act}" data-ms-rtab="seam" role="tab" aria-selected="{s_sel}" title="Run blind whole-manuscript referee seam audit">Seam audit{seam_dot}</button>
+  <button type="button" class="ms-rail-tab{s_act}" data-ms-rtab="seam" role="tab" aria-selected="{s_sel}" title="Run blind whole-manuscript referee audit">Manuscript audit{seam_dot}</button>
   <button type="button" class="ms-rail-tab" data-ms-rtab="export" role="tab" aria-selected="false" title="Compile PDF, sync cards, configure formatting, or export to Gerby">Export</button>
 </div>
 <div class="ms-pane-scroll">
@@ -262,7 +262,7 @@ pub(super) fn render_gates_drawer_inner(
 </div>
 <div class="ms-rr-footer">
   <span class="ms-st ok"><span class="ms-dot ok"></span>{src_name} live</span>
-  <span class="mono subtle">prose bidirectional</span>
+  <span class="mono subtle">synced to disk</span>
 </div>"##,
         c_act = if active_seam { "" } else { " is-active" },
         s_act = if active_seam { " is-active" } else { "" },
@@ -286,7 +286,7 @@ fn render_seam_pane(
         Some(r) if r.file_hash != insp.source_sha256 => ("warn", "STALE"),
         Some(r) => match r.verdict {
             ManuscriptVerdict::Pass => ("ok", "PASS"),
-            ManuscriptVerdict::NeedsRevision => ("warn", "NEEDS_REVISION"),
+            ManuscriptVerdict::NeedsRevision => ("warn", "Needs revision"),
             ManuscriptVerdict::Fail => ("err", "FAIL"),
         },
     };
@@ -300,8 +300,8 @@ fn render_seam_pane(
     };
     if let Some(sb) = pre.seam_budget_blocker() {
         seam_html.push_str(&format!(
-            r#"<div class="ms-gate-row is-err"><div class="ms-gate-top"><span class="t-err fw-500">SEAM GATE &middot; {}</span>{adjust_cap_btn}</div><div class="muted ms-gate-sub">{}</div></div>"#,
-            escape_html(&sb.code),
+            r#"<div class="ms-gate-row is-err"><div class="ms-gate-top"><span class="t-err fw-500">MANUSCRIPT AUDIT &middot; {}</span>{adjust_cap_btn}</div><div class="muted ms-gate-sub">{}</div></div>"#,
+            escape_html(&sb.code.replace('_', " ")),
             escape_html(&sb.message),
         ));
     } else {
@@ -350,7 +350,7 @@ fn render_seam_pane(
                 ));
             }
             let run_disabled = if pre.is_over_seam_budget() {
-                r#" disabled title="Manuscript exceeds configured Seam Audit char cap; adjust cap in Settings -> Drivers & Sync""#
+                r#" disabled title="Manuscript exceeds the configured audit character cap; adjust it in Settings under Drivers &amp; Sync""#
             } else {
                 ""
             };
@@ -368,12 +368,12 @@ fn render_seam_pane(
       <select name="effort">{effort_opts}</select>
     </label>
   </div>
-  <button type="submit" class="btn"{run_disabled}>Run seam audit</button>
+  <button type="submit" class="btn"{run_disabled}>Run manuscript audit</button>
 </form>"##
             ));
         } else {
             seam_html.push_str(
-                r#"<div class="small subtle">Configure a driver in Settings to run blind seam audits.</div>"#,
+                r#"<div class="small subtle">Configure a driver in Settings to run blind manuscript audits.</div>"#,
             );
         }
     }
@@ -387,7 +387,7 @@ fn render_seam_pane(
             )
         };
         seam_html.push_str(&format!(
-            r#"<div class="ms-job-box" id="ms-live-job-box"><div class="ms-job-head"><span class="small muted">Live seam audit output</span>{cancel_btn}</div><pre id="job-live-log" data-job-id="{jid_esc}" class="mono small" role="log" aria-live="polite" aria-atomic="false"></pre></div>"#
+            r#"<div class="ms-job-box" id="ms-live-job-box"><div class="ms-job-head"><span class="small muted">Live manuscript audit output</span>{cancel_btn}</div><pre id="job-live-log" data-job-id="{jid_esc}" class="mono small" role="log" aria-live="polite" aria-atomic="false"></pre></div>"#
         ));
     }
     seam_html.push_str("</div>");
@@ -410,13 +410,13 @@ fn render_seam_pane(
         } else {
             for m in &rec.must_fix {
                 seam_html.push_str(&format!(
-                    r#"<div class="ms-gate-row is-err"><div class="t-err fw-500">MUST_FIX</div><div class="muted ms-gate-sub">{}</div></div>"#,
+                    r#"<div class="ms-gate-row is-err"><div class="t-err fw-500">Must fix</div><div class="muted ms-gate-sub">{}</div></div>"#,
                     escape_html(m)
                 ));
             }
             for ig in &rec.ignorable {
                 seam_html.push_str(&format!(
-                    r#"<div class="ms-gate-row is-warn"><div class="fw-500">NOTE</div><div class="muted ms-gate-sub">{}</div></div>"#,
+                    r#"<div class="ms-gate-row is-warn"><div class="fw-500">Note</div><div class="muted ms-gate-sub">{}</div></div>"#,
                     escape_html(ig)
                 ));
             }

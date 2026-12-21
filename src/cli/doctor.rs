@@ -111,7 +111,7 @@ fn print_workspace_driver_checks(root: &std::path::Path, ws: &Workspace, rec_ref
                                     .is_ok_and(|v| !v.trim().is_empty())
                             {
                                 println!(
-                                    "  [warn]    ANTHROPIC_API_KEY is set in this shell — `{bin}` will bill API credits instead of Claude Pro/Max subscription OAuth"
+                                    "  [warn]    ANTHROPIC_API_KEY is set in this shell: `{bin}` will bill API credits instead of Claude Pro/Max subscription OAuth"
                                 );
                             }
                         } else {
@@ -173,12 +173,12 @@ fn print_workspace_driver_checks(root: &std::path::Path, ws: &Workspace, rec_ref
         if !missing_runners.is_empty() {
             if find_executable("direnv").is_some() {
                 println!(
-                    "  [hint]    flake.nix present and runner(s) missing from PATH ({}) — run `direnv allow` (then `direnv exec . autocrank ...`) or `nix develop --command autocrank ...`",
+                    "  [hint]    flake.nix present and runner(s) missing from PATH ({}): run `direnv allow` (then `direnv exec . autocrank ...`) or `nix develop --command autocrank ...`",
                     missing_runners.join(", ")
                 );
             } else {
                 println!(
-                    "  [hint]    flake.nix present and runner(s) missing from PATH ({}) — enter `nix develop` or run `nix develop --command autocrank ...`",
+                    "  [hint]    flake.nix present and runner(s) missing from PATH ({}): enter `nix develop` or run `nix develop --command autocrank ...`",
                     missing_runners.join(", ")
                 );
             }

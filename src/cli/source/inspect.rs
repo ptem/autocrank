@@ -463,7 +463,7 @@ fn show_single_excerpt(
     }
 
     println!(
-        "{source_id}#{ex_slug} [{}] — {}",
+        "{source_id}#{ex_slug} [{}]: {}",
         eff.prompt_tag(),
         doc.frontmatter.title
     );
@@ -471,7 +471,7 @@ fn show_single_excerpt(
         println!("  Locator: {loc}");
     }
     if doc.frontmatter.suspect {
-        println!("  WARNING: flagged SUSPECT (pauses downstream Frontier/Swarm)");
+        println!("  WARNING: flagged SUSPECT (pauses dependent Frontier and Cook runs)");
     }
     if let Some(ref err) = doc.frontmatter.erratum {
         println!("  Erratum: {err}");
@@ -599,7 +599,7 @@ pub(super) fn run_source_show(root: &Path, args: SourceShowArgs) -> Result<()> {
     }
 
     println!(
-        "{source_id} [{}, {}] — {}",
+        "{source_id} [{}, {}]: {}",
         src.effective_kind().label(),
         src.provenance.label(),
         src.citation

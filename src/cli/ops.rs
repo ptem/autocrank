@@ -125,7 +125,7 @@ pub(crate) fn run_next_command(
                 format!("{} direct", s.direct_count.max(s.suspect_excerpts.len()))
             };
             println!(
-                "  {}. [{}] {}/{} ({}) | {} · blocks clean green on {} dependent(s)",
+                "  {}. [{}] {}/{} ({}) | {} · blocks clean verification on {} dependent(s)",
                 i + 1,
                 tag,
                 s.thread,

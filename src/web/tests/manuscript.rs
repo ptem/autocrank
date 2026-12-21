@@ -861,12 +861,12 @@ async fn oversized_manuscript_gates_seam_audit_tab_only_and_clears_via_settings(
     let seam_panel = &html[seam_start..export_start];
 
     assert!(
-        !checks_panel.contains("oversized_manuscript"),
-        "Checks tab must not show oversized_manuscript as an offline precheck blocker"
+        !checks_panel.contains("oversized manuscript"),
+        "Checks tab must not show oversized manuscript as an offline precheck blocker"
     );
     assert!(
-        seam_panel.contains("SEAM GATE") && seam_panel.contains("oversized_manuscript"),
-        "Seam Audit tab must surface oversized_manuscript gate"
+        seam_panel.contains("MANUSCRIPT AUDIT") && seam_panel.contains("oversized manuscript"),
+        "Manuscript audit tab must surface oversized manuscript gate"
     );
     assert!(
         seam_panel.contains(r#"data-settings-open="drivers""#),
@@ -909,8 +909,8 @@ async fn oversized_manuscript_gates_seam_audit_tab_only_and_clears_via_settings(
         "Seam Audit pane should show unlimited cap state"
     );
     assert!(
-        seam_panel2.contains(r#"<button type="submit" class="btn">Run seam audit</button>"#),
-        "Run seam audit button should be enabled when unlimited"
+        seam_panel2.contains(r#"<button type="submit" class="btn">Run manuscript audit</button>"#),
+        "Run manuscript audit button should be enabled when unlimited"
     );
 }
 

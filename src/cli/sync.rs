@@ -43,7 +43,7 @@ pub(crate) async fn run_sync_command(cli_root: Option<PathBuf>, args: SyncCliArg
         if st.in_merge_conflict {
             println!("Sync status: PAUSED ({} conflict(s))", st.conflicts.len());
             for c in &st.conflicts {
-                println!("  [CONFLICT] {} — {}", c.path, c.reason);
+                println!("  [CONFLICT] {}: {}", c.path, c.reason);
             }
             println!(
                 "Resolve via `autocrank sync --resolve <path> --keep mine|theirs` (or edit/ask your agent), then run `autocrank sync` (or `autocrank sync --abort`)."
@@ -181,7 +181,7 @@ pub(crate) async fn run_sync_command(cli_root: Option<PathBuf>, args: SyncCliArg
                 println!("  Auto-merged cleanly: {}", auto_resolved.join(", "));
             }
             for c in &conflicts {
-                println!("  [CONFLICT] {} — {}", c.path, c.reason);
+                println!("  [CONFLICT] {}: {}", c.path, c.reason);
             }
             if !skipped_files.is_empty() {
                 println!(

@@ -202,7 +202,7 @@ fn render_header(ctx: &CardModalCtx<'_>, is_static_page: bool) -> String {
 
     let head_acts = if is_static_page {
         format!(
-            r#"<a class="btn ctrl-sm ghost" href="/t/{t_esc}/graph" title="Open Crank Board">Board</a>"#
+            r#"<a class="btn ctrl-sm ghost" href="/t/{t_esc}/graph" title="Open Board">Board</a>"#
         )
     } else {
         let edit_btn = if !ctx.mode.is_read_only() {
@@ -211,7 +211,7 @@ fn render_header(ctx: &CardModalCtx<'_>, is_static_page: bool) -> String {
             ""
         };
         let show_board = format!(
-            r#"<a class="btn ctrl-sm ghost" href="/t/{t_esc}/graph?select={c_esc}" data-cm-show-board="1" title="Focus this card on the Crank Board">Show on Board</a>"#
+            r#"<a class="btn ctrl-sm ghost" href="/t/{t_esc}/graph?select={c_esc}" data-cm-show-board="1" title="Focus this card on the Board">Show on Board</a>"#
         );
         format!(
             r#"{edit_btn}{show_board}<button type="button" class="btn ctrl-sm ghost cm-close-btn" data-cm-close="1" aria-label="Close card modal" title="Close (Esc)">&times;</button>"#

@@ -279,7 +279,7 @@ pub fn render_card_preview_drawer(
         let up_lbl = if is_dead_end {
             "BRANCHED FROM"
         } else {
-            "UPSTREAM"
+            "PREREQUISITES"
         };
         ctx_html.push_str(&format!(
             r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">{up_lbl} ({})</div><div class="cb-prev-chips">"#,
@@ -306,11 +306,11 @@ pub fn render_card_preview_drawer(
         ctx_html.push_str("</div>");
     }
 
-    // Direct downstream dependents (live cards only)
+    // Direct dependents (live cards only)
     let down_cards = collect_card_downstream(ws, ws_eval, &td.slug, card_id);
     if !down_cards.is_empty() {
         ctx_html.push_str(&format!(
-            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">DOWNSTREAM ({})</div><div class="cb-prev-chips">"#,
+            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">DEPENDENTS ({})</div><div class="cb-prev-chips">"#,
             down_cards.len()
         ));
         for (ot, oc, tone) in &down_cards {
@@ -390,17 +390,17 @@ pub fn render_excerpt_preview_drawer(
 
     let mut ctx_html = String::new();
     if ex_doc.frontmatter.suspect {
-        ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Flagged suspect — downstream frontier paused until human review.</div>"#);
+        ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Flagged suspect: dependent frontier paused until human review.</div>"#);
     } else {
         match ws.library.effective_excerpt_status(source_id, excerpt_slug) {
             crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
-                ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Verification receipt is unreadable — re-verify against source.</div>"#);
+                ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Verification receipt is unreadable. Re-verify against source.</div>"#);
             }
             crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
-                ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Modified after PDF verification — re-verify against PDF.</div>"#);
+                ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Modified after PDF verification. Re-verify against PDF.</div>"#);
             }
             crate::library::EffectiveExcerptStatus::MissingReceipt => {
-                ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Marked verified without a receipt in .evidence/_excerpts/ — re-verify in Library or run autocrank migrate-hashes interactively.</div>"#);
+                ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Marked verified without a receipt in .evidence/_excerpts/. Re-verify in Library or run autocrank migrate-hashes interactively.</div>"#);
             }
             crate::library::EffectiveExcerptStatus::Verified => {
                 if let Some(rec) = ws
@@ -565,7 +565,7 @@ pub fn render_source_preview_drawer(
   <div class="cb-prev-sec-lbl mono">PAPER STACK</div>
   <div class="small" style="margin-bottom:6px"><strong>{cit}</strong></div>
   <div class="small muted">{summary} &middot; {prov}</div>
-  <div class="small muted" style="margin-top:8px">Click the chevron on this stack in Layer &minus;1 to unfold its individual excerpt slips and per-excerpt blast edges.</div>
+  <div class="small muted" style="margin-top:8px">Click the chevron on this source stack to expand individual excerpts and their citation edges.</div>
 </div>"#,
         cit = escape_html(&src.citation),
         prov = escape_html(src.provenance.label()),

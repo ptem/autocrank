@@ -1123,7 +1123,7 @@ fn collect_integrity_and_parse_errors(
                 .collect();
             if !blocking_msgs.is_empty() {
                 integrity_set.insert(format!(
-                    "{} `{key}` has blocking taint: {}",
+                    "{} `{key}` has blocking flag: {}",
                     doc.frontmatter.kind.label(),
                     blocking_msgs.join("; ")
                 ));
@@ -1793,7 +1793,7 @@ pub fn build_audit_report(
 pub fn render_audit_markdown(report: &AuditReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "# Audit Dossier: `{}` ({})\n\n",
+        "# Audit Report: `{}` ({})\n\n",
         report.project, report.scope
     ));
     out.push_str(&format!("- **Status:** {}\n", report.banner));
@@ -1864,12 +1864,12 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
             for b in &report.open_blockers {
                 if b.detail.trim().is_empty() {
                     out.push_str(&format!(
-                        "- `{}` ({}) — **{}**: {}\n",
+                        "- `{}` ({}): **{}**, {}\n",
                         b.card, b.title, b.reason, b.state
                     ));
                 } else {
                     out.push_str(&format!(
-                        "- `{}` ({}) — **{}**: {}\n",
+                        "- `{}` ({}): **{}**, {}\n",
                         b.card, b.title, b.reason, b.detail
                     ));
                 }
@@ -1931,7 +1931,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
             out.push_str("\n### Unpinned bare sources\n");
             for bs in &report.bare_sources {
                 out.push_str(&format!(
-                    "- `{}` [{}] ({}) — affects {} card(s): `{}`\n",
+                    "- `{}` [{}] ({}): affects {} card(s): `{}`\n",
                     bs.source_id,
                     bs.provenance,
                     bs.citation,
@@ -1950,10 +1950,10 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         rs.clean_first_try_count
     ));
     if !rs.hard_won_passes.is_empty() {
-        out.push_str("\n### Hard-won PASSes (prior GAP/FAIL/ABSTAIN)\n");
+        out.push_str("\n### Passes after prior revisions (prior GAP/FAIL/ABSTAIN)\n");
         for item in &rs.hard_won_passes {
             out.push_str(&format!(
-                "- `{}` ({}) — {} attempt(s), {} prior GAP / {} FAIL / {} ABSTAIN · {}\n",
+                "- `{}` ({}): {} attempt(s), {} prior GAP / {} FAIL / {} ABSTAIN · {}\n",
                 item.card,
                 item.title,
                 item.attempts,
@@ -1968,7 +1968,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         out.push_str("\n### Single-family or unknown-family PASSes\n");
         for item in &rs.single_or_unknown_family_passes {
             out.push_str(&format!(
-                "- `{}` ({}) — {} · {} attempt(s)\n",
+                "- `{}` ({}): {} · {} attempt(s)\n",
                 item.card,
                 item.title,
                 item.family_coverage.short_label(),
@@ -1980,7 +1980,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         out.push_str("\n### Unanchored referee findings\n");
         for item in &rs.unanchored_current_passes {
             out.push_str(&format!(
-                "- `{}` ({}) — current verdict flagged `unanchored_quote`\n",
+                "- `{}` ({}): current verdict flagged `unanchored_quote`\n",
                 item.card, item.title
             ));
         }
@@ -1995,7 +1995,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
                 .map(|s| format!(" by {}", s.trim()))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "- `{}` ({}) — waived finding `{}`{by_s}: {}\n",
+                "- `{}` ({}): waived finding `{}`{by_s}: {}\n",
                 wg.card,
                 md_inline_cell(&wg.title, false),
                 wg.finding_hash_short,

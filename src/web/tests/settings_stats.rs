@@ -306,9 +306,9 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
     assert!(html_all.contains(r#"id="stats-json-payload""#));
     assert!(html_all.contains(r#"id="stats-audit-md-payload""#));
     assert!(html_all.contains(r#"id="stats-audit-json-payload""#));
-    assert!(html_all.contains("Hand-off audit"));
+    assert!(html_all.contains("Audit report"));
     assert!(html_all.contains("math_merkle_root"));
-    assert!(html_all.contains("Epistemic progress"));
+    assert!(html_all.contains("Verification progress"));
     assert!(html_all.contains("Driver &amp; token ledger"));
     assert!(html_all.contains("claude-opus-4-6"));
     assert!(html_all.contains("gpt-5.4"));
@@ -1086,7 +1086,7 @@ async fn settings_lab_unsandboxed_toggle_renders_and_persists() {
         .get_ok("/settings?t=t1&section=drivers&scope=repo")
         .await;
     assert!(drv_html.contains(r#"name="allow_unsandboxed_lab_scripts""#));
-    assert!(drv_html.contains("Unsandboxed Research Lab scripts"));
+    assert!(drv_html.contains("Unsandboxed Lab scripts"));
 
     let r_allow = app
         .post_form_json(

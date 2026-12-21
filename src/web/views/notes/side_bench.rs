@@ -418,7 +418,7 @@ pub(super) fn render_side_bench(ctx: SideBenchCtx<'_>) -> String {
   {manuscript_block}
   <div class="rail-block">
     <h2>Manuscript note</h2>
-    <div class="small muted">Edit standalone <code>.tex</code> / <code>.typ</code> drafts here, compile PDFs, and run whole-document seam audits.</div>
+    <div class="small muted">Edit standalone <code>.tex</code> / <code>.typ</code> drafts here, compile PDFs, and run whole-manuscript audits.</div>
   </div>
 </aside>"#
         );
@@ -655,7 +655,7 @@ fn render_script_panel(scripts: &[LabScriptItem], mode: AccessMode, active: bool
             r#"<div class="lab-bench-panel" data-bench-panel="script"{hidden}>
   <div class="lab-bench-empty">
     <div class="small"><strong>No scripts in <code>notes/scripts/</code> yet.</strong></div>
-    <div class="small muted">Exploratory Python, Sage, or PARI probes placed in <code>notes/scripts/</code> appear here with bounded in-browser execution and clean snapshot graduation into <code>checks/</code>.</div>
+    <div class="small muted">Python, Sage, or PARI scripts in <code>notes/scripts/</code> can be run in-browser here and promoted to bound checks under <code>checks/</code>.</div>
   </div>
 </div>"#
         );

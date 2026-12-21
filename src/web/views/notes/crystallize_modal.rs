@@ -68,13 +68,13 @@ fn render_single_card_modal(
         <textarea name="notes" id="lab-single-notes" rows="2" placeholder="Working intuition, scratch context, or routed dead-end refs..."></textarea>
       </label>
       <label class="lab-field">
-        <span class="small muted">Graduate exploratory script (optional)</span>
+        <span class="small muted">Attach script as a check (optional)</span>
         <select name="attach_script" id="lab-single-script">{script_opts}</select>
       </label>
       <input type="hidden" name="line_end" id="lab-single-line-end" value="" />
     </div>
     <div class="lab-modal-foot">
-      <span class="small muted">Stamps <code>&crarr; On Board: [[slug]]</code> in <code>notes/{file}</code></span>
+      <span class="small muted">Adds <code>&crarr; On Board: [[slug]]</code> backlink in <code>notes/{file}</code></span>
       <div class="lab-modal-actions">
         <button type="button" data-lab-close-modal="lab-single-modal">Cancel</button>
         <button type="submit" class="primary" id="lab-single-submit">Create on Board</button>
@@ -92,7 +92,7 @@ fn render_spawn_trail_modal(td: &ThreadData, active_file: &str) -> String {
         r#"<dialog id="lab-spawn-modal" class="lab-modal" aria-labelledby="lab-spawn-title">
   <form id="lab-spawn-form" class="lab-modal-shell" data-no-dirty="1" data-js-submit="1" data-thread="{slug}" data-source="{file}">
     <div class="lab-modal-head">
-      <h2 id="lab-spawn-title">Spawn exploration trail</h2>
+      <h2 id="lab-spawn-title">New exploration trail</h2>
       <button type="button" class="lab-mini-btn" data-lab-close-modal="lab-spawn-modal" aria-label="Close">Esc</button>
     </div>
     <div class="lab-modal-body">
@@ -114,7 +114,7 @@ fn render_spawn_trail_modal(td: &ThreadData, active_file: &str) -> String {
       <span class="small muted">Leaves a backlink in <code>notes/{file}</code></span>
       <div class="lab-modal-actions">
         <button type="button" data-lab-close-modal="lab-spawn-modal">Cancel</button>
-        <button type="submit" class="primary" id="lab-spawn-submit">Spawn trail</button>
+        <button type="submit" class="primary" id="lab-spawn-submit">Create trail</button>
       </div>
     </div>
   </form>

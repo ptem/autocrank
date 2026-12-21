@@ -546,7 +546,7 @@ pub(crate) fn run_convention_command(
                             .filter(|x| !x.trim().is_empty())
                             .map(|x| format!(" [source: {}]", x.trim()))
                             .unwrap_or_default();
-                        println!("  {k:<18} {} — {}{s}{m}", cv.symbol, cv.definition);
+                        println!("  {k:<18} {}: {}{s}{m}", cv.symbol, cv.definition);
                     }
                 }
             } else if let Some(t) = thread {
@@ -576,7 +576,7 @@ pub(crate) fn run_convention_command(
                             .filter(|x| !x.trim().is_empty())
                             .map(|x| format!(" [source: {}]", x.trim()))
                             .unwrap_or_default();
-                        println!("  {k:<18} {} — {}{scope}{s}{m}", cv.symbol, cv.definition);
+                        println!("  {k:<18} {}: {}{scope}{s}{m}", cv.symbol, cv.definition);
                     }
                 }
             }
@@ -714,7 +714,7 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
                     let active_dependents = crate::graph::direct_card_uses(&ws, &thread, &claim);
                     if !active_dependents.is_empty() {
                         eprintln!(
-                            "[warn] `{thread}/{claim}` is now `dead_end`, but active card(s) still depend on it: {} (unlink them to clear broken-dependency taint)",
+                            "[warn] `{thread}/{claim}` is now `dead_end`, but active card(s) still depend on it: {} (unlink them to clear the broken-dependency flag)",
                             active_dependents.join(", ")
                         );
                     }

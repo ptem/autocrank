@@ -457,9 +457,9 @@ pub fn render_graph_page_with_opts(
     };
     let extra_scripts = render_board_extra_scripts(is_workspace, mode);
     let title = if is_workspace {
-        format!("Active threads — {}", ws.config.name)
+        format!("Active threads \u{00b7} {}", ws.config.name)
     } else {
-        format!("Crank Board — {}", active_thread.slug)
+        format!("Board \u{00b7} {}", active_thread.slug)
     };
     let title_esc = escape_html(&title);
     let new_card_drawer_html =

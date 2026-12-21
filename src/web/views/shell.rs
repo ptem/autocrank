@@ -244,7 +244,7 @@ pub fn page_shell(
             r#"<div class="ro-strip">Static offline bundle exported from autocrank.</div>"#
         }
         AccessMode::ReadOnly => {
-            r#"<div class="ro-strip">Read-only mode active. Mutating routes and automated worker controls are disabled at the server router.</div>"#
+            r#"<div class="ro-strip">Read-only view. Editing and automated runs are disabled.</div>"#
         }
         AccessMode::LocalEdit => "",
     };
@@ -332,7 +332,7 @@ pub fn page_shell(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{title} — autocrank</title>
+  <title>{title} &middot; autocrank</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />{katex_css_tag}

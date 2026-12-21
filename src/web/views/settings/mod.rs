@@ -104,7 +104,7 @@ pub(super) fn render_char_cap_ctrl(
         btn("0", "Unlimited", cur == Some(0)),
     );
     format!(
-        r#"<div class="settings-cap-ctrl" data-cap-ctrl="1"><div class="settings-seg-bar" role="group" aria-label="Seam Audit char cap presets">{btns}</div><input type="text" inputmode="numeric" class="settings-cap-input mono" name="manuscript_char_cap"{fa} value="{cur_val}" placeholder="{ph}" aria-label="Seam Audit character cap (0 for unlimited)" data-cap-input="1" /></div>"#,
+        r#"<div class="settings-cap-ctrl" data-cap-ctrl="1"><div class="settings-seg-bar" role="group" aria-label="Manuscript audit character cap presets">{btns}</div><input type="text" inputmode="numeric" class="settings-cap-input mono" name="manuscript_char_cap"{fa} value="{cur_val}" placeholder="{ph}" aria-label="Manuscript audit character cap (0 for unlimited)" data-cap-input="1" /></div>"#,
         cur_val = escape_html(&cur_str),
         ph = escape_html(placeholder),
     )

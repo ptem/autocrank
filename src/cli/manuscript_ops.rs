@@ -287,7 +287,7 @@ pub(crate) fn run_manuscript_inspect(
     }
 
     println!(
-        "Manuscript `{}` — \"{}\" ({})",
+        "Manuscript `{}`: \"{}\" ({})",
         insp.slug,
         insp.manifest.title,
         insp.manifest.engine.source_filename()
@@ -323,9 +323,16 @@ pub(crate) fn run_manuscript_inspect(
                 }
             })
             .unwrap_or_default();
+        let sync_lbl = match s.state {
+            CardSyncState::Synced => "synced",
+            CardSyncState::CleanUpdate => "clean update",
+            CardSyncState::LocalOverride => "local override",
+            CardSyncState::LocalConflict => "local conflict",
+            CardSyncState::MissingCard => "missing card",
+        };
         println!(
-            "    {}  [{:?}] {} {} ({}){backing_note}{audit_note}",
-            s.slot, s.state, s.env_label, s.display_number, s.effective_title
+            "    {}  [{sync_lbl}] {} {} ({}){backing_note}{audit_note}",
+            s.slot, s.env_label, s.display_number, s.effective_title
         );
     }
     if !insp.missing_deps.is_empty() {

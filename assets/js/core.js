@@ -993,13 +993,13 @@ document.addEventListener("DOMContentLoaded", function () {
         }
         if (autoRefresh && redirectUrl) {
           if (window.Autocrank.dirty) {
-            if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
+            if (st) st.textContent = doneLabel + " (unsaved edits; refresh when ready)";
           } else {
-            if (st) st.textContent = doneLabel + " \u2014 refreshing...";
+            if (st) st.textContent = doneLabel + ", refreshing...";
             window.Autocrank.jobRedirectTimer = setTimeout(function () {
               window.Autocrank.jobRedirectTimer = null;
               if (window.Autocrank.dirty) {
-                if (st) st.textContent = doneLabel + " (unsaved edits \u2014 refresh when ready)";
+                if (st) st.textContent = doneLabel + " (unsaved edits; refresh when ready)";
                 return;
               }
               window.location = redirectUrl;

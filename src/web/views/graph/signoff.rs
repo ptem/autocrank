@@ -486,9 +486,12 @@ pub(super) fn render_signoff_queue_modal(
         let dep_lbl = if item.dependent_count == 0 {
             "0 dependents".to_string()
         } else if item.dependent_count == 1 {
-            "blocks clean green on 1 dependent".to_string()
+            "blocks clean verification on 1 dependent".to_string()
         } else {
-            format!("blocks clean green on {} dependents", item.dependent_count)
+            format!(
+                "blocks clean verification on {} dependents",
+                item.dependent_count
+            )
         };
         out.push_str(&format!(
             r#"<div class="cb-modal-section">

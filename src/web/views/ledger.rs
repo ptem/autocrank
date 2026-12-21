@@ -744,10 +744,10 @@ pub fn render_ledger_page(
         </div>
         <div class="conv-slice-wrap" id="conv-slice-wrap">
           <button type="button" class="btn ctrl-sm" id="conv-slice-btn" aria-haspopup="true" aria-expanded="false">
-            <span id="conv-slice-label">Slice: All effective</span>
+            <span id="conv-slice-label">Filter: All effective</span>
             <span class="conv-caret" aria-hidden="true">&#9662;</span>
           </button>
-          <button type="button" class="btn btn-ghost ctrl-sm" id="conv-slice-reset" hidden title="Reset slice">&times;</button>
+          <button type="button" class="btn btn-ghost ctrl-sm" id="conv-slice-reset" hidden title="Reset filter">&times;</button>
           <div class="conv-slice-menu" id="conv-slice-menu" hidden></div>
         </div>
         {group_seg}
@@ -787,7 +787,7 @@ pub fn render_ledger_page(
         ws,
         td,
         "ledger",
-        &format!("{} — Conventions", td.slug),
+        &format!("{} \u{00b7} Conventions", td.slug),
         chrome,
         &body_inner,
     )

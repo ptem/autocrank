@@ -643,7 +643,7 @@ fn render_manuscript_audit_block(
     let verify_form = render_manuscript_verify_form(ws, drivers, note, slug, mode, csrf_token);
     format!(
         r#"<div class="rail-block">
-  <h2>Manuscript seam audit</h2>
+  <h2>Manuscript audit</h2>
   <div class="small muted" style="margin-bottom:8px">Standalone whole-document check (no claim-card side context).</div>
   {status_html}
   {verify_form}
@@ -658,7 +658,7 @@ fn render_manuscript_receipt_html(
     cur_hash: Option<String>,
 ) -> String {
     let Some(rec) = load_manuscript_receipt(&ws.root, &td.slug, rel_path) else {
-        return r#"<div class="small muted" style="margin-bottom:8px">No whole-manuscript seam audit yet.</div>"#.to_string();
+        return r#"<div class="small muted" style="margin-bottom:8px">No whole-manuscript audit yet.</div>"#.to_string();
     };
     let fresh = cur_hash
         .as_deref()
@@ -748,7 +748,7 @@ fn render_manuscript_verify_form(
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f}" />
   <select name="driver" style="flex:1;min-width:0">{opts}</select>
-  <button type="submit" class="primary">Verify seams</button>
+  <button type="submit" class="primary">Run manuscript audit</button>
 </form>"#,
         csrf = escape_html(csrf_token),
         f = escape_html(&note.slug),
@@ -862,10 +862,10 @@ fn render_lab_header_controls(ctx: HeaderControlsCtx<'_>) -> String {
     if !ctx.mode.is_static_export() {
         parts.push(
             r#"<div class="lab-ctx-menu-wrap">
-  <button type="button" id="lab-copy-brief-btn" class="lab-ctrl-btn" data-lab-copy-brief="1" title="Copy context for your terminal harness">Copy context</button>
+  <button type="button" id="lab-copy-brief-btn" class="lab-ctrl-btn" data-lab-copy-brief="1" title="Copy context for your coding agent">Copy context</button>
   <button type="button" class="lab-ctrl-btn lab-ctx-caret" id="lab-ctx-menu-btn" aria-haspopup="menu" aria-expanded="false" title="Choose context scope">&#9662;</button>
   <div id="lab-ctx-menu" class="lab-ctx-menu" role="menu" hidden>
-    <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="closure">Full math closure (conventions + cards + dead ends)</button>
+    <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="closure">Full context (conventions, cards, dead ends)</button>
     <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="questions">Open [?] questions only</button>
     <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="brief">Short file-anchored brief</button>
     <button type="button" class="lab-ctx-item" role="menuitem" data-lab-copy-mode="path">Copy relative file path</button>
@@ -915,7 +915,7 @@ fn render_lab_header_controls(ctx: HeaderControlsCtx<'_>) -> String {
 <button type="button" class="lab-drawer-btn" data-open-bench="figure">Figures{fig_cnt}</button>
 <button type="button" class="lab-drawer-btn" data-open-bench="script">Scripts{scr_cnt}</button>
 <button type="button" class="lab-drawer-btn" data-open-bench="touchpoints">Links{lnk_cnt}</button>
-<button type="button" id="lab-bench-toggle" class="lab-drawer-btn" data-lab-toggle-bench="1" title="Toggle Side Bench (])" hidden>]</button>"#
+<button type="button" id="lab-bench-toggle" class="lab-drawer-btn" data-lab-toggle-bench="1" title="Toggle side panel (])" hidden>]</button>"#
     ));
     format!(r#"<div class="lab-head-controls">{}</div>"#, parts.join(""))
 }

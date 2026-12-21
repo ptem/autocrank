@@ -109,7 +109,7 @@ pub(crate) enum SourceAction {
         /// Read excerpt statement body from stdin
         #[arg(long, conflicts_with = "from_tex")]
         stdin: bool,
-        /// Zero-copy extract body directly from an unpacked arXiv `.tex` theorem env by `\label` or 1-based index
+        /// Extract body directly from an unpacked arXiv `.tex` theorem env by `\label` or 1-based index
         #[arg(long = "from-tex")]
         from_tex: Option<String>,
         /// Optional initial unhashed `## Notes` entry on this excerpt
@@ -152,7 +152,7 @@ pub(crate) enum SourceAction {
     },
     /// Mark one excerpt (or `--all` pending excerpts) as human-verified against the source PDF
     VerifyExcerpt(SourceVerifyArgs),
-    /// Flag (or --clear, human-only) a library `SRC` excerpt as suspect (pauses downstream Frontier/Swarm)
+    /// Flag (or --clear, human-only) a library `SRC` excerpt as suspect (pauses dependent Frontier and Cook runs)
     Suspect {
         source: String,
         excerpt: String,
@@ -197,11 +197,11 @@ pub(crate) enum SourceAction {
         #[arg(long)]
         scanned: bool,
     },
-    /// Attach (or `--append`) a UTF-8 Markdown or plain-text transcript (`<= 5 MB`) into tracked `library/transcripts/<id>.md`
+    /// Attach (or `--append`) a UTF-8 Markdown or plain text transcript (`<= 5 MB`) into tracked `library/transcripts/<id>.md`
     AttachTranscript {
         /// Existing source ID from `library/index.toml`
         id: String,
-        /// Path to Markdown or plain-text transcript file
+        /// Path to Markdown or plain text transcript file
         path: PathBuf,
         /// Append onto the existing transcript instead of overwriting
         #[arg(long)]
@@ -294,7 +294,7 @@ fn run_source_suspect(
         println!("Cleared suspect flag on excerpt `{source}#{excerpt}`{note_suffix}");
     } else {
         println!(
-            "Flagged excerpt `{source}#{excerpt}` as suspect (downstream Frontier/Swarm paused){note_suffix}"
+            "Flagged excerpt `{source}#{excerpt}` as suspect (dependent Frontier and Cook runs paused){note_suffix}"
         );
     }
     Ok(())
@@ -446,7 +446,7 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
             },
         )?;
         println!(
-            "Updated `{active_id}` [{}] — {}",
+            "Updated `{active_id}` [{}]: {}",
             updated.provenance.label(),
             updated.citation
         );

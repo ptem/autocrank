@@ -1493,7 +1493,7 @@ pub async fn run_sync_with_lock(
 ) -> Result<SyncOutcome> {
     if crate::drivers::is_cook_worker_env() {
         bail!(
-            "refusing to run `autocrank sync` inside an automated cook/swarm worker (`{}=1`): workers must not commit, merge, or push remote sync state",
+            "refusing to run `autocrank sync` inside an automated cook worker (`{}=1`): workers must not commit, merge, or push remote sync state",
             crate::drivers::COOK_WORKER_ENV
         );
     }

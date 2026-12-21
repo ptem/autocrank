@@ -2215,7 +2215,7 @@
         batchTriageBar.textContent = "Triage report attached: " + plan.triage_ref;
         batchTriageBar.hidden = false;
       } else if (hasClaim) {
-        batchTriageBar.textContent = "No triage report path attached on this staged plan — review new CLAIM statements carefully before committing.";
+        batchTriageBar.textContent = "No triage report attached on this staged plan. Review new claim statements carefully before committing.";
         batchTriageBar.hidden = false;
       } else {
         batchTriageBar.hidden = true;
@@ -2246,7 +2246,8 @@
       var head = dom.el("div", { class: "lab-batch-row-head" });
       var chk = dom.el("input", { type: "checkbox", class: "lab-batch-keep", "data-row-idx": String(idx) });
       chk.checked = true;
-      var actionLbl = dom.el("span", { class: "mono small muted", text: row.action });
+      var actionLabels = { create_new: "New card", attach_check: "Attach check", update_proof: "Update proof", link_existing: "Add link" };
+      var actionLbl = dom.el("span", { class: "mono small muted", text: actionLabels[row.action] || row.action });
       head.appendChild(chk);
       head.appendChild(actionLbl);
       if (row.action === "create_new") {
@@ -2254,7 +2255,7 @@
           dom.el("option", { value: "claim", text: "claim" }),
           dom.el("option", { value: "definition", text: "definition" }),
           dom.el("option", { value: "example", text: "example" }),
-          dom.el("option", { value: "dead_end", text: "dead_end" }),
+          dom.el("option", { value: "dead_end", text: "dead end" }),
         ]);
         kindSel.value = row.kind || "claim";
         var titleInp = dom.el("input", { type: "text", class: "lab-batch-title", value: row.title || "", "data-row-idx": String(idx) });
@@ -2281,7 +2282,7 @@
         wrap.appendChild(dom.el("div", {
           class: "small",
           style: { color: "var(--warning)" },
-          text: "Will stale (" + pr.stale_downstream.length + "): " + pr.stale_downstream.join(", "),
+          text: "Marks stale (" + pr.stale_downstream.length + "): " + pr.stale_downstream.join(", "),
         }));
       }
       if (pr && Array.isArray(pr.warnings) && pr.warnings.length > 0) {

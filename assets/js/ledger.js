@@ -113,7 +113,7 @@
 
   function sliceLabel() {
     var f = state.facet;
-    if (f.kind === "all") return "Slice: All effective";
+    if (f.kind === "all") return "Filter: All effective";
     if (f.kind === "scope") return f.value === "shared" ? "Scope: Shared" : "Scope: Thread-local";
     if (f.kind === "source") {
       if (f.value === "__freeform__") return "Source: Unlinked notes";
@@ -122,7 +122,7 @@
     }
     if (f.kind === "thread") return "Thread: " + f.value;
     var map = { override: "Overrides", unused: "Unused", macros: "KaTeX macros", flagged: "Flagged SRC" };
-    return "Hygiene: " + (map[f.value] || f.value);
+    return "Filter: " + (map[f.value] || f.value);
   }
 
   function renderSliceMenu() {

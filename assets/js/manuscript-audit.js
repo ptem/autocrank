@@ -294,7 +294,7 @@
           (graph.unplacedPool || []).forEach(function (p) {
             var hay = (p.title + " " + p.card_ref + " " + p.thread).toLowerCase();
             if (hay.indexOf(qNorm) >= 0) {
-              out.push({ kind: "ghost", id: p.card_ref, badge: "GHOST", title: p.title, meta: p.card_ref });
+              out.push({ kind: "ghost", id: p.card_ref, badge: "UNPLACED", title: p.title, meta: p.card_ref });
             }
           });
         }

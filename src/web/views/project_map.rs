@@ -389,7 +389,7 @@ pub fn render_thread_inspector_drawer(
     let display_cards = iface.collapsed_display_cards();
     let is_fallback = iface.public_cards.is_empty();
     let iface_tag = if is_fallback {
-        "in-thread sinks fallback".to_string()
+        "terminal cards (no exports yet)".to_string()
     } else {
         format!("{} public", display_cards.len())
     };
@@ -416,7 +416,7 @@ pub fn render_thread_inspector_drawer(
         let role_lbl = match (is_exp, is_used) {
             (true, _) => "Exported",
             (false, true) => "used cross-thread",
-            (false, false) => "sink",
+            (false, false) => "terminal",
         };
         let exp_ctrl = if mode.is_read_only() {
             format!(r#"<span class="pm-role-tag mono">{role_lbl}</span>"#)
@@ -430,7 +430,7 @@ pub fn render_thread_inspector_drawer(
             )
         };
         iface_rows.push_str(&format!(
-            r#"<div class="pm-iface-row"><div class="pm-iface-l"><span class="st-dot {tone}"></span><span class="pm-kind mono">{kind_lbl}</span><a href="/t/{slug_e}/c/{cid_e}" data-card-modal="{slug_e}/{cid_e}" class="pm-iface-title" title="Inspect card details (Ctrl/middle-click opens permalink)">{ct}</a></div>{exp_ctrl}</div>"#,
+            r#"<div class="pm-iface-row"><div class="pm-iface-l"><span class="st-dot {tone}"></span><span class="pm-kind mono">{kind_lbl}</span><a href="/t/{slug_e}/c/{cid_e}" data-card-modal="{slug_e}/{cid_e}" class="pm-iface-title" title="Open card (Ctrl/middle-click for permalink)">{ct}</a></div>{exp_ctrl}</div>"#,
             cid_e = escape_html(cid),
             ct = escape_html(&doc.frontmatter.title),
         ));
@@ -463,7 +463,7 @@ pub fn render_thread_inspector_drawer(
                     e.imported_cards.len()
                 ),
                 "active-moving" => format!(
-                    r#"<span class="pm-warn-txt mono">{} dep(s) &middot; active (moving)</span>"#,
+                    r#"<span class="pm-warn-txt mono">{} dep(s) &middot; active (open)</span>"#,
                     e.imported_cards.len()
                 ),
                 _ => format!(
@@ -633,7 +633,7 @@ fn render_project_map_node_html(
         } else if boundary_set.contains(cid.as_str()) {
             "used"
         } else {
-            "sink"
+            "end"
         };
         iface_html.push_str(&format!(
             r#"<div class="pm-node-irow"><span class="pm-node-icard"><span class="st-dot {tone}"></span><span class="pm-kind mono">{k}</span><span class="pm-node-iname">{ct}</span></span><span class="pm-node-itag mono">{tag}</span></div>"#,
@@ -653,7 +653,7 @@ fn render_project_map_node_html(
             );
         } else if iface.public_cards.is_empty() {
             iface_html.push_str(
-                r#"<div class="pm-node-irow"><span class="subtle">sinks fallback &middot; click to export</span></div>"#,
+                r#"<div class="pm-node-irow"><span class="subtle">terminal cards &middot; click to export</span></div>"#,
             );
         }
     } else if disp_cards.len() > 2 {

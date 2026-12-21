@@ -325,7 +325,7 @@
           inspRefBtn.removeAttribute("title");
         } else if (info.unchangedRefBlocked) {
           inspRefBtn.textContent = "Re-run referee";
-          inspRefBtn.setAttribute("title", "Current revision already has a referee gap, abstain, or fail — expand ## Proof, split a helper lemma, pin a verified #excerpt, or sign off before re-running");
+          inspRefBtn.setAttribute("title", "Current revision already has a referee gap, abstain, or fail. Revise the proof, add a helper lemma, or sign off before re-running.");
         } else {
           inspRefBtn.textContent = "Run referee";
           inspRefBtn.removeAttribute("title");
@@ -674,7 +674,7 @@
           inspBlockers.textContent = "Frontier #" + info.frontierRank + ": " + (info.frontierAction || "");
         } else if (info.isSuspect) {
           inspBlockers.className = "cb-insp-blockers cb-insp-err";
-          inspBlockers.textContent = "Suspect source — downstream frontier paused.";
+          inspBlockers.textContent = "Suspect source: dependent frontier paused.";
         } else if (info.directSignoff > 0 || info.inheritedSignoff > 0) {
           inspBlockers.className = "cb-insp-blockers cb-insp-signoff";
           var parts = [];
@@ -703,7 +703,7 @@
       if (href && modalRef) {
         inspTitle.setAttribute("data-card-modal", modalRef);
         inspOpen.setAttribute("data-card-modal", modalRef);
-        inspOpen.setAttribute("title", "Inspect card in Card Studio (Ctrl/Cmd-click to open permalink)");
+        inspOpen.setAttribute("title", "Open card (Ctrl/Cmd-click for permalink)");
       } else {
         inspTitle.removeAttribute("data-card-modal");
         inspOpen.removeAttribute("data-card-modal");
@@ -1678,7 +1678,7 @@
             prereqs: [],
             dependents: sum.dependents,
             dependentCards: sum.dependentCards,
-            blockers: sum.susp > 0 ? ["Contains suspect excerpt — unfold stack to inspect."] : [],
+            blockers: sum.susp > 0 ? ["Contains suspect excerpt. Expand stack to inspect."] : [],
             directSignoff: sum.directSignoff,
             inheritedSignoff: 0,
             href: stackHref,

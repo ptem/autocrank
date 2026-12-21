@@ -215,9 +215,9 @@ pub(super) fn render_workspace_panel(
     let r_ws_cap = render_inline_row(
         None,
         RowOverrideState::None,
-        "Fallback Seam Audit char cap",
+        "Fallback manuscript audit char cap",
         Some(
-            "Shared whole-manuscript Seam Audit cap in <code>project.toml</code> (<code>0</code> = unlimited). Local or Global settings override this.",
+            "Shared whole-manuscript audit cap in <code>project.toml</code> (<code>0</code> = unlimited). Local or Global settings override this.",
         ),
         &ws_cap_ctrl,
         "workspace fallback manuscript seam audit char cap limit budget oversized unlimited project.toml",
@@ -427,7 +427,7 @@ pub(super) fn render_env_panel(ws: &Workspace, is_active: bool) -> String {
     let flake = inspect_flake_nix(&ws.root);
     let flake_block = if flake.present {
         let tools_summary = if flake.tools.is_empty() {
-            "custom flake (no standard `tools = [...]` list detected)".to_string()
+            "custom flake (no standard <code>tools = [...]</code> list detected)".to_string()
         } else {
             format!(
                 "Active <code>mkResearchShell</code> tools: <code>{}</code>",

@@ -235,7 +235,7 @@
     if (resets.length) segs.push((isRaw ? "May reset " : "Resets ") + joinList(resets));
     else if (st.kind === "dead_end") segs.push("Updates hashed obstruction record");
     else if (st.kind === "claim") segs.push("Updates revision hash for referee");
-    if (st.staleDependents > 0) segs.push("marks " + st.staleDependents + " downstream card(s) stale");
+    if (st.staleDependents > 0) segs.push("marks " + st.staleDependents + " dependent card(s) stale");
     return segs.length ? (segs.join(" \u00b7 ") + ".") : "Changes the card revision hash.";
   }
 
@@ -328,7 +328,7 @@
     }
 
     var stmtHint = st.staleDependents > 0
-      ? ("Editing affects " + st.staleDependents + " downstream card(s)")
+      ? ("Editing affects " + st.staleDependents + " dependent card(s)")
       : (st.checksCount > 0 ? "Editing resets bound checks" : "Hashed section");
     var stmtRow = isLocked
       ? '<div class="cm-ed-lbl"><span>' + esc(st.primaryLabel) + "</span>"
@@ -364,7 +364,7 @@
         ? ("Staged until save \u00b7 resets " + (st.checksCount ? "checks & referee" : "referee"))
         : (st.checksCount ? "Staged until save \u00b7 resets bound checks" : "Staged until save"));
 
-    var chipRows = renderChipRowHtml(isDead ? "Branched from" : "Premises", "deps", st)
+    var chipRows = renderChipRowHtml(isDead ? "Branched from" : "Prerequisites", "deps", st)
       + renderChipRowHtml("Sources", "sources", st)
       + renderChipRowHtml("Conventions", "conventions", st)
       + (isDead ? renderChipRowHtml("Targets", "targets", st) : "");

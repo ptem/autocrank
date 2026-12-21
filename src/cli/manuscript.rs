@@ -124,14 +124,14 @@ pub(crate) enum ManuscriptAction {
         /// Manuscript slug under manuscripts/
         slug: String,
     },
-    /// Run zero-token deterministic pre-checks on a workspace manuscript (<slug>) or thread draft (<thread> <path>)
+    /// Run offline deterministic prechecks on a workspace manuscript (<slug>) or thread draft (<thread> <path>)
     Precheck {
         /// Workspace manuscript slug, or thread slug when `<path>` is also supplied
         target: String,
         /// Optional path relative to the thread directory (e.g. notes/paper.tex)
         path: Option<String>,
     },
-    /// Run standalone whole-manuscript seam verification (no claim-card side context)
+    /// Run standalone blind whole-manuscript audit (no claim-card side context)
     Verify {
         /// Workspace manuscript slug, or thread slug when `<path>` is also supplied
         target: String,
@@ -146,7 +146,7 @@ pub(crate) enum ManuscriptAction {
         /// Reasoning effort override: low | medium | high | max (defaults to configured referee effort)
         #[arg(long)]
         effort: Option<String>,
-        /// Bypass deterministic pre-check blockers and invoke the LLM referee anyway
+        /// Bypass deterministic precheck blockers and invoke the LLM referee anyway
         #[arg(long)]
         skip_prechecks: bool,
     },
@@ -205,23 +205,26 @@ fn run_manuscript_precheck_action(
         println!("[BLOCKER:{}] {}", b.code, b.message);
     }
     if let Some(sb) = pre.seam_budget_blocker() {
-        println!("[SEAM-GATE:{}] {}", sb.code, sb.message);
+        println!("[AUDIT-CAP:{}] {}", sb.code, sb.message);
     }
     for w in &pre.warnings {
         println!("[WARN:{}] {}", w.code, w.message);
     }
     if pre.has_blockers() {
         bail!(
-            "manuscript pre-check failed with {} blocker(s)",
+            "manuscript precheck failed with {} blocker(s)",
             pre.blockers.len()
         );
     }
     let budget_label = match pre.char_budget {
-        Some(cap) => format!("{} seam-audit cap", crate::settings::format_int_commas(cap)),
-        None => "unlimited seam-audit cap".to_string(),
+        Some(cap) => format!(
+            "{} manuscript-audit cap",
+            crate::settings::format_int_commas(cap)
+        ),
+        None => "unlimited manuscript-audit cap".to_string(),
     };
     println!(
-        "OK: manuscript pre-checks passed ({} chars / {budget_label}, {} warning(s)).",
+        "OK: manuscript prechecks passed ({} chars / {budget_label}, {} warning(s)).",
         crate::settings::format_int_commas(pre.body_chars),
         pre.warnings.len()
     );
@@ -262,7 +265,7 @@ fn resolve_manuscript_target<'a>(
         Err(err) => {
             if ws.threads.contains_key(target) {
                 bail!(
-                    "no workspace manuscript `manuscripts/{target}/paper.toml` found; `{target}` is a thread — pass a relative path too (e.g. `autocrank manuscript precheck {target} notes/paper.tex`)"
+                    "no workspace manuscript `manuscripts/{target}/paper.toml` found; `{target}` is a thread. Pass a relative path too (e.g. `autocrank manuscript precheck {target} notes/paper.tex`)"
                 );
             }
             Err(err)
@@ -406,7 +409,7 @@ pub(crate) async fn run_manuscript_command(
                 include_backing,
             )?;
             println!(
-                "Exported Gerby fileset to {} ({} chapter(s), {} card(s), {} tag(s) total / {} newly minted, {} BibTeX entry(ies){}).",
+                "Exported Gerby fileset to {} ({} chapter(s), {} card(s), {} tag(s) total / {} newly minted, {} BibTeX entries{}).",
                 stats.out_dir.display(),
                 stats.chapters,
                 stats.cards_exported,
@@ -478,7 +481,7 @@ pub(crate) async fn run_manuscript_command(
                 receipt.reviewer
             );
             if !pre.warnings.is_empty() {
-                println!("Pre-check warnings: {}", pre.warnings.len());
+                println!("Precheck warnings: {}", pre.warnings.len());
             }
             if !receipt.must_fix.is_empty() {
                 println!("MUST_FIX:");
@@ -522,7 +525,7 @@ pub(crate) async fn run_manuscript_command(
                         if fresh {
                             "current"
                         } else {
-                            "STALE - edited since verify"
+                            "STALE: edited since verify"
                         },
                         rec.reviewer,
                         rec.verified_at.format("%Y-%m-%d %H:%M UTC")

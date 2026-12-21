@@ -316,7 +316,7 @@ pub async fn verify_manuscript_with_options(
     } = opts;
     if crate::drivers::is_cook_worker_env() {
         bail!(
-            "refusing to run `autocrank manuscript verify` inside an automated cook/swarm worker (`{}=1`): workers must not invoke nested manuscript referees or write `.evidence/`",
+            "refusing to run `autocrank manuscript verify` inside an automated cook worker (`{}=1`): workers must not invoke nested manuscript referees or write `.evidence/`",
             crate::drivers::COOK_WORKER_ENV
         );
     }

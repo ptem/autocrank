@@ -1818,8 +1818,8 @@ mod tests {
         let triage_txt =
             fs::read_to_string(dir.path().join(".agents/skills/autocrank-triage/SKILL.md"))
                 .unwrap();
-        assert!(triage_txt.contains("slop dump"));
-        assert!(triage_txt.contains("5-line kill attempt"));
+        assert!(triage_txt.contains("unvetted draft"));
+        assert!(triage_txt.contains("5-line deflation test"));
         assert!(triage_txt.contains("A [Bridge]"));
         assert!(triage_txt.contains("S/A/B/C/D/F"));
         assert!(triage_txt.contains("user-facing artifact"));

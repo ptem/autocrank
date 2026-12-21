@@ -718,7 +718,7 @@ pub async fn run_slot_fidelity_with_driver(
 ) -> Result<SlotFidelityRunResult> {
     if is_cook_worker_env() {
         bail!(
-            "refusing to run manuscript statement fidelity inside an automated cook/swarm worker (`{}=1`)",
+            "refusing to run manuscript statement fidelity inside an automated cook worker (`{}=1`)",
             crate::drivers::COOK_WORKER_ENV
         );
     }
@@ -837,7 +837,7 @@ pub async fn run_slot_proof_audit_with_driver(
 ) -> Result<SlotProofRunResult> {
     if is_cook_worker_env() {
         bail!(
-            "refusing to run manuscript slot proof audit inside an automated cook/swarm worker (`{}=1`)",
+            "refusing to run manuscript slot proof audit inside an automated cook worker (`{}=1`)",
             crate::drivers::COOK_WORKER_ENV
         );
     }
@@ -959,7 +959,7 @@ pub fn record_slot_fidelity(
 ) -> Result<(String, SlotFidelityRecord)> {
     if is_cook_worker_env() {
         bail!(
-            "refusing to record manuscript slot fidelity inside an automated cook/swarm worker (`{}=1`)",
+            "refusing to record manuscript slot fidelity inside an automated cook worker (`{}=1`)",
             crate::drivers::COOK_WORKER_ENV
         );
     }
@@ -1035,7 +1035,7 @@ pub fn record_slot_proof_audit(
 ) -> Result<(String, SlotProofAuditRecord)> {
     if is_cook_worker_env() {
         bail!(
-            "refusing to record manuscript slot proof audit inside an automated cook/swarm worker (`{}=1`)",
+            "refusing to record manuscript slot proof audit inside an automated cook worker (`{}=1`)",
             crate::drivers::COOK_WORKER_ENV
         );
     }

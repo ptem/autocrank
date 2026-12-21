@@ -170,7 +170,7 @@ fn e2e_audit_dossier_markdown_json_and_strict_gates() {
     let md_out = run_ac(root, &["audit"]);
     assert!(md_out.status.success());
     let md_txt = String::from_utf8_lossy(&md_out.stdout);
-    assert!(md_txt.contains("# Audit Dossier: `audit-e2e` (all)"));
+    assert!(md_txt.contains("# Audit Report: `audit-e2e` (all)"));
     assert!(md_txt.contains("Math Merkle root:"));
     assert!(md_txt.contains("## 0. Integrity & Open Blockers"));
     assert!(!md_txt.contains(&root.display().to_string()));

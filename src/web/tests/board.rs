@@ -450,7 +450,7 @@ async fn board_cook_non_frontier_toolbar_scope_and_preflight() {
     );
     assert!(html_t1.contains(r#"id="cb-insp-cook-btn""#));
     assert!(html_t1.contains("Cook non-frontier claims"));
-    assert!(html_t1.contains("Open upstream dependencies:") && html_t1.contains("DEPS"));
+    assert!(html_t1.contains("Open prerequisites:") && html_t1.contains("DEPS"));
     assert!(html_t1.contains(r#"id="cb-swarm-timeout""#));
     assert!(
         !html_t1.contains(r#"value="t2/ext-leaf""#),
