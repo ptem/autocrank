@@ -520,7 +520,9 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
     let shim_path = std::env::join_paths(path_entries).unwrap();
     let shim_log = root.join("shim.log");
 
-    // 1. Run `autocrank referee run` via `claude-code` demo shim
+    // 1. Run `autocrank referee run` via `claude-code` demo shim (`--no-eval` exercises the
+    // single-turn stateless path where `DISABLE_PROMPT_CACHING=1` must stay set even on hosts
+    // with an OS sandbox and Python installed).
     let claude_out = ac_cmd(root)
         .args([
             "referee",
@@ -533,6 +535,7 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
             "sonnet",
             "--effort",
             "high",
+            "--no-eval",
         ])
         .env("PATH", &shim_path)
         .env("AUTOCRANK_SHIM_LOG", &shim_log)
