@@ -80,7 +80,7 @@ If a card needs a different role (for instance promoting a `definition` sketch t
 
 ## 4. Bottom-up frontier, dead ends, and bound checks
 
-Run `autocrank next` (or `autocrank next --thread <slug> --json`, or `autocrank next --for <thread>/<card>` to focus strictly on the upstream cone of one target theorem, steering scheduling order with unhashed `autocrank card set-priority <thread> <card> high|normal|low`) to list unblocked active leaves sorted strictly by priority:
+Run `autocrank next` (or `autocrank next --thread <slug> --json`, or `autocrank next --for <thread>/<card>` to focus strictly on one target theorem and its prerequisites, steering scheduling order with unhashed `autocrank card set-priority <thread> <card> high|normal|low`) to list unblocked active leaves sorted strictly by priority:
 
 1. Broken cards (failed checks, falsified verdicts, broken statement locks, cycles, missing deps)
 2. Unblocked claims with an open blind-referee `GAP`

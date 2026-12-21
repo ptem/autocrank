@@ -434,7 +434,7 @@ async fn prepare_cook_worktree(
         };
         if doc.frontmatter.lifecycle != Lifecycle::Active {
             bail!(
-                "target card `{}/{}` is inactive ({:?}); cannot cook cone of an inactive card",
+                "target card `{}/{}` is inactive ({:?}); cannot cook prerequisites of an inactive card",
                 tk.thread,
                 tk.card,
                 doc.frontmatter.lifecycle
@@ -442,7 +442,7 @@ async fn prepare_cook_worktree(
         }
         if doc.frontmatter.kind == CardKind::DeadEnd {
             bail!(
-                "target card `{}/{}` is a dead_end; cannot cook cone of a dead end",
+                "target card `{}/{}` is a dead_end; cannot cook prerequisites of a dead end",
                 tk.thread,
                 tk.card
             );
@@ -655,7 +655,7 @@ fn select_cook_step_target(
             let detail = blockers.join(", ");
             if steps_run == 0 {
                 bail!(
-                    "no cookable claims in cone of `{}/{}` (blocked by: {detail})",
+                    "no cookable claims in prerequisites of `{}/{}` (blocked by: {detail})",
                     tk.thread,
                     tk.card
                 );
@@ -663,7 +663,7 @@ fn select_cook_step_target(
             emit(
                 log_tx,
                 format!(
-                    "[cook] step {step}: no cookable claims left in cone of `{}/{}` (blocked by: {detail}); stopping.",
+                    "[cook] step {step}: no cookable claims left in prerequisites of `{}/{}` (blocked by: {detail}); stopping.",
                     tk.thread, tk.card
                 ),
             );
@@ -673,19 +673,19 @@ fn select_cook_step_target(
                 } else {
                     CookPhase::Stopped
                 },
-                summary: format!("Cone blocked: {detail}"),
+                summary: format!("Prerequisites blocked: {detail}"),
             });
         }
         emit(
             log_tx,
             format!(
-                "[cook] step {step}: cone of `{}/{}` is settled; stopping cleanly.",
+                "[cook] step {step}: prerequisites of `{}/{}` are settled; stopping cleanly.",
                 tk.thread, tk.card
             ),
         );
         return Ok(StepTarget::Stop {
             final_phase: CookPhase::Passed,
-            summary: format!("Cone of `{}/{}` settled", tk.thread, tk.card),
+            summary: format!("Prerequisites of `{}/{}` settled", tk.thread, tk.card),
         });
     }
     emit(

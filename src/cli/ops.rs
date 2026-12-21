@@ -62,7 +62,7 @@ pub(crate) fn run_next_command(
     if frontier.is_empty() {
         if let Some(ref tk) = for_target {
             println!(
-                "No unblocked active cards need attention in cone of `{}/{}`.",
+                "No unblocked active cards need attention in prerequisites of `{}/{}`.",
                 tk.thread, tk.card
             );
         } else {

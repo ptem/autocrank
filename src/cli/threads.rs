@@ -104,7 +104,7 @@ pub(crate) enum ThreadAction {
     Park { thread: String },
     /// Unpark a parked thread back to `active`
     Unpark { thread: String },
-    /// Extract card(s) (and optionally their upstream cone) into a new foundation thread
+    /// Extract card(s) (and optionally their prerequisites) into a new foundation thread
     Extract {
         /// Source thread slug
         thread: String,
@@ -123,7 +123,7 @@ pub(crate) enum ThreadAction {
         /// Optional verification mode (defaults to source thread's mode)
         #[arg(long, value_enum)]
         mode: Option<ModeArg>,
-        /// Also extract transitive in-thread upstream dependencies of the selected card(s)
+        /// Also extract transitive in-thread prerequisites of the selected card(s)
         #[arg(long)]
         with_upstream: bool,
         /// Immediately settle and statement-lock the newly extracted foundation thread

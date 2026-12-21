@@ -14,7 +14,7 @@ Stay read-only during orientation unless the user asks for an edit.
 1. **Shell check:** If `autocrank` is not on `PATH` and both `flake.nix` and `nix` are present, prefix
    `autocrank` commands with `direnv exec .` (when `.direnv/` exists and `direnv` is installed) or
    `nix develop --command` (e.g. `nix develop --command autocrank check`). On non-Nix machines, run `autocrank` directly.
-2. Run `autocrank check`, `autocrank context` (workspace-wide multi-thread map) or `autocrank thread list`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus on one target theorem's upstream cone), and `autocrank status` from the repository root.
+2. Run `autocrank check`, `autocrank context` (workspace-wide multi-thread map) or `autocrank thread list`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus on one target theorem and its prerequisites), and `autocrank status` from the repository root.
    `autocrank next` surfaces unblocked frontier cards ordered by urgency and effective priority (`autocrank card set-priority <thread> <card> high|normal|low`) as well as broken links to `dead_end`, `parked`, or `abandoned` cards.
 3. For the active thread (or a specific card), run `autocrank context <thread> [card]` (or `autocrank context <thread>/<card>`)
    instead of reading every card file by hand. When looking up prior literature notes or theorems,
@@ -360,7 +360,7 @@ Use this skill to structure, draft, refine, and audit a workspace manuscript und
 1. **Create and seed:**
    - Start personal notes (`article`, no abstract) or a paper draft (`amsart`, fenced abstract):
      `autocrank manuscript new <slug> --preset notes|paper [--title "..."] [--author "..."] [--thread <t> | --for <t>/<card>]`
-   - Or seed an existing manuscript topologically from a thread or upstream target cone:
+   - Or seed an existing manuscript topologically from a thread or a target card and its prerequisites:
      `autocrank manuscript seed <slug> (--thread <t> | --for <t>/<card>)`
 2. **Inspect state:**
    - Run `autocrank manuscript inspect <slug> [--json]` to read sections, prose IDs, slot IDs, sync states, `backing` helpers, per-slot fidelity/proof audit states, missing or out-of-order dependencies, and offline precheck findings.

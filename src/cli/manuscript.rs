@@ -52,14 +52,14 @@ pub(crate) enum ManuscriptAction {
         /// Optional initial thread to seed topologically into the new manuscript
         #[arg(long, conflicts_with = "for_card")]
         thread: Option<String>,
-        /// Optional target `<thread>/<card>` whose upstream cone to seed into the new manuscript
+        /// Optional target `<thread>/<card>` whose prerequisites to seed into the new manuscript
         #[arg(long = "for", conflicts_with = "thread")]
         for_card: Option<String>,
         /// Optional initial abstract prose
         #[arg(long = "abstract")]
         abstract_text: Option<String>,
     },
-    /// Seed active cards from a thread or upstream card cone into an existing manuscript
+    /// Seed active cards from a thread or a target card's prerequisites into an existing manuscript
     Seed(ManuscriptSeedArgs),
     /// Inspect sections, slots, sync states, backing helpers, and precheck status
     Inspect(ManuscriptInspectArgs),
@@ -71,7 +71,7 @@ pub(crate) enum ManuscriptAction {
     EditSection(ManuscriptEditSectionArgs),
     /// Remove a section subtree (cards safely return to the unplaced pool)
     RemoveSection(ManuscriptRemoveSectionArgs),
-    /// Place a card (or its missing upstream cone via `--with-cone`) into a manuscript section
+    /// Place a card (or its missing prerequisites via `--with-prereqs`) into a manuscript section
     Place(ManuscriptPlaceArgs),
     /// Move a placed card slot or prose block between or within sections
     Move(ManuscriptMoveArgs),

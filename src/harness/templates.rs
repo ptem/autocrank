@@ -49,7 +49,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    `autocrank lock-statement`, `autocrank manuscript verify`, and `autocrank verify` write receipts.
 2. **Orient cheaply and steer the critical path:** run `autocrank context` (workspace-wide multi-thread map),
    `autocrank thread list|show|deps`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus
-   strictly on the upstream cone of a target theorem; set unhashed priority via
+   strictly on a target theorem and its prerequisites; set unhashed priority via
    `autocrank card set-priority <thread> <card> high|normal|low`), `autocrank context <thread> [card]`
    (or `autocrank context <thread>/<card>`), and `autocrank check` instead of reading every file manually.
    Search library excerpts, `.tex`, tracked transcripts, and PDF caches with `autocrank source search "<query>"`.

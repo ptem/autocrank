@@ -89,7 +89,7 @@ This writes:
 In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-explore`, `/autocrank-triage`, `/autocrank-referee`, `/autocrank-manuscript`). In OpenAI Codex and Antigravity they load automatically from `.agents/skills/`.
 
 ### `autocrank-orient`
-Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]` (including the transitive upstream cone, bound check failure tails, and linked `DEAD` cards), checks open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
+Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]` (including transitive prerequisites, bound check failure tails, and linked `DEAD` cards), checks open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
 
 ### `autocrank-ingest`
 Default workflow for background papers taken as fact: registers the PDF or arXiv source, adds workspace-root shared `conventions.toml` entries (`--source-notation`) and optional `DEF` cards, captures verbatim `SRC` excerpts with `--context`, `--conv`, and unhashed `## Notes` (leaving them `draft`/`ocr_unverified` for human verification), and optionally adds `EX` sanity checks. Creates zero `claim` cards.

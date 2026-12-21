@@ -20,7 +20,7 @@ Most math projects break down in the same way: you edit a definition in lemma 2,
 4. **Upstream issues propagate downstream and excerpt verification stays human-only.** If an upstream claim has an open referee gap, a broken statement lock, a failed check, or an unverified excerpt or scanned PDF, downstream cards stay flagged (`DEPS` or `SRC?`) instead of turning green. Agents leave newly transcribed excerpts `draft`/`ocr_unverified` and cannot invoke `source verify-excerpt` (which requires a real human TTY or browser click). Definitions hash into downstream cards cleanly without requiring a proof of their own.
 5. **Audit the whole graph bottom-up and measure token usage locally.** `autocrank next` lists the unblocked leaves ready for work, the **Board** and **Project Map** views (`/graph`, `/graph/map`, and `/t/{thread}/graph`) plot the workspace DAG left-to-right with red blocker strings, the full **Card Studio** modal for reading, editing, diffing, and auditing cards in place, live referee runs, and click-to-pin upstream cones/blast radii, and `autocrank stats` summarizes raw per-run token counts captured locally in gitignored `.ledger/runs/`.
 
-![Multi-thread Crank Board showing character-sums, spectral-gap, and random-walks swimlanes, dashed cross-thread edges, pinned upstream cone and downstream blast radius, and the preview drawer with in-place Run referee controls](./images/crank-board-workspace.png)
+![Multi-thread Crank Board showing character-sums, spectral-gap, and random-walks swimlanes, dashed cross-thread edges, pinned prerequisites and dependents, and the preview drawer with in-place Run referee controls](./images/crank-board-workspace.png)
 
 ## One continuous research loop
 

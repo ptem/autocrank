@@ -62,7 +62,7 @@ pub(super) fn render_new_manuscript_form(
       <label>Seed from thread (optional)
         <select name="seed_thread">{thread_opts}</select>
       </label>
-      <label>Or seed cone of card (optional)
+      <label>Or seed card with prerequisites (optional)
         <input type="text" name="seed_for" class="mono" placeholder="thread/card-slug" />
       </label>
     </div>

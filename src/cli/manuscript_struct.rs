@@ -93,8 +93,8 @@ pub(crate) struct ManuscriptPlaceArgs {
     /// Theorem environment: auto (default) | theorem | lemma | proposition | corollary | definition | example | remark | conjecture
     #[arg(long, default_value = "auto")]
     pub env: String,
-    /// Also place missing transitive upstream prerequisites topologically right before this card
-    #[arg(long)]
+    /// Also place missing transitive prerequisites topologically right before this card
+    #[arg(long = "with-prereqs", alias = "with-cone")]
     pub with_cone: bool,
     /// Permit placing a duplicate slot for an already-placed card
     #[arg(long)]

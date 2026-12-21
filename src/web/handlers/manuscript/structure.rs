@@ -92,7 +92,7 @@ fn history_label_for_op(op: &str) -> &'static str {
         "restore_stash" => "Restore stashed prose",
         "delete_stash" => "Delete stash entry",
         "place_card" => "Place card",
-        "place_card_cone" => "Place card with cone",
+        "place_card_cone" => "Place card with prerequisites",
         "move_dep_before" => "Fix dependency order",
         "remove_card" => "Remove card",
         "set_prose_setup" => "Toggle setup prose",

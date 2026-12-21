@@ -1319,7 +1319,7 @@
           html += '<div class="ms-ghost-quick-list">';
           matches.forEach(function (p) {
             var coneBtn = p.missing_cone_size > 1
-              ? '<button type="button" class="ms-txt-act" data-ms-place-cone="' + esc(p.card_ref) + '|" title="Place card with its ' + (p.missing_cone_size - 1) + ' missing upstream prerequisite(s)">+Cone (' + p.missing_cone_size + ')</button>'
+              ? '<button type="button" class="ms-txt-act" data-ms-place-cone="' + esc(p.card_ref) + '|" title="Place card with its ' + (p.missing_cone_size - 1) + ' missing prerequisite(s)">+Prereqs (' + p.missing_cone_size + ')</button>'
               : "";
             var inspectBtn = cardInspectLink(p.card_ref);
             html += '<div class="ms-ghost-quick-row">'
@@ -1378,7 +1378,7 @@
         var acts = '<div class="ms-ghost-acts">' + ghostInspect
           + (readOnly ? "" : (
               (card.missing_cone_size > 1
-                ? '<button type="button" class="ms-txt-act" data-ms-place-cone="' + esc(card.card_ref) + '|' + esc(hostCkey) + '|' + insertIdx + '" title="Place this card together with its ' + (card.missing_cone_size - 1) + ' missing upstream prerequisite(s)">Place cone (+' + (card.missing_cone_size - 1) + ')</button>'
+                ? '<button type="button" class="ms-txt-act" data-ms-place-cone="' + esc(card.card_ref) + '|' + esc(hostCkey) + '|' + insertIdx + '" title="Place this card together with its ' + (card.missing_cone_size - 1) + ' missing prerequisite(s)">Place + prereqs (+' + (card.missing_cone_size - 1) + ')</button>'
                 : "")
               + '<button type="button" class="ms-txt-act warn" data-ms-place-dep="' + esc(card.card_ref) + '|' + esc(hostCkey) + '|' + insertIdx + '" title="Insert this card directly at this position in the paper">+ Place here</button>'
             ))

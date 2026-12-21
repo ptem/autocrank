@@ -23,7 +23,7 @@
 | **Verification** | Bound checks (`run-check`), blind referee (`referee run`), and optional human sign-off (`verify`). | Transcription check only: exact arXiv `.tex` environment match (`OpenedTex`) or human check against the PDF (`source verify-excerpt`). |
 | **Reuse scope** | Cited via `deps = ["slug"]` or `deps = ["other-thread/slug"]`. | Cited from any thread via `sources = ["source#slug"]`. |
 
-![Board overview showing Library SRC cards in the left source column, raised top-ruled DEF, EX, and CLAIM Thread cards in the main graph, pinned cone edges, and the full-width KaTeX preview drawer](./images/cards-board-overview.png)
+![Board overview showing Library SRC cards in the left source column, raised top-ruled DEF, EX, and CLAIM Thread cards in the main graph, pinned dependency-chain edges, and the full-width KaTeX preview drawer](./images/cards-board-overview.png)
 
 In the Board view above:
 - The **left source column** shows Library `SRC` cards with a left vertical bar. Multi-excerpt sources collapse into one `SRC · PDF` or `SRC · TEX` stack showing `verified/total VER`.
@@ -104,7 +104,7 @@ Non-active cards hide by default behind **Show archived** in Board's **Cards** d
 
 ### Board controls for Thread cards
 
-- **Click card:** selects the card and pins its upstream premises and downstream blast radius. Direct 1-hop arrows highlight at full weight; transitive cone arrows render at medium weight; unrelated cards dim. Click empty canvas or press `Escape` to unpin.
+- **Click card:** selects the card and pins its dependency chain (prerequisites and dependents). Direct 1-hop arrows highlight at full weight; transitive dependency-chain arrows render at medium weight; unrelated cards dim. Click empty canvas or press `Escape` to unpin.
 - **`Open card →`, corner `↗` icon, double-click, or `Enter`:** opens the card in the **Card Studio** modal over the Board so you can read, edit, diff, run checks/referees, and sign off in place.
 - **Preview drawer:** opens by default at the bottom of the Board so clicking any card shows its full-width KaTeX `Statement`/`Proof` beside blockers and links. Press `Space` or click the centered chevron in the footer bar to collapse or reopen it (change the default in **Settings**).
 - **`Frontier (F)`, `Sources (S)`, and `Dead ends (D)`:** toggle Frontier highlights, the left Library source column, or the flush-nested `DEAD` card overlay in place without moving the camera. Press `0` to fit the full Board or `/` to jump to a card.

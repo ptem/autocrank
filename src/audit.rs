@@ -522,7 +522,7 @@ fn probe_git_audit_info(
         if !dirty {
             format!("{short} (clean)")
         } else if thread_filter.is_some() && !dirty_in_cone {
-            format!("{short} (dirty; clean in thread cone)")
+            format!("{short} (dirty; clean in thread prerequisites)")
         } else {
             format!("{short} (dirty: {} path(s))", dirty_in_cone_paths.len())
         }
@@ -2305,7 +2305,7 @@ mod tests {
             rep_dirty_out
                 .git
                 .summary
-                .contains("(dirty; clean in thread cone)")
+                .contains("(dirty; clean in thread prerequisites)")
         );
 
         // Markdown rendering never leaks host root path

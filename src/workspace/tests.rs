@@ -726,7 +726,7 @@ fn context_shows_transitive_upstream_cone_and_bound_check_tails() {
     assert!(ctx.contains("FINAL_LEAN_ERROR: unsolved goals at end of proof"));
     assert!(ctx.contains("stderr: check exited with 1"));
     assert!(ctx.contains("signature: `theorem top : True`"));
-    assert!(ctx.contains("### Upstream Cone (transitive)"));
+    assert!(ctx.contains("### Prerequisites (transitive)"));
     assert!(ctx.contains("- `mid-lem` [Untested, direct,"));
     assert!(ctx.contains("- `t2/root-def` [Definition, depth 2,"));
 }

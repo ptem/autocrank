@@ -139,10 +139,10 @@ enum Commands {
     },
     /// Show the deterministic bottom-up frontier of unblocked cards to work on next
     Next {
-        /// Optional single thread filter (ignored for upstream cone lookup when `--for` is cross-thread)
+        /// Optional single thread filter (ignored for cross-thread `--for` target prerequisites)
         #[arg(long)]
         thread: Option<String>,
-        /// Restrict the frontier to the upstream dependency cone of `<thread>/<card>` (or `<card>`)
+        /// Restrict the frontier to `<thread>/<card>` (or `<card>`) and its prerequisites
         #[arg(long = "for")]
         for_card: Option<String>,
         /// Emit machine-readable JSON
@@ -296,7 +296,7 @@ enum Commands {
         thread: Option<String>,
         #[arg(long, conflicts_with = "for_card")]
         claim: Option<String>,
-        /// Restrict cooking to the upstream dependency cone of `<card>` or `<thread>/<card>` (cross-thread bottom-up)
+        /// Restrict cooking to `<card>` or `<thread>/<card>` and its prerequisites (cross-thread bottom-up)
         #[arg(long = "for", value_name = "CARD", conflicts_with = "claim")]
         for_card: Option<String>,
         #[arg(long, default_value_t = 4)]

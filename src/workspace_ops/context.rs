@@ -203,7 +203,7 @@ fn render_card_links_and_doubts_context(
             }
         }
 
-        out.push_str("\n### Upstream Cone (transitive)\n");
+        out.push_str("\n### Prerequisites (transitive)\n");
         let total_cone = cone_entries.len();
         for (dt, dc_id, depth) in cone_entries.into_iter().take(MAX_TRANSITIVE_CONTEXT_CARDS) {
             let label_id = if dt == thread_slug {

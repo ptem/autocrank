@@ -421,7 +421,7 @@ pub fn place_card_with_cone_op(
     let trimmed = card_ref.trim();
     let to_place = missing_upstream_cone_order(ws, manifest, trimmed);
     if to_place.is_empty() {
-        bail!("card `{trimmed}` and its upstream cone are already placed");
+        bail!("card `{trimmed}` and its prerequisites are already placed");
     }
     let items = resolve_or_create_target_items(manifest, sec_id)?;
     let start_idx = index.unwrap_or(items.len()).min(items.len());

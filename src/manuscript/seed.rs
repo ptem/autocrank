@@ -189,7 +189,7 @@ fn validate_seed_target(ws: &Workspace, target: &SeedTarget) -> Result<()> {
                 .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
             if !td.parse_errors.is_empty() {
                 bail!(
-                    "cannot seed cone `{thread}/{card}` because {} card(s) in `{thread}` failed to parse: {}",
+                    "cannot seed prerequisites of `{thread}/{card}` because {} card(s) in `{thread}` failed to parse: {}",
                     td.parse_errors.len(),
                     td.parse_errors.join("; ")
                 );
