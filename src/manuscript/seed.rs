@@ -7,7 +7,7 @@ use super::sync::{CardSyncAction, sync_manuscript_files};
 use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
 use crate::model::CardKind;
 use crate::workspace::Workspace;
-use crate::workspace_ops::{ConePathOptions, collect_card_cone_paths};
+use crate::workspace_ops::{PrereqPathOptions, collect_card_prereq_paths};
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub enum SeedTarget {
     Thread(String),
-    Cone { thread: String, card: String },
+    Prereqs { thread: String, card: String },
 }
 
 #[derive(Debug, Clone)]
@@ -182,7 +182,7 @@ fn validate_seed_target(ws: &Workspace, target: &SeedTarget) -> Result<()> {
                 );
             }
         }
-        SeedTarget::Cone { thread, card } => {
+        SeedTarget::Prereqs { thread, card } => {
             let td = ws
                 .threads
                 .get(thread)
@@ -202,7 +202,7 @@ fn validate_seed_target(ws: &Workspace, target: &SeedTarget) -> Result<()> {
     Ok(())
 }
 
-/// Seed active non-dead-end cards from a thread or an upstream card cone into an existing
+/// Seed active non-dead-end cards from a thread or a card's prerequisites into an existing
 /// manuscript in topological dependency order, skipping cards already placed.
 pub fn seed_manuscript(
     ws: &Workspace,
@@ -227,7 +227,7 @@ pub fn seed_manuscript(
                 .collect();
             (td.config.title.clone(), refs)
         }
-        SeedTarget::Cone { thread, card } => {
+        SeedTarget::Prereqs { thread, card } => {
             let td = ws
                 .threads
                 .get(thread)
@@ -236,10 +236,10 @@ pub fn seed_manuscript(
                 .claims
                 .get(card)
                 .ok_or_else(|| anyhow!("unknown card `{thread}/{card}`"))?;
-            let cone = collect_card_cone_paths(
+            let prereqs = collect_card_prereq_paths(
                 ws,
                 [CardKey::new(thread, card)],
-                ConePathOptions {
+                PrereqPathOptions {
                     include_global_configs: false,
                     include_thread_configs: false,
                     include_formal_thread_configs: false,
@@ -252,7 +252,7 @@ pub fn seed_manuscript(
                     skip_audited_excerpt: false,
                 },
             );
-            let refs: Vec<String> = cone
+            let refs: Vec<String> = prereqs
                 .cards
                 .into_iter()
                 .filter_map(|k| {
@@ -400,7 +400,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn seed_cone_filters_dead_ends_and_parked_cards_and_sorts_topologically() {
+    fn seed_prereqs_filters_dead_ends_and_parked_cards_and_sorts_topologically() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         init_workspace(root, "seed-test", "t1", VerificationMode::Hybrid).unwrap();
@@ -428,7 +428,7 @@ mod tests {
                 engine: ManuscriptEngine::Tex,
                 preset: ManuscriptStartPreset::Notes,
                 abstract_text: None,
-                seed: Some(SeedTarget::Cone {
+                seed: Some(SeedTarget::Prereqs {
                     thread: "t1".into(),
                     card: "thm-1".into(),
                 }),

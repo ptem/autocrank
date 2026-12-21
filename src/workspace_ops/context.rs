@@ -181,7 +181,7 @@ fn render_card_links_and_doubts_context(
         visited.insert((thread_slug.to_string(), cid.to_string()));
         let mut queue: std::collections::VecDeque<(String, String, usize)> =
             std::collections::VecDeque::new();
-        let mut cone_entries: Vec<(String, String, usize)> = Vec::new();
+        let mut prereq_entries: Vec<(String, String, usize)> = Vec::new();
 
         for d in &doc.frontmatter.deps {
             let (dt, dc_id) = crate::merkle::parse_card_ref(thread_slug, d);
@@ -191,7 +191,7 @@ fn render_card_links_and_doubts_context(
             }
         }
         while let Some((ct, cc, depth)) = queue.pop_front() {
-            cone_entries.push((ct.clone(), cc.clone(), depth));
+            prereq_entries.push((ct.clone(), cc.clone(), depth));
             if let Some(dc) = ws.card(&ct, &cc) {
                 for raw_dep in &dc.frontmatter.deps {
                     let (dt, dc_id) = crate::merkle::parse_card_ref(&ct, raw_dep);
@@ -204,8 +204,11 @@ fn render_card_links_and_doubts_context(
         }
 
         out.push_str("\n### Prerequisites (transitive)\n");
-        let total_cone = cone_entries.len();
-        for (dt, dc_id, depth) in cone_entries.into_iter().take(MAX_TRANSITIVE_CONTEXT_CARDS) {
+        let total_prereqs = prereq_entries.len();
+        for (dt, dc_id, depth) in prereq_entries
+            .into_iter()
+            .take(MAX_TRANSITIVE_CONTEXT_CARDS)
+        {
             let label_id = if dt == thread_slug {
                 dc_id.clone()
             } else {
@@ -230,10 +233,10 @@ fn render_card_links_and_doubts_context(
                 out.push_str(&format!("- `{label_id}` [MISSING, {depth_tag}]\n"));
             }
         }
-        if total_cone > MAX_TRANSITIVE_CONTEXT_CARDS {
+        if total_prereqs > MAX_TRANSITIVE_CONTEXT_CARDS {
             out.push_str(&format!(
-                "- … +{} more transitive upstream card(s)\n",
-                total_cone - MAX_TRANSITIVE_CONTEXT_CARDS
+                "- … +{} more transitive prerequisite card(s)\n",
+                total_prereqs - MAX_TRANSITIVE_CONTEXT_CARDS
             ));
         }
     }

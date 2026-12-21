@@ -1246,8 +1246,8 @@ async fn library_source_metadata_edit_dialog_validates_urls_and_preserves_thread
     let hart_html = app.get_ok("/library/hartshorne?t=t1").await;
     let hart_boot = extract_library_boot_json(&hart_html);
     let hart_src = find_boot_source(&hart_boot, "hartshorne");
-    assert_eq!(hart_src["blast_direct"], 1);
-    assert_eq!(hart_src["blast_total"], 1);
+    assert_eq!(hart_src["direct_dependents"], 1);
+    assert_eq!(hart_src["total_dependents"], 1);
 
     let resp_edit = app
         .post_form(

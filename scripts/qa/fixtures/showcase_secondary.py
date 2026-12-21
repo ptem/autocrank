@@ -180,7 +180,7 @@ def seed_secondary_cards(target: Path) -> None:
 
             ## Notes
 
-            Downstream cross-thread target showing multi-thread blast radius on the Board and an imported paper soft-flagged on ingestion (`cutoff-preprint-2026`).
+            Cross-thread dependent target showing multi-thread dependency chains on the Board and an imported paper soft-flagged on ingestion (`cutoff-preprint-2026`).
         """),
         encoding="utf-8",
     )

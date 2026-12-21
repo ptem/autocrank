@@ -125,14 +125,14 @@ pub(crate) fn run_next_command(
                 format!("{} direct", s.direct_count.max(s.suspect_excerpts.len()))
             };
             println!(
-                "  {}. [{}] {}/{} ({}) | {} · blocks clean green on {} downstream",
+                "  {}. [{}] {}/{} ({}) | {} · blocks clean green on {} dependent(s)",
                 i + 1,
                 tag,
                 s.thread,
                 s.card,
                 s.title,
                 detail,
-                s.blast_radius
+                s.dependent_count
             );
         }
     }

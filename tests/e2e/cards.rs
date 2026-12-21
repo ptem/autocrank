@@ -777,7 +777,7 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
         .iter()
         .find(|e| e["source_id"] == sid && e["excerpt_slug"] == "main-lemma")
         .expect("expected sample-paper#main-lemma in audit excerpts");
-    assert_eq!(main_ex_row["blast_radius"], 1);
+    assert_eq!(main_ex_row["dependent_count"], 1);
     let affected: Vec<&str> = main_ex_row["affected_cards"]
         .as_array()
         .unwrap()
@@ -786,11 +786,11 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
         .collect();
     assert!(
         affected.contains(&"main/downstream-consumer"),
-        "downstream card citing suspect excerpt must be in blast radius: {affected:?}"
+        "dependent card citing suspect excerpt must be in affected cards: {affected:?}"
     );
     assert!(
         !affected.contains(&"main/audit-main"),
-        "audit card must NOT be in blast radius of its own audited_excerpt: {affected:?}"
+        "audit card must NOT be in affected cards of its own audited_excerpt: {affected:?}"
     );
     let next_out = String::from_utf8_lossy(&run_ac(root, &["next"]).stdout).to_string();
     let frontier_block = next_out
@@ -1146,12 +1146,19 @@ fn e2e_lifecycle_guard_and_from_excerpt_citer_rewire_cli() {
 }
 
 #[test]
-fn e2e_next_for_cone_priority_and_source_edit_cli() {
+fn e2e_next_for_prereqs_priority_and_source_edit_cli() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let init = ac_raw_cmd(root)
         .args([
-            "init", "--name", "e2e-cone", "--thread", "main", "--mode", "informal", "--no-nix",
+            "init",
+            "--name",
+            "e2e-prereqs",
+            "--thread",
+            "main",
+            "--mode",
+            "informal",
+            "--no-nix",
             "--no-git",
         ])
         .arg(root)
@@ -1163,7 +1170,7 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
         String::from_utf8_lossy(&init.stderr)
     );
 
-    // Add a second thread + a book source + 3 cards (cross-thread cone + off-cone card)
+    // Add a second thread + a book source + 3 cards (cross-thread prereqs + unrelated card)
     assert!(
         run_ac(root, &["new-thread", "Thread Two", "--slug", "t2"])
             .status
@@ -1200,7 +1207,7 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
     .unwrap();
     fs::write(
         root.join("threads/t2/cards/unrelated.md"),
-        "+++\ntitle = \"Unrelated High\"\npriority = \"high\"\n+++\n\n## Statement\n\nOff cone.\n\n## Proof\n\nTODO.\n",
+        "+++\ntitle = \"Unrelated High\"\npriority = \"high\"\n+++\n\n## Statement\n\nOutside prerequisites.\n\n## Proof\n\nTODO.\n",
     )
     .unwrap();
 
@@ -1230,12 +1237,12 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
     );
     let parsed: serde_json::Value = serde_json::from_slice(&nxt.stdout).unwrap();
     let arr = parsed.as_array().unwrap();
-    assert_eq!(arr.len(), 1, "expected only main/leaf in cone: {parsed}");
+    assert_eq!(arr.len(), 1, "expected only main/leaf in prereqs: {parsed}");
     assert_eq!(arr[0]["thread"], "main");
     assert_eq!(arr[0]["card"], "leaf");
     assert_eq!(arr[0]["priority"], "high");
 
-    // 3. Record a referee receipt on `main/leaf`, then test `source edit` blast-radius guard
+    // 3. Record a referee receipt on `main/leaf`, then test `source edit` dependent-card guard
     let rc = run_ac(
         root,
         &[

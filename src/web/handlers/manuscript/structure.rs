@@ -4,7 +4,7 @@ use crate::manuscript::{
     CardEnvKind, CardRenderMode, CardSyncAction, PaperManifest, ParsedManuscriptSource,
     PlaceCardOpts, ProofPlacement, ProseStashFile, add_prose_op, add_section_op, delete_prose_op,
     delete_section_op, load_prose_stash, manuscript_dir, move_dep_before_op, move_item_to_op,
-    parse_fenced_manuscript, place_card_op, place_card_with_cone_op, read_optional_file,
+    parse_fenced_manuscript, place_card_op, place_card_with_prereqs_op, read_optional_file,
     remove_card_at_op, restore_stash_op, save_paper_manifest, save_prose_stash,
     set_proof_placement_op, set_prose_setup_op, split_heading_op, sync_manuscript_files,
     validate_manuscript_slug,
@@ -92,7 +92,7 @@ fn history_label_for_op(op: &str) -> &'static str {
         "restore_stash" => "Restore stashed prose",
         "delete_stash" => "Delete stash entry",
         "place_card" => "Place card",
-        "place_card_cone" => "Place card with prerequisites",
+        "place_card_prereqs" => "Place card with prerequisites",
         "move_dep_before" => "Fix dependency order",
         "remove_card" => "Remove card",
         "set_prose_setup" => "Toggle setup prose",
@@ -250,11 +250,11 @@ fn apply_item_op(
             }
             Ok(true)
         }
-        "place_card_cone" => {
+        "place_card_prereqs" => {
             let sec_opt = (!req.container.trim().is_empty()).then_some(req.container.as_str());
             let mode = CardRenderMode::parse(&req.mode).unwrap_or(CardRenderMode::Full);
             let env = CardEnvKind::parse(&req.env).unwrap_or(CardEnvKind::Auto);
-            place_card_with_cone_op(
+            place_card_with_prereqs_op(
                 ws,
                 manifest,
                 req.card_ref.trim(),

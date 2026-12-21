@@ -1603,7 +1603,7 @@ fn collect_card_lean_advisories_cached(
         }
     }
 
-    let upstream_cone = if has_foreign_in_scope {
+    let prereq_keys = if has_foreign_in_scope {
         transitive_upstream_keys(ws, thread_slug, card_id)
     } else {
         BTreeSet::new()
@@ -1633,7 +1633,7 @@ fn collect_card_lean_advisories_cached(
                 continue;
             }
             let owner_key = CardKey::new(owner.thread.as_str(), owner.card_id.as_str());
-            if upstream_cone.contains(&owner_key) {
+            if prereq_keys.contains(&owner_key) {
                 continue;
             }
             let short = decl.rsplit('.').next().unwrap_or(decl.as_str());

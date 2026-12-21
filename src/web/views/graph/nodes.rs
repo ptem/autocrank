@@ -62,7 +62,7 @@ pub(super) struct BoardNodeMeta<'a> {
     direct_signoff: usize,
     inherited_signoff: usize,
     blockers: &'a [String],
-    blast_cards: usize,
+    dependent_cards: usize,
     referee_report_count: usize,
 }
 
@@ -103,7 +103,7 @@ pub(super) fn render_board_nodes_and_meta<'a>(
     };
 
     for n in &layout.nodes {
-        let down_cards = layout.blast_cards.get(&n.id).copied().unwrap_or(0);
+        let dep_cards = layout.dependent_cards.get(&n.id).copied().unwrap_or(0);
         let card_key = format!("{}/{}", n.thread, n.slug);
         let can_referee = n.node_kind == "card" && n.card_kind == Some(CardKind::Claim);
         let in_cook_scope = is_workspace || !n.is_external;
@@ -209,7 +209,7 @@ pub(super) fn render_board_nodes_and_meta<'a>(
             direct_signoff: n.direct_signoff_count,
             inherited_signoff: n.inherited_signoff_count,
             blockers: &n.blockers,
-            blast_cards: down_cards,
+            dependent_cards: dep_cards,
             referee_report_count,
         };
         meta_map.insert(
@@ -554,9 +554,9 @@ pub(super) fn collect_board_dead_ends(
                     "directSignoff": 0,
                     "inheritedSignoff": 0,
                     "blockers": [],
-                    "upstream": dep_ids,
-                    "downstream": target_ids,
-                    "blastCards": 0,
+                    "prereqs": dep_ids,
+                    "dependents": target_ids,
+                    "dependentCards": 0,
                     "revisitWhen": revisit,
                     "hasCx": has_cx,
                 }),

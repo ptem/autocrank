@@ -343,10 +343,10 @@ pub fn place_card_op(
     Ok(PaperItem::card_slot_id(trimmed, mode, None))
 }
 
-/// Collect missing active non-dead-end transitive upstream prerequisites for `target_ref` in
+/// Collect missing active non-dead-end transitive prerequisites for `target_ref` in
 /// topological order (prerequisites before dependents), stopping expansion at `DeadEnd`, inactive
 /// cards, already-placed cards, and `backing` attached to `target_ref` itself.
-pub fn missing_upstream_cone_order(
+pub fn missing_prereqs_order(
     ws: &Workspace,
     manifest: &PaperManifest,
     target_ref: &str,
@@ -408,7 +408,7 @@ pub fn missing_upstream_cone_order(
     crate::dag::kahn_topo_sort_by_key(&nodes, &edges, |_| ())
 }
 
-pub fn place_card_with_cone_op(
+pub fn place_card_with_prereqs_op(
     ws: &Workspace,
     manifest: &mut PaperManifest,
     card_ref: &str,
@@ -419,7 +419,7 @@ pub fn place_card_with_cone_op(
 ) -> Result<Vec<String>> {
     validate_placeable_card(ws, card_ref)?;
     let trimmed = card_ref.trim();
-    let to_place = missing_upstream_cone_order(ws, manifest, trimmed);
+    let to_place = missing_prereqs_order(ws, manifest, trimmed);
     if to_place.is_empty() {
         bail!("card `{trimmed}` and its prerequisites are already placed");
     }

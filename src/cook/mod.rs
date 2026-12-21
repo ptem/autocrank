@@ -8,7 +8,7 @@ use crate::drivers::{
     DriverConfig, DriverRole, InvokeOptions, infer_model_family,
     invoke_driver_with_options_streaming, is_driver_runnable, load_drivers,
 };
-use crate::frontier::{check_card_cookable, collect_upstream_cone, compute_next_frontier_for};
+use crate::frontier::{check_card_cookable, collect_prereqs, compute_next_frontier_for};
 #[cfg(test)]
 use crate::git::{PorcelainEntry, parse_porcelain_z};
 use crate::merkle::{CardKey, WorkspaceEvaluation, evaluate_workspace, parse_card_ref};
@@ -70,7 +70,7 @@ pub type CookPhaseCallback = Arc<dyn Fn(CookPhase, usize, &str) + Send + Sync>;
 pub struct CookOptions {
     pub thread: String,
     pub claim: Option<String>,
-    /// Optional target card whose upstream dependency cone (`--for <card>`) scopes this cook run
+    /// Optional target card whose prerequisites (`--for <card>`) scope this cook run
     /// across threads bottom-up. Mutually exclusive with `claim`.
     pub for_target: Option<CardKey>,
     pub max_steps: usize,
@@ -461,7 +461,7 @@ async fn prepare_cook_worktree(
         vec![(opts.thread.clone(), cid.clone())]
     } else if let Some(ref tk) = opts.for_target {
         let ws_eval = evaluate_workspace(&ws_pre);
-        collect_upstream_cone(&ws_pre, tk)
+        collect_prereqs(&ws_pre, tk)
             .into_iter()
             .filter(|k| {
                 ws_pre
@@ -623,10 +623,10 @@ fn select_cook_step_target(
     }
 
     if let Some(ref tk) = opts.for_target {
-        let cone = collect_upstream_cone(ws, tk);
+        let prereqs = collect_prereqs(ws, tk);
         let mut blockers: Vec<String> = Vec::new();
         let mut has_abstain = false;
-        for ck in &cone {
+        for ck in &prereqs {
             let Some(doc) = ws.card(&ck.thread, &ck.card) else {
                 continue;
             };

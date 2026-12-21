@@ -20,7 +20,7 @@ pub(crate) enum CrystallizeAction {
         #[arg(long)]
         json: bool,
     },
-    /// Validate a staged or explicit CrystallizePlan and print row diffs, blockers, and blast radius
+    /// Validate a staged or explicit CrystallizePlan and print row diffs, blockers, and affected dependents
     Preview {
         /// Thread slug (used with --trail to load a staged plan) or path to a plan JSON file
         target: String,

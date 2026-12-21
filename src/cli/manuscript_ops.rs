@@ -24,7 +24,7 @@ pub(crate) struct ManuscriptSeedArgs {
     /// Seed all active non-dead-end cards from this thread in topological order
     #[arg(long, conflicts_with = "for_card")]
     pub thread: Option<String>,
-    /// Seed the transitive upstream cone of `<thread>/<card>` in topological order
+    /// Seed the transitive prerequisites of `<thread>/<card>` in topological order
     #[arg(long = "for", conflicts_with = "thread")]
     pub for_card: Option<String>,
     /// Emit machine-readable JSON output
@@ -167,7 +167,7 @@ pub(crate) fn run_manuscript_seed(
         let Some((th, card)) = fc.trim().split_once('/') else {
             bail!("invalid `--for {fc}` (expected `<thread>/<card>`)");
         };
-        SeedTarget::Cone {
+        SeedTarget::Prereqs {
             thread: th.trim().to_string(),
             card: card.trim().to_string(),
         }

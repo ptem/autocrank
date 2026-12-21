@@ -2840,12 +2840,12 @@ mod tests {
             frontier.is_empty(),
             "abstained root and its blocked downstream must stay out of agent frontier: {frontier:?}"
         );
-        // Surfaced in human sign-off queue with blast_radius = 1
+        // Surfaced in human sign-off queue with dependent_count = 1
         let signoff = compute_signoff_queue(&ws1, &eval1, Some("t1"));
         assert_eq!(signoff.len(), 1);
         assert_eq!(signoff[0].card, "lem1");
         assert!(signoff[0].is_abstained);
-        assert_eq!(signoff[0].blast_radius, 1);
+        assert_eq!(signoff[0].dependent_count, 1);
         assert_eq!(
             signoff[0].abstain_reason.as_deref(),
             Some("Requires external Magma computation.")

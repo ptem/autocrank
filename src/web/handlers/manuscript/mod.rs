@@ -314,7 +314,7 @@ pub async fn new_manuscript_handler(
                 format!("Invalid target card `{sf}` (expected `<thread>/<card>`)"),
             );
         }
-        Some(SeedTarget::Cone {
+        Some(SeedTarget::Prereqs {
             thread: t.trim().to_string(),
             card: c.trim().to_string(),
         })

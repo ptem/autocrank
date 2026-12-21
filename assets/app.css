@@ -4106,21 +4106,21 @@ button.cb-src-group-bar:focus-visible {
 .cb-node.cb-card.is-selected.st-err  { border-top-color: var(--error); }
 .cb-node.cb-card.is-selected.st-live { border-top-color: color-mix(in srgb, var(--live) 32%, var(--border)); }
 
-/* Cone members preserve their true epistemic status appearance without fake colored halos */
-.cb-node.cone-direct {
+/* Dependency-chain members preserve their true epistemic status appearance without fake colored halos */
+.cb-node.chain-direct {
   border-color: var(--border-strong);
   z-index: 4;
 }
-.cb-node.cb-card.cone-direct.st-ok   { border-top-color: var(--success); }
-.cb-node.cb-card.cone-direct.st-warn { border-top-color: var(--warning); }
-.cb-node.cb-card.cone-direct.st-err  { border-color: var(--error-border); border-top-color: var(--error); }
-.cb-node.cb-card.cone-direct.st-live { border-top-color: color-mix(in srgb, var(--live) 32%, var(--border)); }
-.cb-node.cb-source.cone-direct.st-ok   { border-left-color: var(--success); }
-.cb-node.cb-source.cone-direct.st-warn { border-left-color: var(--warning); }
-.cb-node.cb-source.cone-direct.st-err,
-.cb-node.cb-source.cone-direct.is-suspect { border-color: var(--error-border); border-left-color: var(--error); }
+.cb-node.cb-card.chain-direct.st-ok   { border-top-color: var(--success); }
+.cb-node.cb-card.chain-direct.st-warn { border-top-color: var(--warning); }
+.cb-node.cb-card.chain-direct.st-err  { border-color: var(--error-border); border-top-color: var(--error); }
+.cb-node.cb-card.chain-direct.st-live { border-top-color: color-mix(in srgb, var(--live) 32%, var(--border)); }
+.cb-node.cb-source.chain-direct.st-ok   { border-left-color: var(--success); }
+.cb-node.cb-source.chain-direct.st-warn { border-left-color: var(--warning); }
+.cb-node.cb-source.chain-direct.st-err,
+.cb-node.cb-source.chain-direct.is-suspect { border-color: var(--error-border); border-left-color: var(--error); }
 
-.cb-node.cone-trans {
+.cb-node.chain-trans {
   opacity: 0.86;
   z-index: 3;
 }

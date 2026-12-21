@@ -911,7 +911,7 @@ pub fn resolve_fidelity_baseline(
         .claims
         .get(card)
         .ok_or_else(|| anyhow!("unknown card `{thread}/{card}`"))?;
-    let clean_to_git_sha = crate::workspace_ops::git_head_if_card_cone_clean(ws, thread, card);
+    let clean_to_git_sha = crate::workspace_ops::git_head_if_card_prereqs_clean(ws, thread, card);
     let mut reader = GitBatchReader::new(&ws.root);
 
     match target {

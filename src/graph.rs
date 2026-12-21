@@ -1,4 +1,4 @@
-mod cones;
+mod dependents;
 mod workspace_lanes;
 pub use workspace_lanes::WorkspaceViewOpts;
 
@@ -597,8 +597,8 @@ pub struct DagLayout {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
     pub lanes: Vec<ThreadLane>,
-    /// Transitive downstream card blast-radius count per node ID (`card:*` descendants only).
-    pub blast_cards: BTreeMap<String, usize>,
+    /// Transitive dependent card count per node ID (`card:*` descendants only).
+    pub dependent_cards: BTreeMap<String, usize>,
     pub card_count: usize,
     pub source_count: usize,
     pub suspect_source_count: usize,
@@ -1564,21 +1564,21 @@ fn append_source_nodes(
     }
 }
 
-struct EdgesAndConesOutput {
+struct EdgesAndDependentsOutput {
     edges: Vec<GraphEdge>,
     card_edge_count: usize,
-    blast_cards: BTreeMap<String, usize>,
+    dependent_cards: BTreeMap<String, usize>,
 }
 
-/// Build SVG edges and cycle-safe dense-bitset downstream card blast-radius counts.
-fn build_edges_and_cones(
+/// Build SVG edges and cycle-safe dense-bitset dependent card counts.
+fn build_edges_and_dependents(
     ws_eval: &WorkspaceEvaluation,
     nodes: &[GraphNode],
     node_index: &BTreeMap<String, usize>,
     raw_card_edges: &[(CardKey, CardKey)],
     back_edges: &BTreeSet<(CardKey, CardKey)>,
     source_edges: Vec<RawSourceEdge>,
-) -> EdgesAndConesOutput {
+) -> EdgesAndDependentsOutput {
     let n = nodes.len();
     let mut edges: Vec<GraphEdge> = Vec::with_capacity(raw_card_edges.len() + source_edges.len());
     let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1639,11 +1639,11 @@ fn build_edges_and_cones(
         indeg[vi] += 1;
     }
 
-    let blast_cards = cones::compute_blast_cards(nodes, &fwd, indeg);
-    EdgesAndConesOutput {
+    let dependent_cards = dependents::compute_dependent_cards(nodes, &fwd, indeg);
+    EdgesAndDependentsOutput {
         edges,
         card_edge_count,
-        blast_cards,
+        dependent_cards,
     }
 }
 
@@ -1705,11 +1705,11 @@ pub fn build_dag_layout_with_opts(
         suspect_source_count,
         source_edges,
     } = append_source_nodes(ws, &all_cards, &geom.pos_of, &mut nodes, &mut node_index);
-    let EdgesAndConesOutput {
+    let EdgesAndDependentsOutput {
         edges,
         card_edge_count,
-        blast_cards,
-    } = build_edges_and_cones(
+        dependent_cards,
+    } = build_edges_and_dependents(
         ws_eval,
         &nodes,
         &node_index,
@@ -1755,7 +1755,7 @@ pub fn build_dag_layout_with_opts(
         nodes,
         edges,
         lanes: geom.lanes,
-        blast_cards,
+        dependent_cards,
         min_x,
         min_y,
         max_x,
@@ -1904,8 +1904,8 @@ mod tests {
             pos(&layout2, "card:t2/thm-c")
         );
 
-        // Blast radius of def-a includes BOTH lem-b and cross-thread thm-c!
-        assert_eq!(layout1.blast_cards["card:t1/def-a"], 2);
+        // Dependents of def-a include BOTH lem-b and cross-thread thm-c!
+        assert_eq!(layout1.dependent_cards["card:t1/def-a"], 2);
         assert!(
             layout1
                 .edges

@@ -297,7 +297,7 @@ pub(crate) async fn run_manuscript_command(
                 let Some((th, card)) = fc.trim().split_once('/') else {
                     bail!("invalid `--for {fc}` (expected `<thread>/<card>`)");
                 };
-                Some(SeedTarget::Cone {
+                Some(SeedTarget::Prereqs {
                     thread: th.trim().to_string(),
                     card: card.trim().to_string(),
                 })

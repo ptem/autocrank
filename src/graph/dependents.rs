@@ -1,9 +1,9 @@
 use crate::graph::GraphNode;
 use std::collections::BTreeMap;
 
-/// Compute exact transitive downstream `card:*` blast-radius counts for every node in `nodes`
+/// Compute exact transitive dependent `card:*` counts for every node in `nodes`
 /// using dense bitsets (`O(E * N / 64)` on DAGs, cycle-safe fixed-point fallback on cycles).
-pub(super) fn compute_blast_cards(
+pub(super) fn compute_dependent_cards(
     nodes: &[GraphNode],
     fwd: &[Vec<usize>],
     indeg: Vec<usize>,

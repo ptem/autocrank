@@ -449,7 +449,7 @@ pub struct ExtractThreadOptions<'a> {
     pub dry_run: bool,
 }
 
-/// Extract a subset of cards (and optionally their in-thread upstream cone) into a brand-new thread,
+/// Extract a subset of cards (and optionally their in-thread prerequisites) into a brand-new thread,
 /// optionally marking the requested cards as `exports` and settling the new foundation thread.
 pub fn extract_thread(root: &Path, opts: ExtractThreadOptions<'_>) -> Result<MoveCardsOutcome> {
     let ws = Workspace::load(root)?;

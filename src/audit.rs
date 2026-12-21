@@ -1,5 +1,5 @@
 use crate::drivers::{DriversFile, resolve_record_model_family};
-use crate::frontier::{build_reverse_adjacency, collect_downstream_cards};
+use crate::frontier::{build_reverse_adjacency, collect_dependent_cards};
 use crate::library::{EffectiveExcerptStatus, parse_source_ref};
 use crate::merge::scan_workspace_conflict_markers;
 use crate::merkle::{
@@ -156,9 +156,9 @@ pub struct GitAuditInfo {
     pub short_commit: Option<String>,
     pub unborn: bool,
     pub dirty: bool,
-    pub dirty_in_cone: bool,
+    pub dirty_in_prereqs: bool,
     pub dirty_paths: Vec<String>,
-    pub dirty_in_cone_paths: Vec<String>,
+    pub dirty_in_prereq_paths: Vec<String>,
     pub summary: String,
 }
 
@@ -210,7 +210,7 @@ pub struct ExcerptAuditRow {
     pub title: String,
     pub status: String,
     pub provenance_tag: String,
-    pub blast_radius: usize,
+    pub dependent_count: usize,
     pub affected_cards: Vec<String>,
 }
 
@@ -219,7 +219,7 @@ pub struct BareSourceAuditRow {
     pub source_id: String,
     pub provenance: String,
     pub citation: String,
-    pub blast_radius: usize,
+    pub dependent_count: usize,
     pub affected_cards: Vec<String>,
 }
 
@@ -395,11 +395,11 @@ fn parse_porcelain_z_paths(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-fn is_path_in_thread_cone(
+fn is_path_in_thread_prereqs(
     rel: &str,
     thread_slug: &str,
-    cone_threads: &BTreeSet<String>,
-    cone_paths: &BTreeSet<String>,
+    prereq_threads: &BTreeSet<String>,
+    prereq_paths: &BTreeSet<String>,
 ) -> bool {
     let norm = rel.trim_start_matches("./");
     if matches!(
@@ -420,10 +420,10 @@ fn is_path_in_thread_cone(
     {
         return true;
     }
-    if cone_paths.contains(norm) {
+    if prereq_paths.contains(norm) {
         return true;
     }
-    for ct in cone_threads {
+    for ct in prereq_threads {
         if norm == format!("threads/{ct}/thread.toml")
             || norm == format!("threads/{ct}/conventions.toml")
             || norm == format!("threads/{ct}/sources.toml")
@@ -437,8 +437,8 @@ fn is_path_in_thread_cone(
 fn probe_git_audit_info(
     ws: &Workspace,
     thread_filter: Option<&str>,
-    cone_threads: &BTreeSet<String>,
-    cone_paths: &BTreeSet<String>,
+    prereq_threads: &BTreeSet<String>,
+    prereq_paths: &BTreeSet<String>,
 ) -> GitAuditInfo {
     let inside = crate::git::git_readonly_cmd(&ws.root)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -452,9 +452,9 @@ fn probe_git_audit_info(
             short_commit: None,
             unborn: false,
             dirty: false,
-            dirty_in_cone: false,
+            dirty_in_prereqs: false,
             dirty_paths: Vec::new(),
-            dirty_in_cone_paths: Vec::new(),
+            dirty_in_prereq_paths: Vec::new(),
             summary: "no git repository".to_string(),
         };
     }
@@ -501,15 +501,15 @@ fn probe_git_audit_info(
     let dirty_paths: Vec<String> = dirty_set.into_iter().collect();
     let dirty = !dirty_paths.is_empty();
 
-    let dirty_in_cone_paths: Vec<String> = match thread_filter {
+    let dirty_in_prereq_paths: Vec<String> = match thread_filter {
         Some(tf) => dirty_paths
             .iter()
-            .filter(|p| is_path_in_thread_cone(p, tf, cone_threads, cone_paths))
+            .filter(|p| is_path_in_thread_prereqs(p, tf, prereq_threads, prereq_paths))
             .cloned()
             .collect(),
         None => dirty_paths.clone(),
     };
-    let dirty_in_cone = !dirty_in_cone_paths.is_empty();
+    let dirty_in_prereqs = !dirty_in_prereq_paths.is_empty();
 
     let summary = if unborn {
         if dirty {
@@ -521,10 +521,10 @@ fn probe_git_audit_info(
         let short = short_commit.as_deref().unwrap_or("unknown");
         if !dirty {
             format!("{short} (clean)")
-        } else if thread_filter.is_some() && !dirty_in_cone {
+        } else if thread_filter.is_some() && !dirty_in_prereqs {
             format!("{short} (dirty; clean in thread prerequisites)")
         } else {
-            format!("{short} (dirty: {} path(s))", dirty_in_cone_paths.len())
+            format!("{short} (dirty: {} path(s))", dirty_in_prereq_paths.len())
         }
     };
 
@@ -534,9 +534,9 @@ fn probe_git_audit_info(
         short_commit,
         unborn,
         dirty,
-        dirty_in_cone,
+        dirty_in_prereqs,
         dirty_paths,
-        dirty_in_cone_paths,
+        dirty_in_prereq_paths,
         summary,
     }
 }
@@ -898,8 +898,8 @@ fn compute_math_merkle_root(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
     thread_filter: Option<&str>,
-    cone_threads: &BTreeSet<String>,
-    cone_cards: &BTreeSet<CardKey>,
+    prereq_threads: &BTreeSet<String>,
+    prereq_cards: &BTreeSet<CardKey>,
     sanitized_parse_errors: &[String],
 ) -> String {
     let mut h = Sha256::new();
@@ -908,13 +908,13 @@ fn compute_math_merkle_root(
         Some(t) => h.update(format!("SCOPE:thread:{t}\n").as_bytes()),
         None => h.update(b"SCOPE:all\n"),
     }
-    for t_slug in cone_threads {
+    for t_slug in prereq_threads {
         if let Some(td) = ws.threads.get(t_slug) {
             h.update(format!("THREAD:{t_slug}|MODE:{}\n", td.config.mode).as_bytes());
         }
     }
     let mut lean_cfg_rels: BTreeSet<String> = BTreeSet::new();
-    for key in cone_cards {
+    for key in prereq_cards {
         let Some(td) = ws.threads.get(&key.thread) else {
             continue;
         };
@@ -1007,16 +1007,16 @@ fn collect_integrity_and_parse_errors(
     eval: &WorkspaceEvaluation,
     thread_filter: Option<&str>,
     in_scope_active: &BTreeSet<CardKey>,
-    cone_cards: &BTreeSet<CardKey>,
-    cone_threads: &BTreeSet<String>,
-    cone_paths: &BTreeSet<String>,
+    prereq_cards: &BTreeSet<CardKey>,
+    prereq_threads: &BTreeSet<String>,
+    prereq_paths: &BTreeSet<String>,
 ) -> (Vec<String>, Vec<String>) {
     let mut integrity_set: BTreeSet<String> = BTreeSet::new();
     let mut parse_err_set: BTreeSet<String> = BTreeSet::new();
 
     for conflict_path in scan_workspace_conflict_markers(&ws.root) {
         let in_scope = match thread_filter {
-            Some(tf) => is_path_in_thread_cone(&conflict_path, tf, cone_threads, cone_paths),
+            Some(tf) => is_path_in_thread_prereqs(&conflict_path, tf, prereq_threads, prereq_paths),
             None => true,
         };
         if in_scope {
@@ -1032,7 +1032,7 @@ fn collect_integrity_and_parse_errors(
         parse_err_set.insert(clean.clone());
         integrity_set.insert(format!("Parse error: {clean}"));
     }
-    for t_slug in cone_threads {
+    for t_slug in prereq_threads {
         if let Some(td) = ws.threads.get(t_slug) {
             for err in &td.parse_errors {
                 let clean = sanitize_audit_text(ws, err);
@@ -1145,10 +1145,10 @@ fn collect_integrity_and_parse_errors(
         }
     }
 
-    // Surface upstream cross-thread diagnostics and modified check scripts that live outside
-    // `in_scope_active` (in `cone_cards \ in_scope_active`) so `audit <downstream> --strict`
-    // cannot pass when an upstream premise has structural diagnostics or unreviewed check edits.
-    for key in cone_cards.difference(in_scope_active) {
+    // Surface prerequisite cross-thread diagnostics and modified check scripts that live outside
+    // `in_scope_active` (in `prereq_cards \ in_scope_active`) so `audit <thread> --strict`
+    // cannot pass when a prerequisite premise has structural diagnostics or unreviewed check edits.
+    for key in prereq_cards.difference(in_scope_active) {
         let Some(td) = ws.threads.get(&key.thread) else {
             continue;
         };
@@ -1536,17 +1536,17 @@ fn describe_excerpt_audit_status(
     }
 }
 
-fn collect_source_blast_radii(
+fn collect_source_dependents(
     ws: &Workspace,
     in_scope_active: &BTreeSet<CardKey>,
-    cone_cards: &BTreeSet<CardKey>,
+    prereq_cards: &BTreeSet<CardKey>,
 ) -> (Vec<ExcerptAuditRow>, Vec<BareSourceAuditRow>) {
     let rev_adj = build_reverse_adjacency(ws);
     let mut excerpt_seeds: BTreeMap<(String, String), BTreeSet<CardKey>> = BTreeMap::new();
     let mut bare_source_seeds: BTreeMap<String, (String, String, BTreeSet<CardKey>)> =
         BTreeMap::new();
 
-    for key in cone_cards {
+    for key in prereq_cards {
         let Some(td) = ws.threads.get(&key.thread) else {
             continue;
         };
@@ -1590,7 +1590,7 @@ fn collect_source_blast_radii(
 
     let mut excerpts = Vec::new();
     for ((sid, slug), seeds) in excerpt_seeds {
-        let mut affected = collect_downstream_cards(&rev_adj, seeds.iter().cloned());
+        let mut affected = collect_dependent_cards(&rev_adj, seeds.iter().cloned());
         affected.extend(seeds);
         let in_scope_affected: Vec<String> = affected
             .into_iter()
@@ -1607,7 +1607,7 @@ fn collect_source_blast_radii(
             title,
             status,
             provenance_tag,
-            blast_radius: in_scope_affected.len(),
+            dependent_count: in_scope_affected.len(),
             affected_cards: in_scope_affected,
         });
     }
@@ -1626,14 +1626,14 @@ fn collect_source_blast_radii(
     excerpts.sort_by(|a, b| {
         excerpt_rank(&a.status)
             .cmp(&excerpt_rank(&b.status))
-            .then_with(|| b.blast_radius.cmp(&a.blast_radius))
+            .then_with(|| b.dependent_count.cmp(&a.dependent_count))
             .then_with(|| a.source_id.cmp(&b.source_id))
             .then_with(|| a.excerpt_slug.cmp(&b.excerpt_slug))
     });
 
     let mut bare_sources = Vec::new();
     for (sid, (provenance, citation, seeds)) in bare_source_seeds {
-        let mut affected = collect_downstream_cards(&rev_adj, seeds.iter().cloned());
+        let mut affected = collect_dependent_cards(&rev_adj, seeds.iter().cloned());
         affected.extend(seeds);
         let in_scope_affected: Vec<String> = affected
             .into_iter()
@@ -1647,13 +1647,13 @@ fn collect_source_blast_radii(
             source_id: sid,
             provenance,
             citation,
-            blast_radius: in_scope_affected.len(),
+            dependent_count: in_scope_affected.len(),
             affected_cards: in_scope_affected,
         });
     }
     bare_sources.sort_by(|a, b| {
-        b.blast_radius
-            .cmp(&a.blast_radius)
+        b.dependent_count
+            .cmp(&a.dependent_count)
             .then_with(|| a.source_id.cmp(&b.source_id))
     });
 
@@ -1679,7 +1679,7 @@ pub fn build_audit_report(
         |tf| [tf.to_string()].into_iter().collect(),
     );
 
-    // 1. Collect all active in-scope cards + transitive upstream cone (including cross-thread deps).
+    // 1. Collect all active in-scope cards + transitive prerequisites (including cross-thread deps).
     let mut in_scope_active: BTreeSet<CardKey> = BTreeSet::new();
     for t_slug in &in_scope_threads {
         if let Some(td) = ws.threads.get(t_slug) {
@@ -1691,22 +1691,22 @@ pub fn build_audit_report(
         }
     }
 
-    let cone = crate::workspace_ops::collect_card_cone_paths(
+    let prereqs = crate::workspace_ops::collect_card_prereq_paths(
         ws,
         in_scope_active.iter().cloned(),
-        crate::workspace_ops::ConePathOptions {
+        crate::workspace_ops::PrereqPathOptions {
             include_formal_thread_configs: true,
             include_evidence: true,
             include_transcripts: true,
             skip_dead_end_expansion: true,
             only_existing_deps: true,
             skip_audited_excerpt: true,
-            ..crate::workspace_ops::ConePathOptions::default()
+            ..crate::workspace_ops::PrereqPathOptions::default()
         },
     );
-    let (cone_cards, cone_paths) = (cone.cards, cone.paths);
-    let mut cone_threads = in_scope_threads.clone();
-    cone_threads.extend(cone.threads);
+    let (prereq_cards, prereq_paths) = (prereqs.cards, prereqs.paths);
+    let mut prereq_threads = in_scope_threads.clone();
+    prereq_threads.extend(prereqs.threads);
 
     // 2. Structural & workspace integrity errors (top of Section 0).
     let (sanitized_parse_errors, integrity_errors) = collect_integrity_and_parse_errors(
@@ -1714,9 +1714,9 @@ pub fn build_audit_report(
         eval,
         thread_filter,
         &in_scope_active,
-        &cone_cards,
-        &cone_threads,
-        &cone_paths,
+        &prereq_cards,
+        &prereq_threads,
+        &prereq_paths,
     );
 
     // 3. Deterministic math_merkle_root and Git audit status.
@@ -1724,12 +1724,12 @@ pub fn build_audit_report(
         ws,
         eval,
         thread_filter,
-        &cone_threads,
-        &cone_cards,
+        &prereq_threads,
+        &prereq_cards,
         &sanitized_parse_errors,
     );
     let short_math_root = math_merkle_root[..12.min(math_merkle_root.len())].to_string();
-    let git = probe_git_audit_info(ws, thread_filter, &cone_threads, &cone_paths);
+    let git = probe_git_audit_info(ws, thread_filter, &prereq_threads, &prereq_paths);
 
     // 4. Classify active claims, revisions, referee scrutiny, and check rigor summary.
     let ClaimAuditSummaries {
@@ -1740,8 +1740,8 @@ pub fn build_audit_report(
         checks_summary,
     } = collect_claim_audit_summaries(ws, eval, drivers, &in_scope_active);
 
-    // 5. Transitive excerpt & bare-source blast radius.
-    let (excerpts, bare_sources) = collect_source_blast_radii(ws, &in_scope_active, &cone_cards);
+    // 5. Transitive excerpt & bare-source dependent counts.
+    let (excerpts, bare_sources) = collect_source_dependents(ws, &in_scope_active, &prereq_cards);
 
     let strict_failed = !integrity_errors.is_empty() || !open_blockers.is_empty();
 
@@ -1802,17 +1802,17 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         report.math_merkle_root
     ));
     out.push_str(&format!("- **Git revision:** {}\n", report.git.summary));
-    if !report.git.dirty_in_cone_paths.is_empty() {
+    if !report.git.dirty_in_prereq_paths.is_empty() {
         let shown: Vec<&str> = report
             .git
-            .dirty_in_cone_paths
+            .dirty_in_prereq_paths
             .iter()
             .take(10)
             .map(String::as_str)
             .collect();
         let extra = report
             .git
-            .dirty_in_cone_paths
+            .dirty_in_prereq_paths
             .len()
             .saturating_sub(shown.len());
         let suffix = if extra > 0 {
@@ -1893,13 +1893,15 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         }
     }
 
-    // Section (2): External excerpts & cited sources by blast radius
-    out.push_str("\n## 2. Cited Excerpts & Sources (by Blast Radius)\n\n");
+    // Section (2): External excerpts & cited sources by dependent cards
+    out.push_str("\n## 2. Cited Excerpts & Sources (by Dependent Cards)\n\n");
     if report.excerpts.is_empty() && report.bare_sources.is_empty() {
         out.push_str("No external sources or excerpts cited in scope.\n");
     } else {
         if !report.excerpts.is_empty() {
-            out.push_str("| Excerpt | Status | Blast radius | Affected cards |\n| --- | --- | ---: | --- |\n");
+            out.push_str(
+                "| Excerpt | Status | Dependents | Affected cards |\n| --- | --- | ---: | --- |\n",
+            );
             for ex in &report.excerpts {
                 let cards_preview: Vec<String> = ex
                     .affected_cards
@@ -1919,7 +1921,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
                     ex.excerpt_slug,
                     md_inline_cell(&ex.title, true),
                     md_inline_cell(&ex.provenance_tag, true),
-                    ex.blast_radius,
+                    ex.dependent_count,
                     cards_preview.join(", "),
                     suffix
                 ));
@@ -1933,7 +1935,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
                     bs.source_id,
                     bs.provenance,
                     bs.citation,
-                    bs.blast_radius,
+                    bs.dependent_count,
                     bs.affected_cards.join("`, `")
                 ));
             }
@@ -2151,7 +2153,7 @@ mod tests {
             "+++\ntitle = \"Claim One\"\ndeps = [\"t2/def1\"]\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nStatement one.\n\n## Proof\n\nProof one.\n",
         )
         .unwrap();
-        // c2 & c3 form a diamond below c1 -> blast radius of paper25#ex_slug in t1 must count {c1, c2, c3, c4} = 4 without double-counting c4!
+        // c2 & c3 form a diamond below c1 -> dependents of paper25#ex_slug in t1 must count {c1, c2, c3, c4} = 4 without double-counting c4!
         fs::write(
             root.join("threads/t1/cards/c2.md"),
             "+++\ntitle = \"Claim Two\"\ndeps = [\"c1\"]\n+++\n\n## Statement\n\nStatement two.\n\n## Proof\n\nProof two.\n",
@@ -2253,10 +2255,13 @@ mod tests {
         assert_eq!(c.tier_0_blocked_or_open, 3);
         assert!(rep_t1.strict_failed);
 
-        // Transitive excerpt blast radius walks cross-thread t2/def1 and context excerpt without diamond double-counting!
+        // Transitive excerpt dependent count walks cross-thread t2/def1 and context excerpt without diamond double-counting!
         assert_eq!(rep_t1.excerpts.len(), 2);
         for ex_row in &rep_t1.excerpts {
-            assert_eq!(ex_row.blast_radius, 4, "diamond must count 4 unique cards");
+            assert_eq!(
+                ex_row.dependent_count, 4,
+                "diamond must count 4 unique cards"
+            );
             assert_eq!(ex_row.status, "draft");
         }
 
@@ -2289,7 +2294,7 @@ mod tests {
         let rep_after_notes = build_audit_report(&ws3, &eval3, &drivers, Some("t1")).unwrap();
         assert_eq!(rep_after_notes.math_merkle_root, root_before);
 
-        // Dirty file strictly outside t1's cone shows `(dirty; clean in thread cone)`
+        // Dirty file strictly outside t1's prerequisites shows `(dirty; clean in thread prerequisites)`
         run_git(root, &["checkout", "--", "threads/t1/cards/c1.md"]);
         fs::write(
             root.join("threads/t2/cards/unrelated.md"),
@@ -2300,7 +2305,7 @@ mod tests {
         let eval4 = evaluate_workspace(&ws4);
         let rep_dirty_out = build_audit_report(&ws4, &eval4, &drivers, Some("t1")).unwrap();
         assert!(rep_dirty_out.git.dirty);
-        assert!(!rep_dirty_out.git.dirty_in_cone);
+        assert!(!rep_dirty_out.git.dirty_in_prereqs);
         assert!(
             rep_dirty_out
                 .git
@@ -2618,7 +2623,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_excludes_dead_ends_from_blast_radius_and_tracks_cited_transcript_conflicts() {
+    fn audit_excludes_dead_ends_from_dependents_and_tracks_cited_transcript_conflicts() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         init_workspace(root, "audit-tr", "t1", VerificationMode::Informal).unwrap();
@@ -2689,8 +2694,8 @@ mod tests {
             .find(|b| b.source_id == "lec1")
             .unwrap();
         assert_eq!(
-            lec_row.blast_radius, 1,
-            "dead_end must not inflate blast_radius on lec1: {:?}",
+            lec_row.dependent_count, 1,
+            "dead_end must not inflate dependent_count on lec1: {:?}",
             lec_row.affected_cards
         );
         assert!(

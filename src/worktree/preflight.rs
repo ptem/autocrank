@@ -353,15 +353,15 @@ async fn git_identity_configured(root: &Path) -> bool {
 }
 
 fn collect_target_relevant_paths(ws: &Workspace, th_slug: &str, card_id: &str) -> BTreeSet<String> {
-    crate::workspace_ops::collect_card_cone_paths(
+    crate::workspace_ops::collect_card_prereq_paths(
         ws,
         [CardKey::new(th_slug, card_id)],
-        crate::workspace_ops::ConePathOptions {
+        crate::workspace_ops::PrereqPathOptions {
             include_global_configs: true,
             include_thread_configs: true,
             include_evidence: true,
             include_routes: true,
-            ..crate::workspace_ops::ConePathOptions::default()
+            ..crate::workspace_ops::PrereqPathOptions::default()
         },
     )
     .paths

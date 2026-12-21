@@ -8,9 +8,9 @@ use crate::workspace::{
 use std::collections::BTreeSet;
 use std::process::Command;
 
-/// Policy knobs for `collect_card_cone_paths`, keeping each caller's cone semantics explicit.
+/// Policy knobs for `collect_card_prereq_paths`, keeping each caller's prerequisite semantics explicit.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ConePathOptions {
+pub(crate) struct PrereqPathOptions {
     pub include_global_configs: bool,
     pub include_thread_configs: bool,
     pub include_formal_thread_configs: bool,
@@ -24,7 +24,7 @@ pub(crate) struct ConePathOptions {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CardConePaths {
+pub(crate) struct CardPrereqPaths {
     pub cards: BTreeSet<CardKey>,
     pub threads: BTreeSet<String>,
     pub paths: BTreeSet<String>,
@@ -93,14 +93,14 @@ pub(crate) fn collect_card_artifact_paths(
     }
 }
 
-/// Walk the transitive upstream card, artifact, excerpt, and optional evidence/transcript cone
+/// Walk the transitive prerequisite card, artifact, excerpt, and optional evidence/transcript paths
 /// starting from `seeds` according to `opts`.
-pub(crate) fn collect_card_cone_paths(
+pub(crate) fn collect_card_prereq_paths(
     ws: &Workspace,
     seeds: impl IntoIterator<Item = CardKey>,
-    opts: ConePathOptions,
-) -> CardConePaths {
-    let mut result = CardConePaths::default();
+    opts: PrereqPathOptions,
+) -> CardPrereqPaths {
+    let mut result = CardPrereqPaths::default();
     if opts.include_global_configs {
         for global in [
             "project.toml",
@@ -240,23 +240,27 @@ pub(crate) fn collect_card_cone_paths(
 }
 
 /// Returns `Some(HEAD_sha)` when `threads/<thread>/cards/<card_id>.md` is tracked in `HEAD`
-/// and every math-relevant path in its transitive dependency/excerpt/check cone (excluding
+/// and every math-relevant path in its transitive prerequisite/excerpt/check set (excluding
 /// `.evidence/` and `routes.toml`) has zero uncommitted or untracked changes.
-pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) -> Option<String> {
+pub fn git_head_if_card_prereqs_clean(
+    ws: &Workspace,
+    thread: &str,
+    card_id: &str,
+) -> Option<String> {
     let head = git_rev_parse_head(&ws.root)?;
     let card_rel = format!("threads/{thread}/cards/{card_id}.md");
     if !git_path_in_head(&ws.root, &card_rel) {
         return None;
     }
 
-    let cone = collect_card_cone_paths(
+    let prereqs = collect_card_prereq_paths(
         ws,
         [CardKey::new(thread, card_id)],
-        ConePathOptions {
+        PrereqPathOptions {
             include_global_configs: true,
             include_thread_configs: true,
             include_check_dirs: true,
-            ..ConePathOptions::default()
+            ..PrereqPathOptions::default()
         },
     );
 
@@ -264,7 +268,7 @@ pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) 
     cmd.arg("-C")
         .arg(&ws.root)
         .args(["status", "--porcelain=v1", "--untracked-files=all", "--"]);
-    for p in &cone.paths {
+    for p in &prereqs.paths {
         cmd.arg(p);
     }
     let status = cmd.output().ok()?;

@@ -131,8 +131,8 @@ pub struct SourceIndexItem {
     pub bare_cites: usize,
     pub threads: Vec<String>,
     pub manuscripts: Vec<String>,
-    pub blast_direct: usize,
-    pub blast_total: usize,
+    pub direct_dependents: usize,
+    pub total_dependents: usize,
     pub excerpts: Vec<ExcerptIndexItem>,
 }
 
@@ -364,7 +364,7 @@ fn build_source_index_item(
     src: &LibrarySource,
     maps: &ReverseCitationMaps,
     ms_cites: &WorkspaceManuscriptCitations,
-    blast_radii: &BTreeMap<String, (usize, usize, bool)>,
+    source_dependents: &BTreeMap<String, (usize, usize, bool)>,
     etag_buf: &mut String,
 ) -> (SourceIndexItem, Vec<String>) {
     let meta = parse_source_meta(sid, src);
@@ -398,7 +398,8 @@ fn build_source_index_item(
             }
         })
         .collect();
-    let (blast_direct, blast_total, _) = blast_radii.get(sid).copied().unwrap_or((0, 0, false));
+    let (direct_dependents, total_dependents, _) =
+        source_dependents.get(sid).copied().unwrap_or((0, 0, false));
     let (title, authors, year, cite_key, surnames) = (
         meta.title,
         meta.authors,
@@ -602,8 +603,8 @@ fn build_source_index_item(
             bare_cites,
             threads: src_thr,
             manuscripts: src_ms,
-            blast_direct,
-            blast_total,
+            direct_dependents,
+            total_dependents,
             excerpts,
         },
         surnames,
@@ -650,7 +651,7 @@ fn build_library_snapshot_inner(
         }
     };
     let maps = collect_reverse_citation_maps(ws, eval, &card_href);
-    let blast_radii = crate::frontier::precompute_source_blast_radii(ws);
+    let source_dependents = crate::frontier::precompute_source_dependents(ws);
     let threads: Vec<ThreadBrief> = ws
         .threads
         .iter()
@@ -718,8 +719,15 @@ fn build_library_snapshot_inner(
     let mut sources = Vec::with_capacity(ws.library.index.sources.len());
     let mut surnames_per_source = Vec::with_capacity(ws.library.index.sources.len());
     for (sid, src) in &ws.library.index.sources {
-        let (item, surnames) =
-            build_source_index_item(ws, sid, src, &maps, ms_cites, &blast_radii, &mut etag_buf);
+        let (item, surnames) = build_source_index_item(
+            ws,
+            sid,
+            src,
+            &maps,
+            ms_cites,
+            &source_dependents,
+            &mut etag_buf,
+        );
         sources.push(item);
         surnames_per_source.push(surnames);
     }

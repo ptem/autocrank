@@ -1840,11 +1840,11 @@
       sendStructure({ op: "place_card", card_ref: placeCard, container: ui.focalSecId ? ("sec:" + ui.focalSecId) : "" });
       return;
     }
-    var placeCone = el.getAttribute("data-ms-place-cone");
-    if (placeCone) {
+    var placePrereqs = el.getAttribute("data-ms-place-prereqs");
+    if (placePrereqs) {
       ui.ghostPopOpen = false;
-      var pc = placeCone.split("|");
-      var payload = { op: "place_card_cone", card_ref: pc[0], container: pc[1] || (ui.focalSecId ? ("sec:" + ui.focalSecId) : "") };
+      var pc = placePrereqs.split("|");
+      var payload = { op: "place_card_prereqs", card_ref: pc[0], container: pc[1] || (ui.focalSecId ? ("sec:" + ui.focalSecId) : "") };
       if (pc[2] !== undefined && pc[2] !== "") payload.index = parseInt(pc[2], 10);
       sendStructure(payload);
       return;

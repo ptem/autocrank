@@ -48,27 +48,27 @@ pub struct FrontierItem {
     pub state: EpistemicState,
     pub label: String,
     pub short_hash: String,
-    /// Number of unique active downstream cards that transitively depend on this card
-    /// (in-cone count when scoped by `--for <card>`, workspace-wide otherwise).
+    /// Number of unique active dependent cards that transitively depend on this card
+    /// (within prerequisites when scoped by `--for <card>`, workspace-wide otherwise).
     pub unblocks_count: usize,
     pub detail: String,
     pub suggested_action: String,
 }
 
-/// Collect the upstream dependency cone of `target` (inclusive of `target`), cycle-safe and
-/// cross-thread aware. Returns an empty cone when `target` itself is inactive or a `dead_end`,
+/// Collect the transitive prerequisites of `target` (inclusive of `target`), cycle-safe and
+/// cross-thread aware. Returns an empty set when `target` itself is inactive or a `dead_end`,
 /// and stops traversal at inactive (`parked`/`superseded`/`abandoned`) or `dead_end` cards so
 /// broken active dependents are surfaced without surfacing parked or pruned subtrees.
-pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardKey> {
-    let mut cone = BTreeSet::new();
+pub fn collect_prereqs(ws: &Workspace, target: &CardKey) -> BTreeSet<CardKey> {
+    let mut prereqs = BTreeSet::new();
     let Some(target_doc) = ws.card(&target.thread, &target.card) else {
-        return cone;
+        return prereqs;
     };
     if !target_doc.is_active_work_card() {
-        return cone;
+        return prereqs;
     }
     let mut q = VecDeque::new();
-    if cone.insert(target.clone()) {
+    if prereqs.insert(target.clone()) {
         q.push_back(target.clone());
     }
     while let Some(cur) = q.pop_front() {
@@ -81,26 +81,26 @@ pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardK
         for raw_dep in &doc.frontmatter.deps {
             let (dt, dc) = parse_card_ref(&cur.thread, raw_dep);
             let dk = CardKey::new(dt, dc);
-            if cone.insert(dk.clone()) {
+            if prereqs.insert(dk.clone()) {
                 q.push_back(dk);
             }
         }
     }
-    cone
+    prereqs
 }
 
 /// Count `(direct_citers, total_affected_cards)` across direct citers and their transitive
-/// downstream `deps` cone for a Library source `source_id`, plus whether any affected card
+/// dependents for a Library source `source_id`, plus whether any affected card
 /// currently holds check, referee, or human sign-off receipts that would stale on a `citation`
 /// change. Includes inactive (`parked`/`superseded`/`abandoned`) citers because `compute_hash`
-/// still hashes upstream `deps` regardless of lifecycle.
-fn blast_radius_for_direct(
+/// still hashes prerequisite `deps` regardless of lifecycle.
+fn dependents_for_direct(
     ws: &Workspace,
     rev_all: &BTreeMap<CardKey, Vec<CardKey>>,
     direct: &BTreeSet<CardKey>,
 ) -> (usize, usize, bool) {
     let mut all = direct.clone();
-    all.extend(collect_downstream_cards(rev_all, direct.iter().cloned()));
+    all.extend(collect_dependent_cards(rev_all, direct.iter().cloned()));
     let has_receipts = all.iter().any(|k| {
         ws.threads
             .get(&k.thread)
@@ -112,9 +112,9 @@ fn blast_radius_for_direct(
     (direct.len(), all.len(), has_receipts)
 }
 
-/// Precompute `(direct_citers, total_downstream_affected, any_has_receipts)` for every cited
+/// Precompute `(direct_citers, total_dependents_affected, any_has_receipts)` for every cited
 /// source in one single $O(V + E)$ reverse-adjacency pass (instead of rebuilding `rev_all` per source).
-pub fn precompute_source_blast_radii(ws: &Workspace) -> BTreeMap<String, (usize, usize, bool)> {
+pub fn precompute_source_dependents(ws: &Workspace) -> BTreeMap<String, (usize, usize, bool)> {
     let mut rev_all: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
     let mut direct_by_src: BTreeMap<String, BTreeSet<CardKey>> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
@@ -141,12 +141,12 @@ pub fn precompute_source_blast_radii(ws: &Workspace) -> BTreeMap<String, (usize,
     }
     direct_by_src
         .into_iter()
-        .map(|(sid, direct)| (sid, blast_radius_for_direct(ws, &rev_all, &direct)))
+        .map(|(sid, direct)| (sid, dependents_for_direct(ws, &rev_all, &direct)))
         .collect()
 }
 
-pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, usize, bool) {
-    precompute_source_blast_radii(ws)
+pub fn source_citation_dependents(ws: &Workspace, source_id: &str) -> (usize, usize, bool) {
+    precompute_source_dependents(ws)
         .remove(source_id)
         .unwrap_or((0, 0, false))
 }
@@ -172,9 +172,9 @@ pub fn build_reverse_adjacency(ws: &Workspace) -> BTreeMap<CardKey, Vec<CardKey>
     rev_adj
 }
 
-/// Collect every unique active downstream card transitively reachable from `seeds` via `rev_adj`
+/// Collect every unique active dependent card transitively reachable from `seeds` via `rev_adj`
 /// (excluding the seeds themselves unless reachable via a cycle).
-pub fn collect_downstream_cards(
+pub fn collect_dependent_cards(
     rev_adj: &BTreeMap<CardKey, Vec<CardKey>>,
     seeds: impl IntoIterator<Item = CardKey>,
 ) -> BTreeSet<CardKey> {
@@ -217,7 +217,7 @@ pub fn compute_next_frontier(
 /// upward across threads from active downstream `Claim` dependents; `Low` stays direct).
 pub fn compute_effective_priorities(
     ws: &Workspace,
-    cone: Option<&BTreeSet<CardKey>>,
+    prereqs: Option<&BTreeSet<CardKey>>,
 ) -> BTreeMap<CardKey, crate::model::CardPriority> {
     let mut inherited_high: BTreeSet<CardKey> = BTreeSet::new();
     let mut queue: VecDeque<CardKey> = VecDeque::new();
@@ -231,7 +231,7 @@ pub fn compute_effective_priorities(
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
-            if cone.is_some_and(|c| !c.contains(&key)) {
+            if prereqs.is_some_and(|c| !c.contains(&key)) {
                 continue;
             }
             if inherited_high.insert(key.clone()) {
@@ -327,7 +327,7 @@ fn is_upstream_tree_ready(
 struct FrontierItemCtx<'a> {
     ws: &'a Workspace,
     rev_adj: &'a BTreeMap<CardKey, Vec<CardKey>>,
-    cone: Option<&'a BTreeSet<CardKey>>,
+    prereqs: Option<&'a BTreeSet<CardKey>>,
 }
 
 struct ClassifiedFrontierCard {
@@ -345,14 +345,14 @@ fn build_frontier_item(
     classified: ClassifiedFrontierCard,
 ) -> FrontierItem {
     let key = CardKey::new(t_slug, c_id);
-    let ds = collect_downstream_cards(ctx.rev_adj, [key]);
-    let unblocks_count = match ctx.cone {
+    let ds = collect_dependent_cards(ctx.rev_adj, [key]);
+    let unblocks_count = match ctx.prereqs {
         Some(c) => ds.iter().filter(|k| c.contains(*k)).count(),
         None => ds.len(),
     };
     let priority = if doc.frontmatter.priority == crate::model::CardPriority::High
         || ds.iter().any(|dk| {
-            ctx.cone.is_none_or(|c| c.contains(dk))
+            ctx.prereqs.is_none_or(|c| c.contains(dk))
                 && ctx.ws.card(&dk.thread, &dk.card).is_some_and(|d| {
                     d.frontmatter.lifecycle == Lifecycle::Active
                         && d.frontmatter.kind == CardKind::Claim
@@ -567,9 +567,9 @@ fn classify_open_unblocked_claim(
     }
 }
 
-/// Cone-aware variant of `compute_next_frontier`. When `target` is `Some`, restricts the frontier
-/// to `collect_upstream_cone(ws, target)` across threads (ignoring `thread_filter` so cross-thread
-/// upstream blockers are never hidden) and ranks ties by in-cone downstream count.
+/// Prerequisite-scoped variant of `compute_next_frontier`. When `target` is `Some`, restricts the
+/// frontier to `collect_prereqs(ws, target)` across threads (ignoring `thread_filter` so
+/// cross-thread prerequisite blockers are never hidden) and ranks ties by in-scope dependent count.
 pub fn compute_next_frontier_for(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
@@ -577,18 +577,18 @@ pub fn compute_next_frontier_for(
     target: Option<&CardKey>,
 ) -> Vec<FrontierItem> {
     let rev_adj = build_reverse_adjacency(ws);
-    let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
+    let prereqs: Option<BTreeSet<CardKey>> = target.map(|t| collect_prereqs(ws, t));
     let item_ctx = FrontierItemCtx {
         ws,
         rev_adj: &rev_adj,
-        cone: cone.as_ref(),
+        prereqs: prereqs.as_ref(),
     };
 
     let mut ready_memo = BTreeMap::new();
     let mut items = Vec::new();
 
     for (t_slug, td) in &ws.threads {
-        if cone.is_none() {
+        if prereqs.is_none() {
             if let Some(tf) = thread_filter {
                 if t_slug != tf {
                     continue;
@@ -597,14 +597,15 @@ pub fn compute_next_frontier_for(
                 continue;
             }
         }
-        let settled_default_skip =
-            cone.is_none() && thread_filter.is_none() && td.config.status == ThreadStatus::Settled;
+        let settled_default_skip = prereqs.is_none()
+            && thread_filter.is_none()
+            && td.config.status == ThreadStatus::Settled;
         for (c_id, doc) in &td.claims {
             if !doc.is_active_work_card() {
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
-            if cone.as_ref().is_some_and(|c| !c.contains(&key)) {
+            if prereqs.as_ref().is_some_and(|c| !c.contains(&key)) {
                 continue;
             }
             let Some(st) = eval.card(t_slug, c_id) else {
@@ -787,8 +788,8 @@ pub fn check_card_cookable(
     Ok(())
 }
 
-mod cones;
-pub use cones::{
+mod prereqs;
+pub use prereqs::{
     compute_card_ancestors, compute_card_direct_deps, compute_open_upstream_deps,
     compute_open_upstream_previews,
 };
@@ -809,13 +810,13 @@ pub struct SignoffItem {
     pub suspect_excerpts: Vec<(String, String)>,
     pub direct_excerpts: Vec<(String, String)>,
     pub direct_count: usize,
-    /// Number of unique active downstream cards transitively tainted by this root card.
-    pub blast_radius: usize,
+    /// Number of unique active dependent cards transitively tainted by this root card.
+    pub dependent_count: usize,
 }
 
 /// Compute the deterministic human sign-off queue: root active cards introducing direct
 /// `HumanSignoff` or `SuspectSource` taints, sorted by `is_suspect` first then transitive
-/// `blast_radius` descending.
+/// `dependent_count` descending.
 pub fn compute_signoff_queue(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
@@ -824,7 +825,7 @@ pub fn compute_signoff_queue(
     compute_signoff_queue_for(ws, eval, thread_filter, None)
 }
 
-/// Cone-aware variant of `compute_signoff_queue` (used by `autocrank next --for <card>`).
+/// Prerequisite-scoped variant of `compute_signoff_queue` (used by `autocrank next --for <card>`).
 pub fn compute_signoff_queue_for(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
@@ -832,10 +833,10 @@ pub fn compute_signoff_queue_for(
     target: Option<&CardKey>,
 ) -> Vec<SignoffItem> {
     let rev_adj = build_reverse_adjacency(ws);
-    let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
-    let count_downstream = |start: &CardKey| -> usize {
-        let ds = collect_downstream_cards(&rev_adj, [start.clone()]);
-        match cone {
+    let prereqs: Option<BTreeSet<CardKey>> = target.map(|t| collect_prereqs(ws, t));
+    let count_dependents = |start: &CardKey| -> usize {
+        let ds = collect_dependent_cards(&rev_adj, [start.clone()]);
+        match prereqs {
             Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
             None => ds.len(),
         }
@@ -843,7 +844,7 @@ pub fn compute_signoff_queue_for(
 
     let mut items = Vec::new();
     for (t_slug, td) in &ws.threads {
-        if cone.is_none() {
+        if prereqs.is_none() {
             if let Some(tf) = thread_filter {
                 if t_slug != tf {
                     continue;
@@ -857,7 +858,7 @@ pub fn compute_signoff_queue_for(
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
-            if let Some(ref c) = cone
+            if let Some(ref c) = prereqs
                 && !c.contains(&key)
             {
                 continue;
@@ -908,7 +909,7 @@ pub fn compute_signoff_queue_for(
                 suspect_excerpts,
                 direct_excerpts,
                 direct_count,
-                blast_radius: count_downstream(&key),
+                dependent_count: count_dependents(&key),
             });
         }
     }
@@ -917,7 +918,7 @@ pub fn compute_signoff_queue_for(
         (b.is_suspect || b.is_abstained)
             .cmp(&(a.is_suspect || a.is_abstained))
             .then_with(|| b.is_suspect.cmp(&a.is_suspect))
-            .then_with(|| b.blast_radius.cmp(&a.blast_radius))
+            .then_with(|| b.dependent_count.cmp(&a.dependent_count))
             .then_with(|| b.direct_count.cmp(&a.direct_count))
             .then_with(|| a.thread.cmp(&b.thread))
             .then_with(|| a.card.cmp(&b.card))
@@ -982,15 +983,15 @@ mod tests {
     }
 
     #[test]
-    fn cone_frontier_high_inheritance_in_cone_unblocks_and_citation_blast_radius() {
+    fn prereq_frontier_high_inheritance_in_scope_unblocks_and_citation_dependents() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        init_workspace(root, "cone-prio", "t1", VerificationMode::Informal).unwrap();
+        init_workspace(root, "prereq-prio", "t1", VerificationMode::Informal).unwrap();
         create_thread(
             root,
             "t2",
             "Thread Two",
-            "Cone goal",
+            "Target goal",
             VerificationMode::Informal,
         )
         .unwrap();
@@ -1064,8 +1065,8 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            root.join("threads/t2/cards/off-cone.md"),
-            "+++\ntitle = \"Off Cone\"\npriority = \"high\"\nsources = [\"serre#thm-1\"]\n+++\n\n## Statement\n\nOff cone.\n\n## Proof\n\nTODO.\n",
+            root.join("threads/t2/cards/off-target.md"),
+            "+++\ntitle = \"Off Target\"\npriority = \"high\"\nsources = [\"serre#thm-1\"]\n+++\n\n## Statement\n\nOutside prerequisites.\n\n## Proof\n\nTODO.\n",
         )
         .unwrap();
         fs::write(
@@ -1104,17 +1105,17 @@ mod tests {
         assert!(pos_a_ws < pos_b_ws && pos_b_ws < pos_low_ws);
 
         let target = CardKey::new("t2", "goal");
-        let cone_frontier = compute_next_frontier_for(&ws, &eval, Some("t2"), Some(&target));
-        let cone_ids: Vec<&str> = cone_frontier.iter().map(|f| f.card.as_str()).collect();
-        assert_eq!(cone_ids, vec!["root-b", "root-a"]);
-        assert_eq!(cone_frontier[0].unblocks_count, 3);
-        assert_eq!(cone_frontier[1].unblocks_count, 2);
+        let scoped_frontier = compute_next_frontier_for(&ws, &eval, Some("t2"), Some(&target));
+        let scoped_ids: Vec<&str> = scoped_frontier.iter().map(|f| f.card.as_str()).collect();
+        assert_eq!(scoped_ids, vec!["root-b", "root-a"]);
+        assert_eq!(scoped_frontier[0].unblocks_count, 3);
+        assert_eq!(scoped_frontier[1].unblocks_count, 2);
 
-        let cone_signoff = compute_signoff_queue_for(&ws, &eval, Some("t2"), Some(&target));
-        assert!(cone_signoff.iter().any(|s| s.card == "root-a"));
-        assert!(!cone_signoff.iter().any(|s| s.card == "off-cone"));
+        let scoped_signoff = compute_signoff_queue_for(&ws, &eval, Some("t2"), Some(&target));
+        assert!(scoped_signoff.iter().any(|s| s.card == "root-a"));
+        assert!(!scoped_signoff.iter().any(|s| s.card == "off-target"));
 
-        let (direct, total, has_receipts) = source_citation_blast_radius(&ws, "serre");
+        let (direct, total, has_receipts) = source_citation_dependents(&ws, "serre");
         assert_eq!((direct, total, has_receipts), (2, 6, false));
 
         fs::write(
@@ -1162,17 +1163,17 @@ mod tests {
             low3.unblocks_count, 1,
             "DeadEnd must not inflate unblocks_count"
         );
-        let dead_cone =
+        let dead_prereqs =
             compute_next_frontier_for(&ws3, &eval3, None, Some(&CardKey::new("t1", "dead-hi")));
         assert!(
-            dead_cone.is_empty(),
-            "next --for <dead_end> must return empty cone"
+            dead_prereqs.is_empty(),
+            "next --for <dead_end> must return empty frontier"
         );
-        let (dir_p, tot_p, has_rec_p) = source_citation_blast_radius(&ws3, "serre");
+        let (dir_p, tot_p, has_rec_p) = source_citation_dependents(&ws3, "serre");
         assert_eq!(
             (dir_p, tot_p, has_rec_p),
             (3, 7, true),
-            "parked citer with receipt must count in source_citation_blast_radius"
+            "parked citer with receipt must count in source_citation_dependents"
         );
     }
 }

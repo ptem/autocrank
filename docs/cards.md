@@ -28,7 +28,7 @@
 In the Board view above:
 - The **left source column** shows Library `SRC` cards with a left vertical bar. Multi-excerpt sources collapse into one `SRC · PDF` or `SRC · TEX` stack showing `verified/total VER`.
 - The **main graph** shows Thread cards (`DEF`, `EX`, `CLAIM`) with a top horizontal bar.
-- Clicking a card pins its upstream dependencies and downstream blast radius, dims unrelated cards, and loads the rendered card into the full-width KaTeX preview drawer at the bottom.
+- Clicking a card pins its dependency chain (prerequisites and dependents), dims unrelated cards, and loads the rendered card into the full-width KaTeX preview drawer at the bottom.
 
 ![Expanded scrollable source container in the left Board column showing five visible SRC cards, live-bending dashed citation arrows, and a standalone red suspect SRC card](./images/cards-board-sources.png)
 
@@ -177,7 +177,7 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
    - **Stops at `SUSP` suspect sources.** If an agent or human flags a cited Library card as suspect, every downstream Thread card pauses and stays out of `next` and Cook until a human clears the flag or the dependency changes.
 
 2. **Human Sign-off Queue (**Sign-off (`V`)** on Board, Cards drawer `Sign-off` filter, and Library `Todo` / `Susp` filters):**
-   - Lists root Library cards that need human review, ordered with `SUSP` suspect sources first and then by downstream blast radius.
+   - Lists root Library cards that need human review, ordered with `SUSP` suspect sources first and then by dependent card count.
    - Verifying an unchanged `DRAFT` or `OCR` Library card clears `SRC?` (`sgn`) across every downstream Thread card immediately **without re-running blind referees**, because `autocrank` hashes excerpt text independently of its verification status.
 
 ![Human sign-off queue modal on the Board listing a suspect source with Clear suspect and draft or OCR excerpts with Open PDF verifier and Mark verified controls](./images/cards-signoff-modal.png)

@@ -81,7 +81,7 @@ pub(super) fn render_board_swarm_modal(
                 String::new()
             };
             format!(
-                " &middot; open upstream: {}{suffix}",
+                " &middot; open prerequisites: {}{suffix}",
                 escape_html(&open_up.join(", "))
             )
         };

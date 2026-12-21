@@ -54,7 +54,7 @@ pub use ops::{
     AbstractEdit, PlaceCardOpts, SectionBlockEdit, UpdateManuscriptMetaInput, add_prose_op,
     add_section_op, apply_section_block_edits, delete_prose_op, delete_section_op,
     find_item_location, move_dep_before_op, move_item_to_op, place_card_op,
-    place_card_with_cone_op, remove_card_at_op, remove_item_at_op, restore_stash_op,
+    place_card_with_prereqs_op, remove_card_at_op, remove_item_at_op, restore_stash_op,
     set_prose_setup_op, split_heading_op, update_manuscript_meta_op,
 };
 pub use precheck::extract_braced_args;

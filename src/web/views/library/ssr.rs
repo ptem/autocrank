@@ -125,7 +125,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       <label>Citation
         <input type="text" name="citation" id="lib-edit-citation" required />
       </label>
-      <div id="lib-edit-blast-warn" class="lib-edit-warn" hidden></div>
+      <div id="lib-edit-dependents-warn" class="lib-edit-warn" hidden></div>
       <div class="lib-dlg-grid-2">
         <label>Kind
           <select name="kind" id="lib-edit-kind">

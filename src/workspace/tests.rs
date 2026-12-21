@@ -658,7 +658,7 @@ fn create_card_from_excerpt_context_conventions_cycles_and_lock() {
 }
 
 #[test]
-fn context_shows_transitive_upstream_cone_and_bound_check_tails() {
+fn context_shows_transitive_prereqs_and_bound_check_tails() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     init_workspace(root, "ctx-demo", "t1", VerificationMode::Hybrid).unwrap();
@@ -1470,7 +1470,7 @@ Scratch remark.
 }
 
 #[test]
-fn core_workspace_primitives_kind_indent_open_questions_and_dirty_cone() {
+fn core_workspace_primitives_kind_indent_open_questions_and_dirty_prereqs() {
     // 1. rewrite_body_for_kind_change respects <= 3 space CommonMark bound on `## `.
     let dead_body = "\
 ## Approach
@@ -1521,7 +1521,7 @@ Keep [? nested [a, b] interval] too.
     );
 
     // 3. find_root, Workspace::load parse_errors, resolve_claim_ref, update_claim_link,
-    //    non-ASCII prior check failure context rendering, and dirty-cone git_head_if_card_cone_clean.
+    //    non-ASCII prior check failure context rendering, and dirty-prereq git_head_if_card_prereqs_clean.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     init_workspace(root, "ws-core", "t1", VerificationMode::Hybrid).unwrap();
@@ -1619,7 +1619,7 @@ Keep [? nested [a, b] interval] too.
     );
     fs::remove_file(root.join("threads/t1/cards/bad.md")).unwrap();
 
-    // git_head_if_card_cone_clean returns Some(head) when clean and None when card is dirty.
+    // git_head_if_card_prereqs_clean returns Some(head) when clean and None when card is dirty.
     let git = |args: &[&str]| {
         let st = Command::new("git")
             .current_dir(root)
@@ -1636,7 +1636,7 @@ Keep [? nested [a, b] interval] too.
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "seed"]);
     let ws_git = Workspace::load(root).unwrap();
-    assert!(git_head_if_card_cone_clean(&ws_git, "t1", "c1").is_some());
+    assert!(git_head_if_card_prereqs_clean(&ws_git, "t1", "c1").is_some());
     fs::write(
         root.join("threads/t1/cards/c1.md"),
         format!(
@@ -1645,11 +1645,11 @@ Keep [? nested [a, b] interval] too.
         ),
     )
     .unwrap();
-    assert!(git_head_if_card_cone_clean(&ws_git, "t1", "c1").is_none());
+    assert!(git_head_if_card_prereqs_clean(&ws_git, "t1", "c1").is_none());
 }
 
 #[test]
-fn atomic_write_permissions_exclusive_create_and_cone_dead_end_policy() {
+fn atomic_write_permissions_exclusive_create_and_prereq_dead_end_policy() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
@@ -1674,10 +1674,10 @@ fn atomic_write_permissions_exclusive_create_and_cone_dead_end_policy() {
     assert!(write_new_file_exclusive(&excl, b"overwrite").is_err());
     assert_eq!(fs::read_to_string(&excl).unwrap(), "original");
 
-    // 3. collect_card_cone_paths with skip_dead_end_expansion excludes DeadEnd cited sources
-    //    and upstream deps while retaining the DeadEnd card and its own checks.
+    // 3. collect_card_prereq_paths with skip_dead_end_expansion excludes DeadEnd cited sources
+    //    and prerequisite deps while retaining the DeadEnd card and its own checks.
     let ws_root = root.join("ws");
-    init_workspace(&ws_root, "cone-ws", "t1", VerificationMode::Hybrid).unwrap();
+    init_workspace(&ws_root, "prereq-ws", "t1", VerificationMode::Hybrid).unwrap();
     create_card(&ws_root, "t1", "live", "Live card", CardKind::Claim).unwrap();
     let (dead_slug, dead_path) = create_dead_end_card(
         &ws_root,
@@ -1705,20 +1705,20 @@ fn atomic_write_permissions_exclusive_create_and_cone_dead_end_policy() {
     .unwrap();
 
     let ws = Workspace::load(&ws_root).unwrap();
-    let cone = collect_card_cone_paths(
+    let prereqs = collect_card_prereq_paths(
         &ws,
         [crate::merkle::CardKey::new("t1", &dead_slug)],
-        ConePathOptions {
+        PrereqPathOptions {
             include_evidence: true,
             include_transcripts: true,
             skip_dead_end_expansion: true,
             only_existing_deps: true,
-            ..ConePathOptions::default()
+            ..PrereqPathOptions::default()
         },
     );
-    assert!(cone.paths.contains("threads/t1/cards/dead-branch.md"));
-    assert!(!cone.paths.contains("threads/t1/cards/live.md"));
-    assert!(!cone.paths.contains("library/excerpts/paper/ex1.md"));
+    assert!(prereqs.paths.contains("threads/t1/cards/dead-branch.md"));
+    assert!(!prereqs.paths.contains("threads/t1/cards/live.md"));
+    assert!(!prereqs.paths.contains("library/excerpts/paper/ex1.md"));
 }
 
 #[test]

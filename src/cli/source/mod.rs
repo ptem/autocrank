@@ -3,7 +3,7 @@ mod add;
 mod inspect;
 
 use crate::cli::resolve_root;
-use crate::frontier::source_citation_blast_radius;
+use crate::frontier::source_citation_dependents;
 use crate::library::{
     CreateExcerptOpts, EditSourceOpts, EffectiveExcerptStatus, attach_local_pdf, attach_transcript,
     attach_transcript_append, clear_source_scan_flags, create_excerpt_with_meta,
@@ -393,7 +393,7 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
         })?),
         None => None,
     };
-    let mut blast_note: Option<(usize, usize)> = None;
+    let mut dep_note: Option<(usize, usize)> = None;
     if let Some(ref new_cit) = citation {
         let lib = load_library(root);
         if let Some(existing) = lib.index.sources.get(&id)
@@ -401,14 +401,14 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
                 != crate::merkle::canonicalize_text(new_cit.trim())
             && let Ok(ws) = Workspace::load(root)
         {
-            let (direct, total, has_receipts) = source_citation_blast_radius(&ws, &id);
+            let (direct, total, has_receipts) = source_citation_dependents(&ws, &id);
             if has_receipts && !force {
                 bail!(
                     "editing `citation` on `{id}` changes Merkle hashes for {total} card(s) ({direct} direct) with existing receipts; re-run with `--force` to confirm"
                 );
             }
             if total > 0 {
-                blast_note = Some((direct, total));
+                dep_note = Some((direct, total));
             }
         }
     }
@@ -450,7 +450,7 @@ fn run_source_edit(root: &Path, args: SourceEditArgs) -> Result<()> {
             updated.provenance.label(),
             updated.citation
         );
-        if citation_changed && let Some((direct, total)) = blast_note {
+        if citation_changed && let Some((direct, total)) = dep_note {
             eprintln!(
                 "[note] `citation` changed on `{active_id}`; {total} citing card(s) ({direct} direct) will recompute Merkle hashes."
             );
@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn run_source_edit_validates_args_and_guards_citation_blast_radius_with_force() {
+    fn run_source_edit_validates_args_and_guards_citation_dependents_with_force() {
         let (dir, slug) = seed_source_workspace();
 
         // 1. Missing all metadata fields must fail.

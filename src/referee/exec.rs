@@ -595,7 +595,7 @@ pub struct RefereeTargetSnapshot {
     pub statement_hash: String,
     pub legacy_merkle_hashes: Vec<String>,
     pub check_file_hashes: BTreeMap<String, String>,
-    /// `HEAD` SHA when the card and its math-relevant cone had zero uncommitted changes at snapshot time.
+    /// `HEAD` SHA when the card and its math-relevant prerequisites had zero uncommitted changes at snapshot time.
     pub git_sha: Option<String>,
 }
 
@@ -693,7 +693,7 @@ pub(super) fn snapshot_target(
     let precheck = run_referee_prechecks(ws, td, eval, claim);
     let statement_hash =
         crate::merkle::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
-    let git_sha = crate::workspace_ops::git_head_if_card_cone_clean(ws, thread, claim);
+    let git_sha = crate::workspace_ops::git_head_if_card_prereqs_clean(ws, thread, claim);
     let snapshot = RefereeTargetSnapshot {
         thread: thread.to_string(),
         claim: claim.to_string(),

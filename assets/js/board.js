@@ -566,7 +566,7 @@
     if (frontierPeek) {
       nodeEls.forEach(function (el) {
         var isF = el.classList.contains("is-frontier");
-        el.classList.remove("is-selected", "cone-up", "cone-down", "cone-direct", "cone-trans");
+        el.classList.remove("is-selected", "chain-prereq", "chain-dep", "chain-direct", "chain-trans");
         el.classList.toggle("is-dim", !isF);
       });
       edgeEls.forEach(function (el) {
@@ -579,16 +579,16 @@
     var activeId = pinnedId || hoveredId;
     if (activeId && DATA.nodes[activeId]) {
       var info = DATA.nodes[activeId];
-      var cones = layers ? layers.getCones(activeId) : { upstream: info.upstream || [], downstream: info.downstream || [] };
-      var upSet = Object.create(null);
-      var downSet = Object.create(null);
+      var chain = layers ? layers.getDependencyChain(activeId) : { prereqs: info.prereqs || [], dependents: info.dependents || [] };
+      var prereqSet = Object.create(null);
+      var depSet = Object.create(null);
       var directSet = Object.create(null);
-      cones.upstream.forEach(function (x) {
-        upSet[x] = true;
+      chain.prereqs.forEach(function (x) {
+        prereqSet[x] = true;
         var stId = layers ? layers.getActiveStackForChild(x) : null;
-        if (stId) upSet[stId] = true;
+        if (stId) prereqSet[stId] = true;
       });
-      cones.downstream.forEach(function (x) { downSet[x] = true; });
+      chain.dependents.forEach(function (x) { depSet[x] = true; });
       edgeEls.forEach(function (el) {
         var f = el.getAttribute("data-from");
         var t = el.getAttribute("data-to");
@@ -599,22 +599,22 @@
       nodeEls.forEach(function (el) {
         var id = el.getAttribute("data-id");
         var isSel = id === activeId;
-        var isUp = !!upSet[id];
-        var isDown = !!downSet[id];
-        var inCone = !isSel && (isUp || isDown);
+        var isPrereq = !!prereqSet[id];
+        var isDep = !!depSet[id];
+        var inChain = !isSel && (isPrereq || isDep);
         el.classList.toggle("is-selected", isSel);
-        el.classList.toggle("cone-up", isUp);
-        el.classList.toggle("cone-down", isDown);
-        el.classList.toggle("cone-direct", inCone && !!directSet[id]);
-        el.classList.toggle("cone-trans", inCone && !directSet[id]);
-        el.classList.toggle("is-dim", !(isSel || isUp || isDown));
+        el.classList.toggle("chain-prereq", isPrereq);
+        el.classList.toggle("chain-dep", isDep);
+        el.classList.toggle("chain-direct", inChain && !!directSet[id]);
+        el.classList.toggle("chain-trans", inChain && !directSet[id]);
+        el.classList.toggle("is-dim", !(isSel || isPrereq || isDep));
       });
       edgeEls.forEach(function (el) {
         var f = el.getAttribute("data-from");
         var t = el.getAttribute("data-to");
-        var inUp = (upSet[f] || f === activeId) && (upSet[t] || t === activeId) && (t === activeId || upSet[t]);
-        var inDown = (downSet[f] || f === activeId) && (downSet[t] || t === activeId) && (f === activeId || downSet[f]);
-        var lit = inUp || inDown;
+        var inPrereq = (prereqSet[f] || f === activeId) && (prereqSet[t] || t === activeId) && (t === activeId || prereqSet[t]);
+        var inDep = (depSet[f] || f === activeId) && (depSet[t] || t === activeId) && (f === activeId || depSet[f]);
+        var lit = inPrereq || inDep;
         var isDirect = lit && (f === activeId || t === activeId);
         el.classList.toggle("is-lit", lit);
         el.classList.toggle("is-direct", isDirect);
@@ -653,8 +653,8 @@
       inspTitle.setAttribute("title", info.title);
       inspRef.textContent = (info.kind === "card" || info.kind === "dead_end") ? (info.thread + "/" + info.slug + " \u00b7 " + info.hash) : info.slug;
       if (info.kind === "dead_end") {
-        var tLen = info.downstream ? info.downstream.length : 0;
-        var dLen = info.upstream ? info.upstream.length : 0;
+        var tLen = info.dependents ? info.dependents.length : 0;
+        var dLen = info.prereqs ? info.prereqs.length : 0;
         inspCounts.textContent = (tLen || dLen)
           ? ("Targets: " + tLen + " \u00b7 Branched from: " + dLen)
           : "Thread-wide dead end";
@@ -663,7 +663,7 @@
           ? ("Revisit when: " + info.revisitWhen)
           : "Pruned approach \u00b7 excluded from Frontier & Referee";
       } else {
-        inspCounts.textContent = "Upstream: " + cones.upstream.length + " \u00b7 Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
+        inspCounts.textContent = "Prerequisites: " + chain.prereqs.length + " \u00b7 Dependents: " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
         if (info.blockers && info.blockers.length > 0) {
           inspBlockers.className = "cb-insp-blockers cb-insp-err";
           var firstB = info.blockers[0] || "";
@@ -712,7 +712,7 @@
       syncInspActions(info);
     } else {
       nodeEls.forEach(function (el) {
-        el.classList.remove("is-selected", "cone-up", "cone-down", "cone-direct", "cone-trans");
+        el.classList.remove("is-selected", "chain-prereq", "chain-dep", "chain-direct", "chain-trans");
         el.classList.toggle("is-dim", frontierOnly && !el.classList.contains("is-frontier"));
       });
       edgeEls.forEach(function (el) {
@@ -1494,7 +1494,7 @@
 
     var fwdAdj = null;
     var revAdj = null;
-    var coneCache = Object.create(null);
+    var chainCache = Object.create(null);
 
     function ensureGraphAdj() {
       if (fwdAdj) return;
@@ -1510,7 +1510,7 @@
       }
     }
 
-    function bfsCone(start, adj) {
+    function bfsChain(start, adj) {
       var seen = Object.create(null);
       seen[start] = true;
       var q = [start], out = [];
@@ -1525,23 +1525,23 @@
       return out;
     }
 
-    function getCones(id) {
+    function getDependencyChain(id) {
       var inf = DATA.nodes[id];
-      if (!inf) return { upstream: [], downstream: [] };
-      if (Array.isArray(inf.upstream) && Array.isArray(inf.downstream)) {
-        return { upstream: inf.upstream, downstream: inf.downstream };
+      if (!inf) return { prereqs: [], dependents: [] };
+      if (Array.isArray(inf.prereqs) && Array.isArray(inf.dependents)) {
+        return { prereqs: inf.prereqs, dependents: inf.dependents };
       }
-      if (coneCache[id]) return coneCache[id];
+      if (chainCache[id]) return chainCache[id];
       ensureGraphAdj();
-      var res = { upstream: bfsCone(id, revAdj), downstream: bfsCone(id, fwdAdj) };
-      coneCache[id] = res;
+      var res = { prereqs: bfsChain(id, revAdj), dependents: bfsChain(id, fwdAdj) };
+      chainCache[id] = res;
       return res;
     }
 
     function summarizeSourceGroup(g) {
       var total = g.items.length;
       var ver = 0, susp = 0, todo = 0;
-      var downMap = Object.create(null);
+      var depMap = Object.create(null);
       var citeCards = Object.create(null);
       var directSignoff = 0;
       g.items.forEach(function (id) {
@@ -1549,7 +1549,7 @@
         if (inf.isSuspect || inf.statusTone === "err") susp++;
         else if (inf.statusTone === "ok") ver++;
         else todo++;
-        getCones(id).downstream.forEach(function (d) { downMap[d] = true; });
+        getDependencyChain(id).dependents.forEach(function (d) { depMap[d] = true; });
         if (inf.statusTone !== "ok") directSignoff++;
       });
       (DATA.sourceEdges || []).forEach(function (se) {
@@ -1558,12 +1558,12 @@
       var tone = "ok", code = "", stateLabel = "verified", badgeTone = "success";
       if (susp > 0) { tone = "err"; code = susp + " SUSP"; stateLabel = susp + " suspect"; badgeTone = "error"; }
       else if (todo > 0) { tone = "warn"; code = ver + "/" + total + " VER"; stateLabel = ver + "/" + total + " verified"; badgeTone = "warning"; }
-      var downList = Object.keys(downMap);
-      var blastCards = downList.filter(function (id) { return id.indexOf("card:") === 0; }).length;
+      var depList = Object.keys(depMap);
+      var dependentCards = depList.filter(function (id) { return id.indexOf("card:") === 0; }).length;
       return {
         total: total, ver: ver, susp: susp, todo: todo,
         tone: tone, code: code, stateLabel: stateLabel, badgeTone: badgeTone,
-        downstream: downList, blastCards: blastCards,
+        dependents: depList, dependentCards: dependentCards,
         citeCount: Object.keys(citeCards).length,
         directSignoff: directSignoff
       };
@@ -1675,9 +1675,9 @@
             tone: sum.badgeTone,
             statusTone: sum.tone,
             isSuspect: sum.susp > 0,
-            upstream: [],
-            downstream: sum.downstream,
-            blastCards: sum.blastCards,
+            prereqs: [],
+            dependents: sum.dependents,
+            dependentCards: sum.dependentCards,
             blockers: sum.susp > 0 ? ["Contains suspect excerpt — unfold stack to inspect."] : [],
             directSignoff: sum.directSignoff,
             inheritedSignoff: 0,
@@ -2144,7 +2144,7 @@
 
     return {
       SRC_ITEM_H: SRC_ITEM_H,
-      getCones: getCones,
+      getDependencyChain: getDependencyChain,
       updateScrollGroupEdges: updateScrollGroupEdges,
       getActiveStackForChild: function (id) { return activeStackForChild[id] || null; },
       getScrollGroupMeta: function (sid) { return scrollGroupMeta[sid] || null; },

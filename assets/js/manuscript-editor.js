@@ -1178,7 +1178,7 @@
       return slotById[slotId] || null;
     }
 
-    // ---- Focus Cone Dynamic Fading (3-tier: focused, direct uses/used-by neighbors, everything else dimmed) ----
+    // ---- Dependency-Chain Dynamic Fading (3-tier: focused, direct uses/used-by neighbors, everything else dimmed) ----
     function computeRelationMaps(activeSlotId) {
       var up = Object.create(null);
       var down = Object.create(null);
@@ -1318,13 +1318,13 @@
         if (matches.length) {
           html += '<div class="ms-ghost-quick-list">';
           matches.forEach(function (p) {
-            var coneBtn = p.missing_cone_size > 1
-              ? '<button type="button" class="ms-txt-act" data-ms-place-cone="' + esc(p.card_ref) + '|" title="Place card with its ' + (p.missing_cone_size - 1) + ' missing prerequisite(s)">+Prereqs (' + p.missing_cone_size + ')</button>'
+            var prereqBtn = p.missing_prereqs_count > 1
+              ? '<button type="button" class="ms-txt-act" data-ms-place-prereqs="' + esc(p.card_ref) + '|" title="Place card with its ' + (p.missing_prereqs_count - 1) + ' missing prerequisite(s)">+Prereqs (' + p.missing_prereqs_count + ')</button>'
               : "";
             var inspectBtn = cardInspectLink(p.card_ref);
             html += '<div class="ms-ghost-quick-row">'
               + '<div class="ms-ghost-quick-meta"><span class="mono subtle">' + esc(p.kind_code) + '</span> <span class="truncate" title="' + esc(p.title) + '">' + esc(p.title) + '</span></div>'
-              + '<div class="ms-ghost-quick-acts">' + inspectBtn + coneBtn
+              + '<div class="ms-ghost-quick-acts">' + inspectBtn + prereqBtn
               + '<button type="button" class="ms-txt-act" data-ms-place-card="' + esc(p.card_ref) + '" title="Place this card into the active section">+ Place</button></div></div>';
           });
           html += '</div>';
@@ -1377,8 +1377,8 @@
         var ghostInspect = cardInspectLink(card.card_ref);
         var acts = '<div class="ms-ghost-acts">' + ghostInspect
           + (readOnly ? "" : (
-              (card.missing_cone_size > 1
-                ? '<button type="button" class="ms-txt-act" data-ms-place-cone="' + esc(card.card_ref) + '|' + esc(hostCkey) + '|' + insertIdx + '" title="Place this card together with its ' + (card.missing_cone_size - 1) + ' missing prerequisite(s)">Place + prereqs (+' + (card.missing_cone_size - 1) + ')</button>'
+              (card.missing_prereqs_count > 1
+                ? '<button type="button" class="ms-txt-act" data-ms-place-prereqs="' + esc(card.card_ref) + '|' + esc(hostCkey) + '|' + insertIdx + '" title="Place this card together with its ' + (card.missing_prereqs_count - 1) + ' missing prerequisite(s)">Place + prereqs (+' + (card.missing_prereqs_count - 1) + ')</button>'
                 : "")
               + '<button type="button" class="ms-txt-act warn" data-ms-place-dep="' + esc(card.card_ref) + '|' + esc(hostCkey) + '|' + insertIdx + '" title="Insert this card directly at this position in the paper">+ Place here</button>'
             ))

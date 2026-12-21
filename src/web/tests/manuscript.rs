@@ -915,7 +915,7 @@ async fn oversized_manuscript_gates_seam_audit_tab_only_and_clears_via_settings(
 }
 
 #[tokio::test]
-async fn manuscript_proof_loom_undo_redo_defer_cone_and_section_save() {
+async fn manuscript_editor_undo_redo_defer_prereqs_and_section_save() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     seed_two_thread_ws(root);
@@ -929,22 +929,22 @@ async fn manuscript_proof_loom_undo_redo_defer_cone_and_section_save() {
         .await;
     assert_eq!(create_resp.status(), StatusCode::SEE_OTHER);
 
-    // 1. Place cone for t2/cross-corollary -> automatically places missing upstream t1/base-lemma before it.
-    let r_cone = app
+    // 1. Place prerequisites for t2/cross-corollary -> automatically places missing t1/base-lemma before it.
+    let r_prereqs = app
         .post_json(
             "/manuscript/loom-paper/structure",
-            r#"{"op":"place_card_cone","card_ref":"t2/cross-corollary","container":"sec:sec-1"}"#,
+            r#"{"op":"place_card_prereqs","card_ref":"t2/cross-corollary","container":"sec:sec-1"}"#,
         )
         .await;
-    assert_eq!(r_cone.status(), StatusCode::OK);
-    let cone_body: serde_json::Value =
-        serde_json::from_str(&TestApp::body_text(r_cone).await).unwrap();
-    assert_eq!(cone_body["ok"], true);
-    assert_eq!(cone_body["partial"]["history"]["can_undo"], true);
-    assert_eq!(cone_body["partial"]["history"]["can_redo"], false);
+    assert_eq!(r_prereqs.status(), StatusCode::OK);
+    let prereq_body: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(r_prereqs).await).unwrap();
+    assert_eq!(prereq_body["ok"], true);
+    assert_eq!(prereq_body["partial"]["history"]["can_undo"], true);
+    assert_eq!(prereq_body["partial"]["history"]["can_redo"], false);
 
-    let m_cone = crate::manuscript::load_paper_manifest(root, "loom-paper").unwrap();
-    let placed_cards: Vec<String> = m_cone
+    let m_prereqs = crate::manuscript::load_paper_manifest(root, "loom-paper").unwrap();
+    let placed_cards: Vec<String> = m_prereqs
         .placed_cards()
         .into_iter()
         .map(|(c, _, _, _)| c)

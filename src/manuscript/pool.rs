@@ -15,7 +15,7 @@ pub struct UnplacedPoolCard {
     pub gist: String,
     pub needed_by_slots: Vec<String>,
     pub extends_slots: Vec<String>,
-    pub missing_cone_size: usize,
+    pub missing_prereqs_count: usize,
 }
 
 #[derive(Default)]
@@ -149,10 +149,10 @@ fn card_gist_preview(raw: &str) -> String {
     }
 }
 
-/// Compute exact `missing_upstream_cone_order(ws, manifest, card_ref).len()` for every unplaced
+/// Compute exact `missing_prereqs_order(ws, manifest, card_ref).len()` for every unplaced
 /// active non-`DeadEnd` card in a single dense-bitset pass (`O((V + E) * V / 64)` instead of
 /// `O(V * (V + E))` repeated BFS + Kahn sorts).
-fn compute_missing_cone_sizes(unplaced_refs: &[String], ws: &Workspace) -> Vec<usize> {
+fn compute_missing_prereq_counts(unplaced_refs: &[String], ws: &Workspace) -> Vec<usize> {
     let n = unplaced_refs.len();
     if n == 0 {
         return Vec::new();
@@ -254,10 +254,10 @@ pub fn compute_unplaced_pool(
     }
 
     let unplaced_refs: Vec<String> = candidates.iter().map(|(_, _, r)| r.clone()).collect();
-    let cone_sizes = compute_missing_cone_sizes(&unplaced_refs, ws);
+    let prereq_counts = compute_missing_prereq_counts(&unplaced_refs, ws);
 
     let mut out = Vec::with_capacity(candidates.len());
-    for ((th, cid, card_ref), missing_cone_size) in candidates.into_iter().zip(cone_sizes) {
+    for ((th, cid, card_ref), missing_prereqs_count) in candidates.into_iter().zip(prereq_counts) {
         let Some(card) = ws.card(th, cid) else {
             continue;
         };
@@ -276,7 +276,7 @@ pub fn compute_unplaced_pool(
         out.push(UnplacedPoolCard {
             needed_by_slots: needed_by.remove(&card_ref).unwrap_or_default(),
             extends_slots,
-            missing_cone_size,
+            missing_prereqs_count,
             card_ref,
             thread: th.to_string(),
             kind_code: kind_code.to_string(),
@@ -290,11 +290,11 @@ pub fn compute_unplaced_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manuscript::ops::missing_upstream_cone_order;
+    use crate::manuscript::ops::missing_prereqs_order;
     use std::fs;
 
     #[test]
-    fn dense_bitset_cone_sizes_match_reference_bfs_including_cycles_and_placed_cuts() {
+    fn dense_bitset_prereq_counts_match_reference_bfs_including_cycles_and_placed_cuts() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let cards = root.join("threads/t1/cards");
@@ -348,9 +348,9 @@ card = "t1/p"
         let pool = compute_unplaced_pool(&ws, &manifest, &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(pool.len(), 6);
         for item in &pool {
-            let expected = missing_upstream_cone_order(&ws, &manifest, &item.card_ref).len();
+            let expected = missing_prereqs_order(&ws, &manifest, &item.card_ref).len();
             assert_eq!(
-                item.missing_cone_size, expected,
+                item.missing_prereqs_count, expected,
                 "mismatch for {}",
                 item.card_ref
             );

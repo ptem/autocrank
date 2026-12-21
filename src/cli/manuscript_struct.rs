@@ -2,7 +2,7 @@ use crate::cli::resolve_root;
 use crate::manuscript::{
     CardEnvKind, CardRenderMode, CardSyncAction, PaperManifest, PlaceCardOpts, add_section_op,
     find_item_location, load_paper_manifest, load_prose_stash, manuscript_dir, move_item_to_op,
-    parse_fenced_manuscript, place_card_op, place_card_with_cone_op, read_optional_file,
+    parse_fenced_manuscript, place_card_op, place_card_with_prereqs_op, read_optional_file,
     remove_item_at_op, save_paper_manifest, save_prose_stash, sync_manuscript_files,
 };
 use crate::merkle::evaluate_workspace;
@@ -95,7 +95,7 @@ pub(crate) struct ManuscriptPlaceArgs {
     pub env: String,
     /// Also place missing transitive prerequisites topologically right before this card
     #[arg(long = "with-prereqs", alias = "with-cone")]
-    pub with_cone: bool,
+    pub with_prereqs: bool,
     /// Permit placing a duplicate slot for an already-placed card
     #[arg(long)]
     pub allow_duplicate: bool,
@@ -383,8 +383,8 @@ pub(crate) fn run_manuscript_place(
         args.after.as_deref(),
     )?;
 
-    if args.with_cone {
-        let placed = place_card_with_cone_op(
+    if args.with_prereqs {
+        let placed = place_card_with_prereqs_op(
             &ws,
             &mut manifest,
             &args.card,
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(sub_sec.title, "Proof Details");
         assert_eq!(sub_sec.level, 1);
 
-        // place --with-cone places lem-base before thm-main
+        // place --with-prereqs places lem-base before thm-main
         run_manuscript_place(
             Some(root.to_path_buf()),
             ManuscriptPlaceArgs {
@@ -606,7 +606,7 @@ mod tests {
                 after: None,
                 mode: "full".into(),
                 env: "auto".into(),
-                with_cone: true,
+                with_prereqs: true,
                 allow_duplicate: false,
             },
         )

@@ -174,7 +174,7 @@ fn collect_excerpt_citers(
     }
     let rev_adj = crate::frontier::build_reverse_adjacency(ws);
     let seed_citers: Vec<CardKey> = direct_set.iter().chain(trans_set.iter()).cloned().collect();
-    for dk in crate::frontier::collect_downstream_cards(&rev_adj, seed_citers) {
+    for dk in crate::frontier::collect_dependent_cards(&rev_adj, seed_citers) {
         if ws
             .card(&dk.thread, &dk.card)
             .is_some_and(|d| d.is_active_work_card())

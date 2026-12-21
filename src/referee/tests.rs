@@ -832,7 +832,7 @@ fn parse_retry_failure_logs_ledger_without_writing_fake_gap_and_honors_cancel() 
 }
 
 #[test]
-fn skipped_clobber_and_manual_record_preserve_referee_history_and_cone_git_sha() {
+fn skipped_clobber_and_manual_record_preserve_referee_history_and_prereq_git_sha() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
@@ -843,11 +843,11 @@ fn skipped_clobber_and_manual_record_preserve_referee_history_and_cone_git_sha()
     )
     .unwrap();
 
-    // Initialize git repo and commit the card so git_head_if_card_cone_clean resolves HEAD.
+    // Initialize git repo and commit the card so git_head_if_card_prereqs_clean resolves HEAD.
     init_git_repo_and_commit(root, "init");
     let head_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
 
-    // Dirty .evidence/ and a stray untracked file in root must NOT poison cone git_sha.
+    // Dirty .evidence/ and a stray untracked file in root must NOT poison prereq git_sha.
     fs::write(root.join("stray_notes.tmp"), "scratch\n").unwrap();
     let ws1 = Workspace::load(root).unwrap();
     let (snap_h1, _) = snapshot_target(&ws1, "t1", "c1").unwrap();
@@ -1776,7 +1776,7 @@ fn multifile_lean_import_edit_stales_derive_card_and_surfaces_in_referee_check_m
             spec_hash: None,
         },
     );
-    let head_sha = crate::workspace_ops::git_head_if_card_cone_clean(&ws0, "t1", "c1");
+    let head_sha = crate::workspace_ops::git_head_if_card_prereqs_clean(&ws0, "t1", "c1");
     assert!(head_sha.is_some());
     ev.record_referee_pass_with_context(
         RefereeRecord {

@@ -9,7 +9,7 @@ use crate::subprocess::{
     run_command_bounded, run_command_streaming,
 };
 use crate::workspace::{ThreadData, Workspace, safe_join};
-use crate::workspace_ops::git_head_if_card_cone_clean;
+use crate::workspace_ops::git_head_if_card_prereqs_clean;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::ffi::OsStr;
@@ -793,7 +793,7 @@ pub async fn persist_check_receipt_with_lock(
         .unwrap_or((CardKind::Claim, None));
 
     let git_sha = if !receipt.passed && !is_dead_end_cx_witness(card_kind, receipt.kind) {
-        git_head_if_card_cone_clean(ws, thread_slug, claim_id)
+        git_head_if_card_prereqs_clean(ws, thread_slug, claim_id)
     } else {
         None
     };

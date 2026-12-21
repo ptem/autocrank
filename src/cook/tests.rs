@@ -1330,7 +1330,7 @@ fn cook_blocks_and_reverts_provenance_laundering_to_external_ref() {
 }
 
 #[test]
-fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
+fn cook_for_walks_cross_thread_prereqs_and_rejects_dead_or_blocked_targets() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     crate::workspace::init_workspace(root, "cook-for", "t1", VerificationMode::Informal).unwrap();
@@ -1343,7 +1343,7 @@ fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
     )
     .unwrap();
 
-    // Cross-thread cone with identical slug `shared` across `t1` and `t2`, plus unrelated `t1/other`
+    // Cross-thread prerequisites with identical slug `shared` across `t1` and `t2`, plus unrelated `t1/other`
     std::fs::write(
         root.join("project.toml"),
         "name = \"cook-for\"\n[runners]\nsh = [\"sh\"]\n",
@@ -1390,7 +1390,7 @@ fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
         ),
     );
 
-    init_git_repo_and_commit(root, "seed cone");
+    init_git_repo_and_commit(root, "seed prereqs");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     // 1. DeadEnd target rejected before creating any worktree
@@ -1463,7 +1463,7 @@ fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
     git_ok(root, &["add", ".evidence"]);
     git_ok(root, &["commit", "-m", "seed checks"]);
 
-    // 3. Cook cone for `t2/shared` -> cooks `t1/shared` then `t2/shared`, ignoring high-priority `t1/other`
+    // 3. Cook prerequisites for `t2/shared` -> cooks `t1/shared` then `t2/shared`, ignoring high-priority `t1/other`
     let out = rt
         .block_on(run_cook_with_hooks(
             root,
@@ -1499,7 +1499,7 @@ fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
     assert!(wt_ws.load_evidence("t2", "shared").referee.is_some());
     assert!(
         wt_ws.load_evidence("t1", "other").referee.is_none(),
-        "unrelated high-priority card outside cone must stay untouched"
+        "unrelated high-priority card outside prerequisites must stay untouched"
     );
 }
 
@@ -1952,7 +1952,7 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
 
     // 2. Multi-card `--for`: c1 passes on step 1, c2 gets GAP on step 2 (`max_steps = 2`).
     //    Must NOT return stale `CookPhase::Passed` inherited from c1.
-    let cone_out = rt
+    let prereq_out = rt
         .block_on(run_cook_with_hooks(
             root,
             CookOptions {
@@ -1971,14 +1971,14 @@ fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work()
                 second_opinion_model: None,
                 second_opinion_effort: None,
             },
-            Some("cook/cone-step2-gap".into()),
+            Some("cook/prereqs-step2-gap".into()),
             None,
             None,
             None,
         ))
         .unwrap();
-    assert_eq!(cone_out.final_phase, CookPhase::Gap);
-    assert_eq!(cone_out.steps_run, 2);
+    assert_eq!(prereq_out.final_phase, CookPhase::Gap);
+    assert_eq!(prereq_out.steps_run, 2);
 
     // 3. Stagnation on `has_failed_check`: card starts with a failing sanity check and noop-dev
     //    leaves card/check unchanged -> stops early without paying for a referee invocation.
@@ -2228,10 +2228,10 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
 }
 
 #[test]
-fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() {
+fn cook_drift_and_git_audit_prereqs_detect_whole_file_and_tex_input_macro_edits() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    crate::workspace::init_workspace(root, "ProofFileCones", "t1", VerificationMode::Informal)
+    crate::workspace::init_workspace(root, "ProofFilePrereqs", "t1", VerificationMode::Informal)
         .unwrap();
 
     std::fs::write(
@@ -2267,14 +2267,14 @@ fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() 
 
     init_git_repo_and_commit(root, "base");
 
-    // Clean repo: git_head_if_card_cone_clean returns Some(HEAD)
+    // Clean repo: git_head_if_card_prereqs_clean returns Some(HEAD)
     let ws_clean = crate::workspace::Workspace::load(root).unwrap();
     assert!(
-        crate::workspace_ops::git_head_if_card_cone_clean(&ws_clean, "t1", "sib-frag").is_some(),
-        "clean repo must report clean cone git head"
+        crate::workspace_ops::git_head_if_card_prereqs_clean(&ws_clean, "t1", "sib-frag").is_some(),
+        "clean repo must report clean prereqs git head"
     );
 
-    // Dirtying only `\input{macros}` invalidates clean cone AND surfaces in audit dirty_in_cone!
+    // Dirtying only `\input{macros}` invalidates clean prereqs AND surfaces in audit dirty_in_prereqs!
     std::fs::write(
         root.join("threads/t1/notes/macros.tex"),
         "\\newcommand{\\Scale}{999}\n",
@@ -2282,8 +2282,8 @@ fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() 
     .unwrap();
     let ws_dirty = crate::workspace::Workspace::load(root).unwrap();
     assert!(
-        crate::workspace_ops::git_head_if_card_cone_clean(&ws_dirty, "t1", "sib-frag").is_none(),
-        "dirty TeX \\input file must invalidate git_head_if_card_cone_clean"
+        crate::workspace_ops::git_head_if_card_prereqs_clean(&ws_dirty, "t1", "sib-frag").is_none(),
+        "dirty TeX \\input file must invalidate git_head_if_card_prereqs_clean"
     );
     let eval_dirty = crate::merkle::evaluate_workspace(&ws_dirty);
     let rep_dirty = crate::audit::build_audit_report(
@@ -2293,15 +2293,15 @@ fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() 
         Some("t1"),
     )
     .unwrap();
-    assert!(rep_dirty.git.dirty_in_cone);
+    assert!(rep_dirty.git.dirty_in_prereqs);
     assert!(
         rep_dirty
             .git
-            .dirty_in_cone_paths
+            .dirty_in_prereq_paths
             .iter()
             .any(|p| p.ends_with("threads/t1/notes/macros.tex")),
-        "audit dirty_in_cone_paths must catch dirty TeX \\input macro file: {:?}",
-        rep_dirty.git.dirty_in_cone_paths
+        "audit dirty_in_prereq_paths must catch dirty TeX \\input macro file: {:?}",
+        rep_dirty.git.dirty_in_prereq_paths
     );
 
     // Now test cook sibling drift on a branch modifying both `macros.tex` and `shared.tex`

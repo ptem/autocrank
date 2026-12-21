@@ -419,7 +419,7 @@ pub(super) fn render_signoff_queue_modal(
         .unwrap_or_else(|| "all threads".to_string());
     let mut out = format!(
         r#"<div class="cb-modal-summary">
-  <div class="small muted tabular"><strong>{} root(s)</strong> in {scope_lbl} &middot; Ordered by suspect sources first, then downstream blast radius. Verifying an excerpt clears source sign-off across every downstream card without re-running referees.</div>
+  <div class="small muted tabular"><strong>{} root(s)</strong> in {scope_lbl} &middot; Ordered by suspect sources first, then dependent cards. Verifying an excerpt clears source sign-off across every dependent card without re-running referees.</div>
 </div>"#,
         queue.len(),
     );
@@ -483,16 +483,18 @@ pub(super) fn render_signoff_queue_modal(
         if rows.is_empty() {
             continue;
         }
-        let blast_lbl = if item.blast_radius == 0 {
-            "0 downstream".to_string()
+        let dep_lbl = if item.dependent_count == 0 {
+            "0 dependents".to_string()
+        } else if item.dependent_count == 1 {
+            "blocks clean green on 1 dependent".to_string()
         } else {
-            format!("blocks clean green on {} downstream", item.blast_radius)
+            format!("blocks clean green on {} dependents", item.dependent_count)
         };
         out.push_str(&format!(
             r#"<div class="cb-modal-section">
   <div class="cb-modal-sec-head">
     <a href="/t/{t}/c/{c}" data-card-modal="{t}/{c}">{title}</a>
-    <span class="small muted tabular"><code>{t}/{c}</code> &middot; {blast_lbl}</span>
+    <span class="small muted tabular"><code>{t}/{c}</code> &middot; {dep_lbl}</span>
   </div>
   <div class="cb-modal-list">{rows_html}</div>
 </div>"#,

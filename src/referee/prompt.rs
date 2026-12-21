@@ -308,7 +308,7 @@ fn render_conventions_section(
         && let Some(cid) = claim_id
         && let Some(cl) = ctx.thread.claims.get(cid)
     {
-        // Blind referees see ONLY the conventions hashed into this card's mathematical cone
+        // Blind referees see ONLY the conventions hashed into this card's mathematical prerequisites
         // (its own declared `conventions`, same-thread direct `deps`, and same-thread inherited `DEF`s),
         // even when that set is empty, so unhashed ambient conventions never mask gaps.
         Some(collect_same_thread_linked_conventions(

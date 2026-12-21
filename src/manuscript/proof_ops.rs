@@ -344,7 +344,7 @@ mod tests {
     use super::*;
     use crate::manuscript::{
         CardEnvKind, CreateManuscriptOptions, ManuscriptStartPreset,
-        create_manuscript_with_options, load_paper_manifest, place_card_with_cone_op,
+        create_manuscript_with_options, load_paper_manifest, place_card_with_prereqs_op,
     };
     use crate::merkle::evaluate_workspace;
     use crate::model::VerificationMode;
@@ -380,7 +380,7 @@ mod tests {
         .unwrap();
 
         let mut m = load_paper_manifest(root, "p1").unwrap();
-        let placed = place_card_with_cone_op(
+        let placed = place_card_with_prereqs_op(
             &ws,
             &mut m,
             "t1/thm-b",
