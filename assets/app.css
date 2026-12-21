@@ -10864,6 +10864,7 @@ dialog.lib-full-dialog::backdrop { background: rgba(8, 10, 14, 0.72); }
 .lib-qv-jump { max-width: 175px; }
 
 .lib-dlg-title-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; }
+.lib-dlg-title-row h2 { flex-shrink: 0; white-space: nowrap; }
 .lib-dlg-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .lib-dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .lib-dlg-actions-split { justify-content: space-between; }

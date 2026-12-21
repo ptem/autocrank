@@ -177,7 +177,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
       <input type="hidden" name="suspect" id="lib-suspect-val" value="1" />
       <div class="small muted" id="lib-suspect-desc">Pauses dependent Frontier and Cook runs until cleared and blocks verification signing. Does not alter verbatim text or Merkle hashes.</div>
-      <label>Reason (optional, appended to unhashed <code>## Notes</code>)
+      <label><span>Reason (optional, appended to unhashed <code>## Notes</code>)</span>
         <input type="text" name="reason" id="lib-suspect-reason" placeholder="e.g. missing char 0 hypothesis, or [? check p = 2 case]" />
       </label>
       <div class="lib-dlg-actions">
@@ -204,7 +204,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       <label>Erratum summary
         <input type="text" name="note" id="lib-erratum-note" placeholder="e.g. Missing (-1)^c sign factor in published Theorem 2" required />
       </label>
-      <label>Superseded by card (optional, <code>&lt;thread&gt;/&lt;card&gt;</code>)
+      <label><span>Superseded by card (optional, <code>&lt;thread&gt;/&lt;card&gt;</code>)</span>
         <input type="text" name="superseded_by" id="lib-erratum-sup" placeholder="e.g. spectral-gap/corrected-bound" />
       </label>
       <div class="lib-dlg-actions lib-dlg-actions-split">
