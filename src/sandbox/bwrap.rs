@@ -1,4 +1,6 @@
+#[cfg(any(target_os = "linux", test))]
 use super::{NetworkPolicy, SandboxSpec};
+#[cfg(any(target_os = "linux", test))]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +94,7 @@ pub(super) fn push_bwrap_base_args(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_under_default_masked_root(p: &Path) -> bool {
     p.starts_with("/home/")
         || p.starts_with("/root/")

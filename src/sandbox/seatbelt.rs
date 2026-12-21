@@ -133,7 +133,8 @@ pub(crate) fn build_seatbelt_profile(
     out.push_str("(allow file-read* file-write* (literal \"/dev/null\"))\n");
     out.push_str("(allow file-read* file-write* (literal \"/dev/tty\"))\n");
 
-    let _ = spec.network;
+    // Seatbelt denies network by default and operates on host `rw_paths` directly (no tmpfs/ro-file binds).
+    let _ = (&spec.network, &spec.ro_file_mounts, &spec.work_tmpfs);
 
     Ok(out)
 }

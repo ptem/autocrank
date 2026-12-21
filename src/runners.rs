@@ -1969,10 +1969,7 @@ fn exe_is_inside_ws_non_venv(bin_path: &Path, ws_root_canon: &Path) -> bool {
     let canon = bin_path
         .canonicalize()
         .unwrap_or_else(|_| bin_path.to_path_buf());
-    if canon.starts_with(ws_root_canon) && !path_is_explicit_ws_venv_bin(&canon) {
-        return true;
-    }
-    false
+    canon.starts_with(ws_root_canon) && !path_is_explicit_ws_venv_bin(&canon)
 }
 
 /// Strictly allowlist direct `python`/`python3`/`sage` interpreter invocations for blind referee
@@ -2009,10 +2006,7 @@ pub(crate) fn is_direct_eval_interpreter(
     if !name_ok {
         return false;
     }
-    if bin_path.is_absolute() && exe_is_inside_ws_non_venv(bin_path, ws_root_canon) {
-        return false;
-    }
-    true
+    !(bin_path.is_absolute() && exe_is_inside_ws_non_venv(bin_path, ws_root_canon))
 }
 
 fn resolve_referee_eval_cmd(
