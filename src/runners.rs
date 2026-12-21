@@ -3781,8 +3781,16 @@ Formalized in Lean.
             let py_code = format!(
                 concat!(
                     "import os, socket\n",
+                    "p = {:?}\n",
                     "print('MATH_OK', 40*40 + 40 + 41)\n",
-                    "print('CANARY_EXISTS', os.path.exists({:?}))\n",
+                    "print('CANARY_EXISTS', os.path.exists(p))\n",
+                    "read_blocked = False\n",
+                    "try:\n",
+                    "    with open(p, 'r') as fh:\n",
+                    "        fh.read()\n",
+                    "except OSError:\n",
+                    "    read_blocked = True\n",
+                    "print('CANARY_READ_BLOCKED', read_blocked)\n",
                     "net_blocked = False\n",
                     "try:\n",
                     "    s = socket.socket()\n",
@@ -3816,7 +3824,8 @@ Formalized in Lean.
             );
             assert!(out.record.stdout_tail.contains("MATH_OK 1681"));
             assert!(
-                out.record.stdout_tail.contains("CANARY_EXISTS False"),
+                out.record.stdout_tail.contains("CANARY_EXISTS False")
+                    && out.record.stdout_tail.contains("CANARY_READ_BLOCKED True"),
                 "workspace canary leaked into blind python sandbox: {}",
                 out.record.stdout_tail
             );

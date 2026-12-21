@@ -117,14 +117,18 @@ pub(crate) fn build_seatbelt_profile(
     for mp in &spec.mask_paths {
         let canon = canonical_or_owned(mp);
         let esc = escape_sbpl_path(&canon)?;
-        out.push_str(&format!("(deny file-read* (subpath \"{esc}\"))\n"));
+        out.push_str(&format!(
+            "(deny file-read* file-read-data file-read-metadata file-test-existence (subpath \"{esc}\"))\n"
+        ));
     }
 
     if let Some(home) = home_canon {
         for rel in SEATBELT_HOME_SECRET_SUBPATHS {
             let secret = home.join(rel);
             let esc = escape_sbpl_path(&secret)?;
-            out.push_str(&format!("(deny file-read* (subpath \"{esc}\"))\n"));
+            out.push_str(&format!(
+                "(deny file-read* file-read-data file-read-metadata file-test-existence (subpath \"{esc}\"))\n"
+            ));
         }
     }
 
@@ -137,7 +141,9 @@ pub(crate) fn build_seatbelt_profile(
             .any(|mp| canon.starts_with(canonical_or_owned(mp)));
         if under_mask {
             let esc = escape_sbpl_path(&canon)?;
-            out.push_str(&format!("(allow file-read* (subpath \"{esc}\"))\n"));
+            out.push_str(&format!(
+                "(allow file-read* file-read-data file-read-metadata file-test-existence (subpath \"{esc}\"))\n"
+            ));
         }
     }
 
