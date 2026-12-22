@@ -1,15 +1,18 @@
 use super::bib::export_manuscript_bib;
 use super::model::{ManuscriptEngine, load_paper_manifest, manuscript_dir};
 use crate::runners::{
-    RunnerEnvProfile, apply_scrubbed_env, resolve_pdf_compiler_cmd, run_bounded_compiler_step,
-    run_pdf_compiler_pass,
+    CompilerSandboxCtx, RunnerEnvProfile, SandboxOverride, resolve_pdf_compiler_cmd,
+    run_bounded_compiler_step, run_pdf_compiler_pass,
+};
+use crate::sandbox::{
+    NetworkPolicy, SandboxBackend, SandboxEnvRoot, SandboxSpec, SandboxSurface,
+    load_effective_sandbox_config, prepare_sandboxed_command, sandbox_nonzero_exit_hint,
 };
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
 fn is_tex_engine_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
@@ -238,15 +241,108 @@ fn aux_needs_bibtex(dir: &Path, stem: &str) -> bool {
     aux.contains("\\bibdata{") && aux.contains("\\citation{")
 }
 
-/// Compile `manuscripts/<slug>/paper.tex` (or `paper.typ`) to `paper.pdf` with `-no-shell-escape`,
-/// `openout_any=p`, and automatic wrapper-aware `bibtex` + multi-pass cross-referencing when cited.
-pub async fn compile_manuscript_pdf(ws: &Workspace, slug: &str) -> Result<(PathBuf, String)> {
-    compile_manuscript_pdf_cancellable(ws, slug, None).await
+async fn run_bibtex_pass(
+    ws_root: &Path,
+    dir: &Path,
+    cmd_parts: &[String],
+    stem: &str,
+    override_mode: SandboxOverride,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<String>> {
+    let bib_cmd_parts = derive_bibtex_command(cmd_parts);
+    let Some((bib_bin, bib_args)) = bib_cmd_parts.split_first() else {
+        return Ok(None);
+    };
+    let mut full_args: Vec<String> = bib_args.to_vec();
+    full_args.push(stem.to_string());
+
+    let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let ws_root_canon = ws_root
+        .canonicalize()
+        .unwrap_or_else(|_| ws_root.to_path_buf());
+    let run_tmp = tempfile::Builder::new()
+        .prefix("autocrank-bib-")
+        .tempdir()
+        .context("failed to create ephemeral bibtex tempdir")?;
+    let run_tmp_canon = run_tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| run_tmp.path().to_path_buf());
+    let sb_cfg = load_effective_sandbox_config(Some(ws_root));
+    let use_bwrap_tmpfs = crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap;
+    let (rw_paths, work_tmpfs, env_root) = if use_bwrap_tmpfs {
+        let sw = PathBuf::from("/tmp/work");
+        (
+            vec![dir_canon.clone()],
+            Some((
+                sw.clone(),
+                128 * 1024 * 1024,
+                vec!["tmp", "home", "cache", "texmf_var"],
+            )),
+            Some(SandboxEnvRoot::InSandbox(sw)),
+        )
+    } else {
+        (
+            vec![dir_canon.clone(), run_tmp_canon.clone()],
+            None,
+            Some(SandboxEnvRoot::Host(run_tmp_canon)),
+        )
+    };
+    let sb_spec = SandboxSpec {
+        surface: SandboxSurface::PdfCompilers,
+        network: NetworkPolicy::Deny,
+        chdir: dir_canon,
+        ws_root_canon: Some(ws_root_canon.clone()),
+        ro_paths: vec![ws_root_canon],
+        rw_paths,
+        ro_file_mounts: Vec::new(),
+        mask_paths: Vec::new(),
+        work_tmpfs,
+        env_profile: RunnerEnvProfile::PdfCompiler,
+        env_root,
+    };
+    let mut prepared =
+        prepare_sandboxed_command(&sb_spec, &sb_cfg, override_mode, bib_bin, &full_args)?;
+    for notice in &prepared.notices {
+        eprintln!("[autocrank] {notice}");
+    }
+    prepared
+        .command
+        .env("openout_any", "p")
+        .env("openin_any", "p");
+    let sandboxed = prepared.backend != SandboxBackend::None;
+    let allow_net = prepared.allow_network;
+    let (bok, bcode, mut bout) =
+        run_bounded_compiler_step(prepared.command, bib_bin, cancel_rx).await?;
+    drop(run_tmp);
+    if !bok {
+        if sandboxed {
+            bout.push_str(&format!(
+                "\n[autocrank] {}\n",
+                sandbox_nonzero_exit_hint(allow_net)
+            ));
+        }
+        let sum = summarize_compiler_failure(&bout, false, bcode);
+        if sum.excerpt.is_empty() {
+            bail!("bibtex failed: {}", sum.headline);
+        }
+        bail!("bibtex failed: {}\n\n{}", sum.headline, sum.excerpt);
+    }
+    Ok(Some(bout))
 }
 
 pub(crate) async fn compile_manuscript_pdf_cancellable(
     ws: &Workspace,
     slug: &str,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(PathBuf, String)> {
+    compile_manuscript_pdf_with_sandbox(ws, slug, SandboxOverride::Default, cancel_rx).await
+}
+
+pub(crate) async fn compile_manuscript_pdf_with_sandbox(
+    ws: &Workspace,
+    slug: &str,
+    sandbox_override: SandboxOverride,
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(PathBuf, String)> {
     let manifest = load_paper_manifest(&ws.root, slug)?;
@@ -271,9 +367,21 @@ pub(crate) async fn compile_manuscript_pdf_cancellable(
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
     let guarded_fname = Path::new(".").join(src_name);
+    let sb_ctx = CompilerSandboxCtx {
+        ws_root: Some(&ws.root),
+        override_mode: sandbox_override,
+    };
 
-    let (mut ok, mut exit_code, mut combined) =
-        run_pdf_compiler_pass(bin, args, is_typst, &dir, &guarded_fname, cancel_rx.clone()).await?;
+    let (mut ok, mut exit_code, mut combined) = run_pdf_compiler_pass(
+        bin,
+        args,
+        is_typst,
+        &dir,
+        &guarded_fname,
+        sb_ctx,
+        cancel_rx.clone(),
+    )
+    .await?;
 
     if ok && !is_typst {
         let stem = Path::new(src_name)
@@ -286,23 +394,18 @@ pub(crate) async fn compile_manuscript_pdf_cancellable(
             && !stem.contains('\\')
             && aux_needs_bibtex(&dir, stem)
         {
-            let bib_cmd_parts = derive_bibtex_command(&cmd_parts);
-            if let Some((bib_bin, bib_args)) = bib_cmd_parts.split_first() {
-                let mut bc = Command::new(bib_bin);
-                bc.args(bib_args).arg(stem).current_dir(&dir);
-                apply_scrubbed_env(&mut bc, RunnerEnvProfile::PdfCompiler, None)?;
-                bc.env("openout_any", "p").env("openin_any", "p");
-                let (bok, bcode, bout) =
-                    run_bounded_compiler_step(bc, bib_bin, cancel_rx.clone()).await?;
+            if let Some(bout) = run_bibtex_pass(
+                &ws.root,
+                &dir,
+                &cmd_parts,
+                stem,
+                sandbox_override,
+                cancel_rx.clone(),
+            )
+            .await?
+            {
                 combined.push('\n');
                 combined.push_str(&bout);
-                if !bok {
-                    let sum = summarize_compiler_failure(&bout, false, bcode);
-                    if sum.excerpt.is_empty() {
-                        bail!("bibtex failed: {}", sum.headline);
-                    }
-                    bail!("bibtex failed: {}\n\n{}", sum.headline, sum.excerpt);
-                }
                 // Two pdflatex passes to resolve bibliography + cross-references.
                 for _ in 0..2 {
                     let (pok, pcode, pout) = run_pdf_compiler_pass(
@@ -311,6 +414,7 @@ pub(crate) async fn compile_manuscript_pdf_cancellable(
                         false,
                         &dir,
                         &guarded_fname,
+                        sb_ctx,
                         cancel_rx.clone(),
                     )
                     .await?;
@@ -326,7 +430,8 @@ pub(crate) async fn compile_manuscript_pdf_cancellable(
             || combined.contains("Label(s) may have changed")
         {
             let (pok, pcode, pout) =
-                run_pdf_compiler_pass(bin, args, false, &dir, &guarded_fname, cancel_rx).await?;
+                run_pdf_compiler_pass(bin, args, false, &dir, &guarded_fname, sb_ctx, cancel_rx)
+                    .await?;
             ok = pok;
             exit_code = pcode;
             combined = pout;

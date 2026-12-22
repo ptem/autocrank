@@ -228,6 +228,7 @@ async fn run_cook_bound_check(
             timeout: Some(step_timeout),
             cancel_rx,
             cook_worker: true,
+            ..BoundCheckOptions::default()
         },
     )
     .await?;

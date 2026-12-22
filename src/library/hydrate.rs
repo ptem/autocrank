@@ -10,12 +10,15 @@ use super::{
 };
 use crate::fsutil::{atomic_write_bytes, is_valid_slug, sha256_bytes};
 use crate::model::*;
+use crate::sandbox::{
+    NetworkPolicy, RunnerEnvProfile, SandboxEnvRoot, SandboxOverride, SandboxSpec, SandboxSurface,
+    load_effective_sandbox_config, prepare_sandboxed_command, prepare_sandboxed_std_command,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use tokio::process::Command;
 
 /// Download missing git-ignored arXiv PDF/TeX blobs and local text cache without mutating `library/index.toml`.
 pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) -> Result<()> {
@@ -318,8 +321,13 @@ pub async fn render_pdf_pages(
         }
     };
     fs::create_dir_all(&target_dir)?;
+    let target_dir_canon = target_dir
+        .canonicalize()
+        .unwrap_or_else(|_| target_dir.clone());
+    let pdf_path_canon = pdf_path.canonicalize().unwrap_or_else(|_| pdf_path.clone());
+    let sb_cfg = load_effective_sandbox_config(Some(root));
 
-    let prefix = target_dir.join(format!("{source_id}-p"));
+    let prefix = target_dir_canon.join(format!("{source_id}-p"));
     let mut wanted_pages = std::collections::BTreeSet::new();
     for &(first, last) in &ranges {
         for pg in first..=last {
@@ -329,21 +337,54 @@ pub async fn render_pdf_pages(
         let range_timeout = std::time::Duration::from_secs(
             20u64.saturating_add(page_count.saturating_mul(5)).min(180),
         );
-        let mut cmd = Command::new("pdftoppm");
-        cmd.args([
-            "-png",
-            "-r",
-            &clamped_dpi.to_string(),
-            "-f",
-            &first.to_string(),
-            "-l",
-            &last.to_string(),
-        ])
-        .arg(&pdf_path)
-        .arg(&prefix);
-        let outcome = crate::subprocess::run_command_bounded(cmd, None, Some(range_timeout), None)
-            .await
-            .context("failed to run `pdftoppm` (install `poppler-utils` or enter `nix develop`)")?;
+        let run_tmp = tempfile::Builder::new()
+            .prefix("autocrank-ppm-")
+            .tempdir()
+            .context("failed to create ephemeral pdftoppm tempdir")?;
+        let run_tmp_canon = run_tmp
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| run_tmp.path().to_path_buf());
+        let args = vec![
+            "-png".to_string(),
+            "-r".to_string(),
+            clamped_dpi.to_string(),
+            "-f".to_string(),
+            first.to_string(),
+            "-l".to_string(),
+            last.to_string(),
+            pdf_path_canon.to_string_lossy().into_owned(),
+            prefix.to_string_lossy().into_owned(),
+        ];
+        let sb_spec = SandboxSpec {
+            surface: SandboxSurface::PdfParsers,
+            network: NetworkPolicy::Deny,
+            chdir: target_dir_canon.clone(),
+            ws_root_canon: None,
+            ro_paths: vec![pdf_path_canon.clone()],
+            rw_paths: vec![target_dir_canon.clone(), run_tmp_canon.clone()],
+            ro_file_mounts: Vec::new(),
+            mask_paths: Vec::new(),
+            work_tmpfs: None,
+            env_profile: RunnerEnvProfile::PdfParser,
+            env_root: Some(SandboxEnvRoot::Host(run_tmp_canon)),
+        };
+        let prepared = prepare_sandboxed_command(
+            &sb_spec,
+            &sb_cfg,
+            SandboxOverride::Default,
+            "pdftoppm",
+            &args,
+        )?;
+        let outcome = crate::subprocess::run_command_bounded(
+            prepared.command,
+            None,
+            Some(range_timeout),
+            None,
+        )
+        .await
+        .context("failed to run `pdftoppm` (install `poppler-utils` or enter `nix develop`)")?;
+        drop(run_tmp);
         match outcome {
             crate::subprocess::RunOutcome::Completed { status, stderr, .. } => {
                 if !status.success() {
@@ -508,10 +549,34 @@ pub fn cached_pdf_page_count(path: &Path) -> Option<u32> {
         return *cached;
     }
 
-    let mut cmd = std::process::Command::new("pdfinfo");
-    cmd.arg(path);
+    let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // Infer workspace root when `path` lives inside `<ws>/library/blobs/...`.
+    let ws_root_guess = path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|ws| ws.join("project.toml").is_file());
+    let sb_cfg = load_effective_sandbox_config(ws_root_guess);
+    let sb_spec = SandboxSpec {
+        surface: SandboxSurface::PdfParsers,
+        network: NetworkPolicy::Deny,
+        chdir: PathBuf::from("/"),
+        ws_root_canon: None,
+        ro_paths: vec![path_canon.clone()],
+        rw_paths: Vec::new(),
+        ro_file_mounts: Vec::new(),
+        mask_paths: Vec::new(),
+        work_tmpfs: None,
+        env_profile: RunnerEnvProfile::PdfParser,
+        env_root: None,
+    };
+    let args = vec![path_canon.to_string_lossy().into_owned()];
+    let Ok(command) = prepare_sandboxed_std_command(&sb_spec, &sb_cfg, "pdfinfo", &args) else {
+        // Do not poison PAGE_CACHE on a transient sandbox refusal (e.g. FailClosed without bwrap).
+        return None;
+    };
     let pages = crate::subprocess::run_command_bounded_sync(
-        cmd,
+        command,
         std::time::Duration::from_secs(5),
         64 * 1024,
     )

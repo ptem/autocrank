@@ -173,12 +173,18 @@ enum Commands {
         /// Specific check id (runs all checks on the claim if omitted)
         #[arg(long)]
         check: Option<String>,
+        /// One-off OS sandbox override for this run (`strict`, `network`, or `off`)
+        #[arg(long, value_name = "MODE")]
+        sandbox: Option<String>,
     },
     /// Compile an opt-in .tex or .typ file to PDF (uses -no-shell-escape)
     CompilePdf {
         thread: String,
         /// Relative path inside thread (e.g. notes/rees_lemma.tex)
         source: String,
+        /// One-off OS sandbox override for this run (`strict`, `network`, or `off`)
+        #[arg(long, value_name = "MODE")]
+        sandbox: Option<String>,
     },
     /// Record or run an adversarial referee verdict bound to current Merkle hash
     Referee {
@@ -698,6 +704,30 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             ),
             ConventionAction::List { .. } | ConventionAction::Add { shared: false, .. } => Ok(()),
         },
+        Commands::RunCheck { sandbox, .. } => {
+            if sandbox.as_deref().is_some_and(|raw| {
+                crate::sandbox::SandboxOverride::parse(raw).is_none_or(|m| m.is_weakening())
+            }) {
+                refuse(
+                    "run-check --sandbox",
+                    "workers cannot weaken or disable the OS sandbox",
+                )
+            } else {
+                Ok(())
+            }
+        }
+        Commands::CompilePdf { sandbox, .. } => {
+            if sandbox.as_deref().is_some_and(|raw| {
+                crate::sandbox::SandboxOverride::parse(raw).is_none_or(|m| m.is_weakening())
+            }) {
+                refuse(
+                    "compile-pdf --sandbox",
+                    "workers cannot weaken or disable the OS sandbox",
+                )
+            } else {
+                Ok(())
+            }
+        }
         // Allowed read-only inspection, worktree-local authoring, hook execution, and dry-run
         // check execution (`RunCheck` executes dry-run without writing `.evidence/`).
         Commands::Init { .. }
@@ -707,8 +737,6 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
         | Commands::Next { .. }
         | Commands::Check { .. }
         | Commands::Status { .. }
-        | Commands::RunCheck { .. }
-        | Commands::CompilePdf { .. }
         | Commands::Prompt { .. }
         | Commands::Context { .. }
         | Commands::Link { .. }
@@ -793,11 +821,16 @@ async fn main() -> Result<()> {
             thread,
             claim,
             check,
+            sandbox,
         } => {
-            cli::ops::run_check_script_command(cli.root, thread, claim, check).await?;
+            cli::ops::run_check_script_command(cli.root, thread, claim, check, sandbox).await?;
         }
-        Commands::CompilePdf { thread, source } => {
-            cli::ops::run_compile_pdf_command(cli.root, thread, source).await?;
+        Commands::CompilePdf {
+            thread,
+            source,
+            sandbox,
+        } => {
+            cli::ops::run_compile_pdf_command(cli.root, thread, source, sandbox).await?;
         }
         Commands::Referee { action } => {
             cli::referee::run_referee_command(cli.root, action).await?;
@@ -1342,6 +1375,31 @@ mod doctor_tests {
                 "--def",
                 "desc",
             ],
+            &["autocrank", "run-check", "main", "c1", "--sandbox", "off"],
+            &[
+                "autocrank",
+                "run-check",
+                "main",
+                "c1",
+                "--sandbox",
+                "network",
+            ],
+            &[
+                "autocrank",
+                "compile-pdf",
+                "main",
+                "notes/draft.tex",
+                "--sandbox",
+                "off",
+            ],
+            &[
+                "autocrank",
+                "compile-pdf",
+                "main",
+                "notes/draft.tex",
+                "--sandbox",
+                "network",
+            ],
         ];
         for argv in blocked_cases {
             let cli = Cli::try_parse_from(*argv)
@@ -1388,6 +1446,23 @@ mod doctor_tests {
                 "notes/paper.tex",
             ],
             &["autocrank", "run-check", "main", "c1"],
+            &[
+                "autocrank",
+                "run-check",
+                "main",
+                "c1",
+                "--sandbox",
+                "strict",
+            ],
+            &["autocrank", "compile-pdf", "main", "notes/draft.tex"],
+            &[
+                "autocrank",
+                "compile-pdf",
+                "main",
+                "notes/draft.tex",
+                "--sandbox",
+                "strict",
+            ],
             &["autocrank", "referee", "precheck", "main", "c1"],
             &[
                 "autocrank",

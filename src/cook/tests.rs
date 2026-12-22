@@ -1711,6 +1711,40 @@ fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let ws = Workspace::load(root).unwrap();
+    if crate::sandbox::detect_backend() != crate::sandbox::SandboxBackend::None {
+        // Layer 1: active OS sandbox prevents the check script from forging `.evidence/`.
+        // `run_cook_bound_check` then writes only its own legitimate check receipt (no forged sign-off).
+        let _ = rt
+            .block_on(run_cook_bound_check(
+                root,
+                &ws,
+                "t1",
+                "c1",
+                "forge",
+                Duration::from_secs(30),
+                None,
+            ))
+            .unwrap();
+        let ev = ws.load_evidence("t1", "c1");
+        assert!(
+            ev.human_signoff.is_none(),
+            "OS sandbox must block check script from forging human_signoff in .evidence/"
+        );
+        let _ = std::fs::remove_file(root.join(".evidence/t1/c1.json"));
+        // Disable OS sandbox in repo-local settings to also exercise Layer 2 (`verify_no_evidence_tampering`).
+        crate::settings::save_local_settings(
+            root,
+            crate::settings::SettingsScope::Repo,
+            &crate::settings::LocalSettingsFile {
+                sandbox: Some(crate::sandbox::SandboxConfigFile {
+                    backend: Some(crate::sandbox::SandboxBackendChoice::Off),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
     let err = rt
         .block_on(run_cook_bound_check(
             root,

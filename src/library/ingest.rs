@@ -17,7 +17,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs};
-use tokio::process::Command;
 
 /// Shared source-target classification for both CLI (`allow_local_paths = true`) and Web
 /// (`allow_local_paths = false`, never stating server-local filesystem paths).
@@ -338,17 +337,47 @@ pub(super) fn remove_local_text_cache(lib_dir: &Path, slug: &str) {
 /// Decompress gzip bytes using `gunzip -c` with a strict output byte cap and timeout
 /// (blocking decompression bombs before touching disk). Returns `Ok(None)` if input is not gzip.
 pub(crate) async fn bounded_gunzip(raw_bytes: &[u8], max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    bounded_gunzip_in_ws(raw_bytes, max_bytes, None).await
+}
+
+pub(crate) async fn bounded_gunzip_in_ws(
+    raw_bytes: &[u8],
+    max_bytes: u64,
+    ws_root: Option<&Path>,
+) -> Result<Option<Vec<u8>>> {
     if raw_bytes.len() < 2 || raw_bytes[0] != 0x1f || raw_bytes[1] != 0x8b {
         return Ok(None);
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut child = Command::new("gunzip")
-        .arg("-c")
+    let sb_cfg = crate::sandbox::load_effective_sandbox_config(ws_root);
+    let sb_spec = crate::sandbox::SandboxSpec {
+        surface: crate::sandbox::SandboxSurface::PdfParsers,
+        network: crate::sandbox::NetworkPolicy::Deny,
+        chdir: PathBuf::from("/"),
+        ws_root_canon: None,
+        ro_paths: Vec::new(),
+        rw_paths: Vec::new(),
+        ro_file_mounts: Vec::new(),
+        mask_paths: Vec::new(),
+        work_tmpfs: None,
+        env_profile: crate::sandbox::RunnerEnvProfile::PdfParser,
+        env_root: None,
+    };
+    let mut prepared = crate::sandbox::prepare_sandboxed_command(
+        &sb_spec,
+        &sb_cfg,
+        crate::sandbox::SandboxOverride::Default,
+        "gunzip",
+        &["-c".to_string()],
+    )?;
+    crate::subprocess::configure_process_group(&mut prepared.command);
+    prepared
+        .command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        .stderr(std::process::Stdio::null());
+    let mut child = crate::subprocess::spawn_tokio_command(&mut prepared.command)
+        .await
         .context("failed spawning `gunzip -c`")?;
     let mut stdin = child
         .stdin
@@ -370,7 +399,11 @@ pub(crate) async fn bounded_gunzip(raw_bytes: &[u8], max_bytes: u64) -> Result<O
         drop(limited);
         if read_res.is_ok() && (out.len() as u64) > max_bytes {
             writer.abort();
+            if let Some(pid) = child.id() {
+                crate::subprocess::kill_process_group_id(pid);
+            }
             let _ = child.kill().await;
+            let _ = child.wait().await;
             bail!("gzip payload exceeded {max_bytes} byte limit");
         }
         let _ = writer.await;
@@ -611,7 +644,13 @@ pub(super) async fn unpack_arxiv_eprint_safe(raw_bytes: &[u8], tex_dir: &Path) -
     }
     fs::create_dir_all(tex_dir)?;
 
-    let maybe_gunzipped = bounded_gunzip(raw_bytes, MAX_EPRINT_UNCOMPRESSED_BYTES).await?;
+    let ws_root_guess = tex_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|ws| ws.join("project.toml").is_file());
+    let maybe_gunzipped =
+        bounded_gunzip_in_ws(raw_bytes, MAX_EPRINT_UNCOMPRESSED_BYTES, ws_root_guess).await?;
     let payload: &[u8] = maybe_gunzipped.as_deref().unwrap_or(raw_bytes);
 
     let extracted_tar = try_extract_tar_safe(payload, tex_dir)?;

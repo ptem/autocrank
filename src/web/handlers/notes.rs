@@ -1247,14 +1247,13 @@ pub async fn run_lab_script_handler(
         }
     };
 
-    let backend = crate::sandbox::detect_backend();
+    let sb_cfg = crate::sandbox::load_effective_sandbox_config(Some(&ws.root));
+    let (backend, net_policy) = match crate::sandbox::resolve_lab_sandbox_posture(&sb_cfg) {
+        Ok(pair) => pair,
+        Err(e) => return json_error(StatusCode::FORBIDDEN, e.to_string()),
+    };
     let sandboxed = backend != crate::sandbox::SandboxBackend::None;
-    if !sandboxed && !crate::settings::load_effective_settings(&ws).allow_unsandboxed_lab_scripts {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "Lab script sandbox is unavailable on this host. Install `bubblewrap` on Linux, enable \"Unsandboxed Research Lab scripts\" in Settings -> Drivers & Sync, or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml`.",
-        );
-    }
+    let allow_net = net_policy == crate::sandbox::NetworkPolicy::AllowAll;
 
     let job_id = next_job_id("lab-script");
     let active_key = format!("lab-script:{thread}:{}", resolved.norm_rel);
@@ -1285,9 +1284,13 @@ pub async fn run_lab_script_handler(
         "[autocrank] running notes/scripts/{} ({})",
         resolved.norm_rel,
         if sandboxed {
-            format!("sandbox: {} (ro-fs, no-net)", backend.label())
+            if allow_net {
+                "sandboxed: read-only workspace, network allowed"
+            } else {
+                "sandboxed: read-only workspace, offline"
+            }
         } else {
-            "sandbox: off (env allowlist + limits only)".to_string()
+            "unsandboxed"
         }
     );
     let rel_resp = resolved.norm_rel.clone();
@@ -1339,13 +1342,25 @@ pub async fn run_lab_script_handler(
                 Ok(report) => match report.outcome {
                     LabScriptOutcome::Exited(0) => {
                         let mode_tag = if report.sandboxed {
-                            backend.label()
+                            report.backend.label()
                         } else {
                             "local"
                         };
                         format!("[done] exit=0 ({}ms, {mode_tag})", report.duration_ms)
                     }
                     LabScriptOutcome::Exited(code) => {
+                        if report.sandboxed {
+                            append_job_line(
+                                &st_bg,
+                                &jid_bg,
+                                format!(
+                                    "[stderr] {}",
+                                    crate::sandbox::sandbox_lab_nonzero_exit_hint(
+                                        report.allow_network
+                                    )
+                                ),
+                            );
+                        }
                         format!("[error] exit={code} ({}ms)", report.duration_ms)
                     }
                     LabScriptOutcome::TimedOut => {

@@ -18,7 +18,7 @@ use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
 use crate::manuscript::{
     CardSyncAction, CreateManuscriptOptions, ManuscriptEngine, ManuscriptStartPreset,
     ManuscriptVerdict, SeedTarget, VerifyManuscriptOptions, WORKSPACE_MANUSCRIPT_NAMESPACE,
-    compile_manuscript_pdf, create_manuscript_with_options, evaluate_all_slot_audits,
+    compile_manuscript_pdf_with_sandbox, create_manuscript_with_options, evaluate_all_slot_audits,
     export_manuscript_bib, export_manuscript_to_gerby_with_backing, inspect_manuscript,
     list_manuscripts, load_manuscript_receipt, load_manuscript_slot_receipts, load_paper_manifest,
     run_manuscript_prechecks_with_slot_evals, sync_manuscript_files,
@@ -123,6 +123,9 @@ pub(crate) enum ManuscriptAction {
     Compile {
         /// Manuscript slug under manuscripts/
         slug: String,
+        /// One-off OS sandbox override for this run (`strict`, `network`, or `off`)
+        #[arg(long, value_name = "MODE")]
+        sandbox: Option<String>,
     },
     /// Run offline deterministic prechecks on a workspace manuscript (<slug>) or thread draft (<thread> <path>)
     Precheck {
@@ -423,10 +426,17 @@ pub(crate) async fn run_manuscript_command(
                 }
             );
         }
-        ManuscriptAction::Compile { slug } => {
+        ManuscriptAction::Compile { slug, sandbox } => {
+            let sandbox_override = match sandbox.as_deref() {
+                None => crate::sandbox::SandboxOverride::Default,
+                Some(v) => crate::sandbox::SandboxOverride::parse(v).ok_or_else(|| {
+                    anyhow!("invalid `--sandbox {v}` (expected `strict`, `network`, or `off`)")
+                })?,
+            };
             let root = resolve_root(cli_root)?;
             let ws = Workspace::load(&root)?;
-            let (pdf_path, _) = compile_manuscript_pdf(&ws, &slug).await?;
+            let (pdf_path, _) =
+                compile_manuscript_pdf_with_sandbox(&ws, &slug, sandbox_override, None).await?;
             println!(
                 "Compiled {}.",
                 pdf_path

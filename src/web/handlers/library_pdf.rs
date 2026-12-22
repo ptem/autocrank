@@ -162,29 +162,60 @@ pub async fn library_pdf_page_handler(
                 )
                     .into_response()
             })?;
+            let cache_dir_canon = cache_dir
+                .canonicalize()
+                .unwrap_or_else(|_| cache_dir.clone());
+            let pdf_canon = pdf_path.canonicalize().unwrap_or_else(|_| pdf_path.clone());
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_prefix =
-                cache_dir.join(format!("{short_key}.tmp.{}.{seq}", std::process::id()));
+                cache_dir_canon.join(format!("{short_key}.tmp.{}.{seq}", std::process::id()));
             let tmp_png =
-                cache_dir.join(format!("{short_key}.tmp.{}.{seq}.png", std::process::id()));
+                cache_dir_canon.join(format!("{short_key}.tmp.{}.{seq}.png", std::process::id()));
             let _tmp_guard = TempFileGuard {
                 path: tmp_png.clone(),
             };
-            let mut cmd = tokio::process::Command::new("pdftoppm");
-            cmd.args([
-                "-png",
-                "-singlefile",
-                "-r",
-                &dpi.to_string(),
-                "-f",
-                &page.to_string(),
-                "-l",
-                &page.to_string(),
-            ])
-            .arg(&pdf_path)
-            .arg(&tmp_prefix);
+            let sb_cfg = crate::sandbox::load_effective_sandbox_config(Some(&state.root));
+            let args = vec![
+                "-png".to_string(),
+                "-singlefile".to_string(),
+                "-r".to_string(),
+                dpi.to_string(),
+                "-f".to_string(),
+                page.to_string(),
+                "-l".to_string(),
+                page.to_string(),
+                pdf_canon.to_string_lossy().into_owned(),
+                tmp_prefix.to_string_lossy().into_owned(),
+            ];
+            let sb_spec = crate::sandbox::SandboxSpec {
+                surface: crate::sandbox::SandboxSurface::PdfParsers,
+                network: crate::sandbox::NetworkPolicy::Deny,
+                chdir: cache_dir_canon.clone(),
+                ws_root_canon: None,
+                ro_paths: vec![pdf_canon],
+                rw_paths: vec![cache_dir_canon],
+                ro_file_mounts: Vec::new(),
+                mask_paths: Vec::new(),
+                work_tmpfs: None,
+                env_profile: crate::sandbox::RunnerEnvProfile::PdfParser,
+                env_root: None,
+            };
+            let prepared = crate::sandbox::prepare_sandboxed_command(
+                &sb_spec,
+                &sb_cfg,
+                crate::sandbox::SandboxOverride::Default,
+                "pdftoppm",
+                &args,
+            )
+            .map_err(|e| {
+                (
+                    StatusCode::FORBIDDEN,
+                    format!("PDF renderer blocked by sandbox policy: {e}"),
+                )
+                    .into_response()
+            })?;
             let outcome = run_command_bounded(
-                cmd,
+                prepared.command,
                 None,
                 Some(PDFTOPPM_PAGE_TIMEOUT),
                 Some(state.shutdown_rx()),
