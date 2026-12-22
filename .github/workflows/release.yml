@@ -41,24 +41,25 @@ jobs:
         run: cargo test --locked
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
+    needs: [test]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - label: apple-darwin
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
             os: macos-15
-            kind: darwin-native
-          - target: x86_64-apple-darwin
-            os: macos-15
-            kind: darwin-cross
-          - target: x86_64-unknown-linux-musl
+            kind: darwin
+          - label: x86_64-unknown-linux-musl
+            targets: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             kind: linux-musl
             cc_env: CC_x86_64_unknown_linux_musl
             linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
-          - target: aarch64-unknown-linux-musl
+          - label: aarch64-unknown-linux-musl
+            targets: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             kind: linux-musl
             cc_env: CC_aarch64_unknown_linux_musl
@@ -95,11 +96,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.label }}
 
       - name: Install musl toolchain (Linux)
         if: matrix.kind == 'linux-musl'
@@ -117,14 +118,14 @@ jobs:
             export "${{ matrix.cc_env }}=musl-gcc"
             export "${{ matrix.linker_env }}=musl-gcc"
           fi
-          cargo build --release --locked --target "${{ matrix.target }}"
+          for target in $(printf '%s' "${{ matrix.targets }}" | tr ',' ' '); do
+            cargo build --release --locked --target "$target"
+          done
 
       - name: Verify binary
         shell: bash
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/autocrank"
-          file "$bin"
           smoketest_bin() (
             smoke_dir=$(mktemp -d)
             trap 'rm -rf "$smoke_dir"' EXIT
@@ -132,21 +133,25 @@ jobs:
             "$@" init --no-nix --no-git "$smoke_dir/ws"
             "$@" --root "$smoke_dir/ws" check
           )
-          if [ "${{ matrix.kind }}" = "linux-musl" ]; then
-            ldd_out=$(ldd "$bin" 2>&1 || true)
-            echo "$ldd_out"
-            echo "$ldd_out" | grep -Eq 'not a dynamic executable|statically linked'
-            smoketest_bin "$bin"
-          elif [ "${{ matrix.kind }}" = "darwin-native" ]; then
-            smoketest_bin "$bin"
-          elif [ "${{ matrix.kind }}" = "darwin-cross" ]; then
-            file "$bin" | grep -q 'x86_64'
-            if arch -x86_64 /usr/bin/true 2>/dev/null; then
-              smoketest_bin arch -x86_64 "$bin"
-            else
-              echo "Rosetta 2 unavailable on runner; verified Mach-O x86_64 header."
+          for target in $(printf '%s' "${{ matrix.targets }}" | tr ',' ' '); do
+            bin="target/${target}/release/autocrank"
+            file "$bin"
+            if [ "${{ matrix.kind }}" = "linux-musl" ]; then
+              ldd_out=$(ldd "$bin" 2>&1 || true)
+              echo "$ldd_out"
+              echo "$ldd_out" | grep -Eq 'not a dynamic executable|statically linked'
+              smoketest_bin "$bin"
+            elif [ "$target" = "aarch64-apple-darwin" ]; then
+              smoketest_bin "$bin"
+            elif [ "$target" = "x86_64-apple-darwin" ]; then
+              file "$bin" | grep -q 'x86_64'
+              if arch -x86_64 /usr/bin/true 2>/dev/null; then
+                smoketest_bin arch -x86_64 "$bin"
+              else
+                echo "Rosetta 2 unavailable on runner; verified Mach-O x86_64 header."
+              fi
             fi
-          fi
+          done
 
       - name: Package tarball
         shell: bash
@@ -159,21 +164,23 @@ jobs:
             echo "::error::Invalid release tag: ${tag}"
             exit 1
           fi
-          name="autocrank-${tag}-${{ matrix.target }}"
-          stage="dist/${name}"
-          mkdir -p "$stage"
-          cp "target/${{ matrix.target }}/release/autocrank" "$stage/autocrank"
-          chmod +x "$stage/autocrank"
-          cp README.md "$stage/README.md"
-          if [ -f LICENSE ]; then
-            cp LICENSE "$stage/LICENSE"
-          fi
-          tar -C dist -czf "dist/${name}.tar.gz" "$name"
-          rm -rf "$stage"
+          for target in $(printf '%s' "${{ matrix.targets }}" | tr ',' ' '); do
+            name="autocrank-${tag}-${target}"
+            stage="dist/${name}"
+            mkdir -p "$stage"
+            cp "target/${target}/release/autocrank" "$stage/autocrank"
+            chmod +x "$stage/autocrank"
+            cp README.md "$stage/README.md"
+            if [ -f LICENSE ]; then
+              cp LICENSE "$stage/LICENSE"
+            fi
+            tar -C dist -czf "dist/${name}.tar.gz" "$name"
+            rm -rf "$stage"
+          done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.label }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
