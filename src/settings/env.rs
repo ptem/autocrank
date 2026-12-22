@@ -27,7 +27,7 @@ pub const ENV_TOOL_SPECS: &[(&str, &str)] = &[
 ];
 
 pub fn inspect_env_tools() -> Vec<ToolProbe> {
-    ENV_TOOL_SPECS
+    let mut out: Vec<ToolProbe> = ENV_TOOL_SPECS
         .iter()
         .map(|(bin, hint)| match find_executable(bin) {
             Some(p) => ToolProbe {
@@ -41,7 +41,14 @@ pub fn inspect_env_tools() -> Vec<ToolProbe> {
                 detail: (*hint).to_string(),
             },
         })
-        .collect()
+        .collect();
+    let backend = crate::sandbox::detect_backend();
+    out.push(ToolProbe {
+        name: "sandbox",
+        installed: backend != crate::sandbox::SandboxBackend::None,
+        detail: backend.display_name().to_string(),
+    });
+    out
 }
 
 #[derive(Debug, Clone, Default)]

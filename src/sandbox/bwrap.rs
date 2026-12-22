@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "linux", test))]
-const TMPFS_WORK_DEFAULT_BYTES: u64 = 64 * 1024 * 1024;
+const TMPFS_WORK_DEFAULT_BYTES: u64 = 128 * 1024 * 1024;
 #[cfg(any(target_os = "linux", test))]
 const TMPFS_SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(any(target_os = "linux", test))]
@@ -20,6 +20,7 @@ pub(super) enum BwrapSupport {
     WithSize,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolchainScope {
     /// Linux `bwrap`: re-bind only toolchain prefixes hidden under masked roots (`/home`, `/root`,
@@ -92,6 +93,17 @@ pub(super) fn push_bwrap_base_args(
     {
         push_tmpfs(args, Path::new("/var/run"), TMPFS_MASK_BYTES, use_size);
     }
+    // When network is explicitly enabled, re-bind the resolved target of `/etc/resolv.conf`
+    // if it lives under `/run` or `/var/run` (systemd-resolved / NetworkManager) so DNS works.
+    if network == NetworkPolicy::AllowAll
+        && let Ok(resolv_canon) = std::fs::canonicalize("/etc/resolv.conf")
+        && resolv_canon.is_file()
+        && (resolv_canon.starts_with("/run/") || resolv_canon.starts_with("/var/run/"))
+    {
+        args.push("--ro-bind".into());
+        args.push(resolv_canon.clone().into_os_string());
+        args.push(resolv_canon.into_os_string());
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -125,12 +137,18 @@ fn is_under_seatbelt_system_root(p: &Path) -> bool {
     .any(|root| p.starts_with(root))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn is_explicit_env_prefix(dir: &Path) -> bool {
     dir.join("pyvenv.cfg").is_file() || dir.join("conda-meta").is_dir()
 }
 
-fn has_python_or_sage_lib_layout(dir: &Path) -> bool {
-    if is_explicit_env_prefix(dir) {
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn has_toolchain_prefix_layout(dir: &Path) -> bool {
+    if is_explicit_env_prefix(dir)
+        || dir.join("texmf-dist").is_dir()
+        || dir.join("texmf.cnf").is_file()
+        || dir.join("Cellar").is_dir()
+    {
         return true;
     }
     if let Ok(entries) = std::fs::read_dir(dir.join("lib")) {
@@ -145,18 +163,32 @@ fn has_python_or_sage_lib_layout(dir: &Path) -> bool {
     false
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn candidate_prefix_from_executable(exe: &Path) -> Option<PathBuf> {
     let parent = exe.parent()?;
     if parent.file_name().and_then(|n| n.to_str()) == Some("bin")
         && let Some(grand) = parent.parent()
-        && has_python_or_sage_lib_layout(grand)
+        && has_toolchain_prefix_layout(grand)
     {
         return Some(grand.to_path_buf());
+    }
+    // User-local TeX Live / TinyTeX layout: `<root>/bin/<arch>/pdflatex`.
+    if let Some(bin_dir) = parent.parent()
+        && bin_dir.file_name().and_then(|n| n.to_str()) == Some("bin")
+        && let Some(tex_root) = bin_dir.parent()
+        && (tex_root.join("texmf-dist").is_dir() || tex_root.join("texmf.cnf").is_file())
+    {
+        return Some(tex_root.to_path_buf());
     }
     Some(parent.to_path_buf())
 }
 
-fn is_forbidden_bind_root(canon: &Path, home_canon: Option<&Path>, mask_paths: &[PathBuf]) -> bool {
+fn is_forbidden_bind_root(
+    canon: &Path,
+    home_canon: Option<&Path>,
+    config_root_canon: Option<&Path>,
+    mask_paths: &[PathBuf],
+) -> bool {
     if matches!(
         canon.to_str(),
         Some(
@@ -174,8 +206,25 @@ fn is_forbidden_bind_root(canon: &Path, home_canon: Option<&Path>, mask_paths: &
     ) {
         return true;
     }
-    // Reject `$HOME` itself OR any ancestor of `$HOME` so binding a parent never re-exposes `$HOME`.
-    if home_canon.is_some_and(|h| h == canon || h.starts_with(canon)) {
+    // Reject `$HOME` itself, any ancestor of `$HOME`, or any sensitive `$HOME` secret subtree.
+    if let Some(h) = home_canon {
+        if h == canon || h.starts_with(canon) {
+            return true;
+        }
+        for rel in super::config::HOME_SECRET_SUBPATHS {
+            let secret = h.join(rel);
+            let secret_canon = secret.canonicalize().unwrap_or(secret);
+            if canon == secret_canon
+                || canon.starts_with(&secret_canon)
+                || secret_canon.starts_with(canon)
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(cfg_root) = config_root_canon
+        && (canon == cfg_root || canon.starts_with(cfg_root) || cfg_root.starts_with(canon))
+    {
         return true;
     }
     // Reject any masked workspace root OR any ancestor of a masked workspace root so a toolchain
@@ -189,9 +238,53 @@ fn is_forbidden_bind_root(canon: &Path, home_canon: Option<&Path>, mask_paths: &
     false
 }
 
-/// Collect targeted read-only toolchain prefix directories so virtualenvs, pyenv/uv/conda/Sage
-/// prefixes, and symlinked `TMPDIR` test shims keep working without exposing `$HOME` or workspace
-/// cards/notes/evidence.
+/// Collect existing read-only user TeX, font, and Typst `@preview` package cache directories so
+/// offline builds keep working when `$HOME` is masked.
+pub(crate) fn collect_compiler_cache_ro_binds(mask_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let home_canon = home.canonicalize().ok();
+    let config_root_canon = crate::fsutil::autocrank_config_root()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+    let rels = [
+        "texmf",
+        "Library/texmf",
+        ".local/share/fonts",
+        "Library/Fonts",
+        ".cache/typst/packages",
+        ".local/share/typst/packages",
+        "Library/Caches/typst/packages",
+        "Library/Application Support/typst/packages",
+    ];
+    let mut out = Vec::new();
+    for rel in rels {
+        let cand = home.join(rel);
+        if !cand.is_dir() {
+            continue;
+        }
+        let Ok(canon) = cand.canonicalize() else {
+            continue;
+        };
+        if is_forbidden_bind_root(
+            &canon,
+            home_canon.as_deref(),
+            config_root_canon.as_deref(),
+            mask_paths,
+        ) {
+            continue;
+        }
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+/// Collect targeted read-only toolchain prefix directories so virtualenvs, pyenv/uv/conda/Sage,
+/// user-local TeX Live/TinyTeX, and symlinked `TMPDIR` test shims keep working without exposing
+/// `$HOME` or workspace cards/notes/evidence.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn collect_toolchain_ro_binds(
     bin: &str,
     mask_paths: &[PathBuf],
@@ -200,6 +293,8 @@ pub(crate) fn collect_toolchain_ro_binds(
     let home_canon = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|p| p.canonicalize().ok());
+    let config_root_canon = crate::fsutil::autocrank_config_root()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
     let mut raw_cands: Vec<PathBuf> = Vec::new();
 
     let bin_path = Path::new(bin);
@@ -208,12 +303,12 @@ pub(crate) fn collect_toolchain_ro_binds(
     } else {
         crate::fsutil::find_executable(bin)
     };
-    if let Some(exe) = resolved_exe {
-        if let Some(pref) = candidate_prefix_from_executable(&exe) {
+    if let Some(ref exe) = resolved_exe {
+        if let Some(pref) = candidate_prefix_from_executable(exe) {
             raw_cands.push(pref);
         }
         if let Ok(canon_exe) = exe.canonicalize()
-            && canon_exe != exe
+            && canon_exe != *exe
             && let Some(pref) = candidate_prefix_from_executable(&canon_exe)
         {
             raw_cands.push(pref);
@@ -260,7 +355,12 @@ pub(crate) fn collect_toolchain_ro_binds(
                 continue;
             }
             let cand_canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
-            if is_forbidden_bind_root(&cand_canon, home_canon.as_deref(), &mask_canons) {
+            if is_forbidden_bind_root(
+                &cand_canon,
+                home_canon.as_deref(),
+                config_root_canon.as_deref(),
+                &mask_canons,
+            ) {
                 continue;
             }
             // Inside a masked workspace root, permit ONLY explicit venv/conda prefixes so
@@ -273,7 +373,55 @@ pub(crate) fn collect_toolchain_ro_binds(
             }
         }
     }
+    if let Some(exe) = resolved_exe {
+        maybe_push_standalone_exe_bind(
+            &exe,
+            home_canon.as_deref(),
+            config_root_canon.as_deref(),
+            mask_paths,
+            &mask_canons,
+            scope,
+            &mut out,
+        );
+    }
     out
+}
+
+/// When a configured executable lives directly inside a forbidden directory bind root (for example
+/// `$HOME/my-pdflatex.sh` or a parent directory above `$HOME`), bind ONLY that single executable
+/// file read-only so it runs without exposing sibling files in `$HOME` or `/tmp`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn maybe_push_standalone_exe_bind(
+    exe: &Path,
+    home_canon: Option<&Path>,
+    config_root_canon: Option<&Path>,
+    mask_paths: &[PathBuf],
+    mask_canons: &[PathBuf],
+    scope: ToolchainScope,
+    out: &mut Vec<PathBuf>,
+) {
+    if !mask_paths.is_empty() || !exe.is_file() {
+        return;
+    }
+    let exe_canon = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    if is_forbidden_bind_root(&exe_canon, home_canon, config_root_canon, mask_canons) {
+        return;
+    }
+    for cand in [exe.to_path_buf(), exe_canon] {
+        let needs_bind = match scope {
+            #[cfg(any(target_os = "linux", test))]
+            ToolchainScope::BwrapMaskedTrees => is_under_default_masked_root(&cand),
+            #[cfg(any(target_os = "macos", test))]
+            ToolchainScope::SeatbeltNonSystem => !is_under_seatbelt_system_root(&cand),
+        };
+        if !needs_bind {
+            continue;
+        }
+        let already_covered = out.iter().any(|bound| cand.starts_with(bound));
+        if !already_covered && !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
 }
 
 /// Build the full `bwrap` argv for `spec` and target command `(bin, args)`.
@@ -282,6 +430,8 @@ pub(crate) fn collect_toolchain_ro_binds(
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn build_bwrap_args(
     spec: &SandboxSpec,
+    extra_ro: &[(PathBuf, PathBuf)],
+    extra_rw: &[(PathBuf, PathBuf)],
     bin: &str,
     args: &[String],
     use_size: bool,
@@ -309,6 +459,17 @@ pub(crate) fn build_bwrap_args(
             push_tmpfs(&mut bwrap_args, mp, TMPFS_MASK_BYTES, use_size);
         }
     }
+    // Mask an explicitly relocated `AUTOCRANK_CONFIG_DIR` / `XDG_CONFIG_HOME` if it sits outside
+    // default masked roots (`/home`, `/root`, `/tmp`, `/var/tmp`).
+    if let Some(cfg_root) = crate::fsutil::autocrank_config_root()
+        && let Ok(cfg_canon) = cfg_root.canonicalize()
+        && cfg_canon.is_dir()
+        && !is_under_default_masked_root(&cfg_canon)
+        && !cfg_canon.starts_with("/run")
+        && !cfg_canon.starts_with("/var/run")
+    {
+        push_tmpfs(&mut bwrap_args, &cfg_canon, TMPFS_MASK_BYTES, use_size);
+    }
 
     for dir in collect_toolchain_ro_binds(bin, &spec.mask_paths, ToolchainScope::BwrapMaskedTrees) {
         bwrap_args.push("--ro-bind".into());
@@ -321,11 +482,21 @@ pub(crate) fn build_bwrap_args(
         bwrap_args.push(ro.clone().into_os_string());
         bwrap_args.push(ro.clone().into_os_string());
     }
+    for (host_src, sandbox_dst) in extra_ro {
+        bwrap_args.push("--ro-bind".into());
+        bwrap_args.push(host_src.clone().into_os_string());
+        bwrap_args.push(sandbox_dst.clone().into_os_string());
+    }
 
     for rw in &spec.rw_paths {
         bwrap_args.push("--bind".into());
         bwrap_args.push(rw.clone().into_os_string());
         bwrap_args.push(rw.clone().into_os_string());
+    }
+    for (host_src, sandbox_dst) in extra_rw {
+        bwrap_args.push("--bind".into());
+        bwrap_args.push(host_src.clone().into_os_string());
+        bwrap_args.push(sandbox_dst.clone().into_os_string());
     }
 
     if let Some((ref work_dir, size_bytes, ref subdirs)) = spec.work_tmpfs {
