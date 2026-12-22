@@ -1,6 +1,7 @@
 mod custom_theme;
 mod local;
 mod repo;
+mod sandbox;
 
 use super::shell::{PageChrome, page_shell};
 use crate::markdown::escape_html;
@@ -14,6 +15,7 @@ use crate::workspace::{ThreadData, Workspace};
 pub fn normalize_settings_section(raw: &str) -> &'static str {
     match raw.trim() {
         "drivers" => "drivers",
+        "sandbox" => "sandbox",
         "workspace" => "workspace",
         "thread" => "thread",
         "env" => "env",
@@ -76,6 +78,32 @@ pub fn repo_override_keys(cfg: &LocalSettingsFile) -> Vec<&'static str> {
     }
     if cfg.referee_eval_max_rounds.is_some() {
         out.push("referee_eval_max_rounds");
+    }
+    if let Some(ref sb) = cfg.sandbox {
+        if sb.backend.is_some() {
+            out.push("sandbox_backend");
+        }
+        if sb.on_unavailable.is_some() {
+            out.push("sandbox_on_unavailable");
+        }
+        if sb.lab_scripts.is_some() {
+            out.push("sandbox_lab_scripts");
+        }
+        if sb.pdf_parsers.is_some() {
+            out.push("sandbox_pdf_parsers");
+        }
+        if sb.pdf_compilers.is_some() {
+            out.push("sandbox_pdf_compilers");
+        }
+        if sb.checks.is_some() {
+            out.push("sandbox_checks");
+        }
+        if sb.extra_ro_paths.is_some() {
+            out.push("sandbox_extra_ro_paths");
+        }
+        if sb.extra_rw_paths.is_some() {
+            out.push("sandbox_extra_rw_paths");
+        }
     }
     out
 }
@@ -326,7 +354,7 @@ fn render_settings_shell_inner(
     let repo_overrides = repo_override_keys(&repo_cfg);
     let repo_ovr_count = repo_overrides.len();
 
-    let is_local_sec = matches!(sec, "appearance" | "drivers");
+    let is_local_sec = matches!(sec, "appearance" | "drivers" | "sandbox");
     let global_cls = if scope == SettingsScope::Global {
         " active"
     } else {
@@ -407,6 +435,7 @@ fn render_settings_shell_inner(
         csrf: &csrf,
     };
     let drivers_panel = local::render_drivers_sync_panel(&local_ctx, sec == "drivers");
+    let sandbox_panel = sandbox::render_sandbox_panel(&local_ctx, sec == "sandbox");
     let workspace_panel =
         repo::render_workspace_panel(ws, &drivers, &slug, &csrf, sec == "workspace");
     let thread_panel = repo::render_thread_panel(td, &slug, &csrf, sec == "thread");
@@ -475,6 +504,7 @@ fn render_settings_shell_inner(
       <div class="settings-nav-group-hdr"><span>Preferences</span><span class="settings-nav-tag">instant</span></div>
       {nav_app}
       {nav_drv}
+      {nav_sb}
     </div>
     <div class="settings-nav-group">
       <div class="settings-nav-group-hdr"><span>Repository</span><span class="settings-nav-tag">Git</span></div>
@@ -494,6 +524,7 @@ fn render_settings_shell_inner(
             sec
         ),
         nav_drv = nav_link(&slug, scope_str, "drivers", "Drivers & Sync", None, sec),
+        nav_sb = nav_link(&slug, scope_str, "sandbox", "Sandbox", None, sec),
         nav_ws = nav_link(
             &slug,
             scope_str,
@@ -544,6 +575,7 @@ fn render_settings_shell_inner(
     <input type="hidden" name="thread" value="{slug}" />
     <input type="hidden" name="scope" value="{scope_str}" />
     <input type="hidden" name="section" value="{sec}" data-sync-section="1" />
+    <input type="hidden" name="sandbox_touched" value="0" data-sandbox-touched="1" />
   </form>
   <div class="settings-topbar">
     <div class="settings-topbar-left">
@@ -576,6 +608,7 @@ fn render_settings_shell_inner(
         <div class="settings-search-empty small muted" data-settings-search-empty="1" hidden>No matching settings. Try <code>theme</code>, <code>width</code>, <code>driver</code>, <code>sync</code>, or <code>lean</code>.</div>
         {appearance_panel}
         {drivers_panel}
+        {sandbox_panel}
         {workspace_panel}
         {thread_panel}
         {env_panel}

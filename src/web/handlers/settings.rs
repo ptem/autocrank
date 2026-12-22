@@ -309,6 +309,28 @@ pub struct SaveLocalSettingsForm {
     pub referee_eval: Option<String>,
     #[serde(default)]
     pub referee_eval_max_rounds: Option<String>,
+    #[serde(default)]
+    pub sandbox_touched: Option<String>,
+    #[serde(default)]
+    pub sandbox_backend: Option<String>,
+    #[serde(default)]
+    pub sandbox_on_unavailable: Option<String>,
+    #[serde(default)]
+    pub sandbox_lab_scripts: Option<String>,
+    #[serde(default)]
+    pub sandbox_pdf_parsers: Option<String>,
+    #[serde(default)]
+    pub sandbox_pdf_compilers: Option<String>,
+    #[serde(default)]
+    pub sandbox_checks: Option<String>,
+    #[serde(default)]
+    pub sandbox_extra_ro_mode: Option<String>,
+    #[serde(default)]
+    pub sandbox_extra_ro_paths: Option<String>,
+    #[serde(default)]
+    pub sandbox_extra_rw_mode: Option<String>,
+    #[serde(default)]
+    pub sandbox_extra_rw_paths: Option<String>,
 }
 
 fn parse_palette(
@@ -338,6 +360,125 @@ fn parse_palette(
         brand: hex("brand mark", brand)?,
     };
     Ok((!c.is_empty()).then_some(c))
+}
+
+fn parse_sandbox_paths_field(
+    mode: Option<&str>,
+    raw_paths: Option<&str>,
+    existing: Option<&Vec<String>>,
+) -> Result<Option<Vec<String>>, String> {
+    match mode.map(str::trim) {
+        None => Ok(existing.cloned()),
+        Some("" | "inherit" | "none") => Ok(None),
+        Some("custom") => {
+            let paths = crate::sandbox::parse_extra_paths_textarea(raw_paths.unwrap_or(""))?;
+            Ok(Some(paths))
+        }
+        Some(other) => Err(format!("Invalid sandbox folder mode `{other}`.")),
+    }
+}
+
+fn parse_sandbox_settings_form(
+    form: &SaveLocalSettingsForm,
+    existing: &LocalSettingsFile,
+) -> Result<(Option<crate::sandbox::SandboxConfigFile>, bool), String> {
+    let sandbox_active =
+        form.section.trim() == "sandbox" || form.sandbox_touched.as_deref() == Some("1");
+    let any_sent = form.sandbox_backend.is_some()
+        || form.sandbox_on_unavailable.is_some()
+        || form.sandbox_lab_scripts.is_some()
+        || form.sandbox_pdf_parsers.is_some()
+        || form.sandbox_pdf_compilers.is_some()
+        || form.sandbox_checks.is_some()
+        || form.sandbox_extra_ro_mode.is_some()
+        || form.sandbox_extra_rw_mode.is_some();
+    if !sandbox_active || !any_sent {
+        return Ok((existing.sandbox.clone(), false));
+    }
+    let is_global = SettingsScope::parse(&form.scope) == SettingsScope::Global;
+    let prev = existing.sandbox.clone().unwrap_or_default();
+    fn parse_opt(raw: Option<&str>) -> Option<Option<&str>> {
+        match raw.map(str::trim) {
+            None => None,
+            Some("" | "inherit") => Some(None),
+            Some(v) => Some(Some(v)),
+        }
+    }
+    let mut backend = match parse_opt(form.sandbox_backend.as_deref()) {
+        None => prev.backend,
+        Some(None) => None,
+        Some(Some(v)) => Some(
+            crate::sandbox::SandboxBackendChoice::parse(v)
+                .ok_or_else(|| format!("Invalid sandbox setting `{v}`."))?,
+        ),
+    };
+    let mut on_unavailable = match parse_opt(form.sandbox_on_unavailable.as_deref()) {
+        None => prev.on_unavailable,
+        Some(None) => None,
+        Some(Some(v)) => Some(
+            crate::sandbox::SandboxUnavailablePolicy::parse(v)
+                .ok_or_else(|| format!("Invalid sandbox fallback policy `{v}`."))?,
+        ),
+    };
+    let parse_surf =
+        |raw: Option<&str>, cur: Option<crate::sandbox::SandboxSurfacePolicy>| match parse_opt(raw)
+        {
+            None => Ok(cur),
+            Some(None) => Ok(None),
+            Some(Some(v)) => crate::sandbox::SandboxSurfacePolicy::parse(v)
+                .map(Some)
+                .ok_or_else(|| format!("Invalid sandbox rule `{v}`.")),
+        };
+    let mut lab_scripts = parse_surf(form.sandbox_lab_scripts.as_deref(), prev.lab_scripts)?;
+    let mut pdf_parsers = parse_surf(form.sandbox_pdf_parsers.as_deref(), prev.pdf_parsers)?;
+    let mut pdf_compilers = parse_surf(form.sandbox_pdf_compilers.as_deref(), prev.pdf_compilers)?;
+    let mut checks = parse_surf(form.sandbox_checks.as_deref(), prev.checks)?;
+    let mut extra_ro_paths = parse_sandbox_paths_field(
+        form.sandbox_extra_ro_mode.as_deref(),
+        form.sandbox_extra_ro_paths.as_deref(),
+        prev.extra_ro_paths.as_ref(),
+    )?;
+    let mut extra_rw_paths = parse_sandbox_paths_field(
+        form.sandbox_extra_rw_mode.as_deref(),
+        form.sandbox_extra_rw_paths.as_deref(),
+        prev.extra_rw_paths.as_ref(),
+    )?;
+    // On Global scope, omit built-in default values so resetting to defaults clears `[sandbox]`.
+    if is_global {
+        if backend == Some(crate::sandbox::SandboxBackendChoice::Auto) {
+            backend = None;
+        }
+        if on_unavailable == Some(crate::sandbox::SandboxUnavailablePolicy::BlockLabWarnOthers) {
+            on_unavailable = None;
+        }
+        for s in [
+            &mut lab_scripts,
+            &mut pdf_parsers,
+            &mut pdf_compilers,
+            &mut checks,
+        ] {
+            if *s == Some(crate::sandbox::SandboxSurfacePolicy::Strict) {
+                *s = None;
+            }
+        }
+        if extra_ro_paths.as_ref().is_some_and(Vec::is_empty) {
+            extra_ro_paths = None;
+        }
+        if extra_rw_paths.as_ref().is_some_and(Vec::is_empty) {
+            extra_rw_paths = None;
+        }
+    }
+    let sb = crate::sandbox::SandboxConfigFile {
+        backend,
+        on_unavailable,
+        lab_scripts,
+        pdf_parsers,
+        pdf_compilers,
+        checks,
+        extra_ro_paths,
+        extra_rw_paths,
+    };
+    Ok(((!sb.is_empty()).then_some(sb), true))
 }
 
 fn parse_local_settings_form(
@@ -390,6 +531,7 @@ fn parse_local_settings_form(
             raw => Some(raw),
         }
     }
+    let (sandbox, sandbox_submitted) = parse_sandbox_settings_form(form, existing)?;
     Ok(LocalSettingsFile {
         sync_auto_check_secs,
         default_dev_driver: non_empty_trimmed(&form.default_dev_driver),
@@ -410,6 +552,7 @@ fn parse_local_settings_form(
         allow_unattended_workers: parse_tristate_bool(&form.allow_unattended_workers),
         allow_unsandboxed_lab_scripts: match form.allow_unsandboxed_lab_scripts.as_deref() {
             Some(raw) => parse_tristate_bool(raw),
+            None if sandbox_submitted => None,
             None => existing.allow_unsandboxed_lab_scripts,
         },
         manuscript_char_cap: crate::settings::parse_manuscript_char_cap_input(
@@ -434,6 +577,7 @@ fn parse_local_settings_form(
             },
             None => existing.referee_eval_max_rounds,
         },
+        sandbox,
     })
 }
 
@@ -448,6 +592,7 @@ pub async fn save_local_settings_handler(
     let scope = SettingsScope::parse(&form.scope);
     let sec = match views::normalize_settings_section(&form.section) {
         "drivers" => "drivers",
+        "sandbox" => "sandbox",
         _ => "appearance",
     };
     let err = |st, m: &str| {

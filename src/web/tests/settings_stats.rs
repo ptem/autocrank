@@ -1077,50 +1077,148 @@ async fn manuscript_char_cap_persists_in_local_and_workspace_settings_and_valida
 }
 
 #[tokio::test]
-async fn settings_lab_unsandboxed_toggle_renders_and_persists() {
+async fn settings_sandbox_tab_renders_validates_persists_and_clears_legacy_flag() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     init_workspace(root, "trust-settings", "t1", VerificationMode::Informal).unwrap();
 
+    // Seed a legacy `allow_unsandboxed_lab_scripts = true` override to verify saving Sandbox clears it.
+    crate::settings::save_local_settings(
+        root,
+        crate::settings::SettingsScope::Repo,
+        &crate::settings::LocalSettingsFile {
+            allow_unsandboxed_lab_scripts: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
     let app = TestApp::local_edit(root);
 
-    // 1. Drivers & Sync renders the Unsandboxed Research Lab scripts toggle and persists it.
+    // 1. Drivers & Sync no longer renders the standalone Unsandboxed Lab scripts toggle.
     let drv_html = app
         .get_ok("/settings?t=t1&section=drivers&scope=repo")
         .await;
-    assert!(drv_html.contains(r#"name="allow_unsandboxed_lab_scripts""#));
-    assert!(drv_html.contains("Unsandboxed Lab scripts"));
+    assert!(!drv_html.contains(r#"name="allow_unsandboxed_lab_scripts""#));
 
-    let r_allow = app
+    // 2. Sandbox tab renders plain-English controls + collapsed Advanced details (zero double-escaping).
+    let sb_html = app
+        .get_ok("/settings?t=t1&section=sandbox&scope=repo")
+        .await;
+    assert!(sb_html.contains("Sandbox protection"));
+    assert!(sb_html.contains("Extra readable folders"));
+    assert!(sb_html.contains("Advanced: per-tool rules &amp; fallback"));
+    assert!(sb_html.contains("Lab scripts (notes/scripts/)"));
+    assert!(sb_html.contains("PDF &amp; manuscript builds (LaTeX / Typst)"));
+    assert!(sb_html.contains("Verification checks (checks/)"));
+    assert!(
+        !sb_html.contains("&lt;code&gt;notes/scripts/&lt;/code&gt;")
+            && !sb_html.contains("&amp;amp;"),
+        "Sandbox titles must not double-escape HTML tags or entities"
+    );
+    assert!(sb_html.contains(r#"name="sandbox_backend""#));
+    assert!(sb_html.contains(r#"name="sandbox_extra_ro_mode""#));
+    assert!(sb_html.contains(r#"name="sandbox_checks""#));
+    assert!(sb_html.contains(r#"name="sandbox_on_unavailable""#));
+
+    // 2b. Saving Appearance with shared #settings-local-form fields must NOT clobber [sandbox] or legacy flag.
+    let r_app_save = app
         .post_form_json(
             "/settings/local",
-            "thread=t1&scope=repo&section=drivers&allow_unsandboxed_lab_scripts=1",
+            "thread=t1&scope=repo&section=appearance&theme=balmer&sandbox_backend=auto&sandbox_checks=strict&sandbox_on_unavailable=default",
         )
         .await;
-    assert_eq!(r_allow.status(), StatusCode::OK);
-    let j_allow = TestApp::body_json(r_allow).await;
-    assert!(
-        j_allow["overridden_keys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "allow_unsandboxed_lab_scripts")
+    assert_eq!(r_app_save.status(), StatusCode::OK);
+    let after_app = crate::settings::load_repo_settings(root);
+    assert_eq!(
+        after_app.allow_unsandboxed_lab_scripts,
+        Some(true),
+        "saving Appearance must not clear legacy allow_unsandboxed_lab_scripts"
     );
     assert_eq!(
-        crate::settings::load_repo_settings(root).allow_unsandboxed_lab_scripts,
-        Some(true)
+        after_app.sandbox, None,
+        "saving Appearance must not synthesize [sandbox] settings"
     );
 
-    // 2. Switching back to inherit clears the repo override.
+    // 3. System -> Environment surfaces host sandbox backend status row.
+    let env_html = app.get_ok("/settings?t=t1&section=env&scope=repo").await;
+    assert!(
+        env_html.contains("Linux bubblewrap")
+            || env_html.contains("macOS Seatbelt")
+            || env_html.contains("Unavailable")
+    );
+
+    // 4. Relative extra path is rejected with 400 and does not corrupt settings.
+    let r_bad = app
+        .post_form_json(
+            "/settings/local",
+            "thread=t1&scope=repo&section=sandbox&sandbox_extra_ro_mode=custom&sandbox_extra_ro_paths=relative/path",
+        )
+        .await;
+    assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Valid Sandbox overrides (including pinned backend + extra_rw_paths) persist cleanly and clear the legacy flag.
+    let extra_dir = tempdir().unwrap();
+    let extra_rw_dir = tempdir().unwrap();
+    let extra_path = extra_dir.path().to_string_lossy().to_string();
+    let extra_rw_path = extra_rw_dir.path().to_string_lossy().to_string();
+    let r_save = app
+        .post_form_json(
+            "/settings/local",
+            &format!(
+                "thread=t1&scope=repo&section=sandbox&sandbox_backend=bwrap&sandbox_checks=network&sandbox_on_unavailable=fail_closed&sandbox_extra_ro_mode=custom&sandbox_extra_ro_paths={extra_path}&sandbox_extra_rw_mode=custom&sandbox_extra_rw_paths={extra_rw_path}"
+            ),
+        )
+        .await;
+    assert_eq!(r_save.status(), StatusCode::OK);
+    let j_save = TestApp::body_json(r_save).await;
+    let ov = j_save["overridden_keys"].as_array().unwrap();
+    assert!(ov.iter().any(|v| v == "sandbox_backend"));
+    assert!(ov.iter().any(|v| v == "sandbox_checks"));
+    assert!(ov.iter().any(|v| v == "sandbox_extra_ro_paths"));
+    assert!(ov.iter().any(|v| v == "sandbox_extra_rw_paths"));
+
+    let saved = crate::settings::load_repo_settings(root);
+    assert_eq!(
+        saved.allow_unsandboxed_lab_scripts, None,
+        "saving Sandbox settings must clear legacy allow_unsandboxed_lab_scripts"
+    );
+    let sb = saved.sandbox.expect("sandbox table should be saved");
+    assert_eq!(
+        sb.backend,
+        Some(crate::sandbox::SandboxBackendChoice::Bwrap)
+    );
+    assert_eq!(
+        sb.checks,
+        Some(crate::sandbox::SandboxSurfacePolicy::Network)
+    );
+    assert_eq!(
+        sb.on_unavailable,
+        Some(crate::sandbox::SandboxUnavailablePolicy::FailClosed)
+    );
+    assert_eq!(sb.extra_ro_paths, Some(vec![extra_path]));
+    assert_eq!(sb.extra_rw_paths, Some(vec![extra_rw_path]));
+
+    // 5b. Re-rendering Sandbox tab preserves explicit `bwrap` pin on the On radio button.
+    let sb_html_pinned = app
+        .get_ok("/settings?t=t1&section=sandbox&scope=repo")
+        .await;
+    assert!(
+        sb_html_pinned.contains(r#"value="bwrap""#),
+        "On radio should preserve pinned bwrap backend"
+    );
+    assert!(
+        sb_html_pinned.contains("(3 overridden)"),
+        "Advanced summary should reflect overridden count"
+    );
+
+    // 6. Resetting every sandbox field back to inherit removes the [sandbox] table cleanly.
     let r_inh = app
         .post_form_json(
             "/settings/local",
-            "thread=t1&scope=repo&section=drivers&allow_unsandboxed_lab_scripts=inherit",
+            "thread=t1&scope=repo&section=sandbox&sandbox_backend=inherit&sandbox_checks=inherit&sandbox_on_unavailable=inherit&sandbox_extra_ro_mode=inherit&sandbox_extra_rw_mode=inherit",
         )
         .await;
     assert_eq!(r_inh.status(), StatusCode::OK);
-    assert_eq!(
-        crate::settings::load_repo_settings(root).allow_unsandboxed_lab_scripts,
-        None
-    );
+    assert_eq!(crate::settings::load_repo_settings(root).sandbox, None);
 }
