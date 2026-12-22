@@ -1,12 +1,23 @@
 mod bwrap;
+pub(crate) mod config;
 pub(crate) mod env;
 mod seatbelt;
 
-pub(crate) use env::{RunnerEnvProfile, apply_scrubbed_env};
+#[cfg(test)]
+pub use config::validate_extra_path_entry;
+pub use config::{
+    ResolvedSandboxConfig, SandboxBackendChoice, SandboxConfigFile, SandboxOverride,
+    SandboxSurface, SandboxSurfacePolicy, SandboxUnavailablePolicy, detect_env_wrapper,
+    load_effective_sandbox_config, parse_extra_paths_textarea, sandbox_lab_nonzero_exit_hint,
+    sandbox_nonzero_exit_hint, wrapped_command_notice,
+};
+pub(crate) use env::{
+    RunnerEnvProfile, SandboxEnvRoot, apply_scrubbed_env, apply_scrubbed_env_target,
+};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SandboxBackend {
@@ -23,32 +34,45 @@ impl SandboxBackend {
             Self::None => "none",
         }
     }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Bwrap => "Linux bubblewrap",
+            Self::Seatbelt => "macOS Seatbelt",
+            Self::None => "Unavailable",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkPolicy {
     Deny,
+    AllowAll,
 }
 
 #[derive(Debug, Clone)]
 pub struct SandboxSpec {
+    pub surface: SandboxSurface,
     pub network: NetworkPolicy,
     pub chdir: PathBuf,
+    pub ws_root_canon: Option<PathBuf>,
     pub ro_paths: Vec<PathBuf>,
     pub rw_paths: Vec<PathBuf>,
-    /// `(host_src, sandbox_dst)` read-only file binds (used by Linux `bwrap` for `/work/eval.*`).
+    /// `(host_src, sandbox_dst)` read-only file binds (used by Linux `bwrap` for `/tmp/work/eval.*`).
     pub ro_file_mounts: Vec<(PathBuf, PathBuf)>,
     /// Workspace root and linked-worktree main repo checkouts to mask from read access.
     pub mask_paths: Vec<PathBuf>,
     /// Optional size-capped in-sandbox tmpfs workdir `(mount_dir, size_bytes, subdirs)` (Linux `bwrap`).
     pub work_tmpfs: Option<(PathBuf, u64, Vec<&'static str>)>,
     pub env_profile: RunnerEnvProfile,
-    pub env_root: Option<PathBuf>,
+    pub env_root: Option<SandboxEnvRoot>,
 }
 
 pub struct PreparedSandboxCommand {
-    pub command: Command,
+    pub command: tokio::process::Command,
     pub backend: SandboxBackend,
+    pub allow_network: bool,
+    pub notices: Vec<String>,
 }
 
 /// Detect the active OS process sandbox backend (`bwrap` on Linux, `sandbox-exec` on macOS, or `None`).
@@ -66,6 +90,28 @@ pub fn detect_backend() -> SandboxBackend {
 #[cfg(test)]
 pub fn is_sandbox_available() -> bool {
     detect_backend() != SandboxBackend::None
+}
+
+/// Resolve the active backend honoring user `SandboxBackendChoice` and host availability.
+pub fn resolve_backend(choice: SandboxBackendChoice) -> SandboxBackend {
+    match choice {
+        SandboxBackendChoice::Off => SandboxBackend::None,
+        SandboxBackendChoice::Auto => detect_backend(),
+        SandboxBackendChoice::Bwrap => {
+            if bwrap::detect_bwrap_support() != bwrap::BwrapSupport::Unavailable {
+                SandboxBackend::Bwrap
+            } else {
+                SandboxBackend::None
+            }
+        }
+        SandboxBackendChoice::Seatbelt => {
+            if seatbelt::seatbelt_available() {
+                SandboxBackend::Seatbelt
+            } else {
+                SandboxBackend::None
+            }
+        }
+    }
 }
 
 /// Collect canonical paths to mask for blind isolation: `ws_root_canon` plus the main repo checkout
@@ -94,23 +140,190 @@ pub fn collect_workspace_mask_paths(ws_root_canon: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Build a `tokio::process::Command` wrapped in the detected OS sandbox (or direct execution when
-/// `SandboxBackend::None`), applying the scrubbed `RunnerEnvProfile`.
-pub fn prepare_sandboxed_command(
+/// Resolve whether Lab script execution is permitted on this host and what posture it will use.
+pub fn resolve_lab_sandbox_posture(
+    cfg: &ResolvedSandboxConfig,
+) -> Result<(SandboxBackend, NetworkPolicy)> {
+    if cfg.backend == SandboxBackendChoice::Off || cfg.lab_scripts == SandboxSurfacePolicy::Off {
+        return Ok((SandboxBackend::None, NetworkPolicy::AllowAll));
+    }
+    let backend = resolve_backend(cfg.backend);
+    let net = match cfg.lab_scripts {
+        SandboxSurfacePolicy::Network => NetworkPolicy::AllowAll,
+        SandboxSurfacePolicy::Strict | SandboxSurfacePolicy::Off => NetworkPolicy::Deny,
+    };
+    if backend == SandboxBackend::None
+        && cfg.should_fail_closed_when_unavailable(SandboxSurface::LabScripts)
+    {
+        bail!(
+            "OS sandboxing is unavailable on this host, so Lab scripts are blocked by default. Install bubblewrap on Linux or adjust fallback behavior in Settings -> Sandbox."
+        );
+    }
+    Ok((backend, net))
+}
+
+struct SandboxInvocation {
+    program: OsString,
+    args: Vec<OsString>,
+    chdir: Option<PathBuf>,
+    backend: SandboxBackend,
+    allow_network: bool,
+    env_profile: RunnerEnvProfile,
+    env_root: Option<SandboxEnvRoot>,
+    notices: Vec<String>,
+}
+
+fn resolve_effective_surface_policy(
+    surface: SandboxSurface,
+    cfg: &ResolvedSandboxConfig,
+    override_mode: SandboxOverride,
+) -> SandboxSurfacePolicy {
+    if matches!(surface, SandboxSurface::RefereeEval) {
+        return SandboxSurfacePolicy::Strict;
+    }
+    let eff = match override_mode {
+        SandboxOverride::Default => cfg.surface_policy(surface),
+        SandboxOverride::Strict => SandboxSurfacePolicy::Strict,
+        SandboxOverride::AllowNetwork => SandboxSurfacePolicy::Network,
+        SandboxOverride::NoSandbox => SandboxSurfacePolicy::Off,
+    };
+    if matches!(surface, SandboxSurface::PdfParsers) && eff == SandboxSurfacePolicy::Network {
+        SandboxSurfacePolicy::Strict
+    } else {
+        eff
+    }
+}
+
+fn build_unsandboxed_invocation(
     spec: &SandboxSpec,
     bin: &str,
     args: &[String],
-) -> Result<PreparedSandboxCommand> {
-    let backend = detect_backend();
-    let mut command = match backend {
+    notices: Vec<String>,
+) -> SandboxInvocation {
+    // When running unsandboxed, keep host env for CheckScript / PdfCompiler (only preserve
+    // ephemeral env_root for LabScript / RefereeEval / PdfParser where required).
+    let env_root = match spec.env_profile {
+        RunnerEnvProfile::LabScript | RunnerEnvProfile::RefereeEval => spec.env_root.clone(),
+        RunnerEnvProfile::PdfParser
+        | RunnerEnvProfile::CheckScript
+        | RunnerEnvProfile::LeanFormal
+        | RunnerEnvProfile::PdfCompiler => None,
+    };
+    SandboxInvocation {
+        program: OsString::from(bin),
+        args: args.iter().map(OsString::from).collect(),
+        chdir: Some(spec.chdir.clone()),
+        backend: SandboxBackend::None,
+        allow_network: true,
+        env_profile: spec.env_profile,
+        env_root,
+        notices,
+    }
+}
+
+fn resolve_sandbox_invocation(
+    spec: &SandboxSpec,
+    cfg: &ResolvedSandboxConfig,
+    override_mode: SandboxOverride,
+    bin: &str,
+    args: &[String],
+) -> Result<SandboxInvocation> {
+    let mut notices = Vec::new();
+    let surf_policy = resolve_effective_surface_policy(spec.surface, cfg, override_mode);
+
+    if spec.surface != SandboxSurface::RefereeEval {
+        if override_mode == SandboxOverride::NoSandbox {
+            notices.push("Sandbox bypassed via --sandbox off for this run.".to_string());
+            return Ok(build_unsandboxed_invocation(spec, bin, args, notices));
+        }
+        if cfg.backend == SandboxBackendChoice::Off || surf_policy == SandboxSurfacePolicy::Off {
+            return Ok(build_unsandboxed_invocation(spec, bin, args, notices));
+        }
+    }
+
+    // Known environment wrappers (`nix develop`, `direnv`, `uv run`, `conda run`) fail inside
+    // an isolated sandbox; bypass cleanly with a plain-English notice unless `Block all` or
+    // `--sandbox strict` is explicitly requested.
+    if matches!(
+        spec.surface,
+        SandboxSurface::Checks | SandboxSurface::PdfCompilers
+    ) && let Some(wrapper) = detect_env_wrapper(bin, args)
+    {
+        let msg = wrapped_command_notice(&wrapper);
+        if cfg.on_unavailable == SandboxUnavailablePolicy::FailClosed
+            || override_mode == SandboxOverride::Strict
+        {
+            bail!("{msg}");
+        }
+        notices.push(msg);
+        return Ok(build_unsandboxed_invocation(spec, bin, args, notices));
+    }
+
+    let backend_choice = if spec.surface == SandboxSurface::RefereeEval {
+        SandboxBackendChoice::Auto
+    } else {
+        cfg.backend
+    };
+    let backend = resolve_backend(backend_choice);
+    if backend == SandboxBackend::None {
+        if cfg.should_fail_closed_when_unavailable(spec.surface) {
+            bail!(
+                "OS sandboxing is unavailable on this host, so {} cannot run. Install bubblewrap on Linux or adjust fallback behavior in Settings -> Sandbox.",
+                spec.surface.label()
+            );
+        }
+        notices.push(format!(
+            "OS sandboxing is unavailable on this host; running {} unsandboxed.",
+            spec.surface.label()
+        ));
+        return Ok(build_unsandboxed_invocation(spec, bin, args, notices));
+    }
+
+    let network = match surf_policy {
+        SandboxSurfacePolicy::Network => NetworkPolicy::AllowAll,
+        SandboxSurfacePolicy::Strict | SandboxSurfacePolicy::Off => spec.network,
+    };
+    let mut eff_spec = spec.clone();
+    eff_spec.network = network;
+
+    let mut extra_ro: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut extra_rw: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if spec.surface == SandboxSurface::PdfCompilers {
+        extra_ro.extend(
+            bwrap::collect_compiler_cache_ro_binds(&spec.mask_paths)
+                .into_iter()
+                .map(|p| (p.clone(), p)),
+        );
+    }
+    if spec.surface.allows_extra_paths() && !cfg.extra_ro_paths.is_empty() {
+        let (paths, warns) = config::resolve_validated_extra_paths(
+            &cfg.extra_ro_paths,
+            &spec.mask_paths,
+            spec.ws_root_canon.as_deref(),
+            false,
+        );
+        extra_ro.extend(paths);
+        notices.extend(warns);
+    }
+    if spec.surface.allows_extra_rw_paths() && !cfg.extra_rw_paths.is_empty() {
+        let (paths, warns) = config::resolve_validated_extra_paths(
+            &cfg.extra_rw_paths,
+            &spec.mask_paths,
+            spec.ws_root_canon.as_deref(),
+            true,
+        );
+        extra_rw.extend(paths);
+        notices.extend(warns);
+    }
+
+    let (program, cmd_args, chdir) = match backend {
         SandboxBackend::Bwrap => {
             #[cfg(target_os = "linux")]
             {
                 let use_size = bwrap::detect_bwrap_support() == bwrap::BwrapSupport::WithSize;
-                let bwrap_args = bwrap::build_bwrap_args(spec, bin, args, use_size);
-                let mut c = Command::new("bwrap");
-                c.args(&bwrap_args);
-                c
+                let bwrap_args =
+                    bwrap::build_bwrap_args(&eff_spec, &extra_ro, &extra_rw, bin, args, use_size);
+                (OsString::from("bwrap"), bwrap_args, None)
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -123,36 +336,94 @@ pub fn prepare_sandboxed_command(
                 let home_canon = std::env::var_os("HOME")
                     .map(PathBuf::from)
                     .and_then(|p| p.canonicalize().ok());
+                let config_root_canon = crate::fsutil::autocrank_config_root()
+                    .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
                 let tc_binds = bwrap::collect_toolchain_ro_binds(
                     bin,
-                    &spec.mask_paths,
+                    &eff_spec.mask_paths,
                     bwrap::ToolchainScope::SeatbeltNonSystem,
                 );
-                let sbpl =
-                    seatbelt::build_seatbelt_profile(spec, home_canon.as_deref(), &tc_binds)?;
-                let mut c = Command::new("/usr/bin/sandbox-exec");
-                c.arg("-p")
-                    .arg(&sbpl)
-                    .arg("--")
-                    .arg(bin)
-                    .args(args)
-                    .current_dir(&spec.chdir);
-                c
+                let sbpl = seatbelt::build_seatbelt_profile(
+                    &eff_spec,
+                    home_canon.as_deref(),
+                    config_root_canon.as_deref(),
+                    &tc_binds,
+                    &extra_ro,
+                    &extra_rw,
+                )?;
+                let mut sb_args: Vec<OsString> = vec![
+                    OsString::from("-p"),
+                    OsString::from(sbpl),
+                    OsString::from("--"),
+                    OsString::from(bin),
+                ];
+                sb_args.extend(args.iter().map(OsString::from));
+                (
+                    OsString::from("/usr/bin/sandbox-exec"),
+                    sb_args,
+                    Some(eff_spec.chdir.clone()),
+                )
             }
             #[cfg(not(target_os = "macos"))]
             {
                 unreachable!("Seatbelt backend is only detected on macOS")
             }
         }
-        SandboxBackend::None => {
-            let mut c = Command::new(bin);
-            c.args(args).current_dir(&spec.chdir);
-            c
-        }
+        SandboxBackend::None => unreachable!(),
     };
 
-    apply_scrubbed_env(&mut command, spec.env_profile, spec.env_root.as_deref())?;
-    Ok(PreparedSandboxCommand { command, backend })
+    Ok(SandboxInvocation {
+        program,
+        args: cmd_args,
+        chdir,
+        backend,
+        allow_network: network == NetworkPolicy::AllowAll,
+        env_profile: eff_spec.env_profile,
+        env_root: eff_spec.env_root,
+        notices,
+    })
+}
+
+/// Build an async `tokio::process::Command` wrapped in the resolved OS sandbox (or direct
+/// execution when disabled/bypassed), applying the scrubbed `RunnerEnvProfile`.
+pub fn prepare_sandboxed_command(
+    spec: &SandboxSpec,
+    cfg: &ResolvedSandboxConfig,
+    override_mode: SandboxOverride,
+    bin: &str,
+    args: &[String],
+) -> Result<PreparedSandboxCommand> {
+    let inv = resolve_sandbox_invocation(spec, cfg, override_mode, bin, args)?;
+    let mut command = tokio::process::Command::new(&inv.program);
+    command.args(&inv.args);
+    if let Some(ref dir) = inv.chdir {
+        command.current_dir(dir);
+    }
+    apply_scrubbed_env_target(&mut command, inv.env_profile, inv.env_root.as_ref())?;
+    Ok(PreparedSandboxCommand {
+        command,
+        backend: inv.backend,
+        allow_network: inv.allow_network,
+        notices: inv.notices,
+    })
+}
+
+/// Build a synchronous `std::process::Command` wrapped in the resolved OS sandbox (for sync
+/// read-only helpers such as `pdfinfo`).
+pub fn prepare_sandboxed_std_command(
+    spec: &SandboxSpec,
+    cfg: &ResolvedSandboxConfig,
+    bin: &str,
+    args: &[String],
+) -> Result<std::process::Command> {
+    let inv = resolve_sandbox_invocation(spec, cfg, SandboxOverride::Default, bin, args)?;
+    let mut command = std::process::Command::new(&inv.program);
+    command.args(&inv.args);
+    if let Some(ref dir) = inv.chdir {
+        command.current_dir(dir);
+    }
+    apply_scrubbed_env_target(&mut command, inv.env_profile, inv.env_root.as_ref())?;
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -173,8 +444,10 @@ mod tests {
         std::fs::write(&script, "print(1)\n").unwrap();
 
         let spec = SandboxSpec {
+            surface: SandboxSurface::RefereeEval,
             network: NetworkPolicy::Deny,
             chdir: PathBuf::from("/tmp/work"),
+            ws_root_canon: Some(ws.canonicalize().unwrap()),
             ro_paths: Vec::new(),
             rw_paths: Vec::new(),
             ro_file_mounts: vec![(script.clone(), PathBuf::from("/tmp/work/eval.py"))],
@@ -185,10 +458,12 @@ mod tests {
                 vec!["tmp", "home", "dot_sage", "mpl", "cache"],
             )),
             env_profile: RunnerEnvProfile::RefereeEval,
-            env_root: Some(PathBuf::from("/tmp/work")),
+            env_root: Some(SandboxEnvRoot::InSandbox(PathBuf::from("/tmp/work"))),
         };
         let args: Vec<String> = bwrap::build_bwrap_args(
             &spec,
+            &[],
+            &[],
             py.to_str().unwrap(),
             &["/tmp/work/eval.py".into()],
             true,
@@ -199,7 +474,6 @@ mod tests {
 
         assert!(args.contains(&"--unshare-net".to_string()));
         assert!(args.contains(&"--cap-drop".to_string()));
-        // Every `--tmpfs` must be immediately preceded by `--size <bytes>` when `use_size = true`.
         for (idx, a) in args.iter().enumerate() {
             if a == "--tmpfs" {
                 assert!(
@@ -208,14 +482,12 @@ mod tests {
                 );
             }
         }
-        // Venv prefix (not just bin/) is bound RO so pyvenv.cfg and lib/ remain accessible.
         let venv_s = venv.canonicalize().unwrap().to_string_lossy().into_owned();
         assert!(
             args.windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[1] == venv_s && w[2] == venv_s),
             "expected venv prefix RO bind `{venv_s}` in {args:?}"
         );
-        // Workspace root itself must never be RO-bound.
         let ws_s = ws.canonicalize().unwrap().to_string_lossy().into_owned();
         assert!(
             !args
@@ -258,7 +530,6 @@ mod tests {
             "ancestor directory of masked workspace must never be RO-bound: {ancestor_binds:?}"
         );
 
-        // Linked worktree `commondir` (`../..`) must resolve to main repo root, not `.git/worktrees`.
         let main_repo = tmp.path().join("main-repo");
         let wt_git = main_repo.join(".git/worktrees/wt1");
         let wt_dir = tmp.path().join("wt1-checkout");
@@ -279,7 +550,6 @@ mod tests {
             main_canon.display()
         );
 
-        // SeatbeltNonSystem collects non-system toolchain prefixes while still blocking workspace ancestors.
         let sb_venv = tmp.path().join("custom_sage_env");
         std::fs::create_dir_all(sb_venv.join("bin")).unwrap();
         std::fs::write(sb_venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
@@ -311,43 +581,158 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("my \"repo\"");
         let run_tmp = tmp.path().join("run_tmp");
+        let extra_ro_file = tmp.path().join("single.pdf");
+        let extra_rw_dir = tmp.path().join("extra_out");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&run_tmp).unwrap();
+        std::fs::create_dir_all(&extra_rw_dir).unwrap();
+        std::fs::write(&extra_ro_file, "%PDF-1.4\n").unwrap();
 
         let spec = SandboxSpec {
+            surface: SandboxSurface::RefereeEval,
             network: NetworkPolicy::Deny,
             chdir: run_tmp.clone(),
-            ro_paths: Vec::new(),
+            ws_root_canon: Some(ws.canonicalize().unwrap()),
+            ro_paths: vec![extra_ro_file.clone()],
             rw_paths: vec![run_tmp.clone()],
             ro_file_mounts: Vec::new(),
             mask_paths: vec![ws.clone()],
             work_tmpfs: None,
             env_profile: RunnerEnvProfile::RefereeEval,
-            env_root: Some(run_tmp.clone()),
+            env_root: Some(SandboxEnvRoot::Host(run_tmp.clone())),
         };
-        let prof =
-            seatbelt::build_seatbelt_profile(&spec, Some(Path::new("/Users/alice")), &[]).unwrap();
+        let prof = seatbelt::build_seatbelt_profile(
+            &spec,
+            Some(Path::new("/Users/alice")),
+            Some(Path::new("/opt/autocrank-cfg")),
+            &[],
+            &[],
+            &[(extra_rw_dir.clone(), extra_rw_dir.clone())],
+        )
+        .unwrap();
         assert!(prof.contains("(deny default)"));
         assert!(prof.contains("(allow process-fork)"));
         assert!(prof.contains("(allow file-map-executable)"));
         assert!(prof.contains("(allow file-read-metadata)"));
         assert!(prof.contains("(allow signal (target same-sandbox))"));
         assert!(prof.contains("\"/private/var/db\""));
+        assert!(prof.contains("\"/opt/autocrank-cfg\""));
         assert!(prof.contains("my \\\"repo\\\""));
         assert!(!prof.contains("(allow network*)"));
+        assert!(
+            prof.contains("(allow file-read* (literal \""),
+            "single-file ro_path must emit (literal ...): {prof}"
+        );
 
         let deny_ws_pos = prof.find("(deny file-read*").unwrap();
-        let allow_rw_pos = prof.find("(allow file-read* file-write*").unwrap();
+        let extra_rw_pos = prof
+            .find(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                extra_rw_dir.canonicalize().unwrap().display()
+            ))
+            .unwrap();
+        let app_rw_pos = prof
+            .find(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                run_tmp.canonicalize().unwrap().display()
+            ))
+            .unwrap();
         assert!(
-            deny_ws_pos < allow_rw_pos,
-            "denies must precede targeted rw allows under SBPL last-match-wins"
+            extra_rw_pos < deny_ws_pos && deny_ws_pos < app_rw_pos,
+            "extra_rw must precede secret/mask denies while app-owned rw follows denies"
         );
+
+        let mut net_spec = spec;
+        net_spec.network = NetworkPolicy::AllowAll;
+        let net_prof = seatbelt::build_seatbelt_profile(
+            &net_spec,
+            Some(Path::new("/Users/alice")),
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(net_prof.contains("(allow network*)"));
     }
 
     #[test]
     fn seatbelt_rejects_control_chars_in_path() {
         let bad = Path::new("/tmp/bad\npath");
         assert!(seatbelt::escape_sbpl_path(bad).is_err());
+    }
+
+    #[test]
+    fn sandbox_config_resolution_validation_and_wrapper_detection() {
+        // Legacy allow_unsandboxed_lab_scripts maps ONLY to Lab fallback, never disables surface.
+        let eff = ResolvedSandboxConfig::resolve(None, Some(true), None, None);
+        assert_eq!(eff.lab_scripts, SandboxSurfacePolicy::Strict);
+        assert!(!eff.should_fail_closed_when_unavailable(SandboxSurface::LabScripts));
+        assert!(eff.should_fail_closed_when_unavailable(SandboxSurface::RefereeEval));
+
+        // Repo explicit `on_unavailable = FailClosed` overrides global legacy bool.
+        let repo_strict = SandboxConfigFile::fail_closed_sentinel();
+        let eff_strict = ResolvedSandboxConfig::resolve(
+            Some(&SandboxConfigFile {
+                backend: Some(SandboxBackendChoice::Off),
+                extra_rw_paths: Some(vec!["/data".into()]),
+                ..Default::default()
+            }),
+            Some(true),
+            Some(&repo_strict),
+            Some(false),
+        );
+        assert_eq!(eff_strict.backend, SandboxBackendChoice::Auto);
+        assert!(eff_strict.should_fail_closed_when_unavailable(SandboxSurface::Checks));
+        assert!(eff_strict.extra_rw_paths.is_empty());
+
+        // Path validation rejects relative, broad roots, and control chars.
+        assert!(validate_extra_path_entry("/").is_err());
+        assert!(validate_extra_path_entry("~").is_err());
+        assert!(validate_extra_path_entry("relative/dir").is_err());
+        assert!(validate_extra_path_entry("/tmp/bad\nline").is_err());
+        assert_eq!(
+            validate_extra_path_entry("~/datasets/").unwrap(),
+            "~/datasets"
+        );
+
+        // Forbidden extra mount rejects `$HOME/.ssh`, `/etc`, and `<ws>/.evidence` on RW.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join(".evidence")).unwrap();
+        let ws_canon = ws.canonicalize().unwrap();
+        let ev_canon = ws_canon.join(".evidence");
+        assert!(config::is_forbidden_extra_mount(
+            &ev_canon,
+            None,
+            None,
+            &[],
+            Some(&ws_canon),
+            true
+        ));
+        assert!(config::is_forbidden_extra_mount(
+            Path::new("/etc"),
+            None,
+            None,
+            &[],
+            None,
+            false
+        ));
+
+        // Wrapper detection catches nix develop, direnv, uv run, conda run.
+        assert_eq!(
+            detect_env_wrapper("nix", &["develop".into(), "--command".into()]),
+            Some("nix develop".to_string())
+        );
+        assert_eq!(
+            detect_env_wrapper("direnv", &["exec".into(), ".".into()]),
+            Some("direnv".to_string())
+        );
+        assert_eq!(
+            detect_env_wrapper("uv", &["run".into(), "python3".into()]),
+            Some("uv run".to_string())
+        );
+        assert_eq!(detect_env_wrapper("python3", &["check.py".into()]), None);
     }
 
     #[cfg(target_os = "macos")]
@@ -366,20 +751,24 @@ mod tests {
         std::fs::write(&secret, "CANARY").unwrap();
         let secret_canon = secret.canonicalize().unwrap();
         let spec = SandboxSpec {
+            surface: SandboxSurface::RefereeEval,
             network: NetworkPolicy::Deny,
             chdir: work.canonicalize().unwrap(),
+            ws_root_canon: Some(masked.canonicalize().unwrap()),
             ro_paths: Vec::new(),
             rw_paths: vec![work.canonicalize().unwrap()],
             ro_file_mounts: Vec::new(),
             mask_paths: vec![masked.canonicalize().unwrap()],
             work_tmpfs: None,
             env_profile: RunnerEnvProfile::RefereeEval,
-            env_root: Some(work.canonicalize().unwrap()),
+            env_root: Some(SandboxEnvRoot::Host(work.canonicalize().unwrap())),
         };
         let home_canon = std::env::var_os("HOME")
             .map(PathBuf::from)
             .and_then(|p| p.canonicalize().ok());
-        let sbpl = seatbelt::build_seatbelt_profile(&spec, home_canon.as_deref(), &[]).unwrap();
+        let sbpl =
+            seatbelt::build_seatbelt_profile(&spec, home_canon.as_deref(), None, &[], &[], &[])
+                .unwrap();
         let out = std::process::Command::new("/usr/bin/sandbox-exec")
             .arg("-p")
             .arg(&sbpl)
@@ -406,6 +795,159 @@ mod tests {
         assert!(
             stdout.contains("MASKED") && !stdout.contains("CANARY"),
             "masked workspace file leaked: {stdout}"
+        );
+    }
+
+    #[test]
+    fn forbidden_extra_mounts_block_repo_rw_linked_worktree_git_and_generic_dot_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main");
+        let wt_git = main_repo.join(".git/worktrees/wt1");
+        let wt_dir = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(main_repo.join(".evidence")).unwrap();
+        std::fs::create_dir_all(main_repo.join("threads/t1")).unwrap();
+        std::fs::create_dir_all(wt_dir.join("threads/t1")).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+
+        let wt_canon = wt_dir.canonicalize().unwrap();
+        let main_canon = main_repo.canonicalize().unwrap();
+        let wt_threads = wt_canon.join("threads/t1");
+        let main_git = main_canon.join(".git");
+        let main_ev = main_canon.join(".evidence");
+        let main_threads = main_canon.join("threads/t1");
+
+        // RW extra mounts must block active repo internals and linked main repo.
+        assert!(config::is_forbidden_extra_mount(
+            &wt_threads,
+            None,
+            None,
+            &[],
+            Some(&wt_canon),
+            true
+        ));
+        assert!(config::is_forbidden_extra_mount(
+            &main_git,
+            None,
+            None,
+            &[],
+            Some(&wt_canon),
+            true
+        ));
+        assert!(config::is_forbidden_extra_mount(
+            &main_ev,
+            None,
+            None,
+            &[],
+            Some(&wt_canon),
+            true
+        ));
+        assert!(config::is_forbidden_extra_mount(
+            &main_threads,
+            None,
+            None,
+            &[],
+            Some(&wt_canon),
+            true
+        ));
+        // RO extra mounts must also block linked-worktree `.git` and main `.evidence`.
+        assert!(config::is_forbidden_extra_mount(
+            &main_git,
+            None,
+            None,
+            &[],
+            Some(&wt_canon),
+            false
+        ));
+        assert!(config::is_forbidden_extra_mount(
+            &main_ev,
+            None,
+            None,
+            &[],
+            Some(&wt_canon),
+            false
+        ));
+
+        // Generic `~/.local` (`bin/` + `lib/` + `share/` without toolchain markers) must NOT be wholesale RO-bound.
+        let fake_local = tmp.path().join("dot_local");
+        std::fs::create_dir_all(fake_local.join("bin")).unwrap();
+        std::fs::create_dir_all(fake_local.join("lib")).unwrap();
+        std::fs::create_dir_all(fake_local.join("share/keyrings")).unwrap();
+        let fake_bin = fake_local.join("bin/tool");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        let binds = bwrap::collect_toolchain_ro_binds(
+            fake_bin.to_str().unwrap(),
+            &[],
+            bwrap::ToolchainScope::BwrapMaskedTrees,
+        );
+        let fake_local_canon = fake_local.canonicalize().unwrap();
+        assert!(
+            !binds.contains(&fake_local_canon) && !binds.contains(&fake_local),
+            "generic ~/.local must not be wholesale RO-bound: {binds:?}"
+        );
+
+        // RefereeEval never allows NoSandbox/Off; --sandbox strict rejects env-wrapper bypass.
+        let ref_spec = SandboxSpec {
+            surface: SandboxSurface::RefereeEval,
+            network: NetworkPolicy::Deny,
+            chdir: wt_canon.clone(),
+            ws_root_canon: Some(wt_canon.clone()),
+            ro_paths: Vec::new(),
+            rw_paths: Vec::new(),
+            ro_file_mounts: Vec::new(),
+            mask_paths: vec![wt_canon.clone()],
+            work_tmpfs: None,
+            env_profile: RunnerEnvProfile::RefereeEval,
+            env_root: None,
+        };
+        let off_cfg = ResolvedSandboxConfig {
+            backend: SandboxBackendChoice::Off,
+            ..Default::default()
+        };
+        if detect_backend() != SandboxBackend::None {
+            let inv = resolve_sandbox_invocation(
+                &ref_spec,
+                &off_cfg,
+                SandboxOverride::NoSandbox,
+                "python3",
+                &[],
+            )
+            .unwrap();
+            assert_ne!(
+                inv.backend,
+                SandboxBackend::None,
+                "RefereeEval must ignore NoSandbox and backend=Off"
+            );
+        }
+
+        let chk_spec = SandboxSpec {
+            surface: SandboxSurface::Checks,
+            network: NetworkPolicy::Deny,
+            chdir: wt_canon.clone(),
+            ws_root_canon: Some(wt_canon),
+            ro_paths: Vec::new(),
+            rw_paths: Vec::new(),
+            ro_file_mounts: Vec::new(),
+            mask_paths: Vec::new(),
+            work_tmpfs: None,
+            env_profile: RunnerEnvProfile::CheckScript,
+            env_root: None,
+        };
+        assert!(
+            resolve_sandbox_invocation(
+                &chk_spec,
+                &ResolvedSandboxConfig::default(),
+                SandboxOverride::Strict,
+                "nix",
+                &["develop".into(), "--command".into(), "python3".into()],
+            )
+            .is_err(),
+            "--sandbox strict must refuse env-wrapper bypass"
         );
     }
 }

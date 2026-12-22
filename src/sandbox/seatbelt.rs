@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "macos", test))]
-use super::SandboxSpec;
+use super::config::HOME_SECRET_SUBPATHS;
+#[cfg(any(target_os = "macos", test))]
+use super::{NetworkPolicy, SandboxSpec};
 #[cfg(any(target_os = "macos", test))]
 use anyhow::{Result, bail};
 #[cfg(any(target_os = "macos", test))]
@@ -24,24 +26,19 @@ const SEATBELT_SYSTEM_RO_ROOTS: &[&str] = &[
     "/dev",
 ];
 
-#[cfg(any(target_os = "macos", test))]
-const SEATBELT_HOME_SECRET_SUBPATHS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".kube",
-    ".config/autocrank",
-    "Library/Keychains",
-];
-
 /// Escape a canonical path for an SBPL string literal, rejecting NUL or ASCII control bytes.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn escape_sbpl_path(path: &Path) -> Result<String> {
     let raw = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("sandbox path is not valid UTF-8: {}", path.display()))?;
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches('/')
+    } else {
+        raw
+    };
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
         if (ch as u32) < 0x20 || ch as u32 == 0x7f {
             bail!(
                 "sandbox path contains disallowed control character: {}",
@@ -61,18 +58,30 @@ fn canonical_or_owned(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn sbpl_path_predicate(canon: &Path) -> Result<String> {
+    let esc = escape_sbpl_path(canon)?;
+    if canon.is_file() {
+        Ok(format!("(literal \"{esc}\")"))
+    } else {
+        Ok(format!("(subpath \"{esc}\")"))
+    }
+}
+
 /// Render a macOS Seatbelt (SBPL) profile for `spec`.
 /// Rule order follows SBPL last-match-wins semantics:
-/// 1. `(deny default)` + process/mach/sysctl/dyld/metadata primitives
-/// 2. Broad system roots, toolchain prefixes, and `ro_paths`
-/// 3. Explicit `(deny file-read* ...)` on `mask_paths` and sensitive `$HOME` subtrees
-/// 4. Explicit `(allow file-read* ...)` for permitted workspace venvs and `(allow file-read* file-write* ...)`
-///    strictly on canonicalized `rw_paths`, `/dev/null`, and `/dev/tty`
+/// 1. `(deny default)` + macOS 15 process/mach/sysctl/ipc/iokit/dyld/metadata primitives + optional `(allow network*)`
+/// 2. Broad system roots, toolchain prefixes, `ro_paths`, and validated `extra_ro` / `extra_rw`
+/// 3. Explicit `(deny file-read* ... file-write* ...)` on `mask_paths` and sensitive `$HOME` subtrees
+/// 4. Explicit re-allows for permitted workspace venvs, app-owned `rw_paths`, and device literals
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn build_seatbelt_profile(
     spec: &SandboxSpec,
     home_canon: Option<&Path>,
+    config_root_canon: Option<&Path>,
     toolchain_ro_binds: &[PathBuf],
+    extra_ro: &[(PathBuf, PathBuf)],
+    extra_rw: &[(PathBuf, PathBuf)],
 ) -> Result<String> {
     let mut out = String::new();
     out.push_str("(version 1)\n");
@@ -99,18 +108,38 @@ pub(crate) fn build_seatbelt_profile(
     out.push_str("(allow file-read* (literal \"/\"))\n");
     out.push_str("(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/dtracehelper\") (literal \"/dev/tty\"))\n");
 
+    if spec.network == NetworkPolicy::AllowAll {
+        out.push_str("(allow network*)\n");
+    }
+
     for root in SEATBELT_SYSTEM_RO_ROOTS {
         let esc = escape_sbpl_path(Path::new(root))?;
         out.push_str(&format!("(allow file-read* (subpath \"{esc}\"))\n"));
     }
 
     let mut seen_ro: Vec<PathBuf> = Vec::new();
-    for p in toolchain_ro_binds.iter().chain(spec.ro_paths.iter()) {
+    for p in toolchain_ro_binds
+        .iter()
+        .chain(spec.ro_paths.iter())
+        .chain(extra_ro.iter().map(|(src, _)| src))
+    {
         let canon = canonical_or_owned(p);
         if !seen_ro.contains(&canon) {
-            let esc = escape_sbpl_path(&canon)?;
-            out.push_str(&format!("(allow file-read* (subpath \"{esc}\"))\n"));
+            let pred = sbpl_path_predicate(&canon)?;
+            out.push_str(&format!("(allow file-read* {pred})\n"));
             seen_ro.push(canon);
+        }
+    }
+
+    // User-supplied `extra_rw` is emitted BEFORE secret and mask denies so SBPL last-match-wins
+    // can never unmask `$HOME` credentials or masked workspaces even if a symlink shifts later.
+    let mut seen_extra_rw: Vec<PathBuf> = Vec::new();
+    for (rw, _) in extra_rw {
+        let canon = canonical_or_owned(rw);
+        if !seen_extra_rw.contains(&canon) {
+            let pred = sbpl_path_predicate(&canon)?;
+            out.push_str(&format!("(allow file-read* file-write* {pred})\n"));
+            seen_extra_rw.push(canon);
         }
     }
 
@@ -118,16 +147,32 @@ pub(crate) fn build_seatbelt_profile(
         let canon = canonical_or_owned(mp);
         let esc = escape_sbpl_path(&canon)?;
         out.push_str(&format!(
-            "(deny file-read* file-read-data file-read-metadata file-test-existence (subpath \"{esc}\"))\n"
+            "(deny file-read* file-read-data file-read-metadata file-test-existence file-write* (subpath \"{esc}\"))\n"
         ));
     }
 
+    let mut denied_secrets: Vec<PathBuf> = Vec::new();
     if let Some(home) = home_canon {
-        for rel in SEATBELT_HOME_SECRET_SUBPATHS {
+        for rel in HOME_SECRET_SUBPATHS {
             let secret = home.join(rel);
-            let esc = escape_sbpl_path(&secret)?;
+            let secret_canon = canonical_or_owned(&secret);
+            for path in [secret, secret_canon] {
+                if !denied_secrets.contains(&path) {
+                    let esc = escape_sbpl_path(&path)?;
+                    out.push_str(&format!(
+                        "(deny file-read* file-read-data file-read-metadata file-test-existence file-write* (subpath \"{esc}\"))\n"
+                    ));
+                    denied_secrets.push(path);
+                }
+            }
+        }
+    }
+    if let Some(cfg_root) = config_root_canon {
+        let canon = canonical_or_owned(cfg_root);
+        if !denied_secrets.contains(&canon) {
+            let esc = escape_sbpl_path(&canon)?;
             out.push_str(&format!(
-                "(deny file-read* file-read-data file-read-metadata file-test-existence (subpath \"{esc}\"))\n"
+                "(deny file-read* file-read-data file-read-metadata file-test-existence file-write* (subpath \"{esc}\"))\n"
             ));
         }
     }
@@ -149,10 +194,8 @@ pub(crate) fn build_seatbelt_profile(
 
     for rw in &spec.rw_paths {
         let canon = canonical_or_owned(rw);
-        let esc = escape_sbpl_path(&canon)?;
-        out.push_str(&format!(
-            "(allow file-read* file-write* (subpath \"{esc}\"))\n"
-        ));
+        let pred = sbpl_path_predicate(&canon)?;
+        out.push_str(&format!("(allow file-read* file-write* {pred})\n"));
     }
 
     out.push_str("(allow file-read* file-write* (literal \"/dev/null\"))\n");
@@ -160,8 +203,8 @@ pub(crate) fn build_seatbelt_profile(
     out.push_str("(allow file-read* file-write* (literal \"/dev/tty\"))\n");
     out.push_str("(allow file-read-data file-write-data (subpath \"/dev/fd\"))\n");
 
-    // Seatbelt denies network by default and operates on host `rw_paths` directly (no tmpfs/ro-file binds).
-    let _ = (&spec.network, &spec.ro_file_mounts, &spec.work_tmpfs);
+    // Seatbelt operates on host `rw_paths` directly (no tmpfs/ro-file binds).
+    let _ = (&spec.ro_file_mounts, &spec.work_tmpfs);
 
     Ok(out)
 }

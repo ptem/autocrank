@@ -7,6 +7,7 @@ use crate::drivers::{
     DriverConfig, DriversFile, is_driver_runnable, repo_drivers_path, user_drivers_path,
 };
 use crate::model::{EffortLevel, ProjectConfig, ThreadConfig};
+use crate::sandbox::{ResolvedSandboxConfig, SandboxConfigFile};
 use crate::workspace::{Workspace, is_valid_slug};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -437,6 +438,9 @@ pub struct LocalSettingsFile {
     /// Maximum sandboxed eval rounds per blind referee pass (`0..=5`, default `3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub referee_eval_max_rounds: Option<u8>,
+    /// Machine-local `[sandbox]` policy overrides (never stored in committed `project.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfigFile>,
 }
 
 impl LocalSettingsFile {
@@ -481,6 +485,10 @@ impl LocalSettingsFile {
             && self.manuscript_char_cap.is_none()
             && self.referee_eval.is_none()
             && self.referee_eval_max_rounds.is_none()
+            && self
+                .sandbox
+                .as_ref()
+                .is_none_or(SandboxConfigFile::is_empty)
     }
 }
 
@@ -506,6 +514,7 @@ pub struct EffectiveSettings {
     pub manuscript_char_cap: Option<usize>,
     pub referee_eval: RefereeEvalMode,
     pub referee_eval_max_rounds: u8,
+    pub sandbox: ResolvedSandboxConfig,
 }
 
 /// Format an integer with comma thousands separators (`886275` -> `"886,275"`).
@@ -695,6 +704,7 @@ pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
             allow_unattended_workers: Some(false),
             allow_unsandboxed_lab_scripts: Some(false),
             referee_eval: Some(RefereeEvalMode::Off),
+            sandbox: Some(SandboxConfigFile::fail_closed_sentinel()),
             ..LocalSettingsFile::default()
         };
     };
@@ -702,10 +712,11 @@ pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
         Ok(cfg) => cfg,
         Err(_) => LocalSettingsFile {
             // Fail closed on malformed local settings so a syntax typo in repo-local
-            // `local.toml` can never defeat a revocation of global `true`.
+            // `local.toml` can never defeat a revocation of global `true` or looser `[sandbox]`.
             allow_unattended_workers: Some(false),
             allow_unsandboxed_lab_scripts: Some(false),
             referee_eval: Some(RefereeEvalMode::Off),
+            sandbox: Some(SandboxConfigFile::fail_closed_sentinel()),
             ..LocalSettingsFile::default()
         },
     }
@@ -872,6 +883,12 @@ pub fn resolve_effective_settings(
         .or(global.referee_eval_max_rounds)
         .unwrap_or(DEFAULT_REFEREE_EVAL_MAX_ROUNDS)
         .min(MAX_REFEREE_EVAL_ROUNDS);
+    let sandbox = ResolvedSandboxConfig::resolve(
+        global.sandbox.as_ref(),
+        global.allow_unsandboxed_lab_scripts,
+        repo.sandbox.as_ref(),
+        repo.allow_unsandboxed_lab_scripts,
+    );
 
     EffectiveSettings {
         sync_auto_check_secs,
@@ -892,6 +909,7 @@ pub fn resolve_effective_settings(
         manuscript_char_cap,
         referee_eval,
         referee_eval_max_rounds,
+        sandbox,
     }
 }
 
@@ -935,13 +953,21 @@ pub fn grant_repo_unattended_workers(ws_root: &Path) -> Result<PathBuf> {
 }
 
 pub fn save_local_settings_to_path(path: &Path, cfg: &LocalSettingsFile) -> Result<()> {
-    if cfg.is_empty() {
+    let mut normalized = cfg.clone();
+    if normalized
+        .sandbox
+        .as_ref()
+        .is_some_and(SandboxConfigFile::is_empty)
+    {
+        normalized.sandbox = None;
+    }
+    if normalized.is_empty() {
         if path.is_file() {
             fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
         }
         return Ok(());
     }
-    let body = toml::to_string_pretty(cfg).context("serialize settings.toml")?;
+    let body = toml::to_string_pretty(&normalized).context("serialize settings.toml")?;
     crate::fsutil::atomic_write_private_bytes(path, body.as_bytes())
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
@@ -1748,5 +1774,38 @@ mod tests {
         fs::write(&bad_toml, "referee_eval = [broken\n").unwrap();
         let loaded = load_local_settings_file(&bad_toml);
         assert_eq!(loaded.referee_eval, Some(RefereeEvalMode::Off));
+        assert_eq!(
+            loaded.sandbox,
+            Some(crate::sandbox::SandboxConfigFile::fail_closed_sentinel())
+        );
+
+        // Malformed repo local.toml must override permissive global sandbox settings fail-closed.
+        let permissive_global = LocalSettingsFile {
+            sandbox: Some(crate::sandbox::SandboxConfigFile {
+                backend: Some(crate::sandbox::SandboxBackendChoice::Off),
+                extra_rw_paths: Some(vec!["/tmp/data".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let eff_fail =
+            resolve_effective_settings(&ProjectConfig::default(), &permissive_global, &loaded);
+        assert_eq!(
+            eff_fail.sandbox.backend,
+            crate::sandbox::SandboxBackendChoice::Auto
+        );
+        assert_eq!(
+            eff_fail.sandbox.on_unavailable,
+            crate::sandbox::SandboxUnavailablePolicy::FailClosed
+        );
+        assert!(eff_fail.sandbox.extra_ro_paths.is_empty());
+        assert!(eff_fail.sandbox.extra_rw_paths.is_empty());
+
+        // Empty [sandbox] table is normalized away and not serialized.
+        let empty_sb = LocalSettingsFile {
+            sandbox: Some(crate::sandbox::SandboxConfigFile::default()),
+            ..Default::default()
+        };
+        assert!(empty_sb.is_empty());
     }
 }
