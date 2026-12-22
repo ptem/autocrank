@@ -12,9 +12,9 @@ use crate::settings::{
 };
 use crate::workspace::Workspace;
 
-const LOCAL_FORM_ID: Option<&str> = Some("settings-local-form");
+pub(super) const LOCAL_FORM_ID: Option<&str> = Some("settings-local-form");
 
-fn scope_subtitle(scope: SettingsScope) -> String {
+pub(super) fn scope_subtitle(scope: SettingsScope) -> String {
     match scope {
         SettingsScope::Global => {
             let path = user_settings_path()
@@ -890,24 +890,6 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         ),
     );
 
-    let lab_unsandboxed_ctrl = tristate_bool_radios(
-        "allow_unsandboxed_lab_scripts",
-        is_repo,
-        active_cfg.allow_unsandboxed_lab_scripts,
-        inherited_for_repo.allow_unsandboxed_lab_scripts,
-        false,
-        (
-            "Inherit (Allowed)",
-            "Inherit (Require sandbox)",
-            if is_repo {
-                "Allow unsandboxed here"
-            } else {
-                "Allow unsandboxed"
-            },
-            "Require OS sandbox",
-        ),
-    );
-
     let cur_sync = active_cfg.sync_auto_check_secs;
     let mut sync_r = String::new();
     if is_repo {
@@ -1008,17 +990,6 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
         "unattended cook worker permissions dangerously skip sandbox yolo headless opt-in",
         "",
     );
-    let r_lab_unsandboxed = render_inline_row(
-        Some("allow_unsandboxed_lab_scripts"),
-        RowOverrideState::for_local(is_repo, repo_cfg.allow_unsandboxed_lab_scripts.is_some()),
-        "Unsandboxed Lab scripts",
-        Some(
-            "Lab scripts run inside Linux <code>bwrap</code> or macOS Seatbelt when available and fail closed otherwise. Enable this on hosts without a sandbox backend to run <code>notes/scripts/</code> unsandboxed. Local only.",
-        ),
-        &lab_unsandboxed_ctrl,
-        "research lab scripts sandbox bwrap seatbelt bubblewrap unsandboxed macos permissions",
-        "",
-    );
     let (r_ref_eval, r_ref_eval_rounds) =
         render_referee_eval_rows(active_cfg, repo_cfg, inherited_for_repo, is_repo);
     let r_sync = render_inline_row(
@@ -1050,7 +1021,6 @@ pub(super) fn render_drivers_sync_panel(ctx: &LocalRenderCtx<'_>, is_active: boo
     {r_ref_eff}
     {r_cap}
     {r_unatt}
-    {r_lab_unsandboxed}
     {r_ref_eval}
     {r_ref_eval_rounds}
     {r_sync}

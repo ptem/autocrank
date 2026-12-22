@@ -1747,6 +1747,31 @@ html[data-theme="balmer"] .settings-nav-item.active {
   max-width: 300px;
   height: var(--ctrl-h-sm);
 }
+.settings-sb-paths-stack {
+  width: 300px;
+  max-width: 100%;
+}
+.settings-sb-paths-stack .settings-radio-group {
+  align-self: flex-end;
+}
+.settings-sb-paths-wrap {
+  width: 100%;
+}
+.settings-sb-paths-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  resize: vertical;
+  box-sizing: border-box;
+  font-size: 12px;
+}
+.settings-sb-paths-stack [data-sandbox-paths-inherited] {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.settings-sb-details {
+  margin-top: 12px;
+}
 .settings-stack-row {
   display: flex;
   flex-direction: column;

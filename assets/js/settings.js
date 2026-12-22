@@ -13,7 +13,11 @@
     show_full_model_slugs: true, board_group_sources: true, board_preview_default_open: true,
     default_dev_driver: true, default_referee_driver: true, default_dev_effort: true,
     default_referee_effort: true, allow_unattended_workers: true, sync_auto_check_secs: true,
-    manuscript_char_cap: true
+    manuscript_char_cap: true,
+    sandbox_backend: true, sandbox_on_unavailable: true, sandbox_lab_scripts: true,
+    sandbox_pdf_parsers: true, sandbox_pdf_compilers: true, sandbox_checks: true,
+    sandbox_extra_ro_mode: true, sandbox_extra_ro_paths: true,
+    sandbox_extra_rw_mode: true, sandbox_extra_rw_paths: true
   };
 
   function normCapPreset(raw) {
@@ -231,7 +235,7 @@
     var hasSharedDirty = function () {
       return Object.keys(sharedDirty).some(function (k) { return !!sharedDirty[k]; });
     };
-    var isLocalSection = function (s) { return s === "appearance" || s === "drivers"; };
+    var isLocalSection = function (s) { return s === "appearance" || s === "drivers" || s === "sandbox"; };
     var INVALID_CAP_MSG = "Invalid char cap (use 0, 700k, 1.5M, or an integer)";
 
     function findInvalidCapInput(selectorOrContainer) {
@@ -287,6 +291,13 @@
         var key = cue.getAttribute("data-shadow-cue");
         cue.hidden = !(activeScope === "global" && keyHasOverride(key));
       });
+      var advBadge = root.querySelector('[data-sandbox-adv-ovr="1"]');
+      if (advBadge) {
+        var advKeys = ["sandbox_lab_scripts", "sandbox_pdf_compilers", "sandbox_checks", "sandbox_pdf_parsers", "sandbox_extra_rw_paths", "sandbox_on_unavailable"];
+        var advCnt = advKeys.filter(function (k) { return !!repoOverrideSet[k]; }).length;
+        advBadge.hidden = !(activeScope === "repo" && advCnt > 0);
+        advBadge.textContent = advCnt > 0 ? ("(" + advCnt + " overridden)") : "";
+      }
     }
 
     function syncScopeLinkHrefs() {
@@ -314,7 +325,13 @@
         panels.forEach(function (p) {
           p.classList.remove("is-search-match");
           p.hidden = (p.getAttribute("data-settings-panel") !== activeSection);
-          p.querySelectorAll("[data-search-item],[data-search-group]").forEach(function (el) { el.hidden = false; });
+          p.querySelectorAll("[data-search-item],[data-search-group]").forEach(function (el) {
+            el.hidden = false;
+            if (el.tagName === "DETAILS" && el.dataset.preSearchOpen !== undefined) {
+              el.open = (el.dataset.preSearchOpen === "1");
+              delete el.dataset.preSearchOpen;
+            }
+          });
         });
         if (searchEmpty) searchEmpty.hidden = true;
         return;
@@ -332,6 +349,10 @@
           if (g.hasAttribute("data-search-item")) return;
           var anyVis = Array.prototype.some.call(g.querySelectorAll("[data-search-item]"), function (it) { return !it.hidden; });
           g.hidden = !anyVis;
+          if (g.tagName === "DETAILS") {
+            if (g.dataset.preSearchOpen === undefined) g.dataset.preSearchOpen = g.open ? "1" : "0";
+            g.open = anyVis;
+          }
         });
         p.hidden = (panelHits === 0);
         p.classList.toggle("is-search-match", panelHits > 0);
@@ -398,35 +419,90 @@
       if (Object.keys(patch).length > 0) window.Autocrank.applyAppearance(patch);
     }
 
-    var saveTimer = null, saveInFlight = false, saveQueued = false;
+    var sandboxTouchedInput = localForm && localForm.querySelector('[data-sandbox-touched="1"]');
+    var markSandboxTouchedIfNeeded = function (el) {
+      if (!sandboxTouchedInput || !el) return;
+      if (closestIn(root, el, '[data-settings-panel="sandbox"]')) {
+        sandboxTouchedInput.value = "1";
+      }
+    };
+    var saveTimer = null, savePending = false, saveInFlight = false, saveQueued = false, saveWaiters = [], pendingNeedsRefresh = false;
+    function resolveSaveWaiters() {
+      var list = saveWaiters;
+      saveWaiters = [];
+      list.forEach(function (fn) { try { fn(); } catch (_) {} });
+    }
     function flushLocalSave() {
-      if (!localForm) return;
-      if (refreshCustomContrastWarnings(root).invalidCount > 0) { setStatus("Invalid hex (use #rrggbb)", "error", 0); return; }
-      if (findInvalidCapInput('[data-cap-input="1"][form="settings-local-form"]')) { setStatus(INVALID_CAP_MSG, "error", 0); return; }
-      if (saveInFlight) { saveQueued = true; return; }
+      if (!localForm) return Promise.resolve();
+      if (refreshCustomContrastWarnings(root).invalidCount > 0) { setStatus("Invalid hex (use #rrggbb)", "error", 0); return Promise.resolve(); }
+      if (findInvalidCapInput('[data-cap-input="1"][form="settings-local-form"]')) { setStatus(INVALID_CAP_MSG, "error", 0); return Promise.resolve(); }
+      if (saveInFlight) {
+        saveQueued = true;
+        return new Promise(function (resolve) { saveWaiters.push(resolve); });
+      }
       saveInFlight = true;
       saveQueued = false;
       setStatus("Saving...", "", 0);
-      postFormJson(localForm.getAttribute("action") || "/settings/local", serializeFormPairs(localForm))
+      return postFormJson(localForm.getAttribute("action") || "/settings/local", serializeFormPairs(localForm))
         .then(function (res) {
           saveInFlight = false;
           if (res.ok && res.body && res.body.ok) {
             if (res.body.effective && typeof window.Autocrank.applyAppearance === "function") window.Autocrank.applyAppearance(res.body.effective);
+            var wasSandboxSave = (activeSection === "sandbox") || (sandboxTouchedInput && sandboxTouchedInput.value === "1");
+            if (sandboxTouchedInput) sandboxTouchedInput.value = "0";
+            if (wasSandboxSave) {
+              var legNote = root.querySelector('[data-sandbox-legacy-note="1"]');
+              if (legNote) legNote.hidden = true;
+            }
+            if (pendingNeedsRefresh && overlayCtx) overlayCtx.needsPageRefresh = true;
+            pendingNeedsRefresh = false;
             repoOverrideSet = {};
             (res.body.overridden_keys || []).forEach(function (k) { repoOverrideSet[k] = true; });
             updateScopeUi();
             setStatus(activeScope === "repo" ? "Saved to repo" : "Saved", "saved", 1800);
           } else {
+            pendingNeedsRefresh = false;
             setStatus((res.body && res.body.error) || ("Save failed (HTTP " + res.status + ")"), "error", 0);
           }
-          if (saveQueued) { saveQueued = false; flushLocalSave(); }
+          if (saveQueued) { saveQueued = false; return flushLocalSave(); }
+          resolveSaveWaiters();
         })
         .catch(function (err) {
           saveInFlight = false;
+          pendingNeedsRefresh = false;
           setStatus("Save failed: " + (err && err.message ? err.message : String(err)), "error", 0);
+          if (saveQueued) { saveQueued = false; return flushLocalSave(); }
+          resolveSaveWaiters();
         });
     }
-    var queueLocalSave = function (ms) { clearTimeout(saveTimer); if (!ms) flushLocalSave(); else saveTimer = setTimeout(flushLocalSave, ms); };
+    var flushIfPending = function (forNavigation) {
+      if (saveTimer || savePending) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        savePending = false;
+        return flushLocalSave();
+      }
+      if (saveInFlight && (forNavigation || pendingNeedsRefresh || (overlayCtx && overlayCtx.needsPageRefresh))) {
+        return new Promise(function (resolve) { saveWaiters.push(resolve); });
+      }
+      return null;
+    };
+    var queueLocalSave = function (ms) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      if (!ms) { savePending = false; flushLocalSave(); }
+      else { savePending = true; saveTimer = setTimeout(function () { saveTimer = null; savePending = false; flushLocalSave(); }, ms); }
+    };
+    var syncSandboxPathBoxes = function () {
+      [["ro", "sandbox_extra_ro_mode"], ["rw", "sandbox_extra_rw_mode"]].forEach(function (pair) {
+        var mode = readLocalVal(pair[1]);
+        var isCustom = mode === "custom";
+        var wrap = root.querySelector('[data-sandbox-paths-wrap="' + pair[0] + '"]');
+        var inh = root.querySelector('[data-sandbox-paths-inherited="' + pair[0] + '"]');
+        if (wrap) wrap.hidden = !isCustom;
+        if (inh) inh.hidden = isCustom;
+      });
+    };
 
     function reloadCurrentView(nextScope, nextSection, flashText) {
       var sec = nextSection || activeSection, sc = nextScope || activeScope;
@@ -458,7 +534,12 @@
         var nextSc = el.getAttribute("data-settings-scope");
         if (nextSc === activeScope) return;
         if (hasSharedDirty() && !window.confirm("You have unsaved edits to Workspace or Active thread. Discard them and switch scope?")) return;
-        reloadCurrentView(nextSc, activeSection, "");
+        var swPending = flushIfPending(true);
+        if (swPending && typeof swPending.then === "function") {
+          swPending.then(function () { reloadCurrentView(nextSc, activeSection, ""); });
+        } else {
+          reloadCurrentView(nextSc, activeSection, "");
+        }
       } else if (closestIn(root, ev.target, '[data-settings-close="1"]')) {
         ev.preventDefault();
         if (overlayCtx && typeof overlayCtx.requestClose === "function") overlayCtx.requestClose();
@@ -559,21 +640,29 @@
         var sw = root.querySelector('[data-hex-swatch="' + k2 + '"]'), norm = parseHexNorm(t.value);
         if (sw && norm) sw.value = norm;
         if (refreshCustomContrastWarnings(root).invalidCount === 0) { applyOptimisticAppearance(k2); queueLocalSave(220); }
-        else { clearTimeout(saveTimer); setStatus("Invalid hex (use #rrggbb)", "error", 0); }
+        else { clearTimeout(saveTimer); saveTimer = null; savePending = false; setStatus("Invalid hex (use #rrggbb)", "error", 0); }
         return;
       }
       if (t.hasAttribute("data-cap-input")) {
         var capValid = syncCapCtrl(closestIn(root, t, '[data-cap-ctrl="1"]'));
         if (t.getAttribute("form") === "settings-local-form") {
           if (capValid) {
-            if (overlayCtx) overlayCtx.needsPageRefresh = true;
+            pendingNeedsRefresh = true;
             queueLocalSave(380);
           } else {
             clearTimeout(saveTimer);
+            saveTimer = null;
+            savePending = false;
             setStatus(INVALID_CAP_MSG, "error", 0);
           }
           return;
         }
+      }
+      if (t.hasAttribute("data-sandbox-paths-input")) {
+        markSandboxTouchedIfNeeded(t);
+        pendingNeedsRefresh = true;
+        queueLocalSave(450);
+        return;
       }
       var sf = closestIn(root, t, "[data-shared-form]");
       if (sf) refreshSharedDirtyUi(sf.getAttribute("data-shared-form"));
@@ -584,15 +673,26 @@
       if (!t) return;
       if (t.hasAttribute("data-drv-kind-sel")) { syncDriverKindFields(root); return; }
       if (t.getAttribute("form") === "settings-local-form" && t.name) {
+        if (t.hasAttribute("data-sandbox-paths-input")) {
+          if (saveTimer || savePending) {
+            markSandboxTouchedIfNeeded(t);
+            flushIfPending();
+          }
+          return;
+        }
         if (t.hasAttribute("data-cap-input")) {
           if (!syncCapCtrl(closestIn(root, t, '[data-cap-ctrl="1"]'))) {
             clearTimeout(saveTimer);
+            saveTimer = null;
+            savePending = false;
             setStatus(INVALID_CAP_MSG, "error", 0);
             return;
           }
         }
+        markSandboxTouchedIfNeeded(t);
         if (t.name === "theme" && customPanel) customPanel.style.display = readLocalVal("theme") === "custom" ? "" : "none";
-        if (NON_CSS_PREFS[t.name] && overlayCtx) overlayCtx.needsPageRefresh = true;
+        if (t.name === "sandbox_extra_ro_mode" || t.name === "sandbox_extra_rw_mode") syncSandboxPathBoxes();
+        if (NON_CSS_PREFS[t.name]) pendingNeedsRefresh = true;
         applyOptimisticAppearance(t.name);
         queueLocalSave(0);
         return;
@@ -683,12 +783,14 @@
     });
 
     syncDriverKindFields(root);
+    syncSandboxPathBoxes();
     refreshCustomContrastWarnings(root);
     updateScopeUi();
     syncScopeLinkHrefs();
 
     return {
       hasSharedDirty: hasSharedDirty,
+      flushPendingSave: flushIfPending,
       clearSearchIfActive: function () {
         if (searchEl && searchEl.value) { searchEl.value = ""; applySearch(""); searchEl.blur(); return true; }
         return false;
@@ -730,7 +832,15 @@
       if (!dlg.open) return;
       if (activeOverlayCtrl && activeOverlayCtrl.clearSearchIfActive()) return;
       if (activeOverlayCtrl && activeOverlayCtrl.hasSharedDirty() && !window.confirm("You have unsaved edits to Workspace or Active thread. Discard them and close Settings?")) return;
-      dlg.close();
+      var finishClose = function () { if (dlg.open) dlg.close(); };
+      var closePending = (activeOverlayCtrl && typeof activeOverlayCtrl.flushPendingSave === "function")
+        ? activeOverlayCtrl.flushPendingSave(false)
+        : null;
+      if (closePending && typeof closePending.then === "function") {
+        closePending.then(finishClose, finishClose);
+      } else {
+        finishClose();
+      }
     }
     dlg.addEventListener("cancel", function (ev) { ev.preventDefault(); requestClose(); });
     dlg.addEventListener("pointerdown", function (ev) { backdropDown = (ev.target === dlg); });
