@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 const MAX_PDFTOHTML_XML_BYTES: usize = 8 * 1024 * 1024;
 const PDFTOHTML_MAX_PAGES: &str = "200";
@@ -436,27 +435,75 @@ pub(super) fn analyze_pdftohtml_xml_into(
     }
 }
 
-pub(super) async fn run_pdftohtml_xml(pdf_path: &Path, include_hidden: bool) -> Option<String> {
-    let path_str = pdf_path.to_str()?;
-    let mut cmd = Command::new("pdftohtml");
-    cmd.args([
-        "-xml",
-        "-stdout",
-        "-i",
-        "-noframes",
-        "-zoom",
-        "1",
-        "-l",
-        PDFTOHTML_MAX_PAGES,
-    ]);
+pub(super) async fn run_pdftohtml_xml(
+    pdf_path: &Path,
+    ws_root: Option<&Path>,
+    include_hidden: bool,
+) -> Option<String> {
+    let pdf_canon = pdf_path
+        .canonicalize()
+        .unwrap_or_else(|_| pdf_path.to_path_buf());
+    let path_str = pdf_canon.to_str()?;
+    let mut args: Vec<String> = vec![
+        "-xml".into(),
+        "-stdout".into(),
+        "-i".into(),
+        "-noframes".into(),
+        "-zoom".into(),
+        "1".into(),
+        "-l".into(),
+        PDFTOHTML_MAX_PAGES.into(),
+    ];
     if include_hidden {
-        cmd.arg("-hidden");
+        args.push("-hidden".into());
     }
-    cmd.arg(path_str)
+    args.push(path_str.to_string());
+    let ws_root_guess = ws_root.or_else(|| {
+        pdf_path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .filter(|ws| ws.join("project.toml").is_file())
+    });
+    let sb_cfg = crate::sandbox::load_effective_sandbox_config(ws_root_guess);
+    let sb_spec = crate::sandbox::SandboxSpec {
+        surface: crate::sandbox::SandboxSurface::PdfParsers,
+        network: crate::sandbox::NetworkPolicy::Deny,
+        chdir: std::path::PathBuf::from("/"),
+        ws_root_canon: None,
+        ro_paths: vec![pdf_canon],
+        rw_paths: Vec::new(),
+        ro_file_mounts: Vec::new(),
+        mask_paths: Vec::new(),
+        work_tmpfs: None,
+        env_profile: crate::sandbox::RunnerEnvProfile::PdfParser,
+        env_root: None,
+    };
+    let mut prepared = match crate::sandbox::prepare_sandboxed_command(
+        &sb_spec,
+        &sb_cfg,
+        crate::sandbox::SandboxOverride::Default,
+        "pdftohtml",
+        &args,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "warning: pdftohtml XML scan skipped for {} ({e}); falling back to raw PDF byte scan",
+                pdf_path.display()
+            );
+            return None;
+        }
+    };
+    crate::subprocess::configure_process_group(&mut prepared.command);
+    prepared
+        .command
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().ok()?;
+        .stderr(std::process::Stdio::null());
+    let mut child = crate::subprocess::spawn_tokio_command(&mut prepared.command)
+        .await
+        .ok()?;
     let stdout = child.stdout.take()?;
     let read_fut = async {
         let mut buf = Vec::new();
@@ -467,6 +514,9 @@ pub(super) async fn run_pdftohtml_xml(pdf_path: &Path, include_hidden: bool) -> 
         let hit_cap = buf.len() > MAX_PDFTOHTML_XML_BYTES;
         if hit_cap {
             buf.truncate(MAX_PDFTOHTML_XML_BYTES);
+            if let Some(pid) = child.id() {
+                crate::subprocess::kill_process_group_id(pid);
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             eprintln!(

@@ -1666,8 +1666,13 @@ async fn run_check_does_not_hold_evidence_lock_across_subprocess() {
     init_workspace(root, "ev-lock", "t1", VerificationMode::Hybrid).unwrap();
     create_card(root, "t1", "c1", "Slow Check Claim", CardKind::Claim).unwrap();
 
-    let started_flag = root.join("check_started");
-    let release_flag = root.join("check_release");
+    let flag_dir = tempdir().unwrap();
+    let flag_root = flag_dir
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| flag_dir.path().to_path_buf());
+    let started_flag = flag_root.join("check_started");
+    let release_flag = flag_root.join("check_release");
     let script_path = root.join("threads/t1/checks/slow.sh");
     crate::test_support::write_exec_script(
         &script_path,
@@ -1677,6 +1682,20 @@ async fn run_check_does_not_hold_evidence_lock_across_subprocess() {
             release_flag.display()
         ),
     );
+    // Grant read/write access to the external flag directory so the check stays sandboxed
+    // while signaling the test harness.
+    crate::settings::save_local_settings(
+        root,
+        crate::settings::SettingsScope::Repo,
+        &crate::settings::LocalSettingsFile {
+            sandbox: Some(crate::sandbox::SandboxConfigFile {
+                extra_rw_paths: Some(vec![flag_root.to_string_lossy().to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
     let card_path = root.join("threads/t1/cards/c1.md");
     let raw = fs::read_to_string(&card_path).unwrap();

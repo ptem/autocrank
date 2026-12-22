@@ -736,10 +736,10 @@
           };
           setScriptButtonRunning(true);
           if (scriptOutStatus) {
-            scriptOutStatus.textContent = res.body.sandboxed ? "Running (bwrap)..." : "Running...";
+            scriptOutStatus.textContent = res.body.sandboxed ? "Running (sandboxed)..." : "Running...";
             scriptOutStatus.className = "mono small";
           }
-          setInlineBarStatus(res.body.sandboxed ? "Running (bwrap)..." : "Running...", false, false);
+          setInlineBarStatus(res.body.sandboxed ? "Running (sandboxed)..." : "Running...", false, false);
         })
         .catch(function (err) {
           if (scriptOutStatus) {

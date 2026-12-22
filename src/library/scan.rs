@@ -14,7 +14,6 @@ use anyhow::{Result, anyhow, bail};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
 const MAX_TEX_SCAN_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TEX_SCAN_FILES: usize = 200;
@@ -103,10 +102,43 @@ pub(super) async fn try_extract_pdf_pages(
     if !is_valid_slug(slug) {
         return None;
     }
-    let mut cmd = Command::new("pdftotext");
-    cmd.args([pdf_path.to_str()?, "-"]);
+    let pdf_canon = pdf_path
+        .canonicalize()
+        .unwrap_or_else(|_| pdf_path.to_path_buf());
+    let ws_root = lib_dir.parent();
+    let sb_cfg = crate::sandbox::load_effective_sandbox_config(ws_root);
+    let sb_spec = crate::sandbox::SandboxSpec {
+        surface: crate::sandbox::SandboxSurface::PdfParsers,
+        network: crate::sandbox::NetworkPolicy::Deny,
+        chdir: PathBuf::from("/"),
+        ws_root_canon: None,
+        ro_paths: vec![pdf_canon.clone()],
+        rw_paths: Vec::new(),
+        ro_file_mounts: Vec::new(),
+        mask_paths: Vec::new(),
+        work_tmpfs: None,
+        env_profile: crate::sandbox::RunnerEnvProfile::PdfParser,
+        env_root: None,
+    };
+    let args = vec![pdf_canon.to_str()?.to_string(), "-".to_string()];
+    let prepared = match crate::sandbox::prepare_sandboxed_command(
+        &sb_spec,
+        &sb_cfg,
+        crate::sandbox::SandboxOverride::Default,
+        "pdftotext",
+        &args,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "warning: pdftotext skipped for {} ({e})",
+                pdf_path.display()
+            );
+            return None;
+        }
+    };
     let outcome = crate::subprocess::run_command_bounded_with_policy(
-        cmd,
+        prepared.command,
         None,
         Some(PDFTOTEXT_TIMEOUT),
         None,
@@ -349,8 +381,10 @@ pub async fn scan_source_artifacts(
         scan_pdf_raw_bytes(&bytes, &mut out);
     }
     if let Some(ref p) = pdf_path {
-        let (vis_xml, hid_xml) =
-            tokio::join!(run_pdftohtml_xml(p, false), run_pdftohtml_xml(p, true));
+        let (vis_xml, hid_xml) = tokio::join!(
+            run_pdftohtml_xml(p, Some(root), false),
+            run_pdftohtml_xml(p, Some(root), true)
+        );
         if let Some(vis_xml) = vis_xml {
             analyze_pdftohtml_xml_into(&vis_xml, hid_xml.as_deref(), &mut out);
         }

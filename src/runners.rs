@@ -4,9 +4,11 @@ use crate::lean::{
 };
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::*;
+pub use crate::sandbox::SandboxOverride;
 use crate::sandbox::{
-    NetworkPolicy, SandboxBackend, SandboxSpec, collect_workspace_mask_paths, detect_backend,
-    prepare_sandboxed_command,
+    NetworkPolicy, ResolvedSandboxConfig, SandboxBackend, SandboxEnvRoot, SandboxSpec,
+    SandboxSurface, SandboxUnavailablePolicy, collect_workspace_mask_paths, detect_backend,
+    load_effective_sandbox_config, prepare_sandboxed_command, sandbox_nonzero_exit_hint,
 };
 pub(crate) use crate::sandbox::{RunnerEnvProfile, apply_scrubbed_env};
 use crate::subprocess::{
@@ -32,6 +34,7 @@ pub struct BoundCheckOptions {
     pub timeout: Option<Duration>,
     pub cancel_rx: Option<watch::Receiver<bool>>,
     pub cook_worker: bool,
+    pub sandbox_override: SandboxOverride,
 }
 
 #[derive(Debug)]
@@ -602,6 +605,7 @@ fn tail_string(s: &str, max_chars: usize) -> String {
 /// Execute a single bound check for `<thread>/<claim>` without writing `.evidence/`.
 /// Used by `run_bound_check` (which persists the receipt) and by automated `cook`/`swarm`
 /// workers running `autocrank run-check` in dry-run mode (`AUTOCRANK_COOK_WORKER=1`).
+#[cfg(test)]
 pub async fn execute_bound_check(
     ws: &Workspace,
     thread_slug: &str,
@@ -714,22 +718,92 @@ pub async fn execute_bound_check_with_options(
                 .split_first()
                 .ok_or_else(|| anyhow!("empty runner command for `{runner_key}`"))?;
 
-            let mut cmd = Command::new(bin);
-            cmd.args(args).arg(&check_path).current_dir(&thread.dir);
-            apply_scrubbed_env(&mut cmd, RunnerEnvProfile::CheckScript, None)?;
-            if opts.cook_worker {
-                cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
+            let ws_root_canon = ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone());
+            let thread_dir_canon = thread
+                .dir
+                .canonicalize()
+                .unwrap_or_else(|_| thread.dir.clone());
+            let check_path_canon = check_path
+                .canonicalize()
+                .unwrap_or_else(|_| check_path.clone());
+            let mut full_args: Vec<String> = args.to_vec();
+            full_args.push(check_path_canon.to_string_lossy().into_owned());
+
+            let run_tmp = tempfile::Builder::new()
+                .prefix("autocrank-chk-")
+                .tempdir()
+                .context("failed to create ephemeral check tempdir")?;
+            let run_tmp_canon = run_tmp
+                .path()
+                .canonicalize()
+                .unwrap_or_else(|_| run_tmp.path().to_path_buf());
+            let sb_cfg = load_effective_sandbox_config(Some(&ws.root));
+            let use_bwrap_tmpfs =
+                crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap;
+            let (rw_paths, work_tmpfs, env_root) = if use_bwrap_tmpfs {
+                let sw = PathBuf::from("/tmp/work");
+                (
+                    Vec::new(),
+                    Some((
+                        sw.clone(),
+                        128 * 1024 * 1024,
+                        vec!["tmp", "home", "dot_sage", "mpl", "cache"],
+                    )),
+                    Some(SandboxEnvRoot::InSandbox(sw)),
+                )
+            } else {
+                (
+                    vec![run_tmp_canon.clone()],
+                    None,
+                    Some(SandboxEnvRoot::Host(run_tmp_canon)),
+                )
+            };
+            let sb_spec = SandboxSpec {
+                surface: SandboxSurface::Checks,
+                network: NetworkPolicy::Deny,
+                chdir: thread_dir_canon,
+                ws_root_canon: Some(ws_root_canon.clone()),
+                ro_paths: vec![ws_root_canon],
+                rw_paths,
+                ro_file_mounts: Vec::new(),
+                mask_paths: Vec::new(),
+                work_tmpfs,
+                env_profile: RunnerEnvProfile::CheckScript,
+                env_root,
+            };
+            let mut prepared = prepare_sandboxed_command(
+                &sb_spec,
+                &sb_cfg,
+                opts.sandbox_override,
+                bin,
+                &full_args,
+            )?;
+            for notice in &prepared.notices {
+                eprintln!("[autocrank] {notice}");
             }
-            match run_command_bounded(cmd, None, Some(eff_timeout), opts.cancel_rx)
-                .await
-                .with_context(|| format!("failed to spawn runner `{bin}` for {}", spec.path))?
-            {
+            if opts.cook_worker {
+                prepared.command.env(crate::drivers::COOK_WORKER_ENV, "1");
+            }
+            let sandboxed = prepared.backend != SandboxBackend::None;
+            let allow_net = prepared.allow_network;
+            let outcome =
+                run_command_bounded(prepared.command, None, Some(eff_timeout), opts.cancel_rx)
+                    .await
+                    .with_context(|| format!("failed to spawn runner `{bin}` for {}", spec.path))?;
+            drop(run_tmp);
+            match outcome {
                 RunOutcome::Completed {
                     status,
                     stdout,
                     stderr,
                 } => {
                     let code = status.code().unwrap_or(-1);
+                    if code != 0
+                        && sandboxed
+                        && !is_dead_end_cx_witness(claim.frontmatter.kind, spec.kind)
+                    {
+                        eprintln!("[autocrank] {}", sandbox_nonzero_exit_hint(allow_net));
+                    }
                     LeanCheckResult {
                         passed: code == 0,
                         exit_code: code,
@@ -765,13 +839,32 @@ pub async fn execute_bound_check_with_options(
 }
 
 /// Execute a single bound check for `<thread>/<claim>` and persist the receipt in `.evidence/`.
+#[cfg(test)]
 pub async fn run_bound_check(
     ws: &Workspace,
     thread_slug: &str,
     claim_id: &str,
     check_id: &str,
 ) -> Result<CheckReceipt> {
-    run_bound_check_with_lock(ws, thread_slug, claim_id, check_id, None).await
+    match run_bound_check_with_options(
+        ws,
+        thread_slug,
+        claim_id,
+        check_id,
+        BoundCheckOptions::default(),
+        None,
+    )
+    .await?
+    {
+        BoundCheckOutcome::Completed(rec) => Ok(*rec),
+        BoundCheckOutcome::Cancelled => bail!("bound check `{check_id}` cancelled"),
+        BoundCheckOutcome::TimedOut(dur) => {
+            bail!(
+                "bound check `{check_id}` timed out after {}s",
+                dur.as_secs()
+            )
+        }
+    }
 }
 
 /// Persist an already-executed `CheckReceipt` into `.evidence/<thread>/<claim>.json`,
@@ -817,20 +910,7 @@ pub async fn persist_check_receipt_with_lock(
 }
 
 /// Like `run_bound_check`, acquiring `evidence_lock` ONLY around the fast `.evidence/`
-/// read-modify-write so unbounded Python/Lean/Sage subprocesses never starve concurrent writers.
-pub async fn run_bound_check_with_lock(
-    ws: &Workspace,
-    thread_slug: &str,
-    claim_id: &str,
-    check_id: &str,
-    evidence_lock: Option<&tokio::sync::Mutex<()>>,
-) -> Result<CheckReceipt> {
-    let receipt = execute_bound_check(ws, thread_slug, claim_id, check_id).await?;
-    persist_check_receipt_with_lock(ws, thread_slug, claim_id, &receipt, evidence_lock).await?;
-    Ok(receipt)
-}
-
-/// Like `run_bound_check_with_lock`, honoring `BoundCheckOptions` (including cancellation).
+/// read-modify-write and honoring `BoundCheckOptions` (including cancellation and sandbox override).
 pub(crate) async fn run_bound_check_with_options(
     ws: &Workspace,
     thread_slug: &str,
@@ -1328,30 +1408,103 @@ pub(crate) async fn run_bounded_compiler_step(
     }
 }
 
-/// Execute a single PDF compiler pass with scrubbed env, `openin_any=p`, `openout_any=p`,
-/// `-no-shell-escape` enforcement on TeX engines, and `--` argument guard on Typst.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CompilerSandboxCtx<'a> {
+    pub ws_root: Option<&'a Path>,
+    pub override_mode: SandboxOverride,
+}
+
+/// Execute a single PDF compiler pass with OS sandbox isolation, scrubbed env, `openin_any=p`,
+/// `openout_any=p`, `-no-shell-escape` enforcement on TeX engines, and `--` argument guard on Typst.
 pub(crate) async fn run_pdf_compiler_pass(
     bin: &str,
     args: &[String],
     is_typst: bool,
     dir: &Path,
     guarded_fname: &Path,
+    sandbox_ctx: CompilerSandboxCtx<'_>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, Option<i32>, String)> {
-    let eff_args = if is_typst {
+    let mut full_args = if is_typst {
         args.to_vec()
     } else {
         sanitize_tex_compiler_args(bin, args)?
     };
-    let mut cmd = Command::new(bin);
-    cmd.args(&eff_args);
     if is_typst {
-        cmd.arg("--");
+        full_args.push("--".to_string());
     }
-    cmd.arg(guarded_fname).current_dir(dir);
-    apply_scrubbed_env(&mut cmd, RunnerEnvProfile::PdfCompiler, None)?;
-    cmd.env("openout_any", "p").env("openin_any", "p");
-    let (ok, code, mut combined) = run_bounded_compiler_step(cmd, bin, cancel_rx).await?;
+    full_args.push(guarded_fname.to_string_lossy().into_owned());
+
+    let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let ws_root_canon = sandbox_ctx
+        .ws_root
+        .map(|r| r.canonicalize().unwrap_or_else(|_| r.to_path_buf()));
+    let run_tmp = tempfile::Builder::new()
+        .prefix("autocrank-pdf-")
+        .tempdir()
+        .context("failed to create ephemeral PDF compiler tempdir")?;
+    let run_tmp_canon = run_tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| run_tmp.path().to_path_buf());
+    let sb_cfg = load_effective_sandbox_config(sandbox_ctx.ws_root);
+    let use_bwrap_tmpfs = crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap;
+    let mut ro_paths = Vec::new();
+    if let Some(ref ws_c) = ws_root_canon
+        && ws_c != &dir_canon
+    {
+        ro_paths.push(ws_c.clone());
+    }
+    let (rw_paths, work_tmpfs, env_root) = if use_bwrap_tmpfs {
+        let sw = PathBuf::from("/tmp/work");
+        (
+            vec![dir_canon.clone()],
+            Some((
+                sw.clone(),
+                128 * 1024 * 1024,
+                vec!["tmp", "home", "cache", "texmf_var"],
+            )),
+            Some(SandboxEnvRoot::InSandbox(sw)),
+        )
+    } else {
+        (
+            vec![dir_canon.clone(), run_tmp_canon.clone()],
+            None,
+            Some(SandboxEnvRoot::Host(run_tmp_canon)),
+        )
+    };
+    let sb_spec = SandboxSpec {
+        surface: SandboxSurface::PdfCompilers,
+        network: NetworkPolicy::Deny,
+        chdir: dir_canon,
+        ws_root_canon,
+        ro_paths,
+        rw_paths,
+        ro_file_mounts: Vec::new(),
+        mask_paths: Vec::new(),
+        work_tmpfs,
+        env_profile: RunnerEnvProfile::PdfCompiler,
+        env_root,
+    };
+    let mut prepared = prepare_sandboxed_command(
+        &sb_spec,
+        &sb_cfg,
+        sandbox_ctx.override_mode,
+        bin,
+        &full_args,
+    )?;
+    for notice in &prepared.notices {
+        eprintln!("[autocrank] {notice}");
+    }
+    prepared
+        .command
+        .env("openout_any", "p")
+        .env("openin_any", "p");
+    let sandboxed = prepared.backend != SandboxBackend::None;
+    let allow_net = prepared.allow_network;
+    let (ok, code, mut combined) =
+        run_bounded_compiler_step(prepared.command, bin, cancel_rx).await?;
+    drop(run_tmp);
     if !ok
         && !is_typst
         && (combined.contains("openin_any")
@@ -1362,22 +1515,46 @@ pub(crate) async fn run_pdf_compiler_pass(
             "\n[autocrank] Note: TeX compilation enforces `openin_any=p` (parent-directory `../` and absolute host file includes are blocked for security).\n",
         );
     }
+    if !ok && sandboxed {
+        combined.push_str(&format!(
+            "\n[autocrank] {}\n",
+            sandbox_nonzero_exit_hint(allow_net)
+        ));
+    }
     Ok((ok, code, combined))
 }
 
 /// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
+#[cfg(test)]
 pub async fn compile_pdf(
     ws: &Workspace,
     thread_slug: &str,
     rel_source: &str,
 ) -> Result<(PathBuf, String)> {
-    compile_pdf_cancellable(ws, thread_slug, rel_source, None).await
+    compile_pdf_with_sandbox(ws, thread_slug, rel_source, SandboxOverride::Default, None).await
 }
 
 pub(crate) async fn compile_pdf_cancellable(
     ws: &Workspace,
     thread_slug: &str,
     rel_source: &str,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<(PathBuf, String)> {
+    compile_pdf_with_sandbox(
+        ws,
+        thread_slug,
+        rel_source,
+        SandboxOverride::Default,
+        cancel_rx,
+    )
+    .await
+}
+
+pub(crate) async fn compile_pdf_with_sandbox(
+    ws: &Workspace,
+    thread_slug: &str,
+    rel_source: &str,
+    sandbox_override: SandboxOverride,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(PathBuf, String)> {
     let thread = ws
@@ -1419,12 +1596,17 @@ pub(crate) async fn compile_pdf_cancellable(
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
 
+    let sb_ctx = CompilerSandboxCtx {
+        ws_root: Some(&ws.root),
+        override_mode: sandbox_override,
+    };
     let (mut ok, mut exit_code, mut combined) = run_pdf_compiler_pass(
         bin,
         args,
         is_typst,
         parent,
         &guarded_fname,
+        sb_ctx,
         cancel_rx.clone(),
     )
     .await?;
@@ -1436,7 +1618,8 @@ pub(crate) async fn compile_pdf_cancellable(
             || combined.contains("Label(s) may have changed"))
     {
         let (ok2, code2, out2) =
-            run_pdf_compiler_pass(bin, args, false, parent, &guarded_fname, cancel_rx).await?;
+            run_pdf_compiler_pass(bin, args, false, parent, &guarded_fname, sb_ctx, cancel_rx)
+                .await?;
         ok = ok2;
         exit_code = code2;
         combined = out2;
@@ -1491,7 +1674,9 @@ pub enum LabScriptOutcome {
 #[derive(Debug, Clone)]
 pub struct LabScriptReport {
     pub outcome: LabScriptOutcome,
+    pub backend: SandboxBackend,
     pub sandboxed: bool,
+    pub allow_network: bool,
     pub duration_ms: u64,
 }
 
@@ -1709,31 +1894,34 @@ where
         .unwrap_or_default();
     crate::settings::verify_or_require_runner_trust(&ws.root, &ext, &resolved.runner_cmd, false)?;
 
-    let backend = detect_backend();
-    let sandboxed = backend != SandboxBackend::None;
-    if !sandboxed
-        && !opts.allow_unsandboxed
-        && !crate::settings::load_effective_settings(ws).allow_unsandboxed_lab_scripts
-    {
-        bail!(
-            "refusing to run Lab script unsandboxed (no OS sandbox backend available on this host); install `bubblewrap` on Linux or set `allow_unsandboxed_lab_scripts = true` in `~/.config/autocrank/settings.toml` (or per-repo local settings)"
-        );
+    let mut sb_cfg = load_effective_sandbox_config(Some(&ws.root));
+    if opts.allow_unsandboxed && sb_cfg.on_unavailable != SandboxUnavailablePolicy::WarnAndRun {
+        sb_cfg.legacy_lab_allow_unsandboxed = true;
     }
 
     let mut full_args: Vec<String> = args.to_vec();
     full_args.push(resolved.script_canon.to_string_lossy().into_owned());
     let spec = SandboxSpec {
+        surface: SandboxSurface::LabScripts,
         network: NetworkPolicy::Deny,
         chdir: notes_canon,
+        ws_root_canon: Some(ws_root_canon.clone()),
         ro_paths: vec![ws_root_canon],
         rw_paths: vec![figures_canon, run_tmp_canon.clone()],
         ro_file_mounts: Vec::new(),
         mask_paths: Vec::new(),
         work_tmpfs: None,
         env_profile: RunnerEnvProfile::LabScript,
-        env_root: Some(run_tmp_canon),
+        env_root: Some(SandboxEnvRoot::Host(run_tmp_canon)),
     };
-    let prepared = prepare_sandboxed_command(&spec, bin, &full_args)?;
+    let prepared =
+        prepare_sandboxed_command(&spec, &sb_cfg, SandboxOverride::Default, bin, &full_args)?;
+    let backend = prepared.backend;
+    let sandboxed = backend != SandboxBackend::None;
+    let allow_network = prepared.allow_network;
+    for notice in &prepared.notices {
+        on_line("stderr", notice.clone());
+    }
 
     let stream_outcome = run_command_streaming(
         prepared.command,
@@ -1750,7 +1938,7 @@ where
     )
     .await?;
 
-    // Keep `run_tmp` and Seatbelt `.sb` profile alive until after child exit and pipe teardown.
+    // Keep `run_tmp` alive until after child exit and pipe teardown.
     drop(run_tmp);
 
     let outcome = match stream_outcome {
@@ -1768,7 +1956,9 @@ where
 
     Ok(LabScriptReport {
         outcome,
+        backend,
         sandboxed,
+        allow_network,
         duration_ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -2081,8 +2271,10 @@ async fn run_raw_eval_in_sandbox(
         let sandbox_script = sandbox_work.join(&script_name);
         full_args.push(sandbox_script.to_string_lossy().into_owned());
         SandboxSpec {
+            surface: SandboxSurface::RefereeEval,
             network: NetworkPolicy::Deny,
             chdir: sandbox_work.clone(),
+            ws_root_canon: Some(ws_root_canon.to_path_buf()),
             ro_paths: Vec::new(),
             rw_paths: Vec::new(),
             ro_file_mounts: vec![(host_script, sandbox_script)],
@@ -2093,7 +2285,7 @@ async fn run_raw_eval_in_sandbox(
                 vec!["tmp", "home", "dot_sage", "mpl", "cache"],
             )),
             env_profile: RunnerEnvProfile::RefereeEval,
-            env_root: Some(sandbox_work),
+            env_root: Some(SandboxEnvRoot::InSandbox(sandbox_work)),
         }
     } else {
         for sub in ["tmp", "home", "dot_sage", "mpl", "cache"] {
@@ -2101,19 +2293,28 @@ async fn run_raw_eval_in_sandbox(
         }
         full_args.push(host_script.to_string_lossy().into_owned());
         SandboxSpec {
+            surface: SandboxSurface::RefereeEval,
             network: NetworkPolicy::Deny,
             chdir: run_tmp_canon.clone(),
+            ws_root_canon: Some(ws_root_canon.to_path_buf()),
             ro_paths: Vec::new(),
             rw_paths: vec![run_tmp_canon.clone()],
             ro_file_mounts: Vec::new(),
             mask_paths,
             work_tmpfs: None,
             env_profile: RunnerEnvProfile::RefereeEval,
-            env_root: Some(run_tmp_canon),
+            env_root: Some(SandboxEnvRoot::Host(run_tmp_canon)),
         }
     };
 
-    let prepared = prepare_sandboxed_command(&spec, bin, &full_args)?;
+    // Blind referee eval always runs strictly isolated and never mounts user extra folders.
+    let prepared = prepare_sandboxed_command(
+        &spec,
+        &ResolvedSandboxConfig::default(),
+        SandboxOverride::Strict,
+        bin,
+        &full_args,
+    )?;
     if prepared.backend == SandboxBackend::None {
         bail!("OS sandbox backend unavailable at execution time");
     }
@@ -3003,6 +3204,7 @@ Formal.
                     timeout: Some(Duration::from_millis(300)),
                     cancel_rx: None,
                     cook_worker: true,
+                    sandbox_override: SandboxOverride::NoSandbox,
                 },
             )
             .await
@@ -3044,6 +3246,7 @@ Formal.
                     timeout: Some(Duration::from_secs(10)),
                     cancel_rx: Some(cancel_rx),
                     cook_worker: true,
+                    sandbox_override: SandboxOverride::NoSandbox,
                 },
             )
             .await
@@ -3068,6 +3271,7 @@ Formal.
                     timeout: Some(Duration::from_secs(10)),
                     cancel_rx: None,
                     cook_worker: false,
+                    sandbox_override: SandboxOverride::Default,
                 },
             )
             .await
@@ -3088,6 +3292,7 @@ Formal.
                     timeout: Some(Duration::from_secs(10)),
                     cancel_rx: None,
                     cook_worker: false,
+                    sandbox_override: SandboxOverride::Default,
                 },
             )
             .await
@@ -3187,13 +3392,10 @@ Formal.
         let bin_dir = root.join("mock_bins");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let mock_pdflatex = bin_dir.join("mock-pdflatex");
-        let count_file = root.join("tex_pass_count");
+        let count_file = notes.join("tex_pass_count");
         std::fs::write(
             &mock_pdflatex,
-            format!(
-                "#!/bin/sh\ncnt=0\n[ -f \"{cf}\" ] && cnt=$(cat \"{cf}\")\ncnt=$((cnt + 1))\necho \"$cnt\" > \"{cf}\"\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  ./*) ;;\n  *) echo \"expected ./ guarded filename, got $last\" >&2; exit 9 ;;\nesac\nif [ \"$cnt\" -eq 1 ]; then\n  echo \"Rerun to get cross-references right\"\nfi\nprintf '%%PDF-1.4\\n' > \"$(basename \"$last\" .tex).pdf\"\n",
-                cf = count_file.display()
-            ),
+            "#!/bin/sh\ncnt=0\n[ -f ./tex_pass_count ] && cnt=$(cat ./tex_pass_count)\ncnt=$((cnt + 1))\necho \"$cnt\" > ./tex_pass_count\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  ./*) ;;\n  *) echo \"expected ./ guarded filename, got $last\" >&2; exit 9 ;;\nesac\nif [ \"$cnt\" -eq 1 ]; then\n  echo \"Rerun to get cross-references right\"\nfi\nprintf '%%PDF-1.4\\n' > \"$(basename \"$last\" .tex).pdf\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&mock_pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3477,7 +3679,7 @@ Formalized in Lean.
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains("refusing to run Lab script unsandboxed"),
+                err.contains("OS sandboxing is unavailable on this host"),
                 "expected fail-closed sandbox refusal, got: {err}"
             );
         }
@@ -3591,6 +3793,7 @@ Formalized in Lean.
             false,
             root,
             Path::new("./draft.tex"),
+            CompilerSandboxCtx::default(),
             None,
         )
         .await
@@ -3860,5 +4063,170 @@ Formalized in Lean.
                 out.record.stdout_tail
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bound_check_sandbox_containment_extra_ro_exit_hint_and_wrapper_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "sb-check", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Sandbox Check", CardKind::Claim).unwrap();
+
+        let extra_dir = tempfile::tempdir().unwrap();
+        let extra_canon = extra_dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| extra_dir.path().to_path_buf());
+        let data_file = extra_canon.join("dataset.txt");
+        std::fs::write(&data_file, "EXTRA_DATA_42").unwrap();
+
+        let pwn_target = root.join("pwn_ws_root.txt");
+        let checks_dir = root.join("threads/t1/checks");
+        std::fs::create_dir_all(&checks_dir).unwrap();
+        crate::test_support::write_exec_script(
+            &checks_dir.join("probe_ok.sh"),
+            &format!(
+                "#!/bin/sh\nif printf pwn > '{}' 2>/dev/null; then\n  echo 'WS_WRITE=OK'\nelse\n  echo 'WS_WRITE=BLOCKED'\nfi\necho \"DATA=$(cat '{}')\"\n",
+                pwn_target.display(),
+                data_file.display()
+            ),
+        );
+        crate::test_support::write_exec_script(
+            &checks_dir.join("probe_fail.sh"),
+            "#!/bin/sh\necho 'boom' >&2\nexit 1\n",
+        );
+
+        let card_path = root.join("threads/t1/cards/c1.md");
+        let raw = std::fs::read_to_string(&card_path).unwrap();
+        let (mut fm, body) = crate::workspace::split_frontmatter(&raw).unwrap();
+        fm.checks.push(crate::model::CheckSpec {
+            id: "probe_ok".into(),
+            kind: CheckKind::Sanity,
+            runner: Some("sh".into()),
+            path: "checks/probe_ok.sh".into(),
+            description: String::new(),
+            target: None,
+            module: None,
+            fresh_checker: false,
+        });
+        fm.checks.push(crate::model::CheckSpec {
+            id: "probe_fail".into(),
+            kind: CheckKind::Sanity,
+            runner: Some("sh".into()),
+            path: "checks/probe_fail.sh".into(),
+            description: String::new(),
+            target: None,
+            module: None,
+            fresh_checker: false,
+        });
+        std::fs::write(
+            &card_path,
+            format!("+++\n{}+++\n{body}", toml::to_string_pretty(&fm).unwrap()),
+        )
+        .unwrap();
+
+        let mut proj: crate::model::ProjectConfig =
+            toml::from_str(&std::fs::read_to_string(root.join("project.toml")).unwrap()).unwrap();
+        proj.runners.insert("sh".into(), vec!["sh".into()]);
+        crate::settings::save_project_config(root, &proj).unwrap();
+        crate::settings::save_local_settings(
+            root,
+            crate::settings::SettingsScope::Repo,
+            &crate::settings::LocalSettingsFile {
+                sandbox: Some(crate::sandbox::SandboxConfigFile {
+                    extra_ro_paths: Some(vec![extra_canon.to_string_lossy().to_string()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let rec_ok = execute_bound_check(&ws, "t1", "c1", "probe_ok")
+            .await
+            .unwrap();
+        assert!(rec_ok.passed, "stderr: {}", rec_ok.stderr_tail);
+        assert!(
+            rec_ok.stdout_tail.contains("DATA=EXTRA_DATA_42"),
+            "extra_ro_paths should be readable inside sandbox: {}",
+            rec_ok.stdout_tail
+        );
+        if crate::sandbox::detect_backend() != crate::sandbox::SandboxBackend::None {
+            assert!(
+                rec_ok.stdout_tail.contains("WS_WRITE=BLOCKED"),
+                "bound check must not write to workspace root when sandboxed: {}",
+                rec_ok.stdout_tail
+            );
+            assert!(!pwn_target.exists());
+        }
+
+        let rec_fail = execute_bound_check(&ws, "t1", "c1", "probe_fail")
+            .await
+            .unwrap();
+        assert!(!rec_fail.passed);
+        assert_eq!(
+            rec_fail.stderr_tail.trim(),
+            "boom",
+            "persisted CheckReceipt.stderr_tail must remain pure script output without injected hints"
+        );
+
+        // Wrapped command (`nix develop --command ...`) bypasses with notice by default, fails under FailClosed.
+        let spec = crate::sandbox::SandboxSpec {
+            surface: crate::sandbox::SandboxSurface::Checks,
+            ws_root_canon: Some(root.canonicalize().unwrap_or_else(|_| root.to_path_buf())),
+            ro_paths: vec![],
+            rw_paths: vec![],
+            ro_file_mounts: vec![],
+            mask_paths: vec![],
+            chdir: root.to_path_buf(),
+            network: crate::sandbox::NetworkPolicy::Deny,
+            work_tmpfs: None,
+            env_profile: crate::sandbox::RunnerEnvProfile::CheckScript,
+            env_root: None,
+        };
+        let cfg_warn = crate::sandbox::ResolvedSandboxConfig::default();
+        let prep_warn = crate::sandbox::prepare_sandboxed_command(
+            &spec,
+            &cfg_warn,
+            SandboxOverride::Default,
+            "nix",
+            &[
+                "develop".into(),
+                "--command".into(),
+                "python3".into(),
+                "check.py".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(prep_warn.backend, crate::sandbox::SandboxBackend::None);
+        assert!(
+            prep_warn
+                .notices
+                .iter()
+                .any(|n| n.contains("Sandbox skipped inside 'nix develop' wrapper")),
+            "expected wrapper bypass notice, got: {:?}",
+            prep_warn.notices
+        );
+        let cfg_strict = crate::sandbox::ResolvedSandboxConfig {
+            on_unavailable: crate::sandbox::SandboxUnavailablePolicy::FailClosed,
+            ..Default::default()
+        };
+        assert!(
+            crate::sandbox::prepare_sandboxed_command(
+                &spec,
+                &cfg_strict,
+                SandboxOverride::Default,
+                "nix",
+                &[
+                    "develop".into(),
+                    "--command".into(),
+                    "python3".into(),
+                    "check.py".into(),
+                ],
+            )
+            .is_err()
+        );
     }
 }

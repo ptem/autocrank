@@ -23,8 +23,8 @@ pub mod sync;
 
 pub use bib::export_manuscript_bib;
 pub use citations::WorkspaceManuscriptCitations;
-pub(crate) use compile::compile_manuscript_pdf_cancellable;
-pub use compile::{compile_manuscript_pdf, parse_compile_error_summary};
+pub use compile::parse_compile_error_summary;
+pub(crate) use compile::{compile_manuscript_pdf_cancellable, compile_manuscript_pdf_with_sandbox};
 #[cfg(test)]
 pub use compile::{derive_bibtex_command, summarize_compiler_failure};
 pub use fences::{ParsedManuscriptSource, extract_slot_inner_parts, parse_fenced_manuscript};

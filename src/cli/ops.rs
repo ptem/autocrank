@@ -9,7 +9,10 @@ use crate::model::{
     is_dead_end_cx_witness,
 };
 use crate::referee::{FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt};
-use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
+use crate::runners::{
+    BoundCheckOptions, BoundCheckOutcome, SandboxOverride, compile_pdf_with_sandbox,
+    execute_bound_check_with_options, run_bound_check_with_options,
+};
 use crate::workspace::Workspace;
 use crate::workspace_ops::render_thread_context;
 use anyhow::{Result, anyhow, bail};
@@ -392,12 +395,23 @@ pub(crate) fn run_status_command(
     Ok(())
 }
 
+fn parse_sandbox_flag(raw: Option<&str>) -> Result<SandboxOverride> {
+    match raw {
+        None => Ok(SandboxOverride::Default),
+        Some(v) => SandboxOverride::parse(v).ok_or_else(|| {
+            anyhow!("invalid `--sandbox {v}` (expected `strict`, `network`, or `off`)")
+        }),
+    }
+}
+
 pub(crate) async fn run_check_script_command(
     cli_root: Option<PathBuf>,
     thread: String,
     claim: String,
     check: Option<String>,
+    sandbox: Option<String>,
 ) -> Result<()> {
+    let sandbox_override = parse_sandbox_flag(sandbox.as_deref())?;
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let td = ws
@@ -434,10 +448,22 @@ pub(crate) async fn run_check_script_command(
                     .cloned()
             })
         };
-        let rec = if cook_worker {
-            execute_bound_check(&ws, &thread, &claim, &cid).await?
+        let check_opts = BoundCheckOptions {
+            cook_worker,
+            sandbox_override,
+            ..BoundCheckOptions::default()
+        };
+        let outcome = if cook_worker {
+            execute_bound_check_with_options(&ws, &thread, &claim, &cid, check_opts).await?
         } else {
-            run_bound_check(&ws, &thread, &claim, &cid).await?
+            run_bound_check_with_options(&ws, &thread, &claim, &cid, check_opts, None).await?
+        };
+        let rec = match outcome {
+            BoundCheckOutcome::Completed(rec) => *rec,
+            BoundCheckOutcome::Cancelled => bail!("bound check `{cid}` cancelled"),
+            BoundCheckOutcome::TimedOut(dur) => {
+                bail!("bound check `{cid}` timed out after {}s", dur.as_secs())
+            }
         };
         let is_dead_cx = is_dead_end && rec.kind == CheckKind::Falsification;
         let tag = if is_dead_cx {
@@ -498,10 +524,12 @@ pub(crate) async fn run_compile_pdf_command(
     cli_root: Option<PathBuf>,
     thread: String,
     source: String,
+    sandbox: Option<String>,
 ) -> Result<()> {
+    let sandbox_override = parse_sandbox_flag(sandbox.as_deref())?;
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
-    let (pdf, _) = compile_pdf(&ws, &thread, &source).await?;
+    let (pdf, _) = compile_pdf_with_sandbox(&ws, &thread, &source, sandbox_override, None).await?;
     println!("Compiled PDF: {}", pdf.display());
     Ok(())
 }
