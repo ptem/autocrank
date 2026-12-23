@@ -116,6 +116,12 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(library_spools::library_spools_add_handler),
         ),
         (
+            "/library/spools/upload",
+            Method::POST,
+            post(library_spools::library_spools_upload_handler)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        ),
+        (
             "/library/spools/fetch",
             Method::POST,
             post(library_spools::library_spools_fetch_handler),
@@ -704,6 +710,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/library/spools",
             get(library_spools::library_spools_page_handler),
+        )
+        .route(
+            "/library/spools/{mount}/preview-drawer",
+            get(library_spools::library_spool_stack_preview_drawer_handler),
         )
         .route(
             "/library/spools/{mount}/{item}/preview-drawer",

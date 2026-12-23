@@ -574,7 +574,7 @@
       '<button type="button" class="btn ctrl-sm" id="conv-copy-tex">Copy TeX</button>' +
       '<button type="button" class="btn ctrl-sm" id="conv-copy-key">Copy key</button>';
     if (cur.macro_cmd && cur.macro_cmd !== copyTexPayload) {
-      actionBtns += '<button type="button" class="btn ctrl-sm conv-mono" id="conv-copy-macro">' + esc(cur.macro_cmd) + '</button>';
+      actionBtns += '<button type="button" class="btn ctrl-sm conv-mono" id="conv-copy-macro" title="Copy macro command ' + esc(cur.macro_cmd) + '">Copy ' + esc(cur.macro_cmd) + '</button>';
     }
     if (!readOnly && cur.scope === "shared") {
       actionBtns += '<button type="button" class="btn ctrl-sm" id="conv-override-btn">Override locally</button>';
@@ -758,6 +758,7 @@
     var srcEl = document.getElementById("conv-edit-src");
     var macEl = document.getElementById("conv-edit-macro");
     symEl.value = (src.raw_symbol_tex !== undefined && src.raw_symbol_tex !== null) ? src.raw_symbol_tex : (src.symbol_tex || "");
+    symEl.setAttribute("placeholder", (!symEl.value && src.macro_cmd) ? ("Auto-rendered from " + src.macro_cmd + " (optional override)") : "$G$");
     defEl.value = src.definition_tex || "";
     srcEl.value = src.source_notation_tex || "";
     macEl.value = (src.macro_cmd && src.macro_exp) ? (src.macro_cmd + "=" + src.macro_exp) : "";
@@ -1026,13 +1027,48 @@
           ? '<a href="#' + esc(c.left_anchor) + '" data-jump-anchor="' + esc(c.left_anchor) + '">' + esc(c.left_label) + '</a>'
           : esc(c.left_label);
         var kindTag = c.kind === "symbol" ? '<span class="small muted"> · symbol</span>' : '<span class="small muted"> · default</span>';
+        var actHtml = "";
+        if (!readOnly && c.kind === "symbol" && c.mount && c.stem && c.suggested_alias) {
+          actHtml = '<div class="conv-warn-actions"><button type="button" class="btn ctrl-sm" data-conflict-adopt="1" data-mount="' + esc(c.mount) + '" data-stem="' + esc(c.stem) + '" data-alias="' + esc(c.suggested_alias) + '">Adopt as \\' + esc(c.suggested_alias) + '</button></div>';
+        }
         return '<div class="conv-warn-strip">' +
           '<div class="conv-warn-title"><code>' + esc(c.key) + '</code>' + kindTag + '</div>' +
           '<div class="conv-warn-body">' + lLbl + ': <code>' + esc(c.left_value) + '</code><br>' +
-          rLbl + ': <code>' + esc(c.right_value) + '</code></div></div>';
+          rLbl + ': <code>' + esc(c.right_value) + '</code></div>' + actHtml + '</div>';
       }).join("");
     var esBtn = document.getElementById("conv-conflicts-edit-setup");
     if (esBtn) esBtn.addEventListener("click", openSetup);
+    panel.querySelectorAll("button[data-conflict-adopt]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var mount = btn.getAttribute("data-mount") || "";
+        var stem = btn.getAttribute("data-stem") || "";
+        var alias = btn.getAttribute("data-alias") || "";
+        if (!mount || !stem || !alias || !window.Autocrank.csrf) return;
+        btn.disabled = true;
+        var prevTxt = btn.textContent;
+        btn.textContent = "Adopting…";
+        fetch("/t/" + encodeURIComponent(threadSlug) + "/conventions/adopt-symbol", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Autocrank-Csrf": window.Autocrank.csrf
+          },
+          body: JSON.stringify({ mount: mount, stem: stem, alias: alias })
+        }).then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (res) {
+            if (!r.ok || !res.ok) throw new Error((res && res.error) || "Failed to adopt alias");
+            return res;
+          });
+        }).then(function () {
+          window.Autocrank.clearAllDirtyScopes();
+          window.location.href = "/t/" + encodeURIComponent(threadSlug) + "/ledger?tab=conflicts&msg=" + encodeURIComponent("Adopted \\" + alias + " from @" + mount + "/" + stem);
+        }).catch(function (err) {
+          btn.disabled = false;
+          btn.textContent = prevTxt;
+          window.alert((err && err.message) || "Failed to adopt alias");
+        });
+      });
+    });
     panel.querySelectorAll("a[data-jump-anchor]").forEach(function (a) {
       a.addEventListener("click", function (ev) {
         var anc = a.getAttribute("data-jump-anchor") || "";

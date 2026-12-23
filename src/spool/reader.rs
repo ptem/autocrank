@@ -1162,7 +1162,7 @@ impl SpoolReader {
         offset: usize,
         limit: usize,
     ) -> Result<SpoolSearchPage> {
-        let lim = limit.clamp(1, 200);
+        let lim = limit.clamp(1, 600);
         let kind_filter = filters
             .kind
             .as_deref()

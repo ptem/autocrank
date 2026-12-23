@@ -96,14 +96,18 @@ fn pin_from_item(reader: &SpoolReader, item: &SpoolItem) -> SpoolPinEntry {
     }
 }
 
-/// Add a `.spool` (public HTTPS URL or local file) into the content-addressed
-/// machine store and register `[spools.<mount>]` in `spools.toml`.
-pub async fn spool_add(
-    root: &Path,
-    target: &str,
-    mount_override: Option<&str>,
-    origin_note: Option<String>,
-) -> Result<SpoolAddOutcome> {
+#[derive(Debug, Clone)]
+pub struct PreparedSpoolAdd {
+    pub file_sha256: String,
+    pub source_urls: Vec<String>,
+    pub mf: crate::spool::SpoolManifest,
+    pub scan_flags: Vec<String>,
+    pub item_count: usize,
+}
+
+/// Download or install a `.spool` file into the content-addressed store and verify its
+/// logical content hash and scan flags without holding any workspace lock.
+pub async fn prepare_spool_add(target: &str) -> Result<PreparedSpoolAdd> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         bail!("spool target cannot be empty");
@@ -117,7 +121,6 @@ pub async fn spool_add(
             let local_path = PathBuf::from(trimmed);
             install_spool_file_into_store(&local_path)?
         };
-
     let reader = SpoolReader::open(&blob_path)?;
     let mf = reader.manifest().clone();
     let computed_ch = reader.compute_logical_content_hash()?;
@@ -130,6 +133,29 @@ pub async fn spool_add(
     }
     let scan_flags = reader.scan_for_flags()?;
     let item_count = reader.item_count()?;
+    Ok(PreparedSpoolAdd {
+        file_sha256,
+        source_urls,
+        mf,
+        scan_flags,
+        item_count,
+    })
+}
+
+/// Commit a previously prepared spool into `spools.toml` and `.evidence/_spools/`.
+pub fn commit_prepared_spool_add(
+    root: &Path,
+    prep: PreparedSpoolAdd,
+    mount_override: Option<&str>,
+    origin_note: Option<String>,
+) -> Result<SpoolAddOutcome> {
+    let PreparedSpoolAdd {
+        file_sha256,
+        source_urls,
+        mf,
+        scan_flags,
+        item_count,
+    } = prep;
     let mount = mount_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -201,6 +227,41 @@ pub async fn spool_add(
         item_count,
         scan_flags,
     })
+}
+
+/// Hydrate a mounted spool from an uploaded local `.spool` file by verifying its SHA-256
+/// against `spools.toml` and installing it into the machine store.
+pub fn hydrate_spool_from_file(root: &Path, mount: &str, uploaded_path: &Path) -> Result<String> {
+    let ws = Workspace::load(root)?;
+    let Some(m) = ws.spools.get_mount(mount) else {
+        bail!("unknown spool mount `@{mount}`");
+    };
+    let (sha, blob_path) = install_spool_file_into_store(uploaded_path)?;
+    if sha != m.file_sha256 {
+        bail!(
+            "uploaded `.spool` SHA-256 ({}) does not match `@{mount}` in spools.toml (expected {})",
+            &sha[..12.min(sha.len())],
+            &m.file_sha256[..12.min(m.file_sha256.len())]
+        );
+    }
+    let reader = SpoolReader::open(&blob_path)?;
+    let computed_ch = reader.compute_logical_content_hash()?;
+    if computed_ch != m.content_hash {
+        bail!("uploaded `.spool` failed logical content_hash verification for `@{mount}`");
+    }
+    Ok(sha)
+}
+
+/// Add a `.spool` (public HTTPS URL or local file) into the content-addressed
+/// machine store and register `[spools.<mount>]` in `spools.toml`.
+pub async fn spool_add(
+    root: &Path,
+    target: &str,
+    mount_override: Option<&str>,
+    origin_note: Option<String>,
+) -> Result<SpoolAddOutcome> {
+    let prep = prepare_spool_add(target).await?;
+    commit_prepared_spool_add(root, prep, mount_override, origin_note)
 }
 
 /// Hydrate missing `.spool` blobs declared in `spools.toml` from `--from` directories (matching
@@ -1078,7 +1139,7 @@ pub fn adopt_spool_symbol(
     mount: &str,
     stem: &str,
     alias: Option<&str>,
-) -> Result<(String, String, String)> {
+) -> Result<(String, String, String, String)> {
     let ws = Workspace::load(root)?;
     if let Some(th) = scope_thread
         && let Some(td) = ws.threads.get(th)
@@ -1137,7 +1198,7 @@ pub fn adopt_spool_symbol(
             origin: Some(format!("@{mount}/{stem}")),
         },
     )?;
-    Ok((key, tex_str, typst_str))
+    Ok((key, tex_str, typst_str, sym.definition.trim().to_string()))
 }
 
 /// Extract all `[[@mount/id]]` / `[[@mount/id|label]]` spool references from card statement/proof

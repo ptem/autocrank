@@ -84,6 +84,9 @@ struct LedgerConflictPayload {
     right_label: String,
     right_value: String,
     right_href: Option<String>,
+    mount: Option<String>,
+    stem: Option<String>,
+    suggested_alias: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -552,6 +555,11 @@ fn collect_spool_symbol_conflicts(
             right_label: item_ref.to_string(),
             right_value: right_val,
             right_href: Some(item_href.to_string()),
+            mount: Some(mount.to_string()),
+            stem: Some(sym.stem.clone()),
+            suggested_alias: Some(crate::identifiers::suggest_spool_symbol_alias(
+                mount, &sym.stem,
+            )),
         });
     }
 }
@@ -628,7 +636,7 @@ fn build_ambient_scope_payload(
                         .flatten()
                 });
                 if let Some(reader) = reader_opt
-                    && let Ok(Some(item)) = reader.get_item(item_id)
+                    && let Ok(Some(item)) = reader.get_item_loose(item_id)
                     && let Ok(sc) = reader.get_scope(&item.scope_id)
                 {
                     let item_href = link_for(format!("/library/@{mount}/{item_id}"));
@@ -704,6 +712,9 @@ fn build_ambient_scope_payload(
                 right_label: c.right_scope,
                 right_value: c.right_value,
                 right_href,
+                mount: None,
+                stem: None,
+                suggested_alias: None,
             }
         })
         .collect();

@@ -256,11 +256,15 @@ pub fn search_mounted_spools_filtered(
 
     // Fuse per-spool ranked lists with Reciprocal Rank Fusion so cross-corpus BM25 scales stay comparable.
     let mut fused: Vec<(f64, SpoolSearchHit)> = Vec::new();
+    let mut matched_mounts: Vec<(&String, &std::path::PathBuf)> = Vec::new();
     for (mount, blob) in &hydrated_mounts {
         let Ok(reader) = SpoolReader::open(blob) else {
             continue;
         };
-        if let Ok(page) = reader.search_fts_filtered(mount, query, filters, 0, 200) {
+        if let Ok(page) = reader.search_fts_filtered(mount, query, filters, 0, 600) {
+            if page.total > 0 {
+                matched_mounts.push((mount, blob));
+            }
             total = total.saturating_add(page.total);
             for (rank, h) in page.hits.into_iter().enumerate() {
                 let rrf = if h.score <= -999.0 {
@@ -270,6 +274,14 @@ pub fn search_mounted_spools_filtered(
                 };
                 fused.push((rrf, h));
             }
+        }
+    }
+    if matched_mounts.len() == 1 {
+        let (only_mount, only_blob) = matched_mounts[0];
+        if let Ok(reader) = SpoolReader::open(only_blob)
+            && let Ok(direct) = reader.search_fts_filtered(only_mount, query, filters, offset, lim)
+        {
+            return direct;
         }
     }
     fused.sort_by(|(ra, a), (rb, b)| {

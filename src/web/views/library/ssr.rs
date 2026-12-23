@@ -41,7 +41,9 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
         <input type="text" name="target" id="lib-add-quick-input" placeholder="arXiv ID, DOI (10.xxxx/...), stacks:004Z, kerodon:0003, mathlib:Decl, PDF URL…" required />
       </label>
       <div class="small muted">Auto-detects arXiv IDs/URLs, DOIs, Stacks/Kerodon tags, Mathlib declarations, direct PDF URLs, and pasted BibTeX.</div>
+      <div class="alert error" data-dlg-err="1" hidden></div>
       <div class="lib-dlg-actions">
+        <button type="button" class="ctrl-sm ghost" data-lib-add-cancel="1">Cancel</button>
         <button type="submit" class="ctrl-sm primary">Import source</button>
       </div>
     </form>
@@ -86,7 +88,9 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
         <input type="checkbox" name="unrefereed" value="1" />
         Mark as unrefereed preprint / draft (adds unrefereed caveat)
       </label>
+      <div class="alert error" data-dlg-err="1" hidden></div>
       <div class="lib-dlg-actions">
+        <button type="button" class="ctrl-sm ghost" data-lib-add-cancel="1">Cancel</button>
         <button type="submit" class="ctrl-sm primary">Add reference</button>
       </div>
     </form>
@@ -101,26 +105,34 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
         <input type="checkbox" name="unrefereed" value="1" />
         Mark imported entries as unrefereed preprints
       </label>
+      <div class="alert error" data-dlg-err="1" hidden></div>
       <div class="lib-dlg-actions">
+        <button type="button" class="ctrl-sm ghost" data-lib-add-cancel="1">Cancel</button>
         <button type="submit" class="ctrl-sm primary">Import BibTeX</button>
       </div>
     </form>
-    <form method="post" action="/library/spools/add" class="form-stack" data-lib-add-panel="spool" data-no-dirty="1" data-js-submit="1" hidden>
+    <form method="post" action="/library/spools/add" class="form-stack" id="lib-add-spool-form" data-lib-add-panel="spool" data-no-dirty="1" data-js-submit="1" hidden>
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
-      <div class="small muted">Spools are read-only reference packs built from settled threads or external math corpora. Stored outside Git in your local spool cache.</div>
-      <label>Local .spool path or HTTPS URL
-        <input type="text" name="target" id="lib-add-spool-target" placeholder="/path/to/pack.spool or https://.../pack.spool" required />
+      <div class="small muted">Read-only reference packs (settled threads or corpora like the Stacks Project). Unlike individual Library sources, packs stay outside Git in your local cache while <code>spools.toml</code> tracks the mount for collaborators.</div>
+      <div class="lib-spool-dropzone" id="lib-add-spool-drop" role="button" tabindex="0">
+        <input type="file" id="lib-add-spool-file" accept=".spool" hidden />
+        <span class="small" id="lib-add-spool-drop-lbl">Drop a local <code>.spool</code> file here, or click to choose</span>
+      </div>
+      <label>Or paste a local .spool path or HTTPS URL
+        <input type="text" name="target" id="lib-add-spool-target" placeholder="/path/to/pack.spool or https://.../pack.spool" />
       </label>
       <div class="lib-dlg-grid-2">
         <label>Short name (optional, e.g. stacks)
-          <input type="text" name="mount_as" placeholder="defaults to pack name" />
+          <input type="text" name="mount_as" id="lib-add-spool-mount" placeholder="defaults to pack name" />
         </label>
-        <label>Local note (optional)
-          <input type="text" name="note" placeholder="Source or release note" />
+        <label>Origin note (optional, saved in spools.toml)
+          <input type="text" name="note" id="lib-add-spool-note" placeholder="Source or release note" />
         </label>
       </div>
+      <div class="alert error" id="lib-add-spool-err" data-dlg-err="1" hidden></div>
       <div class="lib-dlg-actions">
+        <button type="button" class="ctrl-sm ghost" data-lib-add-cancel="1">Cancel</button>
         <button type="submit" class="ctrl-sm primary">Add spool</button>
       </div>
     </form>

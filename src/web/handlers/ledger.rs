@@ -135,15 +135,18 @@ pub async fn save_convention_handler(
         return conv_err("Invalid KaTeX macro (expected `\\macro=\\expansion`)");
     };
     // Keep `tex` in sync when editing a `tex`-backed (e.g. spool-adopted) convention via the
-    // macro field (`\<key>=<exp>`), avoiding duplicate `tex` + `katex_macro` entries.
-    if let Some((ref kt, ref vt)) = katex_macro
-        && tex_opt.is_some()
-        && kt == &format!("\\{key}")
-    {
-        tex_opt = Some(vt.clone());
-        katex_macro = None;
-    } else if katex_macro.is_none() && form.katex_macro.trim().is_empty() && origin_opt.is_none() {
-        // Explicit clear on a non-spool convention clears legacy `katex_macro` only.
+    // macro field (`\<key>=<exp>`), and clear `tex` if the user explicitly cleared or renamed it.
+    if let Some((ref kt, ref vt)) = katex_macro {
+        if tex_opt.is_some() {
+            if kt == &format!("\\{key}") {
+                tex_opt = Some(vt.clone());
+                katex_macro = None;
+            } else {
+                tex_opt = None;
+            }
+        }
+    } else if form.katex_macro.trim().is_empty() && tex_opt.is_some() {
+        tex_opt = None;
     }
     if def.is_empty() && tex_opt.is_none() && typst_opt.is_none() && katex_macro.is_none() {
         return conv_err("Convention requires a symbol and definition, or a TeX/Typst macro");

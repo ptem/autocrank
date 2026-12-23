@@ -1449,10 +1449,11 @@
     });
     var titleEl = L.byId("lib-add-dialog-title");
     if (titleEl) titleEl.textContent = activeTab === "spool" ? "Add spool" : "Add literature source";
+    dlg.querySelectorAll("[data-dlg-err]").forEach(function (eb) { eb.hidden = true; eb.textContent = ""; });
     var footEl = L.byId("lib-add-dialog-foot");
     if (footEl) {
       footEl.innerHTML = activeTab === "spool"
-        ? "Pack a settled thread into a reusable spool: <code>autocrank spool pack &lt;thread&gt; -o pack.spool</code>."
+        ? "Cite items in any editor with <code>@&lt;name&gt;/&lt;id&gt;</code>, or pack a settled thread via <code>autocrank spool pack &lt;thread&gt; -o pack.spool</code>."
         : "Local PDFs, slides, or transcripts: run <code>autocrank source add ./file.pdf [--scanned]</code> or <code>autocrank source attach-transcript &lt;id&gt; ./notes.md</code>.";
     }
     openDialogEl(dlg);
@@ -1534,6 +1535,9 @@
       addDlg.querySelectorAll("[data-lib-add-tab]").forEach(function (btn) {
         btn.onclick = function () { L.openAddSourceDialog(btn.getAttribute("data-lib-add-tab")); };
       });
+      addDlg.querySelectorAll("[data-lib-add-cancel]").forEach(function (btn) {
+        btn.onclick = function () { closeDialogEl(addDlg); };
+      });
     }
 
     var errClr = L.byId("lib-erratum-clear");
@@ -1545,33 +1549,159 @@
       f.requestSubmit();
     };
 
-    var bindAjaxForm = function (form, dlgId, okMsg) {
+    var showFormErr = function (form, msg) {
+      var eb = form ? form.querySelector("[data-dlg-err]") : null;
+      if (eb) { eb.hidden = false; eb.textContent = msg; }
+      else L.showToast(msg);
+    };
+
+    var bindAjaxForm = function (form, dlgId, okMsg, busyLabel) {
       if (!form) return;
       form.addEventListener("submit", function (ev) {
         ev.preventDefault();
+        var eb = form.querySelector("[data-dlg-err]");
+        if (eb) { eb.hidden = true; eb.textContent = ""; }
         var sub = form.querySelector('button[type="submit"]');
-        if (sub) sub.disabled = true;
+        var origLbl = sub ? sub.textContent : "";
+        if (sub) { sub.disabled = true; if (busyLabel) sub.textContent = busyLabel; }
         var fd = new FormData(form);
         var params = { csrf: dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""), t: (L.state && L.state.activeThread) || "" };
         fd.forEach(function (v, k) { params[k] = String(v); });
         dom.postForm(form.getAttribute("action"), params, { headers: { "Accept": "application/json" } }).then(function (res) {
-          if (sub) sub.disabled = false;
+          if (sub) { sub.disabled = false; sub.textContent = origLbl; }
           var body = res.data || {};
           if (res.ok && body.ok !== false) {
             closeDialogEl(L.byId(dlgId));
             L.showToast(body.message || okMsg);
             L.fetchSnapshotState({ force: true });
           } else {
-            L.showToast(body.error || res.error || "Request failed");
+            showFormErr(form, body.error || res.error || "Request failed");
           }
-        }).catch(function () { if (sub) sub.disabled = false; L.showToast("Network error"); });
+        }).catch(function () {
+          if (sub) { sub.disabled = false; sub.textContent = origLbl; }
+          showFormErr(form, "Network error");
+        });
       });
     };
 
+    var selectedSpoolFile = null;
+    var spoolDrop = L.byId("lib-add-spool-drop");
+    var spoolFileInp = L.byId("lib-add-spool-file");
+    var spoolDropLbl = L.byId("lib-add-spool-drop-lbl");
+    var spoolTargetInp = L.byId("lib-add-spool-target");
+    var setSelectedSpoolFile = function (f) {
+      selectedSpoolFile = f || null;
+      if (spoolDropLbl) {
+        if (f) {
+          var mb = (f.size / (1024 * 1024)).toFixed(f.size >= 1024 * 1024 ? 1 : 2);
+          spoolDropLbl.textContent = "Selected: " + f.name + " (" + mb + " MB)";
+        } else {
+          spoolDropLbl.innerHTML = 'Drop a local <code>.spool</code> file here, or click to choose';
+        }
+      }
+      if (spoolDrop) spoolDrop.classList.toggle("has-file", !!f);
+    };
+    if (spoolDrop && spoolFileInp) {
+      spoolDrop.onclick = function () { spoolFileInp.click(); };
+      spoolDrop.onkeydown = function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); spoolFileInp.click(); }
+      };
+      spoolFileInp.onchange = function () {
+        if (spoolFileInp.files && spoolFileInp.files[0]) {
+          setSelectedSpoolFile(spoolFileInp.files[0]);
+          if (spoolTargetInp) spoolTargetInp.value = "";
+        }
+      };
+      spoolDrop.addEventListener("dragover", function (ev) { ev.preventDefault(); spoolDrop.classList.add("is-dragover"); });
+      spoolDrop.addEventListener("dragleave", function () { spoolDrop.classList.remove("is-dragover"); });
+      spoolDrop.addEventListener("drop", function (ev) {
+        ev.preventDefault();
+        spoolDrop.classList.remove("is-dragover");
+        var files = ev.dataTransfer && ev.dataTransfer.files;
+        if (files && files[0]) {
+          setSelectedSpoolFile(files[0]);
+          if (spoolTargetInp) spoolTargetInp.value = "";
+        }
+      });
+    }
+    if (spoolTargetInp) {
+      spoolTargetInp.addEventListener("input", function () {
+        if (spoolTargetInp.value.trim()) setSelectedSpoolFile(null);
+      });
+    }
+
+    var spoolForm = L.byId("lib-add-spool-form");
+    if (spoolForm) {
+      spoolForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var eb = spoolForm.querySelector("[data-dlg-err]");
+        if (eb) { eb.hidden = true; eb.textContent = ""; }
+        var targetVal = (spoolTargetInp && spoolTargetInp.value || "").trim();
+        var mountVal = (L.byId("lib-add-spool-mount") && L.byId("lib-add-spool-mount").value || "").trim();
+        var noteVal = (L.byId("lib-add-spool-note") && L.byId("lib-add-spool-note").value || "").trim();
+        if (!selectedSpoolFile && !targetVal) {
+          showFormErr(spoolForm, "Choose a local .spool file or paste a path or HTTPS URL.");
+          return;
+        }
+        var sub = spoolForm.querySelector('button[type="submit"]');
+        var origLbl = sub ? sub.textContent : "Add spool";
+        if (sub) { sub.disabled = true; sub.textContent = selectedSpoolFile ? "Uploading & verifying…" : "Adding & verifying…"; }
+        var done = function () { if (sub) { sub.disabled = false; sub.textContent = origLbl; } };
+        if (selectedSpoolFile) {
+          var qs = new URLSearchParams();
+          if (mountVal) qs.set("mount_as", mountVal);
+          if (noteVal) qs.set("note", noteVal);
+          fetch("/library/spools/upload" + (qs.toString() ? ("?" + qs.toString()) : ""), {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-Autocrank-Csrf": dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""),
+              "Accept": "application/json"
+            },
+            body: selectedSpoolFile
+          }).then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (data) { return { ok: r.ok, data: data }; });
+          }).then(function (res) {
+            done();
+            if (res.ok && res.data && res.data.ok !== false) {
+              setSelectedSpoolFile(null);
+              if (spoolFileInp) spoolFileInp.value = "";
+              spoolForm.reset();
+              closeDialogEl(L.byId("lib-add-dialog"));
+              L.showToast(res.data.message || "Added spool");
+              L.fetchSnapshotState({ force: true });
+            } else {
+              showFormErr(spoolForm, (res.data && res.data.error) || "Upload failed");
+            }
+          }).catch(function () { done(); showFormErr(spoolForm, "Network error during upload"); });
+          return;
+        }
+        var params = {
+          csrf: dom.csrf ? dom.csrf() : (window.Autocrank.csrf || ""),
+          t: (L.state && L.state.activeThread) || "",
+          target: targetVal,
+          mount_as: mountVal,
+          note: noteVal
+        };
+        dom.postForm(spoolForm.getAttribute("action"), params, { headers: { "Accept": "application/json" } }).then(function (res) {
+          done();
+          var body = res.data || {};
+          if (res.ok && body.ok !== false) {
+            spoolForm.reset();
+            closeDialogEl(L.byId("lib-add-dialog"));
+            L.showToast(body.message || "Added spool");
+            L.fetchSnapshotState({ force: true });
+          } else {
+            showFormErr(spoolForm, body.error || res.error || "Failed to add spool");
+          }
+        }).catch(function () { done(); showFormErr(spoolForm, "Network error"); });
+      });
+    }
+
     if (addDlg) {
       addDlg.querySelectorAll("form").forEach(function (f) {
-        var isSpool = f.getAttribute("data-lib-add-panel") === "spool";
-        bindAjaxForm(f, "lib-add-dialog", isSpool ? "Added spool" : "Added source");
+        if (f.getAttribute("data-lib-add-panel") === "spool") return;
+        bindAjaxForm(f, "lib-add-dialog", "Added source", "Adding…");
       });
     }
     bindAjaxForm(L.byId("lib-edit-form"), "lib-edit-dialog", "Saved metadata");
