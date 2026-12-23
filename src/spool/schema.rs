@@ -279,6 +279,16 @@ pub struct SpoolSearchHit {
     pub score: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpoolSymbolHit {
+    pub mount: String,
+    pub scope_id: String,
+    pub stem: String,
+    pub tex: String,
+    pub typst: String,
+    pub definition: String,
+}
+
 /// Built-in well-known catalog metadata for quick discovery in UI and CLI.
 #[derive(Debug, Clone, Copy)]
 pub struct SpoolCatalogEntry {

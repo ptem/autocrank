@@ -14,7 +14,7 @@ pub use store::{
 use crate::fsutil::{atomic_write_bytes, is_valid_slug};
 use crate::model::{SpoolPinsFile, SpoolWorkspaceState, SpoolsConfig};
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -192,6 +192,34 @@ pub fn search_mounted_spools(
     });
     hits.truncate(limit);
     hits
+}
+
+/// Suggest symbols from all mounted hydrated spools matching `query`.
+pub fn suggest_mounted_spool_symbols(
+    state: &SpoolWorkspaceState,
+    query: &str,
+    limit: usize,
+) -> Vec<SpoolSymbolHit> {
+    let mut out = Vec::new();
+    let mut seen: BTreeMap<(String, String), ()> = BTreeMap::new();
+    for (mount, m) in &state.config.spools {
+        let Some(blob) = find_hydrated_spool_blob(&m.file_sha256) else {
+            continue;
+        };
+        let Ok(reader) = SpoolReader::open(&blob) else {
+            continue;
+        };
+        if let Ok(syms) = reader.suggest_symbols(mount, query, limit) {
+            for s in syms {
+                if seen.insert((s.mount.clone(), s.stem.clone()), ()).is_none() {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.stem.cmp(&b.stem).then_with(|| a.mount.cmp(&b.mount)));
+    out.truncate(limit);
+    out
 }
 
 #[cfg(test)]

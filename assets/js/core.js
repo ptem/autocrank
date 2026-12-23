@@ -1,11 +1,13 @@
 (function () {
-  var cfg = { macros: {}, csrf: "", liveSync: false, swarmPoll: false, settingsJsUrl: "" };
+  var cfg = { macros: {}, symbolOrigins: {}, activeThread: "", csrf: "", liveSync: false, swarmPoll: false, settingsJsUrl: "" };
   var cfgEl = document.getElementById("autocrank-shell-config");
   if (cfgEl) {
     try {
       var p = JSON.parse(cfgEl.textContent || "{}");
       if (p && typeof p === "object") {
         cfg.macros = (p.macros && typeof p.macros === "object") ? p.macros : {};
+        cfg.symbolOrigins = (p.symbolOrigins && typeof p.symbolOrigins === "object") ? p.symbolOrigins : {};
+        cfg.activeThread = typeof p.activeThread === "string" ? p.activeThread : "";
         cfg.csrf = typeof p.csrf === "string" ? p.csrf : "";
         cfg.liveSync = !!p.liveSync; cfg.swarmPoll = !!p.swarmPoll;
         cfg.settingsJsUrl = typeof p.settingsJsUrl === "string" ? p.settingsJsUrl : "";
@@ -1069,4 +1071,102 @@ document.addEventListener("DOMContentLoaded", function () {
       }
     }
   } catch (_) {}
+
+  // KaTeX symbol provenance hover popover & spool wikilink preview popover.
+  var symPop = null;
+  var symHideTimer = null;
+  var spoolItemCache = Object.create(null);
+
+  function ensureSymPop() {
+    if (!symPop) {
+      symPop = document.createElement("div");
+      symPop.className = "ac-sym-pop";
+      symPop.setAttribute("role", "tooltip");
+      symPop.hidden = true;
+      symPop.addEventListener("mouseenter", function () {
+        if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }
+      });
+      symPop.addEventListener("mouseleave", function () {
+        symPop.hidden = true;
+      });
+      document.body.appendChild(symPop);
+    }
+    return symPop;
+  }
+
+  function positionSymPop(el, pop) {
+    var r = el.getBoundingClientRect();
+    var vw = window.innerWidth || 1280;
+    var left = Math.max(10, Math.min(r.left, vw - 330));
+    var top = r.bottom + 6;
+    if (top + 130 > (window.innerHeight || 800)) top = Math.max(10, r.top - 120);
+    pop.style.left = Math.round(left) + "px";
+    pop.style.top = Math.round(top) + "px";
+  }
+
+  document.addEventListener("mouseover", function (ev) {
+    var t = ev.target;
+    if (!t || !t.closest) return;
+    var esc = (window.Autocrank.dom && window.Autocrank.dom.esc) || function (s) { return String(s || ""); };
+
+    var spoolA = t.closest("a.wikilink[data-spool-ref]");
+    if (spoolA) {
+      var refStr = spoolA.getAttribute("data-spool-ref");
+      if (!refStr) return;
+      if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }
+      var pop = ensureSymPop();
+      var showItem = function (d) {
+        pop.innerHTML = '<div class="mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind || "spool") + "</div>"
+          + '<div class="ac-sym-pop-title">' + esc(d.title || d.ref) + "</div>"
+          + (d.statement_html ? ('<div class="ac-sym-pop-body">' + d.statement_html + "</div>") : "")
+          + '<div class="small muted"><a href="/library/' + esc(d.ref) + '">Open in Library &rarr;</a></div>';
+        pop.hidden = false;
+        positionSymPop(spoolA, pop);
+        if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(pop);
+      };
+      if (spoolItemCache[refStr]) { showItem(spoolItemCache[refStr]); return; }
+      fetch("/api/spools/item?ref=" + encodeURIComponent(refStr))
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (d) {
+          if (d) { spoolItemCache[refStr] = d; showItem(d); }
+        }).catch(function () {});
+      return;
+    }
+
+    var kEl = t.closest(".katex");
+    if (kEl) {
+      var origins = (window.Autocrank.shellConfig && window.Autocrank.shellConfig.symbolOrigins) || {};
+      var keys = Object.keys(origins);
+      if (!keys.length) return;
+      var ann = kEl.querySelector('annotation[encoding="application/x-tex"]');
+      if (!ann) return;
+      var rawTex = ann.textContent || "";
+      var matched = [];
+      for (var i = 0; i < keys.length; i++) {
+        var cmd = keys[i];
+        if (rawTex.indexOf(cmd) >= 0) matched.push(origins[cmd]);
+      }
+      if (!matched.length) return;
+      if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }
+      var pop2 = ensureSymPop();
+      pop2.innerHTML = matched.slice(0, 3).map(function (m) {
+        return '<div class="ac-sym-pop-row">'
+          + '<span class="mono">\\' + esc(m.key) + "</span> "
+          + '<span>' + esc(m.definition || m.tex) + "</span>"
+          + (m.origin ? (' <span class="mono small muted">(' + esc(m.origin) + ")</span>") : "")
+          + "</div>";
+      }).join("");
+      pop2.hidden = false;
+      positionSymPop(kEl, pop2);
+    }
+  });
+
+  document.addEventListener("mouseout", function (ev) {
+    if (!symPop || symPop.hidden) return;
+    var rel = ev.relatedTarget;
+    if (rel && (rel === symPop || (symPop.contains && symPop.contains(rel)))) return;
+    if (ev.target && ev.target.closest && (ev.target.closest(".katex") || ev.target.closest("a.wikilink[data-spool-ref]"))) {
+      symHideTimer = setTimeout(function () { if (symPop) symPop.hidden = true; }, 180);
+    }
+  });
 });

@@ -2806,3 +2806,46 @@ pdf_blob = "blobs/missing-paper.pdf"
         "expected missing-PDF block, got: {err_txt}"
     );
 }
+
+#[tokio::test]
+async fn library_spools_page_and_suggest_routes_work_and_render_board_portals() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "spool-ui", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Main theorem", CardKind::Claim).unwrap();
+    let app = TestApp::local_edit(root);
+
+    // 1. `/library/spools` renders with Spools tab active and includes `library-spools.js`.
+    let r_page = app.get("/library/spools").await;
+    assert_eq!(r_page.status(), StatusCode::OK);
+    let html = TestApp::body_text(r_page).await;
+    assert!(html.contains("data-lib-tab=\"spools\""));
+    assert!(html.contains("/assets/js/library-spools.js"));
+    assert!(html.contains("data-lib-add-tab=\"spool\""));
+
+    // 2. `/api/spools/suggest` returns local cards in prose mode without mounted spools.
+    let r_sug = app
+        .get("/api/spools/suggest?q=Main&thread=t1&in_math=0")
+        .await;
+    assert_eq!(r_sug.status(), StatusCode::OK);
+    let sug_json = TestApp::body_json(r_sug).await;
+    let items = sug_json["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|i| i["ref"].as_str() == Some("c1")),
+        "expected local card c1 in @ suggest: {sug_json}"
+    );
+
+    // 3. `/api/spools/search` returns empty hits cleanly when no spools are mounted.
+    let r_search = app.get("/api/spools/search?q=smooth").await;
+    assert_eq!(r_search.status(), StatusCode::OK);
+    let search_json = TestApp::body_json(r_search).await;
+    assert_eq!(search_json["hits"].as_array().unwrap().len(), 0);
+
+    // 4. `/library/@stacks/01MB` serves Spools tab with selected_spool_ref; non-@ 2-segment path returns 404.
+    let r_item_page = app.get("/library/@stacks/01MB").await;
+    assert_eq!(r_item_page.status(), StatusCode::OK);
+    let item_html = TestApp::body_text(r_item_page).await;
+    assert!(item_html.contains("@stacks/01MB"));
+    let r_bad = app.get("/library/not-a-spool/01MB").await;
+    assert_eq!(r_bad.status(), StatusCode::NOT_FOUND);
+}

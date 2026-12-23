@@ -25,13 +25,13 @@ use std::sync::Arc;
 
 #[derive(Deserialize, Default)]
 pub struct LibraryQuery {
-    q: Option<String>,
+    pub(super) q: Option<String>,
     pub(super) t: Option<String>,
-    tab: Option<String>,
-    from: Option<String>,
+    pub(super) tab: Option<String>,
+    pub(super) from: Option<String>,
     page: Option<String>,
-    msg: Option<String>,
-    err: Option<String>,
+    pub(super) msg: Option<String>,
+    pub(super) err: Option<String>,
 }
 
 fn parse_optional_page(raw: Option<&str>) -> Option<u32> {
@@ -92,6 +92,7 @@ pub async fn library_index_handler(
         LibraryViewOpts {
             selected_source: None,
             selected_excerpt: None,
+            selected_spool_ref: None,
             initial_tab: q.tab.as_deref(),
             from_card: q.from.as_deref(),
             initial_page: parse_optional_page(q.page.as_deref()),
@@ -143,6 +144,7 @@ pub async fn library_source_handler(
         LibraryViewOpts {
             selected_source: Some(&source),
             selected_excerpt: None,
+            selected_spool_ref: None,
             initial_tab: q.tab.as_deref(),
             from_card: q.from.as_deref(),
             initial_page: parse_optional_page(q.page.as_deref()),
@@ -199,6 +201,7 @@ pub async fn library_excerpt_handler(
         LibraryViewOpts {
             selected_source: Some(&source),
             selected_excerpt: Some(&excerpt),
+            selected_spool_ref: None,
             initial_tab: q.tab.as_deref(),
             from_card: q.from.as_deref(),
             initial_page: parse_optional_page(q.page.as_deref()),

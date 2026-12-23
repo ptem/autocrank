@@ -83,6 +83,7 @@ impl LibraryExportCatalog {
 pub struct LibraryViewOpts<'a> {
     pub selected_source: Option<&'a str>,
     pub selected_excerpt: Option<&'a str>,
+    pub selected_spool_ref: Option<&'a str>,
     pub initial_tab: Option<&'a str>,
     pub from_card: Option<&'a str>,
     pub initial_page: Option<u32>,
@@ -102,8 +103,11 @@ fn resolve_initial_tab(opts: &LibraryViewOpts<'_>) -> String {
         Some("sources") => "sources".to_string(),
         Some("reader") => "reader".to_string(),
         Some("verify") => "verify".to_string(),
+        Some("spools") => "spools".to_string(),
         _ => {
-            if opts.selected_source.is_some() {
+            if opts.selected_spool_ref.is_some() {
+                "spools".to_string()
+            } else if opts.selected_source.is_some() {
                 "reader".to_string()
             } else {
                 "sources".to_string()
@@ -263,6 +267,11 @@ fn render_library_page_inner(
         initial_tab: resolve_initial_tab(&opts),
         selected_source,
         selected_excerpt,
+        selected_spool_ref: opts
+            .selected_spool_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         initial_from,
         initial_page: opts.initial_page,
         initial_query: opts
