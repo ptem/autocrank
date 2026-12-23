@@ -144,6 +144,15 @@ pub async fn spool_add(
 
     let ws = Workspace::load(root)?;
     let mut cfg = ws.spools.config.clone();
+    if let Some(existing) = cfg.spools.get(&mount)
+        && (existing.file_sha256 != file_sha256 || existing.pack_name != mf.name)
+    {
+        bail!(
+            "spool `@{mount}` is already mounted ({} v{}); use `autocrank spool update {mount}` or pass `--as <new-mount>`",
+            existing.pack_name,
+            existing.version
+        );
+    }
     if cfg
         .spools
         .iter()
@@ -907,8 +916,11 @@ pub fn adopt_spool_item_into_thread(
         bail!("invalid thread slug `{thread}`");
     }
     let ws = Workspace::load(root)?;
-    if !ws.threads.contains_key(thread) {
+    let Some(td) = ws.threads.get(thread) else {
         bail!("unknown thread `{thread}`");
+    };
+    if td.config.status == ThreadStatus::Settled {
+        bail!("thread `{thread}` is settled; reopen it before copying a spool item into it");
     }
     let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
         bail!("spool `{mount}` is not hydrated locally; run `autocrank spool fetch {mount}` first");
@@ -973,6 +985,12 @@ pub fn adopt_spool_symbol(
     alias: Option<&str>,
 ) -> Result<(String, String, String)> {
     let ws = Workspace::load(root)?;
+    if let Some(th) = scope_thread
+        && let Some(td) = ws.threads.get(th)
+        && td.config.status == ThreadStatus::Settled
+    {
+        bail!("thread `{th}` is settled; reopen it before modifying conventions");
+    }
     let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
         bail!("spool `{mount}` is not hydrated locally");
     };
@@ -988,6 +1006,19 @@ pub fn adopt_spool_symbol(
         .to_string();
     let tex_str = sym.tex.trim().to_string();
     let typst_str = sym.typst.trim().to_string();
+    let target_syms = match scope_thread {
+        Some(th) => ws.threads.get(th).map(|td| &td.conventions.symbols),
+        None => Some(&ws.conventions.symbols),
+    };
+    if let Some(existing) = target_syms.and_then(|m| m.get(&key)) {
+        let same_def = existing.definition.trim() == sym.definition.trim();
+        let same_tex = existing.tex.as_deref().unwrap_or("").trim() == tex_str;
+        if !same_def || !same_tex {
+            bail!(
+                "convention `{key}` already exists with a different definition; pass an explicit alias instead of overwriting it"
+            );
+        }
+    }
     upsert_convention_entry(
         root,
         scope_thread,

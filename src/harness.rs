@@ -721,12 +721,8 @@ fn check_pre_conventions_toml_violation(
 ) -> Option<String> {
     let mut ws = Workspace::load(ws_root).ok()?;
     let mut locked_cards: Vec<(String, String)> = Vec::new();
+    // Scan all threads because a locked card in another thread can depend on a Definition in `scope_thread`.
     for (th_slug, td) in &ws.threads {
-        if let Some(target_th) = scope_thread
-            && th_slug != target_th
-        {
-            continue;
-        }
         for (cid, ev) in &td.evidence {
             if ev.locked_interface_hash.is_some() && td.claims.contains_key(cid) {
                 locked_cards.push((th_slug.clone(), cid.clone()));

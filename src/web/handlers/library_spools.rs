@@ -27,6 +27,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn spool_form_err(headers: &HeaderMap, status: StatusCode, msg: impl AsRef<str>) -> Response {
+    if wants_json(headers) {
+        return json_error(status, msg.as_ref());
+    }
     form_error_response(headers, "/library/spools", status, msg)
 }
 

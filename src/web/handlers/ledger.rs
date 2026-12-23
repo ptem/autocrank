@@ -240,6 +240,18 @@ pub async fn save_ambient_scope_handler(
     } else {
         AmbientScopeTarget::Thread(&thread)
     };
+    let _g = state.evidence_lock.lock().await;
+    if let Ok(ws_loaded) = crate::workspace::Workspace::load(&state.root)
+        && let Ok(prev) =
+            crate::workspace_ops::preview_ambient_scope_edit(&ws_loaded, target, &patch)
+        && prev.locked_cards > 0
+    {
+        return scope_err(&format!(
+            "Cannot modify standing setup while {} card(s) are statement-locked ({}); unlock them first.",
+            prev.locked_cards,
+            prev.locked_samples.join(", ")
+        ));
+    }
     match apply_ambient_scope_edit(&state.root, target, &patch) {
         Ok(impact) => {
             let msg = if impact.affected_cards > 0 {

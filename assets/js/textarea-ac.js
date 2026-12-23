@@ -352,15 +352,11 @@
       var cfg = window.Autocrank.shellConfig || {};
       var th = cfg.activeThread || "";
       if (!th || !it.mount || !it.stem || !window.Autocrank.csrf) return;
-      if (it.tex) {
-        window.Autocrank.macros = window.Autocrank.macros || {};
-        window.Autocrank.macros["\\" + it.stem] = it.tex;
-      }
       fetch("/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-CSRF-Token": window.Autocrank.csrf
+          "X-Autocrank-Csrf": window.Autocrank.csrf
         },
         body: JSON.stringify({ mount: it.mount, stem: it.stem })
       }).then(function (r) {
@@ -468,8 +464,7 @@
     }
 
     function scheduleAtSuggest(ta, trig) {
-      if (atTimer) clearTimeout(atTimer);
-      if (atAbort) { try { atAbort.abort(); } catch (_) {} atAbort = null; }
+      close();
       var mode = detectEditorMode(ta);
       var triggerSnap = ta.value.slice(trig.start, trig.end);
       atTimer = setTimeout(function () {
@@ -572,7 +567,7 @@
       if (!it || !ta) { close(); return; }
       // Trigger re-validation: verify caret/slice hasn't drifted before inserting.
       var curPos = ta.selectionStart;
-      if (curPos == null || curPos < state.start || ta.value.slice(state.start, state.end) !== state.triggerText) {
+      if (curPos == null || curPos !== state.end || ta.value.slice(state.start, state.end) !== state.triggerText) {
         close();
         return;
       }

@@ -459,9 +459,68 @@ pub fn merge_spool_pins_3way(
                 }
             }
         }
-        (None, Some(o), None) => MergeOutcome::Clean(o.clone()),
-        (None, None, Some(t)) => MergeOutcome::Clean(t.clone()),
+        (None, Some(o), None) => {
+            if let Some(exp) = expected_spool_sha256
+                && exp != o.spool_file_sha256
+            {
+                MergeOutcome::Conflict {
+                    reasons: vec![format!(
+                        "spool pin sha256 `{}` disagrees with `spools.toml` (`{exp}`)",
+                        o.spool_file_sha256
+                    )],
+                }
+            } else {
+                MergeOutcome::Clean(o.clone())
+            }
+        }
+        (None, None, Some(t)) => {
+            if let Some(exp) = expected_spool_sha256
+                && exp != t.spool_file_sha256
+            {
+                MergeOutcome::Conflict {
+                    reasons: vec![format!(
+                        "spool pin sha256 `{}` disagrees with `spools.toml` (`{exp}`)",
+                        t.spool_file_sha256
+                    )],
+                }
+            } else {
+                MergeOutcome::Clean(t.clone())
+            }
+        }
         (b_opt, Some(o), Some(t)) => {
+            if o.spool_file_sha256 != t.spool_file_sha256 {
+                // Only fast-forward across distinct spool file hashes when the other side is
+                // completely unchanged relative to base; never synthesize pins across versions.
+                let ff = if b_opt.is_some_and(|b| o == b) {
+                    Some(t.clone())
+                } else if b_opt.is_some_and(|b| t == b) {
+                    Some(o.clone())
+                } else {
+                    None
+                };
+                return match ff {
+                    Some(chosen) => {
+                        if let Some(exp) = expected_spool_sha256
+                            && exp != chosen.spool_file_sha256
+                        {
+                            MergeOutcome::Conflict {
+                                reasons: vec![format!(
+                                    "merged spool pin sha256 `{}` disagrees with `spools.toml` (`{exp}`)",
+                                    chosen.spool_file_sha256
+                                )],
+                            }
+                        } else {
+                            MergeOutcome::Clean(chosen)
+                        }
+                    }
+                    None => MergeOutcome::Conflict {
+                        reasons: vec![
+                            "divergent `spool_file_sha256` with concurrent pin/suspect edits in `.evidence/_spools/`"
+                                .into(),
+                        ],
+                    },
+                };
+            }
             let mut conflicts = Vec::new();
             let pack_name = if o.pack_name == t.pack_name {
                 o.pack_name.clone()
@@ -477,16 +536,7 @@ pub fn merge_spool_pins_3way(
                 o.pack_name.clone()
             };
 
-            let spool_file_sha256 = if o.spool_file_sha256 == t.spool_file_sha256 {
-                o.spool_file_sha256.clone()
-            } else if b_opt.is_some_and(|b| b.spool_file_sha256 == o.spool_file_sha256) {
-                t.spool_file_sha256.clone()
-            } else if b_opt.is_some_and(|b| b.spool_file_sha256 == t.spool_file_sha256) {
-                o.spool_file_sha256.clone()
-            } else {
-                conflicts.push("divergent `spool_file_sha256` in `.evidence/_spools/`".into());
-                o.spool_file_sha256.clone()
-            };
+            let spool_file_sha256 = o.spool_file_sha256.clone();
 
             if let Some(exp) = expected_spool_sha256
                 && exp != spool_file_sha256
@@ -3506,11 +3556,27 @@ mod tests {
         assert_eq!(ab, ba);
         assert!(ab.pins.contains_key("01MB") && ab.pins.contains_key("02AA"));
 
-        // Different spool_file_sha256 must refuse to synthesize a Frankenspool pin file.
-        let mut skewed = theirs.clone();
-        skewed.spool_file_sha256 = "bbbb".to_string();
+        // Different spool_file_sha256 must refuse to synthesize a Frankenspool pin file even
+        // when one branch updated the spool and the other added a pin against the old spool.
+        let mut updated_ours = base.clone();
+        updated_ours.spool_file_sha256 = "bbbb".to_string();
         assert!(matches!(
-            merge_spool_pins_3way(Some(&base), Some(&ours), Some(&skewed), Some("aaaa")),
+            merge_spool_pins_3way(
+                Some(&base),
+                Some(&updated_ours),
+                Some(&theirs),
+                Some("bbbb")
+            ),
+            MergeOutcome::Conflict { .. }
+        ));
+        // Only fast-forward across spool versions when the other side is completely unchanged.
+        assert!(matches!(
+            merge_spool_pins_3way(Some(&base), Some(&updated_ours), Some(&base), Some("bbbb")),
+            MergeOutcome::Clean(ref pf) if pf.spool_file_sha256 == "bbbb"
+        ));
+        // Newly added pin file must also match expected `spools.toml` hash.
+        assert!(matches!(
+            merge_spool_pins_3way(None, Some(&ours), None, Some("bbbb")),
             MergeOutcome::Conflict { .. }
         ));
     }

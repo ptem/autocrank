@@ -21,12 +21,12 @@ fn sqlite_immutable_ro_uri(path: &Path) -> Result<String> {
     let raw = abs.to_string_lossy();
     let mut encoded = String::with_capacity(raw.len() + 32);
     encoded.push_str("file:");
-    for b in raw.bytes() {
-        match b {
-            b'?' => encoded.push_str("%3F"),
-            b'#' => encoded.push_str("%23"),
-            b'%' => encoded.push_str("%25"),
-            _ => encoded.push(b as char),
+    for ch in raw.chars() {
+        match ch {
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            '%' => encoded.push_str("%25"),
+            _ => encoded.push(ch),
         }
     }
     encoded.push_str("?mode=ro&immutable=1");

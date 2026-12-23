@@ -135,7 +135,9 @@ pub async fn download_spool_url_into_store(
     let store = spool_store_root()?;
     let tmp_dir = store.join("tmp");
     fs::create_dir_all(&tmp_dir)?;
-    let staged = tmp_dir.join(format!("download-{}.part", std::process::id()));
+    static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = tmp_dir.join(format!("download-{}-{seq}.part", std::process::id()));
     let res = crate::fetch::download_url_to_file_sha256(
         url_str,
         &staged,

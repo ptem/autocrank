@@ -2144,15 +2144,26 @@
       if (!L.confirmDiscardDirty()) { L.syncUrl({ replace: true }); return; }
       var sp = new URLSearchParams(location.search || "");
       var tabQ = sp.get("tab");
-      var m = location.pathname.match(/^\/library\/([^/]+)(?:\/e\/([^/]+))?$/);
-      if (m) {
-        var sid = decodeURIComponent(m[1]), ex = m[2] ? decodeURIComponent(m[2]) : null;
-        st.tab = (tabQ === "sources" || tabQ === "verify" || tabQ === "reader") ? tabQ : "reader";
-        if (st.openPaperIds.indexOf(sid) === -1) st.openPaperIds.unshift(sid);
-        st.activePaperId = sid; st.activeExSlug = ex;
-        if (st.tab === "verify") { st.verifyPaperId = sid; st.verifyExSlug = ex; }
+      var spoolItemM = location.pathname.match(/^\/library\/(@[^/]+\/[^/]+)$/);
+      if (location.pathname === "/library/spools") {
+        st.tab = "spools";
+        st.selectedSpoolRef = null;
+        if (st.spoolsUi) st.spoolsUi.selectedRef = "";
+      } else if (spoolItemM) {
+        st.tab = "spools";
+        st.selectedSpoolRef = decodeURIComponent(spoolItemM[1]);
+        if (st.spoolsUi) st.spoolsUi.selectedRef = st.selectedSpoolRef;
       } else {
-        st.tab = (tabQ === "reader" || tabQ === "verify") ? tabQ : "sources";
+        var m = location.pathname.match(/^\/library\/([^/]+)(?:\/e\/([^/]+))?$/);
+        if (m) {
+          var sid = decodeURIComponent(m[1]), ex = m[2] ? decodeURIComponent(m[2]) : null;
+          st.tab = (tabQ === "sources" || tabQ === "verify" || tabQ === "reader") ? tabQ : "reader";
+          if (st.openPaperIds.indexOf(sid) === -1) st.openPaperIds.unshift(sid);
+          st.activePaperId = sid; st.activeExSlug = ex;
+          if (st.tab === "verify") { st.verifyPaperId = sid; st.verifyExSlug = ex; }
+        } else {
+          st.tab = (tabQ === "reader" || tabQ === "verify" || tabQ === "spools") ? tabQ : "sources";
+        }
       }
       L.renderAll({ preserveScroll: false, skipUrl: true });
     });

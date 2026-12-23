@@ -2841,11 +2841,13 @@ async fn library_spools_page_and_suggest_routes_work_and_render_board_portals() 
     let search_json = TestApp::body_json(r_search).await;
     assert_eq!(search_json["hits"].as_array().unwrap().len(), 0);
 
-    // 4. `/library/@stacks/01MB` serves Spools tab with selected_spool_ref; non-@ 2-segment path returns 404.
+    // 4. `/library/@stacks/01MB` and `/library/@stacks/detail` serve Spools tab; non-@ 2-segment path returns 404.
     let r_item_page = app.get("/library/@stacks/01MB").await;
     assert_eq!(r_item_page.status(), StatusCode::OK);
     let item_html = TestApp::body_text(r_item_page).await;
     assert!(item_html.contains("@stacks/01MB"));
+    let r_detail_item = app.get("/library/@stacks/detail").await;
+    assert_eq!(r_detail_item.status(), StatusCode::OK);
     let r_bad = app.get("/library/not-a-spool/01MB").await;
     assert_eq!(r_bad.status(), StatusCode::NOT_FOUND);
 }
