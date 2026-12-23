@@ -13054,31 +13054,18 @@ textarea.ac-hl-ta::selection {
   font-weight: 600;
   margin-bottom: 4px;
 }
-.lib-spool-cat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
+.lib-spools-empty-actions {
   margin-top: 14px;
 }
-.lib-spool-cat-card {
+.lib-spools-empty-cli {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+  margin-top: 16px;
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
-  align-items: flex-start;
-}
-.lib-spool-cat-head {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-}
-.lib-spool-catalog-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 .ac-sym-pop {
   position: fixed;

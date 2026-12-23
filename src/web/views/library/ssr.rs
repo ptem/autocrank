@@ -108,14 +108,9 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
     <form method="post" action="/library/spools/add" class="form-stack" data-lib-add-panel="spool" data-no-dirty="1" data-js-submit="1" hidden>
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
-      <div class="small muted">Spools are read-only reference packs like Stacks Project, nLab, or settled threads. Stored outside Git in your local spool cache.</div>
-      <div class="lib-spool-catalog-row">
-        <button type="button" class="ctrl-xs" data-spool-quick="stacks">Stacks Project (<code>stacks</code>)</button>
-        <button type="button" class="ctrl-xs" data-spool-quick="nlab">nLab (<code>nlab</code>)</button>
-      </div>
-      <div class="small muted">Catalog aliases download from their remote URL (requires network). For offline or local packs, paste the path to a <code>.spool</code> file below.</div>
-      <label>Catalog name, HTTPS URL, or local .spool path
-        <input type="text" name="target" id="lib-add-spool-target" placeholder="stacks, nlab, https://.../pack.spool, or /path/to/pack.spool" required />
+      <div class="small muted">Spools are read-only reference packs built from settled threads or external math corpora. Stored outside Git in your local spool cache.</div>
+      <label>Local .spool path or HTTPS URL
+        <input type="text" name="target" id="lib-add-spool-target" placeholder="/path/to/pack.spool or https://.../pack.spool" required />
       </label>
       <div class="lib-dlg-grid-2">
         <label>Mount name (optional)

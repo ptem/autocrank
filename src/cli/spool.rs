@@ -62,9 +62,9 @@ fn open_mounted_spool_or_err(
 
 #[derive(Subcommand)]
 pub(crate) enum SpoolAction {
-    /// Add a `.spool` pack (catalog alias like `stacks`/`nlab`, HTTPS URL, or local `.spool` file)
+    /// Add a `.spool` pack (HTTPS URL or local `.spool` file)
     Add {
-        /// Catalog alias (`stacks`, `nlab`), HTTPS URL, or local `.spool` path
+        /// HTTPS URL or local `.spool` path
         target: String,
         /// Optional mount alias in `spools.toml` (defaults to canonical `pack_name`)
         #[arg(long = "as")]
@@ -187,13 +187,9 @@ pub(crate) async fn run_spool_command(
             }
             if ws.spools.config.spools.is_empty() {
                 println!("No spools mounted in `spools.toml`.");
-                println!("Built-in catalog aliases:");
-                for e in crate::spool::BUILTIN_SPOOL_CATALOG {
-                    println!(
-                        "  {} ({}, {}): {}",
-                        e.alias, e.display_name, e.kind, e.summary
-                    );
-                }
+                println!(
+                    "Add a local `.spool` file or HTTPS URL with `autocrank spool add <path-or-url>`, or pack a settled thread with `autocrank spool pack <thread> -o pack.spool`."
+                );
                 return Ok(());
             }
             for (mount, m) in &ws.spools.config.spools {
