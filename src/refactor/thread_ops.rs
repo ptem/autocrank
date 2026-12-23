@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::workspace::{
     ThreadData, Workspace, atomic_write_bytes, create_thread_with_imports,
-    git_clean_thread_cards_at_head, is_valid_slug, parse_claim_file, upsert_convention_file,
+    git_clean_thread_cards_at_head, is_valid_slug, parse_claim_file,
 };
 use crate::workspace_ops::compute_thread_graph;
 use anyhow::{Context, Result, anyhow, bail};
@@ -392,7 +392,7 @@ pub fn set_thread_parked(root: &Path, slug: &str, parked: bool) -> Result<()> {
 
 /// Promote a thread-local convention into `<root>/conventions.toml` and remove the thread copy.
 pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
-    if !is_valid_slug(thread) || !is_valid_slug(key) {
+    if !is_valid_slug(thread) || !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid thread slug `{thread}` or convention key `{key}`");
     }
     let tpath = root.join("threads").join(thread).join("conventions.toml");
@@ -405,13 +405,18 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
         .symbols
         .remove(key)
         .ok_or_else(|| anyhow!("thread convention `{key}` not found in `{thread}`"))?;
-    upsert_convention_file(
+    crate::workspace::upsert_convention_file_entry(
         &root.join("conventions.toml"),
         key,
-        &cv.symbol,
-        &cv.definition,
-        cv.katex_macro,
-        cv.source_notation,
+        crate::workspace::ConventionEntryInput {
+            symbol: &cv.symbol,
+            definition: &cv.definition,
+            katex_macro: cv.katex_macro,
+            source_notation: cv.source_notation,
+            tex: cv.tex,
+            typst: cv.typst,
+            origin: cv.origin,
+        },
     )?;
     atomic_write_bytes(&tpath, toml::to_string_pretty(&tcf)?.as_bytes())?;
     Ok(())

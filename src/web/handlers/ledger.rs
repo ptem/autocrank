@@ -107,7 +107,7 @@ pub async fn save_convention_handler(
     let sym_owned = form.symbol.replace("\r\n", "\n");
     let sym = sym_owned.trim();
     let def = form.definition.trim();
-    let tex_opt = {
+    let mut tex_opt = {
         let t = form.tex.trim();
         (!t.is_empty()).then(|| t.to_string())
     };
@@ -122,7 +122,7 @@ pub async fn save_convention_handler(
     if key.is_empty() {
         return conv_err("Convention key is required");
     }
-    let katex_macro = if form.katex_macro.trim().is_empty() {
+    let mut katex_macro = if form.katex_macro.trim().is_empty() {
         None
     } else if let Some((k, v)) = form.katex_macro.trim().split_once('=') {
         let kt = k.trim();
@@ -134,6 +134,17 @@ pub async fn save_convention_handler(
     } else {
         return conv_err("Invalid KaTeX macro (expected `\\macro=\\expansion`)");
     };
+    // Keep `tex` in sync when editing a `tex`-backed (e.g. spool-adopted) convention via the
+    // macro field (`\<key>=<exp>`), avoiding duplicate `tex` + `katex_macro` entries.
+    if let Some((ref kt, ref vt)) = katex_macro
+        && tex_opt.is_some()
+        && kt == &format!("\\{key}")
+    {
+        tex_opt = Some(vt.clone());
+        katex_macro = None;
+    } else if katex_macro.is_none() && form.katex_macro.trim().is_empty() && origin_opt.is_none() {
+        // Explicit clear on a non-spool convention clears legacy `katex_macro` only.
+    }
     if def.is_empty() && tex_opt.is_none() && typst_opt.is_none() && katex_macro.is_none() {
         return conv_err("Convention requires a symbol and definition, or a TeX/Typst macro");
     }
@@ -246,17 +257,30 @@ pub async fn save_ambient_scope_handler(
             crate::workspace_ops::preview_ambient_scope_edit(&ws_loaded, target, &patch)
         && prev.locked_cards > 0
     {
-        return scope_err(&format!(
-            "Cannot modify standing setup while {} card(s) are statement-locked ({}); unlock them first.",
-            prev.locked_cards,
-            prev.locked_samples.join(", ")
-        ));
+        let msg = if prev.locked_cards == 1 {
+            format!(
+                "Cannot modify standing setup while 1 card is statement-locked ({}); unlock it first.",
+                prev.locked_samples.join(", ")
+            )
+        } else {
+            format!(
+                "Cannot modify standing setup while {} cards are statement-locked ({}); unlock them first.",
+                prev.locked_cards,
+                prev.locked_samples.join(", ")
+            )
+        };
+        return scope_err(&msg);
     }
     match apply_ambient_scope_edit(&state.root, target, &patch) {
         Ok(impact) => {
             let msg = if impact.affected_cards > 0 {
+                let card_w = if impact.affected_cards == 1 {
+                    "card"
+                } else {
+                    "cards"
+                };
                 format!(
-                    "Saved standing setup ({} card(s) affected, {} stale, {} locked)",
+                    "Saved standing setup ({} {card_w} affected, {} stale, {} locked)",
                     impact.affected_cards, impact.stale_cards, impact.locked_cards
                 )
             } else {

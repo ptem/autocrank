@@ -212,12 +212,10 @@ pub fn search_mounted_spools_filtered(
     }
 
     let q_empty = query.trim().is_empty();
-    let window = offset.saturating_add(lim).min(500);
     let mut total = 0usize;
     if q_empty {
-        let per_mount = (window / hydrated_mounts.len())
-            .saturating_add(lim)
-            .clamp(1, 200);
+        const MULTI_BROWSE_CAP: usize = 500;
+        let per_mount = MULTI_BROWSE_CAP;
         let mut buckets: Vec<std::collections::VecDeque<SpoolSearchHit>> = Vec::new();
         for (mount, blob) in &hydrated_mounts {
             let Ok(reader) = SpoolReader::open(blob) else {
@@ -235,12 +233,12 @@ pub fn search_mounted_spools_filtered(
                 if let Some(h) = b.pop_front() {
                     interleaved.push(h);
                     pushed = true;
-                    if interleaved.len() >= window {
+                    if interleaved.len() >= MULTI_BROWSE_CAP {
                         break;
                     }
                 }
             }
-            if !pushed || interleaved.len() >= window {
+            if !pushed || interleaved.len() >= MULTI_BROWSE_CAP {
                 break;
             }
         }

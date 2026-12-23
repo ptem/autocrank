@@ -798,10 +798,11 @@ impl SpoolReader {
         kind_filter: Option<&str>,
         chapter_filter: Option<&str>,
     ) -> Result<SpoolFacets> {
-        let q_fts = query.and_then(|q| {
-            let t = q.trim();
-            (!t.is_empty()).then(|| build_safe_fts_query(t)).flatten()
-        });
+        let trimmed_q = query.map(str::trim).filter(|s| !s.is_empty());
+        let q_fts = trimmed_q.and_then(build_safe_fts_query);
+        if trimmed_q.is_some() && q_fts.is_none() {
+            return Ok(SpoolFacets::default());
+        }
         let kind_f = kind_filter.map(str::trim).filter(|s| !s.is_empty());
         let chap_f = chapter_filter.map(str::trim).filter(|s| !s.is_empty());
 

@@ -553,9 +553,9 @@ pub(super) fn render_library_html(
         if let Some(ex) = boot.selected_excerpt.as_deref()
             && let Some(doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex))
         {
-            format!("{} — Library", doc.frontmatter.title)
+            format!("{} \u{00b7} Library", doc.frontmatter.title)
         } else if let Some(src) = ws.library.index.sources.get(sid) {
-            format!("{} — Library", src.citation)
+            format!("{} \u{00b7} Library", src.citation)
         } else {
             "Library".to_string()
         }

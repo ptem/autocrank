@@ -309,6 +309,45 @@ pub fn is_valid_spool_cite_key(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
 }
 
+/// Build a pure ASCII-alphabetic camelCase macro alias (valid in LaTeX and KaTeX) from a
+/// spool mount name and symbol stem, e.g. `("stacks", "Spec") -> "stacksSpec"`,
+/// `("my-pack", "etale") -> "myPackEtale"`.
+pub fn suggest_spool_symbol_alias(mount: &str, stem: &str) -> String {
+    let mut prefix = String::new();
+    let mut cap_next = false;
+    for ch in mount.chars() {
+        if ch.is_ascii_alphabetic() {
+            if cap_next && !prefix.is_empty() {
+                prefix.push(ch.to_ascii_uppercase());
+            } else {
+                prefix.push(ch.to_ascii_lowercase());
+            }
+            cap_next = false;
+        } else {
+            cap_next = true;
+        }
+    }
+    if prefix.is_empty() {
+        prefix.push_str("spool");
+    }
+    let mut tail = String::new();
+    let mut first_tail = true;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphabetic() {
+            if first_tail {
+                tail.push(ch.to_ascii_uppercase());
+                first_tail = false;
+            } else {
+                tail.push(ch);
+            }
+        }
+    }
+    if tail.is_empty() {
+        tail.push_str("Sym");
+    }
+    format!("{prefix}{tail}")
+}
+
 /// Parse a mount-independent internal spool reference `@self/<id>` into `<id>`.
 pub fn parse_spool_self_ref(raw: &str) -> Option<&str> {
     let s = raw.trim();
