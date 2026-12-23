@@ -1,8 +1,10 @@
 mod library;
 mod manuscript_format;
+mod spool;
 
 pub use library::*;
 pub use manuscript_format::*;
+pub use spool::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

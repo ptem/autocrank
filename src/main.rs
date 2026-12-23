@@ -9,6 +9,7 @@ mod diff;
 mod digest;
 mod drivers;
 mod export;
+mod fetch;
 mod frontier;
 mod fsutil;
 mod git;
@@ -31,6 +32,7 @@ mod referee;
 mod runners;
 mod sandbox;
 mod settings;
+mod spool;
 mod subprocess;
 mod swarm;
 mod sync;
@@ -240,6 +242,15 @@ enum Commands {
         sources: Vec<String>,
         #[arg(long = "conv")]
         conventions: Vec<String>,
+        /// Auto-classify and pin an `@<spool>/<id>` reference into `deps` (`cards`) or `sources` (`corpus`)
+        #[arg(long = "auto")]
+        auto_refs: Vec<String>,
+        /// Scan `## Statement` and `## Proof` for unlinked `[[@spool/id]]` references (pass `--apply` to wire)
+        #[arg(long = "sync-body")]
+        sync_body: bool,
+        /// Apply changes detected by `--sync-body`
+        #[arg(long)]
+        apply: bool,
         /// Bind a thread-relative Lean 4 file (`lean_file`) on this card (e.g. `formal/Defs.lean`)
         #[arg(long = "lean-file")]
         lean_file: Option<String>,
@@ -347,6 +358,65 @@ enum Commands {
     Source {
         #[command(subcommand)]
         action: SourceAction,
+    },
+    /// Manage mounted read-only SQLite `.spool` packs (`spools.toml` + machine store)
+    Spool {
+        #[command(subcommand)]
+        action: cli::spool::SpoolAction,
+    },
+    /// Search across local cards, library excerpts, and mounted `.spool` packs
+    Search {
+        /// Search query text
+        query: String,
+        /// Restrict search to a single mounted spool name
+        #[arg(long)]
+        spool: Option<String>,
+        /// Maximum number of hits to return (default 10)
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect interface/statement (and optional `--proof`/`--deps`) of cards, excerpts, or `@spool/id` items
+    Show {
+        /// One or more `<thread>/<card>`, `<source>#<excerpt>`, or `@<spool>/<id>` references
+        #[arg(required = true)]
+        refs: Vec<String>,
+        /// Include proof / prose body
+        #[arg(long)]
+        proof: bool,
+        /// Include dependency list
+        #[arg(long)]
+        deps: bool,
+        /// Maximum characters printed per body block
+        #[arg(long = "max-chars", default_value_t = 2500)]
+        max_chars: usize,
+    },
+    /// Traverse 1-2 hop dependency or wiki-link neighbors of a `@<spool>/<id>` item
+    Neighbors {
+        /// Spool item reference (`@<spool>/<id>`)
+        target: String,
+        /// Direction: in | out | both
+        #[arg(long, default_value = "both")]
+        dir: String,
+        /// Edge kind: dep | link | both
+        #[arg(long, default_value = "dep")]
+        edge: String,
+        /// Traversal depth (1 or 2)
+        #[arg(long, default_value_t = 1)]
+        depth: u8,
+    },
+    /// Flag (or human-only `--clear`) a library excerpt or `@<spool>/<id>` item as suspect
+    Suspect {
+        /// Reference (`@<spool>/<id>` or `<source>#<excerpt>`)
+        target: String,
+        /// Reason for flagging suspect
+        #[arg(long)]
+        reason: Option<String>,
+        /// Human-only: clear an existing suspect flag
+        #[arg(long)]
+        clear: bool,
     },
     /// Manage per-thread route board and dead-end log (`routes.toml`)
     Route {
@@ -647,6 +717,13 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
                     Ok(())
                 }
             }
+            ClaimAction::Adopt { rewire, .. } => {
+                if *rewire {
+                    refuse("card adopt --rewire", "workers must not rewire other cards")
+                } else {
+                    Ok(())
+                }
+            }
         },
         Commands::Source { action } => match action {
             SourceAction::Add { transcript, .. } => {
@@ -714,6 +791,30 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             | ConventionAction::SetAssumptions { dry_run: true, .. }
             | ConventionAction::SetDefault { dry_run: true, .. } => Ok(()),
         },
+        Commands::Spool { action } => match action {
+            cli::spool::SpoolAction::Trust { .. } => refuse(
+                "spool trust",
+                "promoting or revoking spool trust is human-only",
+            ),
+            cli::spool::SpoolAction::Update { dry_run: false, .. } => {
+                refuse("spool update", "updating mounted spools is human-only")
+            }
+            cli::spool::SpoolAction::Remove { .. } | cli::spool::SpoolAction::Add { .. } => {
+                refuse("spool add/remove", "workers must not mutate `spools.toml`")
+            }
+            cli::spool::SpoolAction::List { .. }
+            | cli::spool::SpoolAction::Fetch { .. }
+            | cli::spool::SpoolAction::Update { dry_run: true, .. }
+            | cli::spool::SpoolAction::Pack { .. }
+            | cli::spool::SpoolAction::Bundle { .. } => Ok(()),
+        },
+        Commands::Suspect { clear: true, .. } => {
+            refuse("suspect --clear", "clearing suspect flags is human-only")
+        }
+        Commands::Suspect { clear: false, .. }
+        | Commands::Search { .. }
+        | Commands::Show { .. }
+        | Commands::Neighbors { .. } => Ok(()),
         Commands::RunCheck { sandbox, .. } => {
             if sandbox.as_deref().is_some_and(|raw| {
                 crate::sandbox::SandboxOverride::parse(raw).is_none_or(|m| m.is_weakening())
@@ -871,6 +972,9 @@ async fn main() -> Result<()> {
             targets,
             sources,
             conventions,
+            auto_refs,
+            sync_body,
+            apply,
             lean_file,
             lean_decls,
             unlink,
@@ -884,6 +988,9 @@ async fn main() -> Result<()> {
                     targets,
                     sources,
                     conventions,
+                    auto_refs,
+                    sync_body,
+                    apply,
                     lean_file,
                     lean_decls,
                     unlink,
@@ -936,6 +1043,30 @@ async fn main() -> Result<()> {
             .await?;
         }
         Commands::Source { action } => cli::source::run_source_command(cli.root, action).await?,
+        Commands::Spool { action } => cli::spool::run_spool_command(cli.root, action).await?,
+        Commands::Search {
+            query,
+            spool,
+            limit,
+            json,
+        } => cli::spool::run_unified_search_command(cli.root, query, spool, limit, json)?,
+        Commands::Show {
+            refs,
+            proof,
+            deps,
+            max_chars,
+        } => cli::spool::run_unified_show_command(cli.root, refs, proof, deps, max_chars)?,
+        Commands::Neighbors {
+            target,
+            dir,
+            edge,
+            depth,
+        } => cli::spool::run_neighbors_command(cli.root, target, dir, edge, depth)?,
+        Commands::Suspect {
+            target,
+            reason,
+            clear,
+        } => cli::spool::run_unified_suspect_command(cli.root, target, reason, clear)?,
         Commands::Route { action } => cli::cards::run_route_command(cli.root, action)?,
         Commands::Crystallize { action } => {
             cli::crystallize::run_crystallize_command(cli.root, action)?;
@@ -943,6 +1074,14 @@ async fn main() -> Result<()> {
         Commands::Manuscript { action } => {
             cli::manuscript::run_manuscript_command(cli.root, action).await?;
         }
+        other => dispatch_runtime_command(cli.root, other).await?,
+    }
+
+    Ok(())
+}
+
+async fn dispatch_runtime_command(cli_root: Option<PathBuf>, cmd: Commands) -> Result<()> {
+    match cmd {
         Commands::Serve {
             action,
             host,
@@ -953,7 +1092,7 @@ async fn main() -> Result<()> {
             background,
         } => {
             cli::serve::run_serve_command(
-                cli.root,
+                cli_root,
                 ServeCliArgs {
                     action,
                     host,
@@ -971,7 +1110,7 @@ async fn main() -> Result<()> {
             version,
             refresh_harness,
         } => {
-            cli::upgrade::run_upgrade_command(cli.root, check, version, refresh_harness).await?;
+            cli::upgrade::run_upgrade_command(cli_root, check, version, refresh_harness).await?;
         }
         Commands::Sync {
             status,
@@ -984,7 +1123,7 @@ async fn main() -> Result<()> {
             no_fetch_sources,
         } => {
             cli::sync::run_sync_command(
-                cli.root,
+                cli_root,
                 cli::sync::SyncCliArgs {
                     status,
                     abort,
@@ -1007,7 +1146,7 @@ async fn main() -> Result<()> {
             verified_only,
         } => {
             cli::ops::run_export_command(
-                cli.root,
+                cli_root,
                 out,
                 include_pdfs,
                 include_notes,
@@ -1017,7 +1156,7 @@ async fn main() -> Result<()> {
             )?;
         }
         Commands::SetupHarness { force } => {
-            cli::ops::run_setup_harness_command(cli.root, force)?;
+            cli::ops::run_setup_harness_command(cli_root, force)?;
         }
         Commands::Hook { event } => {
             let code = cli::ops::run_hook_command(event);
@@ -1029,18 +1168,18 @@ async fn main() -> Result<()> {
                 std::process::exit(code);
             }
         }
-        Commands::Trust { action } => cli::trust::run_trust_command(cli.root, action)?,
-        Commands::Stats { thread, json } => cli::ops::run_stats_command(cli.root, thread, json)?,
+        Commands::Trust { action } => cli::trust::run_trust_command(cli_root, action)?,
+        Commands::Stats { thread, json } => cli::ops::run_stats_command(cli_root, thread, json)?,
         Commands::Audit {
             thread,
             thread_flag,
             json,
             strict,
         } => {
-            cli::ops::run_audit_command(cli.root, thread, thread_flag, json, strict)?;
+            cli::ops::run_audit_command(cli_root, thread, thread_flag, json, strict)?;
         }
+        _ => unreachable!("handled in main"),
     }
-
     Ok(())
 }
 

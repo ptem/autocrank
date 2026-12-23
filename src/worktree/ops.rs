@@ -461,11 +461,13 @@ pub async fn land_branch_into_workspace_with_options(
                 StructuredFileKind::ConventionsToml
                 | StructuredFileKind::SourcesToml
                 | StructuredFileKind::RoutesToml
-                | StructuredFileKind::ThreadToml => toml_paths.push((rel.clone(), kind)),
+                | StructuredFileKind::ThreadToml
+                | StructuredFileKind::SpoolsToml => toml_paths.push((rel.clone(), kind)),
                 StructuredFileKind::CardEvidenceJson
                 | StructuredFileKind::ManuscriptReceiptJson
                 | StructuredFileKind::ManuscriptSlotReceiptJson
-                | StructuredFileKind::ExcerptReceiptJson => {
+                | StructuredFileKind::ExcerptReceiptJson
+                | StructuredFileKind::SpoolPinsJson => {
                     deferred_evidence.push((rel.clone(), kind));
                 }
             }

@@ -300,6 +300,7 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
         cycles: &cycles,
         proof_cache: &proof_cache.entries,
         lean_cache: RefCell::new(crate::lean::LeanEvalCache::default()),
+        spool_cache: RefCell::new(BTreeMap::new()),
     };
     let mut all_states: BTreeMap<CardKey, DerivedClaimState> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
@@ -359,6 +360,7 @@ pub fn compute_card_interface_hash(ws: &Workspace, thread: &str, card: &str) -> 
 fn sorted_dep_keys(thread_slug: &str, deps: &[String]) -> Vec<CardKey> {
     let mut dep_keys: Vec<CardKey> = deps
         .iter()
+        .filter(|raw| crate::identifiers::parse_spool_ref(raw).is_none())
         .map(|raw| {
             let (dt, dc) = parse_card_ref(thread_slug, raw);
             CardKey::new(dt, dc)
@@ -367,6 +369,57 @@ fn sorted_dep_keys(thread_slug: &str, deps: &[String]) -> Vec<CardKey> {
     dep_keys.sort();
     dep_keys.dedup();
     dep_keys
+}
+
+fn sorted_spool_refs(refs: &[String]) -> Vec<(&str, &str)> {
+    let mut out: Vec<(&str, &str)> = refs
+        .iter()
+        .filter_map(|raw| crate::identifiers::parse_spool_ref(raw))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn hash_spool_refs_into(
+    ws: &Workspace,
+    tag_prefix: &str,
+    refs: &[(&str, &str)],
+    only_definitions: bool,
+    hasher: &mut Sha256,
+) {
+    if refs.is_empty() {
+        return;
+    }
+    let mut entries: Vec<(String, String, String, String)> = Vec::new();
+    for &(mount, id) in refs {
+        let mount_cfg = ws.spools.get_mount(mount);
+        let pin = ws.spools.get_pin(mount, id);
+        if only_definitions && !pin.is_some_and(SpoolPinEntry::is_definition) {
+            continue;
+        }
+        let pack_name = mount_cfg
+            .map(|m| m.pack_name.clone())
+            .unwrap_or_else(|| mount.to_string());
+        let (kind, ih) = match pin {
+            Some(p) => (p.kind.clone(), p.interface_hash.clone()),
+            None => ("missing".to_string(), "MISSING_SPOOL_PIN".to_string()),
+        };
+        entries.push((pack_name, id.to_string(), kind, ih));
+    }
+    entries.sort();
+    for (pack_name, id, kind, ih) in &entries {
+        hasher.update(b"\n");
+        hasher.update(tag_prefix.as_bytes());
+        hasher.update(b":");
+        hasher.update(kind.as_bytes());
+        hasher.update(b":");
+        hasher.update(pack_name.as_bytes());
+        hasher.update(b"/");
+        hasher.update(id.as_bytes());
+        hasher.update(b"=");
+        hasher.update(ih.as_bytes());
+    }
 }
 
 fn hash_card_conventions(
@@ -412,6 +465,9 @@ fn hash_card_sources(
     src_ids.sort();
     src_ids.dedup();
     for raw_ref in &src_ids {
+        if crate::identifiers::parse_spool_ref(raw_ref).is_some() {
+            continue;
+        }
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         hasher.update(b"\nSRC:");
         hasher.update(raw_ref.as_bytes());
@@ -555,12 +611,17 @@ fn compute_interface_hash(
             hasher.update(b"=");
             hasher.update(ih.as_bytes());
         }
+        let spool_deps = sorted_spool_refs(&claim.frontmatter.deps);
+        let only_defs = !matches!(kind, CardKind::Definition | CardKind::Example);
+        hash_spool_refs_into(ws, "SPOOL_DEP", &spool_deps, only_defs, &mut hasher);
     }
 
     if matches!(kind, CardKind::Definition | CardKind::Example)
         && !claim.frontmatter.sources.is_empty()
     {
         hash_card_sources(ws, &thread.slug, claim, false, false, &mut hasher);
+        let spool_srcs = sorted_spool_refs(&claim.frontmatter.sources);
+        hash_spool_refs_into(ws, "SPOOL_SRC", &spool_srcs, false, &mut hasher);
     }
 
     let digest = hex::encode(hasher.finalize());
@@ -641,6 +702,8 @@ fn compute_hash_v2(
             hasher.update(b"=");
             hasher.update(ih.as_bytes());
         }
+        let spool_deps = sorted_spool_refs(&claim.frontmatter.deps);
+        hash_spool_refs_into(ws, "SPOOL_DEP", &spool_deps, false, &mut hasher);
     }
 
     // Definition/Example sources are already bound inside `IFACE:`.
@@ -649,6 +712,8 @@ fn compute_hash_v2(
         CardKind::Definition | CardKind::Example
     ) {
         hash_card_sources(ws, &thread.slug, claim, false, false, &mut hasher);
+        let spool_srcs = sorted_spool_refs(&claim.frontmatter.sources);
+        hash_spool_refs_into(ws, "SPOOL_SRC", &spool_srcs, false, &mut hasher);
     }
 
     let digest = hex::encode(hasher.finalize());
@@ -1122,6 +1187,12 @@ fn flagged_reason_and_tone(
     ("source caveat", BadgeTone::Warning)
 }
 
+enum CachedSpoolBlob {
+    Unhydrated,
+    Verified(Box<crate::spool::SpoolReader>),
+    IntegrityError(String),
+}
+
 struct DeriveContext<'a> {
     ws: &'a Workspace,
     interface_hashes: &'a BTreeMap<CardKey, String>,
@@ -1132,6 +1203,186 @@ struct DeriveContext<'a> {
     cycles: &'a BTreeSet<CardKey>,
     proof_cache: &'a BTreeMap<(String, String), CachedProofResolution>,
     lean_cache: RefCell<crate::lean::LeanEvalCache>,
+    spool_cache: RefCell<BTreeMap<String, CachedSpoolBlob>>,
+}
+
+fn verify_hydrated_spool_pin(
+    ctx: &DeriveContext<'_>,
+    mount: &str,
+    mount_cfg: &SpoolMount,
+    item_id: &str,
+    pin: &SpoolPinEntry,
+) -> Option<String> {
+    let mut cache = ctx.spool_cache.borrow_mut();
+    let entry = cache.entry(mount.to_string()).or_insert_with(|| {
+        let Some(blob) = crate::spool::find_hydrated_spool_blob(&mount_cfg.file_sha256) else {
+            return CachedSpoolBlob::Unhydrated;
+        };
+        match crate::spool::hash_file_sha256(&blob) {
+            Ok(actual) if actual == mount_cfg.file_sha256 => {}
+            Ok(actual) => {
+                return CachedSpoolBlob::IntegrityError(format!(
+                    "hydrated spool `{mount}` sha256 mismatch (expected {}, got {actual})",
+                    mount_cfg.file_sha256
+                ));
+            }
+            Err(e) => {
+                return CachedSpoolBlob::IntegrityError(format!(
+                    "could not hash hydrated spool `{mount}`: {e}"
+                ));
+            }
+        }
+        match crate::spool::SpoolReader::open(&blob) {
+            Ok(r) => CachedSpoolBlob::Verified(Box::new(r)),
+            Err(e) => {
+                CachedSpoolBlob::IntegrityError(format!("could not open spool `{mount}`: {e}"))
+            }
+        }
+    });
+    match entry {
+        CachedSpoolBlob::Unhydrated => None,
+        CachedSpoolBlob::IntegrityError(msg) => Some(msg.clone()),
+        CachedSpoolBlob::Verified(reader) => match reader.get_item(item_id) {
+            Ok(Some(item)) => {
+                if item.interface_hash != pin.interface_hash
+                    || item.kind != pin.kind
+                    || item.state != pin.state
+                {
+                    Some(format!(
+                        "spool pin `@{mount}/{item_id}` disagrees with hydrated `.spool` (interface_hash/kind/state mismatch)"
+                    ))
+                } else {
+                    None
+                }
+            }
+            Ok(None) => Some(format!(
+                "spool pin `@{mount}/{item_id}` is missing from hydrated `.spool` blob"
+            )),
+            Err(e) => Some(format!(
+                "could not read `@{mount}/{item_id}` from spool: {e}"
+            )),
+        },
+    }
+}
+
+fn validate_spool_ref_taints(
+    ctx: &DeriveContext<'_>,
+    mount: &str,
+    item_id: &str,
+    in_deps: bool,
+    acc: &mut CardTaintAcc,
+) {
+    let ws = ctx.ws;
+    let ref_disp = format!("@{mount}/{item_id}");
+    if ws.spools.corrupt_pins.contains(mount) {
+        acc.diagnostics.push(format!(
+            "corrupt spool pin file `.evidence/_spools/{mount}.json`"
+        ));
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::CorruptEvidence,
+            message: format!("corrupt spool pins: @{mount}"),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        });
+        return;
+    }
+    let Some(mount_cfg) = ws.spools.get_mount(mount) else {
+        push_direct_structural_ref_error(acc, format!("unmounted spool reference `{ref_disp}`"));
+        return;
+    };
+    let Some(pins_file) = ws.spools.pins.get(mount) else {
+        push_direct_structural_ref_error(
+            acc,
+            format!("unpinned spool item `{ref_disp}` (missing `.evidence/_spools/{mount}.json`)"),
+        );
+        return;
+    };
+    if pins_file.spool_file_sha256 != mount_cfg.file_sha256 {
+        push_direct_structural_ref_error(
+            acc,
+            format!("spool `{mount}` pin SHA-256 disagrees with `spools.toml`"),
+        );
+        return;
+    }
+    let Some(pin) = pins_file.pins.get(item_id) else {
+        push_direct_structural_ref_error(acc, format!("unpinned spool item `{ref_disp}`"));
+        return;
+    };
+    if in_deps
+        && (mount_cfg.kind.eq_ignore_ascii_case("corpus")
+            || !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind))
+    {
+        push_direct_structural_ref_error(
+            acc,
+            format!(
+                "`{ref_disp}` is a `{}` spool item and must be cited in `sources`, not `deps`",
+                pin.kind
+            ),
+        );
+        return;
+    }
+    if let Some(blob_err) = verify_hydrated_spool_pin(ctx, mount, mount_cfg, item_id, pin) {
+        push_direct_structural_ref_error(acc, blob_err);
+        return;
+    }
+    if let Some(susp) = pins_file.suspect.get(item_id) {
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::SuspectSource,
+            kind: TaintKind::SuspectSource,
+            message: format!("suspect spool item {ref_disp}: {}", susp.reason),
+            direct: true,
+            origin: Some(ref_disp.clone()),
+            excerpt_ref: None,
+        });
+    }
+    if mount_cfg.kind.eq_ignore_ascii_case("cards") && mount_cfg.trust == SpoolTrust::Adopted {
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Caveat,
+            kind: TaintKind::SourceCaveat,
+            message: format!("adopted spool: {ref_disp}"),
+            direct: true,
+            origin: Some(ref_disp.clone()),
+            excerpt_ref: None,
+        });
+    }
+    if !mount_cfg.scan_flags.is_empty() {
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Caveat,
+            kind: TaintKind::SourceCaveat,
+            message: format!("flagged spool: @{mount}"),
+            direct: true,
+            origin: Some(ref_disp.clone()),
+            excerpt_ref: None,
+        });
+    }
+    if pin.waived_gap {
+        acc.push_taint(TaintEntry {
+            category: TaintCategory::Caveat,
+            kind: TaintKind::SourceCaveat,
+            message: format!("upstream waived gap: {ref_disp}"),
+            direct: false,
+            origin: Some(ref_disp.clone()),
+            excerpt_ref: None,
+        });
+    }
+    for ut in &pin.taints {
+        let cat = match ut.category.to_ascii_lowercase().as_str() {
+            "structural" => TaintCategory::Structural,
+            "suspect_source" => TaintCategory::SuspectSource,
+            "human_signoff" => TaintCategory::HumanSignoff,
+            _ => TaintCategory::Caveat,
+        };
+        acc.push_taint(TaintEntry {
+            category: cat,
+            kind: TaintKind::UpstreamStatus,
+            message: format!("upstream {ref_disp}: {}", ut.message),
+            direct: false,
+            origin: Some(ref_disp.clone()),
+            excerpt_ref: None,
+        });
+    }
 }
 
 struct CardEvidenceSummary {
@@ -1260,6 +1511,10 @@ fn validate_card_references(
         }
     }
     for raw_ref in &claim.frontmatter.sources {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_ref) {
+            validate_spool_ref_taints(ctx, mount, item_id, false, acc);
+            continue;
+        }
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         let excerpt_doc =
             ex_opt.and_then(|ex| ws.library.excerpts.get(sid).and_then(|m| m.get(ex)));
@@ -1418,6 +1673,10 @@ fn propagate_upstream_taints(
 ) {
     let kind = claim.frontmatter.kind;
     for raw_dep in &claim.frontmatter.deps {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_dep) {
+            validate_spool_ref_taints(ctx, mount, item_id, true, acc);
+            continue;
+        }
         let (dep_t, dep_c) = parse_card_ref(&key.thread, raw_dep);
         let dk = CardKey::new(dep_t, dep_c);
         let dep_disp = dk.display_for(&key.thread);

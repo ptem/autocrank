@@ -581,6 +581,121 @@ fn check_pre_thread_toml_violation(v: &Value, abs_target: &Path) -> Option<Strin
     None
 }
 
+fn is_spools_toml_path(rel: &Path) -> bool {
+    let comps: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    comps == ["spools.toml"]
+}
+
+fn check_pre_card_spool_refs(ws_root: &Path, doc: &crate::model::ClaimDoc) -> Option<String> {
+    let body_spools =
+        crate::workspace_ops::extract_body_spool_refs(&doc.statement_section, &doc.proof_section);
+    let has_fm_spools = doc
+        .frontmatter
+        .deps
+        .iter()
+        .chain(doc.frontmatter.sources.iter())
+        .any(|r| crate::identifiers::parse_spool_ref(r).is_some());
+    if body_spools.is_empty() && !has_fm_spools {
+        return None;
+    }
+    let spools = crate::spool::load_spools_workspace_state(ws_root);
+    for raw_dep in &doc.frontmatter.deps {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_dep) {
+            let Some(m) = spools.get_mount(mount) else {
+                return Some(format!(
+                    "Blocked by autocrank hook: unknown spool mount `@{mount}` in `deps` (`{raw_dep}`).\n"
+                ));
+            };
+            if m.kind.eq_ignore_ascii_case("corpus") {
+                return Some(format!(
+                    "Blocked by autocrank hook: `{raw_dep}` is from a `corpus` spool and must be listed in `sources`, not `deps`.\n"
+                ));
+            }
+            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&spools, mount)
+                && reader.get_item(item_id).ok().flatten().is_none()
+            {
+                if let Ok(Some(ret)) = reader.get_retired(item_id) {
+                    return Some(format!(
+                        "Blocked by autocrank hook: `{raw_dep}` was retired ({}); replacements: [{}].\n",
+                        ret.reason,
+                        ret.targets.join(", ")
+                    ));
+                }
+                let hits = reader.search_fts(mount, item_id, 3).unwrap_or_default();
+                let hint = hits
+                    .iter()
+                    .map(|h| format!("@{}/{} ({})", h.mount, h.id, h.title))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!(
+                    "Blocked by autocrank hook: unknown spool item `{raw_dep}`.{}\n",
+                    if hint.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Closest matches: {hint}")
+                    }
+                ));
+            }
+        }
+    }
+    for raw_src in &doc.frontmatter.sources {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_src) {
+            if spools.get_mount(mount).is_none() {
+                return Some(format!(
+                    "Blocked by autocrank hook: unknown spool mount `@{mount}` in `sources` (`{raw_src}`).\n"
+                ));
+            }
+            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&spools, mount)
+                && reader.get_item(item_id).ok().flatten().is_none()
+            {
+                if let Ok(Some(ret)) = reader.get_retired(item_id) {
+                    return Some(format!(
+                        "Blocked by autocrank hook: `{raw_src}` was retired ({}); replacements: [{}].\n",
+                        ret.reason,
+                        ret.targets.join(", ")
+                    ));
+                }
+                let hits = reader.search_fts(mount, item_id, 3).unwrap_or_default();
+                let hint = hits
+                    .iter()
+                    .map(|h| format!("@{}/{} ({})", h.mount, h.id, h.title))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!(
+                    "Blocked by autocrank hook: unknown spool item `{raw_src}`.{}\n",
+                    if hint.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Closest matches: {hint}")
+                    }
+                ));
+            }
+        }
+    }
+    for (mount, item_id) in &body_spools {
+        let linked = doc
+            .frontmatter
+            .deps
+            .iter()
+            .chain(doc.frontmatter.sources.iter())
+            .any(|x| {
+                crate::identifiers::parse_spool_ref(x) == Some((mount.as_str(), item_id.as_str()))
+            });
+        if !linked {
+            return Some(format!(
+                "Blocked by autocrank hook: `[[@{mount}/{item_id}]]` appears in `## Statement` or `## Proof` without a matching frontmatter link. Run `autocrank link <thread> <card> --sync-body --apply` or add `@{mount}/{item_id}` to `deps`/`sources`.\n"
+            ));
+        }
+    }
+    None
+}
+
 fn conventions_toml_scope(rel: &Path) -> Option<Option<&str>> {
     let comps: Vec<_> = rel
         .components()
@@ -799,6 +914,11 @@ fn check_pre_card_kind_violation(
                 old_fm.title, old_fm.lifecycle, new_fm.lifecycle
             ));
         }
+    }
+    if let Ok(parsed_doc) = crate::workspace::parse_claim_file(&simulated)
+        && let Some(spool_err) = check_pre_card_spool_refs(ws_root, &parsed_doc)
+    {
+        return Some(spool_err);
     }
     None
 }
@@ -1110,6 +1230,22 @@ pub(crate) const HUMAN_ONLY_GATES: &[(&str, &[&str])] = &[
             "--force",
         ],
     ),
+    ("spool trust", &["autocrank", "spool", "trust", "stacks"]),
+    (
+        "spool update",
+        &[
+            "autocrank",
+            "spool",
+            "update",
+            "stacks",
+            "--from",
+            "s.spool",
+        ],
+    ),
+    (
+        "suspect --clear",
+        &["autocrank", "suspect", "@stacks/01MB", "--clear"],
+    ),
 ];
 
 pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
@@ -1204,6 +1340,26 @@ pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             {
                 return Some(
                     "Blocked by autocrank hook: `autocrank thread reopen` is human-only. Ask the repository owner to reopen a settled thread in an interactive terminal.\n",
+                );
+            }
+            if seg_tokens.get(j).copied() == Some("spool")
+                && seg_tokens.get(j + 1).copied() == Some("trust")
+            {
+                return Some(
+                    "Blocked by autocrank hook: `autocrank spool trust` is human-only. Ask the repository owner to review the spool SHA-256 and promote trust in an interactive terminal or `autocrank serve`.\n",
+                );
+            }
+            if seg_tokens.get(j).copied() == Some("spool")
+                && seg_tokens.get(j + 1).copied() == Some("update")
+                && !seg_tokens.contains(&"--dry-run")
+            {
+                return Some(
+                    "Blocked by autocrank hook: `autocrank spool update` (without `--dry-run`) is human-only. Preview with `--dry-run` and ask the repository owner to apply spool updates.\n",
+                );
+            }
+            if seg_tokens.get(j).copied() == Some("suspect") && seg_tokens.contains(&"--clear") {
+                return Some(
+                    "Blocked by autocrank hook: `autocrank suspect --clear` is human-only. Leave suspect flags for the repository owner to clear.\n",
                 );
             }
         }
@@ -1686,6 +1842,12 @@ pub fn evaluate_hook(
                     exit_code: 2,
                     stdout: String::new(),
                     stderr: err,
+                }
+            } else if is_spools_toml_path(&rel) {
+                HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: "Blocked by autocrank hook: do not hand-edit `spools.toml`. Use `autocrank spool add|fetch|update|remove|trust`.\n".to_string(),
                 }
             } else if is_card_path(&rel)
                 && let Some(err) =

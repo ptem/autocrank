@@ -942,9 +942,9 @@ fn rewrite_note_figure_events<'a>(
 
 fn is_valid_wikilink_target(target: &str) -> bool {
     !target.is_empty()
-        && target
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'#'))
+        && target.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'#' | b'@' | b':')
+        })
 }
 
 fn card_wikilink_status(
@@ -1013,6 +1013,42 @@ fn resolve_wikilink_html(raw_inner: &str, ctx: WikiCtx<'_>) -> Option<String> {
     let custom_label = raw_label.filter(|l| !l.is_empty());
     let ws = ctx.ws;
     let active_thread = ctx.active_thread;
+
+    // 0. Spool reference `[[@mount/id]]` / `[[@mount/id|label]]`
+    if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_target) {
+        if let Some(m) = ws.spools.get_mount(mount) {
+            let pin = ws.spools.get_pin(mount, item_id);
+            let href = format!("/library/@{}/{}", escape_html(mount), escape_html(item_id));
+            let default_lbl = pin
+                .map(|p| p.title.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_target);
+            let text = custom_label.unwrap_or(default_lbl);
+            let suspect = ws.spools.get_suspect(mount, item_id).is_some();
+            let extra_cls = if suspect { " wikilink-suspect" } else { "" };
+            let suffix = if suspect {
+                r#"<span class="wlink-suf susp">&middot; suspect</span>"#
+            } else {
+                ""
+            };
+            let loc = pin
+                .map(|p| p.locator.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(item_id);
+            let tip = format!("@{mount}/{item_id} ({} · {loc})", m.pack_name);
+            return Some(format!(
+                r#"<a class="wikilink wikilink-src{extra_cls}" href="{href}" data-spool-ref="{raw_esc}" title="{tip}">{label}{suffix}</a>"#,
+                raw_esc = escape_html(raw_target),
+                tip = escape_html(&tip),
+                label = escape_html(text),
+            ));
+        }
+        return Some(format!(
+            r#"<span class="wikilink wikilink-broken" title="Unmounted spool: {t}">[[{l}]]</span>"#,
+            t = escape_html(raw_target),
+            l = escape_html(custom_label.unwrap_or(raw_target)),
+        ));
+    }
 
     // 1. Library source#excerpt link
     if let Some((sid, ex_slug)) = raw_target.split_once('#') {

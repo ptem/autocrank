@@ -1,0 +1,209 @@
+use anyhow::{Context, Result, anyhow, bail};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Maximum `.spool` download size (2 GiB).
+pub const MAX_SPOOL_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Resolve the machine-local spool store root (`~/.local/share/autocrank/spools`), honoring
+/// `AUTOCRANK_SPOOL_DIR` when set (used by tests and custom local stores).
+pub fn spool_store_root() -> Result<PathBuf> {
+    if let Ok(raw) = std::env::var("AUTOCRANK_SPOOL_DIR")
+        && !raw.trim().is_empty()
+    {
+        return Ok(PathBuf::from(raw.trim()));
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Ok(PathBuf::from(xdg.trim()).join("autocrank").join("spools"));
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| anyhow!("could not resolve HOME for machine spool store"))?;
+    Ok(PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("autocrank")
+        .join("spools"))
+}
+
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Content-addressed blob path: `<store>/blobs/sha256/<ab>/<sha256>.spool`.
+pub fn spool_blob_path(file_sha256: &str) -> Result<PathBuf> {
+    let norm = file_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&norm) {
+        bail!("invalid spool sha256 `{file_sha256}`");
+    }
+    let root = spool_store_root()?;
+    Ok(root
+        .join("blobs")
+        .join("sha256")
+        .join(&norm[..2])
+        .join(format!("{norm}.spool")))
+}
+
+/// Return the hydrated local `.spool` blob path if present on disk.
+pub fn find_hydrated_spool_blob(file_sha256: &str) -> Option<PathBuf> {
+    let path = spool_blob_path(file_sha256).ok()?;
+    path.is_file().then_some(path)
+}
+
+/// Compute lowercase hex SHA-256 of a file using streaming 64 KiB reads.
+pub fn hash_file_sha256(path: &Path) -> Result<String> {
+    let mut file =
+        fs::File::open(path).with_context(|| format!("open `{}` for hashing", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(unix)]
+fn set_readonly_blob_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o444));
+}
+
+#[cfg(not(unix))]
+fn set_readonly_blob_mode(path: &Path) {
+    if let Ok(mut perms) = fs::metadata(path).map(|m| m.permissions()) {
+        perms.set_readonly(true);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
+/// Copy a local `.spool` file into the content-addressed machine store (`0444`, atomic rename)
+/// and return `(sha256, dest_path)`.
+pub fn install_spool_file_into_store(src_path: &Path) -> Result<(String, PathBuf)> {
+    if !src_path.is_file() {
+        bail!("spool file `{}` does not exist", src_path.display());
+    }
+    let sha = hash_file_sha256(src_path)?;
+    let dest = spool_blob_path(&sha)?;
+    if dest.is_file() {
+        // Verify existing blob integrity before trusting it.
+        if hash_file_sha256(&dest).ok().as_deref() == Some(sha.as_str()) {
+            return Ok((sha, dest));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
+        }
+        let _ = fs::remove_file(&dest);
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("spool destination has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut src = fs::File::open(src_path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        tmp.write_all(&buf[..n])?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(&dest)
+        .map_err(|e| anyhow!("persist spool blob: {}", e.error))?;
+    set_readonly_blob_mode(&dest);
+    Ok((sha, dest))
+}
+
+/// Download a `.spool` file from a public HTTPS URL directly into a temp file in the machine store,
+/// verify optional `expected_sha256`, move atomically to its content-addressed blob path (`0444`),
+/// and return `(sha256, dest_path)`.
+pub async fn download_spool_url_into_store(
+    url_str: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(String, PathBuf)> {
+    let store = spool_store_root()?;
+    let tmp_dir = store.join("tmp");
+    fs::create_dir_all(&tmp_dir)?;
+    let staged = tmp_dir.join(format!("download-{}.part", std::process::id()));
+    let res = crate::fetch::download_url_to_file_sha256(
+        url_str,
+        &staged,
+        MAX_SPOOL_DOWNLOAD_BYTES,
+        300,
+        "spool",
+    )
+    .await;
+    let (_bytes, sha) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&staged);
+            return Err(e);
+        }
+    };
+    if let Some(exp) = expected_sha256
+        && !exp.eq_ignore_ascii_case(&sha)
+    {
+        let _ = fs::remove_file(&staged);
+        bail!("downloaded spool SHA-256 mismatch: expected `{exp}`, got `{sha}`");
+    }
+    let dest = spool_blob_path(&sha)?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("spool destination has no parent"))?;
+    fs::create_dir_all(parent)?;
+    if dest.is_file() && hash_file_sha256(&dest).ok().as_deref() == Some(sha.as_str()) {
+        let _ = fs::remove_file(&staged);
+        return Ok((sha, dest));
+    }
+    if dest.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
+        }
+        let _ = fs::remove_file(&dest);
+    }
+    fs::rename(&staged, &dest).with_context(|| format!("move spool into {}", dest.display()))?;
+    set_readonly_blob_mode(&dest);
+    Ok((sha, dest))
+}
+
+/// Search a local directory (non-recursively, plus 1 level deep) for a `.spool` file matching
+/// `expected_sha256` regardless of filename.
+pub fn find_local_spool_by_sha256(dir: &Path, expected_sha256: &str) -> Option<PathBuf> {
+    let target = expected_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&target) || !dir.is_dir() {
+        return None;
+    }
+    let mut stack = vec![(dir.to_path_buf(), 0u8)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && depth < 2 {
+                stack.push((p, depth + 1));
+            } else if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("spool"))
+                && hash_file_sha256(&p).ok().as_deref() == Some(target.as_str())
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}

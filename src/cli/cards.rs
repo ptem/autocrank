@@ -235,6 +235,16 @@ pub(crate) enum ClaimAction {
     Extract(crate::cli::cards_extract::ExtractCardArgs),
     /// Rewire active cards citing an excerpt to depend on the audited claim card (`<thread>/<card>`)
     RewireExcerpt(crate::cli::cards_extract::RewireExcerptArgs),
+    /// Copy a mounted `@<spool>/<id>` item into an editable local card in `<thread>`
+    Adopt {
+        /// Destination thread slug
+        thread: String,
+        /// Spool item reference (`@<spool>/<id>`)
+        target: String,
+        /// Rewire active unlocked workspace citers from `@<spool>/<id>` to the new card
+        #[arg(long)]
+        rewire: bool,
+    },
 }
 
 pub(crate) struct InitCliArgs {
@@ -540,6 +550,9 @@ pub(crate) struct LinkCliArgs {
     pub targets: Vec<String>,
     pub sources: Vec<String>,
     pub conventions: Vec<String>,
+    pub auto_refs: Vec<String>,
+    pub sync_body: bool,
+    pub apply: bool,
     pub lean_file: Option<String>,
     pub lean_decls: Vec<String>,
     pub unlink: bool,
@@ -553,6 +566,9 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
         targets,
         sources,
         conventions,
+        auto_refs,
+        sync_body,
+        apply,
         lean_file,
         lean_decls,
         unlink,
@@ -561,6 +577,9 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
     let add = !unlink;
     let mut ops = 0usize;
     for d in deps {
+        if add && let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(&d) {
+            crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id)?;
+        }
         update_claim_link(&root, &thread, &claim, CardLinkField::Deps, &d, add)?;
         ops += 1;
     }
@@ -569,8 +588,74 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
         ops += 1;
     }
     for s in sources {
+        if add && let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(&s) {
+            crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id)?;
+        }
         update_claim_link(&root, &thread, &claim, CardLinkField::Sources, &s, add)?;
         ops += 1;
+    }
+    for raw_auto in auto_refs {
+        let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(&raw_auto) else {
+            bail!("`--auto` expects an `@<spool>/<id>` reference, got `{raw_auto}`");
+        };
+        let field = if add {
+            crate::cli::spool::pin_and_classify_spool_link(&root, mount, item_id)?
+        } else {
+            CardLinkField::Deps
+        };
+        let norm = format!("@{mount}/{item_id}");
+        update_claim_link(&root, &thread, &claim, field, &norm, add)?;
+        if !add {
+            let _ = update_claim_link(&root, &thread, &claim, CardLinkField::Sources, &norm, false);
+        }
+        ops += 1;
+    }
+    if sync_body {
+        let ws = Workspace::load(&root)?;
+        let doc = ws
+            .card(&thread, &claim)
+            .ok_or_else(|| anyhow!("unknown card `{thread}/{claim}`"))?;
+        let found = crate::workspace_ops::extract_body_spool_refs(
+            &doc.statement_section,
+            &doc.proof_section,
+        );
+        let mut missing = Vec::new();
+        for (mount, item_id) in found {
+            let linked = doc
+                .frontmatter
+                .deps
+                .iter()
+                .chain(doc.frontmatter.sources.iter())
+                .any(|x| {
+                    crate::identifiers::parse_spool_ref(x)
+                        == Some((mount.as_str(), item_id.as_str()))
+                });
+            if !linked {
+                missing.push((mount, item_id));
+            }
+        }
+        if missing.is_empty() {
+            println!(
+                "All body `[[@spool/id]]` references on `{thread}/{claim}` are already linked."
+            );
+            return Ok(());
+        }
+        if !apply {
+            println!(
+                "Found {} unlinked `[[@spool/id]]` reference(s) in `{thread}/{claim}` (re-run with `--apply` to wire):",
+                missing.len()
+            );
+            for (m, id) in &missing {
+                println!("  @{m}/{id}");
+            }
+            return Ok(());
+        }
+        for (m, id) in missing {
+            let field = crate::cli::spool::pin_and_classify_spool_link(&root, &m, &id)?;
+            let norm = format!("@{m}/{id}");
+            update_claim_link(&root, &thread, &claim, field, &norm, true)?;
+            ops += 1;
+        }
     }
     for c in conventions {
         update_claim_link(&root, &thread, &claim, CardLinkField::Conventions, &c, add)?;
@@ -586,7 +671,7 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
     }
     if ops == 0 {
         bail!(
-            "pass at least one of --dep, --target, --source, --conv, --lean-file, or --lean-decl"
+            "pass at least one of --dep, --target, --source, --auto, --sync-body, --conv, --lean-file, or --lean-decl"
         );
     }
     println!(
@@ -1197,6 +1282,14 @@ pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -
         }
         ClaimAction::RewireExcerpt(args) => {
             crate::cli::cards_extract::run_rewire_excerpt_command(cli_root, args)?;
+        }
+        ClaimAction::Adopt {
+            thread,
+            target,
+            rewire,
+        } => {
+            let root = resolve_root(cli_root)?;
+            crate::cli::spool::run_card_adopt_helper(&root, &thread, &target, rewire)?;
         }
     }
     Ok(())

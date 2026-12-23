@@ -142,6 +142,8 @@ pub enum StructuredFileKind {
     RoutesToml,
     /// `threads/<t>/thread.toml` (`ThreadConfig`)
     ThreadToml,
+    /// `spools.toml` (`[spools.<mount>]`)
+    SpoolsToml,
     /// `.evidence/<t>/<card>.json` (`EvidenceFile`)
     CardEvidenceJson,
     /// `.evidence/_manuscripts/_slots/<slug>.json` (`ManuscriptSlotReceiptsFile`)
@@ -150,6 +152,8 @@ pub enum StructuredFileKind {
     ManuscriptReceiptJson,
     /// `.evidence/_excerpts/<source>/<slug>.json` (`ExcerptVerifyReceipt`)
     ExcerptReceiptJson,
+    /// `.evidence/_spools/<mount>.json` (`SpoolPinsFile`)
+    SpoolPinsJson,
 }
 
 pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
@@ -157,6 +161,7 @@ pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
     match p {
         "conventions.toml" => return Some(StructuredFileKind::ConventionsToml),
         "library/index.toml" => return Some(StructuredFileKind::SourcesToml),
+        "spools.toml" => return Some(StructuredFileKind::SpoolsToml),
         _ => {}
     }
     if let Some(rest) = p.strip_prefix("threads/")
@@ -199,6 +204,14 @@ pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
             return Some(StructuredFileKind::ManuscriptReceiptJson);
         }
         if parts.len() == 2
+            && parts[0] == "_spools"
+            && Path::new(parts[1])
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            return Some(StructuredFileKind::SpoolPinsJson);
+        }
+        if parts.len() == 2
             && Path::new(parts[1])
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -237,6 +250,7 @@ impl StructuredFileKind {
             Self::ConventionsToml => Some(&["defaults", "symbols"]),
             Self::SourcesToml => Some(&["sources"]),
             Self::RoutesToml => Some(&["routes"]),
+            Self::SpoolsToml => Some(&["spools"]),
             _ => None,
         }
     }
@@ -415,6 +429,137 @@ pub fn merge_toml_tables_3way(
     let rendered = toml::to_string_pretty(&toml::Value::Table(merged_root))
         .context("serialize merged TOML")?;
     Ok(MergeOutcome::Clean(rendered))
+}
+
+/// Commutative, idempotent 3-way merger for `.evidence/_spools/<mount>.json`.
+/// Rejects Frankenspool `spool_file_sha256` skew and disagrees-with-`spools.toml` conflicts.
+pub fn merge_spool_pins_3way(
+    base: Option<&crate::model::SpoolPinsFile>,
+    ours: Option<&crate::model::SpoolPinsFile>,
+    theirs: Option<&crate::model::SpoolPinsFile>,
+    expected_spool_sha256: Option<&str>,
+) -> MergeOutcome<crate::model::SpoolPinsFile> {
+    match (base, ours, theirs) {
+        (_, None, None) => MergeOutcome::Deleted,
+        (Some(b), Some(o), None) => {
+            if o == b {
+                MergeOutcome::Deleted
+            } else {
+                MergeOutcome::Conflict {
+                    reasons: vec!["spool pins modified locally but deleted remotely".into()],
+                }
+            }
+        }
+        (Some(b), None, Some(t)) => {
+            if t == b {
+                MergeOutcome::Deleted
+            } else {
+                MergeOutcome::Conflict {
+                    reasons: vec!["spool pins deleted locally but modified remotely".into()],
+                }
+            }
+        }
+        (None, Some(o), None) => MergeOutcome::Clean(o.clone()),
+        (None, None, Some(t)) => MergeOutcome::Clean(t.clone()),
+        (b_opt, Some(o), Some(t)) => {
+            let mut conflicts = Vec::new();
+            let pack_name = if o.pack_name == t.pack_name {
+                o.pack_name.clone()
+            } else if b_opt.is_some_and(|b| b.pack_name == o.pack_name) {
+                t.pack_name.clone()
+            } else if b_opt.is_some_and(|b| b.pack_name == t.pack_name) {
+                o.pack_name.clone()
+            } else {
+                conflicts.push(format!(
+                    "divergent spool pack_name (`{}` vs `{}`)",
+                    o.pack_name, t.pack_name
+                ));
+                o.pack_name.clone()
+            };
+
+            let spool_file_sha256 = if o.spool_file_sha256 == t.spool_file_sha256 {
+                o.spool_file_sha256.clone()
+            } else if b_opt.is_some_and(|b| b.spool_file_sha256 == o.spool_file_sha256) {
+                t.spool_file_sha256.clone()
+            } else if b_opt.is_some_and(|b| b.spool_file_sha256 == t.spool_file_sha256) {
+                o.spool_file_sha256.clone()
+            } else {
+                conflicts.push("divergent `spool_file_sha256` in `.evidence/_spools/`".into());
+                o.spool_file_sha256.clone()
+            };
+
+            if let Some(exp) = expected_spool_sha256
+                && exp != spool_file_sha256
+            {
+                conflicts.push(format!(
+                    "merged spool pin sha256 `{spool_file_sha256}` disagrees with `spools.toml` (`{exp}`)"
+                ));
+            }
+
+            let mut pin_keys: BTreeSet<&str> = BTreeSet::new();
+            if let Some(b) = b_opt {
+                pin_keys.extend(b.pins.keys().map(String::as_str));
+            }
+            pin_keys.extend(o.pins.keys().map(String::as_str));
+            pin_keys.extend(t.pins.keys().map(String::as_str));
+            let mut pins = BTreeMap::new();
+            for k in pin_keys {
+                let bv = b_opt.and_then(|b| b.pins.get(k));
+                let ov = o.pins.get(k);
+                let tv = t.pins.get(k);
+                let chosen = if ov == tv {
+                    ov.cloned()
+                } else if ov == bv {
+                    tv.cloned()
+                } else if tv == bv {
+                    ov.cloned()
+                } else {
+                    conflicts.push(format!("divergent spool pin for item `{k}`"));
+                    None
+                };
+                if let Some(v) = chosen {
+                    pins.insert(k.to_string(), v);
+                }
+            }
+
+            let mut susp_keys: BTreeSet<&str> = BTreeSet::new();
+            if let Some(b) = b_opt {
+                susp_keys.extend(b.suspect.keys().map(String::as_str));
+            }
+            susp_keys.extend(o.suspect.keys().map(String::as_str));
+            susp_keys.extend(t.suspect.keys().map(String::as_str));
+            let mut suspect = BTreeMap::new();
+            for k in susp_keys {
+                let bv = b_opt.and_then(|b| b.suspect.get(k));
+                let ov = o.suspect.get(k);
+                let tv = t.suspect.get(k);
+                let chosen = if ov == tv {
+                    ov.cloned()
+                } else if ov == bv {
+                    tv.cloned()
+                } else if tv == bv {
+                    ov.cloned()
+                } else {
+                    conflicts.push(format!("divergent suspect status for spool item `{k}`"));
+                    None
+                };
+                if let Some(v) = chosen {
+                    suspect.insert(k.to_string(), v);
+                }
+            }
+
+            if !conflicts.is_empty() {
+                MergeOutcome::Conflict { reasons: conflicts }
+            } else {
+                MergeOutcome::Clean(crate::model::SpoolPinsFile {
+                    pack_name,
+                    spool_file_sha256,
+                    pins,
+                    suspect,
+                })
+            }
+        }
+    }
 }
 
 fn referee_passes_eq(a: &EvidenceFile, b: &EvidenceFile) -> bool {
@@ -3290,6 +3435,82 @@ mod tests {
                 Some(theirs_sa)
             )
             .unwrap(),
+            MergeOutcome::Conflict { .. }
+        ));
+    }
+
+    #[test]
+    fn spool_pins_merge_commutatively_and_reject_frankenspool_sha_skew() {
+        let base = serde_json::json!({
+            "schema_version": 1,
+            "mount": "stacks",
+            "pack_name": "stacks",
+            "spool_file_sha256": "aaaa",
+            "pins": {},
+            "suspect": {}
+        })
+        .to_string();
+        let ours = serde_json::json!({
+            "schema_version": 1,
+            "mount": "stacks",
+            "pack_name": "stacks",
+            "spool_file_sha256": "aaaa",
+            "pins": {
+                "01MB": {
+                    "kind": "theorem",
+                    "state": "external",
+                    "interface_hash": "h1",
+                    "title": "Proper base change",
+                    "locator": "Tag 01MB",
+                    "scope_id": "root",
+                    "pinned_at": "2026-01-01T00:00:00Z"
+                }
+            },
+            "suspect": {}
+        })
+        .to_string();
+        let theirs = serde_json::json!({
+            "schema_version": 1,
+            "mount": "stacks",
+            "pack_name": "stacks",
+            "spool_file_sha256": "aaaa",
+            "pins": {
+                "02AA": {
+                    "kind": "definition",
+                    "state": "external",
+                    "interface_hash": "h2",
+                    "title": "Smooth morphism",
+                    "locator": "Tag 02AA",
+                    "scope_id": "root",
+                    "pinned_at": "2026-01-01T00:00:00Z"
+                }
+            },
+            "suspect": {}
+        })
+        .to_string();
+
+        let base: crate::model::SpoolPinsFile = serde_json::from_str(&base).unwrap();
+        let ours: crate::model::SpoolPinsFile = serde_json::from_str(&ours).unwrap();
+        let theirs: crate::model::SpoolPinsFile = serde_json::from_str(&theirs).unwrap();
+
+        let MergeOutcome::Clean(ab) =
+            merge_spool_pins_3way(Some(&base), Some(&ours), Some(&theirs), Some("aaaa"))
+        else {
+            panic!("disjoint pins under same spool_file_sha256 must merge cleanly");
+        };
+        let MergeOutcome::Clean(ba) =
+            merge_spool_pins_3way(Some(&base), Some(&theirs), Some(&ours), Some("aaaa"))
+        else {
+            panic!("spool pin merge must be commutative");
+        };
+        assert_eq!(ab, ba);
+        assert!(ab.pins.contains_key("01MB") && ab.pins.contains_key("02AA"));
+
+        // Different spool_file_sha256 must refuse to synthesize a Frankenspool pin file.
+        let mut skewed = theirs.clone();
+        skewed.spool_file_sha256 = "bbbb".to_string();
+        assert!(matches!(
+            merge_spool_pins_3way(Some(&base), Some(&ours), Some(&skewed), Some("aaaa")),
             MergeOutcome::Conflict { .. }
         ));
     }

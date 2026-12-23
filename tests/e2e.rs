@@ -14,4 +14,5 @@ mod e2e {
     mod library;
     mod manuscript;
     mod serve_sync;
+    mod spools;
 }

@@ -11,6 +11,7 @@ pub(crate) const HOME_SECRET_SUBPATHS: &[&str] = &[
     ".gnupg",
     ".kube",
     ".config/autocrank",
+    ".local/share/autocrank/spools",
     "Library/Keychains",
 ];
 

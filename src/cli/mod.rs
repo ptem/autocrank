@@ -11,6 +11,7 @@ pub(crate) mod ops;
 pub(crate) mod referee;
 pub(crate) mod serve;
 pub(crate) mod source;
+pub(crate) mod spool;
 pub(crate) mod sync;
 pub(crate) mod threads;
 pub(crate) mod trust;

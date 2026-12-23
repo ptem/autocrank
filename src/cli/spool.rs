@@ -1,0 +1,641 @@
+use crate::cli::{require_human_tty, resolve_root};
+use crate::identifiers::parse_spool_ref;
+use crate::model::SpoolTrust;
+use crate::spool::{open_mounted_spool, search_mounted_spools};
+use crate::workspace::Workspace;
+use crate::workspace_ops::{
+    SpoolPackOptions, adopt_spool_item_into_thread, pin_spool_item_for_link,
+    set_spool_item_suspect, spool_add, spool_bundle, spool_fetch, spool_pack, spool_remove,
+    spool_set_trust, spool_update,
+};
+use anyhow::{Result, anyhow, bail};
+use clap::Subcommand;
+use std::path::PathBuf;
+
+#[derive(Subcommand)]
+pub(crate) enum SpoolAction {
+    /// Add a `.spool` pack (catalog alias like `stacks`/`nlab`, HTTPS URL, or local `.spool` file)
+    Add {
+        /// Catalog alias (`stacks`, `nlab`), HTTPS URL, or local `.spool` path
+        target: String,
+        /// Optional mount alias in `spools.toml` (defaults to canonical `pack_name`)
+        #[arg(long = "as")]
+        mount_as: Option<String>,
+        /// Optional provenance note (unhashed)
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List mounted spools in `spools.toml` with hydration, trust, and pin counts
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hydrate missing `.spool` blobs from `--from` folders (by SHA-256) or remote URLs
+    Fetch {
+        /// Optional mount name filter
+        name: Option<String>,
+        /// Local folder(s) to scan for matching `.spool` blobs by SHA-256
+        #[arg(long = "from")]
+        from_dirs: Vec<PathBuf>,
+        /// Do not access the network; match only from `--from` directories
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Update a mounted spool and display a readable diff of changed/retired cited items
+    Update {
+        /// Mount name in `spools.toml`
+        name: String,
+        /// Local `.spool` file to update from (defaults to first URL in `sources`)
+        #[arg(long = "from")]
+        from: Option<PathBuf>,
+        /// Preview the diff without updating `spools.toml` or `.evidence/_spools/`
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Detach a spool from `spools.toml` and remove its pin file
+    Remove {
+        /// Mount name in `spools.toml`
+        name: String,
+        /// Force removal even when active cards cite items from this spool
+        #[arg(long)]
+        force: bool,
+    },
+    /// Pack settled (or specified) threads into a deterministic `.spool` file with vendored DEF stubs
+    Pack {
+        /// Thread slugs to include (defaults to all `settled` threads)
+        threads: Vec<String>,
+        /// Output `.spool` file path
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Canonical pack name (defaults to slugified workspace name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Version string (defaults to `0.1.0`)
+        #[arg(long)]
+        version: Option<String>,
+        /// Optional BibTeX cite key for manuscripts (defaults to `spool-<name>`)
+        #[arg(long = "cite-key")]
+        cite_key: Option<String>,
+        /// Optional citation text for manuscripts
+        #[arg(long)]
+        citation: Option<String>,
+        /// Deterministic build timestamp override (e.g. `0` or ISO-8601)
+        #[arg(long)]
+        timestamp: Option<String>,
+    },
+    /// Human-only: mark a mounted `cards` spool as `trusted` (or revert with `--revoke`)
+    Trust {
+        /// Mount name in `spools.toml`
+        name: String,
+        /// Revert trust back to `adopted`
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Copy all hydrated mounted `.spool` blobs into a folder for offline handoff
+    Bundle {
+        /// Destination directory
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+pub(crate) async fn run_spool_command(
+    cli_root: Option<PathBuf>,
+    action: SpoolAction,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    match action {
+        SpoolAction::Add {
+            target,
+            mount_as,
+            note,
+        } => {
+            let out = spool_add(&root, &target, mount_as.as_deref(), note).await?;
+            println!(
+                "Added spool `@{}` (pack `{}`, {}, v{}, {} items, sha256 {}, content {})",
+                out.mount,
+                out.pack_name,
+                out.kind,
+                out.version,
+                out.item_count,
+                &out.file_sha256[..12],
+                &out.content_hash[..12.min(out.content_hash.len())]
+            );
+            if !out.scan_flags.is_empty() {
+                for f in &out.scan_flags {
+                    eprintln!("[WARN] scan flag on `@{}`: {f}", out.mount);
+                }
+            }
+        }
+        SpoolAction::List { json } => {
+            let ws = Workspace::load(&root)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&ws.spools.config.spools)?
+                );
+                return Ok(());
+            }
+            if ws.spools.config.spools.is_empty() {
+                println!("No spools mounted in `spools.toml`.");
+                println!("Built-in catalog aliases:");
+                for e in crate::spool::BUILTIN_SPOOL_CATALOG {
+                    println!(
+                        "  {} ({}, {}): {}",
+                        e.alias, e.display_name, e.kind, e.summary
+                    );
+                }
+                return Ok(());
+            }
+            for (mount, m) in &ws.spools.config.spools {
+                let hydrated = crate::spool::find_hydrated_spool_blob(&m.file_sha256).is_some();
+                let pins = ws.spools.pins.get(mount).map_or(0, |pf| pf.pins.len());
+                println!(
+                    "  @{:<16} {:<8} v{:<10} {:<8} {} cited  [{}]  sha256:{}",
+                    mount,
+                    m.kind,
+                    m.version,
+                    m.trust.label(),
+                    pins,
+                    if hydrated { "hydrated" } else { "missing" },
+                    &m.file_sha256[..12.min(m.file_sha256.len())]
+                );
+            }
+        }
+        SpoolAction::Fetch {
+            name,
+            from_dirs,
+            offline,
+        } => {
+            let rep = spool_fetch(&root, name.as_deref(), &from_dirs, offline).await?;
+            println!(
+                "Spool fetch: {} already present, {} hydrated locally, {} downloaded, {} missing",
+                rep.already_hydrated.len(),
+                rep.hydrated_local.len(),
+                rep.hydrated_remote.len(),
+                rep.missing.len()
+            );
+            for (m, sha) in &rep.missing {
+                eprintln!(
+                    "  missing `@{m}` (sha256 {}): pass `--from <dir>` or add a URL in `spools.toml`",
+                    &sha[..12.min(sha.len())]
+                );
+            }
+            if !rep.missing.is_empty() {
+                bail!("{} spool(s) remain unhydrated", rep.missing.len());
+            }
+        }
+        SpoolAction::Update {
+            name,
+            from,
+            dry_run,
+        } => {
+            if !dry_run {
+                require_human_tty("spool update")?;
+            }
+            let rep = spool_update(&root, &name, from.as_deref(), dry_run).await?;
+            let mode = if dry_run { "Dry run" } else { "Updated" };
+            println!(
+                "{mode} spool `@{}` (v{} -> v{}, sha256 {} -> {}): {} unchanged, {} changed/retired",
+                rep.mount,
+                rep.old_version,
+                rep.new_version,
+                &rep.old_sha256[..12.min(rep.old_sha256.len())],
+                &rep.new_sha256[..12.min(rep.new_sha256.len())],
+                rep.unchanged,
+                rep.changes.len()
+            );
+            for ch in &rep.changes {
+                println!(
+                    "  [{}] @{}/{}: {} (cited by: {})",
+                    ch.status,
+                    rep.mount,
+                    ch.id,
+                    ch.detail,
+                    if ch.citing_cards.is_empty() {
+                        "none".to_string()
+                    } else {
+                        ch.citing_cards.join(", ")
+                    }
+                );
+            }
+            for flip in &rep.convention_flips {
+                println!("  [CONVENTION FLIP] {flip}");
+            }
+            if !rep.affected_stale_cards.is_empty() {
+                println!("  STALE cards: {}", rep.affected_stale_cards.join(", "));
+            }
+            if !rep.affected_locked_cards.is_empty() {
+                println!("  LOCKED cards: {}", rep.affected_locked_cards.join(", "));
+            }
+            for f in &rep.scan_flags {
+                eprintln!("  [WARN] scan flag: {f}");
+            }
+        }
+        SpoolAction::Remove { name, force } => {
+            let ws = Workspace::load(&root)?;
+            if !crate::workspace_ops::find_spool_citers(&ws, &name, None).is_empty() {
+                require_human_tty("spool remove (cited spool)")?;
+            }
+            let n = spool_remove(&root, &name, force)?;
+            println!("Removed spool `@{name}` ({n} citing card(s) unaffected on disk).");
+        }
+        SpoolAction::Pack {
+            threads,
+            out,
+            name,
+            version,
+            cite_key,
+            citation,
+            timestamp,
+        } => {
+            let res = spool_pack(
+                &root,
+                &SpoolPackOptions {
+                    threads,
+                    out_path: out,
+                    pack_name: name,
+                    version,
+                    cite_key,
+                    citation,
+                    built_at: timestamp,
+                },
+            )?;
+            println!(
+                "Packed `{}` -> {} ({} exported, {} vendored DEF stubs, sha256 {}, content {})",
+                res.pack_name,
+                res.out_path.display(),
+                res.summary.exported_items,
+                res.summary.vendored_items,
+                &res.summary.file_sha256[..12],
+                &res.summary.content_hash[..12.min(res.summary.content_hash.len())]
+            );
+            println!("Share with collaborators:\n  {}", res.handoff_cmd);
+        }
+        SpoolAction::Trust { name, revoke } => {
+            require_human_tty("spool trust")?;
+            let trust = if revoke {
+                SpoolTrust::Adopted
+            } else {
+                SpoolTrust::Trusted
+            };
+            let sha = spool_set_trust(&root, &name, trust)?;
+            println!(
+                "Set spool `@{name}` trust = `{}` (sha256 {sha}).",
+                trust.label()
+            );
+        }
+        SpoolAction::Bundle { out } => {
+            let copied = spool_bundle(&root, &out)?;
+            println!("Bundled {} spool(s) into {}:", copied.len(), out.display());
+            for (m, p) in copied {
+                println!("  @{m} -> {}", p.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unified daily `autocrank search` dispatching across local cards, library excerpts, and mounted spools.
+pub(crate) fn run_unified_search_command(
+    cli_root: Option<PathBuf>,
+    query: String,
+    spool: Option<String>,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let lim = limit.clamp(1, 200);
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+
+    if spool.is_none() {
+        let q_low = query.trim().to_ascii_lowercase();
+        for (th, td) in &ws.threads {
+            for (cid, doc) in &td.claims {
+                let hay = format!(
+                    "{} {} {}",
+                    cid, doc.frontmatter.title, doc.statement_section
+                )
+                .to_ascii_lowercase();
+                if q_low.is_empty() || hay.contains(&q_low) {
+                    rows.push(serde_json::json!({
+                        "kind": doc.frontmatter.kind.label(),
+                        "ref": format!("{th}/{cid}"),
+                        "title": doc.frontmatter.title,
+                        "source": "card",
+                    }));
+                }
+            }
+        }
+        for (sid, ex_map) in &ws.library.excerpts {
+            for (ex_slug, doc) in ex_map {
+                let hay = format!(
+                    "{} {} {}",
+                    ex_slug, doc.frontmatter.title, doc.verbatim_body
+                )
+                .to_ascii_lowercase();
+                if q_low.is_empty() || hay.contains(&q_low) {
+                    rows.push(serde_json::json!({
+                        "kind": "excerpt",
+                        "ref": format!("{sid}#{ex_slug}"),
+                        "title": doc.frontmatter.title,
+                        "source": "library",
+                    }));
+                }
+            }
+        }
+    }
+
+    let spool_hits = search_mounted_spools(&ws.spools, spool.as_deref(), &query, lim);
+    for h in spool_hits {
+        rows.push(serde_json::json!({
+            "kind": h.kind,
+            "ref": format!("@{}/{}", h.mount, h.id),
+            "title": h.title,
+            "locator": h.locator,
+            "state": h.state,
+            "source": "spool",
+        }));
+    }
+    rows.truncate(lim);
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("No matches for `{query}`.");
+        return Ok(());
+    }
+    for r in &rows {
+        let rref = r.get("ref").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        println!("  [{kind:<10}] {rref:<32} {title}");
+    }
+    Ok(())
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("\n... [truncated]");
+        out
+    }
+}
+
+/// Variadic `autocrank show <ref...>` (interface-only by default, `--proof`, `--deps`, `--max-chars 2500`).
+pub(crate) fn run_unified_show_command(
+    cli_root: Option<PathBuf>,
+    refs: Vec<String>,
+    proof: bool,
+    deps: bool,
+    max_chars: usize,
+) -> Result<()> {
+    if refs.is_empty() {
+        bail!("pass at least one `<thread>/<card>`, `<source>#<excerpt>`, or `@<spool>/<id>`");
+    }
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    for raw in &refs {
+        if let Some((mount, item_id)) = parse_spool_ref(raw) {
+            let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
+                bail!("spool `@{mount}` is not mounted or not hydrated");
+            };
+            let item = reader
+                .get_item(item_id)?
+                .ok_or_else(|| anyhow!("unknown spool item `@{mount}/{item_id}`"))?;
+            let loc = reader.manifest().format_locator(&item);
+            println!(
+                "== @{mount}/{item_id} [{} | {} | {loc}] ==\n{}",
+                item.kind, item.state, item.title
+            );
+            if let Some(url) = reader.manifest().format_item_url(&item) {
+                println!("URL: {url}");
+            }
+            println!("{}\n", truncate_chars(item.statement.trim(), max_chars));
+            if let Ok(sc) = reader.get_scope(&item.scope_id) {
+                if !sc.standing_assumptions.trim().is_empty() {
+                    println!("Standing setup: {}", sc.standing_assumptions.trim());
+                }
+                if !sc.defaults.is_empty() {
+                    let pairs: Vec<String> = sc
+                        .defaults
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    println!("Defaults: {}", pairs.join(", "));
+                }
+            }
+            if deps {
+                let ds = reader.list_deps(item_id)?;
+                if !ds.is_empty() {
+                    let ids: Vec<String> =
+                        ds.iter().map(|d| format!("@{mount}/{}", d.to_id)).collect();
+                    println!("Deps: {}", ids.join(", "));
+                }
+            }
+            if proof
+                && let Some(body) = reader.get_body(item_id)?
+                && !body.proof_or_prose.trim().is_empty()
+            {
+                println!(
+                    "--- Proof / Prose ---\n{}\n",
+                    truncate_chars(body.proof_or_prose.trim(), max_chars)
+                );
+            }
+        } else if let Some((sid, ex)) = raw.split_once('#') {
+            let doc = ws
+                .library
+                .excerpts
+                .get(sid)
+                .and_then(|m| m.get(ex))
+                .ok_or_else(|| anyhow!("unknown excerpt `{raw}`"))?;
+            println!("== {sid}#{ex} ==\n{}", doc.frontmatter.title);
+            println!("{}\n", truncate_chars(doc.verbatim_body.trim(), max_chars));
+        } else if let Some((th, cid)) = raw.split_once('/') {
+            let doc = ws
+                .card(th, cid)
+                .ok_or_else(|| anyhow!("unknown card `{raw}`"))?;
+            println!(
+                "== {th}/{cid} [{}] ==\n{}",
+                doc.frontmatter.kind.label(),
+                doc.frontmatter.title
+            );
+            println!(
+                "{}\n",
+                truncate_chars(doc.statement_section.trim(), max_chars)
+            );
+            if deps && !doc.frontmatter.deps.is_empty() {
+                println!("Deps: {}", doc.frontmatter.deps.join(", "));
+            }
+            if proof && !doc.proof_section.trim().is_empty() {
+                println!(
+                    "--- Proof ---\n{}\n",
+                    truncate_chars(doc.proof_section.trim(), max_chars)
+                );
+            }
+        } else {
+            bail!(
+                "unrecognized reference `{raw}` (expected `@spool/id`, `thread/card`, or `source#excerpt`)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Inspect 1-2 hop dependency or wiki-link neighbors of a `@spool/id` item.
+pub(crate) fn run_neighbors_command(
+    cli_root: Option<PathBuf>,
+    target: String,
+    dir: String,
+    edge: String,
+    depth: u8,
+) -> Result<()> {
+    let (mount, item_id) = parse_spool_ref(&target)
+        .ok_or_else(|| anyhow!("`neighbors` expects an `@<spool>/<id>` reference"))?;
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
+        bail!("spool `@{mount}` is not mounted or not hydrated");
+    };
+    let max_depth = depth.clamp(1, 2);
+    let want_out = matches!(dir.as_str(), "out" | "both");
+    let want_in = matches!(dir.as_str(), "in" | "both");
+    let want_dep = matches!(edge.as_str(), "dep" | "both");
+    let want_link = matches!(edge.as_str(), "link" | "both");
+
+    let mut frontier = vec![item_id.to_string()];
+    let mut visited = std::collections::BTreeSet::from([item_id.to_string()]);
+    println!("== Neighbors of @{mount}/{item_id} (dir={dir}, edge={edge}, depth={max_depth}) ==");
+    for hop in 1..=max_depth {
+        let mut next = Vec::new();
+        for cur in &frontier {
+            if want_dep && want_out {
+                for d in reader.list_deps(cur)? {
+                    if visited.insert(d.to_id.clone()) {
+                        let title = reader
+                            .get_item(&d.to_id)?
+                            .map(|i| i.title)
+                            .unwrap_or_default();
+                        println!("  [hop {hop} out dep ] @{mount}/{}  {title}", d.to_id);
+                        next.push(d.to_id);
+                    }
+                }
+            }
+            if want_dep && want_in {
+                for d in reader.list_reverse_deps(cur)? {
+                    if visited.insert(d.from_id.clone()) {
+                        let title = reader
+                            .get_item(&d.from_id)?
+                            .map(|i| i.title)
+                            .unwrap_or_default();
+                        println!("  [hop {hop} in  dep ] @{mount}/{}  {title}", d.from_id);
+                        next.push(d.from_id);
+                    }
+                }
+            }
+            if want_link && want_out {
+                for l in reader.list_links(cur)? {
+                    if visited.insert(l.to_id.clone()) {
+                        println!(
+                            "  [hop {hop} out link] @{mount}/{}  ({})",
+                            l.to_id, l.relation
+                        );
+                        next.push(l.to_id);
+                    }
+                }
+            }
+            if want_link && want_in {
+                for l in reader.list_reverse_links(cur)? {
+                    if visited.insert(l.from_id.clone()) {
+                        println!(
+                            "  [hop {hop} in  link] @{mount}/{}  ({})",
+                            l.from_id, l.relation
+                        );
+                        next.push(l.from_id);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(())
+}
+
+/// Unified `autocrank suspect <ref>` handling both `source#excerpt` and `@spool/id`.
+pub(crate) fn run_unified_suspect_command(
+    cli_root: Option<PathBuf>,
+    target: String,
+    reason: Option<String>,
+    clear: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    if clear {
+        require_human_tty("suspect --clear")?;
+    }
+    if let Some((mount, item_id)) = parse_spool_ref(&target) {
+        set_spool_item_suspect(
+            &root,
+            mount,
+            item_id,
+            reason.as_deref().unwrap_or(""),
+            clear,
+        )?;
+        if clear {
+            println!("Cleared suspect flag on `@{mount}/{item_id}`.");
+        } else {
+            println!("Flagged spool item `@{mount}/{item_id}` as suspect.");
+        }
+        return Ok(());
+    }
+    if let Some((sid, ex)) = target.split_once('#') {
+        crate::library::set_excerpt_suspect_with_reason(&root, sid, ex, !clear, reason.as_deref())?;
+        if clear {
+            println!("Cleared suspect flag on `{sid}#{ex}`.");
+        } else {
+            println!("Flagged excerpt `{sid}#{ex}` as suspect.");
+        }
+        return Ok(());
+    }
+    bail!("`suspect` expects `@<spool>/<id>` or `<source>#<excerpt>`")
+}
+
+/// Helper used by `autocrank card adopt <thread> <ref> [--rewire]` and `autocrank link --auto`.
+pub(crate) fn run_card_adopt_helper(
+    root: &std::path::Path,
+    thread: &str,
+    target: &str,
+    rewire: bool,
+) -> Result<()> {
+    let (mount, item_id) = parse_spool_ref(target)
+        .ok_or_else(|| anyhow!("`card adopt` expects an `@<spool>/<id>` reference"))?;
+    let (slug, path, rewired) = adopt_spool_item_into_thread(root, thread, mount, item_id, rewire)?;
+    println!(
+        "Adopted `@{mount}/{item_id}` into `{thread}/{slug}` ({}; rewired {rewired} citer(s)).",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn pin_and_classify_spool_link(
+    root: &std::path::Path,
+    mount: &str,
+    item_id: &str,
+) -> Result<crate::workspace::CardLinkField> {
+    let pin = pin_spool_item_for_link(root, mount, item_id)?;
+    let ws = Workspace::load(root)?;
+    let is_cards = ws
+        .spools
+        .get_mount(mount)
+        .is_some_and(|m| m.kind.eq_ignore_ascii_case("cards"));
+    if is_cards && crate::spool::SpoolItem::is_known_dep_kind(&pin.kind) {
+        Ok(crate::workspace::CardLinkField::Deps)
+    } else {
+        Ok(crate::workspace::CardLinkField::Sources)
+    }
+}

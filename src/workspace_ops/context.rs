@@ -188,6 +188,170 @@ fn render_card_checks_context(
     }
 }
 
+fn render_card_prereqs_context(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    thread_slug: &str,
+    cid: &str,
+    doc: &ClaimDoc,
+    out: &mut String,
+) {
+    if doc.frontmatter.deps.is_empty() {
+        return;
+    }
+    const MAX_TRANSITIVE_CONTEXT_CARDS: usize = 32;
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    visited.insert((thread_slug.to_string(), cid.to_string()));
+    let mut queue: std::collections::VecDeque<(String, String, usize)> =
+        std::collections::VecDeque::new();
+    let mut prereq_entries: Vec<(String, String, usize)> = Vec::new();
+
+    for d in &doc.frontmatter.deps {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(d) {
+            let key = (format!("@{mount}"), item_id.to_string());
+            if visited.insert(key.clone()) {
+                prereq_entries.push((key.0, key.1, 1));
+            }
+            continue;
+        }
+        let (dt, dc_id) = crate::merkle::parse_card_ref(thread_slug, d);
+        let key = (dt.to_string(), dc_id.to_string());
+        if visited.insert(key.clone()) {
+            queue.push_back((key.0, key.1, 1));
+        }
+    }
+    while let Some((ct, cc, depth)) = queue.pop_front() {
+        prereq_entries.push((ct.clone(), cc.clone(), depth));
+        if let Some(dc) = ws.card(&ct, &cc) {
+            for raw_dep in &dc.frontmatter.deps {
+                if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_dep) {
+                    let key = (format!("@{mount}"), item_id.to_string());
+                    if visited.insert(key.clone()) {
+                        prereq_entries.push((key.0, key.1, depth + 1));
+                    }
+                    continue;
+                }
+                let (dt, dc_id) = crate::merkle::parse_card_ref(&ct, raw_dep);
+                let key = (dt.to_string(), dc_id.to_string());
+                if visited.insert(key.clone()) {
+                    queue.push_back((key.0, key.1, depth + 1));
+                }
+            }
+        }
+    }
+
+    out.push_str("\n### Prerequisites (transitive)\n");
+    let total_prereqs = prereq_entries.len();
+    for (dt, dc_id, depth) in prereq_entries
+        .into_iter()
+        .take(MAX_TRANSITIVE_CONTEXT_CARDS)
+    {
+        let label_id = if dt == thread_slug {
+            dc_id.clone()
+        } else {
+            format!("{dt}/{dc_id}")
+        };
+        let depth_tag = if depth == 1 {
+            "direct".to_string()
+        } else {
+            format!("depth {depth}")
+        };
+        let cap = if depth == 1 { 200 } else { 120 };
+        if let Some(mount) = dt.strip_prefix('@') {
+            if let Some(pin) = ws.spools.get_pin(mount, &dc_id) {
+                let loc = if pin.locator.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", pin.locator)
+                };
+                out.push_str(&format!(
+                    "- `@{mount}/{dc_id}` [spool {} | {}, {depth_tag}{loc}]: {}\n",
+                    pin.kind, pin.state, pin.title
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- `@{mount}/{dc_id}` [UNPINNED SPOOL, {depth_tag}]\n"
+                ));
+            }
+        } else if let (Some(dc), Some(dst)) = (ws.card(&dt, &dc_id), ws_eval.card(&dt, &dc_id)) {
+            let st_one = dc.statement_section.replace('\n', " ");
+            out.push_str(&format!(
+                "- `{label_id}` [{}, {depth_tag}, {}]: {} — {}\n",
+                dst.label,
+                dst.short_hash,
+                dc.frontmatter.title,
+                st_one.chars().take(cap).collect::<String>()
+            ));
+        } else {
+            out.push_str(&format!("- `{label_id}` [MISSING, {depth_tag}]\n"));
+        }
+    }
+    if total_prereqs > MAX_TRANSITIVE_CONTEXT_CARDS {
+        out.push_str(&format!(
+            "- … +{} more transitive prerequisite card(s)\n",
+            total_prereqs - MAX_TRANSITIVE_CONTEXT_CARDS
+        ));
+    }
+}
+
+fn render_card_sources_context(
+    ws: &Workspace,
+    thread_slug: &str,
+    doc: &ClaimDoc,
+    out: &mut String,
+) {
+    if doc.frontmatter.sources.is_empty() {
+        return;
+    }
+    out.push_str("\n### Cited Sources & Excerpts\n");
+    for raw_ref in &doc.frontmatter.sources {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_ref) {
+            if let Some(pin) = ws.spools.get_pin(mount, item_id) {
+                let susp = if ws.spools.get_suspect(mount, item_id).is_some() {
+                    " [SUSPECT]"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "- `@{mount}/{item_id}` [spool {} | {}{susp}]: {}\n",
+                    pin.kind, pin.state, pin.title
+                ));
+            } else {
+                out.push_str(&format!("- `@{mount}/{item_id}` [UNPINNED SPOOL]\n"));
+            }
+            continue;
+        }
+        let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
+        if let Some(ex) = ex_opt {
+            if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                let status_tag = ws.library.effective_excerpt_status(sid, ex).prompt_tag();
+                let flag_tag = crate::library::excerpt_prompt_flag_suffix(&ed.frontmatter);
+                out.push_str(&format!(
+                    "- `{raw_ref}` [{status_tag}{flag_tag}] — {}:\n  {}\n",
+                    ed.frontmatter.title,
+                    ed.verbatim_body.trim().replace('\n', "\n  ")
+                ));
+                if !ed.notes_section.trim().is_empty() {
+                    out.push_str(&format!(
+                        "  Notes (unhashed): {}\n",
+                        ed.notes_section.trim().replace('\n', "\n  ")
+                    ));
+                }
+            } else {
+                out.push_str(&format!("- `{raw_ref}` [MISSING EXCERPT]\n"));
+            }
+        } else if let Some(resolved) = ws.resolve_source(thread_slug, sid) {
+            out.push_str(&format!(
+                "- `{sid}` [{}]: {}\n",
+                resolved.provenance().label(),
+                resolved.citation()
+            ));
+        } else {
+            out.push_str(&format!("- `{raw_ref}` [UNDEFINED]\n"));
+        }
+    }
+}
+
 fn render_card_links_and_doubts_context(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,
@@ -197,105 +361,8 @@ fn render_card_links_and_doubts_context(
     out: &mut String,
 ) {
     let thread_slug = td.slug.as_str();
-    if !doc.frontmatter.deps.is_empty() {
-        const MAX_TRANSITIVE_CONTEXT_CARDS: usize = 32;
-        let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
-        visited.insert((thread_slug.to_string(), cid.to_string()));
-        let mut queue: std::collections::VecDeque<(String, String, usize)> =
-            std::collections::VecDeque::new();
-        let mut prereq_entries: Vec<(String, String, usize)> = Vec::new();
-
-        for d in &doc.frontmatter.deps {
-            let (dt, dc_id) = crate::merkle::parse_card_ref(thread_slug, d);
-            let key = (dt.to_string(), dc_id.to_string());
-            if visited.insert(key.clone()) {
-                queue.push_back((key.0, key.1, 1));
-            }
-        }
-        while let Some((ct, cc, depth)) = queue.pop_front() {
-            prereq_entries.push((ct.clone(), cc.clone(), depth));
-            if let Some(dc) = ws.card(&ct, &cc) {
-                for raw_dep in &dc.frontmatter.deps {
-                    let (dt, dc_id) = crate::merkle::parse_card_ref(&ct, raw_dep);
-                    let key = (dt.to_string(), dc_id.to_string());
-                    if visited.insert(key.clone()) {
-                        queue.push_back((key.0, key.1, depth + 1));
-                    }
-                }
-            }
-        }
-
-        out.push_str("\n### Prerequisites (transitive)\n");
-        let total_prereqs = prereq_entries.len();
-        for (dt, dc_id, depth) in prereq_entries
-            .into_iter()
-            .take(MAX_TRANSITIVE_CONTEXT_CARDS)
-        {
-            let label_id = if dt == thread_slug {
-                dc_id.clone()
-            } else {
-                format!("{dt}/{dc_id}")
-            };
-            let depth_tag = if depth == 1 {
-                "direct".to_string()
-            } else {
-                format!("depth {depth}")
-            };
-            let cap = if depth == 1 { 200 } else { 120 };
-            if let (Some(dc), Some(dst)) = (ws.card(&dt, &dc_id), ws_eval.card(&dt, &dc_id)) {
-                let st_one = dc.statement_section.replace('\n', " ");
-                out.push_str(&format!(
-                    "- `{label_id}` [{}, {depth_tag}, {}]: {} — {}\n",
-                    dst.label,
-                    dst.short_hash,
-                    dc.frontmatter.title,
-                    st_one.chars().take(cap).collect::<String>()
-                ));
-            } else {
-                out.push_str(&format!("- `{label_id}` [MISSING, {depth_tag}]\n"));
-            }
-        }
-        if total_prereqs > MAX_TRANSITIVE_CONTEXT_CARDS {
-            out.push_str(&format!(
-                "- … +{} more transitive prerequisite card(s)\n",
-                total_prereqs - MAX_TRANSITIVE_CONTEXT_CARDS
-            ));
-        }
-    }
-
-    if !doc.frontmatter.sources.is_empty() {
-        out.push_str("\n### Cited Sources & Excerpts\n");
-        for raw_ref in &doc.frontmatter.sources {
-            let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
-            if let Some(ex) = ex_opt {
-                if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                    let status_tag = ws.library.effective_excerpt_status(sid, ex).prompt_tag();
-                    let flag_tag = crate::library::excerpt_prompt_flag_suffix(&ed.frontmatter);
-                    out.push_str(&format!(
-                        "- `{raw_ref}` [{status_tag}{flag_tag}] — {}:\n  {}\n",
-                        ed.frontmatter.title,
-                        ed.verbatim_body.trim().replace('\n', "\n  ")
-                    ));
-                    if !ed.notes_section.trim().is_empty() {
-                        out.push_str(&format!(
-                            "  Notes (unhashed): {}\n",
-                            ed.notes_section.trim().replace('\n', "\n  ")
-                        ));
-                    }
-                } else {
-                    out.push_str(&format!("- `{raw_ref}` [MISSING EXCERPT]\n"));
-                }
-            } else if let Some(resolved) = ws.resolve_source(thread_slug, sid) {
-                out.push_str(&format!(
-                    "- `{sid}` [{}]: {}\n",
-                    resolved.provenance().label(),
-                    resolved.citation()
-                ));
-            } else {
-                out.push_str(&format!("- `{raw_ref}` [UNDEFINED]\n"));
-            }
-        }
-    }
+    render_card_prereqs_context(ws, ws_eval, thread_slug, cid, doc, out);
+    render_card_sources_context(ws, thread_slug, doc, out);
 
     let thread_scope =
         crate::conventions::resolve_thread_ambient_scope(&ws.conventions, Some(&td.conventions));
