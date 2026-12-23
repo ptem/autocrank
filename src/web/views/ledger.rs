@@ -618,7 +618,7 @@ fn render_ambient_scope_box(ambient: &AmbientScopePayload, read_only: bool) -> S
     format!(
         r#"<section class="conv-ambient-box" id="conv-ambient-box">
   <div class="conv-ambient-head">
-    <h2>Standing setup</h2>
+    <h2 title="Assumptions and defaults that apply to every card in this thread or workspace, such as all rings are commutative with 1 or which Frobenius convention you use. Included in card hashes and shown to referees.">Standing setup</h2>
     {edit_btn}
   </div>
   {sa_html}
@@ -643,7 +643,7 @@ fn render_initial_ledger_index(
 
     let ambient_html = render_ambient_scope_box(ambient, read_only);
     let add_setup_btn = if !read_only && ambient_html.is_empty() {
-        r#"<button type="button" class="btn ctrl-sm" id="conv-add-setup-btn">+ Standing setup</button>"#
+        r#"<button type="button" class="btn ctrl-sm" id="conv-add-setup-btn" title="Set assumptions and defaults that apply to every card in this thread or workspace. Included in card hashes and shown to referees.">+ Standing setup</button>"#
     } else {
         ""
     };
@@ -653,7 +653,7 @@ fn render_initial_ledger_index(
         let empty_cta = if read_only {
             String::new()
         } else {
-            r#"<div class="conv-empty-actions"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button><button type="button" class="btn ctrl-sm" id="conv-empty-setup">+ Standing setup</button></div>"#.to_string()
+            r#"<div class="conv-empty-actions"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button><button type="button" class="btn ctrl-sm" id="conv-empty-setup" title="Set assumptions and defaults that apply to every card in this thread or workspace. Included in card hashes and shown to referees.">+ Standing setup</button></div>"#.to_string()
         };
         html.push_str(&format!(
             r#"<div class="conv-empty">
@@ -853,7 +853,8 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
 <div class="conv-panel" data-conv-panel="setup" hidden>
   <form method="post" action="/t/{slug}/conventions/scope" id="conv-setup-form" class="form-stack conv-form" data-save-form="1" data-inline-save="1" data-dirty-scope="ledger">
     <input type="hidden" name="csrf" value="{csrf}" />
-    <div class="conv-form-title">Standing setup &amp; defaults</div>
+    <div class="conv-form-title" title="Assumptions and defaults that apply to every card in this thread or workspace. Included in card hashes and shown to referees.">Standing setup &amp; defaults</div>
+    <p class="small muted">Applies to every card in scope, enters card hashes, and is shown to referees alongside cited sources.</p>
     <label>Scope
       <select name="scope" id="conv-setup-scope">
         <option value="thread">Thread ({slug})</option>
@@ -867,7 +868,7 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
       <input type="checkbox" name="replace_root_assumptions" id="conv-setup-replace" value="1" />
       <span>Replace workspace-root assumptions instead of appending</span>
     </label>
-    <label>Defaults (<code>key = value</code>, one per line)
+    <label><span>Defaults (<code>key = value</code>, one per line)</span>
       <textarea name="defaults_text" id="conv-setup-defaults" rows="5" placeholder="rings = commutative_unital&#10;frobenius = geometric"></textarea>
     </label>
     <div class="small muted" id="conv-setup-impact"></div>
@@ -1001,7 +1002,7 @@ pub fn render_ledger_page(
     let new_tab_btn = if read_only {
         String::new()
     } else {
-        r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="new" aria-selected="false" hidden>New</button><button type="button" role="tab" class="rr-tab" data-conv-tab="setup" aria-selected="false" hidden>Setup</button>"#.to_string()
+        r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="new" aria-selected="false" hidden>New</button><button type="button" role="tab" class="rr-tab" data-conv-tab="setup" aria-selected="false" title="Assumptions and defaults that apply to every card in this thread or workspace" hidden>Setup</button>"#.to_string()
     };
     let conflicts_tab_btn = if conflict_count > 0 {
         format!(

@@ -603,8 +603,8 @@ pub(super) fn render_library_html(
 {dialogs}
 <script type="application/json" id="autocrank-library-data">{boot_json}</script>
 <script src="/assets/js/library.js" defer></script>
-<script src="/assets/js/library-reader.js" defer></script>
-<script src="/assets/js/library-spools.js" defer></script>"#,
+<script src="/assets/js/library-spools.js" defer></script>
+<script src="/assets/js/library-reader.js" defer></script>"#,
         ro = if mode.is_read_only() { "1" } else { "0" },
         se = if mode.is_static_export() { "1" } else { "0" },
         s_sel = tab_sel("sources"),
