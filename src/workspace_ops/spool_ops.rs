@@ -1000,7 +1000,11 @@ pub fn adopt_spool_item_into_thread(
                 continue;
             }
             if let Some((local_cv, _, _)) = eff_convs.get(&sym.stem) {
-                let local_tex = local_cv.tex.as_deref().unwrap_or("").trim();
+                let local_tex_owned = local_cv
+                    .effective_tex_macro(&sym.stem)
+                    .map(|(_, e)| e)
+                    .unwrap_or_else(|| local_cv.tex.clone().unwrap_or_default());
+                let local_tex = local_tex_owned.trim();
                 let local_def = local_cv.definition.trim();
                 let same_tex = local_tex == sym.tex.trim();
                 let same_def =
@@ -1083,7 +1087,7 @@ pub fn adopt_spool_symbol(
         bail!("thread `{th}` is settled; reopen it before modifying conventions");
     }
     let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
-        bail!("spool `{mount}` is not hydrated locally");
+        bail!("spool `{mount}` is not downloaded locally");
     };
     let hits = reader.suggest_symbols(mount, stem, 20)?;
     let sym = hits
@@ -1097,13 +1101,22 @@ pub fn adopt_spool_symbol(
         .to_string();
     let tex_str = sym.tex.trim().to_string();
     let typst_str = sym.typst.trim().to_string();
+    if !tex_str.is_empty() && !key.bytes().all(|b| b.is_ascii_alphabetic()) {
+        bail!(
+            "macro alias `{key}` must contain only ASCII letters (A-Z, a-z) so LaTeX and KaTeX can parse \\{key}"
+        );
+    }
     let target_syms = match scope_thread {
         Some(th) => ws.threads.get(th).map(|td| &td.conventions.symbols),
         None => Some(&ws.conventions.symbols),
     };
     if let Some(existing) = target_syms.and_then(|m| m.get(&key)) {
+        let existing_tex = existing
+            .effective_tex_macro(&key)
+            .map(|(_, e)| e)
+            .unwrap_or_else(|| existing.tex.clone().unwrap_or_default());
         let same_def = existing.definition.trim() == sym.definition.trim();
-        let same_tex = existing.tex.as_deref().unwrap_or("").trim() == tex_str;
+        let same_tex = existing_tex.trim() == tex_str;
         if !same_def || !same_tex {
             bail!(
                 "convention `{key}` already exists with a different definition; pass an explicit alias instead of overwriting it"

@@ -246,6 +246,7 @@ pub struct LibraryBootPayload {
     pub selected_source: Option<String>,
     pub selected_excerpt: Option<String>,
     pub selected_spool_ref: Option<String>,
+    pub initial_spool_mount: Option<String>,
     pub initial_from: Option<String>,
     pub initial_page: Option<u32>,
     pub initial_query: Option<String>,

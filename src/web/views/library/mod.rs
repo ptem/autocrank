@@ -84,6 +84,7 @@ pub struct LibraryViewOpts<'a> {
     pub selected_source: Option<&'a str>,
     pub selected_excerpt: Option<&'a str>,
     pub selected_spool_ref: Option<&'a str>,
+    pub initial_spool_mount: Option<&'a str>,
     pub initial_tab: Option<&'a str>,
     pub from_card: Option<&'a str>,
     pub initial_page: Option<u32>,
@@ -269,6 +270,11 @@ fn render_library_page_inner(
         selected_excerpt,
         selected_spool_ref: opts
             .selected_spool_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        initial_spool_mount: opts
+            .initial_spool_mount
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),

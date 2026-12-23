@@ -1353,27 +1353,6 @@ pub(crate) fn upsert_convention_file_entry(
     Ok(())
 }
 
-pub(crate) fn upsert_convention_file(
-    cpath: &Path,
-    key: &str,
-    symbol: &str,
-    definition: &str,
-    katex_macro: Option<(String, String)>,
-    source_notation: Option<String>,
-) -> Result<()> {
-    upsert_convention_file_entry(
-        cpath,
-        key,
-        ConventionEntryInput {
-            symbol,
-            definition,
-            katex_macro,
-            source_notation,
-            ..Default::default()
-        },
-    )
-}
-
 /// Add or update a symbol entry in `threads/<thread>/conventions.toml` (or root when `thread` is `None`).
 pub fn upsert_convention_entry(
     root: &Path,
@@ -1478,13 +1457,16 @@ pub fn add_convention(
     if !tdir.join("thread.toml").is_file() {
         bail!("unknown thread `{thread}`");
     }
-    upsert_convention_file(
+    upsert_convention_file_entry(
         &tdir.join("conventions.toml"),
         key,
-        symbol,
-        definition,
-        katex_macro,
-        source_notation,
+        ConventionEntryInput {
+            symbol,
+            definition,
+            katex_macro,
+            source_notation,
+            ..Default::default()
+        },
     )
 }
 
@@ -1501,13 +1483,16 @@ pub fn add_shared_convention(
     if !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid convention key `{key}`");
     }
-    upsert_convention_file(
+    upsert_convention_file_entry(
         &root.join("conventions.toml"),
         key,
-        symbol,
-        definition,
-        katex_macro,
-        source_notation,
+        ConventionEntryInput {
+            symbol,
+            definition,
+            katex_macro,
+            source_notation,
+            ..Default::default()
+        },
     )
 }
 

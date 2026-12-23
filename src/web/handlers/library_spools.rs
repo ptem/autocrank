@@ -1,5 +1,7 @@
 use crate::conventions::detect_scope_default_conflicts;
-use crate::identifiers::{is_valid_spool_item_id, is_valid_spool_mount, parse_spool_ref};
+use crate::identifiers::{
+    is_valid_spool_item_id, is_valid_spool_mount, parse_spool_ref, suggest_spool_symbol_alias,
+};
 use crate::markdown::{escape_html, render_markdown_in_spool};
 use crate::model::SpoolTrust;
 use crate::spool::{
@@ -85,6 +87,7 @@ async fn render_spools_library_page(
             selected_source: None,
             selected_excerpt: None,
             selected_spool_ref: selected_spool_ref.as_deref(),
+            initial_spool_mount: q.mount.as_deref(),
             initial_tab: Some("spools"),
             from_card: q.from.as_deref(),
             initial_page: None,
@@ -378,8 +381,8 @@ pub async fn api_spools_suggest_handler(
                 {
                     continue;
                 }
-                let (status, local_tex, local_def) =
-                    classify_symbol_adoption(&eff_convs, &s.stem, &s.tex, &s.definition);
+                let cls =
+                    classify_symbol_adoption(&eff_convs, &s.mount, &s.stem, &s.tex, &s.definition);
                 symbols.push(serde_json::json!({
                     "source": "spool",
                     "mount": s.mount,
@@ -388,11 +391,13 @@ pub async fn api_spools_suggest_handler(
                     "typst": s.typst,
                     "definition": s.definition,
                     "origin": format!("@{}/{}", s.mount, s.stem),
-                    "already_adopted": status == "matched",
-                    "adoption_status": status,
-                    "local_tex": local_tex,
-                    "local_definition": local_def,
-                    "suggested_alias": format!("{}_{}", s.mount.replace('-', "_"), s.stem),
+                    "already_adopted": matches!(cls.status, "matched" | "aliased"),
+                    "adoption_status": cls.status,
+                    "adopted_key": cls.adopted_key,
+                    "adopted_shared": cls.adopted_shared,
+                    "local_tex": cls.local_tex,
+                    "local_definition": cls.local_def,
+                    "suggested_alias": suggest_spool_symbol_alias(&s.mount, &s.stem),
                 }));
                 if symbols.len() >= lim {
                     break;
@@ -478,23 +483,87 @@ pub async fn api_spools_item_handler(
     }
 }
 
+struct SymbolAdoptionClass {
+    status: &'static str,
+    adopted_key: String,
+    adopted_shared: bool,
+    local_tex: String,
+    local_def: String,
+}
+
 fn classify_symbol_adoption(
     eff_convs: &std::collections::BTreeMap<String, (&crate::model::Convention, bool, bool)>,
+    mount: &str,
     stem: &str,
     spool_tex: &str,
     spool_def: &str,
-) -> (&'static str, String, String) {
-    let Some((cv, _, _)) = eff_convs.get(stem) else {
-        return ("none", String::new(), String::new());
-    };
-    let local_tex = cv.tex.as_deref().unwrap_or("").trim();
-    let local_def = cv.definition.trim();
-    let same_tex = local_tex == spool_tex.trim();
-    let same_def = local_def == spool_def.trim() || spool_def.trim().is_empty();
-    if same_tex && same_def {
-        ("matched", local_tex.to_string(), local_def.to_string())
-    } else {
-        ("conflict", local_tex.to_string(), local_def.to_string())
+) -> SymbolAdoptionClass {
+    let expected_origin = format!("@{mount}/{stem}");
+    if let Some((cv, is_shared, _)) = eff_convs.get(stem) {
+        let local_tex = cv
+            .effective_tex_macro(stem)
+            .map(|(_, e)| e)
+            .unwrap_or_else(|| cv.tex.clone().unwrap_or_default());
+        let local_tex_t = local_tex.trim();
+        let local_def = cv.definition.trim();
+        let same_tex = local_tex_t == spool_tex.trim();
+        let same_def = local_def == spool_def.trim() || spool_def.trim().is_empty();
+        if same_tex && same_def {
+            return SymbolAdoptionClass {
+                status: "matched",
+                adopted_key: stem.to_string(),
+                adopted_shared: *is_shared,
+                local_tex: local_tex_t.to_string(),
+                local_def: local_def.to_string(),
+            };
+        }
+        // Check if already resolved via an alias carrying origin = "@<mount>/<stem>".
+        if let Some((alias_k, (acv, a_shared, _))) = eff_convs
+            .iter()
+            .find(|(_, (c, _, _))| c.origin.as_deref() == Some(expected_origin.as_str()))
+        {
+            let a_tex = acv
+                .effective_tex_macro(alias_k)
+                .map(|(_, e)| e)
+                .unwrap_or_else(|| acv.tex.clone().unwrap_or_default());
+            return SymbolAdoptionClass {
+                status: "aliased",
+                adopted_key: alias_k.clone(),
+                adopted_shared: *a_shared,
+                local_tex: a_tex.trim().to_string(),
+                local_def: acv.definition.trim().to_string(),
+            };
+        }
+        return SymbolAdoptionClass {
+            status: "conflict",
+            adopted_key: stem.to_string(),
+            adopted_shared: *is_shared,
+            local_tex: local_tex_t.to_string(),
+            local_def: local_def.to_string(),
+        };
+    }
+    if let Some((alias_k, (acv, a_shared, _))) = eff_convs
+        .iter()
+        .find(|(_, (c, _, _))| c.origin.as_deref() == Some(expected_origin.as_str()))
+    {
+        let a_tex = acv
+            .effective_tex_macro(alias_k)
+            .map(|(_, e)| e)
+            .unwrap_or_else(|| acv.tex.clone().unwrap_or_default());
+        return SymbolAdoptionClass {
+            status: "aliased",
+            adopted_key: alias_k.clone(),
+            adopted_shared: *a_shared,
+            local_tex: a_tex.trim().to_string(),
+            local_def: acv.definition.trim().to_string(),
+        };
+    }
+    SymbolAdoptionClass {
+        status: "none",
+        adopted_key: String::new(),
+        adopted_shared: false,
+        local_tex: String::new(),
+        local_def: String::new(),
     }
 }
 
@@ -639,18 +708,25 @@ fn build_spool_item_json(
                     "standing_assumptions_html": sa_html,
                     "defaults": sc.defaults,
                     "symbols": sc.symbols.values().map(|s| {
-                        let (status, local_tex, local_def) =
-                            classify_symbol_adoption(&eff_convs, &s.stem, &s.tex, &s.definition);
+                        let cls = classify_symbol_adoption(
+                            &eff_convs,
+                            mount,
+                            &s.stem,
+                            &s.tex,
+                            &s.definition,
+                        );
                         serde_json::json!({
                             "stem": s.stem,
                             "tex": s.tex,
                             "typst": s.typst,
                             "definition": s.definition,
-                            "already_adopted": status == "matched",
-                            "adoption_status": status,
-                            "local_tex": local_tex,
-                            "local_definition": local_def,
-                            "suggested_alias": format!("{}_{}", mount.replace('-', "_"), s.stem),
+                            "already_adopted": matches!(cls.status, "matched" | "aliased"),
+                            "adoption_status": cls.status,
+                            "adopted_key": cls.adopted_key,
+                            "adopted_shared": cls.adopted_shared,
+                            "local_tex": cls.local_tex,
+                            "local_definition": cls.local_def,
+                            "suggested_alias": suggest_spool_symbol_alias(mount, &s.stem),
                         })
                     }).collect::<Vec<_>>(),
                 })
@@ -1324,7 +1400,15 @@ pub async fn library_spools_adopt_handler(
     match adopt_spool_item_into_thread(&state.root, thread, mount, id, rewire) {
         Ok((slug, _, rewired)) => {
             let href = urls::card_url(thread, &slug);
-            let msg = format!("Copied @{mount}/{id} to {thread}/{slug} (rewired {rewired})");
+            let msg = if rewired == 0 {
+                format!("Copied @{mount}/{id} to {thread}/{slug}")
+            } else if rewired == 1 {
+                format!("Copied @{mount}/{id} to {thread}/{slug} and updated 1 citing card")
+            } else {
+                format!(
+                    "Copied @{mount}/{id} to {thread}/{slug} and updated {rewired} citing cards"
+                )
+            };
             if wants_json(&headers) {
                 Ok(Json(serde_json::json!({
                     "ok": true,
@@ -1389,10 +1473,15 @@ pub async fn adopt_spool_symbol_handler(
         if let Ok(hits) = reader.suggest_symbols(mount_t, stem_t, 20)
             && let Some(sym) = hits.into_iter().find(|s| s.stem == stem_t)
         {
-            let (status, local_tex, local_def) =
-                classify_symbol_adoption(&eff_convs, target_key, &sym.tex, &sym.definition);
-            if status == "conflict" {
-                let suggested = format!("{}_{}", mount_t.replace('-', "_"), stem_t);
+            let cls = classify_symbol_adoption(
+                &eff_convs,
+                mount_t,
+                target_key,
+                &sym.tex,
+                &sym.definition,
+            );
+            if cls.status == "conflict" {
+                let suggested = suggest_spool_symbol_alias(mount_t, stem_t);
                 return Err((
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({
@@ -1400,8 +1489,8 @@ pub async fn adopt_spool_symbol_handler(
                         "conflict": true,
                         "error": format!("Convention `\\{target_key}` already exists with a different definition"),
                         "key": target_key,
-                        "local_tex": local_tex,
-                        "local_definition": local_def,
+                        "local_tex": cls.local_tex,
+                        "local_definition": cls.local_def,
                         "spool_tex": sym.tex,
                         "spool_definition": sym.definition,
                         "suggested_alias": suggested,
