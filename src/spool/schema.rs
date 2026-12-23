@@ -161,6 +161,20 @@ fn extract_first_bibtex_key(raw: &str) -> Option<String> {
     None
 }
 
+fn encode_url_plus(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b == b' ' {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 impl SpoolManifest {
     pub fn effective_cite_key(&self) -> String {
         if let Some(ref bib) = self.bibtex
@@ -196,7 +210,11 @@ impl SpoolManifest {
         if tmpl.is_empty() {
             return None;
         }
-        let u = tmpl.replace("{id}", &item.id).replace("{slug}", &item.slug);
+        let u = tmpl
+            .replace("{id}", &item.id)
+            .replace("{slug}", &item.slug)
+            .replace("{slug_url}", &encode_url_plus(&item.slug))
+            .replace("{title_url}", &encode_url_plus(&item.title));
         if u.starts_with("https://") || u.starts_with("http://") {
             Some(u)
         } else {

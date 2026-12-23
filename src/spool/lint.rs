@@ -340,7 +340,49 @@ fn check_text_hygiene(
         }
     }
 
+    for leak in [
+        "+-- {:",
+        "+--{:",
+        "\n=--",
+        "{:toc}",
+        "{: toc}",
+        r"\tableofcontents",
+        r"\begin{imagefromfile}",
+        r"\linebreak",
+    ] {
+        if prose.contains(leak) {
+            record_defect(
+                defects,
+                "maruku_syntax_leak",
+                item_id,
+                &format!("raw Maruku/wiki `{}` leaked into prose", leak.trim()),
+                max_examples,
+            );
+        }
+    }
+
+    for leak in ["<a href=", "<div ", "<table ", "<img "] {
+        if prose.contains(leak) {
+            record_defect(
+                defects,
+                "raw_html_leak",
+                item_id,
+                &format!("raw HTML `{leak}` leaked into prose"),
+                max_examples,
+            );
+        }
+    }
+
     for span in &math_spans {
+        if span.contains(r"\array{") || span.contains(r"\arrayopts{") {
+            record_defect(
+                defects,
+                "itex_array_leak",
+                item_id,
+                "itex2MML `\\array{...}` leaked into KaTeX math",
+                max_examples,
+            );
+        }
         let mut chars = span.chars().peekable();
         while let Some(ch) = chars.next() {
             if matches!(ch, '_' | '^')

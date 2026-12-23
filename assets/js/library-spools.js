@@ -703,8 +703,9 @@
       }
     }
 
+    var isWikiKind = /^(entry|wiki|article|concept|page)$/i.test(String(d.kind || ""));
     var prereqHtml = renderEdgeListSection("Prerequisites", d.deps, d.deps && d.deps.length ? String(d.deps.length) : "");
-    var linksHtml = renderEdgeListSection("Cited in proof", d.links, d.links && d.links.length ? String(d.links.length) : "");
+    var linksHtml = renderEdgeListSection(isWikiKind ? "Links in entry" : "Cited in proof", d.links, d.links && d.links.length ? String(d.links.length) : "");
     var revHint = d.reverse_total > (d.reverse_edges || []).length
       ? ("showing " + (d.reverse_edges || []).length + " of " + d.reverse_total)
       : (d.reverse_total ? String(d.reverse_total) : "");
@@ -734,8 +735,12 @@
       ? '<div class="lib-spool-stmt prose-body">' + (d.statement_html || esc(d.statement || "")) + "</div>"
       : '<div class="lib-spool-missing-box"><div class="small">Pack file is not downloaded on this machine yet.</div>' + missingAction + "</div>";
 
+    var proofLbl = isWikiKind ? "Full entry" : "Proof / prose";
     var proofHtml = d.proof_html
-      ? '<details class="lib-spool-proof"><summary>Proof / prose</summary><div class="prose-body">' + d.proof_html + "</div></details>"
+      ? '<details class="lib-spool-proof"><summary>' + proofLbl + '</summary><div class="prose-body">' + d.proof_html + "</div></details>"
+      : "";
+    var notesHtml = d.notes_html
+      ? '<details class="lib-spool-proof"><summary>' + (isWikiKind ? "References &amp; notes" : "Notes &amp; references") + '</summary><div class="prose-body">' + d.notes_html + "</div></details>"
       : "";
 
     var extLink = d.url
@@ -755,6 +760,7 @@
       + (suspBanner || topConflicts ? ('<div class="lib-spool-alerts">' + suspBanner + topConflicts + "</div>") : "")
       + stmtBody
       + proofHtml
+      + notesHtml
       + prereqHtml
       + linksHtml
       + scopeHtml

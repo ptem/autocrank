@@ -107,26 +107,35 @@
   function stripOuterMatrix(src, kind) {
     var s = String(src || "").trim();
     if (kind === "xymatrix") {
+      var bx = s.match(/\\begin\s*\{xymatrix\}/);
+      if (bx) {
+        var xp = skipWs(s, bx.index + bx[0].length);
+        var xend = s.lastIndexOf("\\end{xymatrix}");
+        return { body: xend > xp ? s.slice(xp, xend) : s.slice(xp), ampEscaped: false };
+      }
       var m = s.match(/\\xymatrix\b/);
       if (m) {
         var idx = skipXyMatrixModifiers(s, m.index + m[0].length);
         var b = readBalanced(s, idx, "{", "}");
-        if (b) return b.text;
+        if (b) return { body: b.text, ampEscaped: false };
       }
-      return s;
+      return { body: s, ampEscaped: false };
     }
     var bm = s.match(/\\begin\s*\{tikzcd\}/);
     if (bm) {
       var p = skipWs(s, bm.index + bm[0].length);
+      var ampEscaped = false;
       if (s[p] === "[") {
         var opt = readBalanced(s, p, "[", "]");
-        if (opt) p = opt.end;
+        if (opt) {
+          if (/ampersand\s+replacement\s*=\s*\\&/.test(opt.text)) ampEscaped = true;
+          p = opt.end;
+        }
       }
       var endIdx = s.lastIndexOf("\\end{tikzcd}");
-      if (endIdx > p) return s.slice(p, endIdx);
-      return s.slice(p);
+      return { body: endIdx > p ? s.slice(p, endIdx) : s.slice(p), ampEscaped: ampEscaped };
     }
-    return s;
+    return { body: s, ampEscaped: /ampersand\s+replacement\s*=\s*\\&/.test(s) };
   }
 
   function splitTopLevelRows(body) {
@@ -179,12 +188,18 @@
     return rows;
   }
 
-  function splitTopLevelCols(row) {
+  function splitTopLevelCols(row, ampEscaped) {
     var cols = [];
     var cur = "";
     var depth = 0;
     var i = 0;
     while (i < row.length) {
+      if (ampEscaped && depth === 0 && row[i] === "\\" && row[i + 1] === "&") {
+        cols.push(cur);
+        cur = "";
+        i += 2;
+        continue;
+      }
       if (row[i] === "\\" && i + 1 < row.length) {
         cur += row[i] + row[i + 1];
         i += 2;
@@ -192,7 +207,7 @@
       }
       if (row[i] === "{") depth++;
       else if (row[i] === "}" && depth > 0) depth--;
-      else if (row[i] === "&" && depth === 0) {
+      else if (!ampEscaped && row[i] === "&" && depth === 0) {
         cols.push(cur);
         cur = "";
         i++;
@@ -495,22 +510,69 @@
             }
           }
           var opts = splitCommaOpts(optsStr);
-          var dir = defaultDir;
+          // Classic tikzcd 0.9 syntax: \ar[opts]{dir}[lblOpts]{label}...
+          var braceDir = null;
+          var braceLabels = [];
+          while (p < n) {
+            var bp = skipWs(cellStr, p);
+            if (cellStr[bp] === "{") {
+              var bArg = readBalanced(cellStr, bp, "{", "}");
+              if (!bArg) break;
+              var bTxt = bArg.text.trim();
+              if (!braceDir && !defaultDir && /^[rlud]+$/.test(bTxt)) {
+                braceDir = bTxt;
+              } else if (bTxt) {
+                braceLabels.push({ side: "^", text: bTxt, t: 0.5 });
+              }
+              p = bArg.end;
+              continue;
+            }
+            if (cellStr[bp] === "[" && braceDir) {
+              var lo = readBalanced(cellStr, bp, "[", "]");
+              if (!lo) break;
+              var loLow = lo.text.toLowerCase();
+              var lSide = loLow.indexOf("description") !== -1 || loLow.indexOf("marking") !== -1
+                ? "|"
+                : (loLow.indexOf("swap") !== -1 || lo.text.trim() === "'" ? "_" : "^");
+              var bp2 = skipWs(cellStr, lo.end);
+              if (cellStr[bp2] === "{") {
+                var lbArg = readBalanced(cellStr, bp2, "{", "}");
+                if (lbArg) {
+                  if (lbArg.text.trim()) braceLabels.push({ side: lSide, text: lbArg.text.trim(), t: 0.5 });
+                  p = lbArg.end;
+                  continue;
+                }
+              }
+              p = lo.end;
+              continue;
+            }
+            break;
+          }
+          var dir = defaultDir || braceDir;
           var fromCoord = null;
           var targetCoord = null;
+          var fromName = null;
+          var toName = null;
+          var arrowName = null;
+          var isLoop = false;
           var style = "normal";
           var reversed = false;
           var shift = 0;
           var curve = 0;
           var globalSwap = false;
-          var labels = [];
+          var labels = braceLabels;
           opts.forEach(function (tok) {
             if (!tok) return;
+            var nm = tok.match(/\bname\s*=\s*([A-Za-z0-9_.:-]+)/);
+            if (nm) arrowName = nm[1];
             var qm = tok.match(/^"([\s\S]*)"(.*)$/);
             if (qm) {
+              var lblTxt = qm[1].trim();
               var tail = qm[2].trim();
-              var side = tail.indexOf("description") !== -1 ? "|" : (tail.indexOf("'") !== -1 ? "_" : "^");
-              labels.push({ side: side, text: qm[1].trim(), t: 0.5 });
+              if (lblTxt) {
+                var side = (tail.indexOf("description") !== -1 || tail.indexOf("marking") !== -1) ? "|" : (tail.indexOf("'") !== -1 ? "_" : "^");
+                labels.push({ side: side, text: lblTxt, t: 0.5 });
+              }
               return;
             }
             if (!dir && /^[rlud]+$/.test(tok)) { dir = tok; return; }
@@ -518,23 +580,28 @@
             if (fromM) { fromCoord = { r1: parseInt(fromM[1], 10) - 1, c1: parseInt(fromM[2], 10) - 1 }; return; }
             var toM = tok.match(/^to\s*=\s*(\d+)\s*-\s*(\d+)$/);
             if (toM) { targetCoord = { r2: parseInt(toM[1], 10) - 1, c2: parseInt(toM[2], 10) - 1 }; return; }
+            var fromN = tok.match(/^from\s*=\s*([A-Za-z0-9_.:-]+)$/);
+            if (fromN) { fromName = fromN[1]; return; }
+            var toN = tok.match(/^to\s*=\s*([A-Za-z0-9_.:-]+)$/);
+            if (toN) { toName = toN[1]; return; }
             var low = tok.toLowerCase();
-            if (low === "swap" || tok === "'") globalSwap = true;
+            if (low === "loop" || low.indexOf("loop ") === 0) isLoop = true;
+            else if (low === "swap" || tok === "'") globalSwap = true;
             else if (low === "phantom") style = "none";
-            else if (low === "dashed") style = "dashed";
-            else if (low === "dotted") style = "dotted";
-            else if (low === "hook" || low === "hook'" || low === "hookrightarrow") style = "hook";
-            else if (low === "hookleftarrow") { style = "hook"; reversed = true; }
-            else if (low === "two heads" || low === "twoheadrightarrow") style = "epi";
-            else if (low === "twoheadleftarrow") { style = "epi"; reversed = true; }
-            else if (low === "mapsto") style = "mapsto";
-            else if (low === "mapsfrom") { style = "mapsto"; reversed = true; }
-            else if (low === "equal" || low === "equals") style = "equal";
-            else if (tok === "Rightarrow") style = "double";
-            else if (tok === "Leftarrow") { style = "double"; reversed = true; }
-            else if (low === "leftarrow") reversed = true;
-            else if (low === "dash" || low === "no head") style = "dash";
-            else if (low === "leftrightarrow") style = "bidir";
+            else if (low === "dashed" || tok === "-->" || tok === "<--") { style = "dashed"; if (tok === "<--") reversed = true; }
+            else if (low === "dotted" || tok === "..>") style = "dotted";
+            else if (low === "hook" || low === "hook'" || low === "hookrightarrow" || tok === "hook->") style = "hook";
+            else if (low === "hookleftarrow" || tok === "<-hook") { style = "hook"; reversed = true; }
+            else if (low === "two heads" || low === "twoheadrightarrow" || tok === "->>") style = "epi";
+            else if (low === "twoheadleftarrow" || tok === "<<-") { style = "epi"; reversed = true; }
+            else if (low === "mapsto" || tok === "|->") style = "mapsto";
+            else if (low === "mapsfrom" || tok === "<-|") { style = "mapsto"; reversed = true; }
+            else if (low === "equal" || low === "equals" || tok === "=" || tok === "==") style = "equal";
+            else if (tok === "Rightarrow" || tok === "=>") style = "double";
+            else if (tok === "Leftarrow" || tok === "<=") { style = "double"; reversed = true; }
+            else if (low === "leftarrow" || tok === "<-") reversed = true;
+            else if (low === "dash" || low === "no head" || tok === "-") style = "dash";
+            else if (low === "leftrightarrow" || tok === "<->") style = "bidir";
             else if (low.indexOf("bend left") === 0) curve = 24;
             else if (low.indexOf("bend right") === 0) curve = -24;
             else if (low.indexOf("shift left") === 0) shift = 5;
@@ -546,6 +613,10 @@
               else if (lb.side === "_") lb.side = "^";
             });
           }
+          if (isLoop || (fromCoord && targetCoord && fromCoord.r1 === targetCoord.r2 && fromCoord.c1 === targetCoord.c2)) {
+            i = p;
+            continue;
+          }
           var sr = fromCoord ? fromCoord.r1 : r;
           var sc = fromCoord ? fromCoord.c1 : c;
           var dest = targetCoord;
@@ -553,9 +624,14 @@
             var dlt = parseDirDelta(dir);
             if (dlt) dest = { r2: sr + dlt.dr, c2: sc + dlt.dc };
           }
-          if (dest) {
+          if (dest || (fromName || toName)) {
             arrows.push({
-              r1: sr, c1: sc, r2: dest.r2, c2: dest.c2,
+              r1: sr, c1: sc,
+              r2: dest ? dest.r2 : sr,
+              c2: dest ? dest.c2 : sc,
+              fromName: fromName,
+              toName: toName,
+              name: arrowName,
               style: style, reversed: reversed, shift: shift, curve: curve, labels: labels
             });
             i = p;
@@ -570,14 +646,16 @@
   }
 
   function parseDiagram(src, kind) {
-    var body = stripOuterMatrix(src, kind);
+    var outer = stripOuterMatrix(src, kind);
+    var body = outer.body;
+    var ampEscaped = outer.ampEscaped;
     var rawRows = splitTopLevelRows(body);
     if (!rawRows.length) return null;
     var grid = [];
     var arrows = [];
     var maxCols = 0;
     for (var r = 0; r < rawRows.length; r++) {
-      var rawCols = splitTopLevelCols(rawRows[r]);
+      var rawCols = splitTopLevelCols(rawRows[r], ampEscaped);
       if (rawCols.length > maxCols) maxCols = rawCols.length;
       var rowNodes = [];
       for (var c = 0; c < rawCols.length; c++) {
@@ -592,9 +670,27 @@
     }
     var nRows = grid.length;
     if (nRows === 0 || maxCols === 0) return null;
+    // Resolve quiver.app named arrow targets (`name=0`, `from=0, to=1`) to source/target edge endpoints
+    var namedMap = Object.create(null);
+    arrows.forEach(function (a) {
+      if (a.name && !a.fromName && !a.toName) {
+        namedMap[a.name] = [a.r1, a.c1, a.r2, a.c2];
+      }
+    });
+    arrows.forEach(function (a) {
+      if (a.fromName && namedMap[a.fromName]) {
+        a.fromEdge = namedMap[a.fromName];
+      }
+      if (a.toName && namedMap[a.toName]) {
+        a.toEdge = namedMap[a.toName];
+      }
+    });
     var validArrows = arrows.filter(function (a) {
-      return a.r1 >= 0 && a.r1 < nRows && a.c1 >= 0 && a.c1 < maxCols
-        && a.r2 >= 0 && a.r2 < nRows && a.c2 >= 0 && a.c2 < maxCols;
+      if ((a.fromName && !a.fromEdge) || (a.toName && !a.toEdge)) return false;
+      var ok1 = a.fromEdge ? true : (a.r1 >= 0 && a.r1 < nRows && a.c1 >= 0 && a.c1 < maxCols);
+      var ok2 = a.toEdge ? true : (a.r2 >= 0 && a.r2 < nRows && a.c2 >= 0 && a.c2 < maxCols);
+      if (!ok1 || !ok2) return false;
+      return !!(a.fromEdge || a.toEdge || a.r1 !== a.r2 || a.c1 !== a.c2);
     });
     // Fail closed to raw TeX if zero valid arrows were parsed (avoids arrowless red-error boxes).
     if (!validArrows.length) return null;
@@ -644,9 +740,18 @@
 
   function renderTexHtml(tex, macros) {
     if (!tex) return "";
+    // Clean xcolor rgb,255 and \scalebox{...}{$...$} inside diagram node/arrow labels
+    var cleanTex = String(tex)
+      .replace(/\\scalebox\{[^}]*\}\{\s*\$([\s\S]*?)\$\s*\}/g, "$1")
+      .replace(/\\scalebox\{[^}]*\}\{([^{}]*)\}/g, "$1")
+      .replace(/\\mbox\{([^{}]*)\}/g, "\\text{$1}")
+      .replace(/\\textcolor\{rgb,255:red,(\d+);green,(\d+);blue,(\d+)\}/g, function (_, r, g, b) {
+        var hx = function (n) { return Math.max(0, Math.min(255, parseInt(n, 10) || 0)).toString(16).padStart(2, "0"); };
+        return "\\textcolor{#" + hx(r) + hx(g) + hx(b) + "}";
+      });
     if (window.katex && typeof window.katex.renderToString === "function") {
       try {
-        return window.katex.renderToString(tex, {
+        return window.katex.renderToString(cleanTex, {
           macros: Object.assign({}, macros || {}),
           displayMode: false,
           throwOnError: false,
@@ -657,7 +762,7 @@
       } catch (_) {}
     }
     var sp = document.createElement("span");
-    sp.textContent = tex;
+    sp.textContent = cleanTex;
     return sp.innerHTML;
   }
 
@@ -696,9 +801,20 @@
     });
     var pairSeen = {};
 
+    function resolveEndpointBox(r, c, edge) {
+      if (edge) {
+        var e1 = boxes[edge[0] + "," + edge[1]];
+        var e2 = boxes[edge[2] + "," + edge[3]];
+        if (e1 && e2) {
+          return { cx: (e1.cx + e2.cx) * 0.5, cy: (e1.cy + e2.cy) * 0.5, hw: 10, hh: 10 };
+        }
+      }
+      return boxes[r + "," + c];
+    }
+
     model.arrows.forEach(function (a) {
-      var b1 = boxes[a.r1 + "," + a.c1];
-      var b2 = boxes[a.r2 + "," + a.c2];
+      var b1 = resolveEndpointBox(a.r1, a.c1, a.fromEdge);
+      var b2 = resolveEndpointBox(a.r2, a.c2, a.toEdge);
       if (!b1 || !b2) return;
       var dx = b2.cx - b1.cx;
       var dy = b2.cy - b1.cy;
