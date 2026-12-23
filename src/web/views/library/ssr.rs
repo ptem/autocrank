@@ -113,11 +113,11 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
         <input type="text" name="target" id="lib-add-spool-target" placeholder="/path/to/pack.spool or https://.../pack.spool" required />
       </label>
       <div class="lib-dlg-grid-2">
-        <label>Mount name (optional)
+        <label>Short name (optional, e.g. stacks)
           <input type="text" name="mount_as" placeholder="defaults to pack name" />
         </label>
-        <label>Note (optional, unhashed)
-          <input type="text" name="note" placeholder="Provenance or release note" />
+        <label>Local note (optional)
+          <input type="text" name="note" placeholder="Source or release note" />
         </label>
       </div>
       <div class="lib-dlg-actions">

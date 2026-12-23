@@ -305,7 +305,7 @@
     var isLocked = st.locked && !statementUnlockedInDraft;
     var mdEd = window.Autocrank.mdEditor;
     var toolsHtml = mdEd
-      ? mdEd.renderToolbarHtml({ tools: ["link", "macro", "slash", "math", "question"] })
+      ? mdEd.renderToolbarHtml({ tools: ["link", "spool", "macro", "slash", "math", "question"] })
       : "";
     var topbar = '<div class="cm-ed-topbar">'
       + '<div class="cm-seg">'
@@ -465,7 +465,7 @@
     var grid = dlg && dlg.querySelector('[data-cm-chip-grid="1"]');
     if (!grid || !st) return;
     var isDead = st.kind === "dead_end";
-    grid.innerHTML = renderChipRowHtml(isDead ? "Branched from" : "Premises", "deps", st)
+    grid.innerHTML = renderChipRowHtml(isDead ? "Branched from" : "Prerequisites", "deps", st)
       + renderChipRowHtml("Sources", "sources", st)
       + renderChipRowHtml("Conventions", "conventions", st)
       + (isDead ? renderChipRowHtml("Targets", "targets", st) : "");
@@ -652,7 +652,8 @@
       ac: {
         wikiHeader: "CARDS & EXCERPTS ([[)",
         onAccept: function (_ta, it) {
-          if (it && it.kind === "at-item" && it.source === "spool" && it.ref && draft) {
+          var isNotesTa = _ta && (_ta.getAttribute("data-cm-draft") === "notes" || _ta.id === "cm-note-ta");
+          if (!isNotesTa && it && it.kind === "at-item" && it.source === "spool" && it.ref && draft) {
             var isDepKind = it.itemKind === "claim" || it.itemKind === "definition" || it.itemKind === "example";
             var field = (it.spoolKind === "cards" && isDepKind) ? "deps" : "sources";
             if (!draft[field]) draft[field] = [];
@@ -715,7 +716,7 @@
       var notesSlot = dlg.querySelector('[data-cm-notes-view="1"]');
       if (notesSlot) {
         var mdEd = window.Autocrank.mdEditor;
-        var noteTools = mdEd ? mdEd.renderToolbarHtml({ tools: ["link", "macro", "math", "question"] }) : "";
+        var noteTools = mdEd ? mdEd.renderToolbarHtml({ tools: ["link", "spool", "macro", "math", "question"] }) : "";
         notesSlot.innerHTML =
           '<div class="cm-quick-note-ed">'
           + '<div class="cm-ed-lbl"><span class="xs t-ok">Safe to edit anytime &middot; revision hash unchanged</span>' + noteTools + "</div>"

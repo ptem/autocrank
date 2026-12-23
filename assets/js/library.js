@@ -2095,9 +2095,14 @@
           L.renderAll({ preserveScroll: true, skipUrl: true });
           return;
         }
+        if (st.tab === "spools" && typeof L.handleSpoolsKeydown === "function" && L.handleSpoolsKeydown(ev)) return;
         if (st.tab === "sources" && st.selectedSources.size && !L.isAnyDialogOpen()) { st.selectedSources.clear(); L.syncSelectionDomInPlace(); return; }
         if (st.tab === "sources" && st.previewSourceId && !L.isAnyDialogOpen()) { st.previewSourceId = null; L.patchSourcesPreviewInPlace(); return; }
         return;
+      }
+
+      if (!inInput && !L.isAnyDialogOpen() && ev.altKey && !ev.ctrlKey && !ev.metaKey && st.tab === "spools" && typeof L.handleSpoolsKeydown === "function") {
+        if (L.handleSpoolsKeydown(ev)) return;
       }
 
       if (inInput || L.isAnyDialogOpen() || ev.ctrlKey || ev.metaKey || ev.altKey) return;
@@ -2138,6 +2143,8 @@
         }
       } else if (st.tab === "verify") {
         L.handleVerifyKeydown(ev);
+      } else if (st.tab === "spools" && typeof L.handleSpoolsKeydown === "function") {
+        L.handleSpoolsKeydown(ev);
       }
     });
 
@@ -2166,7 +2173,15 @@
       } else if (spoolItemM) {
         st.tab = "spools";
         st.selectedSpoolRef = decodeURIComponent(spoolItemM[1]);
-        if (st.spoolsUi) st.spoolsUi.selectedRef = st.selectedSpoolRef;
+        if (typeof L.openSpoolRefFromPopstate === "function" && document.getElementById("lib-spools-shell")) {
+          L.openSpoolRefFromPopstate(st.selectedSpoolRef);
+          return;
+        }
+        if (st.spoolsUi) {
+          st.spoolsUi.selectedRef = st.selectedSpoolRef;
+          var popIdx = st.spoolsUi.trail.indexOf(st.selectedSpoolRef);
+          if (popIdx !== -1) st.spoolsUi.trailIdx = popIdx;
+        }
       } else {
         var m = location.pathname.match(/^\/library\/([^/]+)(?:\/e\/([^/]+))?$/);
         if (m) {
