@@ -117,14 +117,28 @@ pub(super) fn check_statement_lock_for_link(
             return;
         }
     };
-    let Some(locked_hash) = ev.and_then(|e| e.locked_statement_hash) else {
+    let Some(ev) = ev else {
         return;
     };
-    let cur_hash =
-        compute_card_statement_hash(existing.frontmatter.kind, &existing.statement_section);
-    if cur_hash != locked_hash {
-        blockers.push(format!("card `{slug}` already violates its statement lock"));
+    if ev.locked_statement_hash.is_none() && ev.locked_interface_hash.is_none() {
         return;
+    }
+    if let Some(ref locked_hash) = ev.locked_statement_hash {
+        let cur_hash =
+            compute_card_statement_hash(existing.frontmatter.kind, &existing.statement_section);
+        if cur_hash != *locked_hash {
+            blockers.push(format!("card `{slug}` already violates its statement lock"));
+            return;
+        }
+    }
+    if let Some(ref locked_ih) = ev.locked_interface_hash {
+        let cur_ih = crate::merkle::compute_card_interface_hash(ws_orig, thread, slug);
+        if cur_ih != *locked_ih {
+            blockers.push(format!(
+                "card `{slug}` already violates its semantic interface lock (bound convention or upstream definition changed)"
+            ));
+            return;
+        }
     }
     if matches!(
         existing.frontmatter.kind,

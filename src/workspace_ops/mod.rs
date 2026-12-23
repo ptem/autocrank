@@ -15,3 +15,18 @@ pub use signoff::*;
 pub use source_ops::*;
 pub use threads::*;
 pub use workspace_context::*;
+
+/// Lock or unlock a card's canonical statement hash and semantic interface hash inside
+/// CLI-owned `.evidence/<thread>/<card>.json`.
+pub fn lock_card_statement(
+    ws: &crate::workspace::Workspace,
+    thread: &str,
+    card_id: &str,
+    unlock: bool,
+) -> anyhow::Result<Option<String>> {
+    let iface_hash =
+        (!unlock).then(|| crate::merkle::compute_card_interface_hash(ws, thread, card_id));
+    crate::workspace::lock_card_statement_with_interface(
+        ws, thread, card_id, unlock, iface_hash, None,
+    )
+}

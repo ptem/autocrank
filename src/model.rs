@@ -1380,6 +1380,10 @@ pub struct EvidenceFile {
     /// Optional SHA-256 of canonicalized `statement_section` locked against silent agent drift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_statement_hash: Option<String>,
+    /// Optional SHA-256 of canonical `interface_hash` (kind, statement, conventions, direct DEF deps)
+    /// locked alongside `locked_statement_hash` to catch semantic convention or DEF flips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_interface_hash: Option<String>,
     /// Preserved unknown fields from newer `autocrank` versions for forward-compatible round-trips.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -1408,6 +1412,8 @@ impl<'de> Deserialize<'de> for EvidenceFile {
             human_signoff: Option<HumanSignoff>,
             #[serde(default)]
             locked_statement_hash: Option<String>,
+            #[serde(default)]
+            locked_interface_hash: Option<String>,
             #[serde(flatten, default)]
             extra: BTreeMap<String, serde_json::Value>,
         }
@@ -1433,6 +1439,7 @@ impl<'de> Deserialize<'de> for EvidenceFile {
             statement_history: raw.statement_history,
             human_signoff: raw.human_signoff,
             locked_statement_hash: raw.locked_statement_hash,
+            locked_interface_hash: raw.locked_interface_hash,
             extra: raw.extra,
         })
     }
@@ -1792,6 +1799,9 @@ pub struct DerivedClaimState {
     pub extra_legacy_hashes: Vec<String>,
     pub short_hash: String,
     pub statement_hash: String,
+    /// Relocation-invariant interface hash (kind, statement, conventions, direct DEF deps).
+    #[serde(default)]
+    pub interface_hash: String,
     pub kind: CardKind,
     pub state: EpistemicState,
     pub label: String,

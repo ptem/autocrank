@@ -378,6 +378,41 @@ pub(super) fn check_thread_not_settled(root: &Path, thread: &str) -> Result<(), 
     Ok(())
 }
 
+/// Shared frontmatter lock check for both UI/CLI edits and `PreToolUse` hooks: blocks edits to
+/// `conventions`, `Definition` `deps`, and `Definition`/`Example` links on statement-locked cards.
+pub fn check_locked_frontmatter_edit(
+    root: &Path,
+    thread: &str,
+    old_fm: &ClaimFrontmatter,
+    new_fm: &ClaimFrontmatter,
+) -> Result<(), String> {
+    if normalized_conv_keys(&old_fm.conventions) != normalized_conv_keys(&new_fm.conventions) {
+        return Err("Statement is locked. Unlock statement before editing `conventions`.".into());
+    }
+    let old_deps = normalized_dep_keys(thread, &old_fm.deps);
+    let new_deps = normalized_dep_keys(thread, &new_fm.deps);
+    if matches!(old_fm.kind, CardKind::Definition | CardKind::Example) {
+        let links_changed = old_deps != new_deps
+            || normalized_source_keys(&old_fm.sources) != normalized_source_keys(&new_fm.sources)
+            || normalized_opt_source_key(old_fm.audited_excerpt.as_deref())
+                != normalized_opt_source_key(new_fm.audited_excerpt.as_deref());
+        if links_changed {
+            return Err(
+                "Statement is locked. Unlock statement before modifying links on a Definition or Example card."
+                    .into(),
+            );
+        }
+    }
+    for (dt, dc) in old_deps.symmetric_difference(&new_deps) {
+        if card_kind_on_disk(root, dt, dc) == Some(CardKind::Definition) {
+            return Err(format!(
+                "Statement is locked. Unlock statement before modifying Definition dependency `{dt}/{dc}`."
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_statement_lock(
     root: &Path,
     thread: &str,
@@ -389,44 +424,24 @@ pub(super) fn check_statement_lock(
 ) -> Result<(), CardEditError> {
     let ev =
         read_evidence_strict(root, thread, claim).map_err(|e| CardEditError::Io(e.to_string()))?;
-    let Some(locked_sh) = ev.and_then(|e| e.locked_statement_hash) else {
+    let Some(ev) = ev else {
         return Ok(());
     };
-    let old_sh = compute_card_statement_hash(old_fm.kind, old_stmt);
-    let new_sh = compute_card_statement_hash(new_fm.kind, new_stmt);
-    if new_sh != locked_sh && new_sh != old_sh {
-        return Err(CardEditError::StatementLocked(
-            "Statement is locked. Unlock statement before editing the statement or card kind."
-                .into(),
-        ));
+    if ev.locked_statement_hash.is_none() && ev.locked_interface_hash.is_none() {
+        return Ok(());
     }
-    if normalized_conv_keys(&old_fm.conventions) != normalized_conv_keys(&new_fm.conventions) {
-        return Err(CardEditError::StatementLocked(
-            "Statement is locked. Unlock statement before editing `conventions`.".into(),
-        ));
-    }
-    let old_deps = normalized_dep_keys(thread, &old_fm.deps);
-    let new_deps = normalized_dep_keys(thread, &new_fm.deps);
-    if matches!(old_fm.kind, CardKind::Definition | CardKind::Example) {
-        let links_changed = old_deps != new_deps
-            || normalized_source_keys(&old_fm.sources) != normalized_source_keys(&new_fm.sources)
-            || normalized_opt_source_key(old_fm.audited_excerpt.as_deref())
-                != normalized_opt_source_key(new_fm.audited_excerpt.as_deref());
-        if links_changed {
+    if let Some(ref locked_sh) = ev.locked_statement_hash {
+        let old_sh = compute_card_statement_hash(old_fm.kind, old_stmt);
+        let new_sh = compute_card_statement_hash(new_fm.kind, new_stmt);
+        if new_sh != *locked_sh && new_sh != old_sh {
             return Err(CardEditError::StatementLocked(
-                "Statement is locked. Unlock statement before modifying links on a Definition or Example card."
+                "Statement is locked. Unlock statement before editing the statement or card kind."
                     .into(),
             ));
         }
     }
-    for (dt, dc) in old_deps.symmetric_difference(&new_deps) {
-        if card_kind_on_disk(root, dt, dc) == Some(CardKind::Definition) {
-            return Err(CardEditError::StatementLocked(format!(
-                "Statement is locked. Unlock statement before modifying Definition dependency `{dt}/{dc}`."
-            )));
-        }
-    }
-    Ok(())
+    check_locked_frontmatter_edit(root, thread, old_fm, new_fm)
+        .map_err(CardEditError::StatementLocked)
 }
 
 fn hashed_content_changed(
@@ -613,7 +628,8 @@ pub fn edit_card_structured(
 mod tests {
     use super::*;
     use crate::model::VerificationMode;
-    use crate::workspace::{Workspace, create_card_with_seed, init_workspace, lock_card_statement};
+    use crate::workspace::{Workspace, create_card_with_seed, init_workspace};
+    use crate::workspace_ops::lock_card_statement;
     use tempfile::TempDir;
 
     fn setup_ws() -> (TempDir, String) {

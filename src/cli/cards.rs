@@ -9,8 +9,8 @@ use crate::workspace::{
     CardLinkField, DeadEndCardSpec, InitOptions, Workspace, add_convention, add_route,
     add_shared_convention, create_card_from_title, create_dead_end_card,
     create_thread_with_imports, find_executable, init_workspace_with_options, is_valid_slug,
-    lock_card_statement, migrate_routes, parse_claim_file, set_card_kind, set_claim_lifecycle,
-    set_claim_priority, slugify, unique_slug_in, update_claim_link, update_route,
+    migrate_routes, parse_claim_file, set_card_kind, set_claim_lifecycle, set_claim_priority,
+    slugify, unique_slug_in, update_claim_link, update_route,
 };
 use crate::workspace_ops::{FromExcerptOptions, create_card_from_excerpt};
 use anyhow::{Result, anyhow, bail};
@@ -414,13 +414,14 @@ pub(crate) fn run_migrate_hashes_command(cli_root: Option<PathBuf>) -> Result<()
     }
     let eval = evaluate_workspace(&ws);
     let n = restamp_legacy_receipts(&ws, &eval, &eval)?;
+    let n_slots = crate::manuscript::slot_audit::restamp_legacy_slot_receipts(&ws, &eval)?;
     let n_ex = if unreceipted > 0 {
         backfill_excerpt_receipts(&root)?
     } else {
         0
     };
     println!(
-        "Re-stamped legacy receipts on {n} card(s) and backfilled {n_ex} excerpt verification receipt(s)."
+        "Re-stamped legacy receipts on {n} card(s), {n_slots} manuscript slot(s), and backfilled {n_ex} excerpt verification receipt(s)."
     );
     Ok(())
 }
@@ -441,14 +442,21 @@ pub(crate) fn run_lock_statement_command(
         && let Some(doc) = td.claims.get(&card)
     {
         let cur_sh = compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
-        let existing = ws
-            .load_evidence_strict(&thread, &card)?
-            .and_then(|ev| ev.locked_statement_hash);
-        if existing.as_deref().is_some_and(|old| old != cur_sh) {
+        let cur_ih = crate::merkle::compute_card_interface_hash(&ws, &thread, &card);
+        let existing_ev = ws.load_evidence_strict(&thread, &card)?;
+        let stmt_broken = existing_ev
+            .as_ref()
+            .and_then(|ev| ev.locked_statement_hash.as_deref())
+            .is_some_and(|old| old != cur_sh);
+        let iface_broken = existing_ev
+            .as_ref()
+            .and_then(|ev| ev.locked_interface_hash.as_deref())
+            .is_some_and(|old| old != cur_ih);
+        if stmt_broken || iface_broken {
             crate::cli::require_human_tty("lock-statement (re-lock modified statement)")?;
         }
     }
-    match lock_card_statement(&ws, &thread, &card, unlock)? {
+    match crate::workspace_ops::lock_card_statement(&ws, &thread, &card, unlock)? {
         Some(h) => println!(
             "Locked statement on `{thread}/{card}` (statement hash {})",
             &h[..7.min(h.len())]

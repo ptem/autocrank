@@ -2074,7 +2074,8 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
 mod tests {
     use super::*;
     use crate::merkle::{current_check_file_hashes, evaluate_workspace};
-    use crate::workspace::{create_thread, init_workspace, lock_card_statement};
+    use crate::workspace::{create_thread, init_workspace};
+    use crate::workspace_ops::lock_card_statement;
     use chrono::Utc;
     use std::fs;
     use std::process::Command;
@@ -2877,6 +2878,7 @@ mod tests {
             extra_legacy_hashes: Vec::new(),
             short_hash: "h".into(),
             statement_hash: sh.into(),
+            interface_hash: "i".into(),
             kind: CardKind::Claim,
             state: EpistemicState::RefereedPass,
             label: "Refereed pass".into(),

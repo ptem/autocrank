@@ -1,11 +1,7 @@
 use super::cards::{MoveCardsOutcome, execute_move_cards_with_ws, plan_move_cards};
-use crate::merkle::{
-    ThreadEvaluation, WorkspaceEvaluation, compute_card_statement_hash, evaluate_workspace,
-    parse_card_ref,
-};
+use crate::merkle::{ThreadEvaluation, WorkspaceEvaluation, evaluate_workspace, parse_card_ref};
 use crate::model::{
-    CardKind, ConventionsFile, EpistemicState, StatementAction, StatementHistoryEntry,
-    ThreadConfig, ThreadStatus, VerificationMode,
+    CardKind, ConventionsFile, EpistemicState, ThreadConfig, ThreadStatus, VerificationMode,
 };
 use crate::workspace::{
     ThreadData, Workspace, atomic_write_bytes, create_thread_with_imports,
@@ -13,7 +9,6 @@ use crate::workspace::{
 };
 use crate::workspace_ops::compute_thread_graph;
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::Utc;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -178,62 +173,23 @@ fn check_settle_eligibility(
                 "{cid}: formal mode requires a passing `formal_proof` check"
             ));
         }
-        if doc.frontmatter.kind == CardKind::Claim && !st.is_refereed_or_verified() {
-            unrefereed.push(format!("{cid} ({})", st.label));
+        let has_upstream_pending = st
+            .taint_entries
+            .iter()
+            .any(crate::model::TaintEntry::is_upstream_pending_only);
+        if (doc.frontmatter.kind == CardKind::Claim && !st.is_refereed_or_verified())
+            || has_upstream_pending
+        {
+            let detail = if has_upstream_pending && st.is_refereed_or_verified() {
+                "upstream pending/stale"
+            } else {
+                st.label.as_str()
+            };
+            unrefereed.push(format!("{cid} ({detail})"));
         }
         lock_targets.push(cid.clone());
     }
     (blockers, unrefereed, lock_targets)
-}
-
-fn lock_card_with_precomputed_git_sha(
-    ws: &Workspace,
-    thread: &str,
-    card_id: &str,
-    unlock: bool,
-    git_sha: Option<String>,
-) -> Result<()> {
-    let doc = ws
-        .card(thread, card_id)
-        .ok_or_else(|| anyhow!("unknown card `{thread}/{card_id}`"))?;
-    let cur_sh = compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
-    ws.update_evidence_strict_if_changed(thread, card_id, |ev| {
-        if unlock {
-            let Some(old_sh) = ev.locked_statement_hash.take() else {
-                return Ok((false, ()));
-            };
-            ev.append_statement_history(StatementHistoryEntry {
-                from_statement_hash: Some(old_sh),
-                to_statement_hash: cur_sh,
-                recorded_at: Utc::now(),
-                action: StatementAction::Unlock,
-                reason: None,
-                fidelity: None,
-                git_sha,
-            });
-            Ok((true, ()))
-        } else {
-            if ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str()) {
-                return Ok((false, ()));
-            }
-            let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
-            let action = if old_sh.is_some() {
-                StatementAction::Relock
-            } else {
-                StatementAction::Lock
-            };
-            ev.append_statement_history(StatementHistoryEntry {
-                from_statement_hash: old_sh,
-                to_statement_hash: cur_sh,
-                recorded_at: Utc::now(),
-                action,
-                reason: None,
-                fidelity: None,
-                git_sha,
-            });
-            Ok((true, ()))
-        }
-    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -280,12 +236,22 @@ fn settle_thread_with_ws(
     }
 
     let already_settled = td.config.status == ThreadStatus::Settled;
-    let to_lock: Vec<&String> = lock_targets
+    let newly_locked = lock_targets
         .iter()
         .filter(|cid| !te.states[*cid].statement_locked)
+        .count();
+    let already_locked = lock_targets.len() - newly_locked;
+    let to_lock: Vec<&String> = lock_targets
+        .iter()
+        .filter(|cid| {
+            !te.states[*cid].statement_locked
+                || td
+                    .evidence
+                    .get(*cid)
+                    .and_then(|e| e.locked_interface_hash.as_ref())
+                    .is_none()
+        })
         .collect();
-    let already_locked = lock_targets.len() - to_lock.len();
-    let newly_locked = to_lock.len();
 
     if !to_lock.is_empty() {
         let git_clean = git_clean_thread_cards_at_head(&ws.root, slug);
@@ -293,7 +259,15 @@ fn settle_thread_with_ws(
             let sha = git_clean
                 .as_ref()
                 .and_then(|(h, clean)| clean.contains(cid).then(|| h.clone()));
-            lock_card_with_precomputed_git_sha(ws, slug, cid, false, sha)?;
+            let iface = te.states[cid].interface_hash.clone();
+            crate::workspace::lock_card_statement_with_interface(
+                ws,
+                slug,
+                cid,
+                false,
+                Some(iface),
+                Some(sha),
+            )?;
         }
     }
 
@@ -374,7 +348,14 @@ pub fn reopen_thread(
                 let sha = git_clean
                     .as_ref()
                     .and_then(|(h, clean)| clean.contains(cid).then(|| h.clone()));
-                lock_card_with_precomputed_git_sha(&ws, slug, cid, true, sha)?;
+                crate::workspace::lock_card_statement_with_interface(
+                    &ws,
+                    slug,
+                    cid,
+                    true,
+                    None,
+                    Some(sha),
+                )?;
                 unlocked_cards += 1;
             }
         }
@@ -914,9 +895,8 @@ pub fn merge_thread(
 mod tests {
     use super::*;
     use crate::model::{CardKind, VerificationMode};
-    use crate::workspace::{
-        create_card, create_thread_with_imports, init_workspace, lock_card_statement,
-    };
+    use crate::workspace::{create_card, create_thread_with_imports, init_workspace};
+    use crate::workspace_ops::lock_card_statement;
 
     #[test]
     fn merge_thread_refuses_settled_source_or_destination() {

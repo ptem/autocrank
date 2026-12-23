@@ -2,7 +2,8 @@ use super::trails::set_trail_status_in_raw;
 use super::validate::contains_forbidden_hashed_token;
 use super::*;
 use crate::model::VerificationMode;
-use crate::workspace::{create_card, init_workspace, lock_card_statement};
+use crate::workspace::{create_card, init_workspace};
+use crate::workspace_ops::lock_card_statement;
 use tempfile::tempdir;
 
 #[test]

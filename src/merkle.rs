@@ -210,22 +210,31 @@ pub fn evaluate_workspace_with_all_legacy(ws: &Workspace) -> WorkspaceEvaluation
 }
 
 fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> WorkspaceEvaluation {
+    let mut interface_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut hashes: BTreeMap<CardKey, String> = BTreeMap::new();
+    let mut legacy_v1_canon_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut legacy_dep_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut legacy_excerpt_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut proof_cache = ProofHashCache::default();
     let cycles = find_cycle_nodes(ws);
 
-    let canon_opts = HashOptions {
-        include_excerpt_status: false,
-        thread_qualified_deps: false,
-    };
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
-            compute_hash(
+            compute_interface_hash(
                 ws,
                 &CardKey::new(t_slug, c_id),
-                canon_opts,
+                &mut interface_hashes,
+                &cycles,
+            );
+        }
+    }
+
+    for (t_slug, td) in &ws.threads {
+        for c_id in td.claims.keys() {
+            compute_hash_v2(
+                ws,
+                &CardKey::new(t_slug, c_id),
+                &interface_hashes,
                 &mut hashes,
                 &cycles,
                 &mut proof_cache,
@@ -236,6 +245,10 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
     let (legacy_targets, needs_legacy_dep, needs_legacy_excerpt) =
         restamp::collect_legacy_hash_plan(ws, &hashes, force_all_legacy);
     if !legacy_targets.is_empty() {
+        let legacy_v1_canon_opts = HashOptions {
+            include_excerpt_status: false,
+            thread_qualified_deps: false,
+        };
         let legacy_dep_opts = HashOptions {
             include_excerpt_status: false,
             thread_qualified_deps: true,
@@ -245,8 +258,16 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
             thread_qualified_deps: true,
         };
         for key in &legacy_targets {
+            compute_hash_v1(
+                ws,
+                key,
+                legacy_v1_canon_opts,
+                &mut legacy_v1_canon_hashes,
+                &cycles,
+                &mut proof_cache,
+            );
             if needs_legacy_dep {
-                compute_hash(
+                compute_hash_v1(
                     ws,
                     key,
                     legacy_dep_opts,
@@ -256,7 +277,7 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
                 );
             }
             if needs_legacy_excerpt {
-                compute_hash(
+                compute_hash_v1(
                     ws,
                     key,
                     legacy_excerpt_opts,
@@ -271,7 +292,9 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
     // 2. Compute derived epistemic state and transitive typed taint propagation across threads.
     let derive_ctx = DeriveContext {
         ws,
+        interface_hashes: &interface_hashes,
         hashes: &hashes,
+        legacy_v1_canon_hashes: &legacy_v1_canon_hashes,
         legacy_dep_hashes: &legacy_dep_hashes,
         legacy_excerpt_hashes: &legacy_excerpt_hashes,
         cycles: &cycles,
@@ -326,7 +349,306 @@ fn evaluate_workspace_inner(ws: &Workspace, force_all_legacy: bool) -> Workspace
     }
 }
 
-fn compute_hash(
+/// Compute the relocation-invariant interface hash (`autocrank-interface-v1`) for a single card.
+pub fn compute_card_interface_hash(ws: &Workspace, thread: &str, card: &str) -> String {
+    let cycles = find_cycle_nodes(ws);
+    let mut cache = BTreeMap::new();
+    compute_interface_hash(ws, &CardKey::new(thread, card), &mut cache, &cycles)
+}
+
+fn sorted_dep_keys(thread_slug: &str, deps: &[String]) -> Vec<CardKey> {
+    let mut dep_keys: Vec<CardKey> = deps
+        .iter()
+        .map(|raw| {
+            let (dt, dc) = parse_card_ref(thread_slug, raw);
+            CardKey::new(dt, dc)
+        })
+        .collect();
+    dep_keys.sort();
+    dep_keys.dedup();
+    dep_keys
+}
+
+fn hash_card_conventions(
+    ws: &Workspace,
+    thread_slug: &str,
+    conventions: &[String],
+    include_source_notation: bool,
+    hasher: &mut Sha256,
+) {
+    let mut conv_ids = conventions.to_vec();
+    conv_ids.sort();
+    conv_ids.dedup();
+    for cid in &conv_ids {
+        hasher.update(b"\nCONV:");
+        hasher.update(cid.as_bytes());
+        hasher.update(b"=");
+        if let Some((cv, _is_shared)) = ws.resolve_convention(thread_slug, cid) {
+            hasher.update(canonicalize_text(&cv.symbol).as_bytes());
+            hasher.update(b"|");
+            hasher.update(canonicalize_text(&cv.definition).as_bytes());
+            if include_source_notation
+                && let Some(ref sn) = cv.source_notation
+                && !sn.trim().is_empty()
+            {
+                hasher.update(b"|SRC:");
+                hasher.update(canonicalize_text(sn).as_bytes());
+            }
+        } else {
+            hasher.update(b"MISSING_CONV");
+        }
+    }
+}
+
+fn hash_card_sources(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim: &ClaimDoc,
+    include_excerpt_status: bool,
+    include_source_notation: bool,
+    hasher: &mut Sha256,
+) {
+    let mut src_ids = claim.frontmatter.sources.clone();
+    src_ids.sort();
+    src_ids.dedup();
+    for raw_ref in &src_ids {
+        let (sid, ex_opt) = parse_source_ref(raw_ref);
+        hasher.update(b"\nSRC:");
+        hasher.update(raw_ref.as_bytes());
+        hasher.update(b"=");
+        match ws.resolve_source(thread_slug, sid) {
+            Some(crate::workspace::ResolvedSource::ThreadLocal(src)) => {
+                hasher.update(src.provenance.label().as_bytes());
+                hasher.update(b"|");
+                hasher.update(canonicalize_text(&src.citation).as_bytes());
+            }
+            Some(crate::workspace::ResolvedSource::Library(lsrc)) => {
+                // Normalize ExternalRef to local_pdf on canonical excerpt-pinned citations so
+                // later attaching a local PDF copy never stales existing passing checks or referee PASSes.
+                let prov_lbl = if !include_excerpt_status
+                    && ex_opt.is_some()
+                    && lsrc.provenance == SourceProvenance::ExternalRef
+                {
+                    SourceProvenance::LocalPdf.label()
+                } else {
+                    lsrc.provenance.label()
+                };
+                hasher.update(prov_lbl.as_bytes());
+                hasher.update(b"|");
+                hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
+            }
+            None => {
+                hasher.update(b"MISSING_SRC");
+            }
+        }
+        if let Some(ex_slug) = ex_opt {
+            hasher.update(b"|EX:");
+            if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) {
+                let status_lbl = if include_excerpt_status {
+                    ex_doc.frontmatter.status.label()
+                } else {
+                    "verified"
+                };
+                hasher.update(status_lbl.as_bytes());
+                hasher.update(b":");
+                hasher.update(canonicalize_text(&ex_doc.verbatim_body).as_bytes());
+                let mut seen_ctx = BTreeSet::new();
+                if let Some(ref ae) = claim.frontmatter.audited_excerpt {
+                    let (ae_sid, ae_ex) = parse_source_ref(ae);
+                    if let Some(ae_slug) = ae_ex {
+                        seen_ctx.insert((ae_sid.to_string(), ae_slug.to_string()));
+                    }
+                }
+                seen_ctx.insert((sid.to_string(), ex_slug.to_string()));
+                hash_excerpt_extras(
+                    ws,
+                    sid,
+                    ex_doc,
+                    include_excerpt_status,
+                    include_source_notation,
+                    &mut seen_ctx,
+                    hasher,
+                );
+            } else {
+                hasher.update(b"MISSING_EXCERPT");
+            }
+        }
+    }
+}
+
+/// Strictly-tagged, relocation-invariant interface hash (`autocrank-interface-v1`).
+/// Absent/empty sections contribute zero bytes so future optional scope fields remain backward-compatible.
+/// - Always hashes: `kind` (when != Claim), `statement_section`, and own `conventions` (excluding `source_notation`).
+/// - For `Definition` and `Example`: also hashes direct `deps`' `interface_hash`es and `sources`.
+/// - For `Claim`: hashes direct `Definition` `deps`' `interface_hash`es only (omitting `Claim.sources`
+///   and `DEF`s behind `Claim` `deps` so lock-before-prove and upstream proof refactors never cascade).
+fn compute_interface_hash(
+    ws: &Workspace,
+    key: &CardKey,
+    cache: &mut BTreeMap<CardKey, String>,
+    cycles: &BTreeSet<CardKey>,
+) -> String {
+    if cycles.contains(key) {
+        cache.insert(key.clone(), "CYCLE".to_string());
+        return "CYCLE".to_string();
+    }
+    if let Some(h) = cache.get(key) {
+        return h.clone();
+    }
+    let Some(thread) = ws.threads.get(&key.thread) else {
+        return format!("MISSING:{key}");
+    };
+    let Some(claim) = thread.claims.get(&key.card) else {
+        return format!("MISSING:{key}");
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"autocrank-interface-v1\n");
+    let kind = claim.frontmatter.kind;
+    if kind != CardKind::Claim {
+        hasher.update(b"KIND:");
+        hasher.update(kind.label().as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(b"STATEMENT:\n");
+    hasher.update(canonicalize_text(&claim.statement_section).as_bytes());
+
+    if !claim.frontmatter.conventions.is_empty() {
+        hash_card_conventions(
+            ws,
+            &key.thread,
+            &claim.frontmatter.conventions,
+            false,
+            &mut hasher,
+        );
+    }
+
+    if kind != CardKind::DeadEnd && !claim.frontmatter.deps.is_empty() {
+        let dep_keys = sorted_dep_keys(&key.thread, &claim.frontmatter.deps);
+        let mut dep_entries: Vec<(String, String)> = dep_keys
+            .iter()
+            .filter(|dk| {
+                matches!(kind, CardKind::Definition | CardKind::Example)
+                    || ws
+                        .card(&dk.thread, &dk.card)
+                        .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
+            })
+            .map(|dk| {
+                let ih = compute_interface_hash(ws, dk, cache, cycles);
+                (dk.card.clone(), ih)
+            })
+            .collect();
+        dep_entries.sort();
+        for (slug, ih) in &dep_entries {
+            hasher.update(b"\nDEP:");
+            hasher.update(slug.as_bytes());
+            hasher.update(b"=");
+            hasher.update(ih.as_bytes());
+        }
+    }
+
+    if matches!(kind, CardKind::Definition | CardKind::Example)
+        && !claim.frontmatter.sources.is_empty()
+    {
+        hash_card_sources(ws, &thread.slug, claim, false, false, &mut hasher);
+    }
+
+    let digest = hex::encode(hasher.finalize());
+    cache.insert(key.clone(), digest.clone());
+    digest
+}
+
+/// Canonical `autocrank-merkle-v2` card hash: binds `interface_hash`, `## Proof`, `proof_file`,
+/// direct `deps`' `interface_hash`es (never upstream proof text), and `Claim`/`DeadEnd` `sources`
+/// (with `source_notation` excluded from shared convention hashes).
+fn compute_hash_v2(
+    ws: &Workspace,
+    key: &CardKey,
+    interface_hashes: &BTreeMap<CardKey, String>,
+    hashes: &mut BTreeMap<CardKey, String>,
+    cycles: &BTreeSet<CardKey>,
+    proof_cache: &mut ProofHashCache,
+) -> String {
+    if cycles.contains(key) {
+        return "CYCLE".to_string();
+    }
+    if let Some(h) = hashes.get(key) {
+        return h.clone();
+    }
+    let Some(thread) = ws.threads.get(&key.thread) else {
+        return format!("MISSING:{key}");
+    };
+    let Some(claim) = thread.claims.get(&key.card) else {
+        return format!("MISSING:{key}");
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"autocrank-merkle-v2\n");
+    let own_ih = interface_hashes
+        .get(key)
+        .map(String::as_str)
+        .unwrap_or("MISSING_IFACE");
+    hasher.update(b"IFACE:");
+    hasher.update(own_ih.as_bytes());
+
+    hasher.update(b"\nPROOF:\n");
+    hasher.update(canonicalize_text(&claim.proof_section).as_bytes());
+
+    if let Some(ref pf) = claim.frontmatter.proof_file {
+        hasher.update(b"\nPROOF_FILE:");
+        hasher.update(pf.as_bytes());
+        hasher.update(b":");
+        let cached = resolve_proof_file_cached(proof_cache, &key.thread, &thread.dir, pf);
+        hasher.update(cached.merkle_token.as_bytes());
+    }
+
+    let dep_keys = sorted_dep_keys(&key.thread, &claim.frontmatter.deps);
+    if claim.frontmatter.kind == CardKind::DeadEnd {
+        let mut slugs: Vec<&str> = dep_keys.iter().map(|dk| dk.card.as_str()).collect();
+        slugs.sort();
+        for slug in slugs {
+            hasher.update(b"\nDEAD_DEP:");
+            hasher.update(slug.as_bytes());
+        }
+    } else {
+        let mut dep_entries: Vec<(String, String)> = dep_keys
+            .iter()
+            .map(|dk| {
+                let ih = if cycles.contains(dk) {
+                    "CYCLE".to_string()
+                } else if let Some(h) = interface_hashes.get(dk) {
+                    h.clone()
+                } else {
+                    format!("MISSING:{dk}")
+                };
+                (dk.card.clone(), ih)
+            })
+            .collect();
+        dep_entries.sort();
+        for (slug, ih) in &dep_entries {
+            hasher.update(b"\nDEP:");
+            hasher.update(slug.as_bytes());
+            hasher.update(b"=");
+            hasher.update(ih.as_bytes());
+        }
+    }
+
+    // Definition/Example sources are already bound inside `IFACE:`.
+    if !matches!(
+        claim.frontmatter.kind,
+        CardKind::Definition | CardKind::Example
+    ) {
+        hash_card_sources(ws, &thread.slug, claim, false, false, &mut hasher);
+    }
+
+    let digest = hex::encode(hasher.finalize());
+    hashes.insert(key.clone(), digest.clone());
+    digest
+}
+
+/// Legacy `autocrank-merkle-v1` card hash (folds full upstream `merkle_hash` and `source_notation`)
+/// retained strictly for read-time backward compatibility, 3-way merges, and `migrate-hashes` restamping.
+fn compute_hash_v1(
     ws: &Workspace,
     key: &CardKey,
     opts: HashOptions,
@@ -357,13 +679,11 @@ fn compute_hash(
         hasher.update(b"\n");
     }
 
-    // Mathematical payload ONLY: Statement/Definition/Example + Proof (Notes explicitly excluded!)
     hasher.update(b"STATEMENT:\n");
     hasher.update(canonicalize_text(&claim.statement_section).as_bytes());
     hasher.update(b"\nPROOF:\n");
     hasher.update(canonicalize_text(&claim.proof_section).as_bytes());
 
-    // Optional external LaTeX/Typst proof file (whole file or `path#label` fragment)
     if let Some(ref pf) = claim.frontmatter.proof_file {
         hasher.update(b"\nPROOF_FILE:");
         hasher.update(pf.as_bytes());
@@ -372,21 +692,7 @@ fn compute_hash(
         hasher.update(cached.merkle_token.as_bytes());
     }
 
-    // Sorted, normalized upstream dependency Merkle hashes (local or cross-thread).
-    // Canonical mode hashes card slugs without thread prefixes so relocating a card between threads
-    // without changing any math preserves downstream Merkle hashes; legacy mode keeps `display_for`
-    // for backward-compatible receipt matching.
-    let mut dep_keys: Vec<CardKey> = claim
-        .frontmatter
-        .deps
-        .iter()
-        .map(|raw| {
-            let (dt, dc) = parse_card_ref(&key.thread, raw);
-            CardKey::new(dt, dc)
-        })
-        .collect();
-    dep_keys.sort();
-    dep_keys.dedup();
+    let dep_keys = sorted_dep_keys(&key.thread, &claim.frontmatter.deps);
 
     if opts.thread_qualified_deps {
         let mut labeled: Vec<(String, CardKey)> = dep_keys
@@ -399,7 +705,7 @@ fn compute_hash(
                 hasher.update(b"\nDEAD_DEP:");
                 hasher.update(dep_label.as_bytes());
             } else {
-                let dh = compute_hash(ws, dk, opts, hashes, cycles, proof_cache);
+                let dh = compute_hash_v1(ws, dk, opts, hashes, cycles, proof_cache);
                 hasher.update(b"\nDEP:");
                 hasher.update(dep_label.as_bytes());
                 hasher.update(b"=");
@@ -417,7 +723,7 @@ fn compute_hash(
         let mut dep_entries: Vec<(String, String)> = dep_keys
             .iter()
             .map(|dk| {
-                let dh = compute_hash(ws, dk, opts, hashes, cycles, proof_cache);
+                let dh = compute_hash_v1(ws, dk, opts, hashes, cycles, proof_cache);
                 (dk.card.clone(), dh)
             })
             .collect();
@@ -430,104 +736,21 @@ fn compute_hash(
         }
     }
 
-    // Referenced conventions (thread-local overriding optional workspace-root `conventions.toml`)
-    let mut conv_ids = claim.frontmatter.conventions.clone();
-    conv_ids.sort();
-    conv_ids.dedup();
-    for cid in &conv_ids {
-        hasher.update(b"\nCONV:");
-        hasher.update(cid.as_bytes());
-        hasher.update(b"=");
-        if let Some((cv, _is_shared)) = ws.resolve_convention(&key.thread, cid) {
-            hasher.update(canonicalize_text(&cv.symbol).as_bytes());
-            hasher.update(b"|");
-            hasher.update(canonicalize_text(&cv.definition).as_bytes());
-            if let Some(ref sn) = cv.source_notation
-                && !sn.trim().is_empty()
-            {
-                hasher.update(b"|SRC:");
-                hasher.update(canonicalize_text(sn).as_bytes());
-            }
-        } else {
-            hasher.update(b"MISSING_CONV");
-        }
-    }
-
-    // Cited sources (thread-local `sources.toml` OR repo-wide `library/`, plus pinned `#excerpt` text)
-    let mut src_ids = claim.frontmatter.sources.clone();
-    src_ids.sort();
-    src_ids.dedup();
-    for raw_ref in &src_ids {
-        let (sid, ex_opt) = parse_source_ref(raw_ref);
-        hasher.update(b"\nSRC:");
-        hasher.update(raw_ref.as_bytes());
-        hasher.update(b"=");
-        match ws.resolve_source(&thread.slug, sid) {
-            Some(crate::workspace::ResolvedSource::ThreadLocal(src)) => {
-                hasher.update(src.provenance.label().as_bytes());
-                hasher.update(b"|");
-                hasher.update(canonicalize_text(&src.citation).as_bytes());
-            }
-            Some(crate::workspace::ResolvedSource::Library(lsrc)) => {
-                // Normalize ExternalRef to local_pdf on canonical excerpt-pinned citations so
-                // later attaching a local PDF copy never stales existing passing checks or referee PASSes.
-                let prov_lbl = if !opts.include_excerpt_status
-                    && ex_opt.is_some()
-                    && lsrc.provenance == SourceProvenance::ExternalRef
-                {
-                    SourceProvenance::LocalPdf.label()
-                } else {
-                    lsrc.provenance.label()
-                };
-                hasher.update(prov_lbl.as_bytes());
-                hasher.update(b"|");
-                hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
-            }
-            None => {
-                hasher.update(b"MISSING_SRC");
-            }
-        }
-        if let Some(ex_slug) = ex_opt {
-            hasher.update(b"|EX:");
-            if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) {
-                // Canonical hash uses a fixed `verified` prefix so human excerpt verification
-                // on unchanged text never invalidates downstream Merkle hashes (while already-verified
-                // repos keep byte-for-byte identical SHA-256 hashes). Legacy mode preserves the
-                // old status-dependent hash for read-time backward compatibility.
-                let status_lbl = if opts.include_excerpt_status {
-                    ex_doc.frontmatter.status.label()
-                } else {
-                    "verified"
-                };
-                hasher.update(status_lbl.as_bytes());
-                hasher.update(b":");
-                hasher.update(canonicalize_text(&ex_doc.verbatim_body).as_bytes());
-                let mut seen_ctx = BTreeSet::new();
-                if let Some(ref ae) = claim.frontmatter.audited_excerpt {
-                    let (ae_sid, ae_ex) = parse_source_ref(ae);
-                    if let Some(ae_slug) = ae_ex {
-                        seen_ctx.insert((ae_sid.to_string(), ae_slug.to_string()));
-                    }
-                }
-                seen_ctx.insert((sid.to_string(), ex_slug.to_string()));
-                hash_excerpt_extras(
-                    ws,
-                    sid,
-                    ex_doc,
-                    opts.include_excerpt_status,
-                    &mut seen_ctx,
-                    &mut hasher,
-                );
-            } else {
-                hasher.update(b"MISSING_EXCERPT");
-            }
-        }
-    }
-
-    // Note: check script contents are NOT folded into the card's mathematical Merkle hash.
-    // Instead, each CheckReceipt validates both `claim_hash == merkle_hash` and
-    // `file_hash == current_check_file_hash` so tweaking a script only stales that check
-    // (and triggers `check_modified_since_referee` warning) without invalidating downstream proofs.
+    hash_card_conventions(
+        ws,
+        &key.thread,
+        &claim.frontmatter.conventions,
+        true,
+        &mut hasher,
+    );
+    hash_card_sources(
+        ws,
+        &thread.slug,
+        claim,
+        opts.include_excerpt_status,
+        true,
+        &mut hasher,
+    );
 
     let digest = hex::encode(hasher.finalize());
     hashes.insert(key.clone(), digest.clone());
@@ -539,6 +762,7 @@ fn hash_excerpt_extras(
     sid: &str,
     ex_doc: &ExcerptDoc,
     include_excerpt_status: bool,
+    include_source_notation: bool,
     seen_ctx: &mut BTreeSet<(String, String)>,
     hasher: &mut Sha256,
 ) {
@@ -555,7 +779,8 @@ fn hash_excerpt_extras(
                 hasher.update(canonicalize_text(&cv.symbol).as_bytes());
                 hasher.update(b"|");
                 hasher.update(canonicalize_text(&cv.definition).as_bytes());
-                if let Some(ref sn) = cv.source_notation
+                if include_source_notation
+                    && let Some(ref sn) = cv.source_notation
                     && !sn.trim().is_empty()
                 {
                     hasher.update(b"|SRC:");
@@ -599,7 +824,15 @@ fn hash_excerpt_extras(
                 hasher.update(status_lbl.as_bytes());
                 hasher.update(b":");
                 hasher.update(canonicalize_text(&c_doc.verbatim_body).as_bytes());
-                hash_excerpt_extras(ws, &csid, c_doc, include_excerpt_status, seen_ctx, hasher);
+                hash_excerpt_extras(
+                    ws,
+                    &csid,
+                    c_doc,
+                    include_excerpt_status,
+                    include_source_notation,
+                    seen_ctx,
+                    hasher,
+                );
             } else {
                 hasher.update(b"MISSING_EXCERPT");
             }
@@ -874,7 +1107,9 @@ fn flagged_reason_and_tone(
 
 struct DeriveContext<'a> {
     ws: &'a Workspace,
+    interface_hashes: &'a BTreeMap<CardKey, String>,
     hashes: &'a BTreeMap<CardKey, String>,
+    legacy_v1_canon_hashes: &'a BTreeMap<CardKey, String>,
     legacy_dep_hashes: &'a BTreeMap<CardKey, String>,
     legacy_excerpt_hashes: &'a BTreeMap<CardKey, String>,
     cycles: &'a BTreeSet<CardKey>,
@@ -911,6 +1146,13 @@ fn push_direct_structural_ref_error(acc: &mut CardTaintAcc, msg: String) {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockBreakKind {
+    None,
+    StatementChanged,
+    InterfaceChanged,
+}
+
 /// Phase 1 of `derive_card`: validate locks, corrupt evidence, proof_file, conventions,
 /// cited sources/excerpts, audited_excerpt, check paths, and lean_file.
 fn validate_card_references(
@@ -918,22 +1160,38 @@ fn validate_card_references(
     key: &CardKey,
     thread: &ThreadData,
     claim: &ClaimDoc,
-    statement_lock_broken: bool,
+    lock_break: LockBreakKind,
     acc: &mut CardTaintAcc,
 ) {
     let ws = ctx.ws;
-    if statement_lock_broken {
-        acc.diagnostics.push(
-            "statement lock broken: statement changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
-        );
-        acc.push_taint(TaintEntry {
-            category: TaintCategory::Structural,
-            kind: TaintKind::StatementLockBroken,
-            message: "statement lock broken".into(),
-            direct: true,
-            origin: None,
-            excerpt_ref: None,
-        });
+    match lock_break {
+        LockBreakKind::None => {}
+        LockBreakKind::StatementChanged => {
+            acc.diagnostics.push(
+                "statement lock broken: statement changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
+            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::StatementLockBroken,
+                message: "statement lock broken".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            });
+        }
+        LockBreakKind::InterfaceChanged => {
+            acc.diagnostics.push(
+                "statement lock broken: linked convention or upstream definition changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
+            );
+            acc.push_taint(TaintEntry {
+                category: TaintCategory::Structural,
+                kind: TaintKind::StatementLockBroken,
+                message: "statement lock broken".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            });
+        }
     }
 
     if let Some(ev_err) = thread.invalid_evidence.get(&key.card) {
@@ -1623,29 +1881,48 @@ fn derive_card(
     let claim = &thread.claims[&key.card];
     let kind = claim.frontmatter.kind;
     let statement_hash = compute_card_statement_hash(kind, &claim.statement_section);
+    let interface_hash = ctx
+        .interface_hashes
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| "0000000".into());
     let merkle_hash = ctx
         .hashes
         .get(key)
         .cloned()
         .unwrap_or_else(|| "0000000".into());
-    let mut legacy_candidates: Vec<String> = [ctx.legacy_excerpt_hashes, ctx.legacy_dep_hashes]
-        .into_iter()
-        .filter_map(|m| m.get(key))
-        .filter(|lh| *lh != &merkle_hash)
-        .cloned()
-        .collect();
+    let mut legacy_candidates: Vec<String> = [
+        ctx.legacy_v1_canon_hashes,
+        ctx.legacy_excerpt_hashes,
+        ctx.legacy_dep_hashes,
+    ]
+    .into_iter()
+    .filter_map(|m| m.get(key))
+    .filter(|lh| *lh != &merkle_hash)
+    .cloned()
+    .collect();
     legacy_candidates.dedup();
     let legacy_merkle_hash = (!legacy_candidates.is_empty()).then(|| legacy_candidates.remove(0));
     let extra_legacy_hashes = legacy_candidates;
     let short_hash = merkle_hash.chars().take(7).collect::<String>();
 
     let ev = thread.evidence.get(&key.card);
-    let statement_locked = ev
-        .and_then(|e| e.locked_statement_hash.as_deref())
-        .is_some();
-    let statement_lock_broken = ev
+    let statement_locked =
+        ev.is_some_and(|e| e.locked_statement_hash.is_some() || e.locked_interface_hash.is_some());
+    let stmt_lock_broken = ev
         .and_then(|e| e.locked_statement_hash.as_deref())
         .is_some_and(|lh| lh != statement_hash);
+    let iface_lock_broken = ev
+        .and_then(|e| e.locked_interface_hash.as_deref())
+        .is_some_and(|lih| lih != interface_hash);
+    let lock_break = if stmt_lock_broken {
+        LockBreakKind::StatementChanged
+    } else if iface_lock_broken {
+        LockBreakKind::InterfaceChanged
+    } else {
+        LockBreakKind::None
+    };
+    let statement_lock_broken = lock_break != LockBreakKind::None;
 
     if ctx.cycles.contains(key) || !visiting.insert(key.clone()) {
         let cyc_entry = TaintEntry {
@@ -1662,6 +1939,7 @@ fn derive_card(
             extra_legacy_hashes,
             short_hash,
             statement_hash,
+            interface_hash,
             kind,
             state: EpistemicState::Cycle,
             label: "Dependency cycle".into(),
@@ -1690,7 +1968,7 @@ fn derive_card(
     }
 
     let mut acc = CardTaintAcc::default();
-    validate_card_references(ctx, key, thread, claim, statement_lock_broken, &mut acc);
+    validate_card_references(ctx, key, thread, claim, lock_break, &mut acc);
     propagate_upstream_taints(ctx, key, claim, visiting, states, &mut acc);
     let legacy_refs: Vec<&str> = legacy_merkle_hash
         .as_deref()
@@ -1722,6 +2000,7 @@ fn derive_card(
         extra_legacy_hashes,
         short_hash,
         statement_hash,
+        interface_hash,
         kind,
         state,
         label,
@@ -1755,8 +2034,9 @@ mod tests {
     use crate::frontier::*;
     use crate::workspace::{
         Workspace, add_convention, add_shared_convention, create_card, create_thread,
-        init_workspace, lock_card_statement,
+        init_workspace,
     };
+    use crate::workspace_ops::lock_card_statement;
     use chrono::Utc;
     use std::fs;
     use tempfile::tempdir;
@@ -3270,7 +3550,7 @@ mod tests {
         assert!(check_card_cookable(&ws, &eval, "t1", "c1").is_err());
 
         // Strict write paths must refuse to overwrite corrupt JSON on disk.
-        assert!(crate::workspace::lock_card_statement(&ws, "t1", "c1", false).is_err());
+        assert!(crate::workspace_ops::lock_card_statement(&ws, "t1", "c1", false).is_err());
         assert!(
             crate::referee::record_manual_referee_pass(
                 &ws,
@@ -4604,6 +4884,320 @@ Formal.
         assert!(
             st2.legacy_merkle_hash.is_none(),
             "after restamping, steady-state lazy evaluation should compute zero legacy hashes"
+        );
+    }
+
+    #[test]
+    fn frozen_v1_receipts_and_slot_audits_stay_compatible_and_restamp() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "frozen-v1", "t1", VerificationMode::Hybrid).unwrap();
+        add_shared_convention(
+            root,
+            "frob",
+            "$F$",
+            "Geometric Frobenius",
+            None,
+            Some("$\\mathrm{Fr}$ in Deligne 1974".to_string()),
+        )
+        .unwrap();
+
+        create_card(root, "t1", "def-x", "Base setup", CardKind::Definition).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/def-x.md"),
+            "+++\ntitle = \"Base setup\"\nkind = \"definition\"\nconventions = [\"frob\"]\n+++\n\n## Definition\n\nLet $X$ be a smooth projective curve with Frobenius $F$.\n",
+        )
+        .unwrap();
+
+        create_card(root, "t1", "lem-a", "Helper lemma", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/lem-a.md"),
+            "+++\ntitle = \"Helper lemma\"\ndeps = [\"def-x\"]\nconventions = [\"frob\"]\n+++\n\n## Statement\n\n$F$ acts invertibly on $H^1(X)$.\n\n## Proof\n\nBy Poincare duality.\n",
+        )
+        .unwrap();
+
+        create_card(root, "t1", "thm-b", "Main theorem", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/thm-b.md"),
+            "+++\ntitle = \"Main theorem\"\ndeps = [\"lem-a\"]\nconventions = [\"frob\"]\n+++\n\n## Statement\n\nThe eigenvalues of $F$ are nonzero.\n\n## Proof\n\nImmediate from `lem-a`.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let ev0 = evaluate_workspace(&ws0);
+        // Create a minimal manuscript containing `thm-b` and `lem-a`.
+        crate::manuscript::create_manuscript(
+            &ws0,
+            &ev0,
+            "p1",
+            "Frozen Paper",
+            vec![],
+            crate::manuscript::ManuscriptEngine::Tex,
+        )
+        .unwrap();
+        crate::manuscript::seed_manuscript(
+            &ws0,
+            &ev0,
+            "p1",
+            crate::manuscript::SeedTarget::Thread("t1".into()),
+        )
+        .unwrap();
+        const FROZEN_V1_LEM: &str =
+            "e64c2cb17d7223875f86de6c395618badea7a22fd18974aec4062e5e41e18c93";
+        const FROZEN_V1_THM: &str =
+            "ab991c522165c50d78fffe44d79d48c094bd5e3e3ce6dcacf959c9892161ff1e";
+        const FROZEN_V1_SH_THM: &str =
+            "801bb91a9757a270bc693ee28435b942edeeaf1bfe5a75972b8e89add7f4a844";
+
+        // Write frozen pre-v2 `.evidence/` JSON files (with v1 hashes and v1 statement lock).
+        let now = Utc::now();
+        for (cid, h, lock_sh) in [
+            ("lem-a", FROZEN_V1_LEM, None),
+            ("thm-b", FROZEN_V1_THM, Some(FROZEN_V1_SH_THM)),
+        ] {
+            let mut ev_file = EvidenceFile {
+                locked_statement_hash: lock_sh.map(str::to_string),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: h.to_string(),
+                    note: "pre-v2 signoff".into(),
+                    signed_at: now,
+                    signed_by: None,
+                    had_override_warnings: vec![],
+                    waived_referee_gap_hash: None,
+                }),
+                ..Default::default()
+            };
+            ev_file.record_referee_pass_with_context(
+                RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: h.to_string(),
+                    reviewer: "ref-v1".into(),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    notes: "clean v1 pass".into(),
+                    recorded_at: now,
+                    check_file_hashes: BTreeMap::new(),
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                    eval_runs: Vec::new(),
+                },
+                &[],
+                None,
+                None,
+            );
+            ws0.save_evidence("t1", cid, &ev_file).unwrap();
+        }
+
+        // Write a frozen pre-v2 manuscript slot receipt stamped with FROZEN_V1_THM.
+        let insp = crate::manuscript::inspect_manuscript(&ws0, &ev0, "p1").unwrap();
+        let fps = crate::manuscript::compute_all_slot_fingerprints(&ws0, &ev0, &insp);
+        let (thm_slot_id, thm_fp) = fps
+            .iter()
+            .find(|(_, fp)| fp.card_ref == "t1/thm-b")
+            .expect("expected t1/thm-b slot");
+        let mut slot_file = crate::manuscript::ManuscriptSlotReceiptsFile::new("p1");
+        let mut slot_ev = crate::manuscript::SlotAuditEvidence {
+            card_ref: "t1/thm-b".into(),
+            ..Default::default()
+        };
+        slot_ev.record_fidelity(crate::manuscript::SlotFidelityRecord {
+            card_merkle_hash: FROZEN_V1_THM.to_string(),
+            slot_stmt_sha12: thm_fp.slot_stmt_sha12.clone(),
+            preceding_defs_sha12: thm_fp.preceding_defs_sha12.clone(),
+            verdict: crate::manuscript::SlotFidelityVerdict::Equivalent,
+            summary: "pre-v2 slot fidelity".into(),
+            notes: String::new(),
+            driver: "ref-v1".into(),
+            model: None,
+            effort: None,
+            recorded_at: now,
+            extra: BTreeMap::new(),
+        });
+        slot_ev.record_proof(crate::manuscript::SlotProofAuditRecord {
+            card_merkle_hash: FROZEN_V1_THM.to_string(),
+            backing_merkle_hashes: BTreeMap::new(),
+            slot_stmt_sha12: thm_fp.slot_stmt_sha12.clone(),
+            slot_proof_sha12: thm_fp.slot_proof_sha12.clone(),
+            preceding_defs_sha12: thm_fp.preceding_defs_sha12.clone(),
+            verdict: crate::manuscript::SlotProofVerdict::Pass,
+            summary: "pre-v2 slot proof".into(),
+            notes: String::new(),
+            driver: "ref-v1".into(),
+            model: None,
+            effort: None,
+            recorded_at: now,
+            extra: BTreeMap::new(),
+        });
+        slot_file.slots.insert(thm_slot_id.clone(), slot_ev);
+        crate::manuscript::slot_audit::save_manuscript_slot_receipts(root, "p1", &slot_file)
+            .unwrap();
+
+        // Reload and verify frozen v1 receipts stay clean green, locked, and matched.
+        let ws1 = Workspace::load(root).unwrap();
+        let ev1 = evaluate_workspace(&ws1);
+        let st_lem = ev1.card("t1", "lem-a").unwrap();
+        let st_thm = ev1.card("t1", "thm-b").unwrap();
+        assert!(st_lem.is_clean_green, "frozen v1 lem-a must stay green");
+        assert!(st_thm.is_clean_green, "frozen v1 thm-b must stay green");
+        assert!(st_thm.statement_locked);
+        assert!(!st_thm.statement_lock_broken);
+        assert_eq!(st_thm.statement_hash, FROZEN_V1_SH_THM);
+
+        let insp1 = crate::manuscript::inspect_manuscript(&ws1, &ev1, "p1").unwrap();
+        let fps1 = crate::manuscript::compute_all_slot_fingerprints(&ws1, &ev1, &insp1);
+        let loaded_slots = crate::manuscript::load_manuscript_slot_receipts(root, "p1");
+        let rec = &loaded_slots.slots[thm_slot_id];
+        assert!(
+            rec.statement_fidelity
+                .as_ref()
+                .unwrap()
+                .matches_fingerprints(&fps1[thm_slot_id])
+        );
+        assert!(
+            rec.proof_audit
+                .as_ref()
+                .unwrap()
+                .matches_fingerprints(&fps1[thm_slot_id])
+        );
+        // Verify merkle-v2 really differs from frozen v1 while matching via legacy hash.
+        assert_ne!(st_lem.merkle_hash, FROZEN_V1_LEM);
+        assert_ne!(st_thm.merkle_hash, FROZEN_V1_THM);
+        assert!(st_lem.matches_receipt_hash(FROZEN_V1_LEM));
+        assert!(st_thm.matches_receipt_hash(FROZEN_V1_THM));
+
+        // Restamp both cards and manuscript slots onto canonical v2 hashes.
+        let n_cards = restamp_legacy_receipts(&ws1, &ev1, &ev1).unwrap();
+        let n_slots =
+            crate::manuscript::slot_audit::restamp_legacy_slot_receipts(&ws1, &ev1).unwrap();
+        assert_eq!(n_cards, 2);
+        assert_eq!(n_slots, 1);
+        let ws2 = Workspace::load(root).unwrap();
+        let ev2 = evaluate_workspace(&ws2);
+        assert!(ev2.card("t1", "lem-a").unwrap().is_clean_green);
+        assert!(ev2.card("t1", "thm-b").unwrap().is_clean_green);
+        assert!(
+            ev2.card("t1", "thm-b")
+                .unwrap()
+                .legacy_merkle_hash
+                .is_none(),
+            "after restamping cards + manuscript slots, steady-state lazy eval skips legacy passes"
+        );
+
+        // 1. Adding another paper's alias to `source_notation` preserves merkle_hash & interface_hash.
+        let h_lem_v2 = ev2.card("t1", "lem-a").unwrap().merkle_hash.clone();
+        let h_thm_v2 = ev2.card("t1", "thm-b").unwrap().merkle_hash.clone();
+        let ih_lem_v2 = ev2.card("t1", "lem-a").unwrap().interface_hash.clone();
+        add_shared_convention(
+            root,
+            "frob",
+            "$F$",
+            "Geometric Frobenius",
+            None,
+            Some("$\\mathrm{Fr}$ in Deligne 1974; $\\Phi_q$ in Kottwitz 1992".to_string()),
+        )
+        .unwrap();
+        let ws_alias = Workspace::load(root).unwrap();
+        let ev_alias = evaluate_workspace(&ws_alias);
+        assert_eq!(ev_alias.card("t1", "lem-a").unwrap().merkle_hash, h_lem_v2);
+        assert_eq!(ev_alias.card("t1", "thm-b").unwrap().merkle_hash, h_thm_v2);
+        assert_eq!(
+            ev_alias.card("t1", "lem-a").unwrap().interface_hash,
+            ih_lem_v2
+        );
+        assert!(ev_alias.card("t1", "thm-b").unwrap().is_clean_green);
+
+        // 2. Polishing upstream `lem-a` Proof preserves `lem-a` interface_hash and `thm-b` merkle_hash,
+        //    while tainting `thm-b` with UpstreamPending and blocking `thread settle` without `--allow-unrefereed`.
+        let lem_path = root.join("threads/t1/cards/lem-a.md");
+        let lem_orig = fs::read_to_string(&lem_path).unwrap();
+        fs::write(
+            &lem_path,
+            lem_orig.replace(
+                "By Poincare duality.",
+                "By Poincare duality and smoothness.",
+            ),
+        )
+        .unwrap();
+        let ws_proof = Workspace::load(root).unwrap();
+        let ev_proof = evaluate_workspace(&ws_proof);
+        assert_ne!(ev_proof.card("t1", "lem-a").unwrap().merkle_hash, h_lem_v2);
+        assert_eq!(
+            ev_proof.card("t1", "lem-a").unwrap().interface_hash,
+            ih_lem_v2
+        );
+        let st_thm_proof = ev_proof.card("t1", "thm-b").unwrap();
+        assert_eq!(
+            st_thm_proof.merkle_hash, h_thm_v2,
+            "upstream proof edit must not stale downstream card merkle_hash"
+        );
+        assert!(!st_thm_proof.is_clean_green);
+        assert!(
+            st_thm_proof
+                .taint_entries
+                .iter()
+                .any(TaintEntry::is_upstream_pending_only),
+            "downstream card must inherit UpstreamPending taint until upstream proof re-passes"
+        );
+        assert!(
+            crate::refactor::settle_thread(root, "t1", false).is_err(),
+            "thread settle without --allow-unrefereed must refuse stale upstream claims"
+        );
+
+        // Restore lem-a proof so everything is clean green again.
+        fs::write(&lem_path, &lem_orig).unwrap();
+
+        // 3. Pure v1 -> v2 lock backfill on untouched locked card must NOT append a false `Relock`
+        //    statement revision, AND dual-hash lock catches semantic convention flips (Geometric -> Arithmetic)
+        //    even though `thm-b.md` itself was untouched.
+        let ws_lock = Workspace::load(root).unwrap();
+        let hist_before = ws_lock.threads["t1"].evidence["thm-b"]
+            .statement_history
+            .len();
+        lock_card_statement(&ws_lock, "t1", "thm-b", false).unwrap();
+        let ws_after_backfill = Workspace::load(root).unwrap();
+        assert_eq!(
+            ws_after_backfill.threads["t1"].evidence["thm-b"]
+                .statement_history
+                .len(),
+            hist_before,
+            "pure v1 -> v2 locked_interface_hash backfill on untouched statement must not record a spurious Relock"
+        );
+        assert!(
+            ws_after_backfill.threads["t1"].evidence["thm-b"]
+                .locked_interface_hash
+                .is_some()
+        );
+        let ev_locked = evaluate_workspace(&ws_after_backfill);
+        let st_locked = ev_locked.card("t1", "thm-b").unwrap();
+        assert!(st_locked.statement_locked);
+        assert!(!st_locked.statement_lock_broken);
+
+        add_shared_convention(
+            root,
+            "frob",
+            "$F$",
+            "Arithmetic Frobenius (flipped!)",
+            None,
+            Some("$\\mathrm{Fr}$ in Deligne 1974".to_string()),
+        )
+        .unwrap();
+        let ev_flip = evaluate_workspace(&Workspace::load(root).unwrap());
+        let st_flip = ev_flip.card("t1", "thm-b").unwrap();
+        assert!(
+            st_flip.statement_lock_broken,
+            "flipping bound convention meaning must break dual-hash statement lock"
+        );
+        assert!(
+            st_flip
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("linked convention or upstream definition changed")),
+            "expected specific interface-lock diagnostic, got: {:?}",
+            st_flip.diagnostics
         );
     }
 }

@@ -4,8 +4,7 @@ use crate::fsutil::{
 use crate::identifiers::{CardKey, parse_card_ref, parse_source_ref};
 use crate::model::*;
 use crate::workspace::{
-    ThreadData, Workspace, demote_h2_outside_fences, lock_card_statement, split_frontmatter,
-    write_new_file_exclusive,
+    ThreadData, Workspace, demote_h2_outside_fences, split_frontmatter, write_new_file_exclusive,
 };
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
@@ -443,7 +442,7 @@ pub fn create_card_from_excerpt(
     let mut locked = false;
     if opts.lock {
         let ws2 = Workspace::load(root)?;
-        lock_card_statement(&ws2, thread, &slug, false)?;
+        super::lock_card_statement(&ws2, thread, &slug, false)?;
         locked = true;
     }
 

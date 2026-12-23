@@ -929,7 +929,7 @@ mod tests {
         )
         .unwrap();
         let ws0 = Workspace::load(root).unwrap();
-        crate::workspace::lock_card_statement(&ws0, "t1", "c-vac", false).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws0, "t1", "c-vac", false).unwrap();
         fs::write(
             root.join("threads/t1/cards/c-vac.md"),
             "+++\ntitle = \"Vacuous\"\nproof_file = \"notes/missing.tex\"\naudited_excerpt = \"p1#ex-one\"\nsources = [\"p1#ex-one\", \"p1#ex-two\", \"p1#ex-three\"]\n+++\n\n## Statement (for all $p \\ge 5$)\n\nEvery finite group $G$ satisfies a modified bound.\n\n## Proof\n\nLeft as an exercise.\n",

@@ -597,6 +597,7 @@ pub(super) fn execute_move_cards_with_ws(
     // Re-stamp any legacy-matched receipts to canonical relocation-invariant hashes first so
     // valid checks/referees stay current across the move.
     let restamped_legacy_cards = restamp_legacy_receipts(ws_before, eval_before, eval_before)?;
+    let _ = crate::manuscript::slot_audit::restamp_legacy_slot_receipts(ws_before, eval_before)?;
 
     let mut pre_canon_hashes: BTreeMap<(String, String), String> = BTreeMap::new();
     let moved_set: BTreeSet<String> = plan.cards.iter().cloned().collect();

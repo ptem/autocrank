@@ -446,19 +446,171 @@ pub(crate) fn check_structural_gate(
     (hard_errors, local_broken_locks)
 }
 
-/// Determine which cards on a remote ref ALREADY had a broken statement lock by comparing
-/// each card's statement hash against its locked_statement_hash in that ref (zero checkout needed).
+fn parse_optional_toml_blob<T: serde::de::DeserializeOwned + Default>(
+    reader: &mut crate::git::GitBatchReader,
+    git_ref: &str,
+    rel_path: &str,
+    parse_errors: &mut Vec<String>,
+) -> T {
+    let Some(raw) = reader.read_repo_blob_utf8(git_ref, rel_path) else {
+        return T::default();
+    };
+    match toml::from_str(&raw) {
+        Ok(val) => val,
+        Err(err) => {
+            parse_errors.push(format!("{rel_path}: {err}"));
+            T::default()
+        }
+    }
+}
+
+/// Load the minimal in-memory `Workspace` slice at `git_ref` needed to compute canonical
+/// `compute_card_interface_hash` for remote cards carrying `locked_interface_hash` (zero checkout).
+fn load_remote_interface_workspace(
+    reader: &mut crate::git::GitBatchReader,
+    git_ref: &str,
+    seeds: &[(String, String)],
+) -> Workspace {
+    let mut parse_errors = Vec::new();
+    let conventions =
+        parse_optional_toml_blob(reader, git_ref, "conventions.toml", &mut parse_errors);
+    let mut ws = Workspace {
+        root: PathBuf::new(),
+        root_alias: None,
+        config: crate::model::ProjectConfig::default(),
+        conventions,
+        threads: BTreeMap::new(),
+        library: crate::library::LibraryData::default(),
+        parse_errors,
+    };
+    ws.library.index =
+        parse_optional_toml_blob(reader, git_ref, "library/index.toml", &mut ws.parse_errors);
+
+    let mut card_queue: std::collections::VecDeque<(String, String)> =
+        seeds.iter().cloned().collect();
+    let mut seen_cards: BTreeSet<(String, String)> = seeds.iter().cloned().collect();
+    let mut excerpt_queue: std::collections::VecDeque<(String, String)> =
+        std::collections::VecDeque::new();
+    let mut seen_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+
+    while let Some((thread, card)) = card_queue.pop_front() {
+        if !ws.threads.contains_key(&thread) {
+            let mut thread_parse_errors = Vec::new();
+            let conventions = parse_optional_toml_blob(
+                reader,
+                git_ref,
+                &format!("threads/{thread}/conventions.toml"),
+                &mut thread_parse_errors,
+            );
+            let sources = parse_optional_toml_blob(
+                reader,
+                git_ref,
+                &format!("threads/{thread}/sources.toml"),
+                &mut thread_parse_errors,
+            );
+            ws.threads.insert(
+                thread.clone(),
+                crate::workspace::ThreadData {
+                    slug: thread.clone(),
+                    ws_root: PathBuf::new(),
+                    dir: PathBuf::new(),
+                    config: crate::model::ThreadConfig {
+                        title: thread.clone(),
+                        question: String::new(),
+                        mode: crate::model::VerificationMode::Hybrid,
+                        status: crate::model::ThreadStatus::Active,
+                        exports: Vec::new(),
+                        imports: Vec::new(),
+                        tools: Vec::new(),
+                        runners: BTreeMap::new(),
+                        pdf_compiler: None,
+                        extra: BTreeMap::new(),
+                    },
+                    conventions,
+                    sources,
+                    routes: crate::model::RoutesFile::default(),
+                    claims: BTreeMap::new(),
+                    evidence: BTreeMap::new(),
+                    invalid_evidence: BTreeMap::new(),
+                    notes: Vec::new(),
+                    parse_errors: thread_parse_errors,
+                },
+            );
+        }
+        let card_path = format!("threads/{thread}/cards/{card}.md");
+        let Some(card_raw) = reader.read_repo_blob_utf8(git_ref, &card_path) else {
+            continue;
+        };
+        let Ok(doc) = crate::workspace::parse_claim_file(&card_raw) else {
+            continue;
+        };
+        for raw_dep in &doc.frontmatter.deps {
+            let (dt, dc) = crate::merkle::parse_card_ref(&thread, raw_dep);
+            let dk = (dt.to_string(), dc.to_string());
+            if seen_cards.insert(dk.clone()) {
+                card_queue.push_back(dk);
+            }
+        }
+        if matches!(
+            doc.frontmatter.kind,
+            crate::model::CardKind::Definition | crate::model::CardKind::Example
+        ) {
+            for raw_src in &doc.frontmatter.sources {
+                let (sid, ex_opt) = crate::library::parse_source_ref(raw_src);
+                if let Some(ex_slug) = ex_opt {
+                    let ek = (sid.to_string(), ex_slug.to_string());
+                    if seen_excerpts.insert(ek.clone()) {
+                        excerpt_queue.push_back(ek);
+                    }
+                }
+            }
+        }
+        if let Some(td) = ws.threads.get_mut(&thread) {
+            td.claims.insert(card, doc);
+        }
+    }
+
+    while let Some((sid, ex_slug)) = excerpt_queue.pop_front() {
+        let ex_path = format!("library/excerpts/{sid}/{ex_slug}.md");
+        let Some(ex_raw) = reader.read_repo_blob_utf8(git_ref, &ex_path) else {
+            continue;
+        };
+        let Ok(ex_doc) = crate::library::parse_excerpt_doc(&ex_raw) else {
+            continue;
+        };
+        for raw_ctx in &ex_doc.frontmatter.context {
+            let (csid, cex) = crate::library::resolve_excerpt_context_ref(&sid, raw_ctx);
+            let ek = (csid.to_string(), cex.to_string());
+            if seen_excerpts.insert(ek.clone()) {
+                excerpt_queue.push_back(ek);
+            }
+        }
+        ws.library
+            .excerpts
+            .entry(sid)
+            .or_default()
+            .insert(ex_slug, ex_doc);
+    }
+
+    ws
+}
+
+/// Determine which cards on a remote ref ALREADY had a broken statement or interface lock by
+/// comparing each card's hashes against its lock receipts in that ref (zero checkout needed).
 async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
     let mut broken = BTreeSet::new();
-    // Filter server-side to `.evidence/` receipts that actually contain `locked_statement_hash`
-    // (1 git call), then stream all needed blobs through a single `git cat-file --batch` reader.
+    // Filter server-side to `.evidence/` receipts containing either lock field (1 git call),
+    // then stream all needed blobs through a single `git cat-file --batch` reader.
     let list = match run_git_ok(
         root,
         &[
             "grep",
             "-l",
             "-F",
+            "-e",
             "locked_statement_hash",
+            "-e",
+            "locked_interface_hash",
             git_ref,
             "--",
             ".evidence",
@@ -503,6 +655,7 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
     let computed = tokio::task::spawn_blocking(move || {
         let mut out = BTreeSet::new();
         let mut reader = crate::git::GitBatchReader::new(&root_buf);
+        let mut iface_checks: Vec<(String, String, String)> = Vec::new();
         for (ev_path, thread, card) in targets {
             let Some(ev_raw) = reader.read_repo_blob_utf8(&ref_str, &ev_path) else {
                 continue;
@@ -510,19 +663,39 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
             let Ok(ev) = serde_json::from_str::<EvidenceFile>(&ev_raw) else {
                 continue;
             };
-            let Some(locked_hash) = ev.locked_statement_hash else {
+            if ev.locked_statement_hash.is_none() && ev.locked_interface_hash.is_none() {
                 continue;
-            };
+            }
             let card_path = format!("threads/{thread}/cards/{card}.md");
             let Some(card_raw) = reader.read_repo_blob_utf8(&ref_str, &card_path) else {
                 continue;
             };
-            if let Ok(doc) = crate::workspace::parse_claim_file(&card_raw) {
+            let Ok(doc) = crate::workspace::parse_claim_file(&card_raw) else {
+                continue;
+            };
+            if let Some(ref locked_hash) = ev.locked_statement_hash {
                 let cur_sh = crate::merkle::compute_card_statement_hash(
                     doc.frontmatter.kind,
                     &doc.statement_section,
                 );
-                if cur_sh != locked_hash {
+                if cur_sh != *locked_hash {
+                    out.insert(format!("{thread}/{card}"));
+                    continue;
+                }
+            }
+            if let Some(locked_ih) = ev.locked_interface_hash {
+                iface_checks.push((thread, card, locked_ih));
+            }
+        }
+        if !iface_checks.is_empty() {
+            let seeds: Vec<(String, String)> = iface_checks
+                .iter()
+                .map(|(t, c, _)| (t.clone(), c.clone()))
+                .collect();
+            let remote_ws = load_remote_interface_workspace(&mut reader, &ref_str, &seeds);
+            for (thread, card, want_ih) in iface_checks {
+                let cur_ih = crate::merkle::compute_card_interface_hash(&remote_ws, &thread, &card);
+                if cur_ih != want_ih {
                     out.insert(format!("{thread}/{card}"));
                 }
             }

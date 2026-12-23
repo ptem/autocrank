@@ -676,6 +676,7 @@ pub fn merge_evidence_3way(
             statement_history,
             human_signoff,
             locked_statement_hash,
+            locked_interface_hash,
             extra,
         } = a;
         *checks == c.checks
@@ -686,6 +687,7 @@ pub fn merge_evidence_3way(
             && *statement_history == c.statement_history
             && *human_signoff == c.human_signoff
             && *locked_statement_hash == c.locked_statement_hash
+            && *locked_interface_hash == c.locked_interface_hash
             && *extra == c.extra
     };
     if let (Some(o), None) = (ours, theirs) {
@@ -769,18 +771,30 @@ pub fn merge_evidence_3way(
         o.human_signoff.clone().or_else(|| t.human_signoff.clone())
     };
 
-    // 4. Merge `locked_statement_hash` — conflict if both sides changed it differently.
-    let merged_lock = if o.locked_statement_hash == t.locked_statement_hash {
-        o.locked_statement_hash.clone()
-    } else if o.locked_statement_hash == b.locked_statement_hash {
-        t.locked_statement_hash.clone()
-    } else if t.locked_statement_hash == b.locked_statement_hash {
-        o.locked_statement_hash.clone()
+    // 4. Merge `(locked_statement_hash, locked_interface_hash)` as one atomic pair so concurrent
+    // unlock + v2 lock upgrade never produces an orphan `(None, Some(ih))` lock state.
+    let b_lock = (&b.locked_statement_hash, &b.locked_interface_hash);
+    let o_lock = (&o.locked_statement_hash, &o.locked_interface_hash);
+    let t_lock = (&t.locked_statement_hash, &t.locked_interface_hash);
+    let (merged_lock_stmt, merged_lock_iface) = if o_lock == t_lock {
+        (
+            o.locked_statement_hash.clone(),
+            o.locked_interface_hash.clone(),
+        )
+    } else if o_lock == b_lock {
+        (
+            t.locked_statement_hash.clone(),
+            t.locked_interface_hash.clone(),
+        )
+    } else if t_lock == b_lock {
+        (
+            o.locked_statement_hash.clone(),
+            o.locked_interface_hash.clone(),
+        )
     } else {
         return MergeOutcome::Conflict {
             reasons: vec![format!(
-                "conflicting statement lock changes (ours={:?}, theirs={:?})",
-                o.locked_statement_hash, t.locked_statement_hash
+                "conflicting statement lock changes (ours={o_lock:?}, theirs={t_lock:?})"
             )],
         };
     };
@@ -856,7 +870,8 @@ pub fn merge_evidence_3way(
         referee_history: merged_referee_history,
         statement_history: merged_statement_history,
         human_signoff: merged_signoff,
-        locked_statement_hash: merged_lock,
+        locked_statement_hash: merged_lock_stmt,
+        locked_interface_hash: merged_lock_iface,
         extra: merged_extra,
     })
 }
@@ -1171,6 +1186,31 @@ mod tests {
             panic!("expected single-side lock to merge cleanly");
         };
         assert_eq!(locked.locked_statement_hash.as_deref(), Some("S1"));
+
+        // Concurrent unlock vs v2 lock-interface upgrade must conflict (never produce orphan `(None, Some(ih))`).
+        let base_v1_lock = EvidenceFile {
+            locked_statement_hash: Some("S1".into()),
+            ..Default::default()
+        };
+        let ours_unlock = EvidenceFile::default();
+        let theirs_v2_lock = EvidenceFile {
+            locked_statement_hash: Some("S1".into()),
+            locked_interface_hash: Some("I1".into()),
+            ..Default::default()
+        };
+        let orphan_attempt = merge_evidence_3way(
+            Some(&base_v1_lock),
+            Some(&ours_unlock),
+            Some(&theirs_v2_lock),
+            None,
+            &[],
+            &BTreeMap::new(),
+            Some(CardKind::Claim),
+        );
+        assert!(
+            matches!(orphan_attempt, MergeOutcome::Conflict { .. }),
+            "concurrent unlock vs locked_interface_hash upgrade must conflict cleanly"
+        );
     }
 
     #[test]
@@ -2185,6 +2225,7 @@ mod tests {
             statement_history,
             human_signoff,
             locked_statement_hash,
+            locked_interface_hash,
             extra,
         } = a;
         *checks == b.checks
@@ -2195,6 +2236,7 @@ mod tests {
             && *statement_history == b.statement_history
             && *human_signoff == b.human_signoff
             && *locked_statement_hash == b.locked_statement_hash
+            && *locked_interface_hash == b.locked_interface_hash
             && *extra == b.extra
     }
 
@@ -2388,6 +2430,11 @@ mod tests {
         };
         let locked_statement_hash =
             (*rng.pick(&[None, Some("L1"), Some("L2")])).map(str::to_string);
+        let locked_interface_hash = if locked_statement_hash.is_some() {
+            (*rng.pick(&[None, Some("I1"), Some("I2")])).map(str::to_string)
+        } else {
+            None
+        };
         let mut referee_history = Vec::new();
         for _ in 0..rng.usize(3) {
             let rec = gen_referee_record(rng, base_ts);
@@ -2450,6 +2497,7 @@ mod tests {
             statement_history,
             human_signoff,
             locked_statement_hash,
+            locked_interface_hash,
             extra,
         }
     }

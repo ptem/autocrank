@@ -1457,13 +1457,16 @@ pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventi
     Ok(RemoveConventionOutcome { reverted_override })
 }
 
-/// Lock or unlock a card's canonical statement hash inside CLI-owned `.evidence/<thread>/<card>.json`.
+/// Lock or unlock a card's canonical statement hash (and optional semantic interface hash)
+/// inside CLI-owned `.evidence/<thread>/<card>.json`.
 /// Returns `Ok(Some(statement_hash))` when locked, or `Ok(None)` when unlocked.
-pub fn lock_card_statement(
+pub fn lock_card_statement_with_interface(
     ws: &Workspace,
     thread: &str,
     card_id: &str,
     unlock: bool,
+    interface_hash: Option<String>,
+    precomputed_git_sha: Option<Option<String>>,
 ) -> Result<Option<String>> {
     let td = ws
         .threads
@@ -1476,14 +1479,20 @@ pub fn lock_card_statement(
     let cur_sh =
         crate::model::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
     let card_rel = format!("threads/{thread}/cards/{card_id}.md");
+    let resolve_git_sha = || match &precomputed_git_sha {
+        Some(opt) => opt.clone(),
+        None => git_head_if_file_clean(&ws.root, &card_rel),
+    };
     ws.update_evidence_strict_if_changed(thread, card_id, |ev| {
         if unlock {
-            let Some(old_sh) = ev.locked_statement_hash.take() else {
+            let old_sh = ev.locked_statement_hash.take();
+            let old_ih = ev.locked_interface_hash.take();
+            if old_sh.is_none() && old_ih.is_none() {
                 return Ok((false, None));
-            };
-            let git_sha = git_head_if_file_clean(&ws.root, &card_rel);
+            }
+            let git_sha = resolve_git_sha();
             ev.append_statement_history(StatementHistoryEntry {
-                from_statement_hash: Some(old_sh),
+                from_statement_hash: old_sh,
                 to_statement_hash: cur_sh,
                 recorded_at: Utc::now(),
                 action: StatementAction::Unlock,
@@ -1493,16 +1502,28 @@ pub fn lock_card_statement(
             });
             Ok((true, None))
         } else {
-            if ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str()) {
+            let sh_same = ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str());
+            let ih_same = ev.locked_interface_hash == interface_hash;
+            if sh_same && ih_same {
                 return Ok((false, Some(cur_sh)));
             }
+            // Pure v1 -> v2 lock backfill on an untouched locked statement: populate
+            // `locked_interface_hash` without appending a spurious `StatementAction::Relock`
+            // revision in `autocrank audit`.
+            if sh_same && ev.locked_interface_hash.is_none() && interface_hash.is_some() {
+                ev.locked_interface_hash = interface_hash.clone();
+                return Ok((true, Some(cur_sh)));
+            }
+            let had_any_lock =
+                ev.locked_statement_hash.is_some() || ev.locked_interface_hash.is_some();
             let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
-            let action = if old_sh.is_some() {
+            ev.locked_interface_hash = interface_hash.clone();
+            let action = if had_any_lock {
                 StatementAction::Relock
             } else {
                 StatementAction::Lock
             };
-            let git_sha = git_head_if_file_clean(&ws.root, &card_rel);
+            let git_sha = resolve_git_sha();
             ev.append_statement_history(StatementHistoryEntry {
                 from_statement_hash: old_sh,
                 to_statement_hash: cur_sh.clone(),
