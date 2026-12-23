@@ -4,6 +4,7 @@
   var DATA;
   try { DATA = JSON.parse(rawEl.textContent || "{}"); } catch (_) { return; }
   var items = DATA.items || [];
+  var ambient = DATA.ambient || {};
   var threadSlug = DATA.thread_slug || "";
   var readOnly = !!DATA.read_only;
 
@@ -302,18 +303,45 @@
     } else if (emptyEl) emptyEl.hidden = true;
   }
 
+  function renderAmbientBoxHtml() {
+    var hasSa = !!(ambient.effective_assumptions_html && ambient.effective_assumptions_html.trim());
+    var defs = ambient.effective_defaults || {};
+    var defKeys = Object.keys(defs);
+    if (!hasSa && !defKeys.length) return "";
+    var editBtn = readOnly ? "" : '<button type="button" class="btn ctrl-sm" id="conv-edit-setup-btn">Edit setup</button>';
+    var saHtml = hasSa ? '<div class="conv-ambient-sa">' + ambient.effective_assumptions_html + '</div>' : "";
+    var defsHtml = defKeys.length
+      ? '<div class="conv-ambient-defs">' + defKeys.map(function (k) {
+          return '<span class="conv-def-pair"><code>' + esc(k) + '</code> = <span>' + esc(defs[k]) + '</span></span>';
+        }).join("") + '</div>'
+      : "";
+    return '<section class="conv-ambient-box" id="conv-ambient-box">' +
+      '<div class="conv-ambient-head"><h2>Standing setup</h2>' + editBtn + '</div>' +
+      saHtml + defsHtml + '</section>';
+  }
+
+  function wireAmbientButtons(root) {
+    if (!root || readOnly) return;
+    ["conv-edit-setup-btn", "conv-add-setup-btn", "conv-empty-setup"].forEach(function (id) {
+      var b = root.querySelector("#" + id);
+      if (b) b.addEventListener("click", openSetup);
+    });
+  }
+
   function renderIndex() {
     var root = document.getElementById("conv-index-root");
     if (!root) return;
-    if (!items.length) {
+    var ambHtml = renderAmbientBoxHtml();
+    if (!items.length && !ambHtml) {
       renderedBaseKey = null;
       root.innerHTML = '<div class="conv-empty">' +
         '<div class="conv-empty-title">No conventions defined yet</div>' +
         '<p class="small muted">Shared notation lives in <code>conventions.toml</code> and thread-local overrides live in <code>threads/' + esc(threadSlug) + '/conventions.toml</code>.</p>' +
-        (readOnly ? "" : '<div style="margin-top:12px"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button></div>') +
+        (readOnly ? "" : '<div class="conv-empty-actions"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button><button type="button" class="btn ctrl-sm" id="conv-empty-setup">+ Standing setup</button></div>') +
         '</div>';
       var emptyBtn = document.getElementById("conv-empty-add");
       if (emptyBtn) emptyBtn.addEventListener("click", openNew);
+      wireAmbientButtons(root);
       return;
     }
 
@@ -390,9 +418,15 @@
         hSub = m[1];
       }
 
-      html += '<div class="conv-index-head"><div><h1>' + esc(hTitle) + '</h1><p class="small muted">' + hSub + '</p></div></div>';
+      var addSetupBtn = (!readOnly && !ambHtml && state.facet.kind === "all")
+        ? '<button type="button" class="btn ctrl-sm" id="conv-add-setup-btn">+ Standing setup</button>'
+        : "";
+      html += '<div class="conv-index-head"><div><h1>' + esc(hTitle) + '</h1><p class="small muted">' + hSub + '</p></div>' + addSetupBtn + '</div>';
+      if (state.facet.kind === "all" && ambHtml) html += ambHtml;
       if (!list.length) {
-        html += '<div class="conv-empty-slice">No conventions match the current filter.</div>';
+        if (state.facet.kind !== "all" || !ambHtml) {
+          html += '<div class="conv-empty-slice">No conventions match the current filter.</div>';
+        }
       } else if (state.facet.kind === "all") {
         var loc = list.filter(function (x) { return x.scope !== "shared"; });
         var sh = list.filter(function (x) { return x.scope === "shared"; });
@@ -411,6 +445,9 @@
 
     root.innerHTML = html;
     root.dataset.gutterW = "0";
+    wireAmbientButtons(root);
+    var ambBox = root.querySelector("#conv-ambient-box");
+    if (ambBox) renderMath(ambBox);
     var entries = root.querySelectorAll(".conv-entry[data-conv-key]");
     if (typeof window.Autocrank.renderMathLazy === "function" && entries.length > 16) {
       var sc = document.getElementById("conv-index-scroll") || root.closest(".conv-index-scroll") || root;
@@ -758,10 +795,66 @@
     if (flAttn) flAttn.hidden = state.facet.kind !== "all";
   }
 
+  function populateSetupForm() {
+    if (readOnly) return;
+    var scEl = document.getElementById("conv-setup-scope");
+    var saEl = document.getElementById("conv-setup-sa");
+    var repWrap = document.getElementById("conv-setup-replace-wrap");
+    var repEl = document.getElementById("conv-setup-replace");
+    var defEl = document.getElementById("conv-setup-defaults");
+    var impEl = document.getElementById("conv-setup-impact");
+    var fileEl = document.getElementById("conv-setup-file-label");
+    if (!scEl || !saEl || !defEl) return;
+    var isShared = scEl.value === "shared";
+    saEl.value = isShared ? (ambient.root_assumptions || "") : (ambient.thread_assumptions || "");
+    if (repWrap) repWrap.hidden = isShared;
+    if (repEl) repEl.checked = !isShared && !!ambient.replace_root;
+    var defs = isShared ? (ambient.root_defaults || {}) : (ambient.thread_defaults || {});
+    defEl.value = Object.keys(defs).map(function (k) { return k + " = " + defs[k]; }).join("\n");
+    if (fileEl) fileEl.textContent = isShared ? "conventions.toml" : "threads/" + threadSlug + "/conventions.toml";
+    if (impEl) {
+      var act = isShared ? (ambient.root_active_cards || 0) : (ambient.thread_active_cards || 0);
+      var lck = isShared ? (ambient.root_locked_cards || 0) : (ambient.thread_locked_cards || 0);
+      impEl.textContent = "Scope covers " + act + " active card(s)" + (lck ? " (" + lck + " locked)" : "") + ". Changing standing setup or defaults re-hashes cards in scope.";
+    }
+  }
+
+  function renderConflictsPanel() {
+    var panel = document.getElementById("conv-conflicts-panel");
+    if (!panel) return;
+    var list = ambient.conflicts || [];
+    if (!list.length) {
+      panel.innerHTML = '<div class="conv-empty-slice">No convention conflicts with cited sources.</div>';
+      return;
+    }
+    panel.innerHTML = '<div class="conv-det-label">Cross-scope [defaults] conflicts (' + list.length + ')</div>' +
+      list.map(function (c) {
+        var rLbl = c.right_href
+          ? '<a href="' + esc(c.right_href) + '">' + esc(c.right_label) + '</a>'
+          : esc(c.right_label);
+        return '<div class="conv-warn-strip">' +
+          '<div class="conv-warn-title"><code>' + esc(c.key) + '</code></div>' +
+          '<div class="conv-warn-body">' + esc(c.left_label) + ': <code>' + esc(c.left_value) + '</code><br>' +
+          rLbl + ': <code>' + esc(c.right_value) + '</code></div></div>';
+      }).join("");
+  }
+
+  function openSetup() {
+    if (readOnly) return;
+    if ((state.tab === "edit" || state.tab === "new") && !confirmDiscardConvEdits("You have unsaved convention edits. Discard them and open standing setup?")) return;
+    state.tab = "setup";
+    state.armedAction = null;
+    ensureRightRailOpen();
+    syncTabs();
+    var sa = document.getElementById("conv-setup-sa");
+    if (sa) sa.focus();
+  }
+
   function syncTabs() {
     document.querySelectorAll(".rr-tab[data-conv-tab]").forEach(function (b) {
       var t = b.getAttribute("data-conv-tab");
       if (t === "new") b.hidden = state.tab !== "new";
+      if (t === "setup") b.hidden = state.tab !== "setup";
       if (t === "edit") b.hidden = readOnly || !curItem();
       var act = t === state.tab;
       b.classList.toggle("active", act);
@@ -772,12 +865,14 @@
     });
     if (state.tab === "details") renderDetails();
     else if (state.tab === "edit") populateEditForm();
+    else if (state.tab === "setup") populateSetupForm();
     else if (state.tab === "macros") renderMacrosPanel();
+    else if (state.tab === "conflicts") renderConflictsPanel();
   }
 
   function confirmDiscardConvEdits(msg) {
     if (!window.Autocrank.dirty) return true;
-    if (state.tab !== "edit" && state.tab !== "new") return true;
+    if (state.tab !== "edit" && state.tab !== "new" && state.tab !== "setup") return true;
     if (!window.confirm(msg)) return false;
     window.Autocrank.dirtyScope("ledger", false);
     return true;
@@ -789,10 +884,10 @@
   }
 
   function setTab(tab) {
-    if ((tab === "edit" || tab === "new") && readOnly) return;
+    if ((tab === "edit" || tab === "new" || tab === "setup") && readOnly) return;
     if (tab === state.tab) return;
     if (!confirmDiscardConvEdits("You have unsaved convention edits. Discard them and switch tabs?")) return;
-    if (tab !== "edit" && tab !== "new") window.Autocrank.dirtyScope("ledger", false);
+    if (tab !== "edit" && tab !== "new" && tab !== "setup") window.Autocrank.dirtyScope("ledger", false);
     state.tab = tab;
     state.armedAction = null;
     if (tab !== "edit") state.editTarget = "effective";
@@ -891,6 +986,8 @@
   }
   var ovAttn = document.getElementById("conv-attn-override");
   if (ovAttn) ovAttn.addEventListener("click", function () { setFacet("hygiene", "override"); });
+  var confAttn = document.getElementById("conv-attn-conflicts");
+  if (confAttn) confAttn.addEventListener("click", function () { setTab("conflicts"); });
   var flAttn = document.getElementById("conv-attn-flagged");
   if (flAttn) flAttn.addEventListener("click", function () { setFacet("hygiene", "flagged"); });
   var newBtn = document.getElementById("conv-new-btn");
@@ -900,11 +997,15 @@
     b.addEventListener("click", function () { setTab(b.getAttribute("data-conv-tab")); });
   });
 
-  // Guard SSE auto-reload whenever editing any input/textarea in Edit or New forms
-  ["conv-edit-form", "conv-new-form"].forEach(function (fid) {
+  // Guard SSE auto-reload whenever editing any input/textarea in Edit, New, or Setup forms
+  ["conv-edit-form", "conv-new-form", "conv-setup-form"].forEach(function (fid) {
     var f = document.getElementById(fid);
     if (f) f.addEventListener("input", function () { window.Autocrank.dirtyScope("ledger", true); });
   });
+  var setupScope = document.getElementById("conv-setup-scope");
+  if (setupScope) setupScope.addEventListener("change", populateSetupForm);
+  var setupCancel = document.getElementById("conv-setup-cancel");
+  if (setupCancel) setupCancel.addEventListener("click", function () { setTab("details"); });
 
   var editCancel = document.getElementById("conv-edit-cancel");
   if (editCancel) editCancel.addEventListener("click", function () { setTab("details"); });

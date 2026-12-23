@@ -6,11 +6,10 @@ use crate::refactor::{
     MoveCardsOutcome, MoveCardsPlan, execute_move_cards, plan_move_cards, promote_convention,
 };
 use crate::workspace::{
-    CardLinkField, DeadEndCardSpec, InitOptions, Workspace, add_convention, add_route,
-    add_shared_convention, create_card_from_title, create_dead_end_card,
-    create_thread_with_imports, find_executable, init_workspace_with_options, is_valid_slug,
-    migrate_routes, parse_claim_file, set_card_kind, set_claim_lifecycle, set_claim_priority,
-    slugify, unique_slug_in, update_claim_link, update_route,
+    CardLinkField, DeadEndCardSpec, InitOptions, Workspace, add_route, create_card_from_title,
+    create_dead_end_card, create_thread_with_imports, find_executable, init_workspace_with_options,
+    is_valid_slug, migrate_routes, parse_claim_file, set_card_kind, set_claim_lifecycle,
+    set_claim_priority, slugify, unique_slug_in, update_claim_link, update_route,
 };
 use crate::workspace_ops::{FromExcerptOptions, create_card_from_excerpt};
 use anyhow::{Result, anyhow, bail};
@@ -76,13 +75,24 @@ pub(crate) enum ConventionAction {
         /// Write to workspace-root `conventions.toml` shared across all threads
         #[arg(long)]
         shared: bool,
-        #[arg(long)]
+        /// Display symbol (optional when `--tex` is provided)
+        #[arg(long, default_value = "")]
         symbol: String,
-        #[arg(long, alias = "definition")]
+        /// Mathematical definition (optional for cosmetic macro-only entries with `--tex`)
+        #[arg(long, alias = "definition", default_value = "")]
         def: String,
         /// Optional KaTeX macro mapping as `\\macro=\\expansion`
         #[arg(long = "macro")]
         katex_macro: Option<String>,
+        /// Optional TeX macro expansion for `\<key>` (e.g. `\\mathcal{O}` for key `cO`)
+        #[arg(long)]
+        tex: Option<String>,
+        /// Optional Typst macro expansion for `<key>`
+        #[arg(long)]
+        typst: Option<String>,
+        /// Optional unhashed provenance ref (e.g. `@stacks/01MB`)
+        #[arg(long)]
+        origin: Option<String>,
         /// Optional original notation in the source paper (e.g. `D/E in kott5 §8`)
         #[arg(long = "source-notation")]
         source_notation: Option<String>,
@@ -93,6 +103,63 @@ pub(crate) enum ConventionAction {
         thread: String,
         /// Convention key to promote
         key: String,
+    },
+    /// List curated core `[defaults]` vocabulary keys and common tokens
+    Vocab,
+    /// Set or clear ambient `standing_assumptions` on workspace root, a thread, or a library source
+    SetAssumptions {
+        /// Thread slug (omit when `--shared` or `--source` is passed)
+        #[arg(conflicts_with_all = ["shared", "source"])]
+        thread: Option<String>,
+        /// Edit workspace-root `conventions.toml`
+        #[arg(long, conflicts_with = "source")]
+        shared: bool,
+        /// Edit a library source in `library/index.toml`
+        #[arg(long)]
+        source: Option<String>,
+        /// Standing assumptions text (omit with `--clear` to remove)
+        #[arg(long)]
+        text: Option<String>,
+        /// Clear `standing_assumptions`
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+        /// Replace workspace-root standing assumptions instead of appending (thread scope only)
+        #[arg(long, conflicts_with = "append_root")]
+        replace_root: bool,
+        /// Append after workspace-root standing assumptions (default; thread scope only)
+        #[arg(long, conflicts_with = "replace_root")]
+        append_root: bool,
+        /// Preview affected, stale, and locked cards without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Proceed even when locked cards' interface hashes change (interactive TTY only)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Set or clear a `[defaults]` key=value entry on workspace root, a thread, or a library source
+    SetDefault {
+        /// `<key>=<value>` assignment (or `<thread>` followed by `<key>=<value>` when targeting a thread)
+        first: String,
+        /// `<key>=<value>` assignment when `<first>` is a thread slug
+        second: Option<String>,
+        /// Edit workspace-root `conventions.toml`
+        #[arg(long, conflicts_with = "source")]
+        shared: bool,
+        /// Edit a library source in `library/index.toml`
+        #[arg(long)]
+        source: Option<String>,
+        /// Remove the named `[defaults]` key instead of setting a value
+        #[arg(long)]
+        unset: bool,
+        /// Acknowledge a custom domain-prefixed or non-core key without warning
+        #[arg(long)]
+        custom: bool,
+        /// Preview affected, stale, and locked cards without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Proceed even when locked cards' interface hashes change (interactive TTY only)
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -529,66 +596,290 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
     Ok(())
 }
 
+fn print_ambient_impact(
+    label: &str,
+    impact: &crate::workspace_ops::AmbientScopeImpact,
+    dry_run: bool,
+) {
+    let prefix = if dry_run { "Dry run" } else { "Impact" };
+    println!(
+        "{prefix} on `{label}`: {} active card(s) affected ({} stale, {} locked)",
+        impact.affected_cards, impact.stale_cards, impact.locked_cards
+    );
+    if !impact.locked_samples.is_empty() {
+        let extra = impact
+            .locked_cards
+            .saturating_sub(impact.locked_samples.len());
+        let tail = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        println!("  locked cards: {}{tail}", impact.locked_samples.join(", "));
+    }
+}
+
+fn enforce_ambient_lock_gate(
+    impact: &crate::workspace_ops::AmbientScopeImpact,
+    force: bool,
+) -> Result<()> {
+    if impact.locked_cards == 0 {
+        return Ok(());
+    }
+    crate::cli::require_human_tty("convention ambient edit affecting locked cards")?;
+    if !force {
+        bail!(
+            "refusing to change locked interface hash of {} card(s) ({}) without `--force` (or unlock affected cards first)",
+            impact.locked_cards,
+            impact.locked_samples.join(", ")
+        );
+    }
+    Ok(())
+}
+
+struct SetAssumptionsArgs {
+    thread: Option<String>,
+    shared: bool,
+    source: Option<String>,
+    text: Option<String>,
+    clear: bool,
+    replace_root: bool,
+    append_root: bool,
+    dry_run: bool,
+    force: bool,
+}
+
+struct SetDefaultArgs {
+    first: String,
+    second: Option<String>,
+    shared: bool,
+    source: Option<String>,
+    unset: bool,
+    custom: bool,
+    dry_run: bool,
+    force: bool,
+}
+
+fn print_convention_rows<'a>(
+    rows: impl IntoIterator<Item = (&'a str, &'a crate::model::Convention, &'static str)>,
+) {
+    for (k, cv, scope_lbl) in rows {
+        let m = cv
+            .effective_tex_macro(k)
+            .map(|(a, b)| format!(" [macro {a} -> {b}]"))
+            .unwrap_or_default();
+        let s = cv
+            .source_notation
+            .as_deref()
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| format!(" [source: {}]", x.trim()))
+            .unwrap_or_default();
+        println!(
+            "  {k:<18} {}: {}{scope_lbl}{s}{m}",
+            cv.display_symbol(k),
+            cv.definition
+        );
+    }
+}
+
+fn run_convention_list(
+    cli_root: Option<PathBuf>,
+    thread: Option<String>,
+    shared: bool,
+) -> Result<()> {
+    let root = resolve_root(cli_root)?;
+    let ws = Workspace::load(&root)?;
+    if shared || thread.is_none() {
+        if !ws.conventions.has_ambient_scope() && ws.conventions.symbols.is_empty() {
+            println!("No workspace-shared conventions in `conventions.toml`.");
+            return Ok(());
+        }
+        println!("== Shared workspace conventions (`conventions.toml`) ==");
+        if let Some(ref sa) = ws.conventions.standing_assumptions
+            && !sa.trim().is_empty()
+        {
+            println!("  standing_assumptions: {}", sa.trim());
+        }
+        if !ws.conventions.defaults.is_empty() {
+            let defs: Vec<String> = ws
+                .conventions
+                .defaults
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            println!("  defaults: {}", defs.join(", "));
+        }
+        print_convention_rows(
+            ws.conventions
+                .symbols
+                .iter()
+                .map(|(k, cv)| (k.as_str(), cv, "")),
+        );
+        return Ok(());
+    }
+    let Some(t) = thread else {
+        return Ok(());
+    };
+    let Some(td) = ws.threads.get(&t) else {
+        bail!("unknown thread `{t}`");
+    };
+    let scope =
+        crate::conventions::resolve_thread_ambient_scope(&ws.conventions, Some(&td.conventions));
+    let eff = ws.effective_conventions(&t);
+    if scope.is_empty() && eff.is_empty() {
+        println!("No conventions defined in `{t}` (or workspace root).");
+        return Ok(());
+    }
+    if let Some(ref sa) = scope.standing_assumptions {
+        println!("  standing_assumptions: {sa}");
+    }
+    if !scope.defaults.is_empty() {
+        let defs: Vec<String> = scope
+            .defaults
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("  defaults: {}", defs.join(", "));
+    }
+    print_convention_rows(eff.iter().map(|(k, (cv, is_shared, shadows))| {
+        let lbl = if *is_shared {
+            " [shared]"
+        } else if *shadows {
+            " [overrides shared]"
+        } else {
+            ""
+        };
+        (k.as_str(), *cv, lbl)
+    }));
+    Ok(())
+}
+
+fn run_convention_set_assumptions(
+    cli_root: Option<PathBuf>,
+    args: SetAssumptionsArgs,
+) -> Result<()> {
+    use crate::workspace_ops::{
+        AmbientScopePatch, AmbientScopeTarget, apply_ambient_scope_edit, preview_ambient_scope_edit,
+    };
+    if !args.clear && args.text.is_none() && !args.replace_root && !args.append_root {
+        bail!("pass `--text \"...\"`, `--clear`, `--replace-root`, or `--append-root`");
+    }
+    let root = resolve_root(cli_root)?;
+    let target = if args.shared {
+        AmbientScopeTarget::Shared
+    } else if let Some(ref sid) = args.source {
+        AmbientScopeTarget::Source(sid.as_str())
+    } else if let Some(ref th) = args.thread {
+        AmbientScopeTarget::Thread(th.as_str())
+    } else {
+        bail!("specify a `<thread>`, `--shared`, or `--source <id>`");
+    };
+    let patch = AmbientScopePatch {
+        standing_assumptions: if args.clear {
+            Some(None)
+        } else {
+            args.text.map(Some)
+        },
+        replace_root_assumptions: if args.replace_root {
+            Some(true)
+        } else if args.append_root {
+            Some(false)
+        } else {
+            None
+        },
+        ..Default::default()
+    };
+    let ws = Workspace::load(&root)?;
+    let impact = preview_ambient_scope_edit(&ws, target, &patch)?;
+    print_ambient_impact(&target.display_label(), &impact, args.dry_run);
+    if args.dry_run {
+        return Ok(());
+    }
+    enforce_ambient_lock_gate(&impact, args.force)?;
+    apply_ambient_scope_edit(&root, target, &patch)?;
+    println!(
+        "Updated standing assumptions in `{}`.",
+        target.display_label()
+    );
+    Ok(())
+}
+
+fn run_convention_set_default(cli_root: Option<PathBuf>, args: SetDefaultArgs) -> Result<()> {
+    use crate::workspace_ops::{
+        AmbientScopePatch, AmbientScopeTarget, apply_ambient_scope_edit, preview_ambient_scope_edit,
+    };
+    let root = resolve_root(cli_root)?;
+    let (target, raw_pair) = if args.shared {
+        if args.second.is_some() {
+            bail!("with `--shared`, pass only `<key>=<value>` (no thread slug)");
+        }
+        (AmbientScopeTarget::Shared, args.first.as_str())
+    } else if let Some(ref sid) = args.source {
+        if args.second.is_some() {
+            bail!("with `--source`, pass only `<key>=<value>` (no thread slug)");
+        }
+        (
+            AmbientScopeTarget::Source(sid.as_str()),
+            args.first.as_str(),
+        )
+    } else {
+        let pair = args.second.as_deref().ok_or_else(|| {
+            anyhow!(
+                "missing `<key>=<value>`: pass `<thread> <key>=<value>`, `--shared <key>=<value>`, or `--source <id> <key>=<value>`"
+            )
+        })?;
+        (AmbientScopeTarget::Thread(args.first.as_str()), pair)
+    };
+    let (k, v_opt) = if args.unset {
+        (raw_pair.trim().to_string(), None)
+    } else {
+        let (k, v) = raw_pair.split_once('=').ok_or_else(|| {
+            anyhow!("expected `<key>=<value>` (or pass `--unset <key>` to remove)")
+        })?;
+        let vt = v.trim();
+        if vt.is_empty() {
+            (k.trim().to_string(), None)
+        } else {
+            (k.trim().to_string(), Some(vt.to_string()))
+        }
+    };
+    let patch = AmbientScopePatch {
+        set_default: Some((k.clone(), v_opt.clone())),
+        ..Default::default()
+    };
+    let ws = Workspace::load(&root)?;
+    let impact = preview_ambient_scope_edit(&ws, target, &patch)?;
+    if !args.custom {
+        for w in &impact.warnings {
+            eprintln!("[WARN] {w}");
+        }
+    }
+    print_ambient_impact(&target.display_label(), &impact, args.dry_run);
+    if args.dry_run {
+        return Ok(());
+    }
+    enforce_ambient_lock_gate(&impact, args.force)?;
+    apply_ambient_scope_edit(&root, target, &patch)?;
+    if let Some(v) = v_opt {
+        println!(
+            "Set `[defaults]` `{k} = {v}` in `{}`.",
+            target.display_label()
+        );
+    } else {
+        println!(
+            "Removed `[defaults]` key `{k}` from `{}`.",
+            target.display_label()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run_convention_command(
     cli_root: Option<PathBuf>,
     action: ConventionAction,
 ) -> Result<()> {
     match action {
-        ConventionAction::List { thread, shared } => {
-            let root = resolve_root(cli_root)?;
-            let ws = Workspace::load(&root)?;
-            if shared || thread.is_none() {
-                if ws.conventions.symbols.is_empty() {
-                    println!("No workspace-shared conventions in `conventions.toml`.");
-                } else {
-                    println!("== Shared workspace conventions (`conventions.toml`) ==");
-                    for (k, cv) in &ws.conventions.symbols {
-                        let m = cv
-                            .katex_macro
-                            .as_ref()
-                            .map(|(a, b)| format!(" [macro {a} -> {b}]"))
-                            .unwrap_or_default();
-                        let s = cv
-                            .source_notation
-                            .as_deref()
-                            .filter(|x| !x.trim().is_empty())
-                            .map(|x| format!(" [source: {}]", x.trim()))
-                            .unwrap_or_default();
-                        println!("  {k:<18} {}: {}{s}{m}", cv.symbol, cv.definition);
-                    }
-                }
-            } else if let Some(t) = thread {
-                if !ws.threads.contains_key(&t) {
-                    bail!("unknown thread `{t}`");
-                }
-                let eff = ws.effective_conventions(&t);
-                if eff.is_empty() {
-                    println!("No conventions defined in `{t}` (or workspace root).");
-                } else {
-                    for (k, (cv, is_shared, shadows)) in eff {
-                        let scope = if is_shared {
-                            " [shared]"
-                        } else if shadows {
-                            " [overrides shared]"
-                        } else {
-                            ""
-                        };
-                        let m = cv
-                            .katex_macro
-                            .as_ref()
-                            .map(|(a, b)| format!(" [macro {a} -> {b}]"))
-                            .unwrap_or_default();
-                        let s = cv
-                            .source_notation
-                            .as_deref()
-                            .filter(|x| !x.trim().is_empty())
-                            .map(|x| format!(" [source: {}]", x.trim()))
-                            .unwrap_or_default();
-                        println!("  {k:<18} {}: {}{scope}{s}{m}", cv.symbol, cv.definition);
-                    }
-                }
-            }
-        }
+        ConventionAction::List { thread, shared } => run_convention_list(cli_root, thread, shared),
         ConventionAction::Add {
             first,
             second,
@@ -596,6 +887,9 @@ pub(crate) fn run_convention_command(
             symbol,
             def,
             katex_macro,
+            tex,
+            typst,
+            origin,
             source_notation,
         } => {
             let root = resolve_root(cli_root)?;
@@ -608,29 +902,31 @@ pub(crate) fn run_convention_command(
                 }
                 None => None,
             };
+            let input = crate::workspace::ConventionEntryInput {
+                symbol: &symbol,
+                definition: &def,
+                katex_macro: parsed_macro,
+                source_notation,
+                tex,
+                typst,
+                origin,
+            };
             if shared {
                 if second.is_some() {
                     bail!(
                         "with `--shared`, pass only `<key>` (no thread slug): `autocrank convention add --shared <key> --symbol ... --def ...`"
                     );
                 }
-                add_shared_convention(&root, &first, &symbol, &def, parsed_macro, source_notation)?;
+                crate::workspace::upsert_convention_entry(&root, None, &first, input)?;
                 println!("Saved shared convention `{first}` in `conventions.toml`");
             } else {
                 let key = second.ok_or_else(|| {
                     anyhow!("missing `<key>`: pass `<thread> <key>` or pass `--shared <key>`")
                 })?;
-                add_convention(
-                    &root,
-                    &first,
-                    &key,
-                    &symbol,
-                    &def,
-                    parsed_macro,
-                    source_notation,
-                )?;
+                crate::workspace::upsert_convention_entry(&root, Some(&first), &key, input)?;
                 println!("Saved convention `{key}` in `threads/{first}/conventions.toml`");
             }
+            Ok(())
         }
         ConventionAction::Promote { thread, key } => {
             let root = resolve_root(cli_root)?;
@@ -638,9 +934,70 @@ pub(crate) fn run_convention_command(
             println!(
                 "Promoted convention `{key}` from `threads/{thread}/conventions.toml` to `conventions.toml`"
             );
+            Ok(())
         }
+        ConventionAction::Vocab => {
+            println!("== Curated [defaults] vocabulary (opt-in; omitted keys hash zero bytes) ==");
+            for axis in crate::conventions::CORE_DEFAULT_AXES {
+                println!(
+                    "  {:<24} {}  [examples: {}]",
+                    axis.key,
+                    axis.summary,
+                    axis.values.join(" | ")
+                );
+            }
+            println!(
+                "\nCustom axes are always allowed via `<domain>.<key>` (e.g. `padic.cyclotomic_normalization = \"positive\"`)."
+            );
+            Ok(())
+        }
+        ConventionAction::SetAssumptions {
+            thread,
+            shared,
+            source,
+            text,
+            clear,
+            replace_root,
+            append_root,
+            dry_run,
+            force,
+        } => run_convention_set_assumptions(
+            cli_root,
+            SetAssumptionsArgs {
+                thread,
+                shared,
+                source,
+                text,
+                clear,
+                replace_root,
+                append_root,
+                dry_run,
+                force,
+            },
+        ),
+        ConventionAction::SetDefault {
+            first,
+            second,
+            shared,
+            source,
+            unset,
+            custom,
+            dry_run,
+            force,
+        } => run_convention_set_default(
+            cli_root,
+            SetDefaultArgs {
+                first,
+                second,
+                shared,
+                source,
+                unset,
+                custom,
+                dry_run,
+                force,
+            },
+        ),
     }
-    Ok(())
 }
 
 pub(crate) fn run_card_command(cli_root: Option<PathBuf>, action: ClaimAction) -> Result<()> {

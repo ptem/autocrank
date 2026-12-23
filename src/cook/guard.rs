@@ -393,32 +393,70 @@ async fn diff_conventions_file(
             format!("`{rel}`"),
         )
     };
-    if let Some(ref old_c) = old_conv {
-        match now_conv.as_ref() {
-            None => reasons.push(missing_msg),
-            Some(now_c) => {
-                for (k, old_v) in &old_c.symbols {
-                    match now_c.symbols.get(k) {
-                        None => reasons.push(format!(
-                            "{scope_label} convention `{k}` was deleted from {file_disp}"
-                        )),
-                        Some(now_v)
-                            if (
-                                old_v.symbol.trim(),
-                                old_v.definition.trim(),
-                                old_v.source_notation.as_deref().map(str::trim),
-                            ) != (
-                                now_v.symbol.trim(),
-                                now_v.definition.trim(),
-                                now_v.source_notation.as_deref().map(str::trim),
-                            ) =>
-                        {
-                            reasons.push(format!(
-                                "{scope_label} convention `{k}` was modified in {file_disp}"
-                            ));
-                        }
-                        Some(_) => {}
+    let empty_conv = ConventionsFile::default();
+    match (old_conv.as_ref(), now_conv.as_ref()) {
+        (Some(_), None) => reasons.push(missing_msg),
+        (None, None) => {}
+        (old_opt, Some(now_c)) => {
+            let old_c = old_opt.unwrap_or(&empty_conv);
+            fn norm_opt(s: Option<&str>) -> Option<&str> {
+                s.map(str::trim).filter(|x| !x.is_empty())
+            }
+            if norm_opt(old_c.standing_assumptions.as_deref())
+                != norm_opt(now_c.standing_assumptions.as_deref())
+            {
+                reasons.push(format!(
+                    "{scope_label} `standing_assumptions` was modified in {file_disp}"
+                ));
+            }
+            if old_c.replace_root_assumptions != now_c.replace_root_assumptions {
+                reasons.push(format!(
+                    "{scope_label} `replace_root_assumptions` was modified in {file_disp}"
+                ));
+            }
+            for (k, old_v) in &old_c.defaults {
+                match now_c.defaults.get(k) {
+                    None => reasons.push(format!(
+                        "{scope_label} convention default `{k}` was deleted from {file_disp}"
+                    )),
+                    Some(now_v) if old_v.trim() != now_v.trim() => reasons.push(format!(
+                        "{scope_label} convention default `{k}` was modified in {file_disp}"
+                    )),
+                    Some(_) => {}
+                }
+            }
+            for k in now_c.defaults.keys() {
+                if !old_c.defaults.contains_key(k) {
+                    reasons.push(format!(
+                        "{scope_label} convention default `{k}` was added to {file_disp}"
+                    ));
+                }
+            }
+            for (k, old_v) in &old_c.symbols {
+                match now_c.symbols.get(k) {
+                    None => reasons.push(format!(
+                        "{scope_label} convention `{k}` was deleted from {file_disp}"
+                    )),
+                    Some(now_v)
+                        if (
+                            old_v.symbol.trim(),
+                            old_v.definition.trim(),
+                            old_v.source_notation.as_deref().map(str::trim),
+                            old_v.tex.as_deref().map(str::trim),
+                            old_v.typst.as_deref().map(str::trim),
+                        ) != (
+                            now_v.symbol.trim(),
+                            now_v.definition.trim(),
+                            now_v.source_notation.as_deref().map(str::trim),
+                            now_v.tex.as_deref().map(str::trim),
+                            now_v.typst.as_deref().map(str::trim),
+                        ) =>
+                    {
+                        reasons.push(format!(
+                            "{scope_label} convention `{k}` was modified in {file_disp}"
+                        ));
                     }
+                    Some(_) => {}
                 }
             }
         }

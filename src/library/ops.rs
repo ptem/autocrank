@@ -1,11 +1,10 @@
 use super::scan::scan_source_artifacts_sync_preserving_pdf;
 use super::{
     MAX_TRANSCRIPT_BYTES, append_note_to_excerpt_body, canonicalize_whitespace, collect_tex_files,
-    collect_theorem_env_sets, excerpt_body_hash, excerpt_matches_source_tex,
-    extract_matching_env_blocks, load_library, mutate_library_index, resolve_local_pdf_blob,
-    safe_join_strict_child, split_excerpt_body, split_excerpt_frontmatter,
-    strip_leading_opt_bracket, strip_tex_comments, strip_tex_labels, validate_library_subpath,
-    validate_library_tex_dir, write_excerpt_verify_receipt,
+    collect_theorem_env_sets, excerpt_matches_source_tex, extract_matching_env_blocks,
+    load_library, mutate_library_index, resolve_local_pdf_blob, safe_join_strict_child,
+    split_excerpt_body, split_excerpt_frontmatter, strip_leading_opt_bracket, strip_tex_comments,
+    strip_tex_labels, validate_library_subpath, validate_library_tex_dir,
 };
 use crate::fsutil::{atomic_write_bytes, is_valid_slug, safe_join, serialize_toml_frontmatter};
 use crate::model::*;
@@ -263,7 +262,7 @@ pub fn edit_excerpt(
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, old_body) = split_excerpt_frontmatter(&raw)?;
     let (old_verbatim, old_notes) = split_excerpt_body(&old_body);
-    let old_hash = excerpt_body_hash(&old_verbatim);
+    let old_hash = super::excerpt_verify_hash_parts(&fm, &old_verbatim);
 
     if let Some(t) = opts.title.map(str::trim).filter(|s| !s.is_empty()) {
         fm.title = t.to_string();
@@ -318,18 +317,18 @@ pub fn edit_excerpt(
     }
 
     let (new_verbatim, _) = split_excerpt_body(&new_body);
-    let new_hash = excerpt_body_hash(&new_verbatim);
+    let new_hash = super::excerpt_verify_hash_parts(&fm, &new_verbatim);
     let body_changed = new_hash != old_hash;
     let mut auto_verified = false;
     if body_changed {
         if !fm.suspect && excerpt_matches_source_tex(root, source_id, &new_verbatim) {
             fm.status = ExcerptStatus::Verified;
             auto_verified = true;
-            write_excerpt_verify_receipt(
+            super::write_excerpt_verify_receipt_with_hash(
                 root,
                 source_id,
                 excerpt_slug,
-                &new_verbatim,
+                new_hash.clone(),
                 ExcerptVerifyMethod::OpenedTexExact,
                 None,
             )?;

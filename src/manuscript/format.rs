@@ -115,6 +115,7 @@ pub struct MacroConflict {
 #[derive(Debug, Clone, Default)]
 pub struct CollectedMacros {
     pub macros: BTreeMap<String, String>,
+    pub typst_macros: BTreeMap<String, String>,
     pub conflicts: Vec<MacroConflict>,
     pub skipped_invalid: Vec<String>,
 }
@@ -195,13 +196,21 @@ pub fn collect_manuscript_macros_with_backing(
         }
     }
 
+    let mut typst_by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
     // Always include workspace-root shared conventions if any card references them or for baseline notation.
-    for cv in ws.conventions.symbols.values() {
-        if let Some((ref cmd, ref exp)) = cv.katex_macro {
+    for (key, cv) in &ws.conventions.symbols {
+        if let Some((cmd, exp)) = cv.effective_tex_macro(key) {
             by_cmd
-                .entry(cmd.trim().to_string())
+                .entry(cmd)
                 .or_default()
-                .push(("shared".to_string(), exp.trim().to_string()));
+                .push(("shared".to_string(), exp));
+        }
+        if let Some((tname, texp)) = cv.effective_typst_macro(key) {
+            typst_by_name
+                .entry(tname)
+                .or_default()
+                .push(("shared".to_string(), texp));
         }
     }
 
@@ -211,16 +220,22 @@ pub fn collect_manuscript_macros_with_backing(
         };
         let cited = conv_keys_by_thread.get(th);
         for (key, cv) in &td.conventions.symbols {
-            let include = cited.is_none_or(|s| s.is_empty() || s.contains(key));
-            if include && let Some((ref cmd, ref exp)) = cv.katex_macro {
-                let cmd_trim = cmd.trim().to_string();
-                let exp_trim = exp.trim().to_string();
+            let include =
+                cv.is_cosmetic_only() || cited.is_none_or(|s| s.is_empty() || s.contains(key));
+            if include && let Some((cmd_trim, exp_trim)) = cv.effective_tex_macro(key) {
                 let entries = by_cmd.entry(cmd_trim).or_default();
                 // Thread override replaces workspace-root entry when this thread overrides root.
                 if ws.conventions.symbols.contains_key(key) {
                     entries.retain(|(src, _)| src != "shared");
                 }
                 entries.push((th.clone(), exp_trim));
+            }
+            if include && let Some((tname, texp)) = cv.effective_typst_macro(key) {
+                let entries = typst_by_name.entry(tname).or_default();
+                if ws.conventions.symbols.contains_key(key) {
+                    entries.retain(|(src, _)| src != "shared");
+                }
+                entries.push((th.clone(), texp));
             }
         }
     }
@@ -247,6 +262,11 @@ pub fn collect_manuscript_macros_with_backing(
             out.macros.insert(cmd, first_exp);
         }
     }
+    for (tname, entries) in typst_by_name {
+        if let Some((_, first_exp)) = entries.into_iter().next() {
+            out.typst_macros.insert(tname, first_exp);
+        }
+    }
     out
 }
 
@@ -260,24 +280,24 @@ pub fn workspace_katex_macros_map(
         let mut map = collect_manuscript_macros(ws, m).macros;
         // Also fold remaining workspace macros so unplaced card previews render cleanly.
         for td in ws.threads.values() {
-            for cv in td.conventions.symbols.values() {
-                if let Some((ref k, ref v)) = cv.katex_macro {
-                    map.entry(k.clone()).or_insert_with(|| v.clone());
+            for (key, cv) in &td.conventions.symbols {
+                if let Some((k, v)) = cv.effective_tex_macro(key) {
+                    map.entry(k).or_insert(v);
                 }
             }
         }
         return map;
     }
     let mut map = BTreeMap::new();
-    for cv in ws.conventions.symbols.values() {
-        if let Some((ref k, ref v)) = cv.katex_macro {
-            map.insert(k.clone(), v.clone());
+    for (key, cv) in &ws.conventions.symbols {
+        if let Some((k, v)) = cv.effective_tex_macro(key) {
+            map.insert(k, v);
         }
     }
     for td in ws.threads.values() {
-        for cv in td.conventions.symbols.values() {
-            if let Some((ref k, ref v)) = cv.katex_macro {
-                map.entry(k.clone()).or_insert_with(|| v.clone());
+        for (key, cv) in &td.conventions.symbols {
+            if let Some((k, v)) = cv.effective_tex_macro(key) {
+                map.entry(k).or_insert(v);
             }
         }
     }
@@ -296,7 +316,7 @@ pub fn render_preamble_block(
 ) -> String {
     match manifest.engine {
         ManuscriptEngine::Tex => render_tex_preamble(manifest, fmt, macros),
-        ManuscriptEngine::Typst => render_typst_preamble(manifest, fmt),
+        ManuscriptEngine::Typst => render_typst_preamble(manifest, fmt, macros),
     }
 }
 
@@ -442,7 +462,11 @@ pub fn uses_ams_document_class(fmt: &ResolvedManuscriptFormat) -> bool {
     }
 }
 
-fn render_typst_preamble(manifest: &PaperManifest, fmt: &ResolvedManuscriptFormat) -> String {
+fn render_typst_preamble(
+    manifest: &PaperManifest,
+    fmt: &ResolvedManuscriptFormat,
+    macros: &CollectedMacros,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
     let title_esc = manifest.title.replace('\\', "\\\\").replace('"', "\\\"");
     lines.push(format!("#set document(title: \"{title_esc}\")"));
@@ -462,6 +486,15 @@ fn render_typst_preamble(manifest: &PaperManifest, fmt: &ResolvedManuscriptForma
         }
     ));
     lines.push("#set heading(numbering: \"1.1\")".into());
+    if !macros.typst_macros.is_empty() {
+        lines.push(format!(
+            "// Shared macros from conventions.toml ({} symbol(s))",
+            macros.typst_macros.len()
+        ));
+        for (name, exp) in &macros.typst_macros {
+            lines.push(format!("#let {name} = {exp}"));
+        }
+    }
     if !fmt.extra_preamble.trim().is_empty() {
         for raw_line in fmt.extra_preamble.lines() {
             if !raw_line.trim_start().starts_with("// autocrank:") {

@@ -37,6 +37,9 @@ struct ConvShadowedShared {
     source_notation_html: String,
     macro_cmd: Option<String>,
     macro_exp: Option<String>,
+    tex: Option<String>,
+    typst: Option<String>,
+    origin: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +56,9 @@ struct ConvItemPayload {
     source_notation_html: String,
     macro_cmd: Option<String>,
     macro_exp: Option<String>,
+    tex: Option<String>,
+    typst: Option<String>,
+    origin: Option<String>,
     shadowed_shared: Option<ConvShadowedShared>,
     cards: Vec<ConvCardRef>,
     excerpts: Vec<ConvExcerptRef>,
@@ -66,11 +72,38 @@ struct SourceSummary {
 }
 
 #[derive(Serialize)]
+struct LedgerConflictPayload {
+    key: String,
+    left_label: String,
+    left_value: String,
+    right_label: String,
+    right_value: String,
+    right_href: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AmbientScopePayload {
+    root_assumptions: String,
+    thread_assumptions: String,
+    replace_root: bool,
+    effective_assumptions_html: String,
+    root_defaults: BTreeMap<String, String>,
+    thread_defaults: BTreeMap<String, String>,
+    effective_defaults: BTreeMap<String, String>,
+    thread_active_cards: usize,
+    thread_locked_cards: usize,
+    root_active_cards: usize,
+    root_locked_cards: usize,
+    conflicts: Vec<LedgerConflictPayload>,
+}
+
+#[derive(Serialize)]
 struct LedgerPayload {
     thread_slug: String,
     read_only: bool,
     threads: Vec<String>,
     sources: Vec<SourceSummary>,
+    ambient: AmbientScopePayload,
     items: Vec<ConvItemPayload>,
 }
 
@@ -89,6 +122,7 @@ fn short_source_title(citation: &str, id: &str) -> String {
 }
 
 fn build_shadowed(
+    key: &str,
     cv: &Convention,
     ws: &Workspace,
     thread_slug: &str,
@@ -112,9 +146,11 @@ fn build_shadowed(
     } else {
         maybe_rewrite(render_markdown_in_workspace(&src_tex, ws, thread_slug))
     };
+    let disp_sym = cv.display_symbol(key);
+    let eff_mac = cv.effective_tex_macro(key);
     ConvShadowedShared {
-        symbol_tex: cv.symbol.clone(),
-        symbol_html: render_convention_symbol_html(&cv.symbol),
+        symbol_tex: disp_sym.clone(),
+        symbol_html: render_convention_symbol_html(&disp_sym),
         definition_tex: cv.definition.clone(),
         definition_html: maybe_rewrite(render_markdown_in_workspace(
             &cv.definition,
@@ -123,8 +159,11 @@ fn build_shadowed(
         )),
         source_notation_tex: src_tex,
         source_notation_html: src_html,
-        macro_cmd: cv.katex_macro.as_ref().map(|(k, _)| k.clone()),
-        macro_exp: cv.katex_macro.as_ref().map(|(_, v)| v.clone()),
+        macro_cmd: eff_mac.as_ref().map(|(k, _)| k.clone()),
+        macro_exp: eff_mac.as_ref().map(|(_, v)| v.clone()),
+        tex: cv.tex.clone(),
+        typst: cv.typst.clone(),
+        origin: cv.origin.clone(),
     }
 }
 
@@ -372,12 +411,14 @@ fn build_ledger_items_and_sources(
             format!("conv-{key}")
         };
 
+        let disp_sym = cv.display_symbol(&key);
+        let eff_mac = cv.effective_tex_macro(&key);
         items.push(ConvItemPayload {
-            key,
+            key: key.clone(),
             scope,
             anchor,
-            symbol_tex: cv.symbol.clone(),
-            symbol_html: render_convention_symbol_html(&cv.symbol),
+            symbol_tex: disp_sym.clone(),
+            symbol_html: render_convention_symbol_html(&disp_sym),
             definition_tex: cv.definition.clone(),
             definition_html: maybe_rewrite(render_markdown_in_workspace(
                 &cv.definition,
@@ -386,9 +427,12 @@ fn build_ledger_items_and_sources(
             )),
             source_notation_tex: src_tex,
             source_notation_html: src_html,
-            macro_cmd: cv.katex_macro.as_ref().map(|(k, _)| k.clone()),
-            macro_exp: cv.katex_macro.as_ref().map(|(_, v)| v.clone()),
-            shadowed_shared: shadowed.map(|s| build_shadowed(s, ws, &td.slug, is_static)),
+            macro_cmd: eff_mac.as_ref().map(|(k, _)| k.clone()),
+            macro_exp: eff_mac.as_ref().map(|(_, v)| v.clone()),
+            tex: cv.tex.clone(),
+            typst: cv.typst.clone(),
+            origin: cv.origin.clone(),
+            shadowed_shared: shadowed.map(|s| build_shadowed(&key, s, ws, &td.slug, is_static)),
             cards,
             excerpts,
         });
@@ -397,7 +441,198 @@ fn build_ledger_items_and_sources(
     (items, active_sources.into_values().collect())
 }
 
-fn render_initial_ledger_index(slug: &str, items: &[ConvItemPayload], read_only: bool) -> String {
+fn build_ambient_scope_payload(
+    ws: &Workspace,
+    td: &ThreadData,
+    is_static: bool,
+) -> AmbientScopePayload {
+    let eff =
+        crate::conventions::resolve_thread_ambient_scope(&ws.conventions, Some(&td.conventions));
+    let eff_html = match eff.standing_assumptions.as_deref() {
+        Some(sa) => {
+            let rendered = render_markdown_in_workspace(sa, ws, &td.slug);
+            if is_static {
+                crate::markdown::rewrite_html_links(&rendered, 3)
+            } else {
+                rendered
+            }
+        }
+        None => String::new(),
+    };
+
+    let link_for = |abs: String| -> String {
+        if is_static {
+            format!("../../../{}/index.html", abs.trim_start_matches('/'))
+        } else {
+            format!(
+                "{abs}?t={}",
+                crate::web::types::percent_encode_query(&td.slug)
+            )
+        }
+    };
+
+    let mut cited_scopes: Vec<(String, crate::conventions::EffectiveAmbientScope)> = Vec::new();
+    let mut href_by_label: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_refs = std::collections::BTreeSet::new();
+    for doc in td.claims.values() {
+        if doc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
+            continue;
+        }
+        for raw_ref in &doc.frontmatter.sources {
+            let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
+            let dedup_key = match ex_opt {
+                Some(ex) => format!("{sid}#{ex}"),
+                None => sid.to_string(),
+            };
+            if !seen_refs.insert(dedup_key.clone()) {
+                continue;
+            }
+            let src_opt = ws.library.index.sources.get(sid);
+            if let Some(ex) = ex_opt {
+                if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                    let sc =
+                        crate::conventions::resolve_excerpt_ambient_scope(src_opt, &ed.frontmatter);
+                    if !sc.defaults.is_empty() {
+                        href_by_label.insert(
+                            dedup_key.clone(),
+                            link_for(format!("/library/{sid}/e/{ex}")),
+                        );
+                        cited_scopes.push((dedup_key, sc));
+                    }
+                }
+            } else if let Some(src) = src_opt {
+                let sc = crate::conventions::resolve_source_ambient_scope(src);
+                if !sc.defaults.is_empty() {
+                    href_by_label.insert(sid.to_string(), link_for(format!("/library/{sid}")));
+                    cited_scopes.push((sid.to_string(), sc));
+                }
+            }
+        }
+    }
+
+    let raw_conflicts = crate::conventions::detect_scope_default_conflicts(
+        &format!("thread {}", td.slug),
+        &eff,
+        &cited_scopes,
+    );
+    let conflicts = raw_conflicts
+        .into_iter()
+        .map(|c| {
+            let right_href = href_by_label.get(&c.right_scope).cloned();
+            LedgerConflictPayload {
+                key: c.key,
+                left_label: c.left_scope,
+                left_value: c.left_value,
+                right_label: c.right_scope,
+                right_value: c.right_value,
+                right_href,
+            }
+        })
+        .collect();
+
+    let count_thread = |t: &ThreadData| -> (usize, usize) {
+        let mut active = 0usize;
+        let mut locked = 0usize;
+        for (cid, doc) in &t.claims {
+            if doc.frontmatter.lifecycle == crate::model::Lifecycle::Active {
+                active += 1;
+                if t.evidence
+                    .get(cid)
+                    .is_some_and(|e| e.locked_interface_hash.is_some())
+                {
+                    locked += 1;
+                }
+            }
+        }
+        (active, locked)
+    };
+    let (thread_active_cards, thread_locked_cards) = count_thread(td);
+    let mut root_active_cards = 0usize;
+    let mut root_locked_cards = 0usize;
+    for otd in ws.threads.values() {
+        let (a, l) = count_thread(otd);
+        root_active_cards += a;
+        root_locked_cards += l;
+    }
+
+    AmbientScopePayload {
+        root_assumptions: ws
+            .conventions
+            .standing_assumptions
+            .clone()
+            .unwrap_or_default(),
+        thread_assumptions: td
+            .conventions
+            .standing_assumptions
+            .clone()
+            .unwrap_or_default(),
+        replace_root: td.conventions.replace_root_assumptions,
+        effective_assumptions_html: eff_html,
+        root_defaults: ws.conventions.defaults.clone(),
+        thread_defaults: td.conventions.defaults.clone(),
+        effective_defaults: eff.defaults,
+        thread_active_cards,
+        thread_locked_cards,
+        root_active_cards,
+        root_locked_cards,
+        conflicts,
+    }
+}
+
+fn render_ambient_scope_box(ambient: &AmbientScopePayload, read_only: bool) -> String {
+    let has_sa = !ambient.effective_assumptions_html.is_empty();
+    let has_defs = !ambient.effective_defaults.is_empty();
+    if !has_sa && !has_defs {
+        return String::new();
+    }
+    let edit_btn = if read_only {
+        String::new()
+    } else {
+        r#"<button type="button" class="btn ctrl-sm" id="conv-edit-setup-btn">Edit setup</button>"#
+            .to_string()
+    };
+    let sa_html = if has_sa {
+        format!(
+            r#"<div class="conv-ambient-sa">{}</div>"#,
+            ambient.effective_assumptions_html
+        )
+    } else {
+        String::new()
+    };
+    let defs_html = if has_defs {
+        let pairs: String = ambient
+            .effective_defaults
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    r#"<span class="conv-def-pair"><code>{}</code> = <span>{}</span></span>"#,
+                    escape_html(k),
+                    escape_html(v)
+                )
+            })
+            .collect();
+        format!(r#"<div class="conv-ambient-defs">{pairs}</div>"#)
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<section class="conv-ambient-box" id="conv-ambient-box">
+  <div class="conv-ambient-head">
+    <h2>Standing setup</h2>
+    {edit_btn}
+  </div>
+  {sa_html}
+  {defs_html}
+</section>"#
+    )
+}
+
+fn render_initial_ledger_index(
+    slug: &str,
+    items: &[ConvItemPayload],
+    ambient: &AmbientScopePayload,
+    read_only: bool,
+) -> String {
     let local_items: Vec<&ConvItemPayload> = items.iter().filter(|i| i.scope != "shared").collect();
     let shared_items: Vec<&ConvItemPayload> =
         items.iter().filter(|i| i.scope == "shared").collect();
@@ -406,12 +641,19 @@ fn render_initial_ledger_index(slug: &str, items: &[ConvItemPayload], read_only:
         .or_else(|| shared_items.first())
         .map(|i| i.key.as_str());
 
+    let ambient_html = render_ambient_scope_box(ambient, read_only);
+    let add_setup_btn = if !read_only && ambient_html.is_empty() {
+        r#"<button type="button" class="btn ctrl-sm" id="conv-add-setup-btn">+ Standing setup</button>"#
+    } else {
+        ""
+    };
+
     let mut html = String::new();
-    if items.is_empty() {
+    if items.is_empty() && ambient_html.is_empty() {
         let empty_cta = if read_only {
             String::new()
         } else {
-            r#"<div style="margin-top:12px"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button></div>"#.to_string()
+            r#"<div class="conv-empty-actions"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button><button type="button" class="btn ctrl-sm" id="conv-empty-setup">+ Standing setup</button></div>"#.to_string()
         };
         html.push_str(&format!(
             r#"<div class="conv-empty">
@@ -429,7 +671,8 @@ fn render_initial_ledger_index(slug: &str, items: &[ConvItemPayload], read_only:
     <h1>Index of notation</h1>
     <p class="small muted">Effective vocabulary for <code>{slug}</code>. Thread overrides supersede <code>conventions.toml</code>.</p>
   </div>
-</div>"#
+  {add_setup_btn}
+</div>{ambient_html}"#
     ));
     if !local_items.is_empty() {
         let rows: String = local_items
@@ -607,6 +850,36 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     </div>
   </form>
 </div>
+<div class="conv-panel" data-conv-panel="setup" hidden>
+  <form method="post" action="/t/{slug}/conventions/scope" id="conv-setup-form" class="form-stack conv-form" data-save-form="1" data-inline-save="1" data-dirty-scope="ledger">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <div class="conv-form-title">Standing setup &amp; defaults</div>
+    <label>Scope
+      <select name="scope" id="conv-setup-scope">
+        <option value="thread">Thread ({slug})</option>
+        <option value="shared">Shared (workspace root)</option>
+      </select>
+    </label>
+    <label>Standing assumptions (KaTeX Markdown)
+      <textarea name="standing_assumptions" id="conv-setup-sa" rows="4" placeholder="e.g. All rings are commutative with 1. Fix a prime p."></textarea>
+    </label>
+    <label class="conv-check-row" id="conv-setup-replace-wrap">
+      <input type="checkbox" name="replace_root_assumptions" id="conv-setup-replace" value="1" />
+      <span>Replace workspace-root assumptions instead of appending</span>
+    </label>
+    <label>Defaults (<code>key = value</code>, one per line)
+      <textarea name="defaults_text" id="conv-setup-defaults" rows="5" placeholder="rings = commutative_unital&#10;frobenius = geometric"></textarea>
+    </label>
+    <div class="small muted" id="conv-setup-impact"></div>
+    <div class="conv-form-foot">
+      <span class="small muted" id="conv-setup-file-label"></span>
+      <div class="conv-form-btns">
+        <button type="button" class="btn ctrl-sm" id="conv-setup-cancel">Cancel</button>
+        <button type="submit" class="btn primary ctrl-sm">Save setup</button>
+      </div>
+    </div>
+  </form>
+</div>
 <form method="post" action="/t/{slug}/conventions/delete" id="conv-delete-form" hidden>
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="scope" id="conv-del-scope" value="" />
@@ -634,8 +907,10 @@ pub fn render_ledger_page(
     let is_static = mode.is_static_export();
 
     let (items, sources) = build_ledger_items_and_sources(ws, td, is_static);
+    let ambient = build_ambient_scope_payload(ws, td, is_static);
     let threads: Vec<String> = ws.threads.keys().cloned().collect();
     let override_count = items.iter().filter(|i| i.scope == "override").count();
+    let conflict_count = ambient.conflicts.len();
     let flagged_count = items
         .iter()
         .filter(|i| {
@@ -646,7 +921,7 @@ pub fn render_ledger_page(
         .count();
     let macro_count = items.iter().filter(|i| i.macro_cmd.is_some()).count();
 
-    let initial_index_html = render_initial_ledger_index(&slug, &items, read_only);
+    let initial_index_html = render_initial_ledger_index(&slug, &items, &ambient, read_only);
     let legacy_sources_html = render_legacy_thread_sources(td, &slug, mode);
 
     let mut flash_html = String::new();
@@ -670,6 +945,18 @@ pub fn render_ledger_page(
                 "override"
             } else {
                 "overrides"
+            }
+        )
+    } else {
+        String::new()
+    };
+    let conflict_btn = if conflict_count > 0 {
+        format!(
+            r#"<button type="button" class="btn btn-warn ctrl-sm" id="conv-attn-conflicts">{conflict_count} {}</button>"#,
+            if conflict_count == 1 {
+                "conflict"
+            } else {
+                "conflicts"
             }
         )
     } else {
@@ -714,7 +1001,14 @@ pub fn render_ledger_page(
     let new_tab_btn = if read_only {
         String::new()
     } else {
-        r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="new" aria-selected="false" hidden>New</button>"#.to_string()
+        r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="new" aria-selected="false" hidden>New</button><button type="button" role="tab" class="rr-tab" data-conv-tab="setup" aria-selected="false" hidden>Setup</button>"#.to_string()
+    };
+    let conflicts_tab_btn = if conflict_count > 0 {
+        format!(
+            r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="conflicts" aria-selected="false">Conflicts<span class="rr-tab-count">{conflict_count}</span></button>"#
+        )
+    } else {
+        String::new()
     };
 
     // Real server-rendered POST forms (omitted completely in read-only mode to honor zero-POST-form invariant)
@@ -729,6 +1023,7 @@ pub fn render_ledger_page(
         read_only,
         threads,
         sources,
+        ambient,
         items,
     };
     let payload_json = crate::web::types::json_for_script(&payload);
@@ -753,6 +1048,7 @@ pub fn render_ledger_page(
         {group_seg}
       </div>
       <div class="conv-toolbar-right">
+        {conflict_btn}
         {ov_btn}
         {flag_btn}
         {new_btn}
@@ -770,12 +1066,14 @@ pub fn render_ledger_page(
       <button type="button" role="tab" class="rr-tab active" data-conv-tab="details" aria-selected="true">Details</button>
       {edit_tab_btn}
       <button type="button" role="tab" class="rr-tab" data-conv-tab="macros" aria-selected="false">Macros<span class="rr-tab-count" id="conv-macro-count">{macro_count}</span></button>
+      {conflicts_tab_btn}
       {new_tab_btn}
     </div>
     <div class="rr-body conv-inspector-body">
       <div class="conv-panel" data-conv-panel="details" id="conv-details-panel"></div>
       {mutation_forms_html}
       <div class="conv-panel" data-conv-panel="macros" id="conv-macros-panel" hidden></div>
+      <div class="conv-panel" data-conv-panel="conflicts" id="conv-conflicts-panel" hidden></div>
     </div>
   </aside>
 </div>

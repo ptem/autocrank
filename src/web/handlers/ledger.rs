@@ -7,9 +7,10 @@ use crate::web::state::AppState;
 use crate::web::types::percent_encode_query;
 use crate::web::views;
 use crate::workspace::{
-    add_convention, add_shared_convention, is_valid_slug, remove_convention,
-    remove_shared_convention,
+    ConventionEntryInput, is_valid_slug, remove_convention, remove_shared_convention,
+    upsert_convention_entry,
 };
+use crate::workspace_ops::{AmbientScopePatch, AmbientScopeTarget, apply_ambient_scope_edit};
 use axum::{
     Form,
     extract::{Path as AxPath, Query, State},
@@ -17,6 +18,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub async fn ledger_handler(
@@ -48,12 +50,33 @@ pub struct SaveConventionForm {
     #[serde(default)]
     scope: String,
     key: String,
+    #[serde(default)]
     symbol: String,
+    #[serde(default)]
     definition: String,
     #[serde(default)]
     source_notation: String,
     #[serde(default)]
     katex_macro: String,
+    #[serde(default)]
+    tex: String,
+    #[serde(default)]
+    typst: String,
+    #[serde(default)]
+    origin: String,
+}
+
+#[derive(Deserialize)]
+pub struct SaveAmbientScopeForm {
+    csrf: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    standing_assumptions: String,
+    #[serde(default)]
+    replace_root_assumptions: Option<String>,
+    #[serde(default)]
+    defaults_text: String,
 }
 
 pub async fn save_convention_handler(
@@ -84,8 +107,20 @@ pub async fn save_convention_handler(
     let sym_owned = form.symbol.replace("\r\n", "\n");
     let sym = sym_owned.trim();
     let def = form.definition.trim();
-    if key.is_empty() || sym.is_empty() || def.is_empty() {
-        return conv_err("Convention key, symbol, and definition are required");
+    let tex_opt = {
+        let t = form.tex.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    let typst_opt = {
+        let t = form.typst.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    let origin_opt = {
+        let t = form.origin.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    if key.is_empty() {
+        return conv_err("Convention key is required");
     }
     let katex_macro = if form.katex_macro.trim().is_empty() {
         None
@@ -99,17 +134,30 @@ pub async fn save_convention_handler(
     } else {
         return conv_err("Invalid KaTeX macro (expected `\\macro=\\expansion`)");
     };
+    if def.is_empty() && tex_opt.is_none() && typst_opt.is_none() && katex_macro.is_none() {
+        return conv_err("Convention requires a symbol and definition, or a TeX/Typst macro");
+    }
     let src_note = if form.source_notation.trim().is_empty() {
         None
     } else {
         Some(form.source_notation.trim().to_string())
     };
     let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
-    let res = if is_shared {
-        add_shared_convention(&state.root, key, sym, def, katex_macro, src_note)
-    } else {
-        add_convention(&state.root, &thread, key, sym, def, katex_macro, src_note)
+    let input = ConventionEntryInput {
+        symbol: sym,
+        definition: def,
+        katex_macro,
+        source_notation: src_note,
+        tex: tex_opt,
+        typst: typst_opt,
+        origin: origin_opt,
     };
+    let res = upsert_convention_entry(
+        &state.root,
+        (!is_shared).then_some(thread.as_str()),
+        key,
+        input,
+    );
     let anchor = if is_shared {
         format!("shared-conv-{}", percent_encode_query(key))
     } else {
@@ -121,6 +169,93 @@ pub async fn save_convention_handler(
             &format!("/t/{thread}/ledger?msg=Saved%20convention#{anchor}"),
         ),
         Err(e) => conv_err(&e.to_string()),
+    }
+}
+
+pub async fn save_ambient_scope_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<SaveAmbientScopeForm>,
+) -> Response {
+    if wants_json(&headers) {
+        if let Err(resp) = verify_mutation_json(&state, &headers, Some(&form.csrf)) {
+            return resp;
+        }
+    } else if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return save_err_response(&headers, StatusCode::BAD_REQUEST, "Invalid thread slug");
+    }
+    let ledger_url = format!("/t/{thread}/ledger");
+    let scope_err = |msg: &str| {
+        if wants_json(&headers) {
+            save_err_response(&headers, StatusCode::BAD_REQUEST, msg)
+        } else {
+            form_error_response(&headers, &ledger_url, StatusCode::BAD_REQUEST, msg)
+        }
+    };
+
+    let mut defaults = BTreeMap::new();
+    for (idx, raw_line) in form.defaults_text.replace("\r\n", "\n").lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return scope_err(&format!(
+                "Line {} in defaults must be `key = value`",
+                idx + 1
+            ));
+        };
+        let kt = k.trim();
+        let vt = v.trim().trim_matches('"');
+        if let Err(e) = crate::conventions::validate_default_assignment(kt, vt, true) {
+            return scope_err(&format!("Line {}: {e}", idx + 1));
+        }
+        defaults.insert(kt.to_string(), vt.to_string());
+    }
+
+    let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
+    let sa_clean = form.standing_assumptions.replace("\r\n", "\n");
+    let sa_opt = (!sa_clean.trim().is_empty()).then(|| sa_clean.trim().to_string());
+    let replace_root = if is_shared {
+        None
+    } else {
+        Some(
+            form.replace_root_assumptions
+                .as_deref()
+                .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")),
+        )
+    };
+    let patch = AmbientScopePatch {
+        standing_assumptions: Some(sa_opt),
+        replace_root_assumptions: replace_root,
+        replace_defaults: Some(defaults),
+        set_default: None,
+    };
+    let target = if is_shared {
+        AmbientScopeTarget::Shared
+    } else {
+        AmbientScopeTarget::Thread(&thread)
+    };
+    match apply_ambient_scope_edit(&state.root, target, &patch) {
+        Ok(impact) => {
+            let msg = if impact.affected_cards > 0 {
+                format!(
+                    "Saved standing setup ({} card(s) affected, {} stale, {} locked)",
+                    impact.affected_cards, impact.stale_cards, impact.locked_cards
+                )
+            } else {
+                "Saved standing setup".to_string()
+            };
+            save_ok_response(
+                &headers,
+                &format!("/t/{thread}/ledger?msg={}", percent_encode_query(&msg)),
+            )
+        }
+        Err(e) => scope_err(&e.to_string()),
     }
 }
 

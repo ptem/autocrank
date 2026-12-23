@@ -1230,9 +1230,14 @@ pub fn lint_card_markdown_file(raw: &str) -> Vec<KatexLintWarning> {
 }
 
 /// Lint a `ConventionsFile` (`conventions.toml` or `threads/<t>/conventions.toml`), checking
-/// each symbol, definition, and optional `katex_macro` expansion.
+/// standing assumptions, each symbol, definition, and optional `katex_macro`/`tex` expansion.
 pub fn lint_katex_conventions(conv: &crate::model::ConventionsFile) -> Vec<String> {
     let mut out = Vec::new();
+    if let Some(ref assump) = conv.standing_assumptions {
+        for w in lint_katex_markdown(assump) {
+            out.push(format!("standing_assumptions: {}", w.message));
+        }
+    }
     for (key, cv) in &conv.symbols {
         for w in lint_katex_markdown(&cv.symbol) {
             out.push(format!("convention `{key}` symbol: {}", w.message));
@@ -1252,6 +1257,10 @@ pub fn lint_katex_conventions(conv: &crate::model::ConventionsFile) -> Vec<Strin
                     "convention `{key}` katex_macro `{cmd}` expansion: {}",
                     w.message
                 ));
+            }
+        } else if let Some(ref exp) = cv.tex {
+            for w in lint_katex_math_expr(exp, false, 1) {
+                out.push(format!("convention `{key}` tex expansion: {}", w.message));
             }
         }
     }
@@ -1407,6 +1416,7 @@ $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
                 definition: "See $\\,^2$".into(),
                 source_notation: None,
                 katex_macro: Some(("noSlash".into(), "x_1_2".into())),
+                ..Default::default()
             },
         );
         let cw = lint_katex_conventions(&conv);

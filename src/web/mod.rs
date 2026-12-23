@@ -181,6 +181,11 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(ledger::save_convention_handler),
         ),
         (
+            "/t/{thread}/conventions/scope",
+            Method::POST,
+            post(ledger::save_ambient_scope_handler),
+        ),
+        (
             "/t/{thread}/conventions/delete",
             Method::POST,
             post(ledger::delete_convention_handler),

@@ -253,6 +253,8 @@ fn verbatim_tex_match_auto_verifies_opened_tex_environments_and_rejects_slices()
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         },
     );
     save_library_index(dir.path(), &idx).unwrap();
@@ -577,6 +579,8 @@ fn non_arxiv_parsers_locators_and_ssrf_guard() {
         text_cache: None,
         ref_note: String::new(),
         scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     let stacks_src = mk_src("https://stacks.math.columbia.edu");
     let kerodon_src = mk_src("https://kerodon.net");
@@ -620,6 +624,8 @@ fn non_arxiv_parsers_locators_and_ssrf_guard() {
         status: ExcerptStatus::Draft,
         context: vec![],
         conventions: vec![],
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
         suspect: false,
         erratum: None,
         superseded_by: None,
@@ -939,6 +945,8 @@ fn edit_library_source_migrates_legacy_pdf_url_guards_hosts_and_parse_errors() {
             bibtex: None,
             ref_note: "old note".to_string(),
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         },
     );
     save_library_index(root, &idx).unwrap();
@@ -1148,6 +1156,8 @@ fn duplicate_id_rejection_strict_host_guards_and_suspect_skip_in_next_unverified
         superseded_by: None,
         context: Vec::new(),
         conventions: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     assert_eq!(
         excerpt_canonical_url(&unrelated, &fm).as_deref(),
@@ -1390,6 +1400,8 @@ async fn library_ssrf_guard_rejects_private_and_non_https_urls() {
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         };
         let hyd_err = hydrate_url_pdf(root, "bad-src", &src)
             .await
@@ -1485,6 +1497,8 @@ async fn library_index_confinement_strict_writers_ssrf_and_safe_arxiv_unpack() {
         transcript: None,
         sha256: None,
         scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     assert!(
         hydrate_arxiv_source(root, "hostile", &hostile_arxiv)
@@ -1901,6 +1915,8 @@ fn opened_tex_exact_filters_conjecture_overrides_remark_names_and_comment_blocks
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         },
     );
     save_library_index(root, &idx).unwrap();
@@ -2061,6 +2077,8 @@ fn library_offline_edge_cases_render_cap_locators_xml_backfill_transcript_and_do
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         },
     );
     save_library_index(root, &idx).unwrap();
@@ -2121,6 +2139,8 @@ fn p0_verify_all_skips_flagged_search_uses_effective_status_and_evidence_skips_s
         transcript: None,
         sha256: None,
         scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     mutate_library_index(root, |idx| {
         idx.sources.insert("p1".into(), make_src("Paper 1"));

@@ -1,6 +1,7 @@
 mod audit;
 mod bibtex;
 mod cli;
+mod conventions;
 mod cook;
 mod crystallize;
 mod dag;
@@ -702,7 +703,16 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
                 "convention add --shared",
                 "workers must not mutate workspace-root `conventions.toml`",
             ),
-            ConventionAction::List { .. } | ConventionAction::Add { shared: false, .. } => Ok(()),
+            ConventionAction::SetAssumptions { dry_run: false, .. }
+            | ConventionAction::SetDefault { dry_run: false, .. } => refuse(
+                "convention set-assumptions/set-default",
+                "workers must not mutate ambient `standing_assumptions` or `[defaults]`",
+            ),
+            ConventionAction::List { .. }
+            | ConventionAction::Add { shared: false, .. }
+            | ConventionAction::Vocab
+            | ConventionAction::SetAssumptions { dry_run: true, .. }
+            | ConventionAction::SetDefault { dry_run: true, .. } => Ok(()),
         },
         Commands::RunCheck { sandbox, .. } => {
             if sandbox.as_deref().is_some_and(|raw| {

@@ -581,6 +581,110 @@ fn check_pre_thread_toml_violation(v: &Value, abs_target: &Path) -> Option<Strin
     None
 }
 
+fn conventions_toml_scope(rel: &Path) -> Option<Option<&str>> {
+    let comps: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if comps == ["conventions.toml"] {
+        return Some(None);
+    }
+    if comps.len() == 3 && comps[0] == "threads" && comps[2] == "conventions.toml" {
+        return Some(Some(comps[1]));
+    }
+    None
+}
+
+fn check_pre_conventions_toml_violation(
+    v: &Value,
+    ws_root: &Path,
+    abs_target: &Path,
+    scope_thread: Option<&str>,
+) -> Option<String> {
+    let mut ws = Workspace::load(ws_root).ok()?;
+    let mut locked_cards: Vec<(String, String)> = Vec::new();
+    for (th_slug, td) in &ws.threads {
+        if let Some(target_th) = scope_thread
+            && th_slug != target_th
+        {
+            continue;
+        }
+        for (cid, ev) in &td.evidence {
+            if ev.locked_interface_hash.is_some() && td.claims.contains_key(cid) {
+                locked_cards.push((th_slug.clone(), cid.clone()));
+            }
+        }
+    }
+    if locked_cards.is_empty() {
+        return None;
+    }
+
+    let existing = fs::read_to_string(abs_target).ok();
+    let simulated = match simulate_claude_edit(v, existing.as_deref()) {
+        Some(s) => s,
+        None => {
+            return Some(format!(
+                "Blocked by autocrank hook: could not simulate edit to `{}` safely while {} card(s) in scope are statement-locked (`LOCKED`).\n",
+                abs_target.display(),
+                locked_cards.len()
+            ));
+        }
+    };
+    let new_conv: crate::model::ConventionsFile = match toml::from_str(&simulated) {
+        Ok(c) => c,
+        Err(e) => {
+            return Some(format!(
+                "Blocked by autocrank hook: edit to `{}` produces invalid TOML ({e}) while {} card(s) in scope are statement-locked (`LOCKED`).\n",
+                abs_target.display(),
+                locked_cards.len()
+            ));
+        }
+    };
+
+    let old_eval = evaluate_workspace(&ws);
+    if let Some(th) = scope_thread {
+        if let Some(td) = ws.threads.get_mut(th) {
+            td.conventions = new_conv;
+        }
+    } else {
+        ws.conventions = new_conv;
+    }
+    let new_eval = evaluate_workspace(&ws);
+
+    let mut broken: Vec<String> = Vec::new();
+    for (th, cid) in &locked_cards {
+        let old_ih = old_eval.card(th, cid).map(|s| s.interface_hash.as_str());
+        let new_ih = new_eval.card(th, cid).map(|s| s.interface_hash.as_str());
+        if old_ih != new_ih {
+            broken.push(format!("{th}/{cid}"));
+        }
+    }
+    if !broken.is_empty() {
+        let sample = broken
+            .iter()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = if broken.len() > 4 {
+            format!(" (+{} more)", broken.len() - 4)
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "Blocked by autocrank hook: editing `{}` changes the locked interface hash of {} statement-locked (`LOCKED`) card(s): {sample}{extra}. Ask the repository owner to unlock affected card(s) first.\n",
+            scope_thread
+                .map(|t| format!("threads/{t}/conventions.toml"))
+                .unwrap_or_else(|| "conventions.toml".to_string()),
+            broken.len()
+        ));
+    }
+    None
+}
+
 fn card_slug_from_rel(rel: &Path) -> Option<(&str, &str)> {
     let comps: Vec<_> = rel
         .components()
@@ -1197,6 +1301,9 @@ fn collect_katex_post_warnings(ws_root: &Path, edited_rel: &Path, rel_str: &str)
             for w in crate::katex_lint::lint_katex_conventions(&conv) {
                 warnings.push(format!("{rel_str}: {w}"));
             }
+            for w in crate::conventions::lint_defaults_map(rel_str, &conv.defaults) {
+                warnings.push(w);
+            }
         }
     } else if is_card_path(edited_rel)
         && let Ok(raw) = fs::read_to_string(&abs_path)
@@ -1274,16 +1381,17 @@ fn collect_stale_post_warnings(
                 let mut stale_cards = Vec::new();
                 for (cid, doc) in &td.claims {
                     if doc.frontmatter.lifecycle == crate::model::Lifecycle::Active
-                        && !doc.frontmatter.conventions.is_empty()
                         && let Some(st) = ws_eval.card(th_slug, cid)
                         && st.state == EpistemicState::Stale
                     {
                         stale_cards.push(format!("{th_slug}/{cid}"));
                     }
                 }
-                if let Some(msg) =
-                    format_stale_preview("card(s) linking conventions now stale", &stale_cards, 4)
-                {
+                if let Some(msg) = format_stale_preview(
+                    "card(s) in thread now stale after convention edit",
+                    &stale_cards,
+                    4,
+                ) {
                     warnings.push(msg);
                 }
             } else {
@@ -1324,7 +1432,6 @@ fn collect_stale_post_warnings(
         for (th_slug, td) in &ws.threads {
             for (cid, doc) in &td.claims {
                 if doc.frontmatter.lifecycle == crate::model::Lifecycle::Active
-                    && !doc.frontmatter.conventions.is_empty()
                     && let Some(st) = ws_eval.card(th_slug, cid)
                     && st.state == EpistemicState::Stale
                 {
@@ -1333,7 +1440,7 @@ fn collect_stale_post_warnings(
             }
         }
         if let Some(msg) = format_stale_preview(
-            "card(s) linking shared conventions now stale",
+            "card(s) now stale after shared convention edit",
             &stale_cards,
             4,
         ) {
@@ -1561,6 +1668,19 @@ pub fn evaluate_hook(
                 }
             } else if is_thread_toml_path(&rel)
                 && let Some(err) = check_pre_thread_toml_violation(&parsed, &abs_target)
+            {
+                HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: err,
+                }
+            } else if let Some(scope_thread) = conventions_toml_scope(&rel)
+                && let Some(err) = check_pre_conventions_toml_violation(
+                    &parsed,
+                    &ws_root,
+                    &abs_target,
+                    scope_thread,
+                )
             {
                 HookOutcome {
                     exit_code: 2,
@@ -2845,6 +2965,64 @@ mod tests {
             card_slug_from_rel(Path::new("threads/main/cards/c1.MD")),
             Some(("main", "c1")),
             "card_slug_from_rel must handle uppercase .MD consistently with is_card_path"
+        );
+    }
+
+    #[test]
+    fn claude_pre_blocks_ambient_conventions_edit_affecting_locked_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "demo",
+            "main",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        crate::workspace::create_card(root, "main", "c1", "Claim 1", CardKind::Claim).unwrap();
+        let conv_path = root.join("threads/main/conventions.toml");
+        fs::write(&conv_path, "[defaults]\nfrobenius = \"geometric\"\n").unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws, "main", "c1", false).unwrap();
+
+        let blocked = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": conv_path,
+                    "old_string": "frobenius = \"geometric\"",
+                    "new_string": "frobenius = \"arithmetic\""
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(
+            blocked.exit_code, 2,
+            "ClaudePre must block ambient [defaults] edit breaking a LOCKED card"
+        );
+        assert!(blocked.stderr.contains("main/c1"));
+
+        // Adding a new unlinked symbol that does not change locked card's interface hash is allowed.
+        let allowed = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": conv_path,
+                    "old_string": "frobenius = \"geometric\"\n",
+                    "new_string": "frobenius = \"geometric\"\n\n[symbols.cO]\ntex = \"\\\\mathcal{O}\"\n"
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(
+            allowed.exit_code, 0,
+            "adding unlinked cosmetic symbol must not be blocked: {}",
+            allowed.stderr
         );
     }
 

@@ -478,11 +478,11 @@ pub fn run_referee_prechecks(
     // but omitted from frontmatter `conventions = [...]`
     let full_math = format!("{}\n{}", doc.statement_section, combined_proof);
     for (key, (conv, is_shared, _)) in ws.effective_conventions(&td.slug) {
-        if doc.frontmatter.conventions.iter().any(|k| k == &key) {
+        if conv.is_cosmetic_only() || doc.frontmatter.conventions.iter().any(|k| k == &key) {
             continue;
         }
-        if let Some((ref macro_name, _)) = conv.katex_macro
-            && contains_tex_macro(&full_math, macro_name)
+        if let Some((macro_name, _)) = conv.effective_tex_macro(&key)
+            && contains_tex_macro(&full_math, &macro_name)
         {
             let scope = if is_shared { "shared" } else { "thread" };
             report.warnings.push(PrecheckFinding {

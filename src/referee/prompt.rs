@@ -344,12 +344,52 @@ struct PromptCtx<'a> {
     cited_sources: Option<Vec<(String, crate::library::ParsedSourceMeta)>>,
 }
 
+fn render_ambient_scope_section(ctx: &PromptCtx<'_>, out: &mut String, corpus: &mut AuditCorpus) {
+    let scope = crate::conventions::resolve_thread_ambient_scope(
+        &ctx.ws.conventions,
+        Some(&ctx.thread.conventions),
+    );
+    if scope.is_empty() {
+        return;
+    }
+    out.push_str("## Standing setup and defaults (ambient for this thread)\n");
+    if let Some(ref assump) = scope.standing_assumptions {
+        let line = format!("Standing assumptions: {assump}");
+        push_anchored_bullet(
+            out,
+            ctx.use_anchors.then_some(&mut *corpus),
+            "CONV",
+            &line,
+            "- ",
+            "  ",
+        );
+    }
+    if !scope.defaults.is_empty() {
+        let pairs: Vec<String> = scope
+            .defaults
+            .iter()
+            .map(|(k, v)| format!("`{k} = {v}`"))
+            .collect();
+        let line = format!("Defaults: {}", pairs.join(", "));
+        push_anchored_bullet(
+            out,
+            ctx.use_anchors.then_some(&mut *corpus),
+            "CONV",
+            &line,
+            "- ",
+            "  ",
+        );
+    }
+    out.push('\n');
+}
+
 fn render_conventions_section(
     ctx: &PromptCtx<'_>,
     claim_id: Option<&str>,
     out: &mut String,
     corpus: &mut AuditCorpus,
 ) -> BTreeSet<(Option<String>, String)> {
+    render_ambient_scope_section(ctx, out, corpus);
     let thread_slug = ctx.thread.slug.as_str();
     let eff_convs = ctx.ws.effective_conventions(thread_slug);
     let target_claim = claim_id.and_then(|cid| ctx.thread.claims.get(cid));
@@ -401,7 +441,11 @@ fn render_conventions_section(
                     cv.source_notation.as_deref(),
                     ctx.cited_sources.as_deref(),
                 );
-                let entry = format!("`{k}` ({}): {}{scope}{src}", cv.symbol, cv.definition);
+                let entry = format!(
+                    "`{k}` ({}): {}{scope}{src}",
+                    cv.display_symbol(k),
+                    cv.definition
+                );
                 push_anchored_bullet(
                     out,
                     ctx.use_anchors.then_some(&mut *corpus),
@@ -442,8 +486,7 @@ fn render_unlinked_convention_hint(
             continue;
         }
         let macro_hit = cv
-            .katex_macro
-            .as_ref()
+            .effective_tex_macro(k)
             .is_some_and(|(cmd, _)| used_cmds.contains(cmd.as_str()));
         if macro_hit {
             matched.push(k.as_str());
@@ -1009,13 +1052,121 @@ fn render_convention_override_deltas(
     handled
 }
 
+fn render_cited_ambient_scopes_and_conflicts(
+    ctx: &PromptCtx<'_>,
+    claim: &ClaimDoc,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    let mut cited_scopes: Vec<(String, crate::conventions::EffectiveAmbientScope)> = Vec::new();
+    let mut seen_labels: BTreeSet<String> = BTreeSet::new();
+    for raw_ref in &claim.frontmatter.sources {
+        let (sid, ex_opt) = parse_source_ref(raw_ref);
+        let lsrc = ctx.ws.library.index.sources.get(sid);
+        let (label, sc) = if let Some(ex_slug) = ex_opt
+            && let Some(ex_doc) = ctx
+                .ws
+                .library
+                .excerpts
+                .get(sid)
+                .and_then(|m| m.get(ex_slug))
+        {
+            let inline =
+                crate::conventions::resolve_excerpt_ambient_scope(None, &ex_doc.frontmatter);
+            if inline.is_empty() {
+                (
+                    format!("source `{sid}`"),
+                    lsrc.map(crate::conventions::resolve_source_ambient_scope)
+                        .unwrap_or_default(),
+                )
+            } else {
+                (
+                    format!("excerpt `{sid}#{ex_slug}`"),
+                    crate::conventions::resolve_excerpt_ambient_scope(lsrc, &ex_doc.frontmatter),
+                )
+            }
+        } else {
+            (
+                format!("source `{sid}`"),
+                lsrc.map(crate::conventions::resolve_source_ambient_scope)
+                    .unwrap_or_default(),
+            )
+        };
+        if !sc.is_empty() && seen_labels.insert(label.clone()) {
+            cited_scopes.push((label, sc));
+        }
+    }
+    if cited_scopes.is_empty() {
+        return;
+    }
+
+    let target_scope = crate::conventions::resolve_thread_ambient_scope(
+        &ctx.ws.conventions,
+        Some(&ctx.thread.conventions),
+    );
+    let target_label = format!("thread `{}`", ctx.thread.slug);
+    let conflicts = crate::conventions::detect_scope_default_conflicts(
+        &target_label,
+        &target_scope,
+        &cited_scopes,
+    );
+    if !conflicts.is_empty() {
+        out.push_str("### Convention conflicts (explicit contradictions; verify translation)\n");
+        for c in &conflicts {
+            let line = format!(
+                "`{}` differs: {} uses `{}` vs {} uses `{}`",
+                c.key, c.left_scope, c.left_value, c.right_scope, c.right_value
+            );
+            push_anchored_bullet(
+                out,
+                ctx.use_anchors.then_some(&mut *corpus),
+                "CONV",
+                &line,
+                "- ",
+                "  ",
+            );
+        }
+        out.push('\n');
+    }
+
+    out.push_str("### Standing assumptions of cited sources (unset defaults are unspecified, not contradictory)\n");
+    for (label, sc) in &cited_scopes {
+        let mut parts = Vec::new();
+        if let Some(ref assump) = sc.standing_assumptions {
+            parts.push(assump.clone());
+        }
+        if !sc.defaults.is_empty() {
+            let defs: Vec<String> = sc
+                .defaults
+                .iter()
+                .map(|(k, v)| format!("`{k} = {v}`"))
+                .collect();
+            parts.push(format!("defaults: {}", defs.join(", ")));
+        }
+        if !parts.is_empty() {
+            let line = format!("{label}: {}", parts.join(" | "));
+            push_anchored_bullet(
+                out,
+                ctx.use_anchors.then_some(&mut *corpus),
+                "CONV",
+                &line,
+                "- ",
+                "  ",
+            );
+        }
+    }
+    out.push('\n');
+}
+
 fn render_excerpt_shared_convs(
     ctx: &PromptCtx<'_>,
+    claim: &ClaimDoc,
     excerpt_shared_convs: &BTreeSet<String>,
     emitted_convs: &BTreeSet<(Option<String>, String)>,
     out: &mut String,
     corpus: &mut AuditCorpus,
 ) {
+    render_cited_ambient_scopes_and_conflicts(ctx, claim, out, corpus);
     if excerpt_shared_convs.is_empty() {
         return;
     }
@@ -1094,9 +1245,9 @@ fn render_used_macro_expansions(
         match scope_opt {
             None => {
                 if let Some(cv) = ctx.ws.conventions.symbols.get(ck)
-                    && let Some((cmd, exp)) = &cv.katex_macro
+                    && let Some((cmd, exp)) = cv.effective_tex_macro(ck)
                 {
-                    record(cmd, exp, "shared".into());
+                    record(&cmd, &exp, "shared".into());
                 }
             }
             Some(t) => {
@@ -1105,18 +1256,32 @@ fn render_used_macro_expansions(
                     .threads
                     .get(t)
                     .and_then(|td| td.conventions.symbols.get(ck))
-                    && let Some((cmd, exp)) = &cv.katex_macro
+                    && let Some((cmd, exp)) = cv.effective_tex_macro(ck)
                 {
-                    record(cmd, exp, format!("thread `{t}`"));
+                    record(&cmd, &exp, format!("thread `{t}`"));
                 }
             }
         }
     }
     for ck in excerpt_shared_convs {
         if let Some(cv) = ctx.ws.conventions.symbols.get(ck)
-            && let Some((cmd, exp)) = &cv.katex_macro
+            && let Some((cmd, exp)) = cv.effective_tex_macro(ck)
         {
-            record(cmd, exp, "shared".into());
+            record(&cmd, &exp, "shared".into());
+        }
+    }
+    // Also expand purely cosmetic shorthand macros (unhashed `tex`-only entries in thread/root)
+    // when they literally appear in the packet corpus.
+    for (k, (cv, is_shared, _)) in ctx.ws.effective_conventions(&ctx.thread.slug) {
+        if cv.is_cosmetic_only()
+            && let Some((cmd, exp)) = cv.effective_tex_macro(&k)
+        {
+            let lbl = if is_shared {
+                "shared".to_string()
+            } else {
+                format!("thread `{}`", ctx.thread.slug)
+            };
+            record(&cmd, &exp, lbl);
         }
     }
 
@@ -1293,7 +1458,14 @@ fn render_cited_sources_and_excerpts(
     }
 
     out.push('\n');
-    render_excerpt_shared_convs(ctx, &excerpt_shared_convs, emitted_convs, out, corpus);
+    render_excerpt_shared_convs(
+        ctx,
+        claim,
+        &excerpt_shared_convs,
+        emitted_convs,
+        out,
+        corpus,
+    );
     excerpt_shared_convs
 }
 

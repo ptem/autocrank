@@ -196,6 +196,10 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         "/t/{thread}/conventions/save" => {
             (form, format!("csrf={csrf}&key=k&symbol=s&definition=d"))
         }
+        "/t/{thread}/conventions/scope" => (
+            form,
+            format!("csrf={csrf}&scope=thread&standing_assumptions=Fix+p&defaults_text=frobenius%3Dgeometric"),
+        ),
         "/t/{thread}/conventions/delete" | "/t/{thread}/conventions/promote" => {
             (form, format!("csrf={csrf}&key=k"))
         }
