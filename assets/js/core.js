@@ -1120,7 +1120,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var esc = (window.Autocrank.dom && window.Autocrank.dom.esc) || function (s) { return String(s || ""); };
 
     var spoolA = t.closest("a.wikilink[data-spool-ref]");
-    if (spoolA) {
+    if (spoolA && !spoolA.closest("#lib-spools-detail")) {
       var refStr = spoolA.getAttribute("data-spool-ref");
       if (!refStr) return;
       if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }

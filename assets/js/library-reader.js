@@ -1415,16 +1415,17 @@
   /* ---------- Keyboard Shortcuts Modal ---------- */
   L.openShortcutsModal = function () {
     var rows = [
-      ["1 / 2 / 3", "Switch between Sources, Excerpts, and Verify"],
-      ["/", "Focus library search (↑/↓ move, Enter opens)"],
+      ["1 / 2 / 3 / 4", "Switch between Sources, Excerpts, Verify, and Spools"],
+      ["/", "Focus search in current tab"],
       ["[", "Collapse or expand left rail in Excerpts / Verify"],
       ["p", "Focus Jump to source in Excerpts rail"],
-      ["j / k", "Move down / up in Sources or Verify"],
+      ["j / k", "Move down / up in Sources, Verify, or Spools"],
+      ["Alt+← / Alt+→", "Step Back / Forward along Spools reading trail"],
       ["Space", "Stage active excerpt in Verify"],
       ["← / →", "Step PDF page in Verify (or Quick-View PDF)"],
       ["u", "Set excerpt page to currently viewed page in Verify"],
       ["Cmd/Ctrl+Enter", "Save active editor or open Review & sign"],
-      ["Esc", "Close dialog, popover, editor, or preview"]
+      ["Esc", "Close dialog, popover, inline peeks, editor, or preview"]
     ];
     var body = '<table class="lib-kbd-table"><tbody>' + rows.map(function (r) {
       return '<tr><td class="mono" style="width:140px;font-weight:600">' + esc(r[0]) + "</td><td>" + esc(r[1]) + "</td></tr>";
@@ -1437,6 +1438,8 @@
     var dlg = L.byId("lib-add-dialog");
     if (!dlg) return;
     var activeTab = tab || "quick";
+    var tabsBar = dlg.querySelector(".lib-dialog-tabs");
+    if (tabsBar) tabsBar.hidden = activeTab === "spool";
     dlg.querySelectorAll("[data-lib-add-tab]").forEach(function (b) {
       var on = b.getAttribute("data-lib-add-tab") === activeTab;
       b.classList.toggle("active", on); b.setAttribute("aria-selected", on ? "true" : "false");

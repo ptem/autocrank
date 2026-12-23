@@ -312,7 +312,8 @@
       triggerText: "",
       items: [],
       idx: 0,
-      enterAccepts: true
+      enterAccepts: true,
+      conflictMode: false
     };
     var atTimer = null;
     var atAbort = null;
@@ -396,13 +397,30 @@
           window.Autocrank.macros["\\" + data.key] = data.tex;
           if (cfg.symbolOrigins) {
             cfg.symbolOrigins["\\" + data.key] = {
-              key: data.key, tex: data.tex, definition: it.sub || "", origin: data.origin || ""
+              key: data.key, tex: data.tex, definition: it.spoolDef || it.sub || "", origin: data.origin || ""
             };
+          }
+          if (ta && ta.isConnected) {
+            try { ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
           }
         }
         showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to conventions.toml", function () {
           if (ta && it.tex && ta.value.slice(startPos, startPos + insertedText.length) === insertedText) {
             insertTextareaText(ta, startPos, startPos + insertedText.length, it.tex, 0);
+          }
+          if (th && data.key && window.Autocrank.csrf) {
+            var body = new URLSearchParams({ csrf: window.Autocrank.csrf, scope: "thread", key: data.key });
+            fetch("/t/" + encodeURIComponent(th) + "/conventions/delete", {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
+              body: body.toString()
+            }).then(function () {
+              if (window.Autocrank.macros) delete window.Autocrank.macros["\\" + data.key];
+              if (cfg.symbolOrigins) delete cfg.symbolOrigins["\\" + data.key];
+              if (ta && ta.isConnected) {
+                try { ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
+              }
+            }).catch(function () {});
           }
         });
       }).catch(function (err) {
@@ -412,12 +430,15 @@
 
     function matchAtTrigger(ta, ctx) {
       if (ctx.inCode || ctx.inFrontmatter) return null;
-      var m = /(?:^|[\s(\[{,;:="'$^_+\-*/&|\\])@([A-Za-z0-9_.:/-]*)$/.exec(ctx.before);
+      var m = ctx.inMath
+        ? /(?:^|[\s(\[{,;:="'$^_+\-*/&|\\])@([A-Za-z0-9_.:/-]*)$/.exec(ctx.before)
+        : /(?:^|[\s(\[{,;:="'$^_+\-*/&|\\])@([A-Za-z0-9_.:/-][A-Za-z0-9_.:/\- ]{0,42}|)$/.exec(ctx.before);
       if (!m) return null;
       var q = m[1] || "";
+      if (!ctx.inMath && (q.indexOf("  ") !== -1 || q.trim().split(/\s+/).length > 5)) return null;
       var start = ctx.pos - q.length - 1;
       if (start < 0) return null;
-      return { q: q, start: start, end: ctx.pos, inMath: !!ctx.inMath };
+      return { q: q.trim(), start: start, end: ctx.pos, inMath: !!ctx.inMath };
     }
 
     function buildAtItems(data, mode, inMath) {
@@ -442,7 +463,12 @@
             mount: s.mount || "",
             stem: s.stem,
             tex: s.tex || "",
+            spoolDef: s.definition || "",
             alreadyAdopted: !!s.already_adopted,
+            adoptionStatus: s.adoption_status || (s.already_adopted ? "matched" : "none"),
+            localTex: s.local_tex || "",
+            localDef: s.local_definition || "",
+            suggestedAlias: s.suggested_alias || ((s.mount || "spool").replace(/-/g, "_") + "_" + s.stem),
             cursorBack: 0
           });
         });
@@ -539,6 +565,61 @@
       state.ta = null;
       state.items = [];
       state.idx = 0;
+      state.conflictMode = false;
+    }
+
+    function openSymbolConflictChooser(ta, it, startPos, endPos) {
+      ensureMounted(ta);
+      state.conflictMode = true;
+      var mode = detectEditorMode(ta);
+      var defAlias = it.suggestedAlias || (it.mount.replace(/-/g, "_") + "_" + it.stem);
+      var localDesc = it.localTex || it.localDef || "(custom local definition)";
+      var spoolDesc = it.tex || it.spoolDef || ("\\" + it.stem);
+      pop.innerHTML = '<div class="ms-pop-head mono">CONFLICT ON \\' + escHtml(it.stem) + ' (@' + escHtml(it.mount) + ')</div>'
+        + '<div class="ac-conflict-card">'
+        + '<div class="ac-conflict-row"><span class="mono small muted">Local</span><code class="mono small truncate">' + escHtml(localDesc) + '</code></div>'
+        + '<div class="ac-conflict-row"><span class="mono small muted">@' + escHtml(it.mount) + '</span><code class="mono small truncate">' + escHtml(spoolDesc) + '</code></div>'
+        + '<label class="ac-conflict-alias"><span class="small muted">Alias name</span>'
+        + '<input type="text" class="ctrl-xs mono" data-ac-conflict-alias="1" value="' + escHtml(defAlias) + '" autocomplete="off" /></label>'
+        + '<div class="ac-conflict-acts">'
+        + '<button type="button" class="ctrl-xs primary" data-ac-conflict-act="alias">Adopt alias</button>'
+        + (it.tex ? '<button type="button" class="ctrl-xs" data-ac-conflict-act="raw">Insert raw TeX</button>' : '')
+        + '<button type="button" class="ctrl-xs ghost" data-ac-conflict-act="cancel">Cancel</button>'
+        + '</div></div>';
+      pop.hidden = false;
+      position(ta);
+      var aliasInp = pop.querySelector("[data-ac-conflict-alias]");
+      var runAlias = function () {
+        var raw = ((aliasInp && aliasInp.value) || defAlias).trim().replace(/^\\+/, "");
+        if (!raw) return;
+        var insTxt = mode === "typst" ? raw : ("\\" + raw);
+        close();
+        insertTextareaText(ta, startPos, endPos, insTxt, 0);
+        adoptSymbolInBackground(ta, it, startPos, insTxt, raw);
+      };
+      var runRaw = function () {
+        var rawTxt = it.tex || ("\\" + it.stem);
+        close();
+        insertTextareaText(ta, startPos, endPos, rawTxt, 0);
+      };
+      var runCancel = function () {
+        close();
+        ta.focus({ preventScroll: true });
+      };
+      var bAlias = pop.querySelector('[data-ac-conflict-act="alias"]');
+      var bRaw = pop.querySelector('[data-ac-conflict-act="raw"]');
+      var bCancel = pop.querySelector('[data-ac-conflict-act="cancel"]');
+      if (bAlias) bAlias.onclick = runAlias;
+      if (bRaw) bRaw.onclick = runRaw;
+      if (bCancel) bCancel.onclick = runCancel;
+      if (aliasInp) {
+        aliasInp.focus();
+        aliasInp.select();
+        aliasInp.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); runAlias(); }
+          else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); runCancel(); }
+        });
+      }
     }
 
     function position(ta) {
@@ -605,6 +686,10 @@
         if (after === dedup) {
           text = text.slice(0, text.length - dedup.length);
         }
+      }
+      if (it.kind === "at-symbol" && it.source === "spool" && !shiftKey && it.adoptionStatus === "conflict") {
+        openSymbolConflictChooser(ta, it, state.start, state.end);
+        return;
       }
       var startPos = state.start;
       insertTextareaText(ta, state.start, state.end, text, it.cursorBack || 0);
@@ -674,6 +759,7 @@
     }
 
     function onBlur(ev) {
+      if (state.conflictMode) return;
       if (state.ta && ev.target === state.ta) close();
     }
 
