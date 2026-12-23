@@ -241,8 +241,11 @@
 
   function cleanSnippetText(raw) {
     var s = String(raw || "")
+      .replace(/^\s*(?:\.\.\.|…)\s*[A-Za-z0-9_.:/@-]*\|([^|\]]+)\]\]/g, "… $1")
+      .replace(/^\s*[A-Za-z0-9_.:/@-]*\|([^|\]]+)\]\]/g, "$1")
       .replace(/\[\[@[^|\]]+\|([^\]]+)\]\]/g, "$1")
       .replace(/\[\[@([^\]]+)\]\]/g, "$1")
+      .replace(/\[\[@[^\]]*$/g, "…")
       .replace(/```[\s\S]*?(?:```|$)/g, "[diagram]")
       .replace(/\[\^\d+\]/g, "");
     // Strip unbalanced trailing math span or incomplete command caused by snippet truncation
@@ -251,9 +254,10 @@
       s = L.texToPlain(s);
     }
     return s
+      .replace(/\\(?:textit|textbf|texttt|textsf|mathsf|mathrm|operatorname|text|emph|mathbf|mathcal|mathfrak|mathscr)\{?/g, "")
       .replace(/\\([A-Za-z]+)/g, "$1")
       .replace(/\\[\s,;!:]/g, " ")
-      .replace(/[*_`]+/g, "")
+      .replace(/[*`]+/g, "")
       .replace(/\s+/g, " ")
       .trim();
   }
@@ -471,12 +475,12 @@
       var k = typeof e === "string" ? "" : (e.kind || "");
       var t = typeof e === "string" ? "" : (e.title || "");
       return '<div class="lib-spool-edge-row">'
-        + '<a class="lib-spool-edge-link" href="/library/' + esc(r) + '" data-spool-ref="' + esc(r) + '" title="Open item (Shift+click to peek inline)">'
+        + '<button type="button" class="lib-spool-edge-toggle" data-spool-peek="' + esc(r) + '" aria-expanded="false" aria-label="Expand statement inline" title="Expand statement inline">&#9656;</button>'
+        + '<a class="lib-spool-edge-link" href="/library/' + esc(r) + '" data-spool-ref="' + esc(r) + '" title="Open item (Shift+click to expand inline)">'
         + '<span class="mono lib-spool-ref">' + esc(r) + "</span>"
         + (k ? ('<span class="mono small muted">' + esc(k) + "</span>") : "")
-        + '<span class="truncate">' + esc(t || r) + "</span>"
+        + '<span class="lib-spool-edge-title truncate">' + esc(t || r) + "</span>"
         + "</a>"
-        + '<button type="button" class="ctrl-xs lib-spool-edge-peek" data-spool-peek="' + esc(r) + '" title="Peek statement inline">Peek</button>'
         + "</div>";
     }).join("");
     return '<div class="lib-spool-sec">'
@@ -489,13 +493,13 @@
     var ui = ensureSpoolState(st);
     var trailBar = renderTrailBarHtml(ui);
     if (!ui.selectedRef) {
-      return '<div class="lib-spools-empty small muted">Select a spool item to inspect its statement, dependencies, standing setup, and workspace usage.</div>';
+      return '<div class="lib-spools-detail-body"><div class="lib-spools-empty small muted">Select a spool item to inspect its statement, dependencies, standing setup, and workspace usage.</div></div>';
     }
     if (ui.loadingItem) {
-      return trailBar + '<div class="lib-spools-empty small muted">Loading ' + esc(ui.selectedRef) + "…</div>";
+      return trailBar + '<div class="lib-spools-detail-body"><div class="lib-spools-empty small muted">Loading ' + esc(ui.selectedRef) + "…</div></div>";
     }
     if (ui.itemError) {
-      return trailBar + '<div class="lib-spools-empty small t-err">' + esc(ui.itemError) + "</div>";
+      return trailBar + '<div class="lib-spools-detail-body"><div class="lib-spools-empty small t-err">' + esc(ui.itemError) + "</div></div>";
     }
     var d = ui.itemDetail;
     if (!d) return trailBar;
@@ -562,7 +566,7 @@
                 + '" data-stem="' + esc(s.stem) + '" data-conflict="1" data-suggested-alias="' + esc(alias)
                 + '" title="Local \\' + esc(s.stem) + " differs (" + esc(s.local_tex || s.local_definition || "custom") + ')">Conflict &middot; Adopt as \\' + esc(alias) + "</button>";
             } else {
-              symBtn = '<button type="button" class="ctrl-xs" data-spool-adopt-sym="1" data-mount="' + esc(d.mount) + '" data-stem="' + esc(s.stem) + '">Adopt</button>';
+              symBtn = '<button type="button" class="lib-txt-link" data-spool-adopt-sym="1" data-mount="' + esc(d.mount) + '" data-stem="' + esc(s.stem) + '">+ Adopt</button>';
             }
           }
           var texPreview = s.tex ? ('<span class="lib-spool-sym-preview">$' + esc(s.tex) + "$</span>") : "";
@@ -639,6 +643,7 @@
     var showLoc = d.locator && d.locator !== d.title;
     var stateMeta = (d.state && d.state !== "corpus") ? (" &middot; " + esc(d.state)) : "";
     return trailBar
+      + '<div class="lib-spools-detail-body">'
       + '<div class="lib-spool-detail-head">'
       + '<div class="lib-spool-detail-meta mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind) + stateMeta + " &middot; trust: " + esc(d.trust) + " &middot; sha256:" + esc(String(d.file_sha256 || "").slice(0, 12)) + "</div>"
       + '<h2 class="lib-spool-detail-title">' + esc(d.title) + "</h2>"
@@ -652,7 +657,8 @@
       + linksHtml
       + scopeHtml
       + revHtml
-      + usedHtml;
+      + usedHtml
+      + "</div>";
   }
 
   function patchMountBar(st) {
@@ -705,13 +711,23 @@
     return out;
   }
 
+  function setEdgeToggleOpen(block, isOpen) {
+    if (!block || !block.querySelector) return;
+    var btn = block.querySelector(".lib-spool-edge-toggle");
+    if (!btn) return;
+    btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    btn.innerHTML = isOpen ? "&#9662;" : "&#9656;";
+  }
+
   function toggleInlinePeek(st, anchor, refStr) {
     var block = anchor.closest("p, li, .lib-spool-edge-row, .lib-spool-stmt") || anchor;
     var existing = block.nextElementSibling;
     if (existing && existing.classList.contains("lib-spool-peek") && existing.getAttribute("data-peek-ref") === refStr) {
       existing.remove();
+      setEdgeToggleOpen(block, false);
       return;
     }
+    setEdgeToggleOpen(block, true);
     var box = document.createElement("div");
     box.className = "lib-spool-peek";
     box.setAttribute("data-peek-ref", refStr);
@@ -746,7 +762,9 @@
     var extra = spoolMacrosFromDetail(ui.itemDetail);
     det._acExtraMacros = extra;
     det.innerHTML = renderDetailHtml(st);
-    det.scrollTop = 0;
+    var bodyEl = det.querySelector(".lib-spools-detail-body");
+    if (bodyEl) bodyEl.scrollTop = 0;
+    else det.scrollTop = 0;
     if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(det, extra);
     det.querySelectorAll("details.lib-spool-proof, details.lib-spool-setup-fold").forEach(function (el) {
       el.addEventListener("toggle", function () {
@@ -938,7 +956,10 @@
     if (ev.key === "Escape") {
       var peeks = document.querySelectorAll("#lib-spools-detail .lib-spool-peek");
       if (peeks.length) {
-        peeks.forEach(function (p) { p.remove(); });
+        peeks.forEach(function (p) {
+          setEdgeToggleOpen(p.previousElementSibling, false);
+          p.remove();
+        });
         ev.preventDefault();
         return true;
       }
@@ -1066,7 +1087,10 @@
         var closePeek = t.closest && t.closest("[data-spool-peek-close]");
         if (closePeek) {
           var pk = closePeek.closest(".lib-spool-peek");
-          if (pk) pk.remove();
+          if (pk) {
+            setEdgeToggleOpen(pk.previousElementSibling, false);
+            pk.remove();
+          }
           return;
         }
         var clearBtn = t.closest && t.closest("[data-spool-clear-filters]");
