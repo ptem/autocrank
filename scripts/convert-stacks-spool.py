@@ -2,9 +2,14 @@
 """Convert a local checkout of the Stacks Project (https://github.com/stacks/stacks-project)
 into autocrank's JSONL spool interchange format.
 
+Uses a mode-aware TeX lexer (Prose vs InlineMath vs DisplayMath vs Diagram vs Footnote) so
+math-mode macros (such as ``\\etale``), nested prose formatting, footnotes, cross-references,
+and ``\\xymatrix`` commutative diagrams lower cleanly without leaking raw TeX.
+
 Usage:
-    python3 scripts/convert-stacks-spool.py /path/to/stacks-project \
+    python3 scripts/convert-stacks-spool.py /path/to/stacks-project \\
         | autocrank spool import - -o stacks.spool
+    autocrank spool lint stacks.spool --strict
 """
 from __future__ import annotations
 
@@ -29,6 +34,7 @@ ENV_NAMES = (
 ENV_SET = set(ENV_NAMES)
 
 # Curated KaTeX-safe preamble macros extracted from Stacks Project preamble.tex.
+# Includes \etale and \proetale so math-mode subscripts like S_\etale render cleanly in KaTeX.
 STACKS_SYMBOLS = [
     ("Spec", r"\mathop{\mathrm{Spec}}", "Spec", "Prime spectrum of a commutative ring"),
     ("Hom", r"\mathop{\mathrm{Hom}}\nolimits", "Hom", "Set or group of morphisms"),
@@ -58,11 +64,14 @@ STACKS_SYMBOLS = [
     ("Polarizedstack", r"\mathcal{P}\!\mathit{olarized}", "cal(P)olarized", "Stack of polarized schemes"),
     ("Complexesstack", r"\mathcal{C}\!\mathit{omplexes}", "cal(C)omplexes", "Stack of complexes"),
     ("Deformationcategory", r"\mathcal{D}\!\mathit{ef}", "cal(D)ef", "Deformation category"),
+    ("etale", r"\mathrm{\acute{e}tale}", "etale", "Étale topology or site subscript"),
+    ("proetale", r"\mathrm{pro\text{-}\acute{e}tale}", "pro-etale", "Pro-étale topology or site subscript"),
+    ("colim", r"\mathop{\mathrm{colim}}", "colim", "Colimit"),
 ]
 
 BLOCK_START_RE = re.compile(
     r"\\begin\{(?P<env>" + "|".join(ENV_NAMES) + r")\}(?:\[(?P<title>[^\]]*)\])?"
-    r"|\\section\{(?P<section>[^}]*)\}"
+    r"|(?P<sec_cmd>\\section\{)"
 )
 LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
 REF_RE = re.compile(r"\\(?:eq)?ref\{([^}]+)\}")
@@ -70,16 +79,19 @@ HYPERREF_RE = re.compile(r"\\hyperref\[([^\]]+)\]\{([^}]*)\}")
 STRIP_ENV_RE = re.compile(
     r"\\begin\{(reference|history|slogan)\}(.*?)\\end\{\1\}", re.DOTALL
 )
-XY_BLOCK_RE = re.compile(
-    r"(?:\$\$|\[\s*)?\\xymatrix(?:\s*@[^\{]*)?\{.*?\}\s*(?:\$\$|\\\])?",
-    re.DOTALL,
+REF_NOUN_FOLD_RE = re.compile(
+    r"\b(Lemma|Theorem|Proposition|Definition|Remark|Remarks|Example|Situation|Section|Equation|Exercise)"
+    r"\s+\[\[@self/([A-Za-z0-9_-]+)\|Tag \2\]\]"
 )
+DISPLAY_ENV_OPEN_RE = re.compile(
+    r"\\begin\{(equation|align|eqnarray|gather|multline)(\*?)\}"
+)
+UNBRACED_ACCENT_SCRIPT_RE = re.compile(r"([_^])([^\x00-\x7f])")
 
 
 def strip_tex_comments(text: str) -> str:
     out = []
     for line in text.splitlines():
-        # Strip unescaped % comments.
         m = re.search(r"(?<!\\)%", line)
         if m:
             line = line[: m.start()]
@@ -137,10 +149,40 @@ def detect_git_version(root: Path) -> tuple[str, str]:
 
 
 def clean_inline_tex(s: str) -> str:
-    s = s.replace(r"\'e", "é").replace(r"\'E", "É").replace(r"\`a", "à")
-    s = s.replace(r"\"o", "ö").replace(r"\"u", "ü").replace(r"\"a", "ä")
-    s = s.replace(r"\etale", "étale").replace(r"\proetale", "pro-étale")
+    for src_seq, dst_ch in (
+        (r"{\v C}", "Č"),
+        (r"\v{C}", "Č"),
+        (r"{\v c}", "č"),
+        (r"\v{c}", "č"),
+        (r"{\v s}", "š"),
+        (r"\v{s}", "š"),
+        (r"{\'e}", "é"),
+        (r"\'e", "é"),
+        (r"{\'E}", "É"),
+        (r"\'E", "É"),
+        (r"{\`e}", "è"),
+        (r"\`e", "è"),
+        (r"{\^e}", "ê"),
+        (r"\^e", "ê"),
+        (r"{\`a}", "à"),
+        (r"\`a", "à"),
+        (r"{\"o}", "ö"),
+        (r"\"o", "ö"),
+        (r"{\"u}", "ü"),
+        (r"\"u", "ü"),
+        (r"{\"a}", "ä"),
+        (r"\"a", "ä"),
+        (r"\'o", "ó"),
+        (r"\'a", "á"),
+        (r"\c{c}", "ç"),
+        (r"{\o}", "ø"),
+        (r"{\l}", "ł"),
+    ):
+        s = s.replace(src_seq, dst_ch)
+    s = re.sub(r"\\proetale\b", "pro-étale", s)
+    s = re.sub(r"\\etale\b", "étale", s)
     s = s.replace("``", '"').replace("''", '"').replace("~", " ")
+    s = re.sub(r"\\ ", " ", s)
     s = re.sub(r"\\emph\{([^{}]*)\}", r"*\1*", s)
     s = re.sub(r"\\textit\{([^{}]*)\}", r"*\1*", s)
     s = re.sub(r"\\textbf\{([^{}]*)\}", r"**\1**", s)
@@ -158,7 +200,7 @@ def resolve_label(chapter: str, raw_label: str, label_to_tag: dict[str, str]) ->
     return label_to_tag.get(prefixed)
 
 
-def extract_balanced_braces(s: str, open_idx: int) -> int:
+def find_balanced_brace(s: str, open_idx: int) -> int:
     depth = 0
     i = open_idx
     n = len(s)
@@ -177,9 +219,11 @@ def extract_balanced_braces(s: str, open_idx: int) -> int:
     return n - 1
 
 
-def fence_xymatrix(text: str) -> str:
-    """Wrap unsupported \\xymatrix{...} commutative diagrams in fenced tex blocks."""
-    out = []
+def extract_xymatrix_diagrams(text: str) -> tuple[str, list[str]]:
+    """Extract all \\xymatrix{...} blocks (unwrapping enclosing \\vcenter, $$, \\[, equation*)
+    into placeholders so math/prose passes never nest code fences inside math delimiters."""
+    diagrams: list[str] = []
+    out: list[str] = []
     pos = 0
     n = len(text)
     while pos < n:
@@ -187,105 +231,525 @@ def fence_xymatrix(text: str) -> str:
         if idx == -1:
             out.append(text[pos:])
             break
-        # Check if wrapped in $$ or \[ right before \xymatrix
-        start = idx
-        lead = text[pos:idx]
-        m_open = re.search(r"(\$\$|\\\[)\s*$", lead)
-        closing_delim = None
-        if m_open:
-            start = pos + m_open.start()
-            closing_delim = "$$" if m_open.group(1) == "$$" else r"\]"
-            out.append(lead[: m_open.start()])
-        else:
-            out.append(lead)
-        brace = text.find("{", idx)
-        if brace == -1:
-            out.append(text[start:])
+        # Locate opening brace of \xymatrix...{...}
+        brace = idx + len(r"\xymatrix")
+        while brace < n and text[brace] != "{":
+            if text[brace] == "\\" and brace + 1 < n:
+                brace += 2
+            else:
+                brace += 1
+        if brace >= n:
+            out.append(text[pos:])
             break
-        end_brace = extract_balanced_braces(text, brace)
-        end = end_brace + 1
-        if closing_delim:
-            m_close = re.match(r"\s*" + re.escape(closing_delim), text[end:])
-            if m_close:
-                end += m_close.end()
+        end_brace = find_balanced_brace(text, brace)
         diagram = text[idx : end_brace + 1].strip()
-        out.append(f"\n\n```tex\n{diagram}\n```\n\n")
+        start = idx
+        end = end_brace + 1
+
+        # Unwrap optional enclosing \vcenter{ ... }
+        lead = text[pos:start]
+        m_vc = re.search(r"\\vcenter\s*\{\s*$", lead)
+        if m_vc:
+            m_vc_close = re.match(r"\s*\}", text[end:])
+            if m_vc_close:
+                start = pos + m_vc.start()
+                end += m_vc_close.end()
+                lead = text[pos:start]
+
+        # Unwrap optional enclosing $$, \[, \begin{equation*}, or \begin{equation}
+        m_open = re.search(r"(\$\$|\\\[|\\begin\{equation\*?\})\s*$", lead)
+        if m_open:
+            opener = m_open.group(1)
+            if opener == "$$":
+                close_pat = r"\s*\$\$"
+            elif opener == r"\[":
+                close_pat = r"\s*\\\]"
+            else:
+                env_full = opener[len(r"\begin{") : -1]
+                close_pat = r"\s*\\end\{" + re.escape(env_full) + r"\}"
+            m_close = re.match(close_pat, text[end:])
+            if m_close:
+                start = pos + m_open.start()
+                end += m_close.end()
+                lead = text[pos:start]
+
+        out.append(lead)
+        sentinel = f"\x00XY{len(diagrams)}\x00"
+        diagrams.append(diagram)
+        out.append(sentinel)
         pos = end
+
+    return "".join(out), diagrams
+
+
+def sanitize_math_inner(
+    inner: str,
+    chapter: str,
+    label_to_tag: dict[str, str],
+    refs_out: list[tuple[str, str]],
+) -> str:
+    """Keep math-mode TeX intact while resolving rare \\ref inside math and bracing non-ASCII scripts."""
+    def repl_math_ref(m: re.Match[str]) -> str:
+        lbl = m.group(1)
+        tag = resolve_label(chapter, lbl, label_to_tag)
+        if tag:
+            refs_out.append((tag, f"Tag {tag}"))
+            return rf"\text{{Tag {tag}}}"
+        return rf"\text{{{lbl}}}"
+
+    s = REF_RE.sub(repl_math_ref, inner)
+    s = UNBRACED_ACCENT_SCRIPT_RE.sub(lambda m: f"{m.group(1)}{{\\text{{{m.group(2)}}}}}", s)
+    return s
+
+
+def lower_prose_segment(
+    seg: str,
+    chapter: str,
+    label_to_tag: dict[str, str],
+    item_tags: set[str],
+    refs_out: list[tuple[str, str]],
+    footnotes: list[str],
+) -> str:
+    """Lower prose-only TeX into Markdown while preserving nested inline math inside footnotes and groups."""
+    out: list[str] = []
+    i = 0
+    n = len(seg)
+    while i < n:
+        # Balanced {\it ...}, {\bf ...}, {\em ...}, {\rm ...}
+        if seg[i] == "{":
+            m_grp = re.match(r"\{\\(it|bf|em|sl|rm|sc)\b\s*", seg[i:])
+            if m_grp:
+                end_b = find_balanced_brace(seg, i)
+                inner_raw = seg[i + m_grp.end() : end_b]
+                inner_md = convert_mixed_body(inner_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
+                cmd = m_grp.group(1)
+                if cmd in ("it", "em", "sl"):
+                    out.append(f"*{inner_md}*" if inner_md else "")
+                elif cmd == "bf":
+                    out.append(f"**{inner_md}**" if inner_md else "")
+                else:
+                    out.append(inner_md)
+                i = end_b + 1
+                continue
+
+        if seg[i] == "\\":
+            # Balanced \footnote{...}
+            if seg.startswith(r"\footnote{", i):
+                brace = i + len(r"\footnote")
+                end_b = find_balanced_brace(seg, brace)
+                fn_raw = seg[brace + 1 : end_b]
+                fn_md = convert_mixed_body(fn_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
+                fn_idx = len(footnotes) + 1
+                footnotes.append(fn_md)
+                out.append(f"[^{fn_idx}]")
+                i = end_b + 1
+                continue
+
+            # Balanced \emph{...}, \textit{...}, \textbf{...}, \texttt{...}, \text{...}, \url{...}
+            m_fmt = re.match(r"\\(emph|textit|textbf|texttt|text|textrm|url)\{", seg[i:])
+            if m_fmt:
+                cmd = m_fmt.group(1)
+                brace = i + m_fmt.end() - 1
+                end_b = find_balanced_brace(seg, brace)
+                inner_raw = seg[brace + 1 : end_b]
+                if cmd == "url":
+                    out.append(inner_raw.strip())
+                else:
+                    inner_md = convert_mixed_body(inner_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
+                    if cmd in ("emph", "textit"):
+                        out.append(f"*{inner_md}*" if inner_md else "")
+                    elif cmd == "textbf":
+                        out.append(f"**{inner_md}**" if inner_md else "")
+                    elif cmd == "texttt":
+                        out.append(f"`{inner_md}`" if inner_md else "")
+                    else:
+                        out.append(inner_md)
+                i = end_b + 1
+                continue
+
+            # \hyperref[label]{text}
+            if seg.startswith(r"\hyperref[", i):
+                close_br = seg.find("]", i + len(r"\hyperref["))
+                if close_br != -1 and close_br + 1 < n and seg[close_br + 1] == "{":
+                    lbl = seg[i + len(r"\hyperref[") : close_br]
+                    end_b = find_balanced_brace(seg, close_br + 1)
+                    anchor = clean_inline_tex(seg[close_br + 2 : end_b])
+                    tag = resolve_label(chapter, lbl, label_to_tag)
+                    if tag and tag in item_tags:
+                        disp = anchor or f"Tag {tag}"
+                        refs_out.append((tag, disp))
+                        out.append(f"[[@self/{tag}|{disp}]]")
+                    elif tag:
+                        out.append(f"{anchor} (Tag {tag})" if anchor else f"Tag {tag}")
+                    else:
+                        out.append(anchor or lbl)
+                    i = end_b + 1
+                    continue
+
+            # \ref{label} and \eqref{label}
+            m_ref = re.match(r"\\(?:eq)?ref\{([^}]+)\}", seg[i:])
+            if m_ref:
+                lbl = m_ref.group(1)
+                tag = resolve_label(chapter, lbl, label_to_tag)
+                if tag and tag in item_tags:
+                    refs_out.append((tag, f"Tag {tag}"))
+                    out.append(f"[[@self/{tag}|Tag {tag}]]")
+                elif tag:
+                    out.append(f"Tag {tag}")
+                else:
+                    out.append(f"`{lbl}`")
+                i += m_ref.end()
+                continue
+
+        out.append(seg[i])
+        i += 1
+
+    s = "".join(out)
+    # Fold "Lemma [[@self/070S|Tag 070S]]" -> "[[@self/070S|Lemma 070S]]"
+    s = REF_NOUN_FOLD_RE.sub(r"[[@self/\2|\1 \2]]", s)
+
+    # Prose-only layout/accent/quote cleanup (safe because math spans were split out)
+    s = re.sub(r"\\(?:noindent|medskip|smallskip|bigskip|hfill|newline|break)\b", "", s)
+    s = s.replace(r"\'e", "é").replace(r"\'E", "É").replace(r"\`a", "à")
+    s = s.replace(r"\"o", "ö").replace(r"\"u", "ü").replace(r"\"a", "ä")
+    s = s.replace(r"\'o", "ó").replace(r"\'a", "á").replace(r"\c{c}", "ç")
+    s = re.sub(r"\\proetale\b", "pro-étale", s)
+    s = re.sub(r"\\etale\b", "étale", s)
+    s = s.replace("``", '"').replace("''", '"').replace("~", " ")
+    s = re.sub(r"\\ ", " ", s)
+    s = re.sub(
+        r"\\cite(?:\[([^\]]*)\])?\{([^}]+)\}",
+        lambda m: f"[{m.group(2)}{', ' + m.group(1) if m.group(1) else ''}]",
+        s,
+    )
+    s = re.sub(r"\\begin\{(enumerate|itemize)\}(?:\[[^\]]*\])?", "\n", s)
+    s = re.sub(r"\\end\{(enumerate|itemize)\}", "\n", s)
+    s = re.sub(
+        r"(?m)^\s*\\item(?:\[([^\]]*)\])?\s*",
+        lambda m: f"- {m.group(1) + ' ' if m.group(1) else ''}",
+        s,
+    )
+    return s
+
+
+def convert_mixed_body(
+    src: str,
+    chapter: str,
+    label_to_tag: dict[str, str],
+    item_tags: set[str],
+    refs_out: list[tuple[str, str]],
+    footnotes: list[str],
+) -> str:
+    """Mode-aware splitter: routes prose chunks through `lower_prose_segment` and keeps math spans intact."""
+    out: list[str] = []
+    prose_buf: list[str] = []
+    i = 0
+    n = len(src)
+
+    def flush_prose() -> None:
+        if prose_buf:
+            chunk = "".join(prose_buf)
+            prose_buf.clear()
+            out.append(lower_prose_segment(chunk, chapter, label_to_tag, item_tags, refs_out, footnotes))
+
+    while i < n:
+        # Escaped dollar \$ stays in prose
+        if src[i] == "\\" and i + 1 < n and src[i + 1] == "$":
+            prose_buf.append(r"\$")
+            i += 2
+            continue
+
+        # Display math environments: \begin{equation|align|eqnarray|gather|multline}[*]
+        if src[i] == "\\" and src.startswith(r"\begin{", i):
+            m_env = DISPLAY_ENV_OPEN_RE.match(src, i)
+            if m_env:
+                env_base = m_env.group(1)
+                env_full = env_base + m_env.group(2)
+                end_tok = f"\\end{{{env_full}}}"
+                end_idx = src.find(end_tok, m_env.end())
+                if end_idx != -1:
+                    flush_prose()
+                    inner = sanitize_math_inner(src[m_env.end() : end_idx], chapter, label_to_tag, refs_out).strip()
+                    if env_base == "equation":
+                        out.append(f"\n$$\n{inner}\n$$\n")
+                    else:
+                        star_env = "align*" if env_base in ("align", "eqnarray") else f"{env_base}*"
+                        out.append(f"\n$$\n\\begin{{{star_env}}}\n{inner}\n\\end{{{star_env}}}\n$$\n")
+                    i = end_idx + len(end_tok)
+                    continue
+
+        # Display math \[ ... \]
+        if src[i] == "\\" and i + 1 < n and src[i + 1] == "[":
+            end_idx = src.find(r"\]", i + 2)
+            if end_idx != -1:
+                flush_prose()
+                inner = sanitize_math_inner(src[i + 2 : end_idx], chapter, label_to_tag, refs_out).strip()
+                out.append(f"\n$$\n{inner}\n$$\n")
+                i = end_idx + 2
+                continue
+
+        # Inline math \( ... \)
+        if src[i] == "\\" and i + 1 < n and src[i + 1] == "(":
+            end_idx = src.find(r"\)", i + 2)
+            if end_idx != -1:
+                flush_prose()
+                inner = sanitize_math_inner(src[i + 2 : end_idx], chapter, label_to_tag, refs_out).strip()
+                out.append(f"${inner}$")
+                i = end_idx + 2
+                continue
+
+        # Display math $$ ... $$
+        if src[i] == "$" and i + 1 < n and src[i + 1] == "$":
+            j = i + 2
+            found = -1
+            while j + 1 < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == "$" and src[j + 1] == "$":
+                    found = j
+                    break
+                j += 1
+            if found != -1:
+                flush_prose()
+                inner = sanitize_math_inner(src[i + 2 : found], chapter, label_to_tag, refs_out).strip()
+                out.append(f"\n$$\n{inner}\n$$\n")
+                i = found + 2
+                continue
+
+        # Inline math $ ... $
+        if src[i] == "$":
+            j = i + 1
+            found = -1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == "$":
+                    found = j
+                    break
+                j += 1
+            if found != -1:
+                flush_prose()
+                inner = sanitize_math_inner(src[i + 1 : found], chapter, label_to_tag, refs_out).strip()
+                out.append(f"${inner}$")
+                i = found + 1
+                continue
+
+        # Balanced prose groups containing nested inline math (\footnote{...}, {\it ...}, \emph{...})
+        # must be handled at prose level before their inner $ is split off as top-level math!
+        if src[i] == "\\" and src.startswith(r"\footnote{", i):
+            flush_prose()
+            brace = i + len(r"\footnote")
+            end_b = find_balanced_brace(src, brace)
+            fn_raw = src[brace + 1 : end_b]
+            fn_md = convert_mixed_body(fn_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
+            fn_idx = len(footnotes) + 1
+            footnotes.append(fn_md)
+            out.append(f"[^{fn_idx}]")
+            i = end_b + 1
+            continue
+
+        if src[i] == "{":
+            m_grp = re.match(r"\{\\(it|bf|em|sl|rm|sc)\b\s*", src[i:])
+            if m_grp:
+                flush_prose()
+                end_b = find_balanced_brace(src, i)
+                inner_raw = src[i + m_grp.end() : end_b]
+                inner_md = convert_mixed_body(inner_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
+                cmd = m_grp.group(1)
+                if cmd in ("it", "em", "sl"):
+                    out.append(f"*{inner_md}*" if inner_md else "")
+                elif cmd == "bf":
+                    out.append(f"**{inner_md}**" if inner_md else "")
+                else:
+                    out.append(inner_md)
+                i = end_b + 1
+                continue
+
+        if src[i] == "\\":
+            m_fmt = re.match(r"\\(emph|textit|textbf|texttt|text|textrm|url)\{", src[i:])
+            if m_fmt:
+                flush_prose()
+                cmd = m_fmt.group(1)
+                brace = i + m_fmt.end() - 1
+                end_b = find_balanced_brace(src, brace)
+                inner_raw = src[brace + 1 : end_b]
+                if cmd == "url":
+                    out.append(inner_raw.strip())
+                else:
+                    inner_md = convert_mixed_body(inner_raw, chapter, label_to_tag, item_tags, refs_out, footnotes).strip()
+                    if cmd in ("emph", "textit"):
+                        out.append(f"*{inner_md}*" if inner_md else "")
+                    elif cmd == "textbf":
+                        out.append(f"**{inner_md}**" if inner_md else "")
+                    elif cmd == "texttt":
+                        out.append(f"`{inner_md}`" if inner_md else "")
+                    else:
+                        out.append(inner_md)
+                i = end_b + 1
+                continue
+
+        prose_buf.append(src[i])
+        i += 1
+
+    flush_prose()
     return "".join(out)
+
+
+def clean_diagram_tex(
+    diag: str,
+    chapter: str,
+    label_to_tag: dict[str, str],
+    refs_out: list[tuple[str, str]],
+) -> str:
+    def repl_ref(m: re.Match[str]) -> str:
+        lbl = m.group(1)
+        tag = resolve_label(chapter, lbl, label_to_tag)
+        if tag:
+            refs_out.append((tag, f"Tag {tag}"))
+            return rf"\text{{Tag {tag}}}"
+        return rf"\text{{{lbl}}}"
+
+    return REF_RE.sub(repl_ref, diag).strip()
+
+
+def restore_diagrams_outside_math(
+    text: str,
+    diagrams: list[str],
+    chapter: str,
+    label_to_tag: dict[str, str],
+    refs_out: list[tuple[str, str]],
+) -> str:
+    """Restore extracted \\xymatrix sentinels as ```xymatrix blocks strictly outside $$...$$."""
+    if not diagrams:
+        return text
+
+    cleaned = [clean_diagram_tex(d, chapter, label_to_tag, refs_out) for d in diagrams]
+    xy_tok_re = re.compile(r"\x00XY(\d+)\x00")
+    pure_spacing_re = re.compile(
+        r"^(?:\s|\\quad|\\qquad|\\,|\\;|\\:|\\!|\\ |~|[.,;:])*$"
+    )
+    text_only_re = re.compile(
+        r"^(?:\s|\\quad|\\qquad|\\,|\\;|~)*\\text\{([^{}]*)\}(?:\s|\\quad|\\qquad|\\,|\\;|~|[.,;:])*$"
+    )
+
+    def split_display_block(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        if "\x00XY" not in inner:
+            return m.group(0)
+        pieces: list[str] = []
+        pos = 0
+        for tm in xy_tok_re.finditer(inner):
+            between = inner[pos : tm.start()].strip()
+            if between and not pure_spacing_re.match(between):
+                tm_txt = text_only_re.match(between)
+                if tm_txt:
+                    pieces.append(tm_txt.group(1).strip())
+                else:
+                    pieces.append(f"$$\n{between}\n$$")
+            idx = int(tm.group(1))
+            pieces.append(f"```xymatrix\n{cleaned[idx]}\n```")
+            pos = tm.end()
+        tail = inner[pos:].strip()
+        if tail and not pure_spacing_re.match(tail):
+            tm_txt = text_only_re.match(tail)
+            if tm_txt:
+                pieces.append(tm_txt.group(1).strip())
+            else:
+                pieces.append(f"$$\n{tail}\n$$")
+        return "\n\n" + "\n\n".join(p for p in pieces if p) + "\n\n"
+
+    s = re.sub(r"\$\$([\s\S]*?)\$\$", split_display_block, text)
+    s = xy_tok_re.sub(
+        lambda m: f"\n\n```xymatrix\n{cleaned[int(m.group(1))]}\n```\n\n",
+        s,
+    )
+    return s
 
 
 def tex_to_markdown(
     raw: str,
     chapter: str,
     label_to_tag: dict[str, str],
+    item_tags: set[str],
     refs_out: list[tuple[str, str]],
 ) -> str:
     s = strip_tex_comments(raw)
     s = LABEL_RE.sub("", s)
+    s, diagrams = extract_xymatrix_diagrams(s)
+    footnotes: list[str] = []
+    s = convert_mixed_body(s, chapter, label_to_tag, item_tags, refs_out, footnotes)
 
-    # Resolve \hyperref[label]{text}
-    def repl_hyperref(m: re.Match[str]) -> str:
-        lbl, anchor = m.group(1), clean_inline_tex(m.group(2))
-        tag = resolve_label(chapter, lbl, label_to_tag)
-        if tag:
-            refs_out.append((tag, anchor or f"Tag {tag}"))
-            return f"{anchor} (Tag {tag})" if anchor else f"Tag {tag}"
-        return anchor or lbl
+    if footnotes:
+        fn_lines = [f"[^{i}]: {body}" for i, body in enumerate(footnotes, start=1)]
+        s = s.rstrip() + "\n\n" + "\n\n".join(fn_lines)
 
-    s = HYPERREF_RE.sub(repl_hyperref, s)
-
-    # Resolve \ref{label} and \eqref{label}
-    def repl_ref(m: re.Match[str]) -> str:
-        lbl = m.group(1)
-        tag = resolve_label(chapter, lbl, label_to_tag)
-        if tag:
-            refs_out.append((tag, f"Tag {tag}"))
-            return f"Tag {tag}"
-        return f"`{lbl}`"
-
-    s = REF_RE.sub(repl_ref, s)
-
-    # Clean text-mode TeX noise BEFORE fencing xymatrix so `` -> " never mangles ```tex fences.
-    s = re.sub(r"\\(?:noindent|medskip|smallskip|bigskip|hfill|newline|break)\b", "", s)
-    s = s.replace(r"\'e", "é").replace(r"\'E", "É").replace(r"\`a", "à")
-    s = s.replace(r"\"o", "ö").replace(r"\"u", "ü").replace(r"\"a", "ä")
-    s = s.replace(r"\etale", "étale").replace(r"\proetale", "pro-étale")
-    s = s.replace("``", '"').replace("''", '"').replace("~", " ")
-    s = re.sub(r"\{\\it\s+([^{}]*)\}", r"*\1*", s)
-    s = re.sub(r"\{\\bf\s+([^{}]*)\}", r"**\1**", s)
-    s = re.sub(r"\\emph\{([^{}]*)\}", r"*\1*", s)
-    s = re.sub(r"\\textit\{([^{}]*)\}", r"*\1*", s)
-    s = re.sub(r"\\textbf\{([^{}]*)\}", r"**\1**", s)
-    s = re.sub(r"\\cite(?:\[([^\]]*)\])?\{([^}]+)\}", lambda m: f"[{m.group(2)}{', ' + m.group(1) if m.group(1) else ''}]", s)
-
-    # Replace \begin{equation}/\begin{equation*} with $$
-    s = re.sub(r"\\begin\{equation\*?\}", "\n$$\n", s)
-    s = re.sub(r"\\end\{equation\*?\}", "\n$$\n", s)
-    s = re.sub(r"\\begin\{(align|eqnarray|gather)\*?\}", lambda m: f"\n$$\n\\begin{{{m.group(1)}*}}", s)
-    s = re.sub(r"\\end\{(align|eqnarray|gather)\*?\}", lambda m: f"\\end{{{m.group(1)}*}}\n$$\n", s)
-    s = s.replace(r"\[", "\n$$\n").replace(r"\]", "\n$$\n")
-    s = fence_xymatrix(s)
-
-    # Normalize lists
-    s = re.sub(r"\\begin\{(enumerate|itemize)\}(?:\[[^\]]*\])?", "\n", s)
-    s = re.sub(r"\\end\{(enumerate|itemize)\}", "\n", s)
-    s = re.sub(r"(?m)^\s*\\item(?:\[([^\]]*)\])?\s*", lambda m: f"- {m.group(1) + ' ' if m.group(1) else ''}", s)
+    s = restore_diagrams_outside_math(s, diagrams, chapter, label_to_tag, refs_out)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
 
 
 def humanize_label(local_label: str, env: str, section_title: str) -> str:
     slug = local_label.strip()
-    for prefix in (f"{env}-", "lemma-", "theorem-", "proposition-", "definition-", "remark-", "remarks-", "example-", "exercise-", "situation-"):
+    for prefix in (
+        f"{env}-",
+        "lemma-",
+        "theorem-",
+        "proposition-",
+        "definition-",
+        "remark-",
+        "remarks-",
+        "example-",
+        "exercise-",
+        "situation-",
+    ):
         if slug.startswith(prefix):
             slug = slug[len(prefix) :]
             break
     words = slug.replace("-", " ").replace("_", " ").strip()
     if words:
         words = words[0].upper() + words[1:]
-    if section_title and words and words.lower() != section_title.lower():
-        return f"{words} ({section_title})"
     return words or section_title or local_label
+
+
+def collect_exported_tags(
+    root: Path,
+    chapters: list[tuple[str, str]],
+    label_to_tag: dict[str, str],
+    include_exercises: bool,
+) -> set[str]:
+    """Pre-scan selected chapters so `[[@self/<TAG>]]` is emitted only for tags present as items."""
+    tags: set[str] = set()
+    for ch_slug, _ in chapters:
+        txt = strip_tex_comments((root / f"{ch_slug}.tex").read_text(encoding="utf-8", errors="replace"))
+        pos = 0
+        n = len(txt)
+        while pos < n:
+            m = BLOCK_START_RE.search(txt, pos)
+            if not m:
+                break
+            if m.group("sec_cmd") is not None:
+                brace_end = find_balanced_brace(txt, m.end() - 1)
+                pos = brace_end + 1
+                continue
+            env = m.group("env")
+            end_marker = f"\\end{{{env}}}"
+            end_idx = txt.find(end_marker, m.end())
+            if end_idx == -1:
+                pos = m.end()
+                continue
+            pos = end_idx + len(end_marker)
+            if env == "exercise" and not include_exercises:
+                continue
+            lm = LABEL_RE.search(txt[m.end() : end_idx])
+            if not lm:
+                continue
+            local_label = lm.group(1).strip()
+            tag = label_to_tag.get(f"{ch_slug}-{local_label}") or label_to_tag.get(local_label)
+            if tag:
+                tags.add(tag)
+    return tags
 
 
 def parse_chapter(
@@ -293,10 +757,10 @@ def parse_chapter(
     chapter_slug: str,
     chapter_title: str,
     label_to_tag: dict[str, str],
+    item_tags: set[str],
     include_exercises: bool,
 ) -> tuple[list[dict], list[dict], list[dict], list[dict], int]:
     raw = tex_path.read_text(encoding="utf-8", errors="replace")
-    # Remove LaTeX comments before scanning for block boundaries.
     txt = strip_tex_comments(raw)
     items: list[dict] = []
     deps: list[dict] = []
@@ -311,9 +775,10 @@ def parse_chapter(
         m = BLOCK_START_RE.search(txt, pos)
         if not m:
             break
-        if m.group("section") is not None:
-            current_section = clean_inline_tex(m.group("section"))
-            pos = m.end()
+        if m.group("sec_cmd") is not None:
+            brace_end = find_balanced_brace(txt, m.end() - 1)
+            current_section = clean_inline_tex(txt[m.end() : brace_end])
+            pos = brace_end + 1
             continue
 
         env = m.group("env")
@@ -330,7 +795,6 @@ def parse_chapter(
         if env == "exercise" and not include_exercises:
             continue
 
-        # Check for immediately following \begin{proof}...\end{proof}
         proof_raw = ""
         m_proof = re.match(r"\s*\\begin\{proof\}(?:\[[^\]]*\])?", txt[after_env:])
         if m_proof:
@@ -351,7 +815,6 @@ def parse_chapter(
             skipped_untagged += 1
             continue
 
-        # Extract optional slogan, reference, and history blocks.
         slogan = ""
         notes_parts: list[str] = []
 
@@ -370,9 +833,9 @@ def parse_chapter(
 
         stmt_refs: list[tuple[str, str]] = []
         proof_refs: list[tuple[str, str]] = []
-        stmt_md = tex_to_markdown(body_clean_meta, chapter_slug, label_to_tag, stmt_refs)
+        stmt_md = tex_to_markdown(body_clean_meta, chapter_slug, label_to_tag, item_tags, stmt_refs)
         proof_md = (
-            tex_to_markdown(proof_clean_meta, chapter_slug, label_to_tag, proof_refs)
+            tex_to_markdown(proof_clean_meta, chapter_slug, label_to_tag, item_tags, proof_refs)
             if proof_clean_meta.strip()
             else ""
         )
@@ -385,10 +848,19 @@ def parse_chapter(
             title = humanize_label(local_label, env, current_section)
 
         kind = "remark" if env == "remarks" else env
-        aliases = [full_label, local_label, chapter_title, current_section]
+        # Keep aliases focused on stable labels and slogans (chapter/section lives in locator + chapter facet)
+        # so landmark theorems aren't drowned out by section-title repetition.
+        aliases = [full_label, local_label]
         if slogan and slogan != title:
             aliases.append(slogan)
         aliases_dedup = list(dict.fromkeys(a for a in aliases if a))
+
+        if chapter_title and current_section and current_section.lower() != chapter_title.lower():
+            locator = f"Tag {tag} · {chapter_title} › {current_section}"
+        elif chapter_title:
+            locator = f"Tag {tag} · {chapter_title}"
+        else:
+            locator = f"Tag {tag}"
 
         items.append(
             {
@@ -401,7 +873,7 @@ def parse_chapter(
                 "proof": proof_md,
                 "notes": "\n\n".join(notes_parts),
                 "scope_id": "root",
-                "locator": f"Tag {tag} · {chapter_title}" if chapter_title else f"Tag {tag}",
+                "locator": locator,
                 "aliases": aliases_dedup,
                 "state": "corpus",
                 "exported": True,
@@ -503,6 +975,7 @@ def main() -> None:
         }
     )
 
+    item_tags = collect_exported_tags(root, chapters, label_to_tag, args.include_exercises)
     total_items = 0
     total_deps = 0
     total_links = 0
@@ -513,6 +986,7 @@ def main() -> None:
             ch_slug,
             ch_title,
             label_to_tag,
+            item_tags,
             args.include_exercises,
         )
         for rec in items:
