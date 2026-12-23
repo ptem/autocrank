@@ -328,7 +328,7 @@
       return "md";
     }
 
-    function showAcToast(ta, msg, undoFn) {
+    function showAcToast(ta, msg, actionFn, actionLabel) {
       var host = (ta && ta.closest && ta.closest("dialog[open]")) || document.body;
       var el = document.getElementById("ac-spool-toast");
       if (!el) {
@@ -338,36 +338,59 @@
         el.setAttribute("role", "status");
       }
       if (el.parentNode !== host) host.appendChild(el);
+      var btnLbl = actionLabel || "Undo";
       el.innerHTML = '<span>' + escHtml(msg) + "</span>"
-        + (typeof undoFn === "function" ? ' <button type="button" class="ctrl-xs" data-ac-toast-undo="1">Undo</button>' : "");
+        + (typeof actionFn === "function" ? (' <button type="button" class="ctrl-xs" data-ac-toast-undo="1">' + escHtml(btnLbl) + "</button>") : "");
       el.hidden = false;
       if (el._timer) clearTimeout(el._timer);
       var btn = el.querySelector("[data-ac-toast-undo]");
-      if (btn && typeof undoFn === "function") {
-        btn.onclick = function () { el.hidden = true; undoFn(); };
+      if (btn && typeof actionFn === "function") {
+        btn.onclick = function () { el.hidden = true; actionFn(); };
       }
-      el._timer = setTimeout(function () { el.hidden = true; }, 4500);
+      el._timer = setTimeout(function () { el.hidden = true; }, 6000);
     }
 
-    function adoptSymbolInBackground(ta, it, startPos, insertedText) {
+    function adoptSymbolInBackground(ta, it, startPos, insertedText, aliasOverride) {
       var cfg = window.Autocrank.shellConfig || {};
       var th = cfg.activeThread || "";
       if (!th || !it.mount || !it.stem || !window.Autocrank.csrf) return;
+      var payload = { mount: it.mount, stem: it.stem };
+      if (aliasOverride) payload.alias = aliasOverride;
       fetch("/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-Autocrank-Csrf": window.Autocrank.csrf
         },
-        body: JSON.stringify({ mount: it.mount, stem: it.stem })
+        body: JSON.stringify(payload)
       }).then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (data) {
+          if (r.status === 409 && data && data.conflict) {
+            return { _conflict: true, data: data };
+          }
           if (!r.ok || !data || !data.ok) {
             throw new Error((data && data.error) || ("Could not adopt \\" + it.stem));
           }
           return data;
         });
       }).then(function (data) {
+        if (data && data._conflict) {
+          var cd = data.data || {};
+          var alias = cd.suggested_alias || (it.mount.replace(/-/g, "_") + "_" + it.stem);
+          showAcToast(
+            ta,
+            "\\" + it.stem + " already exists locally with a different definition.",
+            function () {
+              var newText = insertedText.charAt(0) === "\\" ? ("\\" + alias) : alias;
+              if (ta && ta.value.slice(startPos, startPos + insertedText.length) === insertedText) {
+                insertTextareaText(ta, startPos, startPos + insertedText.length, newText, 0);
+              }
+              adoptSymbolInBackground(ta, it, startPos, newText, alias);
+            },
+            "Adopt as \\" + alias
+          );
+          return;
+        }
         if (data.tex) {
           window.Autocrank.macros = window.Autocrank.macros || {};
           window.Autocrank.macros["\\" + data.key] = data.tex;
@@ -406,7 +429,7 @@
             ? (s.tex ? (s.definition + " (" + s.tex + ")") : s.definition)
             : (s.tex || "");
           var keyTxt = s.source === "spool"
-            ? ("@" + s.mount + (s.already_adopted ? " · local" : ""))
+            ? ("@" + s.mount + (s.adoption_status === "conflict" ? " · conflict" : (s.already_adopted ? " · local" : "")))
             : "CONV";
           out.push({
             lead: ins,
@@ -429,21 +452,27 @@
         var ins = "";
         if (it.source === "spool") {
           var loc = (it.locator || "").trim();
+          var shortLoc = loc ? loc.split("·")[0].trim() : "";
           var ck = (it.cite_key || ("spool-" + (it.mount || ""))).trim();
+          var shiftIns = "";
           if (mode === "tex") {
-            ins = loc ? ("\\cite[" + loc + "]{" + ck + "}") : ("\\cite{" + ck + "}");
+            ins = shortLoc ? ("\\cite[" + shortLoc + "]{" + ck + "}") : ("\\cite{" + ck + "}");
+            shiftIns = ins;
           } else if (mode === "typst") {
-            ins = loc ? ("#cite(<" + ck + ">, supplement: [" + loc + "])") : ("#cite(<" + ck + ">)");
+            ins = shortLoc ? ("#cite(<" + ck + ">, supplement: [" + shortLoc + "])") : ("#cite(<" + ck + ">)");
+            shiftIns = ins;
           } else {
-            var shortLbl = it.label ? (it.label.length > 48 ? it.label.slice(0, 47) + "…" : it.label) : it.id;
-            ins = "[[" + it.ref + "|" + shortLbl + "]]";
+            var fullLbl = it.label ? (it.label.length > 48 ? it.label.slice(0, 47) + "…" : it.label) : it.id;
+            var conciseLbl = shortLoc || fullLbl;
+            ins = "[[" + it.ref + "|" + conciseLbl + "]]";
+            shiftIns = "[[" + it.ref + "|" + fullLbl + "]]";
           }
           out.push({
             lead: it.ref,
             sub: it.label || "",
             key: it.kind || "spool",
             insert: ins,
-            shiftInsert: ins,
+            shiftInsert: shiftIns,
             kind: "at-item",
             source: "spool",
             ref: it.ref,
@@ -483,7 +512,7 @@
           if (!items.length) { close(); return; }
           state.ta = ta;
           state.kind = trig.inMath ? "at-symbol" : "at-item";
-          state.header = trig.inMath ? "SPOOL SYMBOLS (@ · Shift+Enter raw TeX)" : "SPOOL REFS (@)";
+          state.header = trig.inMath ? "SPOOL SYMBOLS (@ · Shift+Enter raw TeX)" : "SPOOL REFS (@ · Shift+Enter full title)";
           state.start = trig.start;
           state.end = trig.end;
           state.triggerText = triggerSnap;

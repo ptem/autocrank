@@ -12964,6 +12964,103 @@ textarea.ac-hl-ta::selection {
   border-radius: var(--radius);
   background: var(--surface);
 }
+.lib-spool-sym-preview {
+  flex: 0 0 auto;
+  min-width: 22px;
+  text-align: center;
+}
+.lib-spool-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.lib-spool-filters select {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.lib-spool-row-snip {
+  margin-top: 2px;
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+.lib-spool-trail {
+  position: sticky;
+  top: -16px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -16px -20px 12px;
+  padding: 6px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.lib-spool-trail-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+.lib-spool-crumb {
+  padding: 2px 5px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.lib-spool-crumb:hover {
+  color: var(--fg);
+  border-color: var(--border);
+}
+.lib-spool-crumb.is-current {
+  color: var(--fg);
+  font-weight: 600;
+  border-color: var(--border);
+  background: var(--bg);
+}
+.lib-spool-peek {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--link);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.lib-spool-peek-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.lib-spool-peek-head strong {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.lib-spool-edge-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--radius);
+  color: var(--fg);
+  text-decoration: none;
+  font-size: 12.5px;
+}
+.lib-spool-edge-row:hover {
+  background: var(--surface);
+}
+.lib-spool-setup-fold > summary {
+  cursor: pointer;
+  margin-bottom: 0;
+}
+.lib-spool-setup-fold[open] > summary {
+  margin-bottom: 8px;
+}
 .conv-setup-inherited {
   display: flex;
   flex-direction: column;
@@ -13107,6 +13204,106 @@ textarea.ac-hl-ta::selection {
   color: var(--fg);
   font-size: 12.5px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+.ac-cd-wrap {
+  position: relative;
+  margin: 12px 0;
+  padding: 16px 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.ac-cd-toggle {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 4;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.ac-cd-toggle:hover {
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+.ac-cd-stage {
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+  padding: 6px 4px;
+}
+.ac-cd-canvas {
+  position: relative;
+  display: inline-block;
+  padding: 12px 18px;
+}
+.ac-cd-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: var(--fg);
+  overflow: visible;
+}
+.ac-cd-grid {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  column-gap: 54px;
+  row-gap: 46px;
+  justify-items: center;
+  align-items: center;
+}
+.ac-cd-node {
+  min-width: 8px;
+  min-height: 16px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.ac-cd-labels {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+.ac-cd-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  font-size: 0.8em;
+  line-height: 1.1;
+  white-space: nowrap;
+  color: var(--fg);
+}
+.ac-cd-label-mid {
+  padding: 1px 4px;
+  background: var(--surface);
+}
+.ac-cd-src {
+  margin: 12px 0 0;
+}
+.prose-body .footnote-definition {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 0.92em;
+  color: var(--muted);
+}
+.prose-body .footnote-definition-label {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.prose-body .footnote-definition p {
+  margin: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

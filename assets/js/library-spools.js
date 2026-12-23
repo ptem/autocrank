@@ -1,5 +1,6 @@
-// Library Spools segment: mounted spools rail, paginated search, item inspector,
-// mount lifecycle, symbol adoption, trust/suspect/fork controls, and missing-file actions.
+// Library Spools segment: mounted spools rail, paginated/faceted search, hypertextual item
+// reader (in-pane links, Shift+click inline peek, reading trail + Back/Forward, graph sections),
+// mount lifecycle, tri-state symbol adoption, trust/suspect/fork controls, and hydration actions.
 (function () {
   "use strict";
   if (typeof document === "undefined" || typeof window === "undefined") return;
@@ -18,6 +19,7 @@
 
   var searchAbort = null;
   var itemAbort = null;
+  var facetsAbort = null;
   var searchTimer = null;
 
   function currentSpoolSig(st) {
@@ -29,9 +31,13 @@
   function ensureSpoolState(st) {
     var sig = currentSpoolSig(st);
     if (!st.spoolsUi) {
+      var initRef = st.selectedSpoolRef || "";
       st.spoolsUi = {
         activeMount: "",
         query: "",
+        kindFilter: "",
+        chapterFilter: "",
+        facets: { mountKey: "__init__", kinds: [], chapters: [] },
         hits: [],
         total: 0,
         hasMore: false,
@@ -39,7 +45,9 @@
         loadingSearch: false,
         searchLoaded: false,
         spoolSig: sig,
-        selectedRef: st.selectedSpoolRef || "",
+        selectedRef: initRef,
+        trail: initRef ? [initRef] : [],
+        trailIdx: initRef ? 0 : -1,
         itemDetail: null,
         loadingItem: false,
         itemError: ""
@@ -47,10 +55,13 @@
     } else if (st.spoolsUi.spoolSig !== sig) {
       st.spoolsUi.spoolSig = sig;
       st.spoolsUi.searchLoaded = false;
+      st.spoolsUi.facets.mountKey = "__init__";
       var spools = (st.snap && st.snap.spools) || [];
       if (st.spoolsUi.activeMount && st.spoolsUi.activeMount !== "__cited__"
         && !spools.some(function (m) { return m.mount === st.spoolsUi.activeMount; })) {
         st.spoolsUi.activeMount = "";
+        st.spoolsUi.kindFilter = "";
+        st.spoolsUi.chapterFilter = "";
       }
     }
     return st.spoolsUi;
@@ -77,6 +88,41 @@
     });
   }
 
+  function fetchSpoolFacets(st) {
+    var ui = ensureSpoolState(st);
+    var spools = (st.snap && st.snap.spools) || [];
+    var mountKey = ui.activeMount === "__cited__" ? "__cited__" : (ui.activeMount || "__all__");
+    if (!spools.length || mountKey === "__cited__") {
+      ui.facets = { mountKey: mountKey, kinds: [], chapters: [] };
+      patchFiltersBar(st);
+      return;
+    }
+    if (ui.facets.mountKey === mountKey) return;
+    if (facetsAbort) { try { facetsAbort.abort(); } catch (_) {} }
+    facetsAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var params = new URLSearchParams();
+    if (ui.activeMount) params.set("spool", ui.activeMount);
+    fetch("/api/spools/facets?" + params.toString(), {
+      signal: facetsAbort ? facetsAbort.signal : undefined
+    }).then(function (r) {
+      if (!r.ok) throw new Error("Facets failed");
+      return r.json();
+    }).then(function (data) {
+      ui.facets = {
+        mountKey: mountKey,
+        kinds: (data && Array.isArray(data.kinds)) ? data.kinds : [],
+        chapters: (data && Array.isArray(data.chapters)) ? data.chapters : []
+      };
+      if (ui.kindFilter && !ui.facets.kinds.some(function (k) { return k[0] === ui.kindFilter; })) {
+        ui.kindFilter = "";
+      }
+      if (ui.chapterFilter && !ui.facets.chapters.some(function (ch) { return ch[0] === ui.chapterFilter; })) {
+        ui.chapterFilter = "";
+      }
+      patchFiltersBar(st);
+    }).catch(function () {});
+  }
+
   function fetchSpoolSearch(st, force, append) {
     var ui = ensureSpoolState(st);
     var spools = (st.snap && st.snap.spools) || [];
@@ -97,6 +143,8 @@
     var params = new URLSearchParams();
     if (ui.activeMount && ui.activeMount !== "__cited__") params.set("spool", ui.activeMount);
     if (ui.query) params.set("q", ui.query);
+    if (ui.kindFilter) params.set("kind", ui.kindFilter);
+    if (ui.chapterFilter) params.set("chapter", ui.chapterFilter);
     params.set("limit", "50");
     params.set("offset", String(reqOffset));
     fetch("/api/spools/search?" + params.toString(), {
@@ -121,8 +169,20 @@
     });
   }
 
-  function fetchSpoolItem(st, refStr) {
+  function pushTrail(ui, refStr, opts) {
+    if (!refStr) return;
+    if (opts && opts.fromTrail) return;
+    if (ui.trail[ui.trailIdx] === refStr) return;
+    var head = ui.trail.slice(0, Math.max(0, ui.trailIdx + 1));
+    head.push(refStr);
+    if (head.length > 16) head = head.slice(head.length - 16);
+    ui.trail = head;
+    ui.trailIdx = head.length - 1;
+  }
+
+  function fetchSpoolItem(st, refStr, opts) {
     var ui = ensureSpoolState(st);
+    var pushHist = !(opts && opts.replaceHistory);
     ui.selectedRef = refStr || "";
     st.selectedSpoolRef = ui.selectedRef || null;
     if (!refStr) {
@@ -133,12 +193,13 @@
       if (typeof L.syncUrl === "function") L.syncUrl({ replace: true });
       return;
     }
+    pushTrail(ui, refStr, opts);
     if (itemAbort) { try { itemAbort.abort(); } catch (_) {} }
     itemAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
     ui.loadingItem = true;
     ui.itemError = "";
     patchDetailColumn(st);
-    if (typeof L.syncUrl === "function") L.syncUrl({ replace: true });
+    if (typeof L.syncUrl === "function") L.syncUrl({ replace: !pushHist });
     var params = new URLSearchParams({ ref: refStr, t: st.activeThread || "" });
     fetch("/api/spools/item?" + params.toString(), {
       signal: itemAbort ? itemAbort.signal : undefined
@@ -151,6 +212,11 @@
       ui.loadingItem = false;
       ui.itemDetail = data;
       ui.itemError = "";
+      if (data && data.ref && data.ref !== ui.selectedRef) {
+        ui.selectedRef = data.ref;
+        st.selectedSpoolRef = data.ref;
+        if (ui.trailIdx >= 0 && ui.trail[ui.trailIdx]) ui.trail[ui.trailIdx] = data.ref;
+      }
       patchDetailColumn(st);
     }).catch(function (err) {
       if (err && err.name === "AbortError") return;
@@ -158,6 +224,15 @@
       ui.itemError = String((err && err.message) || err || "Failed to load spool item");
       patchDetailColumn(st);
     });
+  }
+
+  function cleanSnippetText(raw) {
+    return String(raw || "")
+      .replace(/\[\[@[^|\]]+\|([^\]]+)\]\]/g, "$1")
+      .replace(/\[\[@([^\]]+)\]\]/g, "$1")
+      .replace(/```[\s\S]*?(?:```|$)/g, "[diagram]")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
   function renderEmptySpoolsHtml(st) {
@@ -204,13 +279,40 @@
       + "</div>";
   }
 
+  function renderFiltersBarHtml(st) {
+    var ui = ensureSpoolState(st);
+    if (ui.activeMount === "__cited__") return "";
+    var kinds = ui.facets.kinds || [];
+    var chapters = ui.facets.chapters || [];
+    if (kinds.length <= 1 && !chapters.length) return "";
+    var out = '<div class="lib-spool-filters">';
+    if (kinds.length > 1) {
+      out += '<select class="ctrl-xs" id="lib-spool-kind-filter" aria-label="Filter by kind">'
+        + '<option value="">All kinds</option>'
+        + kinds.map(function (k) {
+          var sel = ui.kindFilter === k[0] ? " selected" : "";
+          return '<option value="' + esc(k[0]) + '"' + sel + ">" + esc(k[0]) + " (" + k[1] + ")</option>";
+        }).join("")
+        + "</select>";
+    }
+    if (chapters.length > 0) {
+      out += '<select class="ctrl-xs" id="lib-spool-chapter-filter" aria-label="Filter by chapter">'
+        + '<option value="">All chapters</option>'
+        + chapters.map(function (ch) {
+          var sel = ui.chapterFilter === ch[0] ? " selected" : "";
+          return '<option value="' + esc(ch[0]) + '"' + sel + ">" + esc(ch[0]) + " (" + ch[1] + ")</option>";
+        }).join("")
+        + "</select>";
+    }
+    out += "</div>";
+    return out;
+  }
+
   function renderResultsHtml(st) {
     var ui = ensureSpoolState(st);
     var spools = (st.snap && st.snap.spools) || [];
     var cited = (st.snap && st.snap.cited_spools) || [];
-    if (!spools.length) {
-      return renderEmptySpoolsHtml(st);
-    }
+    if (!spools.length) return renderEmptySpoolsHtml(st);
     if (ui.activeMount === "__cited__") {
       if (!cited.length) {
         return '<div class="lib-spools-empty small muted">No workspace cards cite a spool item yet. Type <code>@</code> in any editor to cite one.</div>';
@@ -238,13 +340,20 @@
     }
     if (!ui.hits.length) {
       return '<div class="lib-spools-empty small muted">'
-        + (ui.query ? ('No matching items for "' + esc(ui.query) + '".') : "Download a mounted spool or enter a search term to browse items.")
+        + (ui.query || ui.kindFilter || ui.chapterFilter
+          ? "No matching items for the current search and filters."
+          : "Download a mounted spool or enter a search term to browse items.")
         + "</div>";
     }
     var rowsHtml = ui.hits.map(function (h) {
       var on = ui.selectedRef === h.ref ? " is-selected" : "";
       var susp = h.suspect ? '<span class="mono t-err">SUSPECT</span>' : "";
-      var locLine = (h.locator && h.locator !== h.title) ? '<div class="small muted">' + esc(h.locator) + "</div>" : "";
+      var degTxt = h.in_degree ? (" &middot; cited " + h.in_degree + "&times;") : "";
+      var locLine = (h.locator && h.locator !== h.title)
+        ? '<div class="small muted truncate">' + esc(h.locator) + degTxt + "</div>"
+        : (degTxt ? '<div class="small muted">' + degTxt.slice(10) + "</div>" : "");
+      var snip = cleanSnippetText(h.snippet);
+      var snipLine = snip ? ('<div class="lib-spool-row-snip small muted truncate">' + esc(snip) + "</div>") : "";
       return '<button type="button" class="lib-spool-row' + on + '" data-spool-select="' + esc(h.ref) + '">'
         + '<div class="lib-spool-row-top">'
         + '<span class="mono lib-spool-ref">' + esc(h.ref) + "</span>"
@@ -253,6 +362,7 @@
         + "</div>"
         + '<div class="lib-spool-row-title">' + esc(h.title) + "</div>"
         + locLine
+        + snipLine
         + "</button>";
     }).join("");
     var pager = "";
@@ -265,25 +375,61 @@
     return rowsHtml + pager;
   }
 
+  function renderTrailBarHtml(ui) {
+    if (!ui.trail || !ui.trail.length) return "";
+    var canBack = ui.trailIdx > 0;
+    var canFwd = ui.trailIdx >= 0 && ui.trailIdx < ui.trail.length - 1;
+    var crumbs = ui.trail.map(function (refStr, idx) {
+      var shortId = refStr.indexOf("/") !== -1 ? refStr.split("/").slice(1).join("/") : refStr;
+      var cur = idx === ui.trailIdx ? " is-current" : "";
+      return (idx > 0 ? '<span class="small muted">&rsaquo;</span>' : "")
+        + '<button type="button" class="lib-spool-crumb mono' + cur + '" data-spool-trail-idx="' + idx + '" title="' + esc(refStr) + '">' + esc(shortId) + "</button>";
+    }).join("");
+    return '<div class="lib-spool-trail">'
+      + '<button type="button" class="ctrl-xs" data-spool-nav="back"' + (canBack ? "" : " disabled") + ' title="Previous item">&larr;</button>'
+      + '<button type="button" class="ctrl-xs" data-spool-nav="fwd"' + (canFwd ? "" : " disabled") + ' title="Next item">&rarr;</button>'
+      + '<div class="lib-spool-trail-crumbs">' + crumbs + "</div>"
+      + "</div>";
+  }
+
+  function renderEdgeListSection(heading, edges, extraHint) {
+    if (!edges || !edges.length) return "";
+    var rows = edges.map(function (e) {
+      var r = typeof e === "string" ? e : e.ref;
+      var k = typeof e === "string" ? "" : (e.kind || "");
+      var t = typeof e === "string" ? "" : (e.title || "");
+      return '<a class="lib-spool-edge-row" href="/library/' + esc(r) + '" data-spool-ref="' + esc(r) + '" title="Click to open · Shift+click to peek inline">'
+        + '<span class="mono lib-spool-ref">' + esc(r) + "</span>"
+        + (k ? ('<span class="mono small muted">' + esc(k) + "</span>") : "")
+        + '<span class="truncate">' + esc(t || r) + "</span>"
+        + "</a>";
+    }).join("");
+    return '<div class="lib-spool-sec">'
+      + '<div class="lib-spool-sec-h">' + esc(heading) + (extraHint ? (' <span class="muted">(' + esc(extraHint) + ")</span>") : "") + "</div>"
+      + '<div class="lib-spool-links">' + rows + "</div>"
+      + "</div>";
+  }
+
   function renderDetailHtml(st) {
     var ui = ensureSpoolState(st);
+    var trailBar = renderTrailBarHtml(ui);
     if (!ui.selectedRef) {
-      return '<div class="lib-spools-empty small muted">Select a spool item to inspect its statement, standing setup, symbols, and workspace usage.</div>';
+      return '<div class="lib-spools-empty small muted">Select a spool item to inspect its statement, dependencies, standing setup, and workspace usage.</div>';
     }
     if (ui.loadingItem) {
-      return '<div class="lib-spools-empty small muted">Loading ' + esc(ui.selectedRef) + "…</div>";
+      return trailBar + '<div class="lib-spools-empty small muted">Loading ' + esc(ui.selectedRef) + "…</div>";
     }
     if (ui.itemError) {
-      return '<div class="lib-spools-empty small t-err">' + esc(ui.itemError) + "</div>";
+      return trailBar + '<div class="lib-spools-empty small t-err">' + esc(ui.itemError) + "</div>";
     }
     var d = ui.itemDetail;
-    if (!d) return "";
+    if (!d) return trailBar;
 
     var actions = '<div class="lib-spool-actions">'
       + '<button type="button" class="ctrl-xs primary" data-spool-copy-ref="' + esc(d.ref) + '">Copy ' + esc(d.ref) + "</button>";
     if (!st.readOnly) {
       actions += '<button type="button" class="ctrl-xs" data-spool-adopt="1" data-mount="' + esc(d.mount) + '" data-id="' + esc(d.id) + '"'
-        + (d.hydrated ? ' title="Copy into active thread as a local card to audit or reprove"' : ' disabled title="Download the spool first"')
+        + (d.hydrated ? ' title="Copy into active thread as a local card with used macros and direct links"' : ' disabled title="Download the spool first"')
         + ">Fork into thread</button>"
         + '<button type="button" class="ctrl-xs ' + (d.suspect ? "ok-b" : "warn-b") + '" data-spool-suspect="' + (d.suspect ? "0" : "1") + '" data-mount="' + esc(d.mount) + '" data-id="' + esc(d.id) + '">'
         + (d.suspect ? "Clear suspect" : "Flag suspect") + "</button>";
@@ -302,7 +448,9 @@
     if (d.scope || conflictHtml) {
       var parts = [];
       if (conflictHtml) parts.push(conflictHtml);
-      if (d.scope && d.scope.standing_assumptions && d.scope.standing_assumptions.trim()) {
+      if (d.scope && d.scope.standing_assumptions_html) {
+        parts.push('<div class="small"><strong>Assumptions:</strong> ' + d.scope.standing_assumptions_html + "</div>");
+      } else if (d.scope && d.scope.standing_assumptions && d.scope.standing_assumptions.trim()) {
         parts.push('<div class="small"><strong>Assumptions:</strong> ' + esc(d.scope.standing_assumptions) + "</div>");
       }
       var defs = (d.scope && d.scope.defaults) || {};
@@ -311,24 +459,35 @@
         parts.push('<div class="small mono muted">Defaults: ' + dKeys.map(function (k) { return esc(k + "=" + defs[k]); }).join(", ") + "</div>");
       }
       var syms = (d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
+      var stmtSrc = String(d.statement || "");
+      var usedSyms = syms.filter(function (s) {
+        var escStem = String(s.stem || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return escStem && new RegExp("\\\\" + escStem + "(?![A-Za-z])").test(stmtSrc);
+      });
       if (syms.length) {
         var renderSymRow = function (s) {
-          var symBtn = st.readOnly
-            ? ""
-            : (s.already_adopted
-              ? '<span class="mono small muted">In conventions</span>'
-              : '<button type="button" class="ctrl-xs" data-spool-adopt-sym="1" data-mount="' + esc(d.mount) + '" data-stem="' + esc(s.stem) + '">Adopt</button>');
+          var stKind = s.adoption_status || (s.already_adopted ? "matched" : "none");
+          var symBtn = "";
+          if (!st.readOnly) {
+            if (stKind === "matched") {
+              symBtn = '<span class="mono small muted">In conventions</span>';
+            } else if (stKind === "conflict") {
+              var alias = s.suggested_alias || (d.mount + "_" + s.stem);
+              symBtn = '<button type="button" class="ctrl-xs warn-b" data-spool-adopt-sym="1" data-mount="' + esc(d.mount)
+                + '" data-stem="' + esc(s.stem) + '" data-conflict="1" data-suggested-alias="' + esc(alias)
+                + '" title="Local \\' + esc(s.stem) + " differs (" + esc(s.local_tex || s.local_definition || "custom") + ')">Conflict &middot; Adopt as \\' + esc(alias) + "</button>";
+            } else {
+              symBtn = '<button type="button" class="ctrl-xs" data-spool-adopt-sym="1" data-mount="' + esc(d.mount) + '" data-stem="' + esc(s.stem) + '">Adopt</button>';
+            }
+          }
+          var texPreview = s.tex ? ('<span class="lib-spool-sym-preview">$' + esc(s.tex) + "$</span>") : "";
           return '<div class="lib-spool-sym-row">'
             + '<span class="mono">\\' + esc(s.stem) + "</span>"
-            + '<span class="small muted truncate">' + esc(s.definition || s.tex) + (s.tex && s.definition ? (" (" + esc(s.tex) + ")") : "") + "</span>"
+            + texPreview
+            + '<span class="small muted truncate">' + esc(s.definition || s.tex) + "</span>"
             + symBtn
             + "</div>";
         };
-        var stmtSrc = String(d.statement || "");
-        var usedSyms = syms.filter(function (s) {
-          var escStem = String(s.stem || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          return escStem && new RegExp("\\\\" + escStem + "(?![A-Za-z])").test(stmtSrc);
-        });
         if (syms.length <= 4) {
           parts.push('<div class="lib-spool-sym-list"><div class="small muted">Symbols in scope:</div>' + syms.map(renderSymRow).join("") + "</div>");
         } else {
@@ -339,9 +498,26 @@
         }
       }
       if (parts.length) {
-        scopeHtml = '<div class="lib-spool-sec"><div class="lib-spool-sec-h">Standing setup</div>' + parts.join("") + "</div>";
+        var quietClean = !conflictHtml && !usedSyms.length;
+        if (quietClean) {
+          var metaSummary = (dKeys.length ? (dKeys.length + " defaults") : "")
+            + (dKeys.length && syms.length ? " · " : "")
+            + (syms.length ? (syms.length + " symbols") : "");
+          scopeHtml = '<div class="lib-spool-sec"><details class="lib-spool-setup-fold"><summary class="lib-spool-sec-h">Standing setup'
+            + (metaSummary ? (' <span class="muted">(' + esc(metaSummary) + ")</span>") : "")
+            + "</summary>" + parts.join("") + "</details></div>";
+        } else {
+          scopeHtml = '<div class="lib-spool-sec"><div class="lib-spool-sec-h">Standing setup</div>' + parts.join("") + "</div>";
+        }
       }
     }
+
+    var prereqHtml = renderEdgeListSection("Prerequisites", d.deps, d.deps && d.deps.length ? String(d.deps.length) : "");
+    var linksHtml = renderEdgeListSection("Cited in proof", d.links, d.links && d.links.length ? String(d.links.length) : "");
+    var revHint = d.reverse_total > (d.reverse_edges || []).length
+      ? ("showing " + (d.reverse_edges || []).length + " of " + d.reverse_total)
+      : (d.reverse_total ? String(d.reverse_total) : "");
+    var revHtml = renderEdgeListSection("Used by in @" + d.mount, d.reverse_edges, revHint);
 
     var usedHtml = "";
     if (d.used_by && d.used_by.length) {
@@ -374,7 +550,8 @@
       : "";
 
     var showLoc = d.locator && d.locator !== d.title;
-    return '<div class="lib-spool-detail-head">'
+    return trailBar
+      + '<div class="lib-spool-detail-head">'
       + '<div class="lib-spool-detail-meta mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind) + " &middot; " + esc(d.state) + " &middot; trust: " + esc(d.trust) + " &middot; sha256:" + esc(String(d.file_sha256 || "").slice(0, 12)) + "</div>"
       + '<h2 class="lib-spool-detail-title">' + esc(d.title) + "</h2>"
       + (showLoc ? '<div class="small muted">' + esc(d.locator) + " " + extLink + "</div>" : extLink)
@@ -383,6 +560,9 @@
       + suspBanner
       + stmtBody
       + proofHtml
+      + prereqHtml
+      + linksHtml
+      + revHtml
       + scopeHtml
       + usedHtml;
   }
@@ -391,6 +571,27 @@
     var slot = document.getElementById("lib-spool-mount-bar-host");
     if (!slot) return;
     slot.innerHTML = renderMountBarHtml(st);
+  }
+
+  function patchFiltersBar(st) {
+    var slot = document.getElementById("lib-spool-filters-host");
+    if (!slot) return;
+    slot.innerHTML = renderFiltersBarHtml(st);
+    var ui = ensureSpoolState(st);
+    var kSel = document.getElementById("lib-spool-kind-filter");
+    if (kSel) {
+      kSel.onchange = function () {
+        ui.kindFilter = kSel.value || "";
+        fetchSpoolSearch(st, true, false);
+      };
+    }
+    var cSel = document.getElementById("lib-spool-chapter-filter");
+    if (cSel) {
+      cSel.onchange = function () {
+        ui.chapterFilter = cSel.value || "";
+        fetchSpoolSearch(st, true, false);
+      };
+    }
   }
 
   function patchResultsColumn(st) {
@@ -408,14 +609,50 @@
     return out;
   }
 
+  function toggleInlinePeek(st, anchor, refStr) {
+    var block = anchor.closest("p, li, .lib-spool-edge-row, .lib-spool-stmt") || anchor;
+    var existing = block.nextElementSibling;
+    if (existing && existing.classList.contains("lib-spool-peek") && existing.getAttribute("data-peek-ref") === refStr) {
+      existing.remove();
+      return;
+    }
+    var box = document.createElement("div");
+    box.className = "lib-spool-peek";
+    box.setAttribute("data-peek-ref", refStr);
+    box.innerHTML = '<div class="lib-spool-peek-head"><span class="mono small muted">Loading ' + esc(refStr) + '…</span><button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button></div>';
+    block.parentNode.insertBefore(box, block.nextSibling);
+    var params = new URLSearchParams({ ref: refStr, t: st.activeThread || "" });
+    fetch("/api/spools/item?" + params.toString())
+      .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error((d && d.error) || "Failed"); return d; }); })
+      .then(function (d) {
+        box.innerHTML = '<div class="lib-spool-peek-head">'
+          + '<span class="mono small">' + esc(d.ref) + "</span>"
+          + '<strong class="small truncate">' + esc(d.title || "") + "</strong>"
+          + '<button type="button" class="ctrl-xs" data-spool-select="' + esc(d.ref) + '">Open</button>'
+          + '<button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button>'
+          + "</div>"
+          + '<div class="prose-body small">' + (d.statement_html || esc(d.statement || "")) + "</div>";
+        var peekMacros = spoolMacrosFromDetail(d);
+        box._acExtraMacros = peekMacros;
+        if (typeof window.Autocrank.renderMath === "function") {
+          window.Autocrank.renderMath(box, peekMacros);
+        }
+      })
+      .catch(function (err) {
+        box.innerHTML = '<div class="lib-spool-peek-head"><span class="small t-err">' + esc((err && err.message) || "Could not load peek") + '</span><button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button></div>';
+      });
+  }
+
   function patchDetailColumn(st) {
     var det = document.getElementById("lib-spools-detail");
     if (!det) return;
     var ui = ensureSpoolState(st);
     var extra = spoolMacrosFromDetail(ui.itemDetail);
+    det._acExtraMacros = extra;
     det.innerHTML = renderDetailHtml(st);
+    det.scrollTop = 0;
     if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(det, extra);
-    det.querySelectorAll("details.lib-spool-proof").forEach(function (el) {
+    det.querySelectorAll("details.lib-spool-proof, details.lib-spool-setup-fold").forEach(function (el) {
       el.addEventListener("toggle", function () {
         if (el.open && typeof window.Autocrank.renderMath === "function") {
           window.Autocrank.renderMath(el, extra);
@@ -433,7 +670,7 @@
 
     var banner = missing > 0
       ? '<div class="lib-spool-banner">'
-        + '<span>' + missing + " mounted spool(s) are not downloaded on this machine yet.</span>"
+        + "<span>" + missing + " mounted spool(s) are not downloaded on this machine yet.</span>"
         + (!st.readOnly ? '<button type="button" class="ctrl-xs primary" data-spool-fetch-all="1">Download missing spools</button>' : '<code class="mono small">autocrank spool fetch</code>')
         + "</div>"
       : "";
@@ -460,6 +697,7 @@
         + '<div id="lib-spool-mount-bar-host">' + renderMountBarHtml(st) + "</div>"
         + '<div class="lib-spools-searchbar">'
         + '<input type="text" class="ctrl-sm" id="lib-spools-search-input" value="' + esc(ui.query) + '" placeholder="Search mounted spools… (/)" aria-label="Search mounted spools" autocomplete="off" />'
+        + '<div id="lib-spool-filters-host">' + renderFiltersBarHtml(st) + "</div>"
         + "</div>"
         + '<div class="lib-spools-results" id="lib-spools-results">' + renderResultsHtml(st) + "</div>"
         + "</section>"
@@ -491,22 +729,66 @@
             });
           }
           patchMountBar(st);
+          fetchSpoolFacets(st);
         }
         if (searchTimer) clearTimeout(searchTimer);
         searchTimer = setTimeout(function () { fetchSpoolSearch(st, true, false); }, 120);
       };
     }
+    patchFiltersBar(st);
 
     if (shell) {
       shell.addEventListener("click", function (ev) {
         var t = ev.target;
+        var closePeek = t.closest && t.closest("[data-spool-peek-close]");
+        if (closePeek) {
+          var pk = closePeek.closest(".lib-spool-peek");
+          if (pk) pk.remove();
+          return;
+        }
+        var navBtn = t.closest && t.closest("[data-spool-nav]");
+        if (navBtn) {
+          var dir = navBtn.getAttribute("data-spool-nav");
+          if (dir === "back" && ui.trailIdx > 0) {
+            ui.trailIdx -= 1;
+            fetchSpoolItem(st, ui.trail[ui.trailIdx], { fromTrail: true });
+          } else if (dir === "fwd" && ui.trailIdx < ui.trail.length - 1) {
+            ui.trailIdx += 1;
+            fetchSpoolItem(st, ui.trail[ui.trailIdx], { fromTrail: true });
+          }
+          return;
+        }
+        var crumbBtn = t.closest && t.closest("[data-spool-trail-idx]");
+        if (crumbBtn) {
+          var idx = parseInt(crumbBtn.getAttribute("data-spool-trail-idx") || "-1", 10);
+          if (!isNaN(idx) && idx >= 0 && idx < ui.trail.length) {
+            ui.trailIdx = idx;
+            fetchSpoolItem(st, ui.trail[idx], { fromTrail: true });
+          }
+          return;
+        }
+        var refLink = t.closest && t.closest("#lib-spools-detail a[data-spool-ref]");
+        if (refLink && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+          ev.preventDefault();
+          var targetRef = refLink.getAttribute("data-spool-ref") || "";
+          if (!targetRef) return;
+          if (ev.shiftKey) {
+            toggleInlinePeek(st, refLink, targetRef);
+          } else {
+            fetchSpoolItem(st, targetRef);
+          }
+          return;
+        }
         var mBtn = t.closest && t.closest("[data-spool-mount]");
         if (mBtn) {
           ui.activeMount = mBtn.getAttribute("data-spool-mount") || "";
+          ui.kindFilter = "";
+          ui.chapterFilter = "";
           shell.querySelectorAll("[data-spool-mount]").forEach(function (b) {
             b.classList.toggle("is-active", (b.getAttribute("data-spool-mount") || "") === ui.activeMount);
           });
           patchMountBar(st);
+          fetchSpoolFacets(st);
           if (ui.activeMount === "__cited__") patchResultsColumn(st);
           else fetchSpoolSearch(st, true, false);
           return;
@@ -545,8 +827,9 @@
           postFormJson("/library/spools/fetch", { t: st.activeThread || "" })
             .then(function (d) {
               ui.searchLoaded = false;
+              ui.facets.mountKey = "__init__";
               if (typeof L.showToast === "function") L.showToast(d.message || "Downloaded spools");
-              if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef);
+              if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true });
               if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
             })
             .catch(function (err) {
@@ -572,6 +855,7 @@
             ui.selectedRef = "";
             ui.itemDetail = null;
             ui.searchLoaded = false;
+            ui.facets.mountKey = "__init__";
             if (typeof L.showToast === "function") L.showToast(d.message || ("Removed @" + rm));
             if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
           }).catch(function (err) {
@@ -584,6 +868,14 @@
         if (adoptSymBtn) {
           var symM = adoptSymBtn.getAttribute("data-mount");
           var symStem = adoptSymBtn.getAttribute("data-stem");
+          var isConflict = adoptSymBtn.getAttribute("data-conflict") === "1";
+          var aliasVal = "";
+          if (isConflict) {
+            var defAlias = adoptSymBtn.getAttribute("data-suggested-alias") || (symM + "_" + symStem);
+            var chosen = window.prompt("Local \\" + symStem + " already exists with a different definition. Adopt under alias:", defAlias);
+            if (!chosen || !chosen.trim()) return;
+            aliasVal = chosen.trim().replace(/^\\+/, "");
+          }
           var th = st.activeThread || "";
           if (!th) return;
           adoptSymBtn.disabled = true;
@@ -593,7 +885,7 @@
               "Content-Type": "application/json",
               "X-Autocrank-Csrf": window.Autocrank.csrf || ""
             },
-            body: JSON.stringify({ mount: symM, stem: symStem })
+            body: JSON.stringify({ mount: symM, stem: symStem, alias: aliasVal })
           }).then(function (r) {
             return r.json().catch(function () { return {}; }).then(function (d) {
               if (!r.ok || !d.ok) throw new Error((d && d.error) || "Failed to adopt symbol");
@@ -601,7 +893,7 @@
             });
           }).then(function (d) {
             if (typeof L.showToast === "function") L.showToast("Adopted \\" + d.key + " into thread conventions");
-            if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef);
+            if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true });
           }).catch(function (err) {
             adoptSymBtn.disabled = false;
             if (typeof L.showToast === "function") L.showToast(err.message);
@@ -639,7 +931,7 @@
           postFormJson("/library/spools/suspect", { mount: sm, id: sid, suspect: val, reason: reason, t: st.activeThread || "" })
             .then(function (d) {
               if (typeof L.showToast === "function") L.showToast(d.message || "Updated");
-              fetchSpoolItem(st, "@" + sm + "/" + sid);
+              fetchSpoolItem(st, "@" + sm + "/" + sid, { replaceHistory: true });
               if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
             })
             .catch(function (err) {
@@ -656,7 +948,7 @@
           postFormJson("/library/spools/" + encodeURIComponent(tm) + "/trust", { trust: tr, t: st.activeThread || "" })
             .then(function (d) {
               if (typeof L.showToast === "function") L.showToast(d.message || "Updated trust");
-              if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef);
+              if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true });
               if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
             })
             .catch(function (err) {
@@ -667,11 +959,12 @@
       });
     }
 
+    fetchSpoolFacets(st);
     if (ui.activeMount !== "__cited__" && !ui.searchLoaded) {
       fetchSpoolSearch(st, true, false);
     }
     if (ui.selectedRef && (!ui.itemDetail || ui.itemDetail.ref !== ui.selectedRef)) {
-      fetchSpoolItem(st, ui.selectedRef);
+      fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true });
     } else if (host && typeof window.Autocrank.renderMath === "function") {
       window.Autocrank.renderMath(host);
     }

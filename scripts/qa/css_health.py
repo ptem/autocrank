@@ -33,6 +33,7 @@ _CORPUS_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 # Vendor (KaTeX) and dynamic runtime class prefixes constructed via JS/Rust string concatenation.
 _DYNAMIC_CLASS_PREFIXES = (
     "katex",
+    "footnote-",
     "tone-",
     "t-",
     "is-lvl-",

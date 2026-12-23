@@ -696,6 +696,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/spools/item",
             get(library_spools::api_spools_item_handler),
         )
+        .route(
+            "/api/spools/facets",
+            get(library_spools::api_spools_facets_handler),
+        )
         .route("/library", get(library::library_index_handler))
         .route(
             "/library/spools",

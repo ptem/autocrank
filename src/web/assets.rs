@@ -29,6 +29,10 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
         include_str!("../../assets/js/appearance.js"),
     ),
     ("dom.js", include_str!("../../assets/js/dom.js")),
+    (
+        "comm-diagram.js",
+        include_str!("../../assets/js/comm-diagram.js"),
+    ),
     ("core.js", include_str!("../../assets/js/core.js")),
     ("nav.js", include_str!("../../assets/js/nav.js")),
     (
