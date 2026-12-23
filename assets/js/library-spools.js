@@ -1,4 +1,4 @@
-// Library Spools segment: mounted spools rail, paginated FTS5 search, item inspector,
+// Library Spools segment: mounted spools rail, paginated search, item inspector,
 // mount lifecycle, symbol adoption, trust/suspect/fork controls, and missing-file actions.
 (function () {
   "use strict";
@@ -312,7 +312,7 @@
       }
       var syms = (d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
       if (syms.length) {
-        var symRows = syms.map(function (s) {
+        var renderSymRow = function (s) {
           var symBtn = st.readOnly
             ? ""
             : (s.already_adopted
@@ -323,8 +323,20 @@
             + '<span class="small muted truncate">' + esc(s.definition || s.tex) + (s.tex && s.definition ? (" (" + esc(s.tex) + ")") : "") + "</span>"
             + symBtn
             + "</div>";
-        }).join("");
-        parts.push('<div class="lib-spool-sym-list"><div class="small muted">Symbols in scope:</div>' + symRows + "</div>");
+        };
+        var stmtSrc = String(d.statement || "");
+        var usedSyms = syms.filter(function (s) {
+          var escStem = String(s.stem || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          return escStem && new RegExp("\\\\" + escStem + "(?![A-Za-z])").test(stmtSrc);
+        });
+        if (syms.length <= 4) {
+          parts.push('<div class="lib-spool-sym-list"><div class="small muted">Symbols in scope:</div>' + syms.map(renderSymRow).join("") + "</div>");
+        } else {
+          if (usedSyms.length) {
+            parts.push('<div class="lib-spool-sym-list"><div class="small muted">Symbols used in this statement:</div>' + usedSyms.map(renderSymRow).join("") + "</div>");
+          }
+          parts.push('<details class="lib-spool-proof"><summary>All symbols in scope (' + syms.length + ')</summary><div class="lib-spool-sym-list">' + syms.map(renderSymRow).join("") + "</div></details>");
+        }
       }
       if (parts.length) {
         scopeHtml = '<div class="lib-spool-sec"><div class="lib-spool-sec-h">Standing setup</div>' + parts.join("") + "</div>";
@@ -387,11 +399,29 @@
     list.innerHTML = renderResultsHtml(st);
   }
 
+  function spoolMacrosFromDetail(d) {
+    var out = {};
+    var syms = (d && d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
+    syms.forEach(function (s) {
+      if (s && s.stem && s.tex) out["\\" + s.stem] = s.tex;
+    });
+    return out;
+  }
+
   function patchDetailColumn(st) {
     var det = document.getElementById("lib-spools-detail");
     if (!det) return;
+    var ui = ensureSpoolState(st);
+    var extra = spoolMacrosFromDetail(ui.itemDetail);
     det.innerHTML = renderDetailHtml(st);
-    if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(det);
+    if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(det, extra);
+    det.querySelectorAll("details.lib-spool-proof").forEach(function (el) {
+      el.addEventListener("toggle", function () {
+        if (el.open && typeof window.Autocrank.renderMath === "function") {
+          window.Autocrank.renderMath(el, extra);
+        }
+      });
+    });
   }
 
   L.renderSpoolsTab = function () {

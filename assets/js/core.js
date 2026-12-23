@@ -1125,7 +1125,12 @@ document.addEventListener("DOMContentLoaded", function () {
           + '<div class="small muted"><a href="/library/' + esc(d.ref) + '">Open in Library &rarr;</a></div>';
         pop.hidden = false;
         positionSymPop(spoolA, pop);
-        if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(pop);
+        if (typeof window.Autocrank.renderMath === "function") {
+          var spoolMacros = {};
+          var syms = (d && d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
+          syms.forEach(function (s) { if (s && s.stem && s.tex) spoolMacros["\\" + s.stem] = s.tex; });
+          window.Autocrank.renderMath(pop, spoolMacros);
+        }
       };
       if (spoolItemCache[refStr]) { showItem(spoolItemCache[refStr]); return; }
       fetch("/api/spools/item?ref=" + encodeURIComponent(refStr))

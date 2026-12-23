@@ -261,9 +261,11 @@ pub fn build_spool_file(dest_path: &Path, spec: &SpoolBuildSpec) -> Result<Built
         conn.pragma_update(None, "page_size", 4096i64)?;
         conn.pragma_update(None, "journal_mode", "DELETE")?;
         conn.pragma_update(None, "synchronous", "OFF")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(SPOOL_SCHEMA_SQL)?;
         conn.pragma_update(None, "application_id", SPOOL_APPLICATION_ID)?;
 
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
         insert_manifest_kv(&conn, spec)?;
         let (exp_n, vend_n) = insert_scopes_and_items(&conn, spec)?;
         insert_edges_and_retired(&conn, spec)?;
@@ -274,6 +276,7 @@ pub fn build_spool_file(dest_path: &Path, spec: &SpoolBuildSpec) -> Result<Built
             params![content_hash],
         )?;
         conn.execute("INSERT INTO fts(fts) VALUES('optimize')", [])?;
+        conn.execute_batch("COMMIT;")?;
         conn.execute_batch("VACUUM;")?;
         (exp_n, vend_n, content_hash)
     };
