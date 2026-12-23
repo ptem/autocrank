@@ -807,6 +807,8 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             | cli::spool::SpoolAction::Update { dry_run: true, .. }
             | cli::spool::SpoolAction::Pack { .. }
             | cli::spool::SpoolAction::Import { .. }
+            | cli::spool::SpoolAction::Lint { .. }
+            | cli::spool::SpoolAction::Inspect { .. }
             | cli::spool::SpoolAction::Bundle { .. } => Ok(()),
         },
         Commands::Suspect { clear: true, .. } => {

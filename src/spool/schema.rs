@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 /// SQLite `PRAGMA application_id` identifying `.spool` files (`"ACSP"` in ASCII).
 pub const SPOOL_APPLICATION_ID: i32 = 0x4143_5350;
 pub const READER_SCHEMA_MAJOR: u32 = 1;
-pub const READER_SCHEMA_MINOR: u32 = 0;
+pub const READER_SCHEMA_MINOR: u32 = 1;
 pub const SPOOL_HASH_SPEC: &str = "autocrank-merkle-v2";
 
 /// Canonical SQLite DDL for `.spool` v1.0.
@@ -67,6 +67,7 @@ CREATE TABLE deps (
     origin_id   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (from_id, to_id)
 ) WITHOUT ROWID;
+CREATE INDEX idx_deps_to ON deps(to_id);
 
 CREATE TABLE links (
     from_id     TEXT NOT NULL,
@@ -75,6 +76,9 @@ CREATE TABLE links (
     anchor_text TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (from_id, to_id, relation)
 ) WITHOUT ROWID;
+CREATE INDEX idx_links_to ON links(to_id);
+CREATE INDEX idx_items_exp_kind ON items(exported, kind);
+CREATE INDEX idx_items_id_nocase ON items(id COLLATE NOCASE);
 
 CREATE TABLE external_refs (
     item_id   TEXT NOT NULL,
@@ -91,11 +95,20 @@ CREATE TABLE retired (
     note         TEXT NOT NULL DEFAULT ''
 ) WITHOUT ROWID;
 
+CREATE TABLE item_rank (
+    item_id       TEXT PRIMARY KEY,
+    in_degree     INTEGER NOT NULL DEFAULT 0,
+    dep_in_degree INTEGER NOT NULL DEFAULT 0,
+    chapter       TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+CREATE INDEX idx_item_rank_chapter ON item_rank(chapter, in_degree DESC);
+
 CREATE VIRTUAL TABLE fts USING fts5(
     item_id UNINDEXED,
     title,
     aliases_text,
-    statement
+    statement,
+    tokenize='porter unicode61 remove_diacritics 2'
 );
 "#;
 
@@ -278,6 +291,29 @@ pub struct SpoolSearchHit {
     pub state: String,
     pub snippet: String,
     pub score: f64,
+    #[serde(default)]
+    pub in_degree: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpoolSearchFilters {
+    pub kind: Option<String>,
+    pub chapter: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpoolEdgeStub {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub locator: String,
+    pub relation: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpoolFacets {
+    pub kinds: Vec<(String, usize)>,
+    pub chapters: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

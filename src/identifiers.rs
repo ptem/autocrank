@@ -275,9 +275,10 @@ pub fn is_valid_lean_decl_name(raw: &str) -> bool {
 }
 
 /// Validate a spool mount name or canonical `pack_name` (`[a-z0-9][a-z0-9_-]*`, <= 64 bytes).
+/// `"self"` is reserved for mount-independent internal spool links (`@self/<id>`).
 pub fn is_valid_spool_mount(raw: &str) -> bool {
     let s = raw.trim();
-    if s.is_empty() || s.len() > 64 {
+    if s.is_empty() || s.len() > 64 || s == "self" {
         return false;
     }
     let bytes = s.as_bytes();
@@ -306,6 +307,17 @@ pub fn is_valid_spool_cite_key(raw: &str) -> bool {
         && s.len() <= 80
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+}
+
+/// Parse a mount-independent internal spool reference `@self/<id>` into `<id>`.
+pub fn parse_spool_self_ref(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let id = s.strip_prefix("@self/")?;
+    if !id.contains('/') && is_valid_spool_item_id(id) {
+        Some(id)
+    } else {
+        None
+    }
 }
 
 /// Parse an `@<mount>/<id>` spool reference strictly into `(<mount>, <id>)`.

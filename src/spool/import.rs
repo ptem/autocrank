@@ -18,6 +18,8 @@ pub struct SpoolImportOptions {
     pub version: Option<String>,
     pub built_at: Option<String>,
     pub strict_edges: bool,
+    pub allow_overrides: bool,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -31,7 +33,10 @@ pub struct SpoolImportReport {
     pub links: usize,
     pub external_refs: usize,
     pub retired: usize,
-    pub dropped_edges: usize,
+    pub dropped_deps: usize,
+    pub dropped_links: usize,
+    pub dropped_external_refs: usize,
+    pub undeclared_scopes: Vec<String>,
     pub scan_flags: Vec<String>,
 }
 
@@ -139,10 +144,112 @@ fn sha256_hex_fields(parts: &[&str]) -> String {
     format!("{:x}", h.finalize())
 }
 
+struct ParsedImport {
+    spec: SpoolBuildSpec,
+    dropped_deps: usize,
+    dropped_links: usize,
+    dropped_external_refs: usize,
+    undeclared_scopes: Vec<String>,
+}
+
+fn apply_manifest_record(spec: &mut SpoolBuildSpec, opts: &SpoolImportOptions, rec: ImportRecord) {
+    let ImportRecord::Manifest {
+        name,
+        kind,
+        version,
+        built_at,
+        cite_key,
+        bibtex,
+        citation,
+        url_template,
+        locator_template,
+    } = rec
+    else {
+        return;
+    };
+    if opts.name.is_none()
+        && let Some(v) = name
+    {
+        spec.name = v;
+    }
+    if opts.kind.is_none()
+        && let Some(v) = kind
+    {
+        spec.kind = v;
+    }
+    if opts.version.is_none()
+        && let Some(v) = version
+    {
+        spec.version = v;
+    }
+    if opts.built_at.is_none()
+        && let Some(v) = built_at
+    {
+        spec.built_at = v;
+    }
+    if cite_key.is_some() {
+        spec.cite_key = cite_key;
+    }
+    if bibtex.is_some() {
+        spec.bibtex = bibtex;
+    }
+    if citation.is_some() {
+        spec.citation = citation;
+    }
+    if url_template.is_some() {
+        spec.url_template = url_template;
+    }
+    if locator_template.is_some() {
+        spec.locator_template = locator_template;
+    }
+}
+
+fn apply_scope_record(
+    spec: &mut SpoolBuildSpec,
+    opts: &SpoolImportOptions,
+    line_no: usize,
+    scope_id: String,
+    standing_assumptions: String,
+    defaults: BTreeMap<String, String>,
+    symbols: Vec<SymbolInput>,
+) -> Result<()> {
+    let mut sym_map = BTreeMap::new();
+    for s in symbols {
+        if !crate::fsutil::is_valid_convention_key(&s.stem) {
+            bail!("line {line_no}: invalid symbol stem `{}`", s.stem);
+        }
+        sym_map.insert(
+            s.stem.clone(),
+            SpoolSymbol {
+                scope_id: scope_id.clone(),
+                stem: s.stem,
+                tex: s.tex,
+                typst: s.typst,
+                definition: s.definition,
+            },
+        );
+    }
+    if !opts.allow_overrides && spec.scopes.contains_key(&scope_id) {
+        bail!(
+            "line {line_no}: duplicate scope_id `{scope_id}` (pass `--allow-overrides` to overlay)"
+        );
+    }
+    spec.scopes.insert(
+        scope_id.clone(),
+        SpoolScope {
+            scope_id,
+            standing_assumptions,
+            defaults,
+            symbols: sym_map,
+        },
+    );
+    Ok(())
+}
+
 fn build_spec_from_reader<R: BufRead>(
     reader: R,
     opts: &SpoolImportOptions,
-) -> Result<(SpoolBuildSpec, usize)> {
+) -> Result<ParsedImport> {
     let mut spec = SpoolBuildSpec {
         name: opts.name.clone().unwrap_or_default(),
         kind: opts.kind.clone().unwrap_or_else(|| "corpus".to_string()),
@@ -164,85 +271,21 @@ fn build_spec_from_reader<R: BufRead>(
         let rec: ImportRecord = serde_json::from_str(trimmed)
             .with_context(|| format!("parse JSONL record on line {line_no}"))?;
         match rec {
-            ImportRecord::Manifest {
-                name,
-                kind,
-                version,
-                built_at,
-                cite_key,
-                bibtex,
-                citation,
-                url_template,
-                locator_template,
-            } => {
-                if opts.name.is_none()
-                    && let Some(v) = name
-                {
-                    spec.name = v;
-                }
-                if opts.kind.is_none()
-                    && let Some(v) = kind
-                {
-                    spec.kind = v;
-                }
-                if opts.version.is_none()
-                    && let Some(v) = version
-                {
-                    spec.version = v;
-                }
-                if opts.built_at.is_none()
-                    && let Some(v) = built_at
-                {
-                    spec.built_at = v;
-                }
-                if cite_key.is_some() {
-                    spec.cite_key = cite_key;
-                }
-                if bibtex.is_some() {
-                    spec.bibtex = bibtex;
-                }
-                if citation.is_some() {
-                    spec.citation = citation;
-                }
-                if url_template.is_some() {
-                    spec.url_template = url_template;
-                }
-                if locator_template.is_some() {
-                    spec.locator_template = locator_template;
-                }
-            }
+            rec @ ImportRecord::Manifest { .. } => apply_manifest_record(&mut spec, opts, rec),
             ImportRecord::Scope {
                 scope_id,
                 standing_assumptions,
                 defaults,
                 symbols,
-            } => {
-                let mut sym_map = BTreeMap::new();
-                for s in symbols {
-                    if !crate::fsutil::is_valid_convention_key(&s.stem) {
-                        bail!("line {line_no}: invalid symbol stem `{}`", s.stem);
-                    }
-                    sym_map.insert(
-                        s.stem.clone(),
-                        SpoolSymbol {
-                            scope_id: scope_id.clone(),
-                            stem: s.stem,
-                            tex: s.tex,
-                            typst: s.typst,
-                            definition: s.definition,
-                        },
-                    );
-                }
-                spec.scopes.insert(
-                    scope_id.clone(),
-                    SpoolScope {
-                        scope_id,
-                        standing_assumptions,
-                        defaults,
-                        symbols: sym_map,
-                    },
-                );
-            }
+            } => apply_scope_record(
+                &mut spec,
+                opts,
+                line_no,
+                scope_id,
+                standing_assumptions,
+                defaults,
+                symbols,
+            )?,
             ImportRecord::Item {
                 id,
                 slug,
@@ -300,6 +343,11 @@ fn build_spec_from_reader<R: BufRead>(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&id)
                     .to_string();
+                if !opts.allow_overrides && spec.items.contains_key(&id) {
+                    bail!(
+                        "line {line_no}: duplicate item id `{id}` (pass `--allow-overrides` to overlay)"
+                    );
+                }
                 if !proof.trim().is_empty() || !notes.trim().is_empty() {
                     spec.bodies.insert(
                         id.clone(),
@@ -395,25 +443,29 @@ fn build_spec_from_reader<R: BufRead>(
         bail!("JSONL input contains zero `item` records");
     }
 
-    // Ensure every referenced scope_id exists (auto-create empty scope if omitted).
-    let needed_scopes: Vec<String> = spec
+    // Ensure every referenced scope_id exists (auto-create empty scope if omitted, but report it).
+    let mut undeclared_scopes: Vec<String> = spec
         .items
         .values()
         .map(|i| i.scope_id.clone())
         .filter(|sid| !spec.scopes.contains_key(sid))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect();
-    for sid in needed_scopes {
+    for sid in &undeclared_scopes {
         spec.scopes.insert(
             sid.clone(),
             SpoolScope {
-                scope_id: sid,
+                scope_id: sid.clone(),
                 ..SpoolScope::default()
             },
         );
     }
+    undeclared_scopes.retain(|s| s != "root");
 
     // Filter or reject dangling edges so corpus dumps stay clean.
-    let mut dropped_edges = 0usize;
+    let mut dropped_deps = 0usize;
+    let mut dropped_links = 0usize;
     let items_ref = &spec.items;
     let mut clean_deps = Vec::with_capacity(spec.deps.len());
     for d in spec.deps {
@@ -426,7 +478,7 @@ fn build_spec_from_reader<R: BufRead>(
                 d.to_id
             );
         } else {
-            dropped_edges += 1;
+            dropped_deps += 1;
         }
     }
     spec.deps = clean_deps;
@@ -442,15 +494,23 @@ fn build_spec_from_reader<R: BufRead>(
                 l.to_id
             );
         } else {
-            dropped_edges += 1;
+            dropped_links += 1;
         }
     }
     spec.links = clean_links;
 
+    let before_ext = spec.external_refs.len();
     spec.external_refs
         .retain(|e| items_ref.contains_key(&e.item_id));
+    let dropped_external_refs = before_ext.saturating_sub(spec.external_refs.len());
 
-    Ok((spec, dropped_edges))
+    Ok(ParsedImport {
+        spec,
+        dropped_deps,
+        dropped_links,
+        dropped_external_refs,
+        undeclared_scopes,
+    })
 }
 
 /// Build and verify a deterministic `.spool` file from a JSONL stream.
@@ -459,7 +519,8 @@ pub fn import_spool_from_jsonl<R: BufRead>(
     dest_path: &Path,
     opts: &SpoolImportOptions,
 ) -> Result<SpoolImportReport> {
-    let (spec, dropped_edges) = build_spec_from_reader(reader, opts)?;
+    let parsed = build_spec_from_reader(reader, opts)?;
+    let spec = parsed.spec;
     let scopes = spec.scopes.len();
     let deps = spec.deps.len();
     let links = spec.links.len();
@@ -469,9 +530,24 @@ pub fn import_spool_from_jsonl<R: BufRead>(
     let kind = spec.kind.clone();
     let version = spec.version.clone();
 
-    let summary = build_spool_file(dest_path, &spec)?;
-    let verified = SpoolReader::open(dest_path)?;
-    let scan_flags = verified.scan_for_flags()?;
+    let (summary, scan_flags) = if opts.dry_run {
+        let exported_items = spec.items.values().filter(|i| i.exported).count();
+        let vendored_items = spec.items.len().saturating_sub(exported_items);
+        (
+            BuiltSpoolSummary {
+                file_sha256: "dry-run".to_string(),
+                content_hash: "dry-run".to_string(),
+                exported_items,
+                vendored_items,
+            },
+            Vec::new(),
+        )
+    } else {
+        let sum = build_spool_file(dest_path, &spec)?;
+        let verified = SpoolReader::open(dest_path)?;
+        let flags = verified.scan_for_flags()?;
+        (sum, flags)
+    };
 
     Ok(SpoolImportReport {
         pack_name,
@@ -483,7 +559,10 @@ pub fn import_spool_from_jsonl<R: BufRead>(
         links,
         external_refs,
         retired,
-        dropped_edges,
+        dropped_deps: parsed.dropped_deps,
+        dropped_links: parsed.dropped_links,
+        dropped_external_refs: parsed.dropped_external_refs,
+        undeclared_scopes: parsed.undeclared_scopes,
         scan_flags,
     })
 }
@@ -513,7 +592,7 @@ mod tests {
         assert_eq!(rep.summary.exported_items, 2);
         assert_eq!(rep.deps, 1);
         assert_eq!(rep.links, 1);
-        assert_eq!(rep.dropped_edges, 1);
+        assert_eq!(rep.dropped_links, 1);
         assert!(rep.scan_flags.is_empty());
 
         let reader = SpoolReader::open(&out).unwrap();

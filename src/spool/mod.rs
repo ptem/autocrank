@@ -1,11 +1,13 @@
 pub mod builder;
 pub mod import;
+pub mod lint;
 pub mod reader;
 pub mod schema;
 pub mod store;
 
 pub use builder::{BuiltSpoolSummary, SpoolBuildSpec, build_spool_file};
 pub use import::{SpoolImportOptions, import_spool_from_jsonl};
+pub use lint::{inspect_spool_file, lint_spool_file};
 pub use reader::SpoolReader;
 pub use schema::*;
 pub use store::{
@@ -164,11 +166,13 @@ pub fn open_mounted_spool(state: &SpoolWorkspaceState, mount: &str) -> Result<Op
 }
 
 /// Search across one or all mounted hydrated spools using per-spool read-only connections and
-/// merging top-K FTS5 hits in Rust with pagination and fair cross-mount interleaving.
-pub fn search_mounted_spools_paged(
+/// merging top-K hits in Rust with pagination, optional kind/chapter filters, and Reciprocal
+/// Rank Fusion across multiple mounts.
+pub fn search_mounted_spools_filtered(
     state: &SpoolWorkspaceState,
     mount_filter: Option<&str>,
     query: &str,
+    filters: &SpoolSearchFilters,
     offset: usize,
     limit: usize,
 ) -> SpoolSearchPage {
@@ -184,7 +188,7 @@ pub fn search_mounted_spools_paged(
             return SpoolSearchPage::default();
         };
         return reader
-            .search_fts_paged(mount, query, offset, lim)
+            .search_fts_filtered(mount, query, filters, offset, lim)
             .unwrap_or_default();
     }
 
@@ -203,7 +207,7 @@ pub fn search_mounted_spools_paged(
             return SpoolSearchPage::default();
         };
         return reader
-            .search_fts_paged(mount, query, offset, lim)
+            .search_fts_filtered(mount, query, filters, offset, lim)
             .unwrap_or_default();
     }
 
@@ -219,7 +223,7 @@ pub fn search_mounted_spools_paged(
             let Ok(reader) = SpoolReader::open(blob) else {
                 continue;
             };
-            if let Ok(page) = reader.search_fts_paged(mount, "", 0, per_mount) {
+            if let Ok(page) = reader.search_fts_filtered(mount, "", filters, 0, per_mount) {
                 total = total.saturating_add(page.total);
                 buckets.push(page.hits.into());
             }
@@ -249,29 +253,61 @@ pub fn search_mounted_spools_paged(
         };
     }
 
-    let mut hits = Vec::new();
+    // Fuse per-spool ranked lists with Reciprocal Rank Fusion so cross-corpus BM25 scales stay comparable.
+    let mut fused: Vec<(f64, SpoolSearchHit)> = Vec::new();
     for (mount, blob) in &hydrated_mounts {
         let Ok(reader) = SpoolReader::open(blob) else {
             continue;
         };
-        if let Ok(mut page) = reader.search_fts_paged(mount, query, 0, window.min(200)) {
+        if let Ok(page) = reader.search_fts_filtered(mount, query, filters, 0, window.min(200)) {
             total = total.saturating_add(page.total);
-            hits.append(&mut page.hits);
+            for (rank, h) in page.hits.into_iter().enumerate() {
+                let rrf = if h.score <= -999.0 {
+                    -1000.0
+                } else {
+                    -(1.0 / (60.0 + rank as f64))
+                };
+                fused.push((rrf, h));
+            }
         }
     }
-    hits.sort_by(|a, b| {
-        a.score
-            .total_cmp(&b.score)
+    fused.sort_by(|(ra, a), (rb, b)| {
+        ra.total_cmp(rb)
+            .then_with(|| b.in_degree.cmp(&a.in_degree))
             .then_with(|| a.mount.cmp(&b.mount))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let page_hits: Vec<SpoolSearchHit> = hits.into_iter().skip(offset).take(lim).collect();
+    let page_hits: Vec<SpoolSearchHit> = fused
+        .into_iter()
+        .map(|(_, h)| h)
+        .skip(offset)
+        .take(lim)
+        .collect();
     let has_more = offset.saturating_add(page_hits.len()) < total;
     SpoolSearchPage {
         hits: page_hits,
         total,
         has_more,
     }
+}
+
+/// Search across one or all mounted hydrated spools using per-spool read-only connections and
+/// merging top-K hits in Rust with pagination and fair cross-mount interleaving.
+pub fn search_mounted_spools_paged(
+    state: &SpoolWorkspaceState,
+    mount_filter: Option<&str>,
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> SpoolSearchPage {
+    search_mounted_spools_filtered(
+        state,
+        mount_filter,
+        query,
+        &SpoolSearchFilters::default(),
+        offset,
+        limit,
+    )
 }
 
 /// Search across one or all mounted hydrated spools using per-spool read-only connections and
@@ -417,5 +453,100 @@ mod tests {
             flags.iter().any(|f| f.starts_with("prompt_injection:")),
             "expected prompt_injection scan flag, got {flags:?}"
         );
+    }
+
+    #[test]
+    fn spool_lint_inspect_overrides_ranking_and_self_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_spool = dir.path().join("corpus.spool");
+        let base_jsonl = concat!(
+            "{\"record\":\"manifest\",\"name\":\"stacks\",\"kind\":\"corpus\",\"version\":\"1.0\",\"built_at\":\"2026-01-01T00:00:00Z\"}\n",
+            "{\"record\":\"scope\",\"scope_id\":\"root\",\"standing_assumptions\":\"Rings are commutative.\"}\n",
+            "{\"record\":\"item\",\"id\":\"00Q9\",\"kind\":\"theorem\",\"title\":\"Zariski's Main Theorem\",\"statement\":\"Étale morphisms factor as open immersion and finite morphism. See [[@self/00E1|Definition 00E1]].\",\"locator\":\"Tag 00Q9 · Morphisms › Zariski\"}\n",
+            "{\"record\":\"item\",\"id\":\"00E1\",\"kind\":\"definition\",\"title\":\"Zariski topology\",\"statement\":\"The Zariski topology on $\\\\Spec(R)$.\",\"locator\":\"Tag 00E1 · Algebra › Spectrum\"}\n",
+            "{\"record\":\"dep\",\"from_id\":\"00Q9\",\"to_id\":\"00E1\"}\n"
+        );
+        let rep = import_spool_from_jsonl(
+            std::io::Cursor::new(base_jsonl),
+            &out_spool,
+            &SpoolImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.summary.exported_items, 2);
+
+        // Clean spool passes lint with 0 defects.
+        let lint_ok = lint_spool_file(&out_spool, 5).unwrap();
+        assert_eq!(lint_ok.total_defects, 0, "got {:?}", lint_ok.categories);
+        assert!(lint_ok.scan_flags.is_empty());
+
+        // Inspect returns kinds, chapters, and in-degree sorted sample.
+        let insp = inspect_spool_file(&out_spool, 5, None, None).unwrap();
+        assert_eq!(insp.total_items, 2);
+        assert_eq!(insp.sample[0].id, "00E1");
+        assert_eq!(insp.sample[0].in_degree, 1);
+
+        // Apostrophe + diacritic + case-insensitive ID search + filters all work.
+        let rdr = SpoolReader::open(&out_spool).unwrap();
+        let zmt = rdr
+            .search_fts("stacks", "Zariski's Main Theorem", 5)
+            .unwrap();
+        assert_eq!(zmt[0].id, "00Q9");
+        let et = rdr.search_fts("stacks", "etale", 5).unwrap();
+        assert_eq!(et[0].id, "00Q9");
+        let lower_id = rdr.search_fts("stacks", "00q9", 5).unwrap();
+        assert_eq!(lower_id[0].id, "00Q9");
+        let only_def = rdr
+            .search_fts_filtered(
+                "stacks",
+                "zariski",
+                &SpoolSearchFilters {
+                    kind: Some("definition".into()),
+                    chapter: Some("Algebra".into()),
+                },
+                0,
+                5,
+            )
+            .unwrap();
+        assert_eq!(only_def.hits.len(), 1);
+        assert_eq!(only_def.hits[0].id, "00E1");
+
+        // Hydrated edges work forward and reverse.
+        let deps = rdr.list_hydrated_deps("00Q9").unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].title, "Zariski topology");
+        let (revs, total_rev) = rdr.list_hydrated_reverse_edges("00E1", 10).unwrap();
+        assert_eq!(total_rev, 1);
+        assert_eq!(revs[0].id, "00Q9");
+
+        // Duplicate item fails without --allow-overrides, succeeds with it, and lint catches defects.
+        let bad_overlay = format!(
+            "{base_jsonl}{{\"record\":\"item\",\"id\":\"00E1\",\"kind\":\"definition\",\"title\":\"Broken\",\"statement\":\"$S_étale$ \\\\footnote{{oops}} [[@self/NOPE|bad]]\"}}\n"
+        );
+        assert!(
+            import_spool_from_jsonl(
+                std::io::Cursor::new(&bad_overlay),
+                &out_spool,
+                &SpoolImportOptions::default()
+            )
+            .is_err()
+        );
+        import_spool_from_jsonl(
+            std::io::Cursor::new(&bad_overlay),
+            &out_spool,
+            &SpoolImportOptions {
+                allow_overrides: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lint_bad = lint_spool_file(&out_spool, 5).unwrap();
+        let codes: BTreeSet<&str> = lint_bad
+            .categories
+            .iter()
+            .map(|c| c.code.as_str())
+            .collect();
+        assert!(codes.contains("unbraced_accent_script"), "{codes:?}");
+        assert!(codes.contains("raw_tex_prose_leak"), "{codes:?}");
+        assert!(codes.contains("dangling_self_link"), "{codes:?}");
     }
 }

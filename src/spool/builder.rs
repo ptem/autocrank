@@ -57,7 +57,7 @@ fn insert_manifest_kv(conn: &Connection, spec: &SpoolBuildSpec) -> Result<()> {
     kv.insert("schema_major", READER_SCHEMA_MAJOR.to_string());
     kv.insert("schema_minor", READER_SCHEMA_MINOR.to_string());
     kv.insert("min_reader_major", READER_SCHEMA_MAJOR.to_string());
-    kv.insert("min_reader_minor", READER_SCHEMA_MINOR.to_string());
+    kv.insert("min_reader_minor", "0".to_string());
     kv.insert("hash_spec", SPOOL_HASH_SPEC.to_string());
     kv.insert("name", spec.name.clone());
     kv.insert("kind", spec.kind.clone());
@@ -237,7 +237,49 @@ fn insert_edges_and_retired(conn: &Connection, spec: &SpoolBuildSpec) -> Result<
             stmt.execute(params![r.old_id, r.reason, tj, r.note])?;
         }
     }
+
+    // Derived unhashed ranking metadata (in-degree across deps + links, and chapter facet).
+    let mut dep_in: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut all_in: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
+    for d in &deps {
+        *dep_in.entry(d.to_id.as_str()).or_insert(0) += 1;
+        all_in
+            .entry(d.to_id.as_str())
+            .or_default()
+            .insert(d.from_id.as_str());
+    }
+    for l in &links {
+        all_in
+            .entry(l.to_id.as_str())
+            .or_default()
+            .insert(l.from_id.as_str());
+    }
+    {
+        let mut stmt = conn.prepare(
+            "INSERT INTO item_rank (item_id, in_degree, dep_in_degree, chapter) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for item in spec.items.values() {
+            let in_deg = all_in.get(item.id.as_str()).map_or(0, |s| s.len());
+            let d_deg = dep_in.get(item.id.as_str()).copied().unwrap_or(0);
+            let chapter = extract_locator_chapter(&item.locator);
+            stmt.execute(params![
+                item.id,
+                i64::try_from(in_deg).unwrap_or(0),
+                i64::try_from(d_deg).unwrap_or(0),
+                chapter
+            ])?;
+        }
+    }
     Ok(())
+}
+
+pub(crate) fn extract_locator_chapter(locator: &str) -> String {
+    let trimmed = locator.trim();
+    if let Some((_, rest)) = trimmed.split_once('·') {
+        let ch = rest.split('›').next().unwrap_or(rest).trim();
+        return ch.to_string();
+    }
+    String::new()
 }
 
 /// Write a deterministic `.spool` SQLite file atomically to `dest_path`.

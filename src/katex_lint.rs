@@ -139,9 +139,9 @@ fn find_auto_render_close(
         }
         if brace_depth <= 0 && src[r..].starts_with(right) {
             if stop_at_blank_line {
-                let prev_ws = r > inner_start && bytes[r - 1].is_ascii_whitespace();
+                let prev_space = r > inner_start && matches!(bytes[r - 1], b' ' | b'\t' | b'\r');
                 let next_digit = r + rlen < n && bytes[r + rlen].is_ascii_digit();
-                if prev_ws || next_digit {
+                if prev_space || next_digit {
                     r += 1;
                     continue;
                 }
@@ -313,11 +313,18 @@ pub(crate) fn scan_markdown_math_spans(
             continue;
         }
 
-        // Inline math `$...$` (not escaped by odd backslashes, not immediately followed by whitespace or `$`)
+        // Inline math `$...$` (not escaped by odd backslashes, not immediately followed by horizontal space or `$`;
+        // newline-adjacent `$` is allowed when the span contains TeX syntax before a blank line).
         if bytes[i] == b'$' && !is_escaped_backslash_parity(bytes, i) {
-            let next_ok = i + 1 < n && !bytes[i + 1].is_ascii_whitespace() && bytes[i + 1] != b'$';
+            let next_ok = i + 1 < n
+                && !matches!(bytes[i + 1], b' ' | b'\t' | b'\r')
+                && bytes[i + 1] != b'$'
+                && (bytes[i + 1] != b'\n' || (i + 2 < n && bytes[i + 2] != b'\n'));
             if next_ok {
-                if let Some(close_pos) = find_auto_render_close(src, i + 1, "$", true) {
+                if let Some(close_pos) = find_auto_render_close(src, i + 1, "$", true)
+                    && (bytes[i + 1] != b'\n'
+                        || looks_like_unclosed_tex_after_dollar(&src[i + 1..close_pos]))
+                {
                     spans.push(ScannedMathSpan {
                         start: i,
                         end: close_pos + 1,
@@ -327,7 +334,9 @@ pub(crate) fn scan_markdown_math_spans(
                     });
                     i = close_pos + 1;
                     continue;
-                } else if looks_like_unclosed_tex_after_dollar(&src[i + 1..]) {
+                } else if bytes[i + 1] != b'\n'
+                    && looks_like_unclosed_tex_after_dollar(&src[i + 1..])
+                {
                     push_unclosed(i, "Possible unclosed inline math delimiter `$`");
                 }
             }

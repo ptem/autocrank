@@ -45,6 +45,7 @@ struct WikiCtx<'a> {
     active_deps: &'a [String],
     eval: Option<&'a WorkspaceEvaluation>,
     interactive_peeks: bool,
+    active_spool_mount: Option<&'a str>,
 }
 
 struct HeadingSpan {
@@ -76,6 +77,26 @@ pub fn render_markdown_in_workspace(input: &str, ws: &Workspace, active_thread: 
         active_deps: &[],
         eval: None,
         interactive_peeks: false,
+        active_spool_mount: None,
+    };
+    render_markdown_inner(input, Some(ctx), None, 0, 0)
+}
+
+/// Render Markdown inside a mounted spool item, resolving mount-independent `[[@self/<id>|label]]`
+/// links against `spool_mount` in addition to regular workspace wiki-links.
+pub fn render_markdown_in_spool(
+    input: &str,
+    ws: &Workspace,
+    active_thread: &str,
+    spool_mount: &str,
+) -> String {
+    let ctx = WikiCtx {
+        ws,
+        active_thread,
+        active_deps: &[],
+        eval: None,
+        interactive_peeks: false,
+        active_spool_mount: Some(spool_mount),
     };
     render_markdown_inner(input, Some(ctx), None, 0, 0)
 }
@@ -116,6 +137,7 @@ pub fn render_note_markdown_with_opts(
         active_deps: &[],
         eval: opts.eval,
         interactive_peeks: opts.mode != NoteRenderMode::StaticExport,
+        active_spool_mount: None,
     };
     render_markdown_inner(body, Some(ctx), Some(opts), line_offset, total_lines)
 }
@@ -134,6 +156,7 @@ pub fn render_markdown_with_deps(
         active_deps: deps,
         eval: None,
         interactive_peeks: false,
+        active_spool_mount: None,
     };
     render_markdown_inner(input, Some(ctx), None, 0, 0)
 }
@@ -274,6 +297,7 @@ fn render_markdown_inner(
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
+    opts.insert(Options::ENABLE_FOOTNOTES);
 
     let heading_spans = if note_opts.is_some() {
         collect_top_level_heading_spans(&protected, opts, line_offset, total_lines, &nl_deltas)
@@ -1014,15 +1038,23 @@ fn resolve_wikilink_html(raw_inner: &str, ctx: WikiCtx<'_>) -> Option<String> {
     let ws = ctx.ws;
     let active_thread = ctx.active_thread;
 
-    // 0. Spool reference `[[@mount/id]]` / `[[@mount/id|label]]`
-    if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_target) {
+    // 0. Spool reference `[[@mount/id]]` / `[[@mount/id|label]]` and intra-spool `[[@self/id|label]]`
+    let resolved_spool = crate::identifiers::parse_spool_ref(raw_target).or_else(|| {
+        ctx.active_spool_mount
+            .and_then(|m| crate::identifiers::parse_spool_self_ref(raw_target).map(|id| (m, id)))
+    });
+    if let Some((mount, item_id)) = resolved_spool {
+        let canonical_ref = format!("@{mount}/{item_id}");
         if let Some(m) = ws.spools.get_mount(mount) {
             let pin = ws.spools.get_pin(mount, item_id);
-            let href = format!("/library/@{}/{}", escape_html(mount), escape_html(item_id));
+            let mut href = format!("/library/@{}/{}", escape_html(mount), escape_html(item_id));
+            if !active_thread.is_empty() {
+                href.push_str(&format!("?t={}", escape_html(active_thread)));
+            }
             let default_lbl = pin
                 .map(|p| p.title.as_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or(raw_target);
+                .unwrap_or(canonical_ref.as_str());
             let text = custom_label.unwrap_or(default_lbl);
             let suspect = ws.spools.get_suspect(mount, item_id).is_some();
             let extra_cls = if suspect { " wikilink-suspect" } else { "" };
@@ -1035,18 +1067,18 @@ fn resolve_wikilink_html(raw_inner: &str, ctx: WikiCtx<'_>) -> Option<String> {
                 .map(|p| p.locator.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(item_id);
-            let tip = format!("@{mount}/{item_id} ({} · {loc})", m.pack_name);
+            let tip = format!("{canonical_ref} ({} · {loc})", m.pack_name);
             return Some(format!(
                 r#"<a class="wikilink wikilink-src{extra_cls}" href="{href}" data-spool-ref="{raw_esc}" title="{tip}">{label}{suffix}</a>"#,
-                raw_esc = escape_html(raw_target),
+                raw_esc = escape_html(&canonical_ref),
                 tip = escape_html(&tip),
                 label = escape_html(text),
             ));
         }
         return Some(format!(
             r#"<span class="wikilink wikilink-broken" title="Unmounted spool: {t}">[[{l}]]</span>"#,
-            t = escape_html(raw_target),
-            l = escape_html(custom_label.unwrap_or(raw_target)),
+            t = escape_html(&canonical_ref),
+            l = escape_html(custom_label.unwrap_or(canonical_ref.as_str())),
         ));
     }
 

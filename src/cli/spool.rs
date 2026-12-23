@@ -154,6 +154,43 @@ pub(crate) enum SpoolAction {
         /// Fail if any `dep` or `link` edge references an unknown item ID
         #[arg(long = "strict-edges")]
         strict_edges: bool,
+        /// Allow later JSONL records with the same `item.id` or `scope_id` to override earlier ones
+        #[arg(long = "allow-overrides")]
+        allow_overrides: bool,
+        /// Validate the JSONL stream and print counts without writing an output `.spool` file
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Check a `.spool` file for math, prose, and link defects before mounting or publishing
+    Lint {
+        /// Path to the `.spool` file to inspect
+        path: PathBuf,
+        /// Exit non-zero when any defect or scan flag is found
+        #[arg(long)]
+        strict: bool,
+        /// Maximum example item IDs printed per defect category
+        #[arg(long, default_value_t = 5)]
+        max_examples: usize,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect an unmounted `.spool` file (counts, facets, duplicate titles, or sampled items)
+    Inspect {
+        /// Path to the `.spool` file to inspect
+        path: PathBuf,
+        /// Number of sample items to print (ordered by citation count)
+        #[arg(long, default_value_t = 5)]
+        sample: usize,
+        /// Optional item kind filter for sampling (e.g. `theorem`, `definition`, `lemma`)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Inspect one specific item ID (case-insensitive)
+        #[arg(long)]
+        id: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Human-only: mark a mounted `cards` spool as `trusted` (or revert with `--revoke`)
     Trust {
@@ -175,70 +212,185 @@ pub(crate) async fn run_spool_command(
     cli_root: Option<PathBuf>,
     action: SpoolAction,
 ) -> Result<()> {
-    if let SpoolAction::Import {
-        input,
-        out,
-        name,
-        kind,
-        version,
-        timestamp,
-        strict_edges,
-    } = action
-    {
-        let opts = crate::spool::SpoolImportOptions {
+    match action {
+        SpoolAction::Import {
+            input,
+            out,
             name,
             kind,
             version,
-            built_at: timestamp,
+            timestamp,
             strict_edges,
-        };
-        let rep = if input.as_os_str() == "-" {
-            let stdin = std::io::stdin();
-            crate::spool::import_spool_from_jsonl(stdin.lock(), &out, &opts)?
-        } else {
-            let f = std::fs::File::open(&input)
-                .map_err(|e| anyhow!("open `{}`: {e}", input.display()))?;
-            crate::spool::import_spool_from_jsonl(std::io::BufReader::new(f), &out, &opts)?
-        };
-        println!(
-            "Imported `{}` ({}, v{}) -> {} ({} items, {} scopes, {} deps, {} links, {} ext refs, {} retired, sha256 {}, content {})",
-            rep.pack_name,
-            rep.kind,
-            rep.version,
-            out.display(),
-            rep.summary.exported_items,
-            rep.scopes,
-            rep.deps,
-            rep.links,
-            rep.external_refs,
-            rep.retired,
-            &rep.summary.file_sha256[..12],
-            &rep.summary.content_hash[..12.min(rep.summary.content_hash.len())]
-        );
-        if rep.dropped_edges > 0 {
-            eprintln!(
-                "Note: dropped {} edge(s) pointing to items outside this spool.",
-                rep.dropped_edges
+            allow_overrides,
+            dry_run,
+        } => {
+            let opts = crate::spool::SpoolImportOptions {
+                name,
+                kind,
+                version,
+                built_at: timestamp,
+                strict_edges,
+                allow_overrides,
+                dry_run,
+            };
+            let rep = if input.as_os_str() == "-" {
+                let stdin = std::io::stdin();
+                crate::spool::import_spool_from_jsonl(stdin.lock(), &out, &opts)?
+            } else {
+                let f = std::fs::File::open(&input)
+                    .map_err(|e| anyhow!("open `{}`: {e}", input.display()))?;
+                crate::spool::import_spool_from_jsonl(std::io::BufReader::new(f), &out, &opts)?
+            };
+            let verb = if dry_run {
+                "Validated (dry-run)"
+            } else {
+                "Imported"
+            };
+            println!(
+                "{verb} `{}` ({}, v{}) -> {} ({} items, {} scopes, {} deps, {} links, {} ext refs, {} retired, sha256 {}, content {})",
+                rep.pack_name,
+                rep.kind,
+                rep.version,
+                out.display(),
+                rep.summary.exported_items,
+                rep.scopes,
+                rep.deps,
+                rep.links,
+                rep.external_refs,
+                rep.retired,
+                &rep.summary.file_sha256[..12.min(rep.summary.file_sha256.len())],
+                &rep.summary.content_hash[..12.min(rep.summary.content_hash.len())]
             );
+            if rep.dropped_deps > 0 || rep.dropped_links > 0 || rep.dropped_external_refs > 0 {
+                eprintln!(
+                    "Note: dropped {} dep(s), {} link(s), {} external ref(s) pointing to unknown item IDs.",
+                    rep.dropped_deps, rep.dropped_links, rep.dropped_external_refs
+                );
+            }
+            if !rep.undeclared_scopes.is_empty() {
+                eprintln!(
+                    "[WARN] {} item(s) reference undeclared scope(s): {}",
+                    rep.undeclared_scopes.len(),
+                    rep.undeclared_scopes.join(", ")
+                );
+            }
+            for flag in &rep.scan_flags {
+                eprintln!("[WARN] scan flag: {flag}");
+            }
+            if !dry_run {
+                println!(
+                    "Mount in any workspace:\n  autocrank spool add {}",
+                    out.display()
+                );
+            }
+            Ok(())
         }
-        for flag in &rep.scan_flags {
-            eprintln!("[WARN] scan flag: {flag}");
+        SpoolAction::Lint {
+            path,
+            strict,
+            max_examples,
+            json,
+        } => {
+            let rep = crate::spool::lint_spool_file(&path, max_examples)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "Lint `{}` (v{}): scanned {} item(s), {} defect(s), {} scan flag(s)",
+                    rep.pack_name,
+                    rep.version,
+                    rep.items_scanned,
+                    rep.total_defects,
+                    rep.scan_flags.len()
+                );
+                for cat in &rep.categories {
+                    println!("  [{}] {} occurrence(s)", cat.code, cat.count);
+                    for ex in &cat.examples {
+                        println!("    - {ex}");
+                    }
+                }
+                for flag in &rep.scan_flags {
+                    eprintln!("  [scan_flag] {flag}");
+                }
+            }
+            if strict && (rep.total_defects > 0 || !rep.scan_flags.is_empty()) {
+                bail!(
+                    "spool lint failed: {} defect(s), {} scan flag(s)",
+                    rep.total_defects,
+                    rep.scan_flags.len()
+                );
+            }
+            Ok(())
         }
-        println!(
-            "Mount in any workspace:\n  autocrank spool add {}",
-            out.display()
-        );
-        return Ok(());
+        SpoolAction::Inspect {
+            path,
+            sample,
+            kind,
+            id,
+            json,
+        } => {
+            let rep =
+                crate::spool::inspect_spool_file(&path, sample, kind.as_deref(), id.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            println!(
+                "Spool `{}` ({}, v{}): {} exported item(s), {} duplicate title(s), {} empty statement(s)",
+                rep.pack_name,
+                rep.kind,
+                rep.version,
+                rep.total_items,
+                rep.duplicate_titles,
+                rep.empty_statements
+            );
+            if !rep.kinds.is_empty() {
+                let ks: Vec<String> = rep.kinds.iter().map(|(k, c)| format!("{k}={c}")).collect();
+                println!("  Kinds: {}", ks.join(", "));
+            }
+            if !rep.chapters.is_empty() {
+                let chs: Vec<String> = rep
+                    .chapters
+                    .iter()
+                    .take(10)
+                    .map(|(ch, c)| format!("{ch} ({c})"))
+                    .collect();
+                println!(
+                    "  Top chapters ({} total): {}",
+                    rep.chapters.len(),
+                    chs.join(", ")
+                );
+            }
+            for item in &rep.sample {
+                println!(
+                    "  [{} | cited {}x] {} — {} ({})",
+                    item.kind, item.in_degree, item.id, item.title, item.locator
+                );
+                let prev = item.statement_preview.replace('\n', " ");
+                if !prev.is_empty() {
+                    println!("    {prev}");
+                }
+            }
+            Ok(())
+        }
+        other => {
+            let root = resolve_root(cli_root)?;
+            run_workspace_spool_action(&root, other).await
+        }
     }
-    let root = resolve_root(cli_root)?;
+}
+
+async fn run_workspace_spool_action(root: &std::path::Path, action: SpoolAction) -> Result<()> {
     match action {
-        SpoolAction::Import { .. } => unreachable!(),
+        SpoolAction::Import { .. } | SpoolAction::Lint { .. } | SpoolAction::Inspect { .. } => {
+            unreachable!()
+        }
         SpoolAction::Add {
             target,
             mount_as,
             note,
         } => {
-            let out = spool_add(&root, &target, mount_as.as_deref(), note).await?;
+            let out = spool_add(root, &target, mount_as.as_deref(), note).await?;
             println!(
                 "Added spool `@{}` (pack `{}`, {}, v{}, {} items, sha256 {}, content {})",
                 out.mount,
@@ -256,7 +408,7 @@ pub(crate) async fn run_spool_command(
             }
         }
         SpoolAction::List { json } => {
-            let ws = Workspace::load(&root)?;
+            let ws = Workspace::load(root)?;
             if json {
                 println!(
                     "{}",
@@ -291,7 +443,7 @@ pub(crate) async fn run_spool_command(
             from_dirs,
             offline,
         } => {
-            let rep = spool_fetch(&root, name.as_deref(), &from_dirs, offline).await?;
+            let rep = spool_fetch(root, name.as_deref(), &from_dirs, offline).await?;
             println!(
                 "Spool fetch: {} already present, {} hydrated locally, {} downloaded, {} missing",
                 rep.already_hydrated.len(),
@@ -317,7 +469,7 @@ pub(crate) async fn run_spool_command(
             if !dry_run {
                 require_human_tty("spool update")?;
             }
-            let rep = spool_update(&root, &name, from.as_deref(), dry_run).await?;
+            let rep = spool_update(root, &name, from.as_deref(), dry_run).await?;
             let mode = if dry_run { "Dry run" } else { "Updated" };
             println!(
                 "{mode} spool `@{}` (v{} -> v{}, sha256 {} -> {}): {} unchanged, {} changed/retired",
@@ -357,11 +509,11 @@ pub(crate) async fn run_spool_command(
             }
         }
         SpoolAction::Remove { name, force } => {
-            let ws = Workspace::load(&root)?;
+            let ws = Workspace::load(root)?;
             if !crate::workspace_ops::find_spool_citers(&ws, &name, None).is_empty() {
                 require_human_tty("spool remove (cited spool)")?;
             }
-            let n = spool_remove(&root, &name, force)?;
+            let n = spool_remove(root, &name, force)?;
             println!("Removed spool `@{name}` ({n} citing card(s) unaffected on disk).");
         }
         SpoolAction::Pack {
@@ -374,7 +526,7 @@ pub(crate) async fn run_spool_command(
             timestamp,
         } => {
             let res = spool_pack(
-                &root,
+                root,
                 &SpoolPackOptions {
                     threads,
                     out_path: out,
@@ -403,14 +555,14 @@ pub(crate) async fn run_spool_command(
             } else {
                 SpoolTrust::Trusted
             };
-            let sha = spool_set_trust(&root, &name, trust)?;
+            let sha = spool_set_trust(root, &name, trust)?;
             println!(
                 "Set spool `@{name}` trust = `{}` (sha256 {sha}).",
                 trust.label()
             );
         }
         SpoolAction::Bundle { out } => {
-            let copied = spool_bundle(&root, &out)?;
+            let copied = spool_bundle(root, &out)?;
             println!("Bundled {} spool(s) into {}:", copied.len(), out.display());
             for (m, p) in copied {
                 println!("  @{m} -> {}", p.display());
