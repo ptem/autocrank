@@ -9,8 +9,56 @@ use crate::workspace_ops::{
     spool_set_trust, spool_update,
 };
 use anyhow::{Result, anyhow, bail};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum NeighborDir {
+    In,
+    Out,
+    Both,
+}
+
+impl NeighborDir {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+            Self::Both => "both",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum NeighborEdge {
+    Dep,
+    Link,
+    Both,
+}
+
+impl NeighborEdge {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dep => "dep",
+            Self::Link => "link",
+            Self::Both => "both",
+        }
+    }
+}
+
+fn open_mounted_spool_or_err(
+    spools: &crate::model::SpoolWorkspaceState,
+    mount: &str,
+) -> Result<crate::spool::SpoolReader> {
+    if spools.get_mount(mount).is_none() {
+        bail!("spool `@{mount}` is not mounted in `spools.toml` (run `autocrank spool add ...`)");
+    }
+    open_mounted_spool(spools, mount)?.ok_or_else(|| {
+        anyhow!(
+            "spool `@{mount}` is mounted in `spools.toml` but not downloaded locally (run `autocrank spool fetch`)"
+        )
+    })
+}
 
 #[derive(Subcommand)]
 pub(crate) enum SpoolAction {
@@ -308,7 +356,8 @@ pub(crate) fn run_unified_search_command(
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
     let lim = limit.clamp(1, 200);
-    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut local_rows: Vec<serde_json::Value> = Vec::new();
+    let mut spool_rows: Vec<serde_json::Value> = Vec::new();
 
     if spool.is_none() {
         let q_low = query.trim().to_ascii_lowercase();
@@ -320,7 +369,7 @@ pub(crate) fn run_unified_search_command(
                 )
                 .to_ascii_lowercase();
                 if q_low.is_empty() || hay.contains(&q_low) {
-                    rows.push(serde_json::json!({
+                    local_rows.push(serde_json::json!({
                         "kind": doc.frontmatter.kind.label(),
                         "ref": format!("{th}/{cid}"),
                         "title": doc.frontmatter.title,
@@ -337,7 +386,7 @@ pub(crate) fn run_unified_search_command(
                 )
                 .to_ascii_lowercase();
                 if q_low.is_empty() || hay.contains(&q_low) {
-                    rows.push(serde_json::json!({
+                    local_rows.push(serde_json::json!({
                         "kind": "excerpt",
                         "ref": format!("{sid}#{ex_slug}"),
                         "title": doc.frontmatter.title,
@@ -350,7 +399,7 @@ pub(crate) fn run_unified_search_command(
 
     let spool_hits = search_mounted_spools(&ws.spools, spool.as_deref(), &query, lim);
     for h in spool_hits {
-        rows.push(serde_json::json!({
+        spool_rows.push(serde_json::json!({
             "kind": h.kind,
             "ref": format!("@{}/{}", h.mount, h.id),
             "title": h.title,
@@ -359,11 +408,44 @@ pub(crate) fn run_unified_search_command(
             "source": "spool",
         }));
     }
+
+    let mut rows: Vec<serde_json::Value> = if spool.is_some() || local_rows.is_empty() {
+        spool_rows.into_iter().take(lim).collect()
+    } else if spool_rows.is_empty() {
+        local_rows.into_iter().take(lim).collect()
+    } else {
+        let half = lim / 2;
+        let spool_quota = spool_rows.len().min(lim - half);
+        let local_quota = local_rows.len().min(lim - spool_quota);
+        let extra_spool = lim.saturating_sub(local_quota + spool_quota);
+        let mut merged = Vec::with_capacity(lim);
+        merged.extend(local_rows.into_iter().take(local_quota));
+        merged.extend(spool_rows.into_iter().take(spool_quota + extra_spool));
+        merged
+    };
     rows.truncate(lim);
+
+    let skipped_unhydrated: Vec<String> = ws
+        .spools
+        .config
+        .spools
+        .iter()
+        .filter(|(m, cfg)| {
+            spool.as_deref().is_none_or(|f| f == m.as_str())
+                && crate::spool::find_hydrated_spool_blob(&cfg.file_sha256).is_none()
+        })
+        .map(|(m, _)| format!("@{m}"))
+        .collect();
 
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
+    }
+    if !skipped_unhydrated.is_empty() {
+        eprintln!(
+            "Note: skipped unhydrated spool(s): {} (run `autocrank spool fetch`).",
+            skipped_unhydrated.join(", ")
+        );
     }
     if rows.is_empty() {
         println!("No matches for `{query}`.");
@@ -403,9 +485,7 @@ pub(crate) fn run_unified_show_command(
     let ws = Workspace::load(&root)?;
     for raw in &refs {
         if let Some((mount, item_id)) = parse_spool_ref(raw) {
-            let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
-                bail!("spool `@{mount}` is not mounted or not hydrated");
-            };
+            let reader = open_mounted_spool_or_err(&ws.spools, mount)?;
             let item = reader
                 .get_item(item_id)?
                 .ok_or_else(|| anyhow!("unknown spool item `@{mount}/{item_id}`"))?;
@@ -492,26 +572,31 @@ pub(crate) fn run_unified_show_command(
 pub(crate) fn run_neighbors_command(
     cli_root: Option<PathBuf>,
     target: String,
-    dir: String,
-    edge: String,
+    dir: NeighborDir,
+    edge: NeighborEdge,
     depth: u8,
 ) -> Result<()> {
     let (mount, item_id) = parse_spool_ref(&target)
         .ok_or_else(|| anyhow!("`neighbors` expects an `@<spool>/<id>` reference"))?;
     let root = resolve_root(cli_root)?;
     let ws = Workspace::load(&root)?;
-    let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
-        bail!("spool `@{mount}` is not mounted or not hydrated");
-    };
+    let reader = open_mounted_spool_or_err(&ws.spools, mount)?;
+    if reader.get_item(item_id)?.is_none() {
+        bail!("unknown spool item `@{mount}/{item_id}`");
+    }
     let max_depth = depth.clamp(1, 2);
-    let want_out = matches!(dir.as_str(), "out" | "both");
-    let want_in = matches!(dir.as_str(), "in" | "both");
-    let want_dep = matches!(edge.as_str(), "dep" | "both");
-    let want_link = matches!(edge.as_str(), "link" | "both");
+    let want_out = matches!(dir, NeighborDir::Out | NeighborDir::Both);
+    let want_in = matches!(dir, NeighborDir::In | NeighborDir::Both);
+    let want_dep = matches!(edge, NeighborEdge::Dep | NeighborEdge::Both);
+    let want_link = matches!(edge, NeighborEdge::Link | NeighborEdge::Both);
 
     let mut frontier = vec![item_id.to_string()];
     let mut visited = std::collections::BTreeSet::from([item_id.to_string()]);
-    println!("== Neighbors of @{mount}/{item_id} (dir={dir}, edge={edge}, depth={max_depth}) ==");
+    println!(
+        "== Neighbors of @{mount}/{item_id} (dir={}, edge={}, depth={max_depth}) ==",
+        dir.as_str(),
+        edge.as_str()
+    );
     for hop in 1..=max_depth {
         let mut next = Vec::new();
         for cur in &frontier {

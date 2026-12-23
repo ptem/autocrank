@@ -398,11 +398,11 @@ enum Commands {
         /// Spool item reference (`@<spool>/<id>`)
         target: String,
         /// Direction: in | out | both
-        #[arg(long, default_value = "both")]
-        dir: String,
+        #[arg(long, value_enum, default_value_t = cli::spool::NeighborDir::Both)]
+        dir: cli::spool::NeighborDir,
         /// Edge kind: dep | link | both
-        #[arg(long, default_value = "dep")]
-        edge: String,
+        #[arg(long, value_enum, default_value_t = cli::spool::NeighborEdge::Dep)]
+        edge: cli::spool::NeighborEdge,
         /// Traversal depth (1 or 2)
         #[arg(long, default_value_t = 1)]
         depth: u8,

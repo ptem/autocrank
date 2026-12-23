@@ -701,6 +701,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/library/spools",
             get(library_spools::library_spools_page_handler),
         )
+        .route(
+            "/library/spools/{mount}/{item}/preview-drawer",
+            get(library_spools::library_spool_preview_drawer_handler),
+        )
         .route("/library/{source}", get(library::library_source_handler))
         .route(
             "/library/{source}/{item}",

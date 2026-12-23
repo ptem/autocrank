@@ -454,14 +454,34 @@ impl SpoolReader {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SpoolSearchHit>> {
-        let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+        Ok(self.search_fts_paged(mount, query, 0, limit)?.hits)
+    }
+
+    pub fn search_fts_paged(
+        &self,
+        mount: &str,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SpoolSearchPage> {
+        let lim = limit.clamp(1, 200);
+        let lim_i64 = i64::try_from(lim).unwrap_or(50);
+        let off_i64 = i64::try_from(offset).unwrap_or(0);
+        let cite_key = self.manifest.effective_cite_key();
         let q_trim = query.trim();
         if q_trim.is_empty() {
+            let total_i64: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM items WHERE exported = 1", [], |r| {
+                    r.get(0)
+                })
+                .context("count exported spool items")?;
+            let total = usize::try_from(total_i64.max(0)).unwrap_or(0);
             let mut stmt = self.conn.prepare(
                 "SELECT id, kind, title, locator, state, statement \
-                 FROM items WHERE exported = 1 ORDER BY id LIMIT ?1",
+                 FROM items WHERE exported = 1 ORDER BY id LIMIT ?1 OFFSET ?2",
             )?;
-            let rows = stmt.query_map(params![lim], |r| {
+            let rows = stmt.query_map(params![lim_i64, off_i64], |r| {
                 let stmt_txt: String = r.get(5)?;
                 let snippet: String = stmt_txt.chars().take(160).collect();
                 let raw_state: String = r.get(4)?;
@@ -469,6 +489,7 @@ impl SpoolReader {
                     mount: mount.to_string(),
                     pack_name: self.manifest.name.clone(),
                     spool_kind: self.manifest.kind.clone(),
+                    cite_key: cite_key.clone(),
                     id: r.get(0)?,
                     kind: r.get(1)?,
                     title: r.get(2)?,
@@ -478,20 +499,29 @@ impl SpoolReader {
                     score: 0.0,
                 })
             })?;
-            return rows
+            let hits = rows
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .context("list spool items");
+                .context("list spool items")?;
+            let has_more = offset.saturating_add(hits.len()) < total;
+            return Ok(SpoolSearchPage {
+                hits,
+                total,
+                has_more,
+            });
         }
 
         // Exact ID match gets top priority even when FTS tokenization strips punctuation.
         let mut hits = Vec::new();
+        let mut exact_id: Option<String> = None;
         if let Some(exact) = self.get_item(q_trim)?
             && exact.exported
         {
+            exact_id = Some(exact.id.clone());
             hits.push(SpoolSearchHit {
                 mount: mount.to_string(),
                 pack_name: self.manifest.name.clone(),
                 spool_kind: self.manifest.kind.clone(),
+                cite_key: cite_key.clone(),
                 id: exact.id,
                 kind: exact.kind,
                 title: exact.title,
@@ -502,7 +532,39 @@ impl SpoolReader {
             });
         }
 
+        let mut total = hits.len();
         if let Some(fts_q) = build_safe_fts_query(q_trim) {
+            let fts_count_i64: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM fts JOIN items i ON i.id = fts.item_id \
+                     WHERE fts MATCH ?1 AND i.exported = 1",
+                    params![&fts_q],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let fts_count = usize::try_from(fts_count_i64.max(0)).unwrap_or(0);
+            let exact_in_fts = if let Some(ref eid) = exact_id {
+                self.conn
+                    .query_row(
+                        "SELECT 1 FROM fts JOIN items i ON i.id = fts.item_id \
+                         WHERE fts MATCH ?1 AND i.exported = 1 AND i.id = ?2 LIMIT 1",
+                        params![&fts_q, eid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .unwrap_or(None)
+                    .is_some()
+            } else {
+                false
+            };
+            total = if exact_in_fts {
+                fts_count
+            } else {
+                fts_count.saturating_add(usize::from(exact_id.is_some()))
+            };
+            let fetch_n =
+                i64::try_from(offset.saturating_add(lim).saturating_add(1).min(500)).unwrap_or(100);
             let mut stmt = self.conn.prepare(
                 "SELECT i.id, i.kind, i.title, i.locator, i.state, \
                         snippet(fts, 3, '', '', '...', 24), bm25(fts, 10.0, 5.0, 1.0) \
@@ -510,12 +572,13 @@ impl SpoolReader {
                  WHERE fts MATCH ?1 AND i.exported = 1 \
                  ORDER BY bm25(fts, 10.0, 5.0, 1.0), i.id LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![fts_q, lim], |r| {
+            let rows = stmt.query_map(params![fts_q, fetch_n], |r| {
                 let raw_state: String = r.get(4)?;
                 Ok(SpoolSearchHit {
                     mount: mount.to_string(),
                     pack_name: self.manifest.name.clone(),
                     spool_kind: self.manifest.kind.clone(),
+                    cite_key: cite_key.clone(),
                     id: r.get(0)?,
                     kind: r.get(1)?,
                     title: r.get(2)?,
@@ -530,12 +593,15 @@ impl SpoolReader {
                 if !hits.iter().any(|x| x.id == h.id) {
                     hits.push(h);
                 }
-                if hits.len() >= limit {
-                    break;
-                }
             }
         }
-        Ok(hits)
+        let page_hits: Vec<SpoolSearchHit> = hits.into_iter().skip(offset).take(lim).collect();
+        let has_more = offset.saturating_add(page_hits.len()) < total;
+        Ok(SpoolSearchPage {
+            hits: page_hits,
+            total,
+            has_more,
+        })
     }
 
     pub fn suggest_symbols(

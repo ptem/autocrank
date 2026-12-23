@@ -924,7 +924,28 @@ pub async fn edit_claim_handler(
     let t_bg = thread.clone();
     let c_bg = claim.clone();
     let res = state
-        .run_evidence_blocking(move || edit_card_structured(&root, &t_bg, &c_bg, &payload))
+        .run_evidence_blocking(move || {
+            let out = edit_card_structured(&root, &t_bg, &c_bg, &payload)?;
+            // Auto-pin any `@mount/id` spool references written to deps or sources.
+            if let Ok(ws) = Workspace::load(&root)
+                && let Some(doc) = ws.card(&t_bg, &c_bg)
+            {
+                for raw in doc
+                    .frontmatter
+                    .deps
+                    .iter()
+                    .chain(doc.frontmatter.sources.iter())
+                {
+                    if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw)
+                        && ws.spools.get_pin(mount, item_id).is_none()
+                    {
+                        let _ =
+                            crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id);
+                    }
+                }
+            }
+            Ok(out)
+        })
         .await;
     match res {
         Ok(Ok(out)) => axum::Json(serde_json::json!({

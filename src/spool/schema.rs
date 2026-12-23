@@ -270,6 +270,7 @@ pub struct SpoolSearchHit {
     pub mount: String,
     pub pack_name: String,
     pub spool_kind: String,
+    pub cite_key: String,
     pub id: String,
     pub kind: String,
     pub title: String,
@@ -277,6 +278,13 @@ pub struct SpoolSearchHit {
     pub state: String,
     pub snippet: String,
     pub score: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpoolSearchPage {
+    pub hits: Vec<SpoolSearchHit>,
+    pub total: usize,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

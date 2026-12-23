@@ -328,15 +328,16 @@
       return "md";
     }
 
-    function showAcToast(msg, undoFn) {
+    function showAcToast(ta, msg, undoFn) {
+      var host = (ta && ta.closest && ta.closest("dialog[open]")) || document.body;
       var el = document.getElementById("ac-spool-toast");
       if (!el) {
         el = document.createElement("div");
         el.id = "ac-spool-toast";
         el.className = "ac-spool-toast";
         el.setAttribute("role", "status");
-        document.body.appendChild(el);
       }
+      if (el.parentNode !== host) host.appendChild(el);
       el.innerHTML = '<span>' + escHtml(msg) + "</span>"
         + (typeof undoFn === "function" ? ' <button type="button" class="ctrl-xs" data-ac-toast-undo="1">Undo</button>' : "");
       el.hidden = false;
@@ -348,7 +349,7 @@
       el._timer = setTimeout(function () { el.hidden = true; }, 4500);
     }
 
-    function adoptSymbolInBackground(ta, it, startPos, insertedLen) {
+    function adoptSymbolInBackground(ta, it, startPos, insertedText) {
       var cfg = window.Autocrank.shellConfig || {};
       var th = cfg.activeThread || "";
       if (!th || !it.mount || !it.stem || !window.Autocrank.csrf) return;
@@ -360,10 +361,13 @@
         },
         body: JSON.stringify({ mount: it.mount, stem: it.stem })
       }).then(function (r) {
-        if (!r.ok) return null;
-        return r.json();
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          if (!r.ok || !data || !data.ok) {
+            throw new Error((data && data.error) || ("Could not adopt \\" + it.stem));
+          }
+          return data;
+        });
       }).then(function (data) {
-        if (!data || !data.ok) return;
         if (data.tex) {
           window.Autocrank.macros = window.Autocrank.macros || {};
           window.Autocrank.macros["\\" + data.key] = data.tex;
@@ -373,17 +377,19 @@
             };
           }
         }
-        showAcToast("Added \\" + data.key + " from @" + it.mount, function () {
-          if (ta && it.tex) {
-            insertTextareaText(ta, startPos, startPos + insertedLen, it.tex, 0);
+        showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to conventions.toml", function () {
+          if (ta && it.tex && ta.value.slice(startPos, startPos + insertedText.length) === insertedText) {
+            insertTextareaText(ta, startPos, startPos + insertedText.length, it.tex, 0);
           }
         });
-      }).catch(function () {});
+      }).catch(function (err) {
+        showAcToast(ta, (err && err.message) || ("Could not adopt \\" + it.stem));
+      });
     }
 
     function matchAtTrigger(ta, ctx) {
       if (ctx.inCode || ctx.inFrontmatter) return null;
-      var m = /(?:^|[\s(\[{,;:="'])@([A-Za-z0-9_.:/-]*)$/.exec(ctx.before);
+      var m = /(?:^|[\s(\[{,;:="'$^_+\-*/&|\\])@([A-Za-z0-9_.:/-]*)$/.exec(ctx.before);
       if (!m) return null;
       var q = m[1] || "";
       var start = ctx.pos - q.length - 1;
@@ -396,10 +402,16 @@
       if (inMath) {
         ((data && data.symbols) || []).forEach(function (s) {
           var ins = mode === "typst" ? s.stem : ("\\" + s.stem);
+          var subTxt = s.definition
+            ? (s.tex ? (s.definition + " (" + s.tex + ")") : s.definition)
+            : (s.tex || "");
+          var keyTxt = s.source === "spool"
+            ? ("@" + s.mount + (s.already_adopted ? " · local" : ""))
+            : "CONV";
           out.push({
             lead: ins,
-            sub: s.definition || s.tex || "",
-            key: s.source === "spool" ? ("@" + s.mount) : "CONV",
+            sub: subTxt,
+            key: keyTxt,
             insert: ins,
             shiftInsert: s.tex || ins,
             kind: "at-symbol",
@@ -407,6 +419,7 @@
             mount: s.mount || "",
             stem: s.stem,
             tex: s.tex || "",
+            alreadyAdopted: !!s.already_adopted,
             cursorBack: 0
           });
         });
@@ -432,30 +445,11 @@
             insert: ins,
             shiftInsert: ins,
             kind: "at-item",
-            cursorBack: 0
-          });
-        } else if (it.source === "card") {
-          ins = mode === "md" ? ("[[" + it.ref + "]]") : ("\\ref{thm:" + it.ref.replace("/", "-") + "}");
-          out.push({
-            lead: it.ref,
-            sub: it.label || "",
-            key: it.kind || "card",
-            insert: ins,
-            shiftInsert: ins,
-            kind: "at-item",
-            cursorBack: 0
-          });
-        } else {
-          ins = mode === "tex"
-            ? (it.locator ? ("\\cite[" + it.locator + "]{" + it.cite_key + "}") : ("\\cite{" + it.cite_key + "}"))
-            : ("[[" + it.ref + "]]");
-          out.push({
-            lead: it.ref,
-            sub: it.label || "",
-            key: "SRC",
-            insert: ins,
-            shiftInsert: ins,
-            kind: "at-item",
+            source: "spool",
+            ref: it.ref,
+            mount: it.mount || "",
+            itemKind: it.kind || "",
+            spoolKind: it.spool_kind || "",
             cursorBack: 0
           });
         }
@@ -489,7 +483,7 @@
           if (!items.length) { close(); return; }
           state.ta = ta;
           state.kind = trig.inMath ? "at-symbol" : "at-item";
-          state.header = trig.inMath ? "SYMBOLS (@ · Shift+Enter expands)" : "CITE & LINK (@)";
+          state.header = trig.inMath ? "SPOOL SYMBOLS (@ · Shift+Enter raw TeX)" : "SPOOL REFS (@)";
           state.start = trig.start;
           state.end = trig.end;
           state.triggerText = triggerSnap;
@@ -571,7 +565,7 @@
         close();
         return;
       }
-      if (typeof opts.onAccept === "function" && it.kind !== "at-symbol" && it.kind !== "at-item") {
+      if (typeof opts.onAccept === "function" && it.kind !== "at-symbol") {
         var handled = opts.onAccept(ta, it, state, insertTextareaText);
         if (handled !== false) { close(); return; }
       }
@@ -585,8 +579,8 @@
       }
       var startPos = state.start;
       insertTextareaText(ta, state.start, state.end, text, it.cursorBack || 0);
-      if (it.kind === "at-symbol" && it.source === "spool" && !shiftKey) {
-        adoptSymbolInBackground(ta, it, startPos, text.length);
+      if (it.kind === "at-symbol" && it.source === "spool" && !shiftKey && !it.alreadyAdopted) {
+        adoptSymbolInBackground(ta, it, startPos, text);
       }
       close();
     }
@@ -658,7 +652,7 @@
       var row = ev.target && ev.target.closest ? ev.target.closest("[" + rowAttr + "]") : null;
       if (!row) return;
       ev.preventDefault();
-      accept(parseInt(row.getAttribute(rowAttr) || "0", 10));
+      accept(parseInt(row.getAttribute(rowAttr) || "0", 10), !!ev.shiftKey);
     }
 
     function onDocClick(ev) {

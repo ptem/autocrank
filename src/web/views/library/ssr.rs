@@ -108,11 +108,12 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
     <form method="post" action="/library/spools/add" class="form-stack" data-lib-add-panel="spool" data-no-dirty="1" data-js-submit="1" hidden>
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
-      <div class="small muted">Read-only math packs like Stacks Project, nLab, or settled threads. Stored outside Git in your local spool cache.</div>
+      <div class="small muted">Spools are read-only reference packs like Stacks Project, nLab, or settled threads. Stored outside Git in your local spool cache.</div>
       <div class="lib-spool-catalog-row">
         <button type="button" class="ctrl-xs" data-spool-quick="stacks">Stacks Project (<code>stacks</code>)</button>
         <button type="button" class="ctrl-xs" data-spool-quick="nlab">nLab (<code>nlab</code>)</button>
       </div>
+      <div class="small muted">Catalog aliases download from their remote URL (requires network). For offline or local packs, paste the path to a <code>.spool</code> file below.</div>
       <label>Catalog name, HTTPS URL, or local .spool path
         <input type="text" name="target" id="lib-add-spool-target" placeholder="stacks, nlab, https://.../pack.spool, or /path/to/pack.spool" required />
       </label>
@@ -129,7 +130,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       </div>
     </form>
   </div>
-  <div class="lib-add-dialog-foot">
+  <div class="lib-add-dialog-foot" id="lib-add-dialog-foot">
     Local PDFs, slides, or transcripts: run <code>autocrank source add ./file.pdf [--scanned]</code> or <code>autocrank source attach-transcript &lt;id&gt; ./notes.md</code>.
   </div>
 </dialog>

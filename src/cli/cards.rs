@@ -447,6 +447,23 @@ pub(crate) fn run_new_card_command(cli_root: Option<PathBuf>, args: NewCardCliAr
         }
         let res = create_card_from_title(&root, &thread, &title, parsed_kind, slug.as_deref())?;
         for d in deps {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(&d) {
+                let ws = Workspace::load(&root)?;
+                if let Some(m) = ws.spools.get_mount(mount)
+                    && m.kind.eq_ignore_ascii_case("corpus")
+                {
+                    bail!(
+                        "spool `@{mount}` has kind = `corpus` and cannot be added to `deps`; use `--source @{mount}/{item_id}`"
+                    );
+                }
+                let pin = crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id)?;
+                if !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind) {
+                    bail!(
+                        "spool item `@{mount}/{item_id}` has kind `{}` and belongs in `sources`, not `deps`; use `--source`",
+                        pin.kind
+                    );
+                }
+            }
             update_claim_link(&root, &thread, &res.0, CardLinkField::Deps, &d, true)?;
         }
         res
@@ -456,6 +473,11 @@ pub(crate) fn run_new_card_command(cli_root: Option<PathBuf>, args: NewCardCliAr
         (CardLinkField::Conventions, conventions),
     ] {
         for v in vals {
+            if field == CardLinkField::Sources
+                && let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(&v)
+            {
+                crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id)?;
+            }
             update_claim_link(&root, &thread, &resolved_slug, field, &v, true)?;
         }
     }
@@ -648,19 +670,46 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
                 missing.push((mount, item_id));
             }
         }
-        if missing.is_empty() {
+        let mut unpinned: Vec<(String, String)> = Vec::new();
+        for raw in doc
+            .frontmatter
+            .deps
+            .iter()
+            .chain(doc.frontmatter.sources.iter())
+        {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw)
+                && ws.spools.get_pin(mount, item_id).is_none()
+            {
+                let pair = (mount.to_string(), item_id.to_string());
+                if !unpinned.contains(&pair) {
+                    unpinned.push(pair);
+                }
+            }
+        }
+        if missing.is_empty() && unpinned.is_empty() {
             println!(
-                "All body `[[@spool/id]]` references on `{thread}/{claim}` are already linked."
+                "All body `[[@spool/id]]` references on `{thread}/{claim}` are already linked and pinned."
             );
             return Ok(());
         }
         if !apply {
-            println!(
-                "Found {} unlinked `[[@spool/id]]` reference(s) in `{thread}/{claim}` (re-run with `--apply` to wire):",
-                missing.len()
-            );
-            for (m, id) in &missing {
-                println!("  @{m}/{id}");
+            if !missing.is_empty() {
+                println!(
+                    "Found {} unlinked `[[@spool/id]]` reference(s) in `{thread}/{claim}` (re-run with `--apply` to wire):",
+                    missing.len()
+                );
+                for (m, id) in &missing {
+                    println!("  @{m}/{id}");
+                }
+            }
+            if !unpinned.is_empty() {
+                println!(
+                    "Found {} linked but unpinned `@spool/id` reference(s) in `{thread}/{claim}` (re-run with `--apply` to pin):",
+                    unpinned.len()
+                );
+                for (m, id) in &unpinned {
+                    println!("  @{m}/{id}");
+                }
             }
             return Ok(());
         }
@@ -668,6 +717,10 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
             let field = crate::cli::spool::pin_and_classify_spool_link(&root, &m, &id)?;
             let norm = format!("@{m}/{id}");
             update_claim_link(&root, &thread, &claim, field, &norm, true)?;
+            ops += 1;
+        }
+        for (m, id) in unpinned {
+            crate::workspace_ops::pin_spool_item_for_link(&root, &m, &id)?;
             ops += 1;
         }
     }

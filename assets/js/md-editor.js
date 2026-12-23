@@ -9,6 +9,7 @@
 
   var TOOL_SPECS = {
     link: { label: "[[ Link", title: "Insert [[card]] or [[source#excerpt]]" },
+    spool: { label: "@ Spool", title: "Cite mounted spool item (@mount/id) or adopt spool symbol inside $...$" },
     macro: { label: "\\ Macro", title: "Insert convention or KaTeX macro" },
     slash: { label: "/ Block", title: "Insert math or markdown block" },
     math: { label: "$$ Math", title: "Insert display math block" },
@@ -156,6 +157,11 @@
       }
       return;
     }
+    if (kind === "spool") {
+      ins(ta, s, e, "@");
+      finish(true);
+      return;
+    }
     if (kind === "macro") {
       ins(ta, s, e, "\\");
       finish(true);
@@ -185,7 +191,7 @@
 
   function renderToolbarHtml(opts) {
     var cfg = opts || {};
-    var tools = cfg.tools || ["link", "macro", "slash", "math", "question"];
+    var tools = cfg.tools || ["link", "spool", "macro", "slash", "math", "question"];
     var cls = cfg.className || "md-ed-tools";
     var btnCls = cfg.btnClass || "lab-mini-btn";
     var out = '<div class="' + escAttr(cls) + '">';
@@ -332,7 +338,10 @@
       matchFn = createMatcher(acOpts);
     }
     if (matchFn && typeof window.Autocrank.attachAc === "function") {
-      acCtrl = window.Autocrank.attachAc(root, isSingleTa ? { match: matchFn } : { selector: selector, match: matchFn });
+      var acAttachOpts = isSingleTa ? { match: matchFn } : { selector: selector, match: matchFn };
+      if (typeof cfg.onAccept === "function") acAttachOpts.onAccept = cfg.onAccept;
+      else if (cfg.ac && typeof cfg.ac.onAccept === "function") acAttachOpts.onAccept = cfg.ac.onAccept;
+      acCtrl = window.Autocrank.attachAc(root, acAttachOpts);
     }
 
     function onKeyDown(ev) {

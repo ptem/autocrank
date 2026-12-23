@@ -552,6 +552,7 @@ fn render_markdown_note_main(ctx: MarkdownMainCtx<'_>) -> (String, String) {
     <div class="col-bar lab-ed-bar">
       <div class="lab-ed-tools">
         <button type="button" class="lab-mini-btn" data-lab-insert="link" title="Insert [[card]] or [[source#excerpt]]">[[ Link</button>
+        <button type="button" class="lab-mini-btn" data-lab-insert="spool" title="Cite mounted spool item (@mount/id) or adopt spool symbol inside $...$">@ Spool</button>
         <button type="button" class="lab-mini-btn" data-lab-insert="macro" title="Insert convention or KaTeX macro">\ Macro</button>
         <button type="button" class="lab-mini-btn" data-lab-insert="slash" title="Insert math, figure, or script block">/ Block</button>
         <button type="button" class="lab-mini-btn" data-lab-insert="math" title="Insert display math block">$$ Math</button>

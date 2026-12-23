@@ -5,6 +5,96 @@ use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, TaintCategory};
 use crate::workspace::{ThreadData, Workspace};
 
+fn spool_ref_dot_tone(ws: &Workspace, mount: &str, item_id: &str) -> &'static str {
+    if ws.spools.get_mount(mount).is_none() || ws.spools.get_suspect(mount, item_id).is_some() {
+        "err"
+    } else if ws.spools.get_pin(mount, item_id).is_some() {
+        "ok"
+    } else {
+        "warn"
+    }
+}
+
+fn append_preview_sources(ctx_html: &mut String, ws: &Workspace, sources: &[String]) {
+    if sources.is_empty() {
+        return;
+    }
+    ctx_html.push_str(&format!(
+        r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">CITED EXCERPTS ({})</div><div class="cb-prev-chips">"#,
+        sources.len()
+    ));
+    for raw in sources {
+        let dot_tone = if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
+            spool_ref_dot_tone(ws, mount, item_id)
+        } else {
+            let (sid, ex_opt) = parse_source_ref(raw);
+            if let Some(ex) = ex_opt {
+                if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                    crate::graph::excerpt_status_glyph(&ws.library, sid, ex, ed).tone
+                } else {
+                    "err"
+                }
+            } else {
+                "mute"
+            }
+        };
+        ctx_html.push_str(&format!(
+            r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="src:{raw_esc}"><span class="st-dot {dot_tone}"></span><span>{raw_esc}</span></button>"#,
+            raw_esc = escape_html(raw),
+        ));
+    }
+    ctx_html.push_str("</div>");
+}
+
+fn append_preview_deps(
+    ctx_html: &mut String,
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    td_slug: &str,
+    deps: &[String],
+    is_dead_end: bool,
+) {
+    if deps.is_empty() {
+        return;
+    }
+    let up_lbl = if is_dead_end {
+        "BRANCHED FROM"
+    } else {
+        "PREREQUISITES"
+    };
+    ctx_html.push_str(&format!(
+        r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">{up_lbl} ({})</div><div class="cb-prev-chips">"#,
+        deps.len()
+    ));
+    for raw_dep in deps {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_dep) {
+            let tone = spool_ref_dot_tone(ws, mount, item_id);
+            let raw_esc = escape_html(raw_dep);
+            ctx_html.push_str(&format!(
+                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="src:{raw_esc}"><span class="st-dot {tone}"></span><span>{raw_esc}</span></button>"#,
+            ));
+            continue;
+        }
+        let (dt, dc) = crate::merkle::parse_card_ref(td_slug, raw_dep);
+        let tone = ws_eval
+            .card(dt, dc)
+            .map(|s| crate::graph::card_status_glyph(s).tone)
+            .unwrap_or("err");
+        let label = if dt == td_slug {
+            dc.to_string()
+        } else {
+            format!("{dt}/{dc}")
+        };
+        ctx_html.push_str(&format!(
+            r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{dt_e}/{dc_e}"><span class="st-dot {tone}"></span><span>{lbl}</span></button>"#,
+            dt_e = escape_html(dt),
+            dc_e = escape_html(dc),
+            lbl = escape_html(&label),
+        ));
+    }
+    ctx_html.push_str("</div>");
+}
+
 /// Collect active blocker/attention lines (`(is_error, message)`) for a non-dead-end card.
 /// Shared by Board's `#cb-preview-drawer` and the global floating Card Modal.
 pub(crate) fn collect_card_blockers(
@@ -248,62 +338,18 @@ pub fn render_card_preview_drawer(
         }
     }
 
-    // Cited SRC excerpts
-    if !doc.frontmatter.sources.is_empty() {
-        ctx_html.push_str(&format!(
-            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">CITED EXCERPTS ({})</div><div class="cb-prev-chips">"#,
-            doc.frontmatter.sources.len()
-        ));
-        for raw in &doc.frontmatter.sources {
-            let (sid, ex_opt) = parse_source_ref(raw);
-            let dot_tone = if let Some(ex) = ex_opt {
-                if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                    crate::graph::excerpt_status_glyph(&ws.library, sid, ex, ed).tone
-                } else {
-                    "err"
-                }
-            } else {
-                "mute"
-            };
-            ctx_html.push_str(&format!(
-                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="src:{raw_esc}"><span class="st-dot {dot_tone}"></span><span>{raw_esc}</span></button>"#,
-                raw_esc = escape_html(raw),
-            ));
-        }
-        ctx_html.push_str("</div>");
-    }
+    // Cited SRC excerpts & spool refs
+    append_preview_sources(&mut ctx_html, ws, &doc.frontmatter.sources);
 
     // Direct upstream deps (or Branched from on DEAD cards)
-    if !doc.frontmatter.deps.is_empty() {
-        let up_lbl = if is_dead_end {
-            "BRANCHED FROM"
-        } else {
-            "PREREQUISITES"
-        };
-        ctx_html.push_str(&format!(
-            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">{up_lbl} ({})</div><div class="cb-prev-chips">"#,
-            doc.frontmatter.deps.len()
-        ));
-        for raw_dep in &doc.frontmatter.deps {
-            let (dt, dc) = crate::merkle::parse_card_ref(&td.slug, raw_dep);
-            let tone = ws_eval
-                .card(dt, dc)
-                .map(|s| crate::graph::card_status_glyph(s).tone)
-                .unwrap_or("err");
-            let label = if dt == td.slug {
-                dc.to_string()
-            } else {
-                format!("{dt}/{dc}")
-            };
-            ctx_html.push_str(&format!(
-                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{dt_e}/{dc_e}"><span class="st-dot {tone}"></span><span>{lbl}</span></button>"#,
-                dt_e = escape_html(dt),
-                dc_e = escape_html(dc),
-                lbl = escape_html(&label),
-            ));
-        }
-        ctx_html.push_str("</div>");
-    }
+    append_preview_deps(
+        &mut ctx_html,
+        ws,
+        ws_eval,
+        &td.slug,
+        &doc.frontmatter.deps,
+        is_dead_end,
+    );
 
     // Direct dependents (live cards only)
     let down_cards = collect_card_downstream(ws, ws_eval, &td.slug, card_id);

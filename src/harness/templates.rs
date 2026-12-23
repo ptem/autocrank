@@ -31,15 +31,16 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
   3. On non-Nix machines (`nix` not installed), ignore `flake.nix`/`.envrc` and use native `autocrank` and local runners directly.
 - **Directory map:**
   - `project.toml`: project config, runners, optional `theme = "balmer"`
-  - `conventions.toml`: optional workspace-wide shared notation inherited by all threads
+  - `conventions.toml`: optional workspace-wide shared notation, `standing_assumptions`, and `[defaults]` inherited by all threads
+  - `spools.toml`: mounted read-only `.spool` reference packs (SQLite blobs live outside Git in `~/.local/share/autocrank/spools/`)
   - `threads/<thread>/thread.toml`: thread metadata (`title`, `question`, `mode`, `status = "active" | "settled" | "parked"`, `exports`, `imports`)
   - `threads/<thread>/cards/*.md`: atomic cards (`kind = "claim" | "definition" | "example" | "dead_end"`; `## Statement`/`## Definition`/`## Example`/`## Approach` + `## Proof`/`## Obstruction` hashed; `## Notes` unhashed)
-  - `threads/<thread>/conventions.toml`: thread-local notation additions or overrides, KaTeX macros, and `source_notation` mappings
+  - `threads/<thread>/conventions.toml`: thread-local notation additions or overrides, KaTeX macros, `standing_assumptions`, `[defaults]`, and `source_notation` mappings
   - `threads/<thread>/checks/` & `formal/`: Python/Sage/PARI/Lean 4 checks bound in card frontmatter
   - `threads/<thread>/notes/`: `scratch.md`, optional `charter.md`, `explore-*.md` / `triage-*.md` reports (plus `scripts/` and `figures/`), and standalone `.tex`/`.typ` drafts
   - `manuscripts/<slug>/`: workspace-level manuscripts spanning threads (`paper.toml` outline, hash-fenced `paper.tex`/`paper.typ`, generated `references.bib`, `stash.toml`, compiled `paper.pdf`, optional one-way `gerby/` export)
   - `library/index.toml`, `library/excerpts/<source>/*.md`, & `library/transcripts/<source>.md`: registered sources (arXiv, DOIs, BibTeX, books, notes, Stacks/Kerodon/Mathlib, local PDFs), unified `SRC` theorem excerpts (`verbatim` statement + `locator`/`pages`, optional `context`, root `conventions`, unhashed `## Notes`, `suspect`), and optional git-tracked Markdown transcripts
-  - `.evidence/`: CLI-owned JSON receipts (card checks/referee/sign-off + `.evidence/_excerpts/` content-bound excerpt verification receipts; read-only for agents)
+  - `.evidence/`: CLI-owned JSON receipts (card checks/referee/sign-off + `.evidence/_excerpts/` + `.evidence/_spools/` content-bound pins; read-only for agents)
 - **Live browser sync:** The user may already have `autocrank serve` open beside you. Your file edits
   and CLI receipt updates sync to the browser automatically; do not start another server unless asked.
 
@@ -78,10 +79,19 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 6. **Preserve working intuition before ending a chat:** `## Statement`/`## Definition`/`## Example`,
    `## Proof`, and `proof_file` are Merkle-hashed; `## Notes` is excluded. Before closing a long chat,
    distill key heuristics, source errata, or open `?` questions into `## Notes` or `notes/scratch.md`.
-7. **Use CLI helpers for metadata, shared conventions, threads, and cross-thread links:** put shared workspace
+7. **Use CLI helpers for metadata, shared conventions, spools, threads, and cross-thread links:** put shared workspace
    notation in root `conventions.toml` (`autocrank convention add --shared ...` or `autocrank convention promote <thread> <key>`),
-   thread-specific overrides in `threads/<thread>/conventions.toml`, factor helper cards via
-   `autocrank card extract <thread> <card> "<title>"`, relocate or extract threads without staling unchanged proofs via
+   thread-specific overrides in `threads/<thread>/conventions.toml`, and standing assumptions or discrete `[defaults]` via
+   `autocrank convention vocab`, `autocrank convention set-assumptions [--shared|<thread>] ...`, and
+   `autocrank convention set-default [--shared|<thread>] <key> <value>`.
+   For read-only `.spool` reference packs (`spools.toml`), search across cards, excerpts, and spools with
+   `autocrank search "<query>" [--spool <mount>]`, inspect items and 1-2 hop graphs with
+   `autocrank show @<mount>/<id> [--proof] [--deps]` and `autocrank neighbors @<mount>/<id> --dir in|out|both --edge dep|link|both`,
+   manage packs with `autocrank spool add|list|fetch|pack|remove|bundle`, link and pin `@<mount>/<id>` refs with
+   `autocrank link <thread> <card> --auto @<mount>/<id>` (or `--sync-body --apply` after editing), flag questionable items with
+   `autocrank suspect @<mount>/<id> --reason "..."`, and fork a spool item into a local card with
+   `autocrank card adopt <thread> @<mount>/<id> [--rewire]`.
+   Factor helper cards via `autocrank card extract <thread> <card> "<title>"`, relocate or extract threads without staling unchanged proofs via
    `autocrank card move` / `autocrank thread extract|merge|settle|export|park`, and wire local or cross-thread dependencies,
    excerpts, conventions, or Lean declarations via
    `autocrank link <thread> <card> --dep <card-or-other-thread/card> --source ... --conv ... [--lean-file ...] [--lean-decl ...]`.

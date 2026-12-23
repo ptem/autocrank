@@ -592,7 +592,11 @@ fn is_spools_toml_path(rel: &Path) -> bool {
     comps == ["spools.toml"]
 }
 
-fn check_pre_card_spool_refs(ws_root: &Path, doc: &crate::model::ClaimDoc) -> Option<String> {
+fn check_pre_card_spool_refs(
+    ws_root: &Path,
+    rel: &Path,
+    doc: &crate::model::ClaimDoc,
+) -> Option<String> {
     let body_spools =
         crate::workspace_ops::extract_body_spool_refs(&doc.statement_section, &doc.proof_section);
     let has_fm_spools = doc
@@ -678,6 +682,9 @@ fn check_pre_card_spool_refs(ws_root: &Path, doc: &crate::model::ClaimDoc) -> Op
             }
         }
     }
+    let card_hint = card_slug_from_rel(rel)
+        .map(|(th, cid)| format!("{th} {cid}"))
+        .unwrap_or_else(|| "<thread> <card>".to_string());
     for (mount, item_id) in &body_spools {
         let linked = doc
             .frontmatter
@@ -689,7 +696,7 @@ fn check_pre_card_spool_refs(ws_root: &Path, doc: &crate::model::ClaimDoc) -> Op
             });
         if !linked {
             return Some(format!(
-                "Blocked by autocrank hook: `[[@{mount}/{item_id}]]` appears in `## Statement` or `## Proof` without a matching frontmatter link. Run `autocrank link <thread> <card> --sync-body --apply` or add `@{mount}/{item_id}` to `deps`/`sources`.\n"
+                "Blocked by autocrank hook: `[[@{mount}/{item_id}]]` appears in `## Statement` or `## Proof` without a matching frontmatter link. Run `autocrank link {card_hint} --auto @{mount}/{item_id}` first (to link and pin it), then retry this edit.\n"
             ));
         }
     }
@@ -822,7 +829,15 @@ fn check_pre_card_kind_violation(
     rel: &Path,
     abs_target: &Path,
 ) -> Option<String> {
-    let existing = fs::read_to_string(abs_target).ok()?;
+    let Ok(existing) = fs::read_to_string(abs_target) else {
+        let simulated = simulate_claude_edit(v, None)?;
+        if let Ok(parsed_doc) = crate::workspace::parse_claim_file(&simulated)
+            && let Some(spool_err) = check_pre_card_spool_refs(ws_root, rel, &parsed_doc)
+        {
+            return Some(spool_err);
+        }
+        return None;
+    };
     let (old_fm, _) = crate::workspace::split_frontmatter(&existing).ok()?;
     let (locked_hash, has_any_lock, lock_thread) = if let Some((thread, card)) =
         card_slug_from_rel(rel)
@@ -912,7 +927,7 @@ fn check_pre_card_kind_violation(
         }
     }
     if let Ok(parsed_doc) = crate::workspace::parse_claim_file(&simulated)
-        && let Some(spool_err) = check_pre_card_spool_refs(ws_root, &parsed_doc)
+        && let Some(spool_err) = check_pre_card_spool_refs(ws_root, rel, &parsed_doc)
     {
         return Some(spool_err);
     }

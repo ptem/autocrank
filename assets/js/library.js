@@ -1401,7 +1401,12 @@
     }
 
     var addBtn = L.byId("lib-add-source-btn");
-    if (addBtn) addBtn.classList.toggle("primary", st.tab === "sources");
+    if (addBtn) {
+      addBtn.classList.toggle("primary", st.tab === "sources" || st.tab === "spools");
+      addBtn.textContent = st.tab === "spools" ? "+ Add spool" : "+ Add source";
+    }
+    var searchWrap = L.byId("lib-search-wrap");
+    if (searchWrap) searchWrap.hidden = st.tab === "spools";
 
     L.renderIssuesPopover();
   };
@@ -1723,7 +1728,7 @@
         return;
       }
 
-      if (t.closest("[data-lib-add-open]")) { L.openAddSourceDialog("quick"); return; }
+      if (t.closest("[data-lib-add-open]")) { L.openAddSourceDialog(st.tab === "spools" ? "spool" : "quick"); return; }
       var preset = t.closest("[data-onboard-preset]");
       if (preset) { L.openAddSourceDialog(preset.getAttribute("data-onboard-preset") === "arxiv" ? "quick" : "manual"); return; }
 
@@ -2096,7 +2101,16 @@
       }
 
       if (inInput || L.isAnyDialogOpen() || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-      if (ev.key === "/") { ev.preventDefault(); if (si) { si.focus(); si.select(); } return; }
+      if (ev.key === "/") {
+        ev.preventDefault();
+        if (st.tab === "spools") {
+          var spi = L.byId("lib-spools-search-input");
+          if (spi) { spi.focus(); spi.select(); }
+        } else if (si) {
+          si.focus(); si.select();
+        }
+        return;
+      }
       if (ev.key === "?") { ev.preventDefault(); L.openShortcutsModal(); return; }
       if (ev.key === "[" && (st.tab === "reader" || st.tab === "verify")) { ev.preventDefault(); st.railCollapsed = !st.railCollapsed; st.railManual = true; L.renderAll({ preserveScroll: true, skipUrl: true }); return; }
       if (ev.key === "p" && st.tab === "reader") { ev.preventDefault(); if (st.railCollapsed) { st.railCollapsed = false; st.railManual = true; L.renderAll({ preserveScroll: true, skipUrl: true }); } var rs = L.byId("lib-rail-search"); if (rs) rs.focus(); return; }
