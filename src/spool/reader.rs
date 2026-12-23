@@ -538,6 +538,36 @@ impl SpoolReader {
         Ok(hits)
     }
 
+    pub fn suggest_symbols(
+        &self,
+        mount: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SpoolSymbolHit>> {
+        let lim = i64::try_from(limit.clamp(1, 50)).unwrap_or(12);
+        let q = query.trim().trim_start_matches('\\').to_ascii_lowercase();
+        let pattern = format!("%{q}%");
+        let prefix_pat = format!("{q}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT scope_id, stem, tex, typst, definition FROM scope_symbols \
+             WHERE lower(stem) LIKE ?1 OR lower(definition) LIKE ?1 \
+             ORDER BY (CASE WHEN lower(stem) = ?2 THEN 0 WHEN lower(stem) LIKE ?3 THEN 1 ELSE 2 END), stem \
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![pattern, q, prefix_pat, lim], |r| {
+            Ok(SpoolSymbolHit {
+                mount: mount.to_string(),
+                scope_id: r.get(0)?,
+                stem: r.get(1)?,
+                tex: r.get(2)?,
+                typst: r.get(3)?,
+                definition: r.get(4)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("suggest spool symbols")
+    }
+
     /// Recompute logical `content_hash` over sorted semantic tables (excluding `built_at`,
     /// `tool_version`, `content_hash`, and derived FTS5 segments).
     pub fn compute_logical_content_hash(&self) -> Result<String> {

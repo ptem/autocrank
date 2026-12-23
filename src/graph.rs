@@ -1173,6 +1173,59 @@ struct SourceNodeClassification {
     is_suspect: bool,
 }
 
+fn classify_spool_node(ws: &Workspace, mount: &str, item_id: &str) -> SourceNodeClassification {
+    let href = format!("/library/@{mount}/{item_id}");
+    let Some(m) = ws.spools.get_mount(mount) else {
+        return SourceNodeClassification {
+            title: format!("@{mount}/{item_id}"),
+            state_label: "unmounted spool".into(),
+            tone: BadgeTone::Error,
+            severity: EdgeSeverity::Blocker,
+            href: "/library/spools".into(),
+            blockers: vec![format!("Spool `@{mount}` is not mounted in `spools.toml`")],
+            is_suspect: false,
+        };
+    };
+    let suspect = ws.spools.get_suspect(mount, item_id).is_some();
+    let pin = ws.spools.get_pin(mount, item_id);
+    let title = pin
+        .map(|p| p.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| format!("@{mount}/{item_id}"));
+    let mut blockers = Vec::new();
+    if suspect {
+        blockers.push("Flagged as suspect: pauses downstream Frontier and Cook".into());
+    }
+    if pin.is_none() {
+        blockers.push(format!("Unpinned spool reference `@{mount}/{item_id}`"));
+    }
+    let is_adopted_cards =
+        m.kind.eq_ignore_ascii_case("cards") && m.trust == crate::model::SpoolTrust::Adopted;
+    if is_adopted_cards {
+        blockers.push("Adopted spool trust (adds adopted caveat)".into());
+    }
+    let (state_label, tone, severity) = if suspect {
+        ("suspect".into(), BadgeTone::Error, EdgeSeverity::Blocker)
+    } else if pin.is_none() {
+        ("unpinned".into(), BadgeTone::Error, EdgeSeverity::Blocker)
+    } else if is_adopted_cards {
+        ("adopted".into(), BadgeTone::Warning, EdgeSeverity::Warn)
+    } else if m.kind.eq_ignore_ascii_case("cards") {
+        ("trusted".into(), BadgeTone::Success, EdgeSeverity::Clean)
+    } else {
+        ("spool".into(), BadgeTone::Muted, EdgeSeverity::Clean)
+    };
+    SourceNodeClassification {
+        title,
+        state_label,
+        tone,
+        severity,
+        href,
+        blockers,
+        is_suspect: suspect,
+    }
+}
+
 fn classify_source_node(
     ws: &Workspace,
     sid: &str,
@@ -1329,6 +1382,96 @@ fn classify_source_node(
 }
 
 /// Collect cited sources and excerpts into the left source column (`x = SRC_X`), centered near their
+fn collect_source_citers(
+    ws: &Workspace,
+    all_cards: &BTreeSet<CardKey>,
+) -> BTreeMap<(Option<String>, String), Vec<CardKey>> {
+    let mut source_citers: BTreeMap<(Option<String>, String), Vec<CardKey>> = BTreeMap::new();
+    for k in all_cards {
+        let Some(doc) = ws.card(&k.thread, &k.card) else {
+            continue;
+        };
+        let mut seen_card_refs = BTreeSet::new();
+        for raw_ref in doc
+            .frontmatter
+            .deps
+            .iter()
+            .chain(doc.frontmatter.sources.iter())
+        {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_ref) {
+                let key = (None, format!("@{mount}/{item_id}"));
+                if seen_card_refs.insert(key.clone()) {
+                    let citers = source_citers.entry(key).or_default();
+                    if !citers.contains(k) {
+                        citers.push(k.clone());
+                    }
+                }
+            }
+        }
+        for raw_ref in &doc.frontmatter.sources {
+            if crate::identifiers::parse_spool_ref(raw_ref).is_some() {
+                continue;
+            }
+            let (sid, ex_opt) = parse_source_ref(raw_ref);
+            let canonical_ref = match ex_opt {
+                Some(ex) => format!("{sid}#{ex}"),
+                None => sid.to_string(),
+            };
+            let local_thread = if ex_opt.is_none()
+                && matches!(
+                    ws.resolve_source(&k.thread, sid),
+                    Some(crate::workspace::ResolvedSource::ThreadLocal(_))
+                ) {
+                Some(k.thread.clone())
+            } else {
+                None
+            };
+            let key = (local_thread, canonical_ref);
+            if !seen_card_refs.insert(key.clone()) {
+                continue;
+            }
+            let citers = source_citers.entry(key).or_default();
+            if !citers.contains(k) {
+                citers.push(k.clone());
+            }
+        }
+    }
+    source_citers
+}
+
+fn spool_node_display_info(
+    ws: &Workspace,
+    mount: &str,
+    id: &str,
+    cls: &SourceNodeClassification,
+) -> (CardStatusGlyph, Option<String>, String) {
+    let pin = ws.spools.get_pin(mount, id);
+    let g = match cls.tone {
+        BadgeTone::Error => CardStatusGlyph {
+            tone: "err",
+            quiet_code: if cls.is_suspect { "SUSP" } else { "MISS" },
+            header_code: if cls.is_suspect { "SUSP" } else { "MISS" },
+            human_verified: false,
+        },
+        BadgeTone::Warning => CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "PACK",
+            header_code: "PACK",
+            human_verified: false,
+        },
+        _ => CardStatusGlyph {
+            tone: "ok",
+            quiet_code: "",
+            header_code: "PACK",
+            human_verified: false,
+        },
+    };
+    let pg = pin
+        .map(|p| p.locator.clone())
+        .filter(|l| !l.trim().is_empty());
+    (g, pg, cls.title.clone())
+}
+
 /// citing cards without vertical overlap.
 fn append_source_nodes(
     ws: &Workspace,
@@ -1337,36 +1480,7 @@ fn append_source_nodes(
     nodes: &mut Vec<GraphNode>,
     node_index: &mut BTreeMap<String, usize>,
 ) -> SourceNodesOutput {
-    let mut source_citers: BTreeMap<(Option<String>, String), Vec<CardKey>> = BTreeMap::new();
-    for k in all_cards {
-        if let Some(doc) = ws.card(&k.thread, &k.card) {
-            let mut seen_card_refs = BTreeSet::new();
-            for raw_ref in &doc.frontmatter.sources {
-                let (sid, ex_opt) = parse_source_ref(raw_ref);
-                let canonical_ref = match ex_opt {
-                    Some(ex) => format!("{sid}#{ex}"),
-                    None => sid.to_string(),
-                };
-                let local_thread = if ex_opt.is_none()
-                    && matches!(
-                        ws.resolve_source(&k.thread, sid),
-                        Some(crate::workspace::ResolvedSource::ThreadLocal(_))
-                    ) {
-                    Some(k.thread.clone())
-                } else {
-                    None
-                };
-                let key = (local_thread, canonical_ref);
-                if !seen_card_refs.insert(key.clone()) {
-                    continue;
-                }
-                let citers = source_citers.entry(key).or_default();
-                if !citers.contains(k) {
-                    citers.push(k.clone());
-                }
-            }
-        }
-    }
+    let source_citers = collect_source_citers(ws, all_cards);
 
     let mut src_items: Vec<(Option<String>, String, f64, Vec<CardKey>)> = source_citers
         .into_iter()
@@ -1403,12 +1517,21 @@ fn append_source_nodes(
         };
         prev_bottom = y + SRC_H;
 
-        let (sid, ex_opt) = parse_source_ref(&raw_ref);
+        let spool_parsed = crate::identifiers::parse_spool_ref(&raw_ref);
+        let (sid, ex_opt) = if let Some((m, id)) = spool_parsed {
+            (m, Some(id))
+        } else {
+            parse_source_ref(&raw_ref)
+        };
         let first_thread = local_thread
             .as_deref()
             .or_else(|| citers.first().map(|c| c.thread.as_str()))
             .unwrap_or("");
-        let cls = classify_source_node(ws, sid, ex_opt, &raw_ref, first_thread);
+        let cls = if let Some((m, id)) = spool_parsed {
+            classify_spool_node(ws, m, id)
+        } else {
+            classify_source_node(ws, sid, ex_opt, &raw_ref, first_thread)
+        };
         if cls.is_suspect {
             suspect_source_count += 1;
         }
@@ -1418,7 +1541,14 @@ fn append_source_nodes(
             None => source_node_id(&raw_ref),
         };
         let cite_count = citers.len();
-        let (source_citation, source_blob) = if ex_opt.is_some() {
+        let (source_citation, source_blob) = if let Some((m, _)) = spool_parsed {
+            let cit = ws
+                .spools
+                .get_mount(m)
+                .map(|sm| format!("@{} ({} v{})", m, sm.pack_name, sm.version))
+                .unwrap_or_else(|| format!("@{m}"));
+            (cit, Some("spool".to_string()))
+        } else if ex_opt.is_some() {
             let src_entry = ws.library.index.sources.get(sid);
             let cit = src_entry
                 .map(|s| s.citation.clone())
@@ -1436,7 +1566,9 @@ fn append_source_nodes(
                 None => (sid.to_string(), None),
             }
         };
-        let (src_glyph, source_pages, display_title) = if let Some(ex) = ex_opt {
+        let (src_glyph, source_pages, display_title) = if let Some((m, id)) = spool_parsed {
+            spool_node_display_info(ws, m, id, &cls)
+        } else if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
                 let g = excerpt_status_glyph(&ws.library, sid, ex, ex_doc);
                 let pg = ex_doc.frontmatter.display_locator();
@@ -1478,6 +1610,8 @@ fn append_source_nodes(
         };
         let src_foot_left = if cls.is_suspect {
             "blocks frontier".to_string()
+        } else if let Some((m, _)) = spool_parsed {
+            format!("@{m}")
         } else {
             sid.to_string()
         };

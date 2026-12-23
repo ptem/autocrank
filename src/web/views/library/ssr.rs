@@ -30,6 +30,7 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
     <button type="button" class="ctrl-xs active" data-lib-add-tab="quick" role="tab" aria-selected="true">Quick import</button>
     <button type="button" class="ctrl-xs" data-lib-add-tab="manual" role="tab" aria-selected="false">Manual reference</button>
     <button type="button" class="ctrl-xs" data-lib-add-tab="bibtex" role="tab" aria-selected="false">Paste BibTeX</button>
+    <button type="button" class="ctrl-xs" data-lib-add-tab="spool" role="tab" aria-selected="false">Add spool</button>
   </div>
   <div class="lib-add-dialog-body">
     <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="quick" data-no-dirty="1" data-js-submit="1">
@@ -102,6 +103,29 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       </label>
       <div class="lib-dlg-actions">
         <button type="submit" class="ctrl-sm primary">Import BibTeX</button>
+      </div>
+    </form>
+    <form method="post" action="/library/spools/add" class="form-stack" data-lib-add-panel="spool" data-no-dirty="1" data-js-submit="1" hidden>
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
+      <div class="small muted">Read-only math packs like Stacks Project, nLab, or settled threads. Stored outside Git in your local spool cache.</div>
+      <div class="lib-spool-catalog-row">
+        <button type="button" class="ctrl-xs" data-spool-quick="stacks">Stacks Project (<code>stacks</code>)</button>
+        <button type="button" class="ctrl-xs" data-spool-quick="nlab">nLab (<code>nlab</code>)</button>
+      </div>
+      <label>Catalog name, HTTPS URL, or local .spool path
+        <input type="text" name="target" id="lib-add-spool-target" placeholder="stacks, nlab, https://.../pack.spool, or /path/to/pack.spool" required />
+      </label>
+      <div class="lib-dlg-grid-2">
+        <label>Mount name (optional)
+          <input type="text" name="mount_as" placeholder="defaults to pack name" />
+        </label>
+        <label>Note (optional, unhashed)
+          <input type="text" name="note" placeholder="Provenance or release note" />
+        </label>
+      </div>
+      <div class="lib-dlg-actions">
+        <button type="submit" class="ctrl-sm primary">Add spool</button>
       </div>
     </form>
   </div>
@@ -506,6 +530,7 @@ pub(super) fn render_library_html(
     let csrf_esc = escape_html(chrome.csrf_token);
     let t_slug_esc = escape_html(&active_thread.slug);
     let n_sources = boot.snapshot.sources.len();
+    let n_spools = boot.snapshot.spools.len();
     let n_pending: usize = boot
         .snapshot
         .sources
@@ -550,6 +575,7 @@ pub(super) fn render_library_html(
         <button type="button" role="tab" aria-selected="{s_sel}" class="{s_cls}" data-lib-tab="sources" title="Sources (1)">Sources <span class="lib-cnt" id="lib-cnt-sources">{n_sources}</span></button>
         <button type="button" role="tab" aria-selected="{r_sel}" class="{r_cls}" data-lib-tab="reader" title="Excerpts (2)">Excerpts</button>
         <button type="button" role="tab" aria-selected="{v_sel}" class="{v_cls}" data-lib-tab="verify" title="Verify (3)">Verify <span class="lib-cnt" id="lib-cnt-verify">{n_pending}</span><span id="lib-verify-dot"></span></button>
+        <button type="button" role="tab" aria-selected="{p_sel}" class="{p_cls}" data-lib-tab="spools" title="Spools (4)">Spools <span class="lib-cnt" id="lib-cnt-spools">{n_spools}</span></button>
       </div>
       <div id="lib-from-crumb"></div>
       <div id="lib-delta-host"></div>
@@ -577,15 +603,18 @@ pub(super) fn render_library_html(
 {dialogs}
 <script type="application/json" id="autocrank-library-data">{boot_json}</script>
 <script src="/assets/js/library.js" defer></script>
-<script src="/assets/js/library-reader.js" defer></script>"#,
+<script src="/assets/js/library-reader.js" defer></script>
+<script src="/assets/js/library-spools.js" defer></script>"#,
         ro = if mode.is_read_only() { "1" } else { "0" },
         se = if mode.is_static_export() { "1" } else { "0" },
         s_sel = tab_sel("sources"),
         r_sel = tab_sel("reader"),
         v_sel = tab_sel("verify"),
+        p_sel = tab_sel("spools"),
         s_cls = tab_cls("sources"),
         r_cls = tab_cls("reader"),
         v_cls = tab_cls("verify"),
+        p_cls = tab_cls("spools"),
     );
 
     page_shell(

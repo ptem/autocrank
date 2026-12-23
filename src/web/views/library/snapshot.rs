@@ -194,6 +194,43 @@ pub struct SourceDetailPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SpoolCatalogItem {
+    pub alias: String,
+    pub display_name: String,
+    pub kind: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpoolMountSummary {
+    pub mount: String,
+    pub pack_name: String,
+    pub kind: String,
+    pub version: String,
+    pub trust: String,
+    pub file_sha256: String,
+    pub hydrated: bool,
+    pub cited_count: usize,
+    pub suspect_count: usize,
+    pub scan_flags: Vec<String>,
+    pub has_remote_url: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CitedSpoolItemSummary {
+    pub mount: String,
+    pub id: String,
+    pub ref_str: String,
+    pub kind: String,
+    pub state: String,
+    pub title: String,
+    pub locator: String,
+    pub suspect: bool,
+    pub used_by: Vec<CardRefItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct LibraryWorkspaceSnapshot {
     pub version_etag: String,
     pub active_thread: String,
@@ -206,6 +243,10 @@ pub struct LibraryWorkspaceSnapshot {
     pub manuscripts: Vec<ManuscriptBrief>,
     pub conventions: Vec<SharedConventionItem>,
     pub sources: Vec<SourceIndexItem>,
+    pub spools: Vec<SpoolMountSummary>,
+    pub cited_spools: Vec<CitedSpoolItemSummary>,
+    pub missing_spool_count: usize,
+    pub spool_catalog: Vec<SpoolCatalogItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -213,6 +254,7 @@ pub struct LibraryBootPayload {
     pub initial_tab: String,
     pub selected_source: Option<String>,
     pub selected_excerpt: Option<String>,
+    pub selected_spool_ref: Option<String>,
     pub initial_from: Option<String>,
     pub initial_page: Option<u32>,
     pub initial_query: Option<String>,
@@ -754,6 +796,17 @@ fn build_library_snapshot_inner(
             cv.source_notation.as_deref().unwrap_or("")
         ));
     }
+    let (spools, cited_spools, missing_spool_count) =
+        build_spools_snapshot_data(ws, eval, &card_href, &mut etag_buf);
+    let spool_catalog: Vec<SpoolCatalogItem> = crate::spool::BUILTIN_SPOOL_CATALOG
+        .iter()
+        .map(|e| SpoolCatalogItem {
+            alias: e.alias.to_string(),
+            display_name: e.display_name.to_string(),
+            kind: e.kind.to_string(),
+            summary: e.summary.to_string(),
+        })
+        .collect();
     LibraryWorkspaceSnapshot {
         version_etag: crate::merkle::sha256_bytes(etag_buf.as_bytes())[..16].to_string(),
         active_thread: active_thread.slug.clone(),
@@ -766,7 +819,129 @@ fn build_library_snapshot_inner(
         manuscripts,
         conventions,
         sources,
+        spools,
+        cited_spools,
+        missing_spool_count,
+        spool_catalog,
     }
+}
+
+fn build_spools_snapshot_data(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    card_href: &dyn Fn(&str, &str) -> String,
+    etag_buf: &mut String,
+) -> (Vec<SpoolMountSummary>, Vec<CitedSpoolItemSummary>, usize) {
+    let mut citers_by_ref: BTreeMap<(String, String), Vec<CardRefItem>> = BTreeMap::new();
+    for (th, td) in &ws.threads {
+        for (cid, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            let st = eval.card(th, cid);
+            let card_item = CardRefItem {
+                key: format!("{th}/{cid}"),
+                thread: th.clone(),
+                card: cid.clone(),
+                title: doc.frontmatter.title.clone(),
+                href: card_href(th, cid),
+                tone: st
+                    .map(|s| match s.tone {
+                        BadgeTone::Success => "ok",
+                        BadgeTone::Primary => "primary",
+                        BadgeTone::Warning => "warn",
+                        BadgeTone::Error => "err",
+                        BadgeTone::Muted => "muted",
+                    })
+                    .unwrap_or("muted")
+                    .to_string(),
+                state_label: st.map(|s| s.label.clone()).unwrap_or_default(),
+            };
+            let mut seen = BTreeSet::new();
+            for raw in doc
+                .frontmatter
+                .deps
+                .iter()
+                .chain(doc.frontmatter.sources.iter())
+            {
+                if let Some((m, id)) = crate::identifiers::parse_spool_ref(raw)
+                    && seen.insert((m.to_string(), id.to_string()))
+                {
+                    citers_by_ref
+                        .entry((m.to_string(), id.to_string()))
+                        .or_default()
+                        .push(card_item.clone());
+                }
+            }
+        }
+    }
+
+    let mut spools = Vec::new();
+    let mut missing_spool_count = 0usize;
+    for (mount, m) in &ws.spools.config.spools {
+        let hydrated = crate::spool::find_hydrated_spool_blob(&m.file_sha256).is_some();
+        if !hydrated {
+            missing_spool_count += 1;
+        }
+        let pins = ws.spools.pins.get(mount);
+        let cited_count = pins.map_or(0, |pf| pf.pins.len());
+        let suspect_count = pins.map_or(0, |pf| pf.suspect.len());
+        etag_buf.push_str(&format!(
+            "SP:{mount}:{}:{}:{}:{}:{cited_count}:{suspect_count};",
+            m.version,
+            m.trust.label(),
+            &m.file_sha256[..12.min(m.file_sha256.len())],
+            if hydrated { 1 } else { 0 }
+        ));
+        spools.push(SpoolMountSummary {
+            mount: mount.clone(),
+            pack_name: m.pack_name.clone(),
+            kind: m.kind.clone(),
+            version: m.version.clone(),
+            trust: m.trust.label().to_string(),
+            file_sha256: m.file_sha256.clone(),
+            hydrated,
+            cited_count,
+            suspect_count,
+            scan_flags: m.scan_flags.clone(),
+            has_remote_url: m.sources.iter().any(|s| !s.trim().is_empty()),
+            note: m.origin_note.clone().unwrap_or_default(),
+        });
+    }
+
+    let mut cited_spools = Vec::new();
+    for (mount, pf) in &ws.spools.pins {
+        for (id, pin) in &pf.pins {
+            let used_by = citers_by_ref
+                .remove(&(mount.clone(), id.clone()))
+                .unwrap_or_default();
+            cited_spools.push(CitedSpoolItemSummary {
+                mount: mount.clone(),
+                id: id.clone(),
+                ref_str: format!("@{mount}/{id}"),
+                kind: pin.kind.clone(),
+                state: pin.state.clone(),
+                title: pin.title.clone(),
+                locator: pin.locator.clone(),
+                suspect: pf.suspect.contains_key(id),
+                used_by,
+            });
+        }
+    }
+    for ((mount, id), used_by) in citers_by_ref {
+        cited_spools.push(CitedSpoolItemSummary {
+            mount: mount.clone(),
+            id: id.clone(),
+            ref_str: format!("@{mount}/{id}"),
+            kind: "unknown".into(),
+            state: "unpinned".into(),
+            title: format!("@{mount}/{id}"),
+            locator: String::new(),
+            suspect: ws.spools.get_suspect(&mount, &id).is_some(),
+            used_by,
+        });
+    }
+    (spools, cited_spools, missing_spool_count)
 }
 
 /// Build the per-source rich detail payload (pre-rendered KaTeX-safe Markdown HTML for excerpts,

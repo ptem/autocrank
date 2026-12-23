@@ -530,6 +530,7 @@
       snap: snap,
       etag: snap.version_etag || "",
       tab: initTab,
+      selectedSpoolRef: boot.selected_spool_ref || null,
       activeThread: snap.active_thread || "",
       fromCard: boot.initial_from || null,
       readOnly: !!snap.read_only,
@@ -1355,6 +1356,8 @@
 
     var cntS = L.byId("lib-cnt-sources");
     if (cntS) cntS.textContent = String(st.snap.sources.length);
+    var cntP = L.byId("lib-cnt-spools");
+    if (cntP) cntP.textContent = String((st.snap.spools || []).length);
 
     var pend = L.totalPending();
     var stagedN = L.getActiveStagedList().length;
@@ -1442,10 +1445,16 @@
   L.syncUrl = function (opts) {
     var st = L.state;
     if (!st || st.staticExport || (opts && opts.skipUrl) || !window.history || typeof window.history.pushState !== "function") return;
-    var sid = null, slug = null;
-    if (st.tab === "reader") { sid = st.activePaperId; slug = st.activeExSlug; }
-    else if (st.tab === "verify") { sid = st.verifyPaperId; slug = st.verifyExSlug; }
-    var nextUrl = L.sourceUrl(sid, slug, st.tab);
+    var nextUrl;
+    if (st.tab === "spools") {
+      var basePath = st.selectedSpoolRef ? ("/library/" + st.selectedSpoolRef) : "/library/spools";
+      nextUrl = st.activeThread ? (basePath + "?t=" + encodeURIComponent(st.activeThread)) : basePath;
+    } else {
+      var sid = null, slug = null;
+      if (st.tab === "reader") { sid = st.activePaperId; slug = st.activeExSlug; }
+      else if (st.tab === "verify") { sid = st.verifyPaperId; slug = st.verifyExSlug; }
+      nextUrl = L.sourceUrl(sid, slug, st.tab);
+    }
     if (nextUrl !== location.pathname + location.search) {
       try {
         if (opts && opts.replace) history.replaceState({ lib: 1 }, "", nextUrl);
@@ -1483,6 +1492,9 @@
       L.mountReaderDocument();
       if (typeof L.mountMdEditor === "function") L.mountMdEditor(host);
       bindReaderInputs();
+    } else if (st.tab === "spools") {
+      host.innerHTML = typeof L.renderSpoolsTab === "function" ? L.renderSpoolsTab() : "";
+      if (typeof L.mountSpoolsTab === "function") L.mountSpoolsTab(host);
     } else {
       host.innerHTML = L.renderVerifyTab();
       if (o.preserveScroll) { var vsc = L.byId("lib-verify-scroll"); if (vsc) vsc.scrollTop = prevScroll; }
@@ -2088,8 +2100,8 @@
       if (ev.key === "?") { ev.preventDefault(); L.openShortcutsModal(); return; }
       if (ev.key === "[" && (st.tab === "reader" || st.tab === "verify")) { ev.preventDefault(); st.railCollapsed = !st.railCollapsed; st.railManual = true; L.renderAll({ preserveScroll: true, skipUrl: true }); return; }
       if (ev.key === "p" && st.tab === "reader") { ev.preventDefault(); if (st.railCollapsed) { st.railCollapsed = false; st.railManual = true; L.renderAll({ preserveScroll: true, skipUrl: true }); } var rs = L.byId("lib-rail-search"); if (rs) rs.focus(); return; }
-      if (ev.key === "1" || ev.key === "2" || ev.key === "3") {
-        var map = { "1": "sources", "2": "reader", "3": "verify" };
+      if (ev.key === "1" || ev.key === "2" || ev.key === "3" || ev.key === "4") {
+        var map = { "1": "sources", "2": "reader", "3": "verify", "4": "spools" };
         if (st.tab !== map[ev.key] && L.confirmDiscardDirty()) { st.tab = map[ev.key]; L.renderAll({ preserveScroll: false }); }
         return;
       }

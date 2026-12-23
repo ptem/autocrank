@@ -146,7 +146,8 @@ pub(super) fn materialize_route_path(pattern: &str) -> String {
         .replace("{id}", "s1")
         .replace("{card}", "c1")
         .replace("{job_id}", "j1")
-        .replace("{slug}", "paper-1");
+        .replace("{slug}", "paper-1")
+        .replace("{mount}", "stacks");
     assert!(
         !uri.contains('{'),
         "unsubstituted path parameter in route pattern `{pattern}` -> `{uri}`"
@@ -175,6 +176,15 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
         | "/sync/run"
         | "/sync/abort"
         | "/settings/local" => (form, format!("csrf={csrf}")),
+        "/library/spools/add" => (form, format!("csrf={csrf}&target=nonexistent.spool")),
+        "/library/spools/fetch" => (form, format!("csrf={csrf}&offline=1")),
+        "/library/spools/{mount}/trust" => (form, format!("csrf={csrf}&trust=trusted")),
+        "/library/spools/{mount}/remove" => (form, format!("csrf={csrf}&force=0")),
+        "/library/spools/suspect" => (form, format!("csrf={csrf}&mount=stacks&id=01MB&suspect=1")),
+        "/library/spools/adopt" => (form, format!("csrf={csrf}&thread=t1&mount=stacks&id=01MB")),
+        "/t/{thread}/conventions/adopt-symbol" => {
+            (json, r#"{"mount":"stacks","stem":"cO"}"#.into())
+        }
         "/library/{source}/excerpts/new" | "/t/{thread}/cards/new" => {
             (form, format!("csrf={csrf}&title=T"))
         }

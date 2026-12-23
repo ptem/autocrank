@@ -73,6 +73,10 @@ pub const APP_JS_FILES: &[(&str, &str)] = &[
         include_str!("../../assets/js/library-reader.js"),
     ),
     (
+        "library-spools.js",
+        include_str!("../../assets/js/library-spools.js"),
+    ),
+    (
         "manuscript-editor.js",
         include_str!("../../assets/js/manuscript-editor.js"),
     ),

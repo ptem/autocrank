@@ -75,8 +75,8 @@ async fn security_headers_middleware(
 /// Drives both the live Axum router and the automated ReadOnly / CSRF security sweeps in `tests`.
 fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
     use handlers::{
-        jobs, ledger, library, library_api, library_erratum, library_sources, library_verify,
-        notes, notes_assets, threads, workbench, workbench_jobs,
+        jobs, ledger, library, library_api, library_erratum, library_sources, library_spools,
+        library_verify, notes, notes_assets, threads, workbench, workbench_jobs,
     };
 
     let mut routes = vec![
@@ -109,6 +109,36 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             "/library/add-source",
             Method::POST,
             post(library_sources::library_add_source_handler),
+        ),
+        (
+            "/library/spools/add",
+            Method::POST,
+            post(library_spools::library_spools_add_handler),
+        ),
+        (
+            "/library/spools/fetch",
+            Method::POST,
+            post(library_spools::library_spools_fetch_handler),
+        ),
+        (
+            "/library/spools/{mount}/trust",
+            Method::POST,
+            post(library_spools::library_spools_trust_handler),
+        ),
+        (
+            "/library/spools/{mount}/remove",
+            Method::POST,
+            post(library_spools::library_spools_remove_handler),
+        ),
+        (
+            "/library/spools/suspect",
+            Method::POST,
+            post(library_spools::library_spools_suspect_handler),
+        ),
+        (
+            "/library/spools/adopt",
+            Method::POST,
+            post(library_spools::library_spools_adopt_handler),
         ),
         (
             "/library/{source}/edit",
@@ -194,6 +224,11 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             "/t/{thread}/conventions/promote",
             Method::POST,
             post(ledger::promote_convention_handler),
+        ),
+        (
+            "/t/{thread}/conventions/adopt-symbol",
+            Method::POST,
+            post(library_spools::adopt_spool_symbol_handler),
         ),
         (
             "/t/{thread}/c/{claim}/edit",
@@ -561,8 +596,8 @@ fn local_edit_route_specs() -> Vec<(&'static str, Method)> {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     use handlers::{
-        jobs, ledger, library, library_api, library_erratum, library_pdf, manuscript, notes,
-        notes_assets, routes, threads, workbench,
+        jobs, ledger, library, library_api, library_erratum, library_pdf, library_spools,
+        manuscript, notes, notes_assets, routes, threads, workbench,
     };
 
     let read_routes = Router::new()
@@ -649,8 +684,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/library/search",
             get(library_api::library_search_handler),
         )
+        .route(
+            "/api/spools/search",
+            get(library_spools::api_spools_search_handler),
+        )
+        .route(
+            "/api/spools/suggest",
+            get(library_spools::api_spools_suggest_handler),
+        )
+        .route(
+            "/api/spools/item",
+            get(library_spools::api_spools_item_handler),
+        )
         .route("/library", get(library::library_index_handler))
+        .route(
+            "/library/spools",
+            get(library_spools::library_spools_page_handler),
+        )
         .route("/library/{source}", get(library::library_source_handler))
+        .route(
+            "/library/{source}/{item}",
+            get(library_spools::library_spool_item_page_handler),
+        )
         .route(
             "/library/{source}/detail",
             get(library_api::library_source_detail_handler),

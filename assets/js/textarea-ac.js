@@ -314,6 +314,197 @@
       idx: 0,
       enterAccepts: true
     };
+    var atTimer = null;
+    var atAbort = null;
+
+    function detectEditorMode(ta) {
+      var explicit = (ta && ta.getAttribute && ta.getAttribute("data-ac-mode")) || opts.mode || "";
+      if (explicit) return explicit;
+      var msShell = ta && ta.closest && ta.closest("#ms-shell");
+      if (msShell) {
+        var eng = msShell.getAttribute("data-ms-engine") || "tex";
+        return eng === "typst" ? "typst" : "tex";
+      }
+      return "md";
+    }
+
+    function showAcToast(msg, undoFn) {
+      var el = document.getElementById("ac-spool-toast");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "ac-spool-toast";
+        el.className = "ac-spool-toast";
+        el.setAttribute("role", "status");
+        document.body.appendChild(el);
+      }
+      el.innerHTML = '<span>' + escHtml(msg) + "</span>"
+        + (typeof undoFn === "function" ? ' <button type="button" class="ctrl-xs" data-ac-toast-undo="1">Undo</button>' : "");
+      el.hidden = false;
+      if (el._timer) clearTimeout(el._timer);
+      var btn = el.querySelector("[data-ac-toast-undo]");
+      if (btn && typeof undoFn === "function") {
+        btn.onclick = function () { el.hidden = true; undoFn(); };
+      }
+      el._timer = setTimeout(function () { el.hidden = true; }, 4500);
+    }
+
+    function adoptSymbolInBackground(ta, it, startPos, insertedLen) {
+      var cfg = window.Autocrank.shellConfig || {};
+      var th = cfg.activeThread || "";
+      if (!th || !it.mount || !it.stem || !window.Autocrank.csrf) return;
+      if (it.tex) {
+        window.Autocrank.macros = window.Autocrank.macros || {};
+        window.Autocrank.macros["\\" + it.stem] = it.tex;
+      }
+      fetch("/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": window.Autocrank.csrf
+        },
+        body: JSON.stringify({ mount: it.mount, stem: it.stem })
+      }).then(function (r) {
+        if (!r.ok) return null;
+        return r.json();
+      }).then(function (data) {
+        if (!data || !data.ok) return;
+        if (data.tex) {
+          window.Autocrank.macros = window.Autocrank.macros || {};
+          window.Autocrank.macros["\\" + data.key] = data.tex;
+          if (cfg.symbolOrigins) {
+            cfg.symbolOrigins["\\" + data.key] = {
+              key: data.key, tex: data.tex, definition: it.sub || "", origin: data.origin || ""
+            };
+          }
+        }
+        showAcToast("Added \\" + data.key + " from @" + it.mount, function () {
+          if (ta && it.tex) {
+            insertTextareaText(ta, startPos, startPos + insertedLen, it.tex, 0);
+          }
+        });
+      }).catch(function () {});
+    }
+
+    function matchAtTrigger(ta, ctx) {
+      if (ctx.inCode || ctx.inFrontmatter) return null;
+      var m = /(?:^|[\s(\[{,;:="'])@([A-Za-z0-9_.:/-]*)$/.exec(ctx.before);
+      if (!m) return null;
+      var q = m[1] || "";
+      var start = ctx.pos - q.length - 1;
+      if (start < 0) return null;
+      return { q: q, start: start, end: ctx.pos, inMath: !!ctx.inMath };
+    }
+
+    function buildAtItems(data, mode, inMath) {
+      var out = [];
+      if (inMath) {
+        ((data && data.symbols) || []).forEach(function (s) {
+          var ins = mode === "typst" ? s.stem : ("\\" + s.stem);
+          out.push({
+            lead: ins,
+            sub: s.definition || s.tex || "",
+            key: s.source === "spool" ? ("@" + s.mount) : "CONV",
+            insert: ins,
+            shiftInsert: s.tex || ins,
+            kind: "at-symbol",
+            source: s.source,
+            mount: s.mount || "",
+            stem: s.stem,
+            tex: s.tex || "",
+            cursorBack: 0
+          });
+        });
+        return out;
+      }
+      ((data && data.items) || []).forEach(function (it) {
+        var ins = "";
+        if (it.source === "spool") {
+          var loc = (it.locator || "").trim();
+          var ck = (it.cite_key || ("spool-" + (it.mount || ""))).trim();
+          if (mode === "tex") {
+            ins = loc ? ("\\cite[" + loc + "]{" + ck + "}") : ("\\cite{" + ck + "}");
+          } else if (mode === "typst") {
+            ins = loc ? ("#cite(<" + ck + ">, supplement: [" + loc + "])") : ("#cite(<" + ck + ">)");
+          } else {
+            var shortLbl = it.label ? (it.label.length > 48 ? it.label.slice(0, 47) + "…" : it.label) : it.id;
+            ins = "[[" + it.ref + "|" + shortLbl + "]]";
+          }
+          out.push({
+            lead: it.ref,
+            sub: it.label || "",
+            key: it.kind || "spool",
+            insert: ins,
+            shiftInsert: ins,
+            kind: "at-item",
+            cursorBack: 0
+          });
+        } else if (it.source === "card") {
+          ins = mode === "md" ? ("[[" + it.ref + "]]") : ("\\ref{thm:" + it.ref.replace("/", "-") + "}");
+          out.push({
+            lead: it.ref,
+            sub: it.label || "",
+            key: it.kind || "card",
+            insert: ins,
+            shiftInsert: ins,
+            kind: "at-item",
+            cursorBack: 0
+          });
+        } else {
+          ins = mode === "tex"
+            ? (it.locator ? ("\\cite[" + it.locator + "]{" + it.cite_key + "}") : ("\\cite{" + it.cite_key + "}"))
+            : ("[[" + it.ref + "]]");
+          out.push({
+            lead: it.ref,
+            sub: it.label || "",
+            key: "SRC",
+            insert: ins,
+            shiftInsert: ins,
+            kind: "at-item",
+            cursorBack: 0
+          });
+        }
+      });
+      return out;
+    }
+
+    function scheduleAtSuggest(ta, trig) {
+      if (atTimer) clearTimeout(atTimer);
+      if (atAbort) { try { atAbort.abort(); } catch (_) {} atAbort = null; }
+      var mode = detectEditorMode(ta);
+      var triggerSnap = ta.value.slice(trig.start, trig.end);
+      atTimer = setTimeout(function () {
+        atTimer = null;
+        atAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+        var cfg = window.Autocrank.shellConfig || {};
+        var params = new URLSearchParams({
+          q: trig.q,
+          limit: "12",
+          thread: cfg.activeThread || "",
+          in_math: trig.inMath ? "1" : "0"
+        });
+        fetch("/api/spools/suggest?" + params.toString(), {
+          signal: atAbort ? atAbort.signal : undefined
+        }).then(function (r) {
+          if (!r.ok) return null;
+          return r.json();
+        }).then(function (data) {
+          if (!data || document.activeElement !== ta) return;
+          if (ta.selectionStart !== trig.end || ta.value.slice(trig.start, trig.end) !== triggerSnap) return;
+          var items = buildAtItems(data, mode, trig.inMath);
+          if (!items.length) { close(); return; }
+          state.ta = ta;
+          state.kind = trig.inMath ? "at-symbol" : "at-item";
+          state.header = trig.inMath ? "SYMBOLS (@ · Shift+Enter expands)" : "CITE & LINK (@)";
+          state.start = trig.start;
+          state.end = trig.end;
+          state.triggerText = triggerSnap;
+          state.items = items;
+          state.idx = 0;
+          state.enterAccepts = true;
+          render();
+        }).catch(function () {});
+      }, 120);
+    }
 
     function matchesTa(el) {
       if (!el || el.tagName !== "TEXTAREA") return false;
@@ -323,6 +514,8 @@
     }
 
     function close() {
+      if (atTimer) { clearTimeout(atTimer); atTimer = null; }
+      if (atAbort) { try { atAbort.abort(); } catch (_) {} atAbort = null; }
       pop.hidden = true;
       pop.innerHTML = "";
       state.ta = null;
@@ -373,7 +566,7 @@
       if (activeRow && activeRow.scrollIntoView) activeRow.scrollIntoView({ block: "nearest" });
     }
 
-    function accept(index) {
+    function accept(index, shiftKey) {
       var it = state.items[index];
       var ta = state.ta;
       if (!it || !ta) { close(); return; }
@@ -383,11 +576,11 @@
         close();
         return;
       }
-      if (typeof opts.onAccept === "function") {
+      if (typeof opts.onAccept === "function" && it.kind !== "at-symbol" && it.kind !== "at-item") {
         var handled = opts.onAccept(ta, it, state, insertTextareaText);
         if (handled !== false) { close(); return; }
       }
-      var text = String(it.insert || "");
+      var text = String((shiftKey && it.shiftInsert) ? it.shiftInsert : (it.insert || ""));
       var dedup = it.dedupClose || "";
       if (dedup && text.slice(-dedup.length) === dedup) {
         var after = ta.value.slice(state.end, state.end + dedup.length);
@@ -395,7 +588,11 @@
           text = text.slice(0, text.length - dedup.length);
         }
       }
+      var startPos = state.start;
       insertTextareaText(ta, state.start, state.end, text, it.cursorBack || 0);
+      if (it.kind === "at-symbol" && it.source === "spool" && !shiftKey) {
+        adoptSymbolInBackground(ta, it, startPos, text.length);
+      }
       close();
     }
 
@@ -405,7 +602,17 @@
       if (pos == null || pos !== ta.selectionEnd) { close(); return; }
       var ctx = scanTextareaContext(ta.value, pos);
       var res = opts.match(ta, ctx);
-      if (!res || !res.items || !res.items.length) { close(); return; }
+      if (!res || !res.items || !res.items.length) {
+        var trig = matchAtTrigger(ta, ctx);
+        if (trig) {
+          scheduleAtSuggest(ta, trig);
+          return;
+        }
+        close();
+        return;
+      }
+      if (atTimer) { clearTimeout(atTimer); atTimer = null; }
+      if (atAbort) { try { atAbort.abort(); } catch (_) {} atAbort = null; }
       state.ta = ta;
       state.kind = res.kind || "";
       state.header = res.header || "";
@@ -434,7 +641,7 @@
         render();
       } else if (ev.key === "Tab" || (ev.key === "Enter" && state.enterAccepts)) {
         ev.preventDefault(); ev.stopPropagation();
-        accept(state.idx);
+        accept(state.idx, !!ev.shiftKey);
       } else if (ev.key === "Escape") {
         ev.preventDefault(); ev.stopPropagation();
         close();

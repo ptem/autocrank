@@ -21,6 +21,29 @@ fn katex_macros_map(ws: &Workspace, td: &ThreadData, active_tab: &str) -> BTreeM
     thread_katex_macros(ws, &td.slug)
 }
 
+fn symbol_origins_map(ws: &Workspace, td: &ThreadData) -> BTreeMap<String, serde_json::Value> {
+    let mut map = BTreeMap::new();
+    for (key, (cv, _, _)) in ws.effective_conventions(&td.slug) {
+        let Some((cmd, tex)) = cv.effective_tex_macro(&key) else {
+            continue;
+        };
+        let origin = cv.origin.as_deref().unwrap_or("").trim();
+        if origin.is_empty() && cv.definition.trim().is_empty() {
+            continue;
+        }
+        map.insert(
+            cmd,
+            serde_json::json!({
+                "key": key,
+                "tex": tex,
+                "definition": cv.definition,
+                "origin": origin,
+            }),
+        );
+    }
+    map
+}
+
 pub(super) fn inline_wordmark_svg() -> String {
     let raw = crate::web::assets::WORDMARK_SVG_STR;
     let without_defs = if let (Some(a), Some(b)) = (raw.find("<defs>"), raw.find("</defs>")) {
@@ -255,6 +278,8 @@ pub fn page_shell(
         (!mode.is_read_only()).then(|| crate::web::assets::app_js_url("settings.js", mode));
     let shell_cfg_json = crate::web::types::json_for_script(&serde_json::json!({
         "macros": katex_macros_map(ws, active_thread, active_tab),
+        "symbolOrigins": symbol_origins_map(ws, active_thread),
+        "activeThread": active_thread.slug,
         "csrf": csrf_token,
         "liveSync": live_sync_enabled,
         "swarmPoll": !mode.is_read_only(),

@@ -5,6 +5,7 @@ pub(super) mod library_api;
 pub(super) mod library_erratum;
 pub(super) mod library_pdf;
 pub(super) mod library_sources;
+pub(super) mod library_spools;
 pub(super) mod library_verify;
 pub(super) mod manuscript;
 pub(super) mod notes;

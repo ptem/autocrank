@@ -13,7 +13,10 @@ use crate::spool::{
     install_spool_file_into_store, open_mounted_spool, remove_spool_pins, save_spool_pins,
     save_spools_config,
 };
-use crate::workspace::{CardLinkField, Workspace, create_card_with_seed, update_claim_link};
+use crate::workspace::{
+    CardLinkField, ConventionEntryInput, Workspace, create_card_with_seed, update_claim_link,
+    upsert_convention_entry,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
@@ -958,6 +961,48 @@ pub fn adopt_spool_item_into_thread(
         }
     }
     Ok((slug, path, rewired))
+}
+
+/// Adopt a symbol definition/macro from a mounted spool into root or thread `conventions.toml`
+/// with unhashed `origin = "@<mount>/<stem>"`.
+pub fn adopt_spool_symbol(
+    root: &Path,
+    scope_thread: Option<&str>,
+    mount: &str,
+    stem: &str,
+    alias: Option<&str>,
+) -> Result<(String, String, String)> {
+    let ws = Workspace::load(root)?;
+    let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
+        bail!("spool `{mount}` is not hydrated locally");
+    };
+    let hits = reader.suggest_symbols(mount, stem, 20)?;
+    let sym = hits
+        .into_iter()
+        .find(|s| s.stem == stem)
+        .ok_or_else(|| anyhow!("symbol `{stem}` not found in spool `{mount}`"))?;
+    let key = alias
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&sym.stem)
+        .to_string();
+    let tex_str = sym.tex.trim().to_string();
+    let typst_str = sym.typst.trim().to_string();
+    upsert_convention_entry(
+        root,
+        scope_thread,
+        &key,
+        ConventionEntryInput {
+            symbol: "",
+            definition: &sym.definition,
+            katex_macro: None,
+            source_notation: None,
+            tex: (!tex_str.is_empty()).then_some(tex_str.clone()),
+            typst: (!typst_str.is_empty()).then_some(typst_str.clone()),
+            origin: Some(format!("@{mount}/{stem}")),
+        },
+    )?;
+    Ok((key, tex_str, typst_str))
 }
 
 /// Extract all `[[@mount/id]]` / `[[@mount/id|label]]` spool references from card statement/proof
