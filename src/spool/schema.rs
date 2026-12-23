@@ -321,6 +321,8 @@ pub struct SpoolSearchPage {
     pub hits: Vec<SpoolSearchHit>,
     pub total: usize,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capped_total: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -73,13 +73,13 @@ pub(crate) enum SpoolAction {
         #[arg(long)]
         note: Option<String>,
     },
-    /// List mounted spools in `spools.toml` with hydration, trust, and pin counts
+    /// List mounted spools in `spools.toml` with local status, trust, and pin counts
     List {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Hydrate missing `.spool` blobs from `--from` folders (by SHA-256) or remote URLs
+    /// Download missing `.spool` files from `--from` folders (by SHA-256) or remote URLs
     Fetch {
         /// Optional mount name filter
         name: Option<String>,
@@ -179,12 +179,30 @@ pub(crate) enum SpoolAction {
     Inspect {
         /// Path to the `.spool` file to inspect
         path: PathBuf,
-        /// Number of sample items to print (ordered by citation count)
+        /// Number of sample items to print
         #[arg(long, default_value_t = 5)]
         sample: usize,
+        /// Skip the first N items in the sample order
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Sampling strategy: `top` (most cited), `random`, or `stratified` (balanced across kinds)
+        #[arg(long, default_value = "top")]
+        strategy: String,
+        /// Deterministic seed for `random` or `stratified` sampling
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
         /// Optional item kind filter for sampling (e.g. `theorem`, `definition`, `lemma`)
         #[arg(long)]
         kind: Option<String>,
+        /// Optional chapter filter for sampling
+        #[arg(long)]
+        chapter: Option<String>,
+        /// Only include items containing commutative diagrams (`xymatrix` or `tikzcd`)
+        #[arg(long = "has-diagram")]
+        has_diagram: bool,
+        /// Include full statements, proofs, notes, and aliases (for worker spot-checking)
+        #[arg(long)]
+        full: bool,
         /// Inspect one specific item ID (case-insensitive)
         #[arg(long)]
         id: Option<String>,
@@ -200,7 +218,7 @@ pub(crate) enum SpoolAction {
         #[arg(long)]
         revoke: bool,
     },
-    /// Copy all hydrated mounted `.spool` blobs into a folder for offline handoff
+    /// Copy all local mounted `.spool` files into a folder for offline handoff
     Bundle {
         /// Destination directory
         #[arg(long)]
@@ -261,6 +279,12 @@ pub(crate) async fn run_spool_command(
                 &rep.summary.file_sha256[..12.min(rep.summary.file_sha256.len())],
                 &rep.summary.content_hash[..12.min(rep.summary.content_hash.len())]
             );
+            if rep.overridden_items > 0 || rep.overridden_scopes > 0 {
+                eprintln!(
+                    "Note: applied {} item override/patch record(s) and {} scope override/patch record(s).",
+                    rep.overridden_items, rep.overridden_scopes
+                );
+            }
             if rep.dropped_deps > 0 || rep.dropped_links > 0 || rep.dropped_external_refs > 0 {
                 eprintln!(
                     "Note: dropped {} dep(s), {} link(s), {} external ref(s) pointing to unknown item IDs.",
@@ -325,25 +349,49 @@ pub(crate) async fn run_spool_command(
         SpoolAction::Inspect {
             path,
             sample,
+            offset,
+            strategy,
+            seed,
             kind,
+            chapter,
+            has_diagram,
+            full,
             id,
             json,
         } => {
-            let rep =
-                crate::spool::inspect_spool_file(&path, sample, kind.as_deref(), id.as_deref())?;
+            let opts = crate::spool::SpoolInspectOptions {
+                sample,
+                offset,
+                kind,
+                chapter,
+                target_id: id,
+                strategy,
+                seed,
+                has_diagram,
+                full,
+            };
+            let rep = crate::spool::inspect_spool_file(&path, &opts)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 return Ok(());
             }
             println!(
-                "Spool `{}` ({}, v{}): {} exported item(s), {} duplicate title(s), {} empty statement(s)",
+                "Spool `{}` ({}, v{}): {} exported item(s), {} duplicate title(s), {} empty statement(s), {} empty proof(s), {} with diagrams",
                 rep.pack_name,
                 rep.kind,
                 rep.version,
                 rep.total_items,
                 rep.duplicate_titles,
-                rep.empty_statements
+                rep.empty_statements,
+                rep.empty_proofs,
+                rep.items_with_diagrams
             );
+            if rep.missing_chapter_locator > 0 {
+                println!(
+                    "  Missing chapter locator: {} item(s)",
+                    rep.missing_chapter_locator
+                );
+            }
             if !rep.kinds.is_empty() {
                 let ks: Vec<String> = rep.kinds.iter().map(|(k, c)| format!("{k}={c}")).collect();
                 println!("  Kinds: {}", ks.join(", "));
@@ -356,15 +404,15 @@ pub(crate) async fn run_spool_command(
                     .map(|(ch, c)| format!("{ch} ({c})"))
                     .collect();
                 println!(
-                    "  Top chapters ({} total): {}",
+                    "  Chapters ({} total): {}",
                     rep.chapters.len(),
                     chs.join(", ")
                 );
             }
             for item in &rep.sample {
                 println!(
-                    "  [{} | cited {}x] {} — {} ({})",
-                    item.kind, item.in_degree, item.id, item.title, item.locator
+                    "  [{} | cited {}x] {} ({}): {}",
+                    item.kind, item.in_degree, item.id, item.locator, item.title
                 );
                 let prev = item.statement_preview.replace('\n', " ");
                 if !prev.is_empty() {
@@ -433,7 +481,11 @@ async fn run_workspace_spool_action(root: &std::path::Path, action: SpoolAction)
                     m.version,
                     m.trust.label(),
                     pins,
-                    if hydrated { "hydrated" } else { "missing" },
+                    if hydrated {
+                        "downloaded"
+                    } else {
+                        "not downloaded"
+                    },
                     &m.file_sha256[..12.min(m.file_sha256.len())]
                 );
             }
@@ -445,7 +497,7 @@ async fn run_workspace_spool_action(root: &std::path::Path, action: SpoolAction)
         } => {
             let rep = spool_fetch(root, name.as_deref(), &from_dirs, offline).await?;
             println!(
-                "Spool fetch: {} already present, {} hydrated locally, {} downloaded, {} missing",
+                "Spool fetch: {} already downloaded, {} copied locally, {} downloaded remotely, {} still missing",
                 rep.already_hydrated.len(),
                 rep.hydrated_local.len(),
                 rep.hydrated_remote.len(),
@@ -458,7 +510,7 @@ async fn run_workspace_spool_action(root: &std::path::Path, action: SpoolAction)
                 );
             }
             if !rep.missing.is_empty() {
-                bail!("{} spool(s) remain unhydrated", rep.missing.len());
+                bail!("{} spool(s) remain not downloaded", rep.missing.len());
             }
         }
         SpoolAction::Update {
@@ -670,7 +722,7 @@ pub(crate) fn run_unified_search_command(
     }
     if !skipped_unhydrated.is_empty() {
         eprintln!(
-            "Note: skipped unhydrated spool(s): {} (run `autocrank spool fetch`).",
+            "Note: skipped spool(s) not downloaded locally: {} (run `autocrank spool fetch`).",
             skipped_unhydrated.join(", ")
         );
     }

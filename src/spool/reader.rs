@@ -13,6 +13,15 @@ pub struct SpoolReader {
     has_item_rank: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct SpoolLintRow {
+    pub id: String,
+    pub title: String,
+    pub statement: String,
+    pub proof: String,
+    pub notes: String,
+}
+
 fn sqlite_immutable_ro_uri(path: &Path) -> Result<String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -34,21 +43,59 @@ fn sqlite_immutable_ro_uri(path: &Path) -> Result<String> {
     Ok(encoded)
 }
 
+const FTS_RERANK_POOL: usize = 600;
+
+fn strip_possessives(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if matches!(chars[i], '\'' | '\u{2019}')
+            && i > 0
+            && chars[i - 1].is_alphanumeric()
+            && i + 1 < chars.len()
+            && chars[i + 1].eq_ignore_ascii_case(&'s')
+            && (i + 2 == chars.len() || !chars[i + 2].is_alphanumeric())
+        {
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn fold_diacritic_char(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'a',
+        'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
+        'ç' | 'č' | 'ć' | 'Ç' | 'Č' | 'Ć' => 'c',
+        'š' | 'ś' | 'Š' | 'Ś' => 's',
+        'ñ' | 'ń' | 'Ñ' | 'Ń' => 'n',
+        'ł' | 'Ł' => 'l',
+        'ž' | 'ź' | 'ż' | 'Ž' | 'Ź' | 'Ż' => 'z',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
 /// Convert a free-form user query into a safe FTS5 `MATCH` expression so punctuation,
-/// apostrophes (`Zariski's`), backslashes, or operators never trigger FTS5 syntax errors.
+/// possessives (`Zariski's`), backslashes, or operators never trigger FTS5 syntax errors,
+/// while preserving mathematical variables like `scheme over S` or `Spec S`.
 pub fn build_safe_fts_query(raw: &str) -> Option<String> {
+    let cleaned = strip_possessives(raw);
     let mut raw_tokens: Vec<String> = Vec::new();
-    for piece in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+    for piece in cleaned.split(|c: char| !c.is_alphanumeric() && c != '_') {
         let t = piece.trim();
         if t.is_empty() {
             continue;
         }
-        // Drop standalone possessive `'s` after splitting `Zariski's` -> `Zariski`, `s`.
-        if t.eq_ignore_ascii_case("s") && !raw_tokens.is_empty() {
-            continue;
-        }
         raw_tokens.push(t.to_string());
-        if raw_tokens.len() >= 8 {
+        if raw_tokens.len() >= 12 {
             break;
         }
     }
@@ -72,13 +119,14 @@ pub fn build_safe_fts_query(raw: &str) -> Option<String> {
 }
 
 fn normalize_rank_text(s: &str) -> String {
+    let cleaned = strip_possessives(s);
     let mut out = Vec::new();
-    for piece in s.split(|c: char| !c.is_alphanumeric()) {
-        let low = piece.to_ascii_lowercase();
-        if low.is_empty() || (low == "s" && !out.is_empty()) {
+    for piece in cleaned.split(|c: char| !c.is_alphanumeric()) {
+        if piece.is_empty() {
             continue;
         }
-        out.push(low);
+        let folded: String = piece.chars().map(fold_diacritic_char).collect();
+        out.push(folded);
     }
     out.join(" ")
 }
@@ -88,10 +136,16 @@ fn kind_ranking_prior(kind: &str) -> f64 {
         "theorem" | "definition" => 4.0,
         "proposition" => 2.5,
         "lemma" | "claim" => 1.0,
-        "situation" => 0.5,
+        "situation" => -2.0,
         "remark" | "example" | "exercise" => -1.5,
         _ => 0.0,
     }
+}
+
+fn token_matches_title(title_words: &[&str], q_tok: &str) -> bool {
+    title_words
+        .iter()
+        .any(|w| *w == q_tok || (q_tok.len() >= 3 && w.starts_with(q_tok)))
 }
 
 fn rerank_hit_score(
@@ -103,20 +157,47 @@ fn rerank_hit_score(
     q_tokens: &[String],
 ) -> f64 {
     let norm_t = normalize_rank_text(title);
+    let title_words: Vec<&str> = norm_t.split_whitespace().collect();
     let mut title_boost = 0.0;
     if !norm_q.is_empty() {
         if norm_t == norm_q {
             title_boost = if q_tokens.len() >= 2 { 28.0 } else { 18.0 };
-        } else if norm_t.starts_with(norm_q) {
+        } else if norm_t.starts_with(&format!("{norm_q} ")) {
             title_boost = 15.0;
-        } else if norm_t.contains(norm_q) {
-            title_boost = 11.0;
-        } else if !q_tokens.is_empty() && q_tokens.iter().all(|tk| norm_t.contains(tk.as_str())) {
-            title_boost = 9.0;
+        } else if !q_tokens.is_empty()
+            && q_tokens
+                .iter()
+                .all(|tk| token_matches_title(&title_words, tk))
+        {
+            title_boost = 10.0;
         }
     }
     let auth_boost = 3.0 * ((1.0 + in_degree as f64).ln());
     bm25_raw - title_boost - kind_ranking_prior(kind) - auth_boost
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InspectStats {
+    pub total_items: usize,
+    pub duplicate_titles: usize,
+    pub empty_statements: usize,
+    pub empty_proofs: usize,
+    pub items_with_diagrams: usize,
+    pub missing_chapter_locator: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectRow {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub locator: String,
+    pub scope_id: String,
+    pub aliases: String,
+    pub statement: String,
+    pub proof: String,
+    pub notes: String,
+    pub in_degree: usize,
 }
 
 fn parse_item_taints(raw_json: &str) -> (Vec<SpoolTaintEntry>, bool) {
@@ -708,58 +789,194 @@ impl SpoolReader {
     }
 
     pub fn list_facets(&self) -> Result<SpoolFacets> {
+        self.list_facets_filtered(None, None, None)
+    }
+
+    pub fn list_facets_filtered(
+        &self,
+        query: Option<&str>,
+        kind_filter: Option<&str>,
+        chapter_filter: Option<&str>,
+    ) -> Result<SpoolFacets> {
+        let q_fts = query.and_then(|q| {
+            let t = q.trim();
+            (!t.is_empty()).then(|| build_safe_fts_query(t)).flatten()
+        });
+        let kind_f = kind_filter.map(str::trim).filter(|s| !s.is_empty());
+        let chap_f = chapter_filter.map(str::trim).filter(|s| !s.is_empty());
+
         let mut kinds = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT kind, COUNT(*) FROM items WHERE exported = 1 \
-                 GROUP BY kind ORDER BY COUNT(*) DESC, kind ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
+            let sql = match (&q_fts, self.has_item_rank) {
+                (Some(_), true) => {
+                    "SELECT i.kind, COUNT(*) \
+                     FROM fts JOIN items i ON i.id = fts.item_id \
+                     LEFT JOIN item_rank r ON r.item_id = i.id \
+                     WHERE fts MATCH ?1 AND i.exported = 1 \
+                       AND (?2 IS NULL OR r.chapter = ?2) \
+                     GROUP BY i.kind ORDER BY COUNT(*) DESC, i.kind ASC"
+                }
+                (Some(_), false) => {
+                    "SELECT i.kind, COUNT(*) \
+                     FROM fts JOIN items i ON i.id = fts.item_id \
+                     WHERE fts MATCH ?1 AND i.exported = 1 AND (?2 IS NULL OR 1 = 1) \
+                     GROUP BY i.kind ORDER BY COUNT(*) DESC, i.kind ASC"
+                }
+                (None, true) => {
+                    "SELECT i.kind, COUNT(*) \
+                     FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
+                     WHERE i.exported = 1 AND (?1 IS NULL OR r.chapter = ?1) \
+                     GROUP BY i.kind ORDER BY COUNT(*) DESC, i.kind ASC"
+                }
+                (None, false) => {
+                    "SELECT kind, COUNT(*) FROM items WHERE exported = 1 AND (?1 IS NULL OR 1 = 1) \
+                     GROUP BY kind ORDER BY COUNT(*) DESC, kind ASC"
+                }
+            };
+            let mut stmt = self.conn.prepare(sql)?;
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, usize)> {
                 let k: String = r.get(0)?;
                 let c: i64 = r.get(1)?;
                 Ok((k, usize::try_from(c.max(0)).unwrap_or(0)))
-            })?;
-            for row in rows {
-                kinds.push(row?);
+            };
+            if let Some(ref fq) = q_fts {
+                for row in stmt.query_map(params![fq, chap_f], map_row)? {
+                    kinds.push(row?);
+                }
+            } else {
+                for row in stmt.query_map(params![chap_f], map_row)? {
+                    kinds.push(row?);
+                }
             }
         }
+
         let mut chapters = Vec::new();
         if self.has_item_rank {
-            let mut stmt = self.conn.prepare(
+            let sql = if q_fts.is_some() {
+                "SELECT r.chapter, COUNT(*) \
+                 FROM fts JOIN items i ON i.id = fts.item_id \
+                 JOIN item_rank r ON r.item_id = i.id \
+                 WHERE fts MATCH ?1 AND i.exported = 1 AND r.chapter != '' \
+                   AND (?2 IS NULL OR lower(i.kind) = lower(?2)) \
+                 GROUP BY r.chapter ORDER BY r.chapter ASC LIMIT 500"
+            } else {
                 "SELECT r.chapter, COUNT(*) \
                  FROM item_rank r JOIN items i ON i.id = r.item_id \
                  WHERE i.exported = 1 AND r.chapter != '' \
-                 GROUP BY r.chapter ORDER BY COUNT(*) DESC, r.chapter ASC LIMIT 160",
-            )?;
-            let rows = stmt.query_map([], |r| {
+                   AND (?1 IS NULL OR lower(i.kind) = lower(?1)) \
+                 GROUP BY r.chapter ORDER BY r.chapter ASC LIMIT 500"
+            };
+            let mut stmt = self.conn.prepare(sql)?;
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, usize)> {
                 let ch: String = r.get(0)?;
                 let c: i64 = r.get(1)?;
                 Ok((ch, usize::try_from(c.max(0)).unwrap_or(0)))
-            })?;
-            for row in rows {
-                chapters.push(row?);
+            };
+            if let Some(ref fq) = q_fts {
+                for row in stmt.query_map(params![fq, kind_f], map_row)? {
+                    chapters.push(row?);
+                }
+            } else {
+                for row in stmt.query_map(params![kind_f], map_row)? {
+                    chapters.push(row?);
+                }
             }
         }
         Ok(SpoolFacets { kinds, chapters })
     }
 
-    pub fn list_all_items_for_lint(&self) -> Result<Vec<(String, String, String)>> {
+    pub fn list_all_items_for_lint(&self) -> Result<Vec<SpoolLintRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.statement, COALESCE(b.proof_or_prose, '') \
+            "SELECT i.id, i.title, i.statement, COALESCE(b.proof_or_prose, ''), COALESCE(b.notes, '') \
              FROM items i LEFT JOIN bodies b ON b.item_id = i.id ORDER BY i.id",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
+            Ok(SpoolLintRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                statement: r.get(2)?,
+                proof: r.get(3)?,
+                notes: r.get(4)?,
+            })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("list spool items for lint")
     }
 
-    pub fn compute_inspect_stats(&self) -> Result<(usize, usize, usize)> {
+    pub fn list_all_scopes_for_lint(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope_id, standing_assumptions FROM scopes ORDER BY scope_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("list spool scopes for lint")
+    }
+
+    pub fn list_all_symbol_stems(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT stem FROM scope_symbols ORDER BY stem")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("list spool symbol stems")
+    }
+
+    pub fn list_inspect_rows(
+        &self,
+        kind_filter: Option<&str>,
+        chapter_filter: Option<&str>,
+        has_diagram: bool,
+    ) -> Result<Vec<InspectRow>> {
+        let kind_f = kind_filter.map(str::trim).filter(|s| !s.is_empty());
+        let chap_f = chapter_filter.map(str::trim).filter(|s| !s.is_empty());
+        let diag_flag: i64 = i64::from(has_diagram);
+        let sql = if self.has_item_rank {
+            "SELECT i.id, i.kind, i.title, i.locator, i.scope_id, i.aliases_text, \
+                    i.statement, COALESCE(b.proof_or_prose, ''), COALESCE(b.notes, ''), \
+                    COALESCE(r.in_degree, 0) \
+             FROM items i \
+             LEFT JOIN bodies b ON b.item_id = i.id \
+             LEFT JOIN item_rank r ON r.item_id = i.id \
+             WHERE i.exported = 1 \
+               AND (?1 IS NULL OR lower(i.kind) = lower(?1)) \
+               AND (?2 IS NULL OR r.chapter = ?2) \
+               AND (?3 = 0 OR i.statement LIKE '%```xymatrix%' OR i.statement LIKE '%```tikzcd%' \
+                    OR COALESCE(b.proof_or_prose, '') LIKE '%```xymatrix%' \
+                    OR COALESCE(b.proof_or_prose, '') LIKE '%```tikzcd%') \
+             ORDER BY i.id ASC"
+        } else {
+            "SELECT i.id, i.kind, i.title, i.locator, i.scope_id, i.aliases_text, \
+                    i.statement, COALESCE(b.proof_or_prose, ''), COALESCE(b.notes, ''), 0 \
+             FROM items i LEFT JOIN bodies b ON b.item_id = i.id \
+             WHERE i.exported = 1 \
+               AND (?1 IS NULL OR lower(i.kind) = lower(?1)) \
+               AND (?2 IS NULL OR 1 = 1) \
+               AND (?3 = 0 OR i.statement LIKE '%```xymatrix%' OR i.statement LIKE '%```tikzcd%' \
+                    OR COALESCE(b.proof_or_prose, '') LIKE '%```xymatrix%' \
+                    OR COALESCE(b.proof_or_prose, '') LIKE '%```tikzcd%') \
+             ORDER BY i.id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![kind_f, chap_f, diag_flag], |r| {
+            let deg: i64 = r.get(9)?;
+            Ok(InspectRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                locator: r.get(3)?,
+                scope_id: r.get(4)?,
+                aliases: r.get(5)?,
+                statement: r.get(6)?,
+                proof: r.get(7)?,
+                notes: r.get(8)?,
+                in_degree: usize::try_from(deg.max(0)).unwrap_or(0),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("list inspect rows")
+    }
+
+    pub fn compute_inspect_stats(&self) -> Result<InspectStats> {
         let total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM items WHERE exported = 1", [], |r| {
@@ -774,16 +991,44 @@ impl SpoolReader {
             [],
             |r| r.get(0),
         )?;
-        let empty: i64 = self.conn.query_row(
+        let empty_stmt: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM items WHERE exported = 1 AND trim(statement) = ''",
             [],
             |r| r.get(0),
         )?;
-        Ok((
-            usize::try_from(total.max(0)).unwrap_or(0),
-            usize::try_from(dups.max(0)).unwrap_or(0),
-            usize::try_from(empty.max(0)).unwrap_or(0),
-        ))
+        let empty_proof: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items i LEFT JOIN bodies b ON b.item_id = i.id \
+             WHERE i.exported = 1 AND trim(COALESCE(b.proof_or_prose, '')) = ''",
+            [],
+            |r| r.get(0),
+        )?;
+        let with_diag: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items i LEFT JOIN bodies b ON b.item_id = i.id \
+             WHERE i.exported = 1 \
+               AND (i.statement LIKE '%```xymatrix%' OR i.statement LIKE '%```tikzcd%' \
+                    OR COALESCE(b.proof_or_prose, '') LIKE '%```xymatrix%' \
+                    OR COALESCE(b.proof_or_prose, '') LIKE '%```tikzcd%')",
+            [],
+            |r| r.get(0),
+        )?;
+        let missing_chap: i64 = if self.has_item_rank {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
+                 WHERE i.exported = 1 AND trim(COALESCE(r.chapter, '')) = ''",
+                [],
+                |r| r.get(0),
+            )?
+        } else {
+            total
+        };
+        Ok(InspectStats {
+            total_items: usize::try_from(total.max(0)).unwrap_or(0),
+            duplicate_titles: usize::try_from(dups.max(0)).unwrap_or(0),
+            empty_statements: usize::try_from(empty_stmt.max(0)).unwrap_or(0),
+            empty_proofs: usize::try_from(empty_proof.max(0)).unwrap_or(0),
+            items_with_diagrams: usize::try_from(with_diag.max(0)).unwrap_or(0),
+            missing_chapter_locator: usize::try_from(missing_chap.max(0)).unwrap_or(0),
+        })
     }
 
     pub fn search_fts(
@@ -831,7 +1076,8 @@ impl SpoolReader {
                  WHERE i.exported = 1 \
                    AND (?1 IS NULL OR lower(i.kind) = lower(?1)) \
                    AND (?2 IS NULL OR r.chapter = ?2) \
-                 ORDER BY COALESCE(r.in_degree, 0) DESC, i.id ASC LIMIT ?3 OFFSET ?4",
+                 ORDER BY (CASE WHEN ?1 IS NULL AND lower(i.kind) IN ('situation','remark','example','exercise') THEN 1 ELSE 0 END), \
+                          COALESCE(r.in_degree, 0) DESC, i.id ASC LIMIT ?3 OFFSET ?4",
             )?;
             let rows = stmt.query_map(
                 params![kind_filter, chapter_filter, lim_i64, off_i64],
@@ -903,6 +1149,7 @@ impl SpoolReader {
             hits,
             total,
             has_more,
+            capped_total: None,
         })
     }
 
@@ -1006,7 +1253,8 @@ impl SpoolReader {
                 fts_count.saturating_add(usize::from(exact_id.is_some()))
             };
 
-            let pool_n = i64::try_from(offset.saturating_add(lim).clamp(250, 600)).unwrap_or(250);
+            // Fixed candidate pool per query keeps rankings deterministic across pagination.
+            let pool_n = i64::try_from(FTS_RERANK_POOL).unwrap_or(600);
             let query_sql = if self.has_item_rank {
                 "SELECT i.id, i.kind, i.title, i.locator, i.state, \
                         snippet(fts, 3, '', '', '...', 24), \
@@ -1070,12 +1318,15 @@ impl SpoolReader {
             hits.extend(fts_hits);
         }
 
+        let reachable = hits.len();
         let page_hits: Vec<SpoolSearchHit> = hits.into_iter().skip(offset).take(lim).collect();
-        let has_more = offset.saturating_add(page_hits.len()) < total;
+        let has_more = offset.saturating_add(page_hits.len()) < reachable;
+        let capped_total = (total > reachable).then_some(reachable);
         Ok(SpoolSearchPage {
             hits: page_hits,
             total,
             has_more,
+            capped_total,
         })
     }
 

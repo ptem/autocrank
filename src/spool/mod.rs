@@ -7,7 +7,7 @@ pub mod store;
 
 pub use builder::{BuiltSpoolSummary, SpoolBuildSpec, build_spool_file};
 pub use import::{SpoolImportOptions, import_spool_from_jsonl};
-pub use lint::{inspect_spool_file, lint_spool_file};
+pub use lint::{SpoolInspectOptions, inspect_spool_file, lint_spool_file};
 pub use reader::SpoolReader;
 pub use schema::*;
 pub use store::{
@@ -244,12 +244,15 @@ pub fn search_mounted_spools_filtered(
                 break;
             }
         }
+        let reachable = interleaved.len();
         let hits: Vec<SpoolSearchHit> = interleaved.into_iter().skip(offset).take(lim).collect();
-        let has_more = offset.saturating_add(hits.len()) < total;
+        let has_more = offset.saturating_add(hits.len()) < reachable;
+        let capped_total = (total > reachable).then_some(reachable);
         return SpoolSearchPage {
             hits,
             total,
             has_more,
+            capped_total,
         };
     }
 
@@ -259,7 +262,7 @@ pub fn search_mounted_spools_filtered(
         let Ok(reader) = SpoolReader::open(blob) else {
             continue;
         };
-        if let Ok(page) = reader.search_fts_filtered(mount, query, filters, 0, window.min(200)) {
+        if let Ok(page) = reader.search_fts_filtered(mount, query, filters, 0, 200) {
             total = total.saturating_add(page.total);
             for (rank, h) in page.hits.into_iter().enumerate() {
                 let rrf = if h.score <= -999.0 {
@@ -277,17 +280,20 @@ pub fn search_mounted_spools_filtered(
             .then_with(|| a.mount.cmp(&b.mount))
             .then_with(|| a.id.cmp(&b.id))
     });
+    let reachable = fused.len();
     let page_hits: Vec<SpoolSearchHit> = fused
         .into_iter()
         .map(|(_, h)| h)
         .skip(offset)
         .take(lim)
         .collect();
-    let has_more = offset.saturating_add(page_hits.len()) < total;
+    let has_more = offset.saturating_add(page_hits.len()) < reachable;
+    let capped_total = (total > reachable).then_some(reachable);
     SpoolSearchPage {
         hits: page_hits,
         total,
         has_more,
+        capped_total,
     }
 }
 
@@ -480,12 +486,21 @@ mod tests {
         assert!(lint_ok.scan_flags.is_empty());
 
         // Inspect returns kinds, chapters, and in-degree sorted sample.
-        let insp = inspect_spool_file(&out_spool, 5, None, None).unwrap();
+        let insp = inspect_spool_file(
+            &out_spool,
+            &SpoolInspectOptions {
+                sample: 5,
+                full: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(insp.total_items, 2);
         assert_eq!(insp.sample[0].id, "00E1");
         assert_eq!(insp.sample[0].in_degree, 1);
+        assert!(insp.sample[0].statement.is_some());
 
-        // Apostrophe + diacritic + case-insensitive ID search + filters all work.
+        // Apostrophe + diacritic + case-insensitive ID + single-letter variable (`S`) search + filters all work.
         let rdr = SpoolReader::open(&out_spool).unwrap();
         let zmt = rdr
             .search_fts("stacks", "Zariski's Main Theorem", 5)
@@ -495,6 +510,11 @@ mod tests {
         assert_eq!(et[0].id, "00Q9");
         let lower_id = rdr.search_fts("stacks", "00q9", 5).unwrap();
         assert_eq!(lower_id[0].id, "00Q9");
+        // Verify standalone `S` is preserved in query tokenization.
+        assert_eq!(
+            crate::spool::reader::build_safe_fts_query("scheme over S").as_deref(),
+            Some("\"scheme\" \"over\" \"S\"")
+        );
         let only_def = rdr
             .search_fts_filtered(
                 "stacks",

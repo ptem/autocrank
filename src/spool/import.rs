@@ -33,6 +33,8 @@ pub struct SpoolImportReport {
     pub links: usize,
     pub external_refs: usize,
     pub retired: usize,
+    pub overridden_items: usize,
+    pub overridden_scopes: usize,
     pub dropped_deps: usize,
     pub dropped_links: usize,
     pub dropped_external_refs: usize,
@@ -129,6 +131,30 @@ enum ImportRecord {
         #[serde(default)]
         note: String,
     },
+    /// Partial field-merging patch for an existing item (safe for agent/manual overlays).
+    ItemPatch {
+        id: String,
+        kind: Option<String>,
+        title: Option<String>,
+        statement: Option<String>,
+        proof: Option<String>,
+        notes: Option<String>,
+        scope_id: Option<String>,
+        locator: Option<String>,
+        aliases: Option<Vec<String>>,
+        aliases_text: Option<String>,
+        state: Option<String>,
+        exported: Option<bool>,
+    },
+    /// Additive patch for an existing scope (merges defaults and symbols without wiping earlier ones).
+    ScopePatch {
+        scope_id: String,
+        standing_assumptions: Option<String>,
+        #[serde(default)]
+        defaults: BTreeMap<String, String>,
+        #[serde(default)]
+        symbols: Vec<SymbolInput>,
+    },
 }
 
 fn default_link_relation() -> String {
@@ -146,6 +172,8 @@ fn sha256_hex_fields(parts: &[&str]) -> String {
 
 struct ParsedImport {
     spec: SpoolBuildSpec,
+    overridden_items: usize,
+    overridden_scopes: usize,
     dropped_deps: usize,
     dropped_links: usize,
     dropped_external_refs: usize,
@@ -208,11 +236,18 @@ fn apply_scope_record(
     spec: &mut SpoolBuildSpec,
     opts: &SpoolImportOptions,
     line_no: usize,
-    scope_id: String,
-    standing_assumptions: String,
-    defaults: BTreeMap<String, String>,
-    symbols: Vec<SymbolInput>,
+    rec: ImportRecord,
+    overridden_scopes: &mut usize,
 ) -> Result<()> {
+    let ImportRecord::Scope {
+        scope_id,
+        standing_assumptions,
+        defaults,
+        symbols,
+    } = rec
+    else {
+        return Ok(());
+    };
     let mut sym_map = BTreeMap::new();
     for s in symbols {
         if !crate::fsutil::is_valid_convention_key(&s.stem) {
@@ -229,10 +264,13 @@ fn apply_scope_record(
             },
         );
     }
-    if !opts.allow_overrides && spec.scopes.contains_key(&scope_id) {
-        bail!(
-            "line {line_no}: duplicate scope_id `{scope_id}` (pass `--allow-overrides` to overlay)"
-        );
+    if spec.scopes.contains_key(&scope_id) {
+        if !opts.allow_overrides {
+            bail!(
+                "line {line_no}: duplicate scope_id `{scope_id}` (pass `--allow-overrides` to overlay)"
+            );
+        }
+        *overridden_scopes += 1;
     }
     spec.scopes.insert(
         scope_id.clone(),
@@ -244,6 +282,179 @@ fn apply_scope_record(
         },
     );
     Ok(())
+}
+
+fn apply_scope_patch(
+    spec: &mut SpoolBuildSpec,
+    line_no: usize,
+    scope_id: String,
+    standing_assumptions: Option<String>,
+    defaults: BTreeMap<String, String>,
+    symbols: Vec<SymbolInput>,
+    overridden_scopes: &mut usize,
+) -> Result<()> {
+    let entry = spec
+        .scopes
+        .entry(scope_id.clone())
+        .or_insert_with(|| SpoolScope {
+            scope_id: scope_id.clone(),
+            ..SpoolScope::default()
+        });
+    if let Some(sa) = standing_assumptions {
+        entry.standing_assumptions = sa;
+    }
+    for (k, v) in defaults {
+        entry.defaults.insert(k, v);
+    }
+    for s in symbols {
+        if !crate::fsutil::is_valid_convention_key(&s.stem) {
+            bail!("line {line_no}: invalid symbol stem `{}`", s.stem);
+        }
+        entry.symbols.insert(
+            s.stem.clone(),
+            SpoolSymbol {
+                scope_id: scope_id.clone(),
+                stem: s.stem,
+                tex: s.tex,
+                typst: s.typst,
+                definition: s.definition,
+            },
+        );
+    }
+    *overridden_scopes += 1;
+    Ok(())
+}
+
+fn apply_item_patch(
+    spec: &mut SpoolBuildSpec,
+    line_no: usize,
+    rec: ImportRecord,
+    overridden_items: &mut usize,
+) -> Result<()> {
+    let ImportRecord::ItemPatch {
+        id,
+        kind,
+        title,
+        statement,
+        proof,
+        notes,
+        scope_id,
+        locator,
+        aliases,
+        aliases_text,
+        state,
+        exported,
+    } = rec
+    else {
+        return Ok(());
+    };
+    let Some(item) = spec.items.get_mut(&id) else {
+        bail!("line {line_no}: `item_patch` references unknown item id `{id}`");
+    };
+    if let Some(k) = kind {
+        item.kind = k;
+    }
+    if let Some(t) = title {
+        item.title = t;
+    }
+    if let Some(s) = statement {
+        item.statement = s;
+    }
+    if let Some(sc) = scope_id.filter(|s| !s.trim().is_empty()) {
+        item.scope_id = sc;
+    }
+    if let Some(loc) = locator {
+        item.locator = loc;
+    }
+    if let Some(at) = aliases_text {
+        item.aliases_text = at;
+    } else if let Some(al) = aliases {
+        item.aliases_text = al.join(" ");
+    }
+    if let Some(st) = state {
+        item.state = SpoolItem::normalized_state(&st);
+    }
+    if let Some(ex) = exported {
+        item.exported = ex;
+    }
+
+    let mut cur_proof = spec
+        .bodies
+        .get(&id)
+        .map(|b| b.proof_or_prose.clone())
+        .unwrap_or_default();
+    let mut cur_notes = spec
+        .bodies
+        .get(&id)
+        .map(|b| b.notes.clone())
+        .unwrap_or_default();
+    if let Some(p) = proof {
+        cur_proof = p;
+    }
+    if let Some(n) = notes {
+        cur_notes = n;
+    }
+    item.interface_hash = sha256_hex_fields(&[
+        "autocrank-spool-item-v1",
+        &item.kind,
+        item.title.trim(),
+        item.statement.trim(),
+        &item.scope_id,
+    ]);
+    item.full_hash = sha256_hex_fields(&[&item.interface_hash, cur_proof.trim(), cur_notes.trim()]);
+    if cur_proof.trim().is_empty() && cur_notes.trim().is_empty() {
+        spec.bodies.remove(&id);
+    } else {
+        spec.bodies.insert(
+            id.clone(),
+            SpoolBody {
+                item_id: id,
+                proof_or_prose: cur_proof,
+                notes: cur_notes,
+            },
+        );
+    }
+    *overridden_items += 1;
+    Ok(())
+}
+
+fn scan_spec_in_memory(spec: &SpoolBuildSpec) -> Vec<String> {
+    let mut by_code: BTreeMap<&'static str, String> = BTreeMap::new();
+    for (sid, sc) in &spec.scopes {
+        crate::library::scan_text_field_into_flags(
+            &format!("scope/{sid}"),
+            &sc.standing_assumptions,
+            &mut by_code,
+        );
+    }
+    for (id, it) in &spec.items {
+        crate::library::scan_text_field_into_flags(
+            &format!("item/{id}.title"),
+            &it.title,
+            &mut by_code,
+        );
+        crate::library::scan_text_field_into_flags(
+            &format!("item/{id}.statement"),
+            &it.statement,
+            &mut by_code,
+        );
+    }
+    for (id, body) in &spec.bodies {
+        crate::library::scan_text_field_into_flags(
+            &format!("body/{id}"),
+            &body.proof_or_prose,
+            &mut by_code,
+        );
+        crate::library::scan_text_field_into_flags(
+            &format!("notes/{id}"),
+            &body.notes,
+            &mut by_code,
+        );
+    }
+    by_code
+        .into_iter()
+        .map(|(code, detail)| format!("{code}: {detail}"))
+        .collect()
 }
 
 fn build_spec_from_reader<R: BufRead>(
@@ -261,6 +472,9 @@ fn build_spec_from_reader<R: BufRead>(
         ..SpoolBuildSpec::default()
     };
 
+    let mut overridden_items = 0usize;
+    let mut overridden_scopes = 0usize;
+
     for (idx, line_res) in reader.lines().enumerate() {
         let line_no = idx + 1;
         let line = line_res.with_context(|| format!("read JSONL line {line_no}"))?;
@@ -272,20 +486,26 @@ fn build_spec_from_reader<R: BufRead>(
             .with_context(|| format!("parse JSONL record on line {line_no}"))?;
         match rec {
             rec @ ImportRecord::Manifest { .. } => apply_manifest_record(&mut spec, opts, rec),
-            ImportRecord::Scope {
+            rec @ ImportRecord::Scope { .. } => {
+                apply_scope_record(&mut spec, opts, line_no, rec, &mut overridden_scopes)?
+            }
+            ImportRecord::ScopePatch {
                 scope_id,
                 standing_assumptions,
                 defaults,
                 symbols,
-            } => apply_scope_record(
+            } => apply_scope_patch(
                 &mut spec,
-                opts,
                 line_no,
                 scope_id,
                 standing_assumptions,
                 defaults,
                 symbols,
+                &mut overridden_scopes,
             )?,
+            rec @ ImportRecord::ItemPatch { .. } => {
+                apply_item_patch(&mut spec, line_no, rec, &mut overridden_items)?
+            }
             ImportRecord::Item {
                 id,
                 slug,
@@ -343,10 +563,13 @@ fn build_spec_from_reader<R: BufRead>(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&id)
                     .to_string();
-                if !opts.allow_overrides && spec.items.contains_key(&id) {
-                    bail!(
-                        "line {line_no}: duplicate item id `{id}` (pass `--allow-overrides` to overlay)"
-                    );
+                if spec.items.contains_key(&id) {
+                    if !opts.allow_overrides {
+                        bail!(
+                            "line {line_no}: duplicate item id `{id}` (pass `--allow-overrides` to overlay)"
+                        );
+                    }
+                    overridden_items += 1;
                 }
                 if !proof.trim().is_empty() || !notes.trim().is_empty() {
                     spec.bodies.insert(
@@ -357,6 +580,9 @@ fn build_spec_from_reader<R: BufRead>(
                             notes,
                         },
                     );
+                } else {
+                    // Never leave a stale body row behind when overriding an item with empty proof/notes.
+                    spec.bodies.remove(&id);
                 }
                 spec.items.insert(
                     id.clone(),
@@ -506,6 +732,8 @@ fn build_spec_from_reader<R: BufRead>(
 
     Ok(ParsedImport {
         spec,
+        overridden_items,
+        overridden_scopes,
         dropped_deps,
         dropped_links,
         dropped_external_refs,
@@ -533,6 +761,7 @@ pub fn import_spool_from_jsonl<R: BufRead>(
     let (summary, scan_flags) = if opts.dry_run {
         let exported_items = spec.items.values().filter(|i| i.exported).count();
         let vendored_items = spec.items.len().saturating_sub(exported_items);
+        let flags = scan_spec_in_memory(&spec);
         (
             BuiltSpoolSummary {
                 file_sha256: "dry-run".to_string(),
@@ -540,7 +769,7 @@ pub fn import_spool_from_jsonl<R: BufRead>(
                 exported_items,
                 vendored_items,
             },
-            Vec::new(),
+            flags,
         )
     } else {
         let sum = build_spool_file(dest_path, &spec)?;
@@ -559,6 +788,8 @@ pub fn import_spool_from_jsonl<R: BufRead>(
         links,
         external_refs,
         retired,
+        overridden_items: parsed.overridden_items,
+        overridden_scopes: parsed.overridden_scopes,
         dropped_deps: parsed.dropped_deps,
         dropped_links: parsed.dropped_links,
         dropped_external_refs: parsed.dropped_external_refs,
