@@ -662,6 +662,15 @@
         inspBlockers.textContent = info.revisitWhen
           ? ("Revisit when: " + info.revisitWhen)
           : "Pruned approach \u00b7 excluded from Frontier & Referee";
+      } else if (info.kind === "source" && info.sourceBlob === "spool") {
+        inspCounts.textContent = "Spool item \u00b7 Cited by " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
+        if (info.isSuspect) {
+          inspBlockers.className = "cb-insp-blockers cb-insp-err";
+          inspBlockers.textContent = "Suspect spool item: dependent frontier paused.";
+        } else {
+          inspBlockers.className = "cb-insp-blockers muted";
+          inspBlockers.textContent = "Read-only reference pack item.";
+        }
       } else {
         inspCounts.textContent = "Prerequisites: " + chain.prereqs.length + " \u00b7 Dependents: " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
         if (info.blockers && info.blockers.length > 0) {
@@ -693,7 +702,9 @@
       if (href) {
         inspTitle.setAttribute("href", href);
         inspOpen.setAttribute("href", href);
-        inspOpen.textContent = (info.kind === "card" || info.kind === "dead_end") ? "Open card \u2192" : "Open source \u2192";
+        inspOpen.textContent = (info.kind === "card" || info.kind === "dead_end")
+          ? "Open card \u2192"
+          : (info.sourceBlob === "spool" ? "Open in Library \u2192" : "Open source \u2192");
         inspOpen.hidden = false;
       } else {
         inspTitle.removeAttribute("href");
@@ -900,6 +911,19 @@
       }
     }
 
+    function renderPreviewDrawerMath(drawer) {
+      if (!drawer) return;
+      var extraMacros = null;
+      var island = drawer.querySelector('script[data-spool-macros="1"]');
+      if (island) {
+        try { extraMacros = JSON.parse(island.textContent || "{}"); } catch (_) {}
+      }
+      drawer._acExtraMacros = extraMacros;
+      if (typeof renderAutocrankMath === "function") {
+        renderAutocrankMath(drawer, extraMacros || undefined);
+      }
+    }
+
     function loadPreviewForNode(id) {
       if (!previewDrawer || !id || !DATA.nodes[id]) return;
       var url = previewUrlForNode(id, DATA.nodes[id]);
@@ -909,7 +933,7 @@
       if (cachedPreview) {
         previewLoadedId = id;
         previewDrawer.innerHTML = cachedPreview;
-        if (typeof renderAutocrankMath === "function") renderAutocrankMath(previewDrawer);
+        renderPreviewDrawerMath(previewDrawer);
         return;
       }
       previewLoadedId = id;
@@ -920,7 +944,7 @@
           previewCache.set(id, html);
           if (previewLoadedId !== id || !previewOpen) return;
           previewDrawer.innerHTML = html;
-          if (typeof renderAutocrankMath === "function") renderAutocrankMath(previewDrawer);
+          renderPreviewDrawerMath(previewDrawer);
         })
         .catch(function () {
           if (previewLoadedId !== id) return;

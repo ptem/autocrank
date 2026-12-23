@@ -205,6 +205,7 @@ pub async fn api_spools_search_handler(
         "offset": offset,
         "limit": limit,
         "total": page.total,
+        "capped_total": page.capped_total,
         "has_more": page.has_more,
         "hits": rows,
     }))
@@ -214,6 +215,9 @@ pub async fn api_spools_search_handler(
 #[derive(Deserialize, Default)]
 pub struct SpoolFacetsQuery {
     spool: Option<String>,
+    q: Option<String>,
+    kind: Option<String>,
+    chapter: Option<String>,
 }
 
 pub async fn api_spools_facets_handler(
@@ -235,6 +239,23 @@ pub async fn api_spools_facets_handler(
             "Invalid spool mount name",
         ));
     }
+    let query_bg =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    let kind_bg = q
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let chapter_bg = q
+        .chapter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let cw_bg = Arc::clone(&cw);
     let state_bg = Arc::clone(&state);
     let spool_bg = spool_filter.clone();
@@ -251,7 +272,11 @@ pub async fn api_spools_facets_handler(
                 state_bg.spool_readers.open_mounted(&cw_bg.ws.spools, mount)
             {
                 let guard = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(f) = guard.list_facets() {
+                if let Ok(f) = guard.list_facets_filtered(
+                    query_bg.as_deref(),
+                    kind_bg.as_deref(),
+                    chapter_bg.as_deref(),
+                ) {
                     for (k, c) in f.kinds {
                         *kind_counts.entry(k).or_insert(0) += c;
                     }
@@ -264,8 +289,8 @@ pub async fn api_spools_facets_handler(
         let mut kinds: Vec<(String, usize)> = kind_counts.into_iter().collect();
         kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut chapters: Vec<(String, usize)> = chap_counts.into_iter().collect();
-        chapters.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        chapters.truncate(160);
+        chapters.sort_by_key(|a| a.0.to_ascii_lowercase());
+        chapters.truncate(500);
         serde_json::json!({ "kinds": kinds, "chapters": chapters })
     })
     .await
@@ -316,7 +341,12 @@ pub async fn api_spools_suggest_handler(
                 (None, raw_q.trim_start_matches('@'))
             }
         } else {
-            (None, raw_q.trim_start_matches('@'))
+            let clean = raw_q.trim_start_matches('@');
+            if !clean.is_empty() && ws.spools.get_mount(clean).is_some() {
+                (Some(clean), "")
+            } else {
+                (None, clean)
+            }
         };
 
         if in_math {
@@ -324,10 +354,26 @@ pub async fn api_spools_suggest_handler(
                 .as_deref()
                 .map(|th| ws.effective_conventions(th))
                 .unwrap_or_default();
-            let spool_syms = suggest_mounted_spool_symbols(&ws.spools, inner_q, lim * 2);
+            let mut spool_syms = suggest_mounted_spool_symbols(&ws.spools, inner_q, lim * 2);
+            let mut eff_mount_filter = mount_filter;
+            if spool_syms.is_empty() && eff_mount_filter.is_none() && inner_q.len() >= 2 {
+                let lower = inner_q.to_ascii_lowercase();
+                let mut prefix_matches = ws
+                    .spools
+                    .config
+                    .spools
+                    .keys()
+                    .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
+                if let Some(first) = prefix_matches.next()
+                    && prefix_matches.next().is_none()
+                {
+                    eff_mount_filter = Some(first.as_str());
+                    spool_syms = suggest_mounted_spool_symbols(&ws.spools, "", lim * 2);
+                }
+            }
             let mut symbols = Vec::new();
             for s in spool_syms {
-                if let Some(mf) = mount_filter
+                if let Some(mf) = eff_mount_filter
                     && s.mount != mf
                 {
                     continue;
@@ -702,6 +748,152 @@ pub async fn library_spool_preview_drawer_handler(
     Ok(axum::response::Html(html).into_response())
 }
 
+struct SpoolDrawerDetails {
+    title: String,
+    locator: String,
+    stmt_html: String,
+    proof_html: String,
+    setup_html: String,
+    conflicts_html: String,
+    upstream_url: Option<String>,
+    prereq_count: usize,
+    macros_json: String,
+}
+
+fn load_spool_drawer_details(
+    state: &AppState,
+    ws: &crate::workspace::Workspace,
+    mount: &str,
+    item_id: &str,
+    thread_slug: &str,
+) -> SpoolDrawerDetails {
+    let ref_str = format!("@{mount}/{item_id}");
+    if let Ok(Some(reader_arc)) = state.spool_readers.open_mounted(&ws.spools, mount) {
+        let reader = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = reader.get_item_loose(item_id).ok().flatten() {
+            let loc = reader.manifest().format_locator(&item);
+            let upstream_url = reader.manifest().format_item_url(&item);
+            let sc_opt = reader.get_scope(&item.scope_id).ok();
+            let body = reader.get_body(&item.id).ok().flatten();
+            let prereq_count = reader.list_deps(&item.id).map(|v| v.len()).unwrap_or(0);
+            drop(reader);
+            let stmt_html = render_markdown_in_spool(&item.statement, ws, thread_slug, mount);
+            let proof_html = body
+                .as_ref()
+                .map(|b| b.proof_or_prose.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| render_markdown_in_spool(s, ws, thread_slug, mount))
+                .unwrap_or_default();
+            let (setup_html, conflicts_html, macros_json) =
+                render_drawer_scope_bits(ws, mount, &item.id, thread_slug, sc_opt.as_ref());
+            return SpoolDrawerDetails {
+                title: item.title,
+                locator: loc,
+                stmt_html,
+                proof_html,
+                setup_html,
+                conflicts_html,
+                upstream_url,
+                prereq_count,
+                macros_json,
+            };
+        }
+        return SpoolDrawerDetails {
+            title: ref_str,
+            locator: String::new(),
+            stmt_html: r#"<p class="small muted">Item not found in mounted spool.</p>"#.into(),
+            proof_html: String::new(),
+            setup_html: String::new(),
+            conflicts_html: String::new(),
+            upstream_url: None,
+            prereq_count: 0,
+            macros_json: String::new(),
+        };
+    }
+    let pin = ws.spools.get_pin(mount, item_id);
+    SpoolDrawerDetails {
+        title: pin.map(|p| p.title.clone()).unwrap_or(ref_str),
+        locator: pin.map(|p| p.locator.clone()).unwrap_or_default(),
+        stmt_html: r#"<p class="small muted">Pack file is not downloaded on this machine yet. Open in Library to download it.</p>"#.into(),
+        proof_html: String::new(),
+        setup_html: String::new(),
+        conflicts_html: String::new(),
+        upstream_url: None,
+        prereq_count: 0,
+        macros_json: String::new(),
+    }
+}
+
+fn render_drawer_scope_bits(
+    ws: &crate::workspace::Workspace,
+    mount: &str,
+    canonical_id: &str,
+    thread_slug: &str,
+    sc_opt: Option<&crate::spool::SpoolScope>,
+) -> (String, String, String) {
+    let Some(sc) = sc_opt else {
+        return (String::new(), String::new(), String::new());
+    };
+    let mut parts = Vec::new();
+    if !sc.standing_assumptions.trim().is_empty() {
+        parts.push(format!(
+            r#"<div class="small muted">{}</div>"#,
+            render_markdown_in_spool(sc.standing_assumptions.trim(), ws, thread_slug, mount)
+        ));
+    }
+    if !sc.defaults.is_empty() {
+        let chips: String = sc
+            .defaults
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    r#"<span class="chip-hairline mono">{} = {}</span>"#,
+                    escape_html(k),
+                    escape_html(v)
+                )
+            })
+            .collect();
+        parts.push(format!(r#"<div class="cb-prev-chips">{chips}</div>"#));
+    }
+    let mut conflicts_html = String::new();
+    if !sc.defaults.is_empty() && !thread_slug.is_empty() {
+        let thread_eff = crate::conventions::resolve_thread_ambient_scope(
+            &ws.conventions,
+            ws.threads.get(thread_slug).map(|t| &t.conventions),
+        );
+        for c in detect_scope_default_conflicts(
+            &format!("thread {thread_slug}"),
+            &thread_eff,
+            &[(format!("@{mount}/{canonical_id}"), sc.to_ambient_scope())],
+        ) {
+            conflicts_html.push_str(&format!(
+                r#"<div class="lib-notice-bar warn" style="margin-bottom:6px"><span>Convention conflict on <code>{}</code>: {} uses <code>{}</code>, spool uses <code>{}</code>.</span></div>"#,
+                escape_html(&c.key),
+                escape_html(&c.left_scope),
+                escape_html(&c.left_value),
+                escape_html(&c.right_value),
+            ));
+        }
+    }
+    let mut macro_map = serde_json::Map::new();
+    for sym in sc.symbols.values() {
+        if !sym.stem.is_empty() && !sym.tex.is_empty() {
+            macro_map.insert(
+                format!("\\{}", sym.stem),
+                serde_json::Value::String(sym.tex.clone()),
+            );
+        }
+    }
+    let macros_json = if macro_map.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&macro_map)
+            .unwrap_or_default()
+            .replace("</", "<\\/")
+    };
+    (parts.join(""), conflicts_html, macros_json)
+}
+
 fn render_spool_preview_drawer_html(
     state: &AppState,
     ws: &crate::workspace::Workspace,
@@ -720,93 +912,47 @@ fn render_spool_preview_drawer_html(
         .filter(|s| ws.threads.contains_key(*s))
         .or_else(|| ws.threads.keys().next().map(String::as_str))
         .unwrap_or("");
-    let open_href = if thread_slug.is_empty() {
-        format!("/library/@{mount}/{item_id}")
-    } else {
-        format!(
-            "/library/@{mount}/{item_id}?t={}",
-            percent_encode_query(thread_slug)
-        )
-    };
-    let (title, locator, stmt_html, setup_html) = match state
-        .spool_readers
-        .open_mounted(&ws.spools, mount)
-    {
-        Ok(Some(reader_arc)) => {
-            let reader = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
-            match reader.get_item_loose(item_id).ok().flatten() {
-                Some(item) => {
-                    let loc = reader.manifest().format_locator(&item);
-                    let sc_opt = reader.get_scope(&item.scope_id).ok();
-                    drop(reader);
-                    let stmt = render_markdown_in_spool(&item.statement, ws, thread_slug, mount);
-                    let setup = sc_opt
-                        .map(|sc| {
-                            let mut parts = Vec::new();
-                            if !sc.standing_assumptions.trim().is_empty() {
-                                parts.push(format!(
-                                    r#"<div class="small muted">{}</div>"#,
-                                    render_markdown_in_spool(
-                                        sc.standing_assumptions.trim(),
-                                        ws,
-                                        thread_slug,
-                                        mount
-                                    )
-                                ));
-                            }
-                            if !sc.defaults.is_empty() {
-                                let chips: String = sc
-                                    .defaults
-                                    .iter()
-                                    .map(|(k, v)| {
-                                        format!(
-                                            r#"<span class="chip-hairline mono">{} = {}</span>"#,
-                                            escape_html(k),
-                                            escape_html(v)
-                                        )
-                                    })
-                                    .collect();
-                                parts.push(format!(r#"<div class="cb-prev-chips">{chips}</div>"#));
-                            }
-                            parts.join("")
-                        })
-                        .unwrap_or_default();
-                    (item.title, loc, stmt, setup)
-                }
-                None => (
-                    ref_str.clone(),
-                    String::new(),
-                    r#"<p class="small muted">Item not found in mounted spool.</p>"#.to_string(),
-                    String::new(),
-                ),
-            }
-        }
-        _ => {
-            let pin = ws.spools.get_pin(mount, item_id);
-            let t = pin
-                .map(|p| p.title.clone())
-                .unwrap_or_else(|| ref_str.clone());
-            let loc = pin.map(|p| p.locator.clone()).unwrap_or_default();
-            (
-                t,
-                loc,
-                r#"<p class="small muted">Pack file is not downloaded on this machine yet. Open in Library to download it.</p>"#.to_string(),
-                String::new(),
+    let det = load_spool_drawer_details(state, ws, mount, item_id, thread_slug);
+    let suspect_html = ws
+        .spools
+        .get_suspect(mount, item_id)
+        .map(|s| {
+            let suffix = if s.reason.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", escape_html(s.reason.trim()))
+            };
+            format!(
+                r#"<div class="lib-notice-bar err" style="margin-bottom:6px"><span>Flagged suspect{suffix}</span></div>"#
             )
-        }
-    };
+        })
+        .unwrap_or_default();
     let citers = find_spool_citers(ws, mount, Some(item_id));
+    let prereq_note = if det.prereq_count > 0 {
+        format!(" &middot; {} prereqs", det.prereq_count)
+    } else {
+        String::new()
+    };
+    let upstream_btn = det
+        .upstream_url
+        .as_deref()
+        .map(|u| {
+            format!(
+                r#"<div style="margin-bottom:10px"><a class="ctrl-xs" href="{}" target="_blank" rel="noopener noreferrer">Open upstream &rarr;</a></div>"#,
+                escape_html(u)
+            )
+        })
+        .unwrap_or_default();
     let mut ctx_html = format!(
-        r#"<div class="cb-prev-sec-lbl mono">SPOOL</div><div class="small muted" style="margin-bottom:8px"><code>@{m_e}</code> ({pk_e} v{v_e}, {tr_e})</div><div style="margin-bottom:10px"><a class="ctrl-xs" href="{href_e}">Open in Library</a></div>"#,
+        r#"<div class="cb-prev-sec-lbl mono">SPOOL</div><div class="small muted" style="margin-bottom:8px"><code>@{m_e}</code> ({pk_e} v{v_e}, {tr_e}{prereq_note})</div>{upstream_btn}"#,
         m_e = escape_html(mount),
         pk_e = escape_html(&m.pack_name),
         v_e = escape_html(&m.version),
         tr_e = escape_html(m.trust.label()),
-        href_e = escape_html(&open_href),
     );
-    if !setup_html.is_empty() {
+    if !det.setup_html.is_empty() {
         ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono">STANDING SETUP</div>"#);
-        ctx_html.push_str(&setup_html);
+        ctx_html.push_str(&det.setup_html);
     }
     if !citers.is_empty() {
         ctx_html.push_str(&format!(
@@ -822,18 +968,36 @@ fn render_spool_preview_drawer_html(
         }
         ctx_html.push_str("</div>");
     }
-    let loc_badge = if !locator.is_empty() && locator != title {
+    let loc_badge = if !det.locator.is_empty() && det.locator != det.title {
         format!(
             r#" <span class="mono muted small">{}</span>"#,
-            escape_html(&locator)
+            escape_html(&det.locator)
         )
     } else {
         String::new()
     };
+    let proof_block = if det.proof_html.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<details class="lib-spool-proof" style="margin-top:8px"><summary>Proof / prose</summary><div class="prose-body">{}</div></details>"#,
+            det.proof_html
+        )
+    };
+    let macros_island = if det.macros_json.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<script type="application/json" data-spool-macros="1">{}</script>"#,
+            det.macros_json
+        )
+    };
     format!(
-        r#"<div class="cb-preview-math-col"><div class="cb-prev-title-row"><span class="mono small muted">{ref_e}</span>{loc_badge}</div><div class="cb-prev-title">{title_e}</div><div class="cb-prev-math math-render">{stmt_html}</div></div><div class="cb-preview-ctx-col">{ctx_html}</div>"#,
+        r#"{macros_island}<div class="cb-preview-math-col"><div class="cb-prev-title-row"><span class="mono small muted">{ref_e}</span>{loc_badge}</div><div class="cb-prev-title">{title_e}</div>{suspect_html}{conflicts_html}<div class="cb-prev-math math-render">{stmt_html}</div>{proof_block}</div><div class="cb-preview-ctx-col">{ctx_html}</div>"#,
         ref_e = escape_html(&ref_str),
-        title_e = escape_html(&title),
+        title_e = escape_html(&det.title),
+        conflicts_html = det.conflicts_html,
+        stmt_html = det.stmt_html,
     )
 }
 
@@ -925,7 +1089,7 @@ pub async fn library_spools_fetch_handler(
     match spool_fetch(&state.root, mount_opt, &from_dirs, offline).await {
         Ok(rep) => {
             let msg = format!(
-                "Hydrated {} local, {} remote ({} missing)",
+                "Downloaded {} local, {} remote ({} missing)",
                 rep.hydrated_local.len(),
                 rep.hydrated_remote.len(),
                 rep.missing.len()
