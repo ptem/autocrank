@@ -432,6 +432,35 @@ pub fn check_locked_frontmatter_edit(
     Ok(())
 }
 
+pub(super) fn validate_spool_deps_allowed(
+    root: &Path,
+    deps: &[String],
+) -> Result<(), CardEditError> {
+    let mut spools: Option<crate::model::SpoolWorkspaceState> = None;
+    for raw in deps {
+        let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) else {
+            continue;
+        };
+        let st = spools.get_or_insert_with(|| crate::spool::load_spools_workspace_state(root));
+        if let Some(m) = st.get_mount(mount)
+            && m.kind.eq_ignore_ascii_case("corpus")
+        {
+            return Err(CardEditError::BadInput(format!(
+                "spool `@{mount}` has kind = `corpus` and belongs in `sources`, not `deps`"
+            )));
+        }
+        if let Some(pin) = st.get_pin(mount, item_id)
+            && !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind)
+        {
+            return Err(CardEditError::BadInput(format!(
+                "spool item `@{mount}/{item_id}` has kind `{}` and belongs in `sources`, not `deps`",
+                pin.kind
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_statement_lock(
     root: &Path,
     thread: &str,
@@ -625,6 +654,7 @@ pub fn edit_card_structured(
         .map_err(|e| CardEditError::BadInput(format!("Invalid card frontmatter: {e}")))?;
     let (new_stmt, new_proof, _) = split_body_sections_for_kind(&new_body, new_fm.kind);
 
+    validate_spool_deps_allowed(root, &new_fm.deps)?;
     check_statement_lock(root, thread, claim, &old_fm, &old_stmt, &new_fm, &new_stmt)?;
 
     let statement_changed = compute_card_statement_hash(old_fm.kind, &old_stmt)

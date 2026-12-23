@@ -1105,8 +1105,13 @@ pub fn update_claim_link(
                 bail!("`targets` can only be added on `kind = \"dead_end\"` cards");
             }
             let norm = if add {
-                normalize_card_ref_for_field(thread, claim, field.as_str(), val)
-                    .map_err(anyhow::Error::msg)?
+                let n = normalize_card_ref_for_field(thread, claim, field.as_str(), val)
+                    .map_err(anyhow::Error::msg)?;
+                if field == CardLinkField::Deps {
+                    card_edit::validate_spool_deps_allowed(root, std::slice::from_ref(&n))
+                        .map_err(card_edit::CardEditError::into_anyhow)?;
+                }
+                n
             } else {
                 let (dep_t, dep_c) = crate::identifiers::parse_card_ref(thread, val);
                 if dep_t == thread {
@@ -1384,6 +1389,8 @@ pub fn upsert_convention_entry(
             if !is_valid_slug(t) {
                 bail!("invalid thread slug `{t}`");
             }
+            card_edit::check_thread_not_settled(root, t)
+                .map_err(card_edit::CardEditError::into_anyhow)?;
             let tdir = root.join("threads").join(t);
             if !tdir.join("thread.toml").is_file() {
                 bail!("unknown thread `{t}`");
@@ -1392,6 +1399,64 @@ pub fn upsert_convention_entry(
         }
         None => root.join("conventions.toml"),
     };
+    if let Ok(ws) = Workspace::load(root) {
+        let prev_eff = match thread {
+            Some(t) => ws.resolve_convention(t, key).map(|(c, _)| c),
+            None => ws.conventions.symbols.get(key),
+        };
+        let next_symbol = if !input.symbol.trim().is_empty() {
+            input.symbol.trim()
+        } else {
+            prev_eff.map(|c| c.symbol.as_str()).unwrap_or("")
+        };
+        let next_def = if !input.definition.trim().is_empty() {
+            input.definition.trim()
+        } else {
+            prev_eff.map(|c| c.definition.as_str()).unwrap_or("")
+        };
+        let next_sn = input
+            .source_notation
+            .as_deref()
+            .or_else(|| prev_eff.and_then(|c| c.source_notation.as_deref()));
+        let hashed_changed = match prev_eff {
+            Some(prev) => {
+                prev.symbol.trim() != next_symbol.trim()
+                    || prev.definition.trim() != next_def.trim()
+                    || prev.source_notation.as_deref().map(str::trim) != next_sn.map(str::trim)
+            }
+            None => false,
+        };
+        if hashed_changed {
+            let mut blocked = Vec::new();
+            for (th_slug, td) in &ws.threads {
+                for (cid, ev) in &td.evidence {
+                    if ev.locked_interface_hash.is_none() {
+                        continue;
+                    }
+                    let Some(doc) = td.claims.get(cid) else {
+                        continue;
+                    };
+                    let direct = doc.frontmatter.conventions.iter().any(|c| c == key);
+                    let via_def = doc.frontmatter.deps.iter().any(|d| {
+                        let (dt, dc) = crate::identifiers::parse_card_ref(th_slug, d);
+                        ws.card(dt, dc).is_some_and(|dep_doc| {
+                            dep_doc.frontmatter.kind == CardKind::Definition
+                                && dep_doc.frontmatter.conventions.iter().any(|c| c == key)
+                        })
+                    });
+                    if direct || via_def {
+                        blocked.push(format!("{th_slug}/{cid}"));
+                    }
+                }
+            }
+            if !blocked.is_empty() {
+                bail!(
+                    "cannot modify convention `{key}` while statement-locked card(s) depend on it ({}); unlock statement first",
+                    blocked.join(", ")
+                );
+            }
+        }
+    }
     upsert_convention_file_entry(&path, key, input)
 }
 

@@ -162,7 +162,17 @@ pub async fn source_preview_drawer_handler(
     State(state): State<Arc<AppState>>,
     AxPath(source): AxPath<String>,
     Query(q): Query<LibraryQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
+    if source.starts_with('@') {
+        return super::library_spools::library_spool_item_page_handler(
+            State(state),
+            AxPath((source, "preview-drawer".to_string())),
+            Query(q),
+            headers,
+        )
+        .await;
+    }
     if !is_valid_slug(&source) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source slug").into_response());
     }

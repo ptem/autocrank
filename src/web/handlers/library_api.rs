@@ -69,7 +69,17 @@ pub async fn library_source_detail_handler(
     State(state): State<Arc<AppState>>,
     AxPath(source): AxPath<String>,
     Query(q): Query<LibraryQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Response> {
+    if source.starts_with('@') {
+        return super::library_spools::library_spool_item_page_handler(
+            State(state),
+            AxPath((source, "detail".to_string())),
+            Query(q),
+            headers,
+        )
+        .await;
+    }
     if !is_valid_slug(&source) {
         return Err(json_error(StatusCode::BAD_REQUEST, "Invalid source slug"));
     }

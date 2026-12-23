@@ -219,10 +219,13 @@ pub fn apply_ambient_scope_edit(
             if !crate::fsutil::is_valid_slug(t) {
                 bail!("invalid thread slug `{t}`");
             }
-            let tdir = root.join("threads").join(t);
-            if !tdir.join("thread.toml").is_file() {
+            let Some(td) = ws.threads.get(t) else {
                 bail!("unknown thread `{t}`");
+            };
+            if td.config.status == crate::model::ThreadStatus::Settled {
+                bail!("thread `{t}` is settled; reopen it before modifying its standing setup");
             }
+            let tdir = root.join("threads").join(t);
             let path = tdir.join("conventions.toml");
             let mut cf: ConventionsFile = if path.is_file() {
                 toml::from_str(&fs::read_to_string(&path)?)

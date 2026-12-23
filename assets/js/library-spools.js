@@ -20,7 +20,14 @@
   var itemAbort = null;
   var searchTimer = null;
 
+  function currentSpoolSig(st) {
+    return ((st.snap && st.snap.spools) || []).map(function (m) {
+      return m.mount + ":" + (m.hydrated ? "1" : "0") + ":" + m.file_sha256;
+    }).join("|");
+  }
+
   function ensureSpoolState(st) {
+    var sig = currentSpoolSig(st);
     if (!st.spoolsUi) {
       st.spoolsUi = {
         activeMount: "",
@@ -28,11 +35,15 @@
         hits: [],
         loadingSearch: false,
         searchLoaded: false,
+        spoolSig: sig,
         selectedRef: st.selectedSpoolRef || "",
         itemDetail: null,
         loadingItem: false,
         itemError: ""
       };
+    } else if (st.spoolsUi.spoolSig !== sig) {
+      st.spoolsUi.spoolSig = sig;
+      st.spoolsUi.searchLoaded = false;
     }
     return st.spoolsUi;
   }
@@ -391,6 +402,7 @@
           instBtn.disabled = true;
           postFormJson("/library/spools/add", { target: alias, t: st.activeThread || "" })
             .then(function (d) {
+              ui.searchLoaded = false;
               if (typeof L.showToast === "function") L.showToast(d.message || "Spool added");
               if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
             })
@@ -405,6 +417,7 @@
           fetchBtn.disabled = true;
           postFormJson("/library/spools/fetch", { t: st.activeThread || "" })
             .then(function (d) {
+              ui.searchLoaded = false;
               if (typeof L.showToast === "function") L.showToast(d.message || "Hydrated spools");
               if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
             })

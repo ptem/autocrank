@@ -578,7 +578,21 @@ pub(crate) fn run_link_command(cli_root: Option<PathBuf>, args: LinkCliArgs) -> 
     let mut ops = 0usize;
     for d in deps {
         if add && let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(&d) {
-            crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id)?;
+            let ws = Workspace::load(&root)?;
+            if let Some(m) = ws.spools.get_mount(mount)
+                && m.kind.eq_ignore_ascii_case("corpus")
+            {
+                bail!(
+                    "spool `@{mount}` has kind = `corpus` and cannot be added to `deps`; use `--source @{mount}/{item_id}` or `--auto @{mount}/{item_id}`"
+                );
+            }
+            let pin = crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id)?;
+            if !crate::spool::SpoolItem::is_known_dep_kind(&pin.kind) {
+                bail!(
+                    "spool item `@{mount}/{item_id}` has kind `{}` and belongs in `sources`, not `deps`; use `--source` or `--auto`",
+                    pin.kind
+                );
+            }
         }
         update_claim_link(&root, &thread, &claim, CardLinkField::Deps, &d, add)?;
         ops += 1;

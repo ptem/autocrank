@@ -1233,7 +1233,17 @@ fn verify_hydrated_spool_pin(
             }
         }
         match crate::spool::SpoolReader::open(&blob) {
-            Ok(r) => CachedSpoolBlob::Verified(Box::new(r)),
+            Ok(r) => {
+                let mf = r.manifest();
+                if mf.name != mount_cfg.pack_name || mf.kind != mount_cfg.kind {
+                    CachedSpoolBlob::IntegrityError(format!(
+                        "hydrated spool `{mount}` manifest ({}/{}) disagrees with `spools.toml` ({}/{})",
+                        mf.name, mf.kind, mount_cfg.pack_name, mount_cfg.kind
+                    ))
+                } else {
+                    CachedSpoolBlob::Verified(Box::new(r))
+                }
+            }
             Err(e) => {
                 CachedSpoolBlob::IntegrityError(format!("could not open spool `{mount}`: {e}"))
             }
@@ -1247,9 +1257,11 @@ fn verify_hydrated_spool_pin(
                 if item.interface_hash != pin.interface_hash
                     || item.kind != pin.kind
                     || item.state != pin.state
+                    || item.taints != pin.taints
+                    || item.waived_gap != pin.waived_gap
                 {
                     Some(format!(
-                        "spool pin `@{mount}/{item_id}` disagrees with hydrated `.spool` (interface_hash/kind/state mismatch)"
+                        "spool pin `@{mount}/{item_id}` disagrees with hydrated `.spool` (interface_hash/kind/state/taints/waived_gap mismatch)"
                     ))
                 } else {
                     None
