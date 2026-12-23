@@ -352,7 +352,7 @@ pub fn render_manuscript_page(
         slug_esc = escape_html(slug),
     );
 
-    let title = format!("{} — Manuscript", insp.manifest.title);
+    let title = format!("{} \u{00b7} Manuscript", insp.manifest.title);
     page_shell(ws, active_thread, "manuscript", &title, chrome, &body)
 }
 

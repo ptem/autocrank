@@ -880,7 +880,7 @@ pub fn render_project_map_page(
         String::new()
     };
 
-    let title = format!("Project Map — {}", ws.config.name);
+    let title = format!("Project Map \u{00b7} {}", ws.config.name);
     let title_e = escape_html(&title);
     let body_inner = format!(
         r##"<main class="cb-shell pm-shell">
