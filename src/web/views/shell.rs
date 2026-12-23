@@ -187,7 +187,7 @@ pub fn render_empty_workspace_page(ws: &Workspace, csrf_token: &str, mode: Acces
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{proj} — autocrank</title>
+  <title>{proj} &middot; autocrank</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   {head_css}
 </head>

@@ -1,11 +1,12 @@
-[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
+[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Spools](./spools.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
 
 # Cards and sources
 
-`autocrank` uses two separate card systems: **Thread cards** (`CLAIM`, `DEF`, `EX`, `DEAD`) and **Library cards** (`SRC`).
+`autocrank` uses two card systems inside Git (**Thread cards** and **Library cards**) plus read-only **Spools** mounted outside Git:
 
-- Use **Thread cards** for any math you prove, decompile, test, refute, or audit, including published proofs that you unpack and verify step by step.
-- Use **Library cards (`SRC`)** for verbatim external statements that you cite as given, or as source anchors during a paper decompilation. An `SRC` card tracks transcription fidelity against the primary PDF or `.tex`, not proof correctness.
+- Use **Thread cards** (`CLAIM`, `DEF`, `EX`, `DEAD`) for any math you prove, decompile, test, refute, or audit, including published proofs that you unpack and verify step by step.
+- Use **Library cards (`SRC`)** for verbatim external statements extracted from individual papers or PDFs that you cite as given, or as source anchors during a paper decompilation. An `SRC` card tracks transcription fidelity against the primary PDF or `.tex`, not proof correctness.
+- Use **Spools** (`@<mount>/<id>`, registered in `spools.toml`) for large read-only reference corpora (such as the Stacks Project) or packed settled threads stored outside Git in `~/.local/share/autocrank/spools/`. `corpus` spools cite in card `sources` and `cards` spools cite in card `deps`; newly mounted spools start at `adopted` trust (adding a non-blocking `1 cav` caveat until promoted to `trusted` by a human). See [Spools](./spools.md).
 
 ---
 
@@ -186,7 +187,7 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 
 | Action | CLI / UI control | Agents & automation | Humans | Enforcement |
 | --- | --- | --- | --- | --- |
-| Create or edit Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`) | `new-card`, `card extract`, `card from-excerpt`, file edit, Card modal / Board Cards drawer | Allowed | Allowed | Statements locked via `lock-statement` fail check (`LOCK!`) if edited. |
+| Create or edit Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`) | `new-card`, `card extract`, `card from-excerpt`, `card adopt`, file edit, Card modal / Board Cards drawer | Allowed | Allowed | Statements locked via `lock-statement` fail check (`LOCK!`) if edited. |
 | Run checks (`python`, `sage`, `gp`, `lean`) | `run-check`, Card modal **Run** | Allowed | Allowed | CLI writes `.evidence/` receipt bound to claim hash + script hash. |
 | Run blind referee audit | `referee run`, Board / Card modal **Run referee**, `cook` | Allowed (must run in fresh zero-history process) | Allowed | Built-in CLI referees run locked down; never self-referee in the authoring chat. |
 | Run opt-in statement fidelity check | `referee fidelity`, Card modal **Statement fidelity check**, Cook **Check statement fidelity** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Runs blind (proofs and notes stripped) and logs a fidelity check in `.evidence/` without changing verification state. |
@@ -201,6 +202,7 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 | **Human card sign-off / waive a `GAP`** | `verify [--waive-gap]`, Card modal **Verify (human sign-off)** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. `FAIL` is never waivable. |
 | **Unlock a locked statement** | `lock-statement --unlock`, Card modal **Unlock statement** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and `claude-pre-bash` hook. |
 | **Reopen a settled thread** | `thread reopen`, Project Map **Reopen** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. |
+| **Change spool trust, upgrade a spool, or force-remove a cited spool** | `spool trust`, `spool update`, `spool remove --force`, Library **Spools** trust/remove controls | **Blocked** | **Human-only** | Interactive TTY / browser gate and agent-env check; upgrading updates `spools.toml` and marks changed pinned hashes stale. |
 | Direct edits to `.evidence/` | Manual file edit | **Blocked** | **Do not edit** | Hooks and `cook` reject writes; only `autocrank` CLI/web handlers write receipts. |
 
 ### Upgrading older workspaces

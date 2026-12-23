@@ -66,7 +66,7 @@ pub fn render_static_card_page(
         ws,
         td,
         "graph",
-        &format!("{} — {}", doc.frontmatter.title, td.slug),
+        &format!("{} \u{00b7} {}", doc.frontmatter.title, td.slug),
         chrome,
         &body,
     )

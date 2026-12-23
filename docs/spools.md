@@ -1,6 +1,15 @@
-# Spools: Building and Converting Reference Packs
+[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Spools](./spools.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
+
+# Spools: Using, Building, and Converting Reference Packs
 
 Spools are read-only reference packs stored outside Git (in `~/.local/share/autocrank/spools/`) and mounted into a workspace through `spools.toml`. Workspaces cite items as `@<mount>/<id>`, pin cited item hashes in `.evidence/_spools/`, and query tens of thousands of results in milliseconds without bloating the repository.
+
+## Using spools in a workspace
+
+- **Mount a `.spool` file:** run `autocrank spool add ./stacks.spool` (or an HTTPS URL) in the terminal, or open **Library -> Spools -> + Add spool** in the browser and drop a local `.spool` file onto the picker. Mounting writes metadata into `spools.toml` and copies the `.spool` pack into `~/.local/share/autocrank/spools/`.
+- **Cite items and adopt symbols:** type `@` in prose (Card modal, Lab, or Manuscript) to search mounted spools and insert `[[@<mount>/<id>]]` (also wired automatically into frontmatter `sources` for `corpus` spools or `deps` for `cards` spools). Inside math mode (`$...$`), type `$@` to search spool scope symbols and adopt a macro into `conventions.toml` with one keystroke (resolving collisions via an inline alias chooser).
+- **Trust levels (`adopted`, `trusted`, `corpus`):** newly mounted spools default to `adopted`, which adds a non-blocking caveat (`1 cav`) on citing cards until a human promotes the pack via `autocrank spool trust <mount> trusted`. You can also copy an item into an editable Thread card with `autocrank card adopt <thread> @<mount>/<id>` (or **Fork into thread** in Library -> Spools).
+- **Update or hydrate across machines:** run `autocrank spool update <mount> <new.spool>` (human-only) to upgrade a pack and flag changed pinned hashes, or `autocrank spool fetch` after `git clone` to restore missing spools (or pick a local `.spool` file directly inside Library -> Spools).
 
 ## Two ways to build a spool
 
@@ -32,9 +41,9 @@ Each non-empty line in the input stream is one JSON object tagged by `"record"`.
 
 ### Validation rules for identifiers
 
-* **Mount / pack `name`:** 1 to 64 characters of lowercase ASCII letters, digits, `_`, or `-`, starting with a letter or digit (`[a-z0-9][a-z0-9_-]*`).
-* **Item `id`:** 1 to 128 characters of ASCII letters, digits, `.`, `_`, `:`, or `-`, starting with a letter or digit.
-* **`cite_key`:** 1 to 96 characters of ASCII letters, digits, `.`, `_`, `:`, or `-`.
+* **Mount / pack `name`:** 1 to 64 bytes of lowercase ASCII letters, digits, `_`, or `-`, starting with a letter or digit (`[a-z0-9][a-z0-9_-]*`; `"self"` is reserved).
+* **Item `id`:** 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `:`, or `-` (`[A-Za-z0-9._:-]+`, excluding `.` and any `..`).
+* **`cite_key`:** 1 to 80 bytes of ASCII letters, digits, `.`, `_`, `:`, or `-`.
 * **Chapter facets in `locator`:** format `locator` as `<short-id> · <Chapter> › <Section>` (for example `Tag 01VB · Morphisms of Schemes › Smooth morphisms`). `autocrank` extracts `<Chapter>` automatically for the Library chapter filter and uses `<short-id>` as the concise label in `@` editor autocomplete.
 
 ### `manifest` (one record; CLI flags override fields)
@@ -141,7 +150,7 @@ For messy corpora (decades-old wikis like nLab, multi-author lecture notes, or P
 
 ## Worked example: converting the Stacks Project
 
-The reference converter [scripts/convert-stacks-spool.py](../scripts/convert-stacks-spool.py) converts a local checkout of `https://github.com/stacks/stacks-project` using Python's standard library only:
+The reference converter [scripts/convert-stacks-spool.py](https://github.com/ptem/autocrank/blob/main/scripts/convert-stacks-spool.py) converts a local checkout of `https://github.com/stacks/stacks-project` using Python's standard library only:
 
 ```bash
 git clone --depth 1 https://github.com/stacks/stacks-project.git /tmp/stacks-project

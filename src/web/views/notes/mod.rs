@@ -1204,7 +1204,7 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
         ws,
         td,
         "lab",
-        &format!("{} — {}", title_str, td.slug),
+        &format!("{} \u{00b7} {}", title_str, td.slug),
         req.chrome,
         &body_inner,
     )

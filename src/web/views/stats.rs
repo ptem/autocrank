@@ -745,7 +745,7 @@ pub fn render_stats_page(
             if d1 == d2 {
                 format!("{d1} · {} {runs_lbl}", entries.len())
             } else {
-                format!("{d1} – {d2} · {} {runs_lbl}", entries.len())
+                format!("{d1} to {d2} \u{00b7} {} {runs_lbl}", entries.len())
             }
         }
         _ => "No local runs recorded yet".to_string(),

@@ -110,7 +110,7 @@ async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workb
 
     // /sync itself renders HTTP 200 with no /api/version poller!
     let html = app.get_ok("/sync").await;
-    assert!(html.contains("Sync —"));
+    assert!(html.contains("Sync &middot;"));
     assert!(!html.contains("/api/version"));
 }
 #[tokio::test]

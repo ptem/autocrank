@@ -1,4 +1,4 @@
-[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
+[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Spools](./spools.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
 
 # Team workflow & sharing
 
@@ -56,9 +56,9 @@ git remote add origin git@github.com:<org>/my-math-project.git
 git push -u origin main
 ```
 
-What goes in Git: `README.md`, `project.toml`, root `conventions.toml`, `flake.nix` / `.envrc` (if using Nix), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `threads/`, `manuscripts/`, `library/index.toml`, `library/excerpts/`, `library/transcripts/`, and `.evidence/`.
+What goes in Git: `README.md`, `project.toml`, root `conventions.toml`, `spools.toml`, `flake.nix` / `.envrc` (if using Nix), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `threads/`, `manuscripts/`, `library/index.toml`, `library/excerpts/`, `library/transcripts/`, and `.evidence/` (including `.evidence/_spools/` pinned item hashes).
 
-What stays out of Git (already in `.gitignore`): `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, and `.lake/`.
+What stays out of Git (already in `.gitignore` or machine-local): `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, `.lake/`, and installed `.spool` packs in `~/.local/share/autocrank/spools/`.
 
 ---
 
@@ -79,6 +79,7 @@ Clone your team's math repository directly (not `ptem/autocrank`).
    cd my-math-project
    autocrank doctor         # prints OS-specific install commands for missing PDF/math tools
    autocrank source fetch
+   autocrank spool fetch    # hydrates any spools listed in spools.toml (if present)
    autocrank check
    autocrank serve
    ```
@@ -92,6 +93,7 @@ git clone git@github.com:<org>/my-math-project.git
 cd my-math-project
 direnv allow          # or: nix develop
 autocrank source fetch
+autocrank spool fetch    # hydrates any spools listed in spools.toml (if present)
 autocrank check
 autocrank serve
 ```
@@ -118,7 +120,7 @@ Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, o
 2. **Local vs. Upstream split:**
    - **Local** lists unpushed commits and working-tree changes grouped by role (`card`, `notation`, collapsed `evidence` receipts), warns if `git config user.name`/`email` is unset, tucks skipped secrets/PDFs into a collapsible line, and shows the broken-lock override checkbox only when a lock is actually broken.
    - **Upstream (`origin/<branch>`)** previews incoming commits from collaborators (plus `origin/<default>` on feature branches) and flags **file overlap** before you click **Sync now** if both you and a teammate edited the same card. When a repository has no `origin` remote yet, this pane displays copyable setup commands.
-3. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline or auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, and `sources.toml` (disjoint keys never conflict, even when adjacent). It also merges `.evidence/` receipts conservatively after Git merges: `Falsified` and `Fail > Gap > Abstain > Pass` verdicts are never overwritten by stale or weaker runs, concurrent `referee_passes` on the same hash union conservatively, append-only `referee_history` and `statement_history` entries union commutatively, and `.evidence/_manuscripts/<t>/*.json` receipts merge cleanly alongside legacy `.evidence/<t>/manuscript-*.json` files.
+3. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline or auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `sources.toml`, and `spools.toml` (disjoint keys never conflict, even when adjacent). It also merges `.evidence/` receipts conservatively after Git merges: `Falsified` and `Fail > Gap > Abstain > Pass` verdicts are never overwritten by stale or weaker runs, concurrent `referee_passes` on the same hash union conservatively, append-only `referee_history` and `statement_history` entries union commutatively, and `.evidence/_spools/` pins and `.evidence/_manuscripts/<t>/*.json` receipts merge cleanly alongside legacy `.evidence/<t>/manuscript-*.json` files.
 4. **Incoming math changelog:** appears as a flush band right under the header bar with clickable links to every affected card:
    - **`+ card` / `- card`:** cards added or removed by collaborators.
    - **`! stale`:** cards whose prerequisite or statement changed and need checks plus a fresh blind referee pass.
@@ -166,6 +168,7 @@ Other app routes redirect straight to `/sync` while a merge conflict is open, an
   autocrank source attach <id> ./updated-preprint.pdf --force  # accepts a changed hash and updates index.toml
   ```
 - Load-bearing verbatim theorems saved under `library/excerpts/<id>/` are plain Markdown committed directly to Git, so collaborators and agents can read and verify cards against them even before attaching the raw PDF.
+- For private or offline `.spool` reference packs listed in `spools.toml`, bundle all mounted packs with `autocrank spool bundle --out ./spools-bundle` (or share a single `.spool` file directly). Collaborators hydrate them with `autocrank spool fetch --from ./spools-bundle` or by dropping the `.spool` file into **Library -> Spools** in the web app.
 
 ### Gate pull requests with GitHub Actions CI (and optional static Board)
 
