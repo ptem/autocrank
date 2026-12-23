@@ -63,6 +63,8 @@ Each non-empty line in the input stream is one JSON object tagged by `"record"`.
 ```
 
 * `kind` is `"corpus"` (external reference corpus, cited in card `sources`) or `"cards"` (proven card pack, allowed in card `deps`).
+* **URL template placeholders:** `url_template` supports `{id}`, `{slug}`, `{slug_url}`, and `{title_url}` (the `*_url` variants encode spaces as `+` and percent-encode non-ASCII bytes, matching wiki URLs like `https://ncatlab.org/nlab/show/{title_url}`).
+* **Wiki entries and notes:** items with `kind` set to `entry`, `wiki`, `article`, or `concept` label their body fold `Full entry` and outgoing links `Links in entry`. Populating `notes` renders a separate `References & notes` fold below the body.
 
 ### `scope` and `scope_patch` (optional; an empty `"root"` scope is created if omitted)
 
@@ -134,7 +136,7 @@ For messy corpora (decades-old wikis like nLab, multi-author lecture notes, or P
    ```bash
    autocrank spool lint corpus.spool --strict
    ```
-   Checks statements, proofs, notes, titles, and scope assumptions for broken accented math scripts (`S_étale`), leaked raw TeX prose (`\footnote{`, `\emph{`, `{\it `, `\ref{`, `\cite{`, `\begin{itemize}`), code fences nested inside `$$...$$`, unclosed code fences, unbalanced `$` delimiters, malformed commutative diagrams, dangling `[[@self/<id>]]` links, and security scan flags across the entire corpus in under a second.
+   Checks statements, proofs, notes, titles, and scope assumptions for broken accented math scripts (`S_étale`), leaked raw TeX prose (`\footnote{`, `\emph{`, `{\it `, `\ref{`, `\cite{`, `\begin{itemize}`), leaked Maruku/itex2MML/HTML syntax (`+-- {:`, `=--`, `\array{`, `<a href=`, `\tableofcontents`), code fences nested inside `$$...$$`, unclosed code fences, unbalanced `$` delimiters, malformed commutative diagrams, dangling `[[@self/<id>]]` links, and security scan flags across the entire corpus in under a second.
 
 2. **Worker spot-check + JSONL overlay (`--allow-overrides`):**
    Sample full items across kinds or chapters with `autocrank spool inspect`:
@@ -166,3 +168,21 @@ autocrank spool add /tmp/stacks.spool
 2. **Unwrap display wrappers around diagrams.** TeX authors frequently wrap `\xymatrix{...}` inside `$$...$$`, `\[...\]`, `\begin{equation*}`, `\begin{align*}`, or `\vcenter{...}`. Unwrap those outer containers before emitting a ```` ```xymatrix ```` block so Markdown parsers never trap a code fence inside math delimiters.
 3. **Do not repeat section titles in item titles or `aliases`.** Repeating `"Zariski topology of schemes"` inside every lemma title and alias in that section drowns out landmark results (`Zariski's Main Theorem`, `Zariski topology`) in full-text ranking. Keep `title` focused on the result itself and put `Chapter › Section` in `locator`.
 4. **Emit `[[@self/<id>|label]]` instead of dead text or hardcoded mount names.** Cross-references become live inline peeks and navigation links regardless of what short name the workspace uses, and `spool lint` catches any broken target ID automatically.
+
+## Worked example: converting the nLab
+
+The reference converter [scripts/convert-nlab-spool.py](https://github.com/ptem/autocrank/blob/main/scripts/convert-nlab-spool.py) converts a local checkout of `https://github.com/ncatlab/nlab-content` (Maruku Markdown + itex2MML) into a 13,700+ entry spool using Python's standard library only:
+
+```bash
+git clone --depth 1 https://github.com/ncatlab/nlab-content.git /tmp/nlab-content
+python3 scripts/convert-nlab-spool.py /tmp/nlab-content \
+  | autocrank spool import - -o /tmp/nlab.spool
+autocrank spool lint /tmp/nlab.spool --strict
+autocrank spool add /tmp/nlab.spool
+```
+
+### Lessons from converting a messy wiki corpus
+
+1. **Disambiguate `\[...\]` by context.** On nLab, roughly half of `\[...\]` blocks are LaTeX display equations (including `\[ \array{...} \]`) and the other half are Maruku escaped brackets around bibliography links (`\[<a href="...">doi:...</a>\]`). Classify each block before prose/math splitting rather than replacing globally.
+2. **Lower itex2MML constructs before KaTeX.** nLab uses `\array{...}` (11,500+ occurrences, with optional `\arrayopts{\rowlines{solid}}`), `\underoverset{below}{above}{base}` (2,300+ occurrences), `\multiscripts`, `rgb,255:...` colors, and HTML numeric entities (`&#8696;`) inside math mode. Lowering these to standard KaTeX inside math spans (and using a unified counter for mixed Maruku `.num_*` and LaTeX `\begin{proposition}` blocks) keeps rendering clean across the whole wiki.
+3. **Pair static linting with live browser rendering and visual spot-checks.** Static linting catches broken delimiters and syntax leaks, while a headless Chromium KaTeX/SVG sweep plus visual inspection catches unknown KaTeX macros rendered in red (like `\underoverset`), standalone 1-argument symbol previews (`\check`), and inline `$...$` spacing issues (`$G = $ [[G2]]`).
