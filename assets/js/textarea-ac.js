@@ -445,12 +445,13 @@
       var out = [];
       if (inMath) {
         ((data && data.symbols) || []).forEach(function (s) {
-          var ins = mode === "typst" ? s.stem : ("\\" + s.stem);
+          var effectiveKey = (s.adoption_status === "aliased" && s.adopted_key) ? s.adopted_key : s.stem;
+          var ins = mode === "typst" ? effectiveKey : ("\\" + effectiveKey);
           var subTxt = s.definition
             ? (s.tex ? (s.definition + " (" + s.tex + ")") : s.definition)
             : (s.tex || "");
           var keyTxt = s.source === "spool"
-            ? ("@" + s.mount + (s.adoption_status === "conflict" ? " · conflict" : (s.already_adopted ? " · local" : "")))
+            ? ("@" + s.mount + (s.adoption_status === "conflict" ? " · conflict" : (s.adoption_status === "aliased" ? (" · as \\" + effectiveKey) : (s.already_adopted ? " · local" : ""))))
             : "CONV";
           out.push({
             lead: ins,
@@ -468,7 +469,7 @@
             adoptionStatus: s.adoption_status || (s.already_adopted ? "matched" : "none"),
             localTex: s.local_tex || "",
             localDef: s.local_definition || "",
-            suggestedAlias: s.suggested_alias || ((s.mount || "spool").replace(/-/g, "_") + "_" + s.stem),
+            suggestedAlias: s.suggested_alias || suggestCamelAlias(s.mount || "spool", s.stem),
             cursorBack: 0
           });
         });
@@ -568,11 +569,24 @@
       state.conflictMode = false;
     }
 
+    function suggestCamelAlias(mount, stem) {
+      var parts = String(mount || "").split(/[^A-Za-z]+/).filter(Boolean);
+      var prefix = "";
+      parts.forEach(function (part, idx) {
+        var low = part.toLowerCase();
+        prefix += idx === 0 ? low : (low.charAt(0).toUpperCase() + low.slice(1));
+      });
+      if (!prefix) prefix = "spool";
+      var stemLetters = String(stem || "").replace(/[^A-Za-z]+/g, "");
+      if (!stemLetters) return prefix + "Sym";
+      return prefix + stemLetters.charAt(0).toUpperCase() + stemLetters.slice(1);
+    }
+
     function openSymbolConflictChooser(ta, it, startPos, endPos) {
       ensureMounted(ta);
       state.conflictMode = true;
       var mode = detectEditorMode(ta);
-      var defAlias = it.suggestedAlias || (it.mount.replace(/-/g, "_") + "_" + it.stem);
+      var defAlias = it.suggestedAlias || suggestCamelAlias(it.mount, it.stem);
       var localDesc = it.localTex || it.localDef || "(custom local definition)";
       var spoolDesc = it.tex || it.spoolDef || ("\\" + it.stem);
       pop.innerHTML = '<div class="ms-pop-head mono">CONFLICT ON \\' + escHtml(it.stem) + ' (@' + escHtml(it.mount) + ')</div>'
@@ -581,6 +595,7 @@
         + '<div class="ac-conflict-row"><span class="mono small muted">@' + escHtml(it.mount) + '</span><code class="mono small truncate">' + escHtml(spoolDesc) + '</code></div>'
         + '<label class="ac-conflict-alias"><span class="small muted">Alias name</span>'
         + '<input type="text" class="ctrl-xs mono" data-ac-conflict-alias="1" value="' + escHtml(defAlias) + '" autocomplete="off" /></label>'
+        + '<div class="small t-err" data-ac-conflict-err="1" hidden></div>'
         + '<div class="ac-conflict-acts">'
         + '<button type="button" class="ctrl-xs primary" data-ac-conflict-act="alias">Adopt alias</button>'
         + (it.tex ? '<button type="button" class="ctrl-xs" data-ac-conflict-act="raw">Insert raw TeX</button>' : '')
@@ -589,9 +604,14 @@
       pop.hidden = false;
       position(ta);
       var aliasInp = pop.querySelector("[data-ac-conflict-alias]");
+      var errEl = pop.querySelector("[data-ac-conflict-err]");
       var runAlias = function () {
         var raw = ((aliasInp && aliasInp.value) || defAlias).trim().replace(/^\\+/, "");
         if (!raw) return;
+        if (it.tex && !/^[A-Za-z]+$/.test(raw)) {
+          if (errEl) { errEl.hidden = false; errEl.textContent = "TeX macro names must use ASCII letters only, e.g. " + defAlias + "."; }
+          return;
+        }
         var insTxt = mode === "typst" ? raw : ("\\" + raw);
         close();
         insertTextareaText(ta, startPos, endPos, insTxt, 0);

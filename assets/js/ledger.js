@@ -50,19 +50,54 @@
     return loc.concat(sh);
   }
 
+  function originMount(it) {
+    var o = (it && it.origin || "").trim();
+    if (o.charAt(0) !== "@") return "";
+    var slash = o.indexOf("/");
+    return slash > 1 ? o.slice(1, slash) : "";
+  }
+
+  function spoolHrefForMount(mount) {
+    var found = (DATA.spools || []).find(function (s) { return s.id === mount; });
+    if (found && found.href) return found.href;
+    return "/library/spools?mount=" + encodeURIComponent(mount) + "&t=" + encodeURIComponent(threadSlug);
+  }
+
   function initSelection() {
-    var srcQ = new URLSearchParams(location.search || "").get("source");
+    var qs = new URLSearchParams(location.search || "");
+    var srcQ = qs.get("source");
     if (srcQ && (DATA.sources || []).some(function (s) { return s.id === srcQ; })) {
       state.facet = { kind: "source", value: srcQ };
     }
+    var spQ = qs.get("spool");
+    if (spQ && (DATA.spools || []).some(function (s) { return s.id === spQ; })) {
+      state.facet = { kind: "spool", value: spQ };
+    }
+    var pool = state.facet.kind === "all" ? orderedDefaults() : filteredItems();
     var hk = parseHashKey();
     if (hk && findItem(hk)) {
       state.selectedKey = hk;
       state.tab = "details";
-      return;
+    } else {
+      state.selectedKey = pool.length ? pool[0].key : null;
     }
-    var pool = state.facet.kind === "all" ? orderedDefaults() : filteredItems();
-    state.selectedKey = pool.length ? pool[0].key : null;
+    var tabQ = (qs.get("tab") || "").toLowerCase();
+    var rawHash = (location.hash || "").replace(/^#/, "").toLowerCase();
+    if ((tabQ === "setup" || rawHash === "setup") && !readOnly) {
+      state.tab = "setup";
+      var scEl = document.getElementById("conv-setup-scope");
+      if (scEl) {
+        var hasThread = !!((ambient.thread_assumptions || "").trim()) || Object.keys(ambient.thread_defaults || {}).length > 0;
+        var hasRoot = !!((ambient.root_assumptions || "").trim()) || Object.keys(ambient.root_defaults || {}).length > 0;
+        scEl.value = (!hasThread && hasRoot) ? "shared" : "thread";
+      }
+    } else if (tabQ === "conflicts" && (ambient.conflicts || []).length) {
+      state.tab = "conflicts";
+    } else if (tabQ === "macros") {
+      state.tab = "macros";
+    } else if (tabQ === "new" && !readOnly) {
+      state.tab = "new";
+    }
   }
 
   function filteredItems() {
@@ -79,6 +114,8 @@
           var matched = (it.excerpts || []).some(function (e) { return e.source_id === f.value; });
           if (!matched) return false;
         }
+      } else if (f.kind === "spool") {
+        if (originMount(it) !== f.value) return false;
       } else if (f.kind === "thread") {
         var inThread = (it.cards || []).some(function (c) { return c.thread === f.value; });
         if (!inThread) return false;
@@ -91,7 +128,7 @@
       if (!q) return true;
       var parts = [
         it.key, it.symbol_tex, it.definition_tex, it.source_notation_tex || "",
-        it.macro_cmd || "", it.macro_exp || ""
+        it.macro_cmd || "", it.macro_exp || "", it.origin || ""
       ];
       (it.excerpts || []).forEach(function (e) { parts.push(e.source_id, e.source_title, e.title); });
       (it.cards || []).forEach(function (c) { parts.push(c.thread, c.id, c.title); });
@@ -114,15 +151,16 @@
 
   function sliceLabel() {
     var f = state.facet;
-    if (f.kind === "all") return "Filter: All effective";
+    if (f.kind === "all") return "Filter: All";
     if (f.kind === "scope") return f.value === "shared" ? "Scope: Shared" : "Scope: Thread-local";
     if (f.kind === "source") {
       if (f.value === "__freeform__") return "Source: Unlinked notes";
       var found = (DATA.sources || []).find(function (s) { return s.id === f.value; });
-      return "Paper: " + (found ? found.title : f.value);
+      return "Source: " + (found ? found.title : f.value);
     }
+    if (f.kind === "spool") return "Spool: @" + f.value;
     if (f.kind === "thread") return "Thread: " + f.value;
-    var map = { override: "Overrides", unused: "Unused", macros: "KaTeX macros", flagged: "Flagged SRC" };
+    var map = { override: "Overrides", unused: "Unused", macros: "KaTeX macros", flagged: "Flagged excerpts" };
     return "Filter: " + (map[f.value] || f.value);
   }
 
@@ -134,6 +172,10 @@
       var n = items.filter(function (it) {
         return (it.excerpts || []).some(function (e) { return e.source_id === s.id; });
       }).length;
+      return { id: s.id, title: s.title, count: n };
+    });
+    var spools = (DATA.spools || []).map(function (s) {
+      var n = items.filter(function (it) { return originMount(it) === s.id; }).length;
       return { id: s.id, title: s.title, count: n };
     });
     var freeformN = items.filter(function (it) {
@@ -162,15 +204,21 @@
     }
 
     var html = '<div class="conv-facet-group"><div class="conv-facet-head">Scope</div>' +
-      row("all", null, "All effective", items.length, "") +
+      row("all", null, "All", items.length, "") +
       row("scope", "shared", "Shared (conventions.toml)", shN, "") +
       row("scope", "thread", "Thread-local (" + esc(threadSlug) + ")", thN, "") +
       '</div>';
 
+    if (spools.length) {
+      html += '<div class="conv-facet-group"><div class="conv-facet-head">By spool</div>';
+      spools.forEach(function (s) { html += row("spool", s.id, '<code>' + esc(s.title) + '</code>', s.count, ""); });
+      html += '</div>';
+    }
+
     if (srcs.length || freeformN) {
-      html += '<div class="conv-facet-group"><div class="conv-facet-head">By paper (Rosetta)</div>';
+      html += '<div class="conv-facet-group"><div class="conv-facet-head">By source</div>';
       srcs.forEach(function (s) { html += row("source", s.id, esc(s.title), s.count, ""); });
-      if (freeformN) html += row("source", "__freeform__", "Other cited papers (unlinked)", freeformN, "");
+      if (freeformN) html += row("source", "__freeform__", "Other cited sources (unlinked)", freeformN, "");
       html += '</div>';
     }
 
@@ -180,11 +228,11 @@
       html += '</div>';
     }
 
-    html += '<div class="conv-facet-group"><div class="conv-facet-head">Hygiene &amp; macros</div>' +
+    html += '<div class="conv-facet-group"><div class="conv-facet-head">Status</div>' +
       row("hygiene", "override", "Overrides", ovN, ovN ? "warn" : "") +
       row("hygiene", "unused", "Unused", unN, "") +
       row("hygiene", "macros", "KaTeX macros", mcN, mcN ? "link" : "") +
-      row("hygiene", "flagged", "OCR / suspect SRC", flN, flN ? "err" : "") +
+      row("hygiene", "flagged", "Flagged excerpts", flN, flN ? "err" : "") +
       '</div>';
 
     menu.innerHTML = html;
@@ -207,6 +255,8 @@
       : it.scope === "thread"
         ? '<span class="conv-entry-local">local</span>'
         : "";
+    var oMount = originMount(it);
+    var originCue = oMount ? '<span class="conv-entry-origin">from @' + esc(oMount) + '</span>' : "";
 
     var flagCode = "", flagTone = "";
     (it.excerpts || []).forEach(function (e) {
@@ -225,9 +275,9 @@
     } else if (!it.excerpts || !it.excerpts.length) {
       usageTxt = it.cards.length + (it.cards.length === 1 ? " card" : " cards");
     } else if (!it.cards || !it.cards.length) {
-      usageTxt = it.excerpts.length + " SRC";
+      usageTxt = it.excerpts.length + (it.excerpts.length === 1 ? " excerpt" : " excerpts");
     } else {
-      usageTxt = it.cards.length + (it.cards.length === 1 ? " card" : " cards") + " · " + it.excerpts.length + " SRC";
+      usageTxt = it.cards.length + (it.cards.length === 1 ? " card" : " cards") + " · " + it.excerpts.length + (it.excerpts.length === 1 ? " excerpt" : " excerpts");
     }
     var usageHtml = '<div class="conv-entry-usage' + (uses === 0 ? " is-unused" : "") + '">' + flagHtml + '<span>' + esc(usageTxt) + '</span></div>';
 
@@ -257,7 +307,7 @@
     return '<div' + idAttr + ' class="' + cls + '" data-conv-key="' + esc(it.key) + '" role="button" tabindex="0">' +
       '<div class="conv-entry-gutter">' +
         '<div class="conv-entry-sym">' + it.symbol_html + '</div>' +
-        '<div class="conv-entry-meta"><span class="conv-entry-key">' + esc(it.key) + '</span>' + macroHtml + scopeCue + '</div>' +
+        '<div class="conv-entry-meta"><span class="conv-entry-key">' + esc(it.key) + '</span>' + macroHtml + scopeCue + originCue + '</div>' +
       '</div>' +
       '<div class="conv-entry-body">' + bodyHtml + '</div>' +
     '</div>';
@@ -369,22 +419,29 @@
         html += '<div class="conv-empty-slice">No conventions match the current filter.</div>';
       }
     } else if (byPaper) {
-      html += '<div class="conv-index-head"><div><h1>Conventions by paper</h1><p class="small muted">Grouped by linked Library sources with source notation promoted above definitions.</p></div></div>';
+      html += '<div class="conv-index-head"><div><h1>Conventions by source</h1><p class="small muted">Grouped by linked Library sources and spools.</p></div></div>';
       var seen = {};
       var secs = [];
+      (DATA.spools || []).forEach(function (sp) {
+        var rows = list.filter(function (it) { return originMount(it) === sp.id; });
+        if (rows.length) {
+          rows.forEach(function (r) { seen[r.key] = true; });
+          secs.push({ title: "Spool " + sp.title, sub: rows.length + (rows.length === 1 ? " adopted symbol" : " adopted symbols"), href: sp.href, rows: rows });
+        }
+      });
       (DATA.sources || []).forEach(function (src) {
         var rows = list.filter(function (it) {
           return (it.excerpts || []).some(function (e) { return e.source_id === src.id; });
         });
         if (rows.length) {
           rows.forEach(function (r) { seen[r.key] = true; });
-          secs.push({ title: src.title, sub: rows.length + " linked via SRC", href: src.href, rows: rows });
+          secs.push({ title: src.title, sub: rows.length + (rows.length === 1 ? " linked excerpt" : " linked excerpts"), href: src.href, rows: rows });
         }
       });
       var freeform = list.filter(function (it) { return !seen[it.key] && it.source_notation_html; });
-      if (freeform.length) secs.push({ title: "Other cited papers (unlinked)", sub: freeform.length + " entries", href: null, rows: freeform });
+      if (freeform.length) secs.push({ title: "Other cited sources (unlinked)", sub: freeform.length + (freeform.length === 1 ? " entry" : " entries"), href: null, rows: freeform });
       var nativeOnly = list.filter(function (it) { return !seen[it.key] && !it.source_notation_html; });
-      if (nativeOnly.length) secs.push({ title: "Workspace-native", sub: nativeOnly.length + " entries", href: null, rows: nativeOnly });
+      if (nativeOnly.length) secs.push({ title: "Workspace-native", sub: nativeOnly.length + (nativeOnly.length === 1 ? " entry" : " entries"), href: null, rows: nativeOnly });
 
       if (!secs.length) {
         html += '<div class="conv-empty-slice">No conventions match the current filter.</div>';
@@ -404,15 +461,20 @@
       if (state.facet.kind === "scope") {
         hTitle = state.facet.value === "shared" ? "Workspace shared" : "Thread-local (" + threadSlug + ")";
         hSub = state.facet.value === "shared" ? "<code>conventions.toml</code>" : "<code>threads/" + esc(threadSlug) + "/conventions.toml</code>";
+      } else if (state.facet.kind === "spool") {
+        var spInfo = (DATA.spools || []).find(function (s) { return s.id === state.facet.value; });
+        hTitle = "Adopted from @" + state.facet.value;
+        hSub = list.length + (list.length === 1 ? " symbol" : " symbols") + " adopted from spool <code>@" + esc(state.facet.value) + "</code>." +
+          (spInfo ? ' <a href="' + esc(spInfo.href) + '">Open in Spools &rarr;</a>' : "");
       } else if (state.facet.kind === "thread") {
         hTitle = "Used in " + state.facet.value;
-        hSub = list.length + " conventions referenced by cards in <code>" + esc(state.facet.value) + "</code>.";
+        hSub = list.length + (list.length === 1 ? " convention" : " conventions") + " referenced by cards in <code>" + esc(state.facet.value) + "</code>.";
       } else if (state.facet.kind === "hygiene") {
         var m = {
           override: ["Shadowed overrides", "Superseding <code>conventions.toml</code> in <code>" + esc(threadSlug) + "</code>."],
           unused: ["Unused conventions", "Not referenced by any card or Library excerpt."],
           macros: ["Conventions with KaTeX macros", "Active custom commands loaded across cards and manuscripts."],
-          flagged: ["Linked to OCR / suspect SRC", "Review upstream excerpt status in Library."]
+          flagged: ["Flagged excerpts", "Review upstream excerpt status in Library."]
         }[state.facet.value] || ["Filtered conventions", ""];
         hTitle = m[0];
         hSub = m[1];
@@ -496,11 +558,22 @@
     var srcHtml = cur.source_notation_html
       ? '<div class="conv-det-sec"><div class="conv-det-label">Source notation</div><div class="conv-det-src">' + cur.source_notation_html + '</div></div>'
       : "";
+    var oMount = originMount(cur);
+    var originHtml = cur.origin
+      ? '<div class="conv-det-origin small muted">Adopted from <code>' + esc(cur.origin) + '</code>' +
+        (oMount ? ' &middot; <a href="' + esc(spoolHrefForMount(oMount)) + '">Open @' + esc(oMount) + ' in Spools &rarr;</a>' : '') + '</div>'
+      : "";
+    var texExp = cur.tex || cur.macro_exp || "";
+    var texLineHtml = texExp
+      ? '<div class="conv-det-sec"><div class="conv-det-label">TeX expansion</div><div class="small mono"><code>' +
+        esc((cur.macro_cmd ? cur.macro_cmd + " -> " : "") + texExp) + '</code></div></div>'
+      : "";
 
+    var copyTexPayload = (cur.raw_symbol_tex && cur.raw_symbol_tex.trim()) ? cur.raw_symbol_tex : (texExp || cur.symbol_tex);
     var actionBtns =
       '<button type="button" class="btn ctrl-sm" id="conv-copy-tex">Copy TeX</button>' +
       '<button type="button" class="btn ctrl-sm" id="conv-copy-key">Copy key</button>';
-    if (cur.macro_cmd) {
+    if (cur.macro_cmd && cur.macro_cmd !== copyTexPayload) {
       actionBtns += '<button type="button" class="btn ctrl-sm conv-mono" id="conv-copy-macro">' + esc(cur.macro_cmd) + '</button>';
     }
     if (!readOnly && cur.scope === "shared") {
@@ -543,7 +616,7 @@
           crossCards.map(function (c) { return cardLink(c, true); }).join("") + '</div>';
       }
       if (excerpts.length) {
-        impactHtml += '<div class="conv-ref-group"><div class="conv-det-label">Library SRC excerpts (' + excerpts.length + ')</div>' +
+        impactHtml += '<div class="conv-ref-group"><div class="conv-det-label">Library excerpts (' + excerpts.length + ')</div>' +
           excerpts.map(exLink).join("") + '</div>';
       }
     }
@@ -553,15 +626,16 @@
         '<div class="conv-det-sym">' + cur.symbol_html + '</div>' +
         '<div class="conv-det-meta"><code>' + esc(cur.key) + '</code> &middot; <span>' + esc(scopeText) + '</span></div>' +
       '</div>' +
+      originHtml +
       '<div class="conv-det-def">' + cur.definition_html + '</div>' +
-      shadowHtml + srcHtml +
+      texLineHtml + shadowHtml + srcHtml +
       '<div class="conv-det-actions">' + actionBtns + '</div>' +
       '<div class="conv-det-sec conv-det-impact">' + impactHtml + '</div>';
 
     renderMath(panel);
 
     var cpTex = document.getElementById("conv-copy-tex");
-    if (cpTex) cpTex.addEventListener("click", function () { copyAutocrankRef(cpTex, cur.symbol_tex); });
+    if (cpTex) cpTex.addEventListener("click", function () { copyAutocrankRef(cpTex, copyTexPayload); });
     var cpKey = document.getElementById("conv-copy-key");
     if (cpKey) cpKey.addEventListener("click", function () { copyAutocrankRef(cpKey, 'conventions = ["' + cur.key + '"]'); });
     var cpMac = document.getElementById("conv-copy-macro");
@@ -614,8 +688,15 @@
   function updateFormPreview(symEl, defEl, macEl, outEl) {
     if (!outEl) return;
     var sym = (symEl && symEl.value || "").trim(), def = (defEl && defEl.value || "").trim();
-    if (!sym && !def) { outEl.innerHTML = '<span class="muted">Type symbol and definition...</span>'; return; }
-    var extra = parseMacroInput(macEl && macEl.value), symHtml = '<span class="conv-live-sym">' + esc(sym).replace(/\r?\n/g, "<br>") + '</span> ';
+    var extra = parseMacroInput(macEl && macEl.value);
+    var dispSym = sym;
+    if (!dispSym && extra) {
+      var mCmd = Object.keys(extra)[0];
+      var mExp = extra[mCmd] || "";
+      dispSym = /#[1-9]/.test(mExp) ? mCmd : ("$" + mExp + "$");
+    }
+    if (!dispSym && !def) { outEl.innerHTML = '<span class="muted">Type symbol and definition...</span>'; return; }
+    var symHtml = dispSym ? ('<span class="conv-live-sym">' + esc(dispSym).replace(/\r?\n/g, "<br>") + '</span> ') : "";
     var fallback = function () { outEl.innerHTML = symHtml + esc(def); renderMath(outEl, extra); };
     if (readOnly || !def || typeof fetch !== "function" || !window.Autocrank.csrf) { fallback(); return; }
     var seq = ++pvSeq;
@@ -656,11 +737,27 @@
     document.getElementById("conv-edit-key").value = cur.key;
     document.getElementById("conv-edit-key-label").textContent = cur.key;
     document.getElementById("conv-edit-file-label").textContent = fileLbl;
+    var texHidden = document.getElementById("conv-edit-tex");
+    var typstHidden = document.getElementById("conv-edit-typst");
+    var originHidden = document.getElementById("conv-edit-origin");
+    var originRow = document.getElementById("conv-edit-origin-row");
+    if (texHidden) texHidden.value = src.tex || "";
+    if (typstHidden) typstHidden.value = src.typst || "";
+    if (originHidden) originHidden.value = src.origin || "";
+    if (originRow) {
+      if (src.origin) {
+        originRow.hidden = false;
+        originRow.innerHTML = 'Adopted from <code>' + esc(src.origin) + '</code> (preserved on save)';
+      } else {
+        originRow.hidden = true;
+        originRow.textContent = "";
+      }
+    }
     var symEl = document.getElementById("conv-edit-symbol");
     var defEl = document.getElementById("conv-edit-def");
     var srcEl = document.getElementById("conv-edit-src");
     var macEl = document.getElementById("conv-edit-macro");
-    symEl.value = src.symbol_tex || "";
+    symEl.value = (src.raw_symbol_tex !== undefined && src.raw_symbol_tex !== null) ? src.raw_symbol_tex : (src.symbol_tex || "");
     defEl.value = src.definition_tex || "";
     srcEl.value = src.source_notation_tex || "";
     macEl.value = (src.macro_cmd && src.macro_exp) ? (src.macro_cmd + "=" + src.macro_exp) : "";
@@ -685,12 +782,14 @@
           submitDelete(cur.scope === "shared" ? "shared" : "thread", cur.key);
         });
       } else if (totalUses(cur) > 0) {
-        leftSlot.textContent = totalUses(cur) + " active refs";
+        var nUses = totalUses(cur);
+        leftSlot.textContent = nUses + (nUses === 1 ? " active reference" : " active references");
       } else {
         leftSlot.textContent = "";
       }
     }
 
+    if (formEditorScope) formEditorScope.syncAll();
     updateFormPreview(symEl, defEl, macEl, document.getElementById("conv-edit-preview"));
   }
 
@@ -723,7 +822,8 @@
 
     var listHtml = withMac.length
       ? '<div class="conv-macro-list">' + withMac.map(function (it) {
-          return '<button type="button" class="conv-macro-row" data-jump-key="' + esc(it.key) + '">' +
+          var tip = it.macro_cmd + ' -> ' + it.macro_exp;
+          return '<button type="button" class="conv-macro-row" data-jump-key="' + esc(it.key) + '" title="' + esc(tip) + '">' +
             '<span class="conv-macro-left"><span class="conv-macro-sym">' + it.symbol_html + '</span><code>' + esc(it.macro_cmd) + ' &rarr; ' + esc(it.macro_exp) + '</code></span>' +
             '<span class="conv-macro-key">' + esc(it.key) + '</span></button>';
         }).join("") + '</div>'
@@ -837,6 +937,8 @@
     window.Autocrank.dirtyScope("ledger", true);
   }
 
+  var lastSetupScope = "thread";
+
   function populateSetupForm() {
     if (readOnly) return;
     var scEl = document.getElementById("conv-setup-scope");
@@ -848,6 +950,7 @@
     var impEl = document.getElementById("conv-setup-impact");
     var fileEl = document.getElementById("conv-setup-file-label");
     if (!scEl || !saEl || !defEl) return;
+    lastSetupScope = scEl.value;
     var isShared = scEl.value === "shared";
     saEl.value = isShared ? (ambient.root_assumptions || "") : (ambient.thread_assumptions || "");
     if (repWrap) repWrap.hidden = isShared;
@@ -856,18 +959,33 @@
     defEl.value = Object.keys(defs).map(function (k) { return k + " = " + defs[k]; }).join("\n");
     if (inhEl) {
       var rSa = (ambient.root_assumptions || "").trim();
+      var rSaHtml = (ambient.root_assumptions_html || "").trim();
       var rDefs = ambient.root_defaults || {};
       var rKeys = Object.keys(rDefs);
       if (!isShared && (rSa || rKeys.length)) {
         var bits = [];
-        if (rSa) bits.push('<div class="small">' + esc(rSa) + "</div>");
+        if (rSaHtml) bits.push('<div class="small conv-ambient-sa">' + rSaHtml + "</div>");
+        else if (rSa) bits.push('<div class="small">' + esc(rSa) + "</div>");
         if (rKeys.length) {
           bits.push('<div class="conv-ambient-defs">' + rKeys.map(function (k) {
             return '<span class="conv-def-pair"><code>' + esc(k) + "</code> = <span>" + esc(rDefs[k]) + "</span></span>";
           }).join("") + "</div>");
         }
-        inhEl.innerHTML = '<div class="small muted">Inherited from workspace root (<code>conventions.toml</code>):</div>' + bits.join("");
+        inhEl.innerHTML =
+          '<div class="conv-setup-inherited-head">' +
+            '<span class="small muted">Inherited from workspace root (<code>conventions.toml</code>):</span>' +
+            '<button type="button" class="btn-link small" id="conv-edit-root-setup">Edit shared root</button>' +
+          '</div>' + bits.join("");
         inhEl.hidden = false;
+        renderMath(inhEl);
+        var editRootBtn = document.getElementById("conv-edit-root-setup");
+        if (editRootBtn) {
+          editRootBtn.addEventListener("click", function () {
+            if (!confirmDiscardConvEdits("You have unsaved setup edits. Discard them and switch to shared root?")) return;
+            scEl.value = "shared";
+            populateSetupForm();
+          });
+        }
       } else {
         inhEl.hidden = true;
         inhEl.innerHTML = "";
@@ -878,7 +996,8 @@
     if (impEl) {
       var act = isShared ? (ambient.root_active_cards || 0) : (ambient.thread_active_cards || 0);
       var lck = isShared ? (ambient.root_locked_cards || 0) : (ambient.thread_locked_cards || 0);
-      impEl.textContent = "Scope covers " + act + " active card(s)" + (lck ? " (" + lck + " locked)" : "") + ". Changing standing setup or defaults marks verified proofs in scope stale.";
+      var cardWord = act === 1 ? "active card" : "active cards";
+      impEl.textContent = "Scope covers " + act + " " + cardWord + (lck ? " (" + lck + " locked)" : "") + ". Changing standing setup or defaults marks verified proofs in scope stale.";
     }
   }
 
@@ -890,21 +1009,48 @@
       panel.innerHTML = '<div class="conv-empty-slice">No convention conflicts with cited sources.</div>';
       return;
     }
-    panel.innerHTML = '<div class="conv-det-label">Cross-scope [defaults] conflicts (' + list.length + ')</div>' +
+    var hasDefaults = list.some(function (c) { return c.kind !== "symbol"; });
+    var headAction = (!readOnly && hasDefaults)
+      ? '<button type="button" class="btn ctrl-sm" id="conv-conflicts-edit-setup">Edit setup</button>'
+      : "";
+    panel.innerHTML =
+      '<div class="conv-macro-head" style="margin-bottom:8px">' +
+        '<span class="conv-det-label" style="margin:0">Convention conflicts (' + list.length + ')</span>' +
+        headAction +
+      '</div>' +
       list.map(function (c) {
         var rLbl = c.right_href
           ? '<a href="' + esc(c.right_href) + '">' + esc(c.right_label) + '</a>'
           : esc(c.right_label);
+        var lLbl = c.left_anchor
+          ? '<a href="#' + esc(c.left_anchor) + '" data-jump-anchor="' + esc(c.left_anchor) + '">' + esc(c.left_label) + '</a>'
+          : esc(c.left_label);
+        var kindTag = c.kind === "symbol" ? '<span class="small muted"> · symbol</span>' : '<span class="small muted"> · default</span>';
         return '<div class="conv-warn-strip">' +
-          '<div class="conv-warn-title"><code>' + esc(c.key) + '</code></div>' +
-          '<div class="conv-warn-body">' + esc(c.left_label) + ': <code>' + esc(c.left_value) + '</code><br>' +
+          '<div class="conv-warn-title"><code>' + esc(c.key) + '</code>' + kindTag + '</div>' +
+          '<div class="conv-warn-body">' + lLbl + ': <code>' + esc(c.left_value) + '</code><br>' +
           rLbl + ': <code>' + esc(c.right_value) + '</code></div></div>';
       }).join("");
+    var esBtn = document.getElementById("conv-conflicts-edit-setup");
+    if (esBtn) esBtn.addEventListener("click", openSetup);
+    panel.querySelectorAll("a[data-jump-anchor]").forEach(function (a) {
+      a.addEventListener("click", function (ev) {
+        var anc = a.getAttribute("data-jump-anchor") || "";
+        var key = anc.indexOf("shared-conv-") === 0 ? anc.slice(12) : (anc.indexOf("conv-") === 0 ? anc.slice(5) : "");
+        if (key && findItem(key)) {
+          ev.preventDefault();
+          selectConv(key, true);
+          setTab("details");
+        }
+      });
+    });
   }
 
   function openSetup() {
     if (readOnly) return;
-    if ((state.tab === "edit" || state.tab === "new") && !confirmDiscardConvEdits("You have unsaved convention edits. Discard them and open standing setup?")) return;
+    if ((state.tab === "edit" || state.tab === "new" || state.tab === "setup") && state.tab !== "setup") {
+      if (!confirmDiscardConvEdits("You have unsaved convention edits. Discard them and open standing setup?")) return;
+    }
     var scEl = document.getElementById("conv-setup-scope");
     if (scEl) {
       var hasThread = !!((ambient.thread_assumptions || "").trim()) || Object.keys(ambient.thread_defaults || {}).length > 0;
@@ -983,7 +1129,7 @@
   function openEdit(target) {
     if (readOnly || !curItem()) return;
     var nextTarget = target || "effective";
-    if ((state.tab === "edit" && state.editTarget !== nextTarget) || state.tab === "new") {
+    if ((state.tab === "edit" && state.editTarget !== nextTarget) || state.tab === "new" || state.tab === "setup") {
       if (!confirmDiscardConvEdits("You have unsaved convention edits. Discard them and open editor?")) return;
     }
     state.editTarget = nextTarget;
@@ -998,7 +1144,7 @@
 
   function openNew() {
     if (readOnly) return;
-    if (state.tab === "edit" && !confirmDiscardConvEdits("You have unsaved convention edits. Discard them and create a new convention?")) return;
+    if ((state.tab === "edit" || state.tab === "setup") && !confirmDiscardConvEdits("You have unsaved convention edits. Discard them and create a new convention?")) return;
     state.tab = "new";
     state.armedAction = null;
     ensureRightRailOpen();
@@ -1069,10 +1215,22 @@
   // Guard SSE auto-reload whenever editing any input/textarea in Edit, New, or Setup forms
   ["conv-edit-form", "conv-new-form", "conv-setup-form"].forEach(function (fid) {
     var f = document.getElementById(fid);
-    if (f) f.addEventListener("input", function () { window.Autocrank.dirtyScope("ledger", true); });
+    if (f) f.addEventListener("input", function (ev) {
+      if (ev.target && ev.target.getAttribute && ev.target.getAttribute("data-no-dirty") === "1") return;
+      if (ev.target && ev.target.id === "conv-setup-scope") return;
+      window.Autocrank.dirtyScope("ledger", true);
+    });
   });
   var setupScope = document.getElementById("conv-setup-scope");
-  if (setupScope) setupScope.addEventListener("change", populateSetupForm);
+  if (setupScope) setupScope.addEventListener("change", function () {
+    if (window.Autocrank.dirty && state.tab === "setup") {
+      if (!confirmDiscardConvEdits("You have unsaved setup edits. Discard them and switch scope?")) {
+        setupScope.value = lastSetupScope;
+        return;
+      }
+    }
+    populateSetupForm();
+  });
   var defAxis = document.getElementById("conv-def-axis");
   if (defAxis) defAxis.addEventListener("change", syncDefaultAxisPicker);
   var defAdd = document.getElementById("conv-def-add");
@@ -1126,7 +1284,7 @@
     if (ev.key === "Escape") {
       if (state.sliceOpen) { closeSliceMenu(); return; }
       if (typing) { t.blur(); return; }
-      if (state.tab === "edit" || state.tab === "new") { setTab("details"); return; }
+      if (state.tab === "edit" || state.tab === "new" || state.tab === "setup") { setTab("details"); return; }
       return;
     }
     if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
@@ -1189,15 +1347,16 @@
   window.addEventListener("resize", function () { var r = document.getElementById("conv-index-root"); if (r) r.dataset.gutterW = "0"; clearTimeout(gutterTimer); gutterTimer = setTimeout(resyncGutter, 100); });
   if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") document.fonts.ready.then(resyncGutter);
   function boot() {
-    initSelection(); syncToolbar(); renderIndex(); syncTabs();
+    initSelection(); syncToolbar(); renderIndex();
     if (!readOnly && window.Autocrank.mdEditor) {
-      var railRoot = document.getElementById("conv-right-rail") || document.body;
+      var railRoot = document.getElementById("conv-inspector") || document.body;
       formEditorScope = window.Autocrank.mdEditor.mount(railRoot, {
         selector: "#conv-edit-symbol, #conv-edit-def, #conv-new-symbol, #conv-new-def",
         autoHeight: true,
         ac: { slash: false, macros: true }
       });
     }
+    syncTabs();
     var hk = parseHashKey(), el = hk ? document.querySelector('.conv-entry[data-conv-key="' + CSS.escape(hk) + '"]') : null;
     if (el) el.scrollIntoView({ block: "center" });
   }

@@ -29,6 +29,7 @@ struct ConvExcerptRef {
 
 #[derive(Serialize)]
 struct ConvShadowedShared {
+    raw_symbol_tex: String,
     symbol_tex: String,
     symbol_html: String,
     definition_tex: String,
@@ -48,6 +49,7 @@ struct ConvItemPayload {
     /// `"shared"` | `"thread"` | `"override"`
     scope: &'static str,
     anchor: String,
+    raw_symbol_tex: String,
     symbol_tex: String,
     symbol_html: String,
     definition_tex: String,
@@ -73,9 +75,12 @@ struct SourceSummary {
 
 #[derive(Serialize)]
 struct LedgerConflictPayload {
+    /// `"default"` | `"symbol"`
+    kind: &'static str,
     key: String,
     left_label: String,
     left_value: String,
+    left_anchor: Option<String>,
     right_label: String,
     right_value: String,
     right_href: Option<String>,
@@ -91,6 +96,7 @@ struct CoreDefaultAxisPayload {
 #[derive(Serialize)]
 struct AmbientScopePayload {
     root_assumptions: String,
+    root_assumptions_html: String,
     thread_assumptions: String,
     replace_root: bool,
     effective_assumptions_html: String,
@@ -111,11 +117,31 @@ struct LedgerPayload {
     read_only: bool,
     threads: Vec<String>,
     sources: Vec<SourceSummary>,
+    spools: Vec<SourceSummary>,
     ambient: AmbientScopePayload,
     items: Vec<ConvItemPayload>,
 }
 
 use super::ledger_sym::render_convention_symbol_html;
+
+fn render_conv_symbol(cv: &Convention, key: &str) -> String {
+    if cv.symbol.trim().is_empty()
+        && let Some((cmd, exp)) = cv.effective_tex_macro(key)
+    {
+        let has_args = (1..=9).any(|d| exp.contains(&format!("#{d}")));
+        if has_args {
+            return format!("<code>{}</code>", escape_html(&cmd));
+        }
+        return render_convention_symbol_html(&format!("${exp}$"));
+    }
+    render_convention_symbol_html(&cv.display_symbol(key))
+}
+
+fn origin_mount_name(origin: Option<&str>) -> Option<&str> {
+    let raw = origin?.trim().strip_prefix('@')?;
+    let (mount, _) = raw.split_once('/')?;
+    if mount.is_empty() { None } else { Some(mount) }
+}
 
 fn short_source_title(citation: &str, id: &str) -> String {
     let trimmed = citation.trim();
@@ -157,8 +183,9 @@ fn build_shadowed(
     let disp_sym = cv.display_symbol(key);
     let eff_mac = cv.effective_tex_macro(key);
     ConvShadowedShared {
-        symbol_tex: disp_sym.clone(),
-        symbol_html: render_convention_symbol_html(&disp_sym),
+        raw_symbol_tex: cv.symbol.clone(),
+        symbol_tex: disp_sym,
+        symbol_html: render_conv_symbol(cv, key),
         definition_tex: cv.definition.clone(),
         definition_html: maybe_rewrite(render_markdown_in_workspace(
             &cv.definition,
@@ -222,7 +249,21 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
         format!(r#"<span class="conv-flag {flag_cls}">{flag_code}</span>"#)
     };
 
+    let origin_cue = origin_mount_name(it.origin.as_deref())
+        .map(|m| {
+            format!(
+                r#"<span class="conv-entry-origin">from @{}</span>"#,
+                escape_html(m)
+            )
+        })
+        .unwrap_or_default();
+
     let total = it.cards.len() + it.excerpts.len();
+    let ex_word = if it.excerpts.len() == 1 {
+        "excerpt"
+    } else {
+        "excerpts"
+    };
     let usage_label = if total == 0 {
         "unused".to_string()
     } else if it.excerpts.is_empty() {
@@ -232,10 +273,10 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
             if it.cards.len() == 1 { "card" } else { "cards" }
         )
     } else if it.cards.is_empty() {
-        format!("{} SRC", it.excerpts.len())
+        format!("{} {ex_word}", it.excerpts.len())
     } else {
         format!(
-            "{} {} · {} SRC",
+            "{} {} · {} {ex_word}",
             it.cards.len(),
             if it.cards.len() == 1 { "card" } else { "cards" },
             it.excerpts.len()
@@ -261,7 +302,7 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
   <div class="conv-entry-gutter">
     <div class="conv-entry-sym">{sym}</div>
     <div class="conv-entry-meta">
-      <span class="conv-entry-key">{k_esc}</span>{macro_html}{scope_cue}
+      <span class="conv-entry-key">{k_esc}</span>{macro_html}{scope_cue}{origin_cue}
     </div>
   </div>
   <div class="conv-entry-body">
@@ -425,8 +466,9 @@ fn build_ledger_items_and_sources(
             key: key.clone(),
             scope,
             anchor,
-            symbol_tex: disp_sym.clone(),
-            symbol_html: render_convention_symbol_html(&disp_sym),
+            raw_symbol_tex: cv.symbol.clone(),
+            symbol_tex: disp_sym,
+            symbol_html: render_conv_symbol(cv, &key),
             definition_tex: cv.definition.clone(),
             definition_html: maybe_rewrite(render_markdown_in_workspace(
                 &cv.definition,
@@ -449,6 +491,71 @@ fn build_ledger_items_and_sources(
     (items, active_sources.into_values().collect())
 }
 
+fn collect_spool_symbol_conflicts(
+    eff_convs: &BTreeMap<String, (&Convention, bool, bool)>,
+    mount: &str,
+    item_ref: &str,
+    item_href: &str,
+    sc: &crate::spool::SpoolScope,
+    seen: &mut std::collections::BTreeSet<(String, String)>,
+    out: &mut Vec<LedgerConflictPayload>,
+) {
+    for sym in sc.symbols.values() {
+        let Some((cv, is_shared, _)) = eff_convs.get(&sym.stem) else {
+            continue;
+        };
+        let local_tex = cv
+            .effective_tex_macro(&sym.stem)
+            .map(|(_, e)| e)
+            .unwrap_or_else(|| cv.tex.clone().unwrap_or_default());
+        let local_tex_t = local_tex.trim();
+        let spool_tex_t = sym.tex.trim();
+        let local_def = cv.definition.trim();
+        let spool_def = sym.definition.trim();
+        let same_tex = local_tex_t == spool_tex_t;
+        let same_def = local_def == spool_def || spool_def.is_empty();
+        if same_tex && same_def {
+            continue;
+        }
+        let expected_origin = format!("@{mount}/{}", sym.stem);
+        let already_aliased = eff_convs
+            .values()
+            .any(|(c, _, _)| c.origin.as_deref() == Some(expected_origin.as_str()));
+        if already_aliased || !seen.insert((mount.to_string(), sym.stem.clone())) {
+            continue;
+        }
+        let left_anchor = if *is_shared {
+            format!("shared-conv-{}", sym.stem)
+        } else {
+            format!("conv-{}", sym.stem)
+        };
+        let left_val = if !local_tex_t.is_empty() {
+            local_tex_t.to_string()
+        } else {
+            local_def.to_string()
+        };
+        let right_val = if !spool_tex_t.is_empty() {
+            spool_tex_t.to_string()
+        } else {
+            spool_def.to_string()
+        };
+        out.push(LedgerConflictPayload {
+            kind: "symbol",
+            key: format!("\\{}", sym.stem),
+            left_label: if *is_shared {
+                "shared conventions".to_string()
+            } else {
+                "thread conventions".to_string()
+            },
+            left_value: left_val,
+            left_anchor: Some(left_anchor),
+            right_label: item_ref.to_string(),
+            right_value: right_val,
+            right_href: Some(item_href.to_string()),
+        });
+    }
+}
+
 fn build_ambient_scope_payload(
     ws: &Workspace,
     td: &ThreadData,
@@ -456,16 +563,28 @@ fn build_ambient_scope_payload(
 ) -> AmbientScopePayload {
     let eff =
         crate::conventions::resolve_thread_ambient_scope(&ws.conventions, Some(&td.conventions));
-    let eff_html = match eff.standing_assumptions.as_deref() {
-        Some(sa) => {
-            let rendered = render_markdown_in_workspace(sa, ws, &td.slug);
-            if is_static {
-                crate::markdown::rewrite_html_links(&rendered, 3)
-            } else {
-                rendered
-            }
+    let render_md = |text: &str| -> String {
+        let rendered = render_markdown_in_workspace(text, ws, &td.slug);
+        if is_static {
+            crate::markdown::rewrite_html_links(&rendered, 3)
+        } else {
+            rendered
         }
-        None => String::new(),
+    };
+    let eff_html = eff
+        .standing_assumptions
+        .as_deref()
+        .map(render_md)
+        .unwrap_or_default();
+    let root_assumptions_raw = ws
+        .conventions
+        .standing_assumptions
+        .clone()
+        .unwrap_or_default();
+    let root_assumptions_html = if root_assumptions_raw.trim().is_empty() {
+        String::new()
+    } else {
+        render_md(root_assumptions_raw.trim())
     };
 
     let link_for = |abs: String| -> String {
@@ -479,7 +598,11 @@ fn build_ambient_scope_payload(
         }
     };
 
+    let eff_convs = ws.effective_conventions(&td.slug);
     let mut cited_scopes: Vec<(String, crate::conventions::EffectiveAmbientScope)> = Vec::new();
+    let mut symbol_conflicts: Vec<LedgerConflictPayload> = Vec::new();
+    let mut seen_sym_conflicts: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
     let mut href_by_label: BTreeMap<String, String> = BTreeMap::new();
     let mut seen_refs = std::collections::BTreeSet::new();
     let mut spool_readers: std::collections::HashMap<String, Option<crate::spool::SpoolReader>> =
@@ -507,13 +630,23 @@ fn build_ambient_scope_payload(
                 if let Some(reader) = reader_opt
                     && let Ok(Some(item)) = reader.get_item(item_id)
                     && let Ok(sc) = reader.get_scope(&item.scope_id)
-                    && !sc.defaults.is_empty()
                 {
-                    href_by_label.insert(
-                        dedup_key.clone(),
-                        link_for(format!("/library/@{mount}/{item_id}")),
-                    );
-                    cited_scopes.push((dedup_key, sc.to_ambient_scope()));
+                    let item_href = link_for(format!("/library/@{mount}/{item_id}"));
+                    if !sc.defaults.is_empty() {
+                        href_by_label.insert(dedup_key.clone(), item_href.clone());
+                        cited_scopes.push((dedup_key.clone(), sc.to_ambient_scope()));
+                    }
+                    if !sc.symbols.is_empty() {
+                        collect_spool_symbol_conflicts(
+                            &eff_convs,
+                            mount,
+                            &dedup_key,
+                            &item_href,
+                            &sc,
+                            &mut seen_sym_conflicts,
+                            &mut symbol_conflicts,
+                        );
+                    }
                 }
                 continue;
             }
@@ -558,20 +691,23 @@ fn build_ambient_scope_payload(
         &eff,
         &cited_scopes,
     );
-    let conflicts = raw_conflicts
+    let mut conflicts: Vec<LedgerConflictPayload> = raw_conflicts
         .into_iter()
         .map(|c| {
             let right_href = href_by_label.get(&c.right_scope).cloned();
             LedgerConflictPayload {
+                kind: "default",
                 key: c.key,
                 left_label: c.left_scope,
                 left_value: c.left_value,
+                left_anchor: None,
                 right_label: c.right_scope,
                 right_value: c.right_value,
                 right_href,
             }
         })
         .collect();
+    conflicts.extend(symbol_conflicts);
 
     let count_thread = |t: &ThreadData| -> (usize, usize) {
         let mut active = 0usize;
@@ -599,11 +735,8 @@ fn build_ambient_scope_payload(
     }
 
     AmbientScopePayload {
-        root_assumptions: ws
-            .conventions
-            .standing_assumptions
-            .clone()
-            .unwrap_or_default(),
+        root_assumptions: root_assumptions_raw,
+        root_assumptions_html,
         thread_assumptions: td
             .conventions
             .standing_assumptions
@@ -832,12 +965,16 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     <input type="hidden" name="csrf" value="{csrf}" />
     <input type="hidden" name="scope" id="conv-edit-scope" value="shared" />
     <input type="hidden" name="key" id="conv-edit-key" value="" />
+    <input type="hidden" name="tex" id="conv-edit-tex" value="" />
+    <input type="hidden" name="typst" id="conv-edit-typst" value="" />
+    <input type="hidden" name="origin" id="conv-edit-origin" value="" />
     <div class="conv-form-head">
       <code id="conv-edit-key-label"></code>
       <span class="small muted" id="conv-edit-file-label"></span>
     </div>
+    <div class="small muted" id="conv-edit-origin-row" hidden></div>
     <label>Symbol (TeX)
-      <textarea name="symbol" id="conv-edit-symbol" rows="2" placeholder="$G$" required></textarea>
+      <textarea name="symbol" id="conv-edit-symbol" rows="2" placeholder="$G$"></textarea>
     </label>
     <label>Definition (KaTeX supported)
       <textarea name="definition" id="conv-edit-def" rows="3" required></textarea>
@@ -872,12 +1009,12 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
           <option value="thread">Thread ({slug})</option>
         </select>
       </label>
-      <label>Key slug
+      <label>Key
         <input type="text" name="key" id="conv-new-key" placeholder="girth_bound" required />
       </label>
     </div>
     <label>Symbol (TeX)
-      <textarea name="symbol" id="conv-new-symbol" rows="2" placeholder="$g(G_p)$" required></textarea>
+      <textarea name="symbol" id="conv-new-symbol" rows="2" placeholder="$g(G_p)$"></textarea>
     </label>
     <label>Definition (KaTeX supported)
       <textarea name="definition" id="conv-new-def" rows="3" placeholder="Self-contained mathematical definition" required></textarea>
@@ -914,7 +1051,7 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     </label>
     <div class="conv-setup-inherited" id="conv-setup-inherited" hidden></div>
     <label>Standing assumptions (KaTeX Markdown)
-      <textarea name="standing_assumptions" id="conv-setup-sa" rows="4" placeholder="e.g. All rings are commutative with 1. Fix a prime p."></textarea>
+      <textarea name="standing_assumptions" id="conv-setup-sa" rows="3" placeholder="e.g. All rings are commutative with 1. Fix a prime p."></textarea>
     </label>
     <label class="conv-check-row" id="conv-setup-replace-wrap">
       <input type="checkbox" name="replace_root_assumptions" id="conv-setup-replace" value="1" />
@@ -923,14 +1060,14 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     <div class="conv-def-picker-wrap">
       <div class="small muted">Add a standard default (or type custom <code>domain.key = value</code> below)</div>
       <div class="conv-def-picker" id="conv-def-picker">
-        <select id="conv-def-axis" aria-label="Standard default key"></select>
-        <select id="conv-def-val" aria-label="Standard default value"></select>
+        <select id="conv-def-axis" data-no-dirty="1" aria-label="Standard default key"></select>
+        <select id="conv-def-val" data-no-dirty="1" aria-label="Standard default value"></select>
         <button type="button" class="btn ctrl-sm" id="conv-def-add">+ Set</button>
       </div>
       <div class="small muted" id="conv-def-summary"></div>
     </div>
     <label><span>Defaults (<code>key = value</code>, one per line)</span>
-      <textarea name="defaults_text" id="conv-setup-defaults" rows="5" placeholder="ring = commutative_unital&#10;frobenius = geometric"></textarea>
+      <textarea name="defaults_text" id="conv-setup-defaults" rows="3" placeholder="ring = commutative_unital&#10;frobenius = geometric"></textarea>
     </label>
     <div class="small muted" id="conv-setup-impact"></div>
     <div class="conv-setup-foot">
@@ -1033,14 +1170,24 @@ pub fn render_ledger_page(
         } else {
             "btn btn-warn ctrl-sm"
         };
+        let fl_word = if flagged_count == 1 {
+            "excerpt"
+        } else {
+            "excerpts"
+        };
         format!(
-            r#"<button type="button" class="{cls}" id="conv-attn-flagged" data-attn="flagged">{flagged_count} flagged SRC</button>"#
+            r#"<button type="button" class="{cls}" id="conv-attn-flagged" data-attn="flagged">{flagged_count} flagged {fl_word}</button>"#
         )
     } else {
         String::new()
     };
+    let is_empty_page = items.is_empty()
+        && ambient.effective_assumptions_html.is_empty()
+        && ambient.effective_defaults.is_empty();
     let new_btn = if read_only {
         String::new()
+    } else if is_empty_page {
+        r#"<button type="button" class="btn ctrl-sm" id="conv-new-btn" title="Add convention (n)">+ New convention</button>"#.to_string()
     } else {
         r#"<button type="button" class="btn primary ctrl-sm" id="conv-new-btn" title="Add convention (n)">+ New convention</button>"#.to_string()
     };
@@ -1050,7 +1197,7 @@ pub fn render_ledger_page(
     } else {
         r#"<div class="seg conv-group-seg" id="conv-group-seg" role="group" aria-label="Group conventions">
           <button type="button" class="active" data-group="scope">By scope</button>
-          <button type="button" data-group="source">By paper</button>
+          <button type="button" data-group="source">By source</button>
         </div>"#
             .to_string()
     };
@@ -1080,11 +1227,33 @@ pub fn render_ledger_page(
         render_ledger_mutation_forms(&slug, &csrf)
     };
 
+    let mut spool_map: BTreeMap<String, SourceSummary> = BTreeMap::new();
+    for it in &items {
+        if let Some(mount) = origin_mount_name(it.origin.as_deref()) {
+            spool_map
+                .entry(mount.to_string())
+                .or_insert_with(|| SourceSummary {
+                    id: mount.to_string(),
+                    title: format!("@{mount}"),
+                    href: if is_static {
+                        "../../../library/index.html".to_string()
+                    } else {
+                        format!(
+                            "/library/spools?mount={}&t={}",
+                            crate::web::types::percent_encode_query(mount),
+                            crate::web::types::percent_encode_query(&td.slug)
+                        )
+                    },
+                });
+        }
+    }
+
     let payload = LedgerPayload {
         thread_slug: td.slug.clone(),
         read_only,
         threads,
         sources,
+        spools: spool_map.into_values().collect(),
         ambient,
         items,
     };
@@ -1096,12 +1265,12 @@ pub fn render_ledger_page(
     <div class="conv-toolbar">
       <div class="conv-toolbar-left">
         <div class="conv-search-wrap">
-          <input type="text" id="conv-search" class="ctrl-sm" placeholder="Search symbol, key, paper..." title="Focus search (/)" autocomplete="off" />
+          <input type="text" id="conv-search" class="ctrl-sm" placeholder="Search symbol, key, source, spool..." title="Focus search (/)" autocomplete="off" />
           <button type="button" id="conv-search-clear" class="conv-search-clear" hidden aria-label="Clear search">&times;</button>
         </div>
         <div class="conv-slice-wrap" id="conv-slice-wrap">
           <button type="button" class="btn ctrl-sm" id="conv-slice-btn" aria-haspopup="true" aria-expanded="false">
-            <span id="conv-slice-label">Filter: All effective</span>
+            <span id="conv-slice-label">Filter: All</span>
             <span class="conv-caret" aria-hidden="true">&#9662;</span>
           </button>
           <button type="button" class="btn btn-ghost ctrl-sm" id="conv-slice-reset" hidden title="Reset filter">&times;</button>
