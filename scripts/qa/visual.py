@@ -79,6 +79,7 @@ ALL_CHECKS: list[tuple[str, str, str | None, str | None, float]] = [
     ("library-transcript", "/library/iwaniec-kowalski-2004", None, "document.querySelector('#lib-doc-canvas .lib-transcript-body') !== null", 0.0),
     ("library-flagged", "/library/cutoff-preprint-2026", None, "(() => { const c = document.getElementById('lib-doc-canvas'); return !!c && !!document.querySelector('.lib-reader-alert .lib-notice-bar.err') && !!(c.querySelector('img.lib-pdf-page-img') || c.querySelector('iframe.pdf-frame.is-active')); })()", 0.8),
     ("library-verify", "/library?tab=verify", None, "(() => { if (document.querySelectorAll('#lib-verify-scroll .lib-ex-row').length < 1) return false; const stg = document.getElementById('lib-verify-pdf-stage'); if (!stg) return !!document.querySelector('#lib-source-col .lib-nosrc-card, #lib-source-col .lib-transcript-body'); return stg.getAttribute('data-pdf-ready') === '1' && !!stg.querySelector('img.lib-pdf-page-img, iframe.pdf-frame.is-active'); })()", 0.8),
+    ("library-spools", "/library/@spectral-ref/00A1", None, "document.querySelectorAll('#lib-spools-detail .ac-cd-wrap').length >= 1 && document.querySelectorAll('#lib-spools-detail .katex').length >= 1 && document.querySelectorAll('#lib-spools-results .lib-spool-row').length >= 3", 0.0),
     ("ledger", "/t/spectral-gap/ledger", None, None, 0.0),
     ("stats", "/stats?t=spectral-gap&scope=all", None, None, 0.0),
     ("stats-detailed", "/stats?t=spectral-gap&scope=all&detail=full", None, None, 0.0),

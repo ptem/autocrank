@@ -268,3 +268,79 @@ def seed_sources_and_excerpts(target: Path, ac_bin: Path) -> None:
         re.sub(r"Suspect \(\d{4}-\d{2}-\d{2}\):", "Suspect (2026-04-08):", prop3_raw),
         encoding="utf-8",
     )
+
+
+def seed_showcase_spools(target: Path, ac_bin: Path) -> None:
+    """Build and mount a small deterministic corpus spool for Library Spools visual QA."""
+    import json
+    import tempfile
+
+    records = [
+        {
+            "record": "manifest",
+            "name": "spectral-ref",
+            "kind": "corpus",
+            "version": "1.0.0",
+            "built_at": "2026-04-08T12:00:00Z",
+            "cite_key": "spectral-ref",
+            "citation": "Spectral Reference Compendium",
+            "locator_template": "Tag {id}",
+        },
+        {
+            "record": "scope",
+            "scope_id": "root",
+            "standing_assumptions": "All finite groups are equipped with symmetric generating sets $S = S^{-1}$.",
+            "defaults": {"natural_numbers": "from_1"},
+            "symbols": [
+                {"stem": "Cay", "tex": r"\mathrm{Cay}", "typst": "Cay", "definition": "Cayley graph of a group"},
+                {"stem": "Spec", "tex": r"\mathrm{Spec}", "typst": "Spec", "definition": "Spectrum of an operator"},
+            ],
+        },
+        {
+            "record": "item",
+            "id": "00A1",
+            "kind": "theorem",
+            "title": "Spectral projection functoriality",
+            "locator": "Tag 00A1 · Spectral Theory › Cayley Projections",
+            "statement": (
+                "Let $\\pi : G \\to H$ be a surjective homomorphism preserving $S$. "
+                "By [[@self/00A2|Lemma 00A2]], pullback intertwines the normalized adjacency operators:\n\n"
+                "```xymatrix\n"
+                "L^2(H) \\ar[r]^{\\pi^*} \\ar[d]_{A_H} & L^2(G) \\ar[d]^{A_G} \\\\\n"
+                "L^2(H) \\ar[r]_{\\pi^*} & L^2(G)\n"
+                "```\n\n"
+                "In particular $\\Spec(A_H) \\subseteq \\Spec(A_G)$ for $\\Cay(G, S)$."
+            ),
+            "proof": "Immediate from [[@self/00A2|Lemma 00A2]] and [[@self/00A3|Definition 00A3]].",
+            "scope_id": "root",
+            "state": "corpus",
+        },
+        {
+            "record": "item",
+            "id": "00A2",
+            "kind": "lemma",
+            "title": "Unitary pullback compatibility",
+            "locator": "Tag 00A2 · Spectral Theory › Cayley Projections",
+            "statement": "For any surjective quotient $\\pi : G \\to H$, the pullback $\\pi^* : L^2(H) \\to L^2(G)$ is isometric up to $|\\ker \\pi|^{1/2}$.",
+            "proof": "Every fiber of $\\pi$ has cardinality $|\\ker \\pi|$.",
+            "scope_id": "root",
+            "state": "corpus",
+        },
+        {
+            "record": "item",
+            "id": "00A3",
+            "kind": "definition",
+            "title": "Normalized adjacency operator",
+            "locator": "Tag 00A3 · Spectral Theory › Operators",
+            "statement": "The normalized adjacency operator on $\\Cay(G, S)$ acts by $(A_G f)(x) = |S|^{-1} \\sum_{s \\in S} f(xs)$.",
+            "scope_id": "root",
+            "state": "corpus",
+        },
+        {"record": "dep", "from_id": "00A1", "to_id": "00A2"},
+        {"record": "link", "from_id": "00A1", "to_id": "00A3", "relation": "proof_ref", "anchor_text": "Definition 00A3"},
+    ]
+    jsonl = "\n".join(json.dumps(r) for r in records) + "\n"
+    with tempfile.TemporaryDirectory(prefix="autocrank-showcase-spool-") as td:
+        spool_path = Path(td) / "spectral-ref.spool"
+        run_cmd([str(ac_bin), "spool", "import", "-", "-o", str(spool_path)], input_text=jsonl)
+        run_cmd([str(ac_bin), "--root", str(target), "spool", "add", str(spool_path)])
