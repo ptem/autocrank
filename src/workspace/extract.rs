@@ -418,7 +418,8 @@ pub fn format_extract_summary(out: &ExtractCardOutcome) -> String {
 mod tests {
     use super::*;
     use crate::refactor::settle_thread;
-    use crate::workspace::{create_card, init_workspace, lock_card_statement, update_claim_link};
+    use crate::workspace::{create_card, init_workspace, update_claim_link};
+    use crate::workspace_ops::lock_card_statement;
     use tempfile::tempdir;
 
     fn base_opts(source: &str, title: &str, kind: CardKind) -> ExtractCardOptions {

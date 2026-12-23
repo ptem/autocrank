@@ -1545,8 +1545,8 @@ mod tests {
         .unwrap();
 
         let ws0 = Workspace::load(root).unwrap();
-        crate::workspace::lock_card_statement(&ws0, "t1", "def1", false).unwrap();
-        crate::workspace::lock_card_statement(&ws0, "t1", "c-fail", false).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws0, "t1", "def1", false).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws0, "t1", "c-fail", false).unwrap();
         // Break BOTH locks!
         fs::write(
             root.join("threads/t1/cards/def1.md"),

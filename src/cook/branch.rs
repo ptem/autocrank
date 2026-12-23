@@ -393,9 +393,11 @@ async fn check_card_evidence_tampering(
             "Unauthorized change to `human_signoff` (or `waived_referee_gap_hash`) in `{rel}`"
         ));
     }
-    if base_ev.locked_statement_hash != branch_ev.locked_statement_hash {
+    if base_ev.locked_statement_hash != branch_ev.locked_statement_hash
+        || base_ev.locked_interface_hash != branch_ev.locked_interface_hash
+    {
         findings.push(format!(
-            "Unauthorized change to `locked_statement_hash` in `{rel}`"
+            "Unauthorized change to statement lock (`locked_statement_hash` / `locked_interface_hash`) in `{rel}`"
         ));
     }
     if human_only_statement_history(&base_ev) != human_only_statement_history(&branch_ev) {

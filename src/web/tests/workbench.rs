@@ -1031,7 +1031,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         eval_runs: Vec::new(),
     });
     ws0.save_evidence("t1", "c1", &ev_rec).unwrap();
-    crate::workspace::lock_card_statement(&ws0, "t1", "c1", false).unwrap();
+    crate::workspace_ops::lock_card_statement(&ws0, "t1", "c1", false).unwrap();
 
     let app = TestApp::local_edit_with_csrf(root, "csrf-kind");
 
@@ -1064,7 +1064,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
 
     // 2. Unlock, then try downgrade without force -> refuses because substantive proof exists
     let ws1 = Workspace::load(root).unwrap();
-    crate::workspace::lock_card_statement(&ws1, "t1", "c1", true).unwrap();
+    crate::workspace_ops::lock_card_statement(&ws1, "t1", "c1", true).unwrap();
     let r_noforce = app
         .post_form("/t/t1/c/c1/kind", "csrf=csrf-kind&kind=definition")
         .await;
@@ -2649,7 +2649,7 @@ async fn card_studio_structured_edit_conflict_lock_and_legacy_redirects() {
 
     // 4. Locking statement blocks statement edits in Sections mode (409) while still permitting proof edits.
     let ws_lock = Workspace::load(root).unwrap();
-    crate::workspace::lock_card_statement(&ws_lock, "t1", "c1", false).unwrap();
+    crate::workspace_ops::lock_card_statement(&ws_lock, "t1", "c1", false).unwrap();
     let r_locked = app
         .post_json(
             "/t/t1/c/c1/edit",

@@ -609,9 +609,18 @@ fn check_pre_card_kind_violation(
 ) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok()?;
     let (old_fm, _) = crate::workspace::split_frontmatter(&existing).ok()?;
-    let locked_hash = if let Some((thread, card)) = card_slug_from_rel(rel) {
+    let (locked_hash, has_any_lock, lock_thread) = if let Some((thread, card)) =
+        card_slug_from_rel(rel)
+    {
         match crate::workspace::read_evidence_strict(ws_root, thread, card) {
-            Ok(ev) => ev.and_then(|e| e.locked_statement_hash),
+            Ok(ev) => {
+                let sh = ev.as_ref().and_then(|e| e.locked_statement_hash.clone());
+                let ih_present = ev
+                    .as_ref()
+                    .is_some_and(|e| e.locked_interface_hash.is_some());
+                let locked = sh.is_some() || ih_present;
+                (sh, locked, Some(thread))
+            }
             Err(_) => {
                 return Some(format!(
                     "Blocked by autocrank hook: existing receipt `.evidence/{thread}/{card}.json` is unreadable or corrupt; refusing to bypass statement-lock checks.\n"
@@ -619,13 +628,13 @@ fn check_pre_card_kind_violation(
             }
         }
     } else {
-        None
+        (None, false, None)
     };
 
     let simulated = match simulate_claude_edit(v, Some(&existing)) {
         Some(s) => s,
         None => {
-            if locked_hash.is_some() {
+            if has_any_lock {
                 return Some(format!(
                     "Blocked by autocrank hook: card `{}` is statement-locked (`LOCKED`); could not simulate edit safely to verify `## Statement` is unchanged.\n",
                     old_fm.title
@@ -635,7 +644,7 @@ fn check_pre_card_kind_violation(
         }
     };
 
-    if let Some(ref want_hash) = locked_hash {
+    if has_any_lock {
         let new_doc = match crate::workspace::parse_claim_file(&simulated) {
             Ok(doc) => doc,
             Err(_) => {
@@ -645,13 +654,28 @@ fn check_pre_card_kind_violation(
                 ));
             }
         };
-        let new_hash = crate::merkle::compute_card_statement_hash(
-            new_doc.frontmatter.kind,
-            &new_doc.statement_section,
-        );
-        if new_hash != *want_hash {
+        if let Some(ref want_hash) = locked_hash {
+            let new_hash = crate::merkle::compute_card_statement_hash(
+                new_doc.frontmatter.kind,
+                &new_doc.statement_section,
+            );
+            if new_hash != *want_hash {
+                return Some(format!(
+                    "Blocked by autocrank hook: card `{}` is statement-locked (`LOCKED`). Do not alter `## Statement` (or `## Definition`/`## Example`) without explicit user approval and `autocrank lock-statement --unlock`.\n",
+                    old_fm.title
+                ));
+            }
+        }
+        if let Some(thread) = lock_thread
+            && let Err(msg) = crate::workspace::check_locked_frontmatter_edit(
+                ws_root,
+                thread,
+                &old_fm,
+                &new_doc.frontmatter,
+            )
+        {
             return Some(format!(
-                "Blocked by autocrank hook: card `{}` is statement-locked (`LOCKED`). Do not alter `## Statement` (or `## Definition`/`## Example`) without explicit user approval and `autocrank lock-statement --unlock`.\n",
+                "Blocked by autocrank hook: card `{}` — {msg}\n",
                 old_fm.title
             ));
         }
@@ -2775,7 +2799,7 @@ mod tests {
         .unwrap();
         let ws_lock = Workspace::load(root).unwrap();
         assert!(
-            crate::workspace::lock_card_statement(&ws_lock, "main", "c1", false)
+            crate::workspace_ops::lock_card_statement(&ws_lock, "main", "c1", false)
                 .unwrap()
                 .is_some()
         );

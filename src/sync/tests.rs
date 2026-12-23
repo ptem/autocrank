@@ -7,7 +7,8 @@ use crate::model::{
     CardKind, CheckKind, CheckReceipt, RefereeRecord, RefereeVerdict, StatementAction,
     StatementHistoryEntry, VerificationMode,
 };
-use crate::workspace::{add_shared_convention, create_card, init_workspace, lock_card_statement};
+use crate::workspace::{add_shared_convention, create_card, init_workspace};
+use crate::workspace_ops::lock_card_statement;
 use chrono::Utc;
 
 async fn git_sync_test_cmd(dir: &Path, args: &[&str]) {
@@ -508,7 +509,7 @@ fn sync_locked_definition_enforces_broken_lock_and_evidence_parse_errors_fail_cl
         )
         .unwrap();
         let ws_a = crate::workspace::Workspace::load(&alice).unwrap();
-        crate::workspace::lock_card_statement(&ws_a, "main", "def-ring", false).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws_a, "main", "def-ring", false).unwrap();
         assert!(matches!(
             run_sync(&alice, &opts).await.unwrap(),
             SyncOutcome::Synced { pushed: true, .. }
@@ -575,7 +576,7 @@ fn sync_locked_definition_enforces_broken_lock_and_evidence_parse_errors_fail_cl
             .await
             .unwrap();
         let ws_b = crate::workspace::Workspace::load(&bob).unwrap();
-        crate::workspace::lock_card_statement(&ws_b, "main", "c1", false).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws_b, "main", "c1", false).unwrap();
         let bob_valid = fs::read_to_string(&bob_ev_path).unwrap();
         let res_corrupt = run_sync(&bob, &opts).await.unwrap();
         assert!(
@@ -1694,7 +1695,7 @@ fn sync_feature_branch_unions_default_broken_locks_resumes_remaining_targets_and
         )
         .unwrap();
         let ws_a = Workspace::load(&alice).unwrap();
-        crate::workspace::lock_card_statement(&ws_a, "main", "locked-card", false).unwrap();
+        crate::workspace_ops::lock_card_statement(&ws_a, "main", "locked-card", false).unwrap();
         run_git_ok(&alice, &["init", "-b", "main"], None)
             .await
             .unwrap();
@@ -1930,7 +1931,7 @@ fn sync_resolves_manuscripts_namespace_file_hash_and_checks_manuscript_card_lock
         )
         .unwrap();
         let ws_alice = Workspace::load(&alice).unwrap();
-        crate::workspace::lock_card_statement(&ws_alice, "main", "manuscript-intro", false)
+        crate::workspace_ops::lock_card_statement(&ws_alice, "main", "manuscript-intro", false)
             .unwrap();
         let paper = alice.join("threads/main/notes/paper.tex");
         fs::write(

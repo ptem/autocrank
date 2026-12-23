@@ -621,8 +621,19 @@ fn create_card_from_excerpt_context_conventions_cycles_and_lock() {
 
     // Merkle evaluation, blind referee prompt, and audit dossier MUST terminate cleanly on cyclic context
     // and MUST NOT pull ex-a back in (no suspect taint on audit-a, no ex-a in [EX:N]!).
-    // Define `ghost-conv` now so only an unwanted `suspect` / `ex-a` taint could remain.
+    // Define `ghost-conv` now so only an unwanted `suspect` / `ex-a` taint could remain; defining a
+    // previously missing bound convention on a locked card breaks the semantic interface lock until re-locked.
     add_shared_convention(root, "ghost-conv", "$\\Gamma$", "Defined now", None, None).unwrap();
+    let ws_before_relock = Workspace::load(root).unwrap();
+    let eval_before_relock = crate::merkle::evaluate_workspace(&ws_before_relock);
+    assert!(
+        eval_before_relock
+            .card("t1", "audit-a")
+            .unwrap()
+            .statement_lock_broken,
+        "defining a previously missing bound convention on a locked card must break its interface lock"
+    );
+    lock_card_statement(&ws_before_relock, "t1", "audit-a", false).unwrap();
     let ws = Workspace::load(root).unwrap();
     let eval = crate::merkle::evaluate_workspace(&ws);
     let st = eval.card("t1", "audit-a").unwrap();

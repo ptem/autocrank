@@ -14,7 +14,7 @@ use crate::web::types::percent_encode_query;
 use crate::web::{urls, views};
 use crate::workspace::{
     CardEditError, StructuredCardEdit, Workspace, create_card_with_seed, edit_card_structured,
-    is_valid_slug, lock_card_statement, set_card_kind, set_claim_lifecycle, set_claim_priority,
+    is_valid_slug, set_card_kind, set_claim_lifecycle, set_claim_priority,
 };
 use axum::{
     Form,
@@ -565,7 +565,7 @@ pub async fn lock_statement_handler(
         .run_evidence_blocking(move || {
             let ws =
                 crate::workspace::Workspace::load(&root_bg).map_err(|e| (true, e.to_string()))?;
-            lock_card_statement(&ws, &thread_bg, &claim_bg, unlock)
+            crate::workspace_ops::lock_card_statement(&ws, &thread_bg, &claim_bg, unlock)
                 .map_err(|e| (false, e.to_string()))
         })
         .await

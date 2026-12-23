@@ -1,8 +1,9 @@
-use super::{CardKey, WorkspaceEvaluation};
+use super::{CardKey, WorkspaceEvaluation, parse_card_ref};
 use crate::model::{EvidenceFile, ExcerptStatus, SourceProvenance};
 use crate::workspace::{ThreadData, Workspace};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
 fn card_has_mismatched_receipt(td: &ThreadData, cid: &str, canon_hash: &str) -> bool {
     let Some(ev) = td.evidence.get(cid) else {
@@ -20,31 +21,105 @@ fn card_has_mismatched_receipt(td: &ThreadData, cid: &str, canon_hash: &str) -> 
             .is_some_and(|h| h.claim_hash != canon_hash)
 }
 
-/// Collect cards needing legacy hash computation (only cards with a mismatching on-disk receipt
-/// unless `force_all_legacy` is true) plus `(needs_legacy_dep, needs_legacy_excerpt)` flags.
+fn check_slot_hash_mismatch(
+    card_ref: &str,
+    stored_hash: &str,
+    hashes: &BTreeMap<CardKey, String>,
+    targets: &mut BTreeSet<CardKey>,
+) {
+    let (th, cid) = parse_card_ref("", card_ref);
+    let key = CardKey::new(th, cid);
+    if hashes.get(&key).is_some_and(|ch| ch != stored_hash) {
+        targets.insert(key);
+    }
+}
+
+fn collect_mismatched_slot_receipt_cards(
+    ws: &Workspace,
+    hashes: &BTreeMap<CardKey, String>,
+    targets: &mut BTreeSet<CardKey>,
+) {
+    let slots_dir = ws
+        .root
+        .join(".evidence")
+        .join("_manuscripts")
+        .join("_slots");
+    if !fs::symlink_metadata(&slots_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&slots_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(slots) = val.get("slots").and_then(|s| s.as_object()) else {
+            continue;
+        };
+        for slot in slots.values() {
+            let Some(card_ref) = slot.get("card_ref").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(h) = slot
+                .get("statement_fidelity")
+                .and_then(|f| f.get("card_merkle_hash"))
+                .and_then(|v| v.as_str())
+            {
+                check_slot_hash_mismatch(card_ref, h, hashes, targets);
+            }
+            if let Some(prf) = slot.get("proof_audit") {
+                if let Some(h) = prf.get("card_merkle_hash").and_then(|v| v.as_str()) {
+                    check_slot_hash_mismatch(card_ref, h, hashes, targets);
+                }
+                if let Some(backings) = prf.get("backing_merkle_hashes").and_then(|b| b.as_object())
+                {
+                    for (bref, bh_val) in backings {
+                        if let Some(bh) = bh_val.as_str() {
+                            check_slot_hash_mismatch(bref, bh, hashes, targets);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collect cards needing legacy hash computation (only cards with a mismatching on-disk card or
+/// manuscript slot receipt unless `force_all_legacy` is true) plus `(needs_legacy_dep,
+/// needs_legacy_excerpt)` flags.
 pub(super) fn collect_legacy_hash_plan(
     ws: &Workspace,
     hashes: &BTreeMap<CardKey, String>,
     force_all_legacy: bool,
 ) -> (Vec<CardKey>, bool, bool) {
-    let targets: Vec<CardKey> = ws
-        .threads
-        .iter()
-        .flat_map(|(t_slug, td)| {
-            td.claims.keys().filter_map(move |c_id| {
-                let key = CardKey::new(t_slug, c_id);
-                if force_all_legacy
-                    || hashes
-                        .get(&key)
-                        .is_some_and(|ch| card_has_mismatched_receipt(td, c_id, ch))
-                {
-                    Some(key)
-                } else {
-                    None
-                }
-            })
-        })
-        .collect();
+    let mut target_set: BTreeSet<CardKey> = BTreeSet::new();
+    for (t_slug, td) in &ws.threads {
+        for c_id in td.claims.keys() {
+            let key = CardKey::new(t_slug, c_id);
+            if force_all_legacy
+                || hashes
+                    .get(&key)
+                    .is_some_and(|ch| card_has_mismatched_receipt(td, c_id, ch))
+            {
+                target_set.insert(key);
+            }
+        }
+    }
+    if !force_all_legacy {
+        collect_mismatched_slot_receipt_cards(ws, hashes, &mut target_set);
+    }
+    let targets: Vec<CardKey> = target_set.into_iter().collect();
     if targets.is_empty() {
         return (targets, false, false);
     }

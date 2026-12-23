@@ -186,7 +186,7 @@ pub struct SlotFidelityRecord {
 impl SlotFidelityRecord {
     pub fn matches_fingerprints(&self, fp: &SlotAuditFingerprints) -> bool {
         !fp.card_merkle_hash.is_empty()
-            && self.card_merkle_hash == fp.card_merkle_hash
+            && fp.card_matches_hash(&self.card_merkle_hash)
             && self.slot_stmt_sha12 == fp.slot_stmt_sha12
             && self.preceding_defs_sha12 == fp.preceding_defs_sha12
     }
@@ -228,8 +228,8 @@ pub struct SlotProofAuditRecord {
 impl SlotProofAuditRecord {
     pub fn matches_fingerprints(&self, fp: &SlotAuditFingerprints) -> bool {
         !fp.card_merkle_hash.is_empty()
-            && self.card_merkle_hash == fp.card_merkle_hash
-            && self.backing_merkle_hashes == fp.backing_merkle_hashes
+            && fp.card_matches_hash(&self.card_merkle_hash)
+            && fp.backings_match_hashes(&self.backing_merkle_hashes)
             && self.slot_stmt_sha12 == fp.slot_stmt_sha12
             && self.slot_proof_sha12 == fp.slot_proof_sha12
             && self.preceding_defs_sha12 == fp.preceding_defs_sha12
@@ -403,7 +403,9 @@ pub fn save_manuscript_slot_receipts(
 pub struct SlotAuditFingerprints {
     pub card_ref: String,
     pub card_merkle_hash: String,
+    pub card_legacy_hashes: Vec<String>,
     pub backing_merkle_hashes: BTreeMap<String, String>,
+    pub backing_legacy_hashes: BTreeMap<String, Vec<String>>,
     pub slot_stmt_sha12: String,
     pub slot_proof_sha12: String,
     pub preceding_defs_sha12: String,
@@ -417,6 +419,98 @@ pub struct SlotAuditFingerprints {
     pub preceding_placed_statements: Vec<(String, String, String)>,
     /// Whether the paired statement slot for a `Proof`-only slot is locally modified.
     pub paired_statement_modified: bool,
+}
+
+impl SlotAuditFingerprints {
+    pub fn card_matches_hash(&self, hash: &str) -> bool {
+        hash == self.card_merkle_hash || self.card_legacy_hashes.iter().any(|lh| lh == hash)
+    }
+
+    pub fn backings_match_hashes(&self, rec_backings: &BTreeMap<String, String>) -> bool {
+        if rec_backings.len() != self.backing_merkle_hashes.len() {
+            return false;
+        }
+        self.backing_merkle_hashes.iter().all(|(k, cur_h)| {
+            let Some(rec_h) = rec_backings.get(k) else {
+                return false;
+            };
+            rec_h == cur_h
+                || self
+                    .backing_legacy_hashes
+                    .get(k)
+                    .is_some_and(|lhs| lhs.iter().any(|lh| lh == rec_h))
+        })
+    }
+}
+
+/// Upgrade legacy Merkle hashes stored in `.evidence/_manuscripts/_slots/*.json` onto current
+/// canonical `merkle_hash` values when they cryptographically match `eval`'s legacy hashes.
+pub fn restamp_legacy_slot_receipts(ws: &Workspace, eval: &WorkspaceEvaluation) -> Result<usize> {
+    let slots_dir = ws
+        .root
+        .join(".evidence")
+        .join("_manuscripts")
+        .join("_slots");
+    if !fs::symlink_metadata(&slots_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        return Ok(0);
+    }
+    let mut updated_slots = 0usize;
+    let mut entries: Vec<_> = fs::read_dir(&slots_dir)?.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(mut file) = load_manuscript_slot_receipts_strict(&ws.root, slug) else {
+            continue;
+        };
+        let mut file_changed = false;
+        for slot_ev in file.slots.values_mut() {
+            let (th, cid) = parse_card_ref("", &slot_ev.card_ref);
+            let mut slot_changed = false;
+            if let Some(st) = eval.card(th, cid) {
+                let legacies = st.all_legacy_hashes();
+                if let Some(ref mut fid) = slot_ev.statement_fidelity
+                    && legacies.contains(&fid.card_merkle_hash.as_str())
+                {
+                    fid.card_merkle_hash = st.merkle_hash.clone();
+                    slot_changed = true;
+                }
+                if let Some(ref mut prf) = slot_ev.proof_audit
+                    && legacies.contains(&prf.card_merkle_hash.as_str())
+                {
+                    prf.card_merkle_hash = st.merkle_hash.clone();
+                    slot_changed = true;
+                }
+            }
+            if let Some(ref mut prf) = slot_ev.proof_audit {
+                for (bref, bh) in &mut prf.backing_merkle_hashes {
+                    let (bt, bc) = parse_card_ref("", bref);
+                    if let Some(bst) = eval.card(bt, bc)
+                        && bst.all_legacy_hashes().contains(&bh.as_str())
+                    {
+                        *bh = bst.merkle_hash.clone();
+                        slot_changed = true;
+                    }
+                }
+            }
+            if slot_changed {
+                updated_slots += 1;
+                file_changed = true;
+            }
+        }
+        if file_changed {
+            save_manuscript_slot_receipts(&ws.root, slug, &file)?;
+        }
+    }
+    Ok(updated_slots)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -636,22 +730,36 @@ impl<'a> FingerprintWalker<'a> {
     ) {
         let (th, cid) = parse_card_ref("", card);
         let preceding_defs_sha12 = finalize_sha12(&self.defs_hasher);
-        let card_merkle_hash = self
-            .ws_eval
-            .card(th, cid)
-            .map(|s| s.merkle_hash.clone())
+        let card_st = self.ws_eval.card(th, cid);
+        let card_merkle_hash = card_st.map(|s| s.merkle_hash.clone()).unwrap_or_default();
+        let card_legacy_hashes: Vec<String> = card_st
+            .map(|s| {
+                s.all_legacy_hashes()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default();
 
         let mut backing_merkle_hashes = BTreeMap::new();
+        let mut backing_legacy_hashes = BTreeMap::new();
         if let Some(backings) = self.backing_map.get(card) {
             for b in backings {
                 let (bt, bc) = parse_card_ref("", b);
-                let bh = self
-                    .ws_eval
-                    .card(bt, bc)
-                    .map(|s| s.merkle_hash.clone())
+                let bst = self.ws_eval.card(bt, bc);
+                let bh = bst.map(|s| s.merkle_hash.clone()).unwrap_or_default();
+                let b_legacies: Vec<String> = bst
+                    .map(|s| {
+                        s.all_legacy_hashes()
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 backing_merkle_hashes.insert(b.clone(), bh);
+                if !b_legacies.is_empty() {
+                    backing_legacy_hashes.insert(b.clone(), b_legacies);
+                }
             }
         }
 
@@ -672,7 +780,9 @@ impl<'a> FingerprintWalker<'a> {
         let fp = SlotAuditFingerprints {
             card_ref: card.to_string(),
             card_merkle_hash,
+            card_legacy_hashes,
             backing_merkle_hashes,
+            backing_legacy_hashes,
             slot_stmt_sha12: sha12_str(paired_statement_text),
             slot_proof_sha12: sha12_str(&current_proof_norm),
             preceding_defs_sha12,

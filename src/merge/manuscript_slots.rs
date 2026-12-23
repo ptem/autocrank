@@ -188,9 +188,10 @@ fn merge_fidelity_record_3way(
 
     let oc = cur_fp.is_some_and(|fp| o.matches_fingerprints(fp));
     let tc = cur_fp.is_some_and(|fp| t.matches_fingerprints(fp));
-    let same_fp = o.card_merkle_hash == t.card_merkle_hash
-        && o.slot_stmt_sha12 == t.slot_stmt_sha12
-        && o.preceding_defs_sha12 == t.preceding_defs_sha12;
+    let same_fp = (oc && tc)
+        || (o.card_merkle_hash == t.card_merkle_hash
+            && o.slot_stmt_sha12 == t.slot_stmt_sha12
+            && o.preceding_defs_sha12 == t.preceding_defs_sha12);
 
     let mut winner = if oc && !tc {
         o.clone()
@@ -239,11 +240,12 @@ fn merge_proof_record_3way(
 
     let oc = cur_fp.is_some_and(|fp| o.matches_fingerprints(fp));
     let tc = cur_fp.is_some_and(|fp| t.matches_fingerprints(fp));
-    let same_fp = o.card_merkle_hash == t.card_merkle_hash
-        && o.backing_merkle_hashes == t.backing_merkle_hashes
-        && o.slot_stmt_sha12 == t.slot_stmt_sha12
-        && o.slot_proof_sha12 == t.slot_proof_sha12
-        && o.preceding_defs_sha12 == t.preceding_defs_sha12;
+    let same_fp = (oc && tc)
+        || (o.card_merkle_hash == t.card_merkle_hash
+            && o.backing_merkle_hashes == t.backing_merkle_hashes
+            && o.slot_stmt_sha12 == t.slot_stmt_sha12
+            && o.slot_proof_sha12 == t.slot_proof_sha12
+            && o.preceding_defs_sha12 == t.preceding_defs_sha12);
 
     let mut winner = if oc && !tc {
         o.clone()
@@ -502,7 +504,9 @@ mod tests {
         SlotAuditFingerprints {
             card_ref: "t1/c1".into(),
             card_merkle_hash: "cardhash111".into(),
+            card_legacy_hashes: Vec::new(),
             backing_merkle_hashes: BTreeMap::from([("t1/h1".into(), "backhash".into())]),
+            backing_legacy_hashes: BTreeMap::new(),
             slot_stmt_sha12: stmt_h.into(),
             slot_proof_sha12: proof_h.into(),
             preceding_defs_sha12: "defsha111111".into(),

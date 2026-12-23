@@ -161,7 +161,8 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{create_card, init_workspace, lock_card_statement};
+    use crate::workspace::{create_card, init_workspace};
+    use crate::workspace_ops::lock_card_statement;
     use chrono::Utc;
     use std::fs;
     use tempfile::tempdir;
