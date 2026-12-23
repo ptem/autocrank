@@ -17,6 +17,8 @@ use std::process::Command;
 pub(crate) const MAX_INLINED_CHECK_BYTES: usize = 20_480;
 pub(super) const MAX_CHECK_DIFF_BYTES: usize = 8_192;
 pub(super) const MAX_INLINED_PROOF_FILE_BYTES: usize = 32_768;
+pub(super) const MAX_INLINED_EXCERPT_BYTES: usize = 32_768;
+pub(super) const MAX_EXCERPT_CLOSURE_NODES: usize = 32;
 pub(super) const MAX_REFEREE_CHECK_STDOUT_BYTES: usize = 2_048;
 pub(super) const MAX_REFEREE_CHECK_STDERR_BYTES: usize = 1_024;
 pub(super) const MAX_QUOTE_RETRY_CORPUS_BYTES: usize = 24_000;
@@ -74,6 +76,12 @@ pub struct AuditCorpus {
 impl AuditCorpus {
     pub fn is_empty(&self) -> bool {
         self.sections.values().all(Vec::is_empty)
+    }
+
+    pub(super) fn all_lines(&self) -> impl Iterator<Item = &str> {
+        self.sections
+            .values()
+            .flat_map(|lines| lines.iter().map(String::as_str))
     }
 
     #[cfg(test)]

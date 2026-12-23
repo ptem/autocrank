@@ -429,6 +429,101 @@ pub(super) fn format_inherited_def_lines(
     lines
 }
 
+/// Extract all LaTeX control sequences (`\foo` with 1+ ASCII letters) present in `text`.
+pub(super) fn collect_tex_control_sequences(text: &str, out: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i > start + 1 {
+                out.insert(text[start..i].to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Collect deduplicated `(source_id, ParsedSourceMeta)` for every source cited by `claim` (including
+/// transitive excerpt `context` closures and thread-local `sources.toml` entries).
+/// When `include_audited_excerpt` is false (blind referee), excludes `audited_excerpt` from BFS.
+pub(super) fn collect_cited_source_metas(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim: &ClaimDoc,
+    include_audited_excerpt: bool,
+) -> Vec<(String, crate::library::ParsedSourceMeta)> {
+    let mut sids: BTreeSet<String> = BTreeSet::new();
+    let mut seeds: Vec<(String, String)> = Vec::new();
+    for raw in &claim.frontmatter.sources {
+        let (sid, ex_opt) = crate::library::parse_source_ref(raw);
+        if !sid.is_empty() {
+            sids.insert(sid.to_string());
+        }
+        if let Some(ex) = ex_opt {
+            seeds.push((sid.to_string(), ex.to_string()));
+        }
+    }
+    let skip_ae = if !include_audited_excerpt {
+        claim.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
+            let (s, e) = crate::library::parse_source_ref(ae);
+            e.map(|ex| (s, ex))
+        })
+    } else {
+        if let Some(ref ae) = claim.frontmatter.audited_excerpt {
+            let (s, e) = crate::library::parse_source_ref(ae);
+            if !s.is_empty() {
+                sids.insert(s.to_string());
+            }
+            if let Some(ex) = e {
+                seeds.push((s.to_string(), ex.to_string()));
+            }
+        }
+        None
+    };
+    for visited in ws.library.walk_excerpt_bfs(seeds, skip_ae) {
+        sids.insert(visited.source_id);
+    }
+
+    let mut out = Vec::new();
+    for sid in sids {
+        let meta = match ws.resolve_source(thread_slug, &sid) {
+            Some(crate::workspace::ResolvedSource::Library(lsrc)) => {
+                crate::library::parse_source_meta(&sid, lsrc)
+            }
+            Some(crate::workspace::ResolvedSource::ThreadLocal(tsrc)) => {
+                crate::library::parse_citation_meta_fallback(&sid, &tsrc.citation)
+            }
+            None => crate::library::parse_citation_meta_fallback(&sid, &sid),
+        };
+        out.push((sid, meta));
+    }
+    out
+}
+
+/// Format an optional convention `source_notation` string filtered to `cited_sources` (or raw when
+/// `cited_sources` is `None`, e.g. thread-level prompts with no target card).
+pub(super) fn format_scoped_source_notation(
+    symbol: &str,
+    source_notation: Option<&str>,
+    cited_sources: Option<&[(String, crate::library::ParsedSourceMeta)]>,
+) -> String {
+    let Some(raw) = source_notation.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    match cited_sources {
+        Some(sources) => crate::library::filter_rosetta_for_sources(symbol, raw, sources)
+            .map(|filtered| format!(" [source notation: {filtered}]"))
+            .unwrap_or_default(),
+        None => format!(" [source notation: {raw}]"),
+    }
+}
+
 /// Collect deduplicated convention entries from cross-thread direct `deps` and all transitively
 /// inherited `Definition` cards (across any thread). Deduplicates by `(Option<thread>, key)` so
 /// shared root conventions `(None, key)` emit once while distinct thread-local overrides
@@ -438,6 +533,7 @@ pub(super) fn collect_upstream_convention_lines(
     target_thread: &str,
     direct_deps: &[String],
     closure: &TransitiveDefClosure,
+    cited_sources: Option<&[(String, crate::library::ParsedSourceMeta)]>,
     emitted_convs: &mut BTreeSet<(Option<String>, String)>,
 ) -> Vec<String> {
     let mut candidates: BTreeSet<(String, String)> = BTreeSet::new();
@@ -468,12 +564,11 @@ pub(super) fn collect_upstream_convention_lines(
             if !emitted_convs.insert(dedup_key) {
                 continue;
             }
-            let src = cv
-                .source_notation
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| format!(" [source notation: {}]", s.trim()))
-                .unwrap_or_default();
+            let src = format_scoped_source_notation(
+                &cv.symbol,
+                cv.source_notation.as_deref(),
+                cited_sources,
+            );
             if is_shared {
                 lines.push(format!(
                     "`{ck}` ({}): {} [shared]{src}",
@@ -537,6 +632,7 @@ pub(super) fn extend_fidelity_conventions_from_closure(
     closure: &TransitiveDefClosure,
     seen_ids: &mut BTreeSet<String>,
     out: &mut Vec<(String, String, String, Option<String>)>,
+    macro_defs: &mut Vec<(String, String, String)>,
     reader: &mut GitBatchReader,
 ) {
     let mut oid_cache = BTreeMap::new();
@@ -570,6 +666,16 @@ pub(super) fn extend_fidelity_conventions_from_closure(
             let Some((cv, is_shared)) = resolved else {
                 continue;
             };
+            let scope_label = if is_shared {
+                "shared".to_string()
+            } else {
+                format!("thread `{}`", def.thread)
+            };
+            if let Some((cmd, exp)) = &cv.katex_macro
+                && !exp.trim().is_empty()
+            {
+                macro_defs.push((scope_label, cmd.clone(), exp.trim().to_string()));
+            }
             let label = if is_shared || def.thread == q.thread {
                 ck.clone()
             } else {
@@ -592,6 +698,7 @@ pub(super) fn extend_fidelity_conventions_from_defs(
     deps: &[String],
     seen_ids: &mut BTreeSet<String>,
     out: &mut Vec<(String, String, String, Option<String>)>,
+    macro_defs: &mut Vec<(String, String, String)>,
 ) {
     let closure = collect_transitive_defs_workspace(ws, thread, card, deps);
     for def in &closure.all_defs {
@@ -599,6 +706,16 @@ pub(super) fn extend_fidelity_conventions_from_defs(
             let Some((cv, is_shared)) = ws.resolve_convention(&def.thread, ck) else {
                 continue;
             };
+            let scope_label = if is_shared {
+                "shared".to_string()
+            } else {
+                format!("thread `{}`", def.thread)
+            };
+            if let Some((cmd, exp)) = &cv.katex_macro
+                && !exp.trim().is_empty()
+            {
+                macro_defs.push((scope_label, cmd.clone(), exp.trim().to_string()));
+            }
             let label = if is_shared || def.thread == thread {
                 ck.clone()
             } else {
@@ -783,6 +900,7 @@ mod tests {
             "t1",
             &thm.frontmatter.deps,
             &closure,
+            None,
             &mut emitted,
         );
         // Shared G must NOT be duplicated, while t2's distinct local X MUST be preserved.

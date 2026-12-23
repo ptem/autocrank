@@ -1,12 +1,13 @@
 use super::defs::{
-    DefRevisionQuery, TransitiveDefClosure, collect_fidelity_def_closure,
-    collect_transitive_defs_workspace, compute_transitive_def_diffs_vs_oid,
-    extend_fidelity_conventions_from_closure, extend_fidelity_conventions_from_defs,
-    has_any_transitive_def_diff_vs_oid,
+    DefRevisionQuery, TransitiveDefClosure, collect_cited_source_metas,
+    collect_fidelity_def_closure, collect_tex_control_sequences, collect_transitive_defs_workspace,
+    compute_transitive_def_diffs_vs_oid, extend_fidelity_conventions_from_closure,
+    extend_fidelity_conventions_from_defs, has_any_transitive_def_diff_vs_oid,
 };
 use super::{
-    FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, is_empty_finding_field, is_inside_git_work_tree,
-    parse_single_verdict_token, render_unified_diff, resolve_git_commit_oid,
+    FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, MAX_INLINED_EXCERPT_BYTES,
+    is_empty_finding_field, is_inside_git_work_tree, parse_single_verdict_token,
+    render_unified_diff, resolve_git_commit_oid,
 };
 use crate::drivers::{DriverConfig, DriverInvocation};
 use crate::git::{GitBatchReader, read_head_oid_fast};
@@ -112,6 +113,11 @@ pub struct FidelityBaseline {
     pub linked_conventions: Vec<(String, String, String, Option<String>)>,
     pub linked_def_deps: Vec<(String, String, String)>,
     pub context_excerpts: Vec<(String, String, String)>,
+    /// Formatted macro expansion lines from linked conventions actually occurring in this packet
+    /// (including cross-thread DEFs and baseline/current conflict notes).
+    pub used_macros: Vec<String>,
+    /// Excerpts clipped or omitted to keep the fidelity packet within byte/node caps.
+    pub truncated_excerpts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -216,24 +222,10 @@ fn compute_convention_diffs(
                 diffs.push(format!("convention `{id}` removed from card: {desc}"));
             }
             (true, true) => match (old_convs.get(id), cur_convs.get(id)) {
-                (Some(a), Some(b))
-                    if a.symbol != b.symbol
-                        || a.definition != b.definition
-                        || a.source_notation != b.source_notation =>
-                {
-                    let a_sn = a
-                        .source_notation
-                        .as_deref()
-                        .map(|s| format!(" [src: {s}]"))
-                        .unwrap_or_default();
-                    let b_sn = b
-                        .source_notation
-                        .as_deref()
-                        .map(|s| format!(" [src: {s}]"))
-                        .unwrap_or_default();
+                (Some(a), Some(b)) if a.symbol != b.symbol || a.definition != b.definition => {
                     diffs.push(format!(
-                        "convention `{id}` changed: BEFORE `{}` := {}{} -> AFTER `{}` := {}{}",
-                        a.symbol, a.definition, a_sn, b.symbol, b.definition, b_sn
+                        "convention `{id}` changed: BEFORE `{}` := {} -> AFTER `{}` := {}",
+                        a.symbol, a.definition, b.symbol, b.definition
                     ));
                 }
                 (None, Some(b)) => {
@@ -256,14 +248,178 @@ fn compute_convention_diffs(
     diffs
 }
 
+const MAX_FIDELITY_EXCERPT_NODES: usize = 12;
+
+fn push_conv_macros(
+    convs: &BTreeMap<String, Convention>,
+    ids: &BTreeSet<String>,
+    scope_label: &str,
+    out: &mut Vec<(String, String, String)>,
+) {
+    for id in ids {
+        if let Some(cv) = convs.get(id)
+            && let Some((cmd, exp)) = &cv.katex_macro
+            && !exp.trim().is_empty()
+        {
+            out.push((scope_label.to_string(), cmd.clone(), exp.trim().to_string()));
+        }
+    }
+}
+
+fn collect_fidelity_used_macros(
+    macro_defs: &[(String, String, String)],
+    linked_conventions: &[(String, String, String, Option<String>)],
+    before_stmt: &str,
+    after_stmt: &str,
+    linked_def_deps: &[(String, String, String)],
+    context_excerpts: &[(String, String, String)],
+) -> Vec<String> {
+    let mut used = BTreeSet::new();
+    collect_tex_control_sequences(before_stmt, &mut used);
+    collect_tex_control_sequences(after_stmt, &mut used);
+    for (_, sym, def, _) in linked_conventions {
+        collect_tex_control_sequences(sym, &mut used);
+        collect_tex_control_sequences(def, &mut used);
+    }
+    for (_, _, stmt) in linked_def_deps {
+        collect_tex_control_sequences(stmt, &mut used);
+    }
+    for (_, _, body) in context_excerpts {
+        collect_tex_control_sequences(body, &mut used);
+    }
+    let mut by_cmd: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (scope, cmd, exp) in macro_defs {
+        if !used.contains(cmd.as_str()) {
+            continue;
+        }
+        let entries = by_cmd.entry(cmd.clone()).or_default();
+        if !entries.iter().any(|(s, e)| s == scope && e == exp) {
+            entries.push((scope.clone(), exp.clone()));
+        }
+    }
+    by_cmd
+        .into_iter()
+        .map(|(cmd, entries)| {
+            let distinct: BTreeSet<&str> = entries.iter().map(|(_, e)| e.as_str()).collect();
+            if distinct.len() == 1 {
+                format!("`{cmd}` := `{}`", entries[0].1)
+            } else {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|(scope, exp)| format!("`{exp}` [{scope}]"))
+                    .collect();
+                format!("`{cmd}` [CONFLICT across scopes]: {}", parts.join(" vs "))
+            }
+        })
+        .collect()
+}
+
+fn collect_fidelity_cited_sources(
+    ws: &Workspace,
+    thread: &str,
+    docs: &[&ClaimDoc],
+    context_excerpts: &[(String, String, String)],
+    git_index: Option<&LibraryIndex>,
+) -> Vec<(String, crate::library::ParsedSourceMeta)> {
+    let mut by_sid: BTreeMap<String, crate::library::ParsedSourceMeta> = BTreeMap::new();
+    for doc in docs {
+        for (sid, meta) in collect_cited_source_metas(ws, thread, doc, true) {
+            by_sid.entry(sid).or_insert(meta);
+        }
+    }
+    for (ex_ref, _, _) in context_excerpts {
+        let (sid, _) = parse_source_ref(ex_ref);
+        if sid.is_empty() {
+            continue;
+        }
+        if let Some(idx) = git_index
+            && let Some(lsrc) = idx.sources.get(sid)
+        {
+            by_sid.insert(
+                sid.to_string(),
+                crate::library::parse_source_meta(sid, lsrc),
+            );
+            continue;
+        }
+        by_sid
+            .entry(sid.to_string())
+            .or_insert_with(|| match ws.resolve_source(thread, sid) {
+                Some(crate::workspace::ResolvedSource::Library(lsrc)) => {
+                    crate::library::parse_source_meta(sid, lsrc)
+                }
+                Some(crate::workspace::ResolvedSource::ThreadLocal(tsrc)) => {
+                    crate::library::parse_citation_meta_fallback(sid, &tsrc.citation)
+                }
+                None => crate::library::parse_citation_meta_fallback(sid, sid),
+            });
+    }
+    // Also upgrade any doc-sourced entries using `git_index` when auditing committed GitPair refs.
+    if let Some(idx) = git_index {
+        for (sid, meta) in &mut by_sid {
+            if let Some(lsrc) = idx.sources.get(sid) {
+                *meta = crate::library::parse_source_meta(sid, lsrc);
+            }
+        }
+    }
+    by_sid.into_iter().collect()
+}
+
+fn filter_fidelity_linked_conventions(
+    linked_conventions: &mut [(String, String, String, Option<String>)],
+    cited_sources: &[(String, crate::library::ParsedSourceMeta)],
+) {
+    for (_, sym, _, sn) in linked_conventions.iter_mut() {
+        let filtered = sn
+            .as_deref()
+            .and_then(|raw| crate::library::filter_rosetta_for_sources(sym, raw, cited_sources));
+        *sn = filtered;
+    }
+}
+
+fn push_bounded_fidelity_excerpt(
+    label: String,
+    title: String,
+    verbatim: &str,
+    out: &mut Vec<(String, String, String)>,
+    truncated: &mut Vec<String>,
+    remaining_bytes: &mut usize,
+) {
+    if verbatim.is_empty() {
+        return;
+    }
+    if out.len() >= MAX_FIDELITY_EXCERPT_NODES || *remaining_bytes == 0 {
+        truncated.push(format!("`{label}` (0 of {} bytes)", verbatim.len()));
+        return;
+    }
+    if verbatim.len() > *remaining_bytes {
+        let mut end = *remaining_bytes;
+        while end > 0 && !verbatim.is_char_boundary(end) {
+            end -= 1;
+        }
+        let clipped = format!(
+            "{}\n... [truncated; included {end} of {} bytes]",
+            &verbatim[..end],
+            verbatim.len()
+        );
+        truncated.push(format!("`{label}` ({end} of {} bytes)", verbatim.len()));
+        *remaining_bytes = 0;
+        out.push((label, title, clipped));
+    } else {
+        *remaining_bytes = remaining_bytes.saturating_sub(verbatim.len());
+        out.push((label, title, verbatim.to_string()));
+    }
+}
+
 fn collect_context_excerpts_from_git_oid(
     reader: &mut GitBatchReader,
     oid: &str,
     ws: &Workspace,
     seed_refs: &[String],
     skip_self: Option<(&str, &str)>,
-) -> Vec<(String, String, String)> {
+) -> (Vec<(String, String, String)>, Vec<String>) {
     let mut out = Vec::new();
+    let mut truncated = Vec::new();
+    let mut remaining_bytes = MAX_INLINED_EXCERPT_BYTES;
     let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
     let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
     for raw in seed_refs {
@@ -293,14 +449,14 @@ fn collect_context_excerpts_from_git_oid(
         let Some(doc) = doc_owned else {
             continue;
         };
-        let verbatim = doc.verbatim_body.trim();
-        if !verbatim.is_empty() {
-            out.push((
-                format!("{sid}#{ex}"),
-                doc.frontmatter.title.clone(),
-                verbatim.to_string(),
-            ));
-        }
+        push_bounded_fidelity_excerpt(
+            format!("{sid}#{ex}"),
+            doc.frontmatter.title.clone(),
+            doc.verbatim_body.trim(),
+            &mut out,
+            &mut truncated,
+            &mut remaining_bytes,
+        );
         for raw_ctx in &doc.frontmatter.context {
             let (csid, cex) = resolve_excerpt_context_ref(&sid, raw_ctx);
             if skip_self.is_some_and(|(ss, se)| ss == csid && se == cex) {
@@ -311,15 +467,17 @@ fn collect_context_excerpts_from_git_oid(
             }
         }
     }
-    out
+    (out, truncated)
 }
 
 fn collect_context_excerpts_for_fidelity(
     ws: &Workspace,
     seed_refs: &[String],
     skip_self: Option<(&str, &str)>,
-) -> Vec<(String, String, String)> {
+) -> (Vec<(String, String, String)>, Vec<String>) {
     let mut out = Vec::new();
+    let mut truncated = Vec::new();
+    let mut remaining_bytes = MAX_INLINED_EXCERPT_BYTES;
     let seeds: Vec<(String, String)> = seed_refs
         .iter()
         .filter_map(|raw| {
@@ -328,9 +486,6 @@ fn collect_context_excerpts_for_fidelity(
         })
         .collect();
     for v in ws.library.walk_excerpt_bfs(seeds, skip_self) {
-        if out.len() >= 12 {
-            break;
-        }
         let Some(ex_doc) = ws
             .library
             .excerpts
@@ -339,16 +494,16 @@ fn collect_context_excerpts_for_fidelity(
         else {
             continue;
         };
-        let verbatim = ex_doc.verbatim_body.trim();
-        if !verbatim.is_empty() {
-            out.push((
-                format!("{}#{}", v.source_id, v.excerpt_slug),
-                ex_doc.frontmatter.title.clone(),
-                verbatim.to_string(),
-            ));
-        }
+        push_bounded_fidelity_excerpt(
+            format!("{}#{}", v.source_id, v.excerpt_slug),
+            ex_doc.frontmatter.title.clone(),
+            ex_doc.verbatim_body.trim(),
+            &mut out,
+            &mut truncated,
+            &mut remaining_bytes,
+        );
     }
-    out
+    (out, truncated)
 }
 
 fn git_log_oids_for_paths(root: &Path, rel_paths: &[String], limit: usize) -> Vec<String> {
@@ -444,12 +599,16 @@ fn build_git_ref_baseline(
             })
         })
         .collect();
+    let mut macro_defs = Vec::new();
+    push_conv_macros(&old_convs, &conv_ids, "baseline", &mut macro_defs);
+    push_conv_macros(&cur_convs, &conv_ids, "current", &mut macro_defs);
     let def_closure = collect_fidelity_def_closure(&def_query, reader);
     extend_fidelity_conventions_from_closure(
         &def_query,
         &def_closure,
         &mut conv_ids,
         &mut linked_conventions,
+        &mut macro_defs,
         reader,
     );
 
@@ -462,8 +621,19 @@ fn build_git_ref_baseline(
             let (s, e) = parse_source_ref(ae);
             e.map(|ex| (s, ex))
         });
-    let context_excerpts =
+    let (context_excerpts, truncated_excerpts) =
         collect_context_excerpts_for_fidelity(ws, &cur_doc.frontmatter.sources, skip_self);
+    let cited_sources =
+        collect_fidelity_cited_sources(ws, thread, &[&old_doc, cur_doc], &context_excerpts, None);
+    filter_fidelity_linked_conventions(&mut linked_conventions, &cited_sources);
+    let used_macros = collect_fidelity_used_macros(
+        &macro_defs,
+        &linked_conventions,
+        &before_stmt,
+        &after_stmt,
+        &linked_def_deps,
+        &context_excerpts,
+    );
 
     Ok(FidelityBaseline {
         thread: thread.to_string(),
@@ -482,6 +652,8 @@ fn build_git_ref_baseline(
         linked_conventions,
         linked_def_deps,
         context_excerpts,
+        used_macros,
+        truncated_excerpts,
     })
 }
 
@@ -538,7 +710,7 @@ fn build_excerpt_baseline(
         ctx_refs.push(format!("{csid}#{cex}"));
     }
     ctx_refs.extend(cur_doc.frontmatter.sources.iter().cloned());
-    let context_excerpts =
+    let (context_excerpts, truncated_excerpts) =
         collect_context_excerpts_for_fidelity(ws, &ctx_refs, Some((sid, ex_slug)));
     for (cref, _, _) in &context_excerpts {
         let (csid, cex_opt) = parse_source_ref(cref);
@@ -556,9 +728,7 @@ fn build_excerpt_baseline(
     for id in conv_ids {
         // Flag if the thread shadows a root convention used by the excerpt
         if let (Some(sh), Some(th)) = (shared_convs.get(&id), cur_convs.get(&id))
-            && (sh.symbol != th.symbol
-                || sh.definition != th.definition
-                || sh.source_notation != th.source_notation)
+            && (sh.symbol != th.symbol || sh.definition != th.definition)
         {
             convention_diffs.push(format!(
                 "convention `{id}` is shadowed in `threads/{thread}/conventions.toml`: shared `{}` := {} vs thread `{}` := {}",
@@ -578,6 +748,9 @@ fn build_excerpt_baseline(
         .iter()
         .map(|(id, ..)| id.clone())
         .collect();
+    let mut macro_defs = Vec::new();
+    push_conv_macros(shared_convs, &seen_ids, "shared", &mut macro_defs);
+    push_conv_macros(cur_convs, &seen_ids, "thread", &mut macro_defs);
     extend_fidelity_conventions_from_defs(
         ws,
         thread,
@@ -585,10 +758,22 @@ fn build_excerpt_baseline(
         &cur_doc.frontmatter.deps,
         &mut seen_ids,
         &mut linked_conventions,
+        &mut macro_defs,
     );
     let linked_def_deps =
         collect_transitive_defs_workspace(ws, thread, card, &cur_doc.frontmatter.deps)
             .as_fidelity_tuples();
+    let cited_sources =
+        collect_fidelity_cited_sources(ws, thread, &[cur_doc], &context_excerpts, None);
+    filter_fidelity_linked_conventions(&mut linked_conventions, &cited_sources);
+    let used_macros = collect_fidelity_used_macros(
+        &macro_defs,
+        &linked_conventions,
+        &before_stmt,
+        &after_stmt,
+        &linked_def_deps,
+        &context_excerpts,
+    );
 
     Ok(FidelityBaseline {
         thread: thread.to_string(),
@@ -607,6 +792,8 @@ fn build_excerpt_baseline(
         linked_conventions,
         linked_def_deps,
         context_excerpts,
+        used_macros,
+        truncated_excerpts,
     })
 }
 
@@ -676,12 +863,16 @@ pub(super) fn build_git_pair_baseline(
 
     // Load transitive Definition dep statements and conventions from committed `head_oid`
     // (falling back to `base_oid` for unlinked definitions removed from the card).
+    let mut macro_defs = Vec::new();
+    push_conv_macros(&old_convs, &conv_ids, "baseline", &mut macro_defs);
+    push_conv_macros(&new_convs, &conv_ids, "branch", &mut macro_defs);
     let def_closure = collect_fidelity_def_closure(&def_query, &mut reader);
     extend_fidelity_conventions_from_closure(
         &def_query,
         &def_closure,
         &mut conv_ids,
         &mut linked_conventions,
+        &mut macro_defs,
         &mut reader,
     );
     let linked_def_deps = def_closure.as_fidelity_tuples();
@@ -694,12 +885,32 @@ pub(super) fn build_git_pair_baseline(
             let (s, e) = parse_source_ref(ae);
             e.map(|ex| (s, ex))
         });
-    let context_excerpts = collect_context_excerpts_from_git_oid(
+    let (context_excerpts, truncated_excerpts) = collect_context_excerpts_from_git_oid(
         &mut reader,
         &head_oid,
         ws,
         &new_doc.frontmatter.sources,
         skip_self,
+    );
+    let git_index: Option<LibraryIndex> = reader
+        .read_workspace_blob(&head_oid, "library/index.toml")
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|raw| toml::from_str(raw).ok());
+    let cited_sources = collect_fidelity_cited_sources(
+        ws,
+        thread,
+        &[&old_doc, &new_doc],
+        &context_excerpts,
+        git_index.as_ref(),
+    );
+    filter_fidelity_linked_conventions(&mut linked_conventions, &cited_sources);
+    let used_macros = collect_fidelity_used_macros(
+        &macro_defs,
+        &linked_conventions,
+        &before_stmt,
+        &after_stmt,
+        &linked_def_deps,
+        &context_excerpts,
     );
 
     Ok(FidelityBaseline {
@@ -719,6 +930,8 @@ pub(super) fn build_git_pair_baseline(
         linked_conventions,
         linked_def_deps,
         context_excerpts,
+        used_macros,
+        truncated_excerpts,
     })
 }
 
@@ -1041,6 +1254,22 @@ pub fn compose_fidelity_prompt(
             let fenced = crate::model::fence_markdown_block("markdown", verbatim);
             out.push_str(&format!("### `{ex_ref}` — {title}\n{fenced}\n\n"));
         }
+    }
+
+    if !b.used_macros.is_empty() {
+        out.push_str("## Macro expansions used in this packet\n");
+        for line in &b.used_macros {
+            out.push_str(&format!("- {line}\n"));
+        }
+        out.push('\n');
+    }
+
+    if !b.truncated_excerpts.is_empty() {
+        out.push_str("## Packet truncation notice\nThe following prerequisite excerpts exceeded the packet budget and were truncated or omitted. If comparing logical equivalence depends on omitted excerpt text, return `VERDICT: ABSTAIN` instead of guessing:\n");
+        for item in &b.truncated_excerpts {
+            out.push_str(&format!("- {item}\n"));
+        }
+        out.push('\n');
     }
 
     let mut before_anchored = String::new();
