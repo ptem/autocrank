@@ -143,26 +143,31 @@
     });
   }
 
+  function renderEmptyCatalogHtml(st) {
+    var cat = (st.snap && st.snap.spool_catalog) || [];
+    var catRows = cat.map(function (c) {
+      return '<div class="lib-spool-cat-card">'
+        + '<div class="lib-spool-cat-head"><strong>' + esc(c.display_name) + '</strong> <span class="mono small muted">' + esc(c.kind) + "</span></div>"
+        + '<div class="small muted">' + esc(c.summary) + "</div>"
+        + (!st.readOnly
+          ? '<button type="button" class="ctrl-xs" data-spool-install="' + esc(c.alias) + '">Add ' + esc(c.alias) + "</button>"
+          : '<code class="mono small">autocrank spool add ' + esc(c.alias) + "</code>")
+        + "</div>";
+    }).join("");
+    return '<div class="lib-spools-empty-bed">'
+      + '<div class="lib-spools-empty-inner">'
+      + '<div class="lib-spools-empty-title">No spools mounted in this workspace</div>'
+      + '<div class="small muted">Add a read-only pack from the catalog, paste an HTTPS URL, or point to a local <code>.spool</code> file.</div>'
+      + '<div class="lib-spool-cat-grid">' + catRows + "</div>"
+      + "</div></div>";
+  }
+
   function renderResultsHtml(st) {
     var ui = ensureSpoolState(st);
     var spools = (st.snap && st.snap.spools) || [];
     var cited = (st.snap && st.snap.cited_spools) || [];
     if (!spools.length) {
-      var cat = (st.snap && st.snap.spool_catalog) || [];
-      var catRows = cat.map(function (c) {
-        return '<div class="lib-spool-cat-card">'
-          + '<div class="lib-spool-cat-head"><strong>' + esc(c.display_name) + '</strong> <span class="mono small muted">' + esc(c.kind) + "</span></div>"
-          + '<div class="small muted">' + esc(c.summary) + "</div>"
-          + (!st.readOnly
-            ? '<button type="button" class="ctrl-xs primary" data-spool-install="' + esc(c.alias) + '">Add ' + esc(c.alias) + "</button>"
-            : '<code class="mono small">autocrank spool add ' + esc(c.alias) + "</code>")
-          + "</div>";
-      }).join("");
-      return '<div class="lib-spools-empty">'
-        + '<div class="lib-spools-empty-title">No spools mounted in this workspace</div>'
-        + '<div class="small muted">Add a read-only pack from the catalog or point to a local <code>.spool</code> file.</div>'
-        + '<div class="lib-spool-cat-grid">' + catRows + "</div>"
-        + "</div>";
+      return renderEmptyCatalogHtml(st);
     }
     if (ui.activeMount === "__cited__") {
       if (!cited.length) {
@@ -193,6 +198,7 @@
     return ui.hits.map(function (h) {
       var on = ui.selectedRef === h.ref ? " is-selected" : "";
       var susp = h.suspect ? '<span class="mono t-err">SUSPECT</span>' : "";
+      var locLine = (h.locator && h.locator !== h.title) ? '<div class="small muted">' + esc(h.locator) + "</div>" : "";
       return '<button type="button" class="lib-spool-row' + on + '" data-spool-select="' + esc(h.ref) + '">'
         + '<div class="lib-spool-row-top">'
         + '<span class="mono lib-spool-ref">' + esc(h.ref) + "</span>"
@@ -200,7 +206,7 @@
         + susp
         + "</div>"
         + '<div class="lib-spool-row-title">' + esc(h.title) + "</div>"
-        + (h.locator ? '<div class="small muted">' + esc(h.locator) + "</div>" : "")
+        + locLine
         + "</button>";
     }).join("");
   }
@@ -273,10 +279,11 @@
       ? '<a class="lib-txt-link" href="' + esc(d.url) + '" target="_blank" rel="noopener noreferrer">Open upstream &rarr;</a>'
       : "";
 
+    var showLoc = d.locator && d.locator !== d.title;
     return '<div class="lib-spool-detail-head">'
       + '<div class="lib-spool-detail-meta mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind) + " &middot; " + esc(d.state) + " &middot; trust: " + esc(d.trust) + " &middot; sha256:" + esc(String(d.file_sha256 || "").slice(0, 12)) + "</div>"
       + '<h2 class="lib-spool-detail-title">' + esc(d.title) + "</h2>"
-      + (d.locator ? '<div class="small muted">' + esc(d.locator) + " " + extLink + "</div>" : extLink)
+      + (showLoc ? '<div class="small muted">' + esc(d.locator) + " " + extLink + "</div>" : extLink)
       + actions
       + "</div>"
       + suspBanner
@@ -331,22 +338,26 @@
       ? '<button type="button" class="ctrl-xs primary" data-spool-open-add="1">+ Add spool</button>'
       : "";
 
+    var bodyHtml = !spools.length
+      ? renderEmptyCatalogHtml(st)
+      : '<div class="lib-spools-grid">'
+        + '<aside class="lib-spools-rail" id="lib-spools-rail">' + railRows + "</aside>"
+        + '<section class="lib-spools-center">'
+        + '<div class="lib-spools-searchbar">'
+        + '<input type="text" class="ctrl-sm" id="lib-spools-search-input" value="' + esc(ui.query) + '" placeholder="Search mounted spools…" aria-label="Search mounted spools" autocomplete="off" />'
+        + "</div>"
+        + '<div class="lib-spools-results" id="lib-spools-results">' + renderResultsHtml(st) + "</div>"
+        + "</section>"
+        + '<section class="lib-spools-detail" id="lib-spools-detail">' + renderDetailHtml(st) + "</section>"
+        + "</div>";
+
     return '<div class="lib-spools-shell" id="lib-spools-shell">'
       + '<div class="lib-spools-subbar">'
       + '<span class="small muted">Read-only math packs like Stacks Project, nLab, or settled threads</span>'
       + addSpoolBtn
       + "</div>"
       + banner
-      + '<div class="lib-spools-grid">'
-      + '<aside class="lib-spools-rail" id="lib-spools-rail">' + railRows + "</aside>"
-      + '<section class="lib-spools-center">'
-      + '<div class="lib-spools-searchbar">'
-      + '<input type="text" class="ctrl-sm" id="lib-spools-search-input" value="' + esc(ui.query) + '" placeholder="Search mounted spools (FTS5)…" aria-label="Search mounted spools" autocomplete="off" />'
-      + "</div>"
-      + '<div class="lib-spools-results" id="lib-spools-results">' + renderResultsHtml(st) + "</div>"
-      + "</section>"
-      + '<section class="lib-spools-detail" id="lib-spools-detail">' + renderDetailHtml(st) + "</section>"
-      + "</div>"
+      + bodyHtml
       + "</div>";
   };
 

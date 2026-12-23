@@ -316,7 +316,7 @@
         }).join("") + '</div>'
       : "";
     return '<section class="conv-ambient-box" id="conv-ambient-box">' +
-      '<div class="conv-ambient-head"><h2>Standing setup</h2>' + editBtn + '</div>' +
+      '<div class="conv-ambient-head"><h2 title="Assumptions and defaults that apply to every card in this thread or workspace, such as all rings are commutative with 1 or which Frobenius convention you use. Included in card hashes and shown to referees.">Standing setup</h2>' + editBtn + '</div>' +
       saHtml + defsHtml + '</section>';
   }
 
@@ -337,7 +337,7 @@
       root.innerHTML = '<div class="conv-empty">' +
         '<div class="conv-empty-title">No conventions defined yet</div>' +
         '<p class="small muted">Shared notation lives in <code>conventions.toml</code> and thread-local overrides live in <code>threads/' + esc(threadSlug) + '/conventions.toml</code>.</p>' +
-        (readOnly ? "" : '<div class="conv-empty-actions"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button><button type="button" class="btn ctrl-sm" id="conv-empty-setup">+ Standing setup</button></div>') +
+        (readOnly ? "" : '<div class="conv-empty-actions"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button><button type="button" class="btn ctrl-sm" id="conv-empty-setup" title="Set assumptions and defaults that apply to every card in this thread or workspace. Included in card hashes and shown to referees.">+ Standing setup</button></div>') +
         '</div>';
       var emptyBtn = document.getElementById("conv-empty-add");
       if (emptyBtn) emptyBtn.addEventListener("click", openNew);
@@ -419,7 +419,7 @@
       }
 
       var addSetupBtn = (!readOnly && !ambHtml && state.facet.kind === "all")
-        ? '<button type="button" class="btn ctrl-sm" id="conv-add-setup-btn">+ Standing setup</button>'
+        ? '<button type="button" class="btn ctrl-sm" id="conv-add-setup-btn" title="Set assumptions and defaults that apply to every card in this thread or workspace. Included in card hashes and shown to referees.">+ Standing setup</button>'
         : "";
       html += '<div class="conv-index-head"><div><h1>' + esc(hTitle) + '</h1><p class="small muted">' + hSub + '</p></div>' + addSetupBtn + '</div>';
       if (state.facet.kind === "all" && ambHtml) html += ambHtml;
