@@ -36,7 +36,17 @@
 
   try {
     var savedMode = sessionStorage.getItem("autocrank_ms_loom_mode");
-    if (savedMode === "all" || savedMode === "fisheye") ui.loomMode = savedMode;
+    if (savedMode === "all" || savedMode === "fisheye") {
+      ui.loomMode = savedMode;
+    } else if (
+      msCfg.loomGraph &&
+      Array.isArray(msCfg.loomGraph.sections) &&
+      msCfg.loomGraph.sections.length <= 3 &&
+      Array.isArray(msCfg.loomGraph.slots) &&
+      msCfg.loomGraph.slots.length <= 5
+    ) {
+      ui.loomMode = "all";
+    }
     var savedInd = localStorage.getItem("autocrank_ms_indent");
     if (savedInd === "0") ui.indentHierarchy = false;
     else if (savedInd === "1") ui.indentHierarchy = true;
@@ -1448,7 +1458,7 @@
       msCfg.loomGraph = partial.loom_graph;
       if (loomCtl) loomCtl.setGraph(msCfg.loomGraph);
     }
-    if (partial.title) document.title = partial.title + " — Manuscript — autocrank";
+    if (partial.title) document.title = partial.title + " \u00b7 Manuscript \u00b7 autocrank";
 
     var syncBanner = document.getElementById("sync-banner");
     if (syncBanner) syncBanner.classList.remove("visible");

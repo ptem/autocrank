@@ -672,6 +672,9 @@ impl WorkspaceManuscriptCitations {
                     continue;
                 };
                 for raw in &card.frontmatter.sources {
+                    if crate::identifiers::parse_spool_ref(raw).is_some() {
+                        continue;
+                    }
                     let (sid, ex_opt) = parse_source_ref(raw);
                     if !sid.is_empty() {
                         out.by_source
@@ -735,6 +738,7 @@ impl WorkspaceManuscriptCitations {
 struct CitationIndex<'a> {
     known_keys: BTreeSet<String>,
     lib_key_map: BTreeMap<String, Vec<String>>,
+    spool_key_map: BTreeMap<String, Vec<String>>,
     thread_src_map: BTreeMap<String, Vec<String>>,
     thread_cited_excerpts: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
@@ -749,6 +753,7 @@ fn build_citation_index<'a>(
 ) -> CitationIndex<'a> {
     let mut known_keys = bibitems;
     let mut lib_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut spool_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut thread_src_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     if let Some(ws) = ws {
@@ -764,6 +769,31 @@ fn build_citation_index<'a>(
                     if !entry.contains(sid) {
                         entry.push(sid.clone());
                     }
+                }
+            }
+        }
+        for (mount, m) in &ws.spools.config.spools {
+            let mut candidates = vec![
+                mount.clone(),
+                format!("spool-{}", m.pack_name),
+                format!("spool-{mount}"),
+            ];
+            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
+                let mf = reader.manifest();
+                candidates.push(mf.effective_cite_key());
+                if let Some(ref bib) = mf.bibtex {
+                    candidates.extend(extract_bibtex_cite_keys(bib));
+                }
+            }
+            for ck in candidates {
+                let low = ck.to_ascii_lowercase();
+                if low.is_empty() {
+                    continue;
+                }
+                known_keys.insert(low.clone());
+                let entry = spool_key_map.entry(low).or_default();
+                if !entry.contains(mount) {
+                    entry.push(mount.clone());
                 }
             }
         }
@@ -806,8 +836,55 @@ fn build_citation_index<'a>(
     CitationIndex {
         known_keys,
         lib_key_map,
+        spool_key_map,
         thread_src_map,
         thread_cited_excerpts,
+    }
+}
+
+fn audit_spool_citation(
+    ws: &Workspace,
+    mount: &str,
+    lno: usize,
+    key: &str,
+    reported: &mut BTreeSet<(&'static str, String)>,
+    report: &mut ManuscriptPrecheckReport,
+) {
+    let Some(m) = ws.spools.get_mount(mount) else {
+        return;
+    };
+    if !m.scan_flags.is_empty() && reported.insert(("flagged_spool", mount.to_string())) {
+        report.warnings.push(ManuscriptPrecheckFinding {
+            code: "flagged_source".into(),
+            message: format!(
+                "Line {lno}: cites spool `{key}` (`@{mount}`) which has {} scan flag(s): {}",
+                m.scan_flags.len(),
+                m.scan_flags.join("; ")
+            ),
+        });
+    }
+    if let Some(pf) = ws.spools.pins.get(mount)
+        && !pf.suspect.is_empty()
+        && reported.insert(("suspect_spool", mount.to_string()))
+    {
+        report.warnings.push(ManuscriptPrecheckFinding {
+            code: "suspect_source_citation".into(),
+            message: format!(
+                "Line {lno}: cites spool `{key}` (`@{mount}`) which has {} suspect item(s) pinned.",
+                pf.suspect.len()
+            ),
+        });
+    }
+    if m.kind == "cards"
+        && m.trust == crate::model::SpoolTrust::Adopted
+        && reported.insert(("adopted_spool", mount.to_string()))
+    {
+        report.warnings.push(ManuscriptPrecheckFinding {
+            code: "unverified_source".into(),
+            message: format!(
+                "Line {lno}: cites spool `{key}` (`@{mount}`) with trust `adopted` (promote to `trusted` in Library or via `autocrank spool trust {mount}` to clear caveat)."
+            ),
+        });
     }
 }
 
@@ -934,11 +1011,18 @@ pub(super) fn check_citations_and_sources(
                 report.warnings.push(ManuscriptPrecheckFinding {
                     code: "unknown_citation".into(),
                     message: format!(
-                        "Line {lno}: citation `{key}` not found in `library/index.toml`, thread `sources.toml`, local `.bib`, or `\\bibitem`."
+                        "Line {lno}: citation `{key}` not found in `library/index.toml`, `spools.toml`, thread `sources.toml`, local `.bib`, or `\\bibitem`."
                     ),
                 });
             }
             continue;
+        }
+        if let Some(ws) = ws
+            && let Some(mounts) = idx.spool_key_map.get(&low)
+        {
+            for mount in mounts {
+                audit_spool_citation(ws, mount, lno, &key, &mut reported, report);
+            }
         }
         if let Some(ws) = ws
             && let Some(sids) = idx.lib_key_map.get(&low)

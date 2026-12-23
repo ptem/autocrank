@@ -14,11 +14,13 @@ pub(super) fn summarize_gates_issues(
 ) -> (usize, bool) {
     let conflicts = insp.conflict_slots().len();
     let count = pre.blockers.len()
+        + pre.warnings.len()
         + insp.clean_update_slots().len()
         + conflicts
         + insp.missing_deps.values().map(Vec::len).sum::<usize>()
         + insp.out_of_order_deps.values().map(Vec::len).sum::<usize>()
         + insp.flagged_source_placed.len()
+        + insp.unverified_placed.len()
         + insp.unverified_backing.len()
         + insp.macro_conflicts().len();
     (count, !pre.blockers.is_empty() || conflicts > 0)
@@ -475,7 +477,7 @@ fn render_export_pane(
         r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Manuscript files</span><span class="mono">{slug_esc}</span></div>
   <div class="ms-gate-row"><div class="mono ms-gate-sub">{src_name}</div><div class="subtle small">Fenced cards + live prose</div></div>
   <div class="ms-gate-row"><div class="mono ms-gate-sub">paper.toml</div><div class="subtle small">Sections, subsections &amp; modes</div></div>
-  <div class="ms-gate-row"><div class="mono ms-gate-sub">references.bib</div><div class="subtle small">From library/index.toml</div></div>
+  <div class="ms-gate-row"><div class="mono ms-gate-sub">references.bib</div><div class="subtle small">From library/index.toml &amp; spools.toml</div></div>
   {pdf_row}
 </div>
 <div class="ms-rr-sec"><div class="ms-rr-head"><span>Actions</span></div>

@@ -359,7 +359,13 @@ pub fn card_slot_telemetry(
                 .count()
         })
         .unwrap_or(0);
-    let dep_count = doc.frontmatter.deps.len();
+    let card_dep_count = doc
+        .frontmatter
+        .deps
+        .iter()
+        .filter(|d| crate::identifiers::parse_spool_ref(d).is_none())
+        .count();
+    let spool_dep_count = doc.frontmatter.deps.len() - card_dep_count;
     let src_count = doc.frontmatter.sources.len();
 
     let foot_left = match doc.frontmatter.kind {
@@ -413,11 +419,17 @@ pub fn card_slot_telemetry(
                 } else {
                     format!("{pass_count} passes")
                 });
-            } else if dep_count > 0 {
-                parts.push(if dep_count == 1 {
+            } else if card_dep_count > 0 {
+                parts.push(if card_dep_count == 1 {
                     "1 dep".to_string()
                 } else {
-                    format!("{dep_count} deps")
+                    format!("{card_dep_count} deps")
+                });
+            } else if spool_dep_count > 0 {
+                parts.push(if spool_dep_count == 1 {
+                    "1 spool".to_string()
+                } else {
+                    format!("{spool_dep_count} spools")
                 });
             } else if src_count > 0 {
                 parts.push(format!("{src_count} src"));
@@ -1455,8 +1467,8 @@ fn spool_node_display_info(
         },
         BadgeTone::Warning => CardStatusGlyph {
             tone: "warn",
-            quiet_code: "SPOOL",
-            header_code: "SPOOL",
+            quiet_code: "ADOPT",
+            header_code: "ADOPT",
             human_verified: false,
         },
         _ => CardStatusGlyph {

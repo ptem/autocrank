@@ -663,13 +663,25 @@
           ? ("Revisit when: " + info.revisitWhen)
           : "Pruned approach \u00b7 excluded from Frontier & Referee";
       } else if (info.kind === "source" && info.sourceBlob === "spool") {
-        inspCounts.textContent = "Spool item \u00b7 Cited by " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
+        inspCounts.textContent = "Spool item \u00b7 Read-only \u00b7 Cited by " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
         if (info.isSuspect) {
           inspBlockers.className = "cb-insp-blockers cb-insp-err";
           inspBlockers.textContent = "Suspect spool item: dependent frontier paused.";
+        } else if (info.state === "adopted") {
+          inspBlockers.className = "cb-insp-blockers muted";
+          inspBlockers.textContent = "Adopted pack (adds a caveat until promoted to trusted in Library).";
         } else {
           inspBlockers.className = "cb-insp-blockers muted";
-          inspBlockers.textContent = "Read-only reference pack item.";
+          inspBlockers.textContent = "Read-only reference pack.";
+        }
+      } else if (info.kind === "stack" && info.sourceBlob === "spool") {
+        inspCounts.textContent = "Spool pack \u00b7 Cited by " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
+        if (info.isSuspect) {
+          inspBlockers.className = "cb-insp-blockers cb-insp-err";
+          inspBlockers.textContent = "Contains suspect spool item. Expand stack to inspect.";
+        } else {
+          inspBlockers.className = "cb-insp-blockers muted";
+          inspBlockers.textContent = "Read-only reference pack · expand stack to inspect items.";
         }
       } else {
         inspCounts.textContent = "Prerequisites: " + chain.prereqs.length + " \u00b7 Dependents: " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
@@ -704,7 +716,7 @@
         inspOpen.setAttribute("href", href);
         inspOpen.textContent = (info.kind === "card" || info.kind === "dead_end")
           ? "Open card \u2192"
-          : (info.sourceBlob === "spool" ? "Open in Library \u2192" : "Open source \u2192");
+          : (info.sourceBlob === "spool" ? "Open in Spools \u2192" : "Open source \u2192");
         inspOpen.hidden = false;
       } else {
         inspTitle.removeAttribute("href");
@@ -834,6 +846,9 @@
       }
       if (info.kind === "source" && info.sourceBlob === "spool" && info.sourceId && info.excerptSlug) {
         return "/library/spools/" + encodeURIComponent(info.sourceId) + "/" + encodeURIComponent(info.excerptSlug) + "/preview-drawer" + libTq;
+      }
+      if (info.kind === "stack" && info.sourceBlob === "spool" && (info.sourceId || info.slug)) {
+        return "/library/spools/" + encodeURIComponent(info.sourceId || info.slug) + "/preview-drawer" + libTq;
       }
       if (info.kind === "source" && info.sourceId && info.excerptSlug) {
         return "/library/" + encodeURIComponent(info.sourceId) + "/e/" + encodeURIComponent(info.excerptSlug) + "/preview-drawer" + libTq;
@@ -1586,9 +1601,20 @@
       (DATA.sourceEdges || []).forEach(function (se) {
         if (g.items.indexOf(se.from) !== -1) citeCards[se.to] = true;
       });
-      var tone = "ok", code = "", stateLabel = "verified", badgeTone = "success";
+      var isSpool = g.blob === "spool";
+      var tone = "ok", code = "", stateLabel = isSpool ? "spool" : "verified", badgeTone = "success";
       if (susp > 0) { tone = "err"; code = susp + " SUSP"; stateLabel = susp + " suspect"; badgeTone = "error"; }
-      else if (todo > 0) { tone = "warn"; code = ver + "/" + total + " VER"; stateLabel = ver + "/" + total + " verified"; badgeTone = "warning"; }
+      else if (todo > 0) {
+        tone = "warn";
+        if (isSpool) {
+          code = "ADOPT";
+          stateLabel = "adopted";
+        } else {
+          code = ver + "/" + total + " VER";
+          stateLabel = ver + "/" + total + " verified";
+        }
+        badgeTone = "warning";
+      }
       var depList = Object.keys(depMap);
       var dependentCards = depList.filter(function (id) { return id.indexOf("card:") === 0; }).length;
       return {
@@ -1671,6 +1697,7 @@
         var expanded = !hasMulti || !!expandedSources[g.sid];
 
         if (hasMulti && !expanded) {
+          var isSpool = g.blob === "spool";
           var stackId = "stack:" + g.sid;
           var rect = { x: baseX, y: curY, w: 224, h: 76 };
           geomById[stackId] = rect;
@@ -1681,7 +1708,7 @@
             activeStackForChild[cid] = stackId;
             var childEl = nodeById[cid] || nodesWrap.querySelector('[data-id="' + CSS.escape(cid) + '"]');
             if (childEl) {
-              if (!stackHref) {
+              if (!stackHref && !isSpool) {
                 var ca = childEl.querySelector("a.cb-open-link");
                 var rawH = ca ? (ca.getAttribute("href") || "") : "";
                 if (rawH) {
@@ -1693,14 +1720,19 @@
             }
             if (ctx.getPinnedId() === cid) ctx.setPinnedId(stackId);
           });
-          if (!stackHref) stackHref = "/library/" + encodeURIComponent(g.sid);
+          if (isSpool) {
+            stackHref = "/library/spools?mount=" + encodeURIComponent(g.sid) + (DATA.activeThread ? ("&t=" + encodeURIComponent(DATA.activeThread)) : "");
+          } else if (!stackHref) {
+            stackHref = "/library/" + encodeURIComponent(g.sid);
+          }
 
           // Register stack metadata in DATA.nodes
           DATA.nodes[stackId] = {
             kind: "stack",
             sourceId: g.sid,
+            sourceBlob: g.blob,
             sourceCitation: g.citation,
-            slug: g.sid,
+            slug: isSpool ? ("@" + g.sid) : g.sid,
             title: g.citation,
             state: sum.stateLabel,
             tone: sum.badgeTone,
@@ -1709,7 +1741,7 @@
             prereqs: [],
             dependents: sum.dependents,
             dependentCards: sum.dependentCards,
-            blockers: sum.susp > 0 ? ["Contains suspect excerpt. Expand stack to inspect."] : [],
+            blockers: sum.susp > 0 ? [isSpool ? "Contains suspect spool item. Expand stack to inspect." : "Contains suspect excerpt. Expand stack to inspect."] : [],
             directSignoff: sum.directSignoff,
             inheritedSignoff: 0,
             href: stackHref,
@@ -1726,20 +1758,22 @@
           stackEl.style.top = rect.y.toFixed(1) + "px";
           stackEl.style.width = rect.w.toFixed(1) + "px";
           stackEl.style.height = rect.h.toFixed(1) + "px";
+          var kindBadge = isSpool ? "SPOOL" : ("SRC &middot; " + escHtml(g.blob));
+          var itemWord = isSpool ? "items" : "excerpts";
           stackEl.innerHTML =
             '<div class="slot-top">' +
               '<span class="slot-top-left">' +
-                '<button type="button" class="cb-stack-chev" aria-expanded="false" data-toggle-stack="' + escHtml(g.sid) + '" title="Expand ' + sum.total + ' excerpts" aria-label="Expand excerpts">' + chevSvg() + '</button>' +
-                '<span class="c-kind is-src">SRC &middot; ' + escHtml(g.blob) + '</span>' +
+                '<button type="button" class="cb-stack-chev" aria-expanded="false" data-toggle-stack="' + escHtml(g.sid) + '" title="Expand ' + sum.total + ' ' + itemWord + '" aria-label="Expand ' + itemWord + '">' + chevSvg() + '</button>' +
+                '<span class="c-kind is-src">' + kindBadge + '</span>' +
               '</span>' +
               '<span class="slot-top-right">' +
                 '<span class="slot-status-wrap">' + statusChipHtml(sum.tone, sum.code) + '</span>' +
-                '<a class="cb-open-link" draggable="false" title="Open in Library" aria-label="Open source">&#8599;</a>' +
+                '<a class="cb-open-link" draggable="false" title="' + (isSpool ? 'Open in Spools' : 'Open in Library') + '" aria-label="' + (isSpool ? 'Open spool' : 'Open source') + '">&#8599;</a>' +
               '</span>' +
             '</div>' +
             '<button type="button" class="cb-card-title slot-title-1" aria-pressed="false" style="padding-left:19px">' + escHtml(g.citation) + '</button>' +
             '<div class="slot-foot" style="padding-left:19px">' +
-              '<span class="slot-foot-left mono t-sub">' + sum.total + ' excerpts &middot; click &rsaquo;</span>' +
+              '<span class="slot-foot-left mono t-sub">' + sum.total + ' ' + itemWord + ' &middot; click &rsaquo;</span>' +
               '<span class="slot-foot-right mono t-sub">' + sum.citeCount + (sum.citeCount === 1 ? ' use' : ' uses') + '</span>' +
             '</div>';
           var stackLink = stackEl.querySelector("a.cb-open-link");
