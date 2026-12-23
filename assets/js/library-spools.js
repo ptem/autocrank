@@ -28,12 +28,49 @@
     }).join("|");
   }
 
+  function suggestSpoolAlias(mount, stem) {
+    var parts = String(mount || "").split(/[^A-Za-z]+/).filter(Boolean);
+    var prefix = "";
+    parts.forEach(function (part, idx) {
+      var low = part.toLowerCase();
+      prefix += idx === 0 ? low : (low.charAt(0).toUpperCase() + low.slice(1));
+    });
+    if (!prefix) prefix = "spool";
+    var stemLetters = String(stem || "").replace(/[^A-Za-z]+/g, "");
+    if (!stemLetters) return prefix + "Sym";
+    return prefix + stemLetters.charAt(0).toUpperCase() + stemLetters.slice(1);
+  }
+
+  function convLedgerHref(st, key, isShared) {
+    var th = (st && st.activeThread) || "";
+    if (!th || !key) return "";
+    var anc = (isShared ? "shared-conv-" : "conv-") + encodeURIComponent(key);
+    return "/t/" + encodeURIComponent(th) + "/ledger#" + anc;
+  }
+
+  function registerAdoptedMacro(res) {
+    if (!res || !res.key) return;
+    if (res.tex) {
+      window.Autocrank.macros = window.Autocrank.macros || {};
+      window.Autocrank.macros["\\" + res.key] = res.tex;
+    }
+    if (res.origin) {
+      window.Autocrank.shellConfig = window.Autocrank.shellConfig || {};
+      window.Autocrank.shellConfig.symbolOrigins = window.Autocrank.shellConfig.symbolOrigins || {};
+      window.Autocrank.shellConfig.symbolOrigins["\\" + res.key] = res.origin;
+    }
+  }
+
   function ensureSpoolState(st) {
     var sig = currentSpoolSig(st);
     if (!st.spoolsUi) {
       var initRef = st.selectedSpoolRef || "";
+      var spools = (st.snap && st.snap.spools) || [];
+      var initMount = (st.initialSpoolMount && spools.some(function (m) { return m.mount === st.initialSpoolMount; }))
+        ? st.initialSpoolMount
+        : "";
       st.spoolsUi = {
-        activeMount: "",
+        activeMount: initMount,
         query: "",
         kindFilter: "",
         chapterFilter: "",
@@ -122,13 +159,20 @@
         kinds: (data && Array.isArray(data.kinds)) ? data.kinds : [],
         chapters: (data && Array.isArray(data.chapters)) ? data.chapters : []
       };
+      var pruned = false;
       if (ui.kindFilter && !ui.facets.kinds.some(function (k) { return k[0] === ui.kindFilter; })) {
         ui.kindFilter = "";
+        pruned = true;
       }
       if (ui.chapterFilter && !ui.facets.chapters.some(function (ch) { return ch[0] === ui.chapterFilter; })) {
         ui.chapterFilter = "";
+        pruned = true;
       }
       patchFiltersBar(st);
+      if (pruned) {
+        ui.facets.cacheKey = "__init__";
+        fetchSpoolSearch(st, true, false);
+      }
     }).catch(function () {});
   }
 
@@ -196,6 +240,7 @@
   function fetchSpoolItem(st, refStr, opts) {
     var ui = ensureSpoolState(st);
     var pushHist = !(opts && opts.replaceHistory);
+    var preserveView = !!(opts && opts.preserveView);
     ui.selectedRef = refStr || "";
     st.selectedSpoolRef = ui.selectedRef || null;
     if (!refStr) {
@@ -209,9 +254,11 @@
     pushTrail(ui, refStr, opts);
     if (itemAbort) { try { itemAbort.abort(); } catch (_) {} }
     itemAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
-    ui.loadingItem = true;
     ui.itemError = "";
-    patchDetailColumn(st);
+    if (!preserveView) {
+      ui.loadingItem = true;
+      patchDetailColumn(st);
+    }
     if (typeof L.syncUrl === "function") L.syncUrl({ replace: !pushHist });
     var params = new URLSearchParams({ ref: refStr, t: st.activeThread || "" });
     fetch("/api/spools/item?" + params.toString(), {
@@ -230,7 +277,7 @@
         st.selectedSpoolRef = data.ref;
         if (ui.trailIdx >= 0 && ui.trail[ui.trailIdx]) ui.trail[ui.trailIdx] = data.ref;
       }
-      patchDetailColumn(st);
+      patchDetailColumn(st, { preserveView: preserveView });
     }).catch(function (err) {
       if (err && err.name === "AbortError") return;
       ui.loadingItem = false;
@@ -238,6 +285,12 @@
       patchDetailColumn(st);
     });
   }
+
+  L.refreshActiveSpoolItem = function () {
+    var st = L.state;
+    if (!st || !st.spoolsUi || !st.spoolsUi.selectedRef) return;
+    fetchSpoolItem(st, st.spoolsUi.selectedRef, { replaceHistory: true, preserveView: true });
+  };
 
   function cleanSnippetText(raw) {
     var s = String(raw || "")
@@ -367,7 +420,7 @@
     if (ui.loadingSearch && !ui.searchLoaded) {
       countTxt = "Searching…";
     } else if (ui.cappedTotal) {
-      countTxt = "Top " + ui.total + " of " + ui.cappedTotal + " matches";
+      countTxt = "Top " + ui.cappedTotal + " of " + ui.total + (hasFilter ? " matches" : " items");
     } else {
       countTxt = ui.total + (hasFilter ? (ui.total === 1 ? " match" : " matches") : (ui.total === 1 ? " item" : " items"));
     }
@@ -440,7 +493,7 @@
     var pager = "";
     if (ui.total > ui.hits.length || ui.hasMore) {
       var ofTxt = ui.cappedTotal
-        ? ("Showing " + ui.hits.length + " of top " + ui.total + " (" + ui.cappedTotal + " total)")
+        ? ("Showing " + ui.hits.length + " of top " + ui.cappedTotal + " (" + ui.total + " total)")
         : ("Showing " + ui.hits.length + " of " + ui.total);
       pager = '<div class="lib-spool-pager">'
         + '<span class="small muted mono">' + esc(ofTxt) + "</span>"
@@ -524,16 +577,23 @@
     var conflictingUsedSyms = usedSyms.filter(function (s) { return s.adoption_status === "conflict"; });
 
     var topConflicts = "";
+    var setupHref = st.activeThread ? ("/t/" + encodeURIComponent(st.activeThread) + "/ledger?tab=setup") : "";
     if (d.conflicts && d.conflicts.length) {
       topConflicts += d.conflicts.map(function (c) {
         return '<div class="lib-notice-bar warn"><span>Convention conflict on <code>' + esc(c.key) + "</code>: "
-          + esc(c.thread_label) + " uses <code>" + esc(c.thread_value) + "</code>, this spool uses <code>" + esc(c.spool_value) + "</code>.</span></div>";
+          + esc(c.thread_label) + " uses <code>" + esc(c.thread_value) + "</code>, this spool uses <code>" + esc(c.spool_value) + "</code>.</span>"
+          + (setupHref && !st.readOnly ? ('<a class="ctrl-xs" href="' + esc(setupHref) + '">Edit setup &rarr;</a>') : "")
+          + "</div>";
       }).join("");
     }
     if (conflictingUsedSyms.length) {
       topConflicts += conflictingUsedSyms.map(function (s) {
-        var alias = s.suggested_alias || (d.mount.replace(/-/g, "_") + "_" + s.stem);
-        return '<div class="lib-notice-bar warn"><span>Notation conflict on <code>\\' + esc(s.stem) + "</code>: local definition differs from @" + esc(d.mount) + ".</span>"
+        var alias = s.suggested_alias || suggestSpoolAlias(d.mount, s.stem);
+        var localHref = convLedgerHref(st, s.adopted_key || s.stem, !!s.adopted_shared);
+        var stemCode = localHref
+          ? ('<a class="lib-txt-link mono" href="' + esc(localHref) + '">\\' + esc(s.stem) + "</a>")
+          : ('<code>\\' + esc(s.stem) + "</code>");
+        return '<div class="lib-notice-bar warn"><span>Notation conflict on ' + stemCode + ": local definition differs from @" + esc(d.mount) + ".</span>"
           + (!st.readOnly ? ('<button type="button" class="ctrl-xs warn-b" data-spool-adopt-sym="1" data-mount="' + esc(d.mount) + '" data-stem="' + esc(s.stem) + '" data-conflict="1" data-suggested-alias="' + esc(alias) + '">Adopt as \\' + esc(alias) + "</button>") : "")
           + "</div>";
       }).join("");
@@ -558,10 +618,15 @@
           var stKind = s.adoption_status || (s.already_adopted ? "matched" : "none");
           var symBtn = "";
           if (!st.readOnly) {
-            if (stKind === "matched") {
-              symBtn = '<span class="mono small muted">In conventions</span>';
+            if (stKind === "matched" || stKind === "aliased") {
+              var aKey = s.adopted_key || s.stem;
+              var cHref = convLedgerHref(st, aKey, !!s.adopted_shared);
+              var lbl = stKind === "aliased" ? ("In conventions (\\" + aKey + ")") : "In conventions";
+              symBtn = cHref
+                ? ('<a class="lib-txt-link mono small" href="' + esc(cHref) + '">' + esc(lbl) + "</a>")
+                : ('<span class="mono small muted">' + esc(lbl) + "</span>");
             } else if (stKind === "conflict") {
-              var alias = s.suggested_alias || (d.mount.replace(/-/g, "_") + "_" + s.stem);
+              var alias = s.suggested_alias || suggestSpoolAlias(d.mount, s.stem);
               symBtn = '<button type="button" class="ctrl-xs warn-b" data-spool-adopt-sym="1" data-mount="' + esc(d.mount)
                 + '" data-stem="' + esc(s.stem) + '" data-conflict="1" data-suggested-alias="' + esc(alias)
                 + '" title="Local \\' + esc(s.stem) + " differs (" + esc(s.local_tex || s.local_definition || "custom") + ')">Conflict &middot; Adopt as \\' + esc(alias) + "</button>";
@@ -569,11 +634,11 @@
               symBtn = '<button type="button" class="lib-txt-link" data-spool-adopt-sym="1" data-mount="' + esc(d.mount) + '" data-stem="' + esc(s.stem) + '">+ Adopt</button>';
             }
           }
-          var texPreview = s.tex ? ('<span class="lib-spool-sym-preview">$' + esc(s.tex) + "$</span>") : "";
+          var texPreview = '<span class="lib-spool-sym-preview">' + (s.tex ? ("$" + esc(s.tex) + "$") : "") + "</span>";
           return '<div class="lib-spool-sym-row">'
-            + '<span class="mono">\\' + esc(s.stem) + "</span>"
+            + '<span class="mono truncate" title="\\' + esc(s.stem) + '">\\' + esc(s.stem) + "</span>"
             + texPreview
-            + '<span class="small muted truncate">' + esc(s.definition || s.tex) + "</span>"
+            + '<span class="small muted truncate" title="' + esc(s.definition || s.tex) + '">' + esc(s.definition || s.tex) + "</span>"
             + symBtn
             + "</div>";
         };
@@ -647,7 +712,7 @@
       + '<div class="lib-spool-detail-head">'
       + '<div class="lib-spool-detail-meta mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind) + stateMeta + " &middot; trust: " + esc(d.trust) + " &middot; sha256:" + esc(String(d.file_sha256 || "").slice(0, 12)) + "</div>"
       + '<h2 class="lib-spool-detail-title">' + esc(d.title) + "</h2>"
-      + (showLoc ? '<div class="small muted">' + esc(d.locator) + " " + extLink + "</div>" : extLink)
+      + (showLoc ? ('<div class="small muted">' + esc(d.locator) + (extLink ? (" &middot; " + extLink) : "") + "</div>") : extLink)
       + actions
       + "</div>"
       + (suspBanner || topConflicts ? ('<div class="lib-spool-alerts">' + suspBanner + topConflicts + "</div>") : "")
@@ -755,16 +820,32 @@
       });
   }
 
-  function patchDetailColumn(st) {
+  function patchDetailColumn(st, opts) {
     var det = document.getElementById("lib-spools-detail");
     if (!det) return;
     var ui = ensureSpoolState(st);
+    var preserve = !!(opts && opts.preserveView);
+    var savedScroll = 0;
+    var openDetails = [];
+    if (preserve) {
+      var prevBody = det.querySelector(".lib-spools-detail-body");
+      savedScroll = prevBody ? prevBody.scrollTop : det.scrollTop;
+      det.querySelectorAll("details").forEach(function (el, idx) {
+        if (el.open) openDetails.push(idx);
+      });
+    }
     var extra = spoolMacrosFromDetail(ui.itemDetail);
     det._acExtraMacros = extra;
     det.innerHTML = renderDetailHtml(st);
+    if (preserve && openDetails.length) {
+      var nextDetails = det.querySelectorAll("details");
+      openDetails.forEach(function (idx) {
+        if (nextDetails[idx]) nextDetails[idx].open = true;
+      });
+    }
     var bodyEl = det.querySelector(".lib-spools-detail-body");
-    if (bodyEl) bodyEl.scrollTop = 0;
-    else det.scrollTop = 0;
+    if (bodyEl) bodyEl.scrollTop = preserve ? savedScroll : 0;
+    else det.scrollTop = preserve ? savedScroll : 0;
     if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(det, extra);
     det.querySelectorAll("details.lib-spool-proof, details.lib-spool-setup-fold").forEach(function (el) {
       el.addEventListener("toggle", function () {
@@ -785,10 +866,10 @@
     }).join("");
     var rewireBlock = citers.length
       ? '<label class="lib-check-row"><input type="checkbox" class="lib-chk" name="rewire" value="1" />'
-        + "<span>Rewire " + citers.length + " citing card" + (citers.length === 1 ? "" : "s")
+        + "<span>Update citations on " + citers.length + " citing " + (citers.length === 1 ? "card" : "cards")
         + " (" + esc(citers.slice(0, 4).map(function (c) { return c.key; }).join(", "))
         + (citers.length > 4 ? (", +" + (citers.length - 4) + " more") : "")
-        + ") to point to the new card. Rewiring marks their checks and referees stale; locked cards are skipped.</span></label>"
+        + ") to point to the new card. Updating citations marks their checks and referees stale; locked cards are skipped.</span></label>"
       : '<div class="small muted">No workspace cards currently cite this item.</div>';
     var body = '<form id="lib-spool-fork-form" class="form-stack" data-no-dirty="1" data-js-submit="1">'
       + '<div class="small muted">Creates an editable local card with this statement, auto-adopts non-colliding macros used in the statement, and wires direct spool links. The proof starts blank for independent verification.</div>'
@@ -834,7 +915,7 @@
       postFormJson("/library/spools/suspect", { mount: d.mount, id: d.id, suspect: "0", reason: "", t: st.activeThread || "" })
         .then(function (res) {
           if (typeof L.showToast === "function") L.showToast(res.message || "Cleared suspect flag");
-          fetchSpoolItem(st, "@" + d.mount + "/" + d.id, { replaceHistory: true });
+          fetchSpoolItem(st, "@" + d.mount + "/" + d.id, { replaceHistory: true, preserveView: true });
           if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
         })
         .catch(function (err) {
@@ -865,7 +946,7 @@
           .then(function (res) {
             L.closeGenericModal();
             if (typeof L.showToast === "function") L.showToast(res.message || "Flagged as suspect");
-            fetchSpoolItem(st, "@" + d.mount + "/" + d.id, { replaceHistory: true });
+            fetchSpoolItem(st, "@" + d.mount + "/" + d.id, { replaceHistory: true, preserveView: true });
             if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
           })
           .catch(function (err) {
@@ -902,6 +983,11 @@
         var sub = document.getElementById("lib-spool-alias-submit");
         var chosen = ((inp && inp.value) || "").trim().replace(/^\\+/, "");
         if (!chosen || !st.activeThread) return;
+        if (sym && sym.tex && !/^[A-Za-z]+$/.test(chosen)) {
+          var eb0 = document.getElementById("lib-spool-alias-err");
+          if (eb0) { eb0.hidden = false; eb0.textContent = "TeX macro names must use ASCII letters only (no underscores or digits), e.g. " + defAlias + "."; }
+          return;
+        }
         if (sub) sub.disabled = true;
         fetch("/t/" + encodeURIComponent(st.activeThread) + "/conventions/adopt-symbol", {
           method: "POST",
@@ -917,8 +1003,9 @@
           });
         }).then(function (res) {
           L.closeGenericModal();
+          registerAdoptedMacro(res);
           if (typeof L.showToast === "function") L.showToast("Adopted \\" + res.key + " into thread conventions");
-          fetchSpoolItem(st, d.ref, { replaceHistory: true });
+          fetchSpoolItem(st, d.ref, { replaceHistory: true, preserveView: true });
         }).catch(function (err) {
           var eb = document.getElementById("lib-spool-alias-err");
           if (eb) { eb.hidden = false; eb.textContent = (err && err.message) || "Failed to adopt alias."; }
@@ -994,7 +1081,7 @@
       var refStr = target.getAttribute("data-spool-select") || "";
       rows.forEach(function (r) { r.classList.toggle("is-selected", r === target); });
       if (target.scrollIntoView) target.scrollIntoView({ block: "nearest" });
-      if (refStr && refStr !== ui.selectedRef) fetchSpoolItem(st, refStr);
+      if (refStr && refStr !== ui.selectedRef) fetchSpoolItem(st, refStr, { fromTrail: true, replaceHistory: true });
       return true;
     }
     return false;
@@ -1009,7 +1096,7 @@
 
     var banner = missing > 0
       ? '<div class="lib-spool-banner">'
-        + "<span>" + missing + " mounted spool(s) are not downloaded on this machine yet.</span>"
+        + "<span>" + missing + (missing === 1 ? " mounted spool is" : " mounted spools are") + " not downloaded on this machine yet.</span>"
         + (!st.readOnly ? '<button type="button" class="ctrl-xs primary" data-spool-fetch-all="1">Download missing spools</button>' : '<code class="mono small">autocrank spool fetch</code>')
         + "</div>"
       : "";
@@ -1044,12 +1131,7 @@
         + '<section class="lib-spools-detail" id="lib-spools-detail">' + renderDetailHtml(st) + "</section>"
         + "</div>";
 
-    var subbar = spools.length
-      ? '<div class="lib-spools-subbar"><span class="small muted">Spools are read-only reference packs built from settled threads or external math corpora.</span></div>'
-      : "";
-
     return '<div class="lib-spools-shell" id="lib-spools-shell">'
-      + subbar
       + banner
       + bodyHtml
       + "</div>";
@@ -1077,6 +1159,20 @@
           fetchSpoolFacets(st);
           fetchSpoolSearch(st, true, false);
         }, 120);
+      };
+      inp.onkeydown = function (ev) {
+        if (ev.key === "Escape") {
+          ev.stopPropagation();
+          if (ui.query) {
+            ui.query = "";
+            inp.value = "";
+            if (searchTimer) clearTimeout(searchTimer);
+            fetchSpoolFacets(st);
+            fetchSpoolSearch(st, true, false);
+          } else {
+            inp.blur();
+          }
+        }
       };
     }
     patchFiltersBar(st);
@@ -1212,7 +1308,7 @@
           var rm = remBtn.getAttribute("data-spool-remove");
           var citedN = parseInt(remBtn.getAttribute("data-cited-count") || "0", 10) || 0;
           var msg = citedN > 0
-            ? ("Remove spool @" + rm + "? " + citedN + " card(s) cite it; removing will mark those links broken until re-mounted.")
+            ? ("Remove spool @" + rm + "? " + citedN + (citedN === 1 ? " card cites" : " cards cite") + " it; removing will mark those links broken until re-mounted.")
             : ("Remove spool @" + rm + " from this workspace?");
           if (!window.confirm(msg)) return;
           remBtn.disabled = true;
@@ -1239,7 +1335,7 @@
           var symStem = adoptSymBtn.getAttribute("data-stem");
           var isConflict = adoptSymBtn.getAttribute("data-conflict") === "1";
           if (isConflict && ui.itemDetail) {
-            var defAlias = adoptSymBtn.getAttribute("data-suggested-alias") || (symM.replace(/-/g, "_") + "_" + symStem);
+            var defAlias = adoptSymBtn.getAttribute("data-suggested-alias") || suggestSpoolAlias(symM, symStem);
             var symsArr = (ui.itemDetail.scope && Array.isArray(ui.itemDetail.scope.symbols)) ? ui.itemDetail.scope.symbols : [];
             var symObj = symsArr.find(function (x) { return x.stem === symStem; }) || { stem: symStem };
             openAdoptAliasModal(st, ui.itemDetail, symObj, defAlias);
@@ -1261,8 +1357,9 @@
               return d;
             });
           }).then(function (d) {
+            registerAdoptedMacro(d);
             if (typeof L.showToast === "function") L.showToast("Adopted \\" + d.key + " into thread conventions");
-            if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true });
+            if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true, preserveView: true });
           }).catch(function (err) {
             adoptSymBtn.disabled = false;
             if (typeof L.showToast === "function") L.showToast(err.message);
@@ -1287,7 +1384,7 @@
           postFormJson("/library/spools/" + encodeURIComponent(tm) + "/trust", { trust: tr, t: st.activeThread || "" })
             .then(function (d) {
               if (typeof L.showToast === "function") L.showToast(d.message || "Updated trust");
-              if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true });
+              if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true, preserveView: true });
               if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
             })
             .catch(function (err) {

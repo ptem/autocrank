@@ -80,8 +80,9 @@
       .replace(/\\end\{[^}]+\}/g, " ")
       .replace(/\\label\{[^}]+\}/g, "");
     for (var pass = 0; pass < 2; pass++) {
-      s = s.replace(/\\(?:mathrm|operatorname|text|textit|textbf|texttt|textsf|mathsf|emph|mathbf|mathcal|mathfrak|mathscr|underline|overline)\{([^{}]+)\}/g, "$1");
+      s = s.replace(/\\(?:mathrm|operatorname|text|textit|textbf|texttt|textsf|mathsf|emph|mathbf|mathcal|mathfrak|mathscr|mathit|underline|overline)\{([^{}]+)\}/g, "$1");
     }
+    s = s.replace(/\\(?:mathfrak|mathcal|mathbf|mathrm|mathit|mathscr|mathsf|mathtt)\s+([A-Za-z0-9])/g, "$1");
     return s
       .replace(/\\mathbb\{?([A-Za-z])\}?/g, function (_, ch) {
         var m = { R: "ℝ", C: "ℂ", Z: "ℤ", Q: "ℚ", N: "ℕ", F: "𝔽", P: "ℙ" };
@@ -90,11 +91,28 @@
       .replace(/\\lambda\b/g, "λ").replace(/\\varepsilon\b|\\epsilon\b/g, "ε")
       .replace(/\\delta\b/g, "δ").replace(/\\mu\b/g, "μ").replace(/\\kappa\b/g, "κ")
       .replace(/\\alpha\b/g, "α").replace(/\\beta\b/g, "β").replace(/\\gamma\b/g, "γ")
+      .replace(/\\varphi\b|\\phi\b/g, "φ").replace(/\\psi\b/g, "ψ").replace(/\\theta\b/g, "θ")
+      .replace(/\\sigma\b/g, "σ").replace(/\\tau\b/g, "τ").replace(/\\omega\b/g, "ω")
+      .replace(/\\Gamma\b/g, "Γ").replace(/\\Delta\b/g, "Δ").replace(/\\Sigma\b/g, "Σ")
+      .replace(/\\Omega\b/g, "Ω").replace(/\\Pi\b/g, "Π").replace(/\\Lambda\b/g, "Λ")
       .replace(/\\le\b|\\leq\b/g, "≤").replace(/\\ge\b|\\geq\b/g, "≥")
-      .replace(/\\neq\b|\\ne\b/g, "≠").replace(/\\in\b/g, "∈").replace(/\\to\b|\\rightarrow\b/g, "→")
+      .replace(/\\neq\b|\\ne\b/g, "≠").replace(/\\in\b/g, "∈").replace(/\\notin\b/g, "∉")
+      .replace(/\\to\b|\\rightarrow\b/g, "→").replace(/\\mapsto\b/g, "↦")
+      .replace(/\\implies\b|\\Rightarrow\b/g, "⇒").replace(/\\iff\b|\\Leftrightarrow\b/g, "⇔")
+      .replace(/\\subseteq\b/g, "⊆").replace(/\\supseteq\b/g, "⊇")
+      .replace(/\\notsubset\b/g, "⊄").replace(/\\subset\b/g, "⊂").replace(/\\supset\b/g, "⊃")
+      .replace(/\\ldots\b|\\cdots\b|\\dots\b/g, "…").replace(/\\bullet\b/g, "•")
+      .replace(/\\cong\b/g, "≅").replace(/\\simeq\b/g, "≃").replace(/\\approx\b/g, "≈").replace(/\\sim\b/g, "∼")
+      .replace(/\\otimes\b/g, "⊗").replace(/\\oplus\b/g, "⊕").replace(/\\circ\b/g, "∘")
+      .replace(/\\setminus\b/g, "∖").replace(/\\emptyset\b|\\varnothing\b/g, "∅")
+      .replace(/\\forall\b/g, "∀").replace(/\\exists\b/g, "∃")
+      .replace(/\\partial\b/g, "∂").replace(/\\nabla\b/g, "∇")
+      .replace(/\\cup\b|\\bigcup\b/g, "∪").replace(/\\cap\b|\\bigcap\b/g, "∩")
+      .replace(/\\pm\b/g, "±").replace(/\\mp\b/g, "∓").replace(/\\prod\b/g, "∏").replace(/\\coprod\b/g, "∐")
       .replace(/\\infty\b/g, "∞").replace(/\\cdot\b/g, "·").replace(/\\times\b/g, "×").replace(/\\sum\b/g, "∑")
       .replace(/_\{([^{}]+)\}/g, function (_, inner) { return inner.length > 2 ? ("_(" + inner + ")") : ("_" + inner); })
       .replace(/\^\{([^{}]+)\}/g, function (_, inner) { return inner.length > 2 ? ("^(" + inner + ")") : ("^" + inner); })
+      .replace(/(^|[.:;])\s*-\s+/g, "$1 ")
       .replace(/\$\$?/g, "").replace(/[{}]/g, "").replace(/\s+/g, " ").trim();
   }
 
@@ -536,6 +554,7 @@
       etag: snap.version_etag || "",
       tab: initTab,
       selectedSpoolRef: boot.selected_spool_ref || null,
+      initialSpoolMount: boot.initial_spool_mount || "",
       activeThread: snap.active_thread || "",
       fromCard: boot.initial_from || null,
       readOnly: !!snap.read_only,
@@ -2100,7 +2119,7 @@
           L.renderAll({ preserveScroll: true, skipUrl: true });
           return;
         }
-        if (st.tab === "spools" && typeof L.handleSpoolsKeydown === "function" && L.handleSpoolsKeydown(ev)) return;
+        if (!inInput && st.tab === "spools" && typeof L.handleSpoolsKeydown === "function" && L.handleSpoolsKeydown(ev)) return;
         if (st.tab === "sources" && st.selectedSources.size && !L.isAnyDialogOpen()) { st.selectedSources.clear(); L.syncSelectionDomInPlace(); return; }
         if (st.tab === "sources" && st.previewSourceId && !L.isAnyDialogOpen()) { st.previewSourceId = null; L.patchSourcesPreviewInPlace(); return; }
         return;
@@ -2327,9 +2346,13 @@
   window.Autocrank.onLibraryThreadChange = function (target) {
     if (!L.state || !target || L.state.activeThread === target) return;
     L.state.activeThread = target;
+    if (window.Autocrank.shellConfig) window.Autocrank.shellConfig.activeThread = target;
     L.detailCache.clear();
     L.detailPending.clear();
     L.fetchSnapshotState({ force: true });
+    if (L.state.tab === "spools" && typeof L.refreshActiveSpoolItem === "function") {
+      L.refreshActiveSpoolItem();
+    }
   };
 
   function boot() {
