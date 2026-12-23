@@ -683,6 +683,12 @@ fn build_spool_item_json(
             } else {
                 render_markdown_in_spool(&proof_text, ws, thread_slug, mount)
             };
+            let notes_text = body.as_ref().map(|b| b.notes.clone()).unwrap_or_default();
+            let notes_html = if notes_text.trim().is_empty() {
+                String::new()
+            } else {
+                render_markdown_in_spool(&notes_text, ws, thread_slug, mount)
+            };
             let conflicts: Vec<serde_json::Value> = if let Some(ref sc) = scope
                 && !sc.defaults.is_empty()
                 && !thread_slug.is_empty()
@@ -769,6 +775,7 @@ fn build_spool_item_json(
                 "statement": item.statement,
                 "statement_html": stmt_html,
                 "proof_html": proof_html,
+                "notes_html": notes_html,
                 "scope": scope_json,
                 "conflicts": conflicts,
                 "deps": deps,
