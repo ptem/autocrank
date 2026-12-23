@@ -142,6 +142,28 @@ pub(super) fn build_loom_graph_json(
             "title": src.citation,
         }));
     }
+    for (mount, m) in &ws.spools.config.spools {
+        let (key, title) =
+            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
+                let mf = reader.manifest();
+                let t = mf
+                    .citation
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("@{} ({} v{})", mount, m.pack_name, m.version));
+                (mf.effective_cite_key(), t)
+            } else {
+                (
+                    format!("spool-{}", m.pack_name),
+                    format!("@{} ({} v{})", mount, m.pack_name, m.version),
+                )
+            };
+        cite_keys.push(serde_json::json!({
+            "key": key,
+            "sourceId": format!("@{mount}"),
+            "title": title,
+        }));
+    }
 
     serde_json::json!({
         "sections": sections,
@@ -162,8 +184,9 @@ pub(super) fn render_loom_workspace(
     let title_esc = escape_html(&insp.manifest.title);
     let (sub_ct, card_ct, prose_ct) = insp.manifest.count_blocks();
     let top_sec_ct = insp.manifest.top_level_section_count();
+    let card_word = if card_ct == 1 { "card" } else { "cards" };
     let meta_line = format!(
-        "{} &middot; {} &sect; &middot; {} sub &middot; {} cards &middot; {} prose",
+        "{} &middot; {} &sect; &middot; {} sub &middot; {} {card_word} &middot; {} prose",
         escape_html(insp.manifest.engine.source_filename()),
         top_sec_ct,
         sub_ct,

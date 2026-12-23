@@ -110,12 +110,22 @@ fn render_board_toolbar_and_hud(
         r#"<button type="button" id="cb-cards-toggle" class="ctrl-sm" aria-pressed="false" aria-controls="cb-cards-drawer" title="Toggle filterable Cards drawer (L)">Cards ({})</button>"#,
         layout.card_count,
     );
+    let card_word = if layout.card_count == 1 {
+        "card"
+    } else {
+        "cards"
+    };
+    let dep_word = if layout.edge_count == 1 {
+        "dep"
+    } else {
+        "deps"
+    };
     let toolbar_html = format!(
         r#"  <div class="cb-toolbar">
     <div class="cb-toolbar-left">
       {cards_toggle_btn}
       {ctx_title}
-      <span class="small muted tabular cb-stats">&middot; {cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
+      <span class="small muted tabular cb-stats">&middot; {cc} {card_word} &middot; {ec} {dep_word} &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
     </div>
     <div class="cb-toolbar-right">
       <input type="search" id="cb-find" class="cb-find" list="cb-card-list" placeholder="Jump to card... (/)" aria-label="Jump to card" />

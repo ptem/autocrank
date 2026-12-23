@@ -132,8 +132,42 @@ pub struct SpoolManifest {
     pub extra: BTreeMap<String, String>,
 }
 
+fn extract_first_bibtex_key(raw: &str) -> Option<String> {
+    let mut rest = raw;
+    while let Some(at) = rest.find('@') {
+        rest = &rest[at + 1..];
+        let Some(open) = rest.find('{') else {
+            break;
+        };
+        let entry_type = rest[..open].trim();
+        let after = &rest[open + 1..];
+        if entry_type.eq_ignore_ascii_case("string")
+            || entry_type.eq_ignore_ascii_case("preamble")
+            || entry_type.eq_ignore_ascii_case("comment")
+        {
+            rest = after;
+            continue;
+        }
+        let key = after
+            .split([',', '\n', '\r', '}'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !key.is_empty() && crate::identifiers::is_valid_spool_cite_key(key) {
+            return Some(key.to_string());
+        }
+        rest = after;
+    }
+    None
+}
+
 impl SpoolManifest {
     pub fn effective_cite_key(&self) -> String {
+        if let Some(ref bib) = self.bibtex
+            && let Some(bk) = extract_first_bibtex_key(bib)
+        {
+            return bk;
+        }
         if let Some(ref ck) = self.cite_key
             && crate::identifiers::is_valid_spool_cite_key(ck)
         {

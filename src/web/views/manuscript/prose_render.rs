@@ -19,6 +19,7 @@ pub(crate) struct CanvasCiteTarget {
     pub source_id: String,
     pub cite_key: String,
     pub title: String,
+    pub is_spool: bool,
 }
 
 #[derive(Clone)]
@@ -117,8 +118,36 @@ impl CanvasRefMap {
                 source_id: sid.clone(),
                 cite_key: cite_key.clone(),
                 title: src.citation.clone(),
+                is_spool: false,
             };
             map.by_cite.insert(sid.clone(), entry.clone());
+            map.by_cite.insert(cite_key, entry);
+        }
+        for (mount, m) in &ws.spools.config.spools {
+            let (cite_key, title) =
+                if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
+                    let mf = reader.manifest();
+                    let t = mf
+                        .citation
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("@{} ({} v{})", mount, m.pack_name, m.version));
+                    (mf.effective_cite_key(), t)
+                } else {
+                    (
+                        format!("spool-{}", m.pack_name),
+                        format!("@{} ({} v{})", mount, m.pack_name, m.version),
+                    )
+                };
+            let entry = CanvasCiteTarget {
+                source_id: mount.clone(),
+                cite_key: cite_key.clone(),
+                title,
+                is_spool: true,
+            };
+            map.by_cite.insert(mount.clone(), entry.clone());
+            map.by_cite
+                .insert(format!("spool-{}", m.pack_name), entry.clone());
             map.by_cite.insert(cite_key, entry);
         }
         for (sid, ex_map) in &ws.library.excerpts {
@@ -482,9 +511,15 @@ fn render_cite_html(refs: &CanvasRefMap, keys_raw: &str, opt_note: Option<&str>)
     {
         let text = format!("[{}{note_suffix}]", ct.cite_key);
         let tip = if ct.title.is_empty() {
-            ct.source_id.clone()
+            if ct.is_spool {
+                format!("@{}", ct.source_id)
+            } else {
+                ct.source_id.clone()
+            }
+        } else if ct.is_spool {
+            format!("@{} \u{00b7} {}", ct.source_id, ct.title)
         } else {
-            format!("{} — {}", ct.source_id, ct.title)
+            format!("{} \u{00b7} {}", ct.source_id, ct.title)
         };
         if refs.is_static_export || refs.inert_chips {
             return format!(
@@ -493,7 +528,14 @@ fn render_cite_html(refs: &CanvasRefMap, keys_raw: &str, opt_note: Option<&str>)
                 escape_html(&text),
             );
         }
-        let href = crate::web::urls::library_source_url(&ct.source_id, None);
+        let href = if ct.is_spool {
+            format!(
+                "/library/spools?mount={}",
+                crate::web::types::percent_encode_query(&ct.source_id)
+            )
+        } else {
+            crate::web::urls::library_source_url(&ct.source_id, None)
+        };
         return format!(
             r#"<a class="ms-inline-cite" href="{}" title="{}">{}</a>"#,
             escape_html(&href),
@@ -510,7 +552,7 @@ fn render_cite_html(refs: &CanvasRefMap, keys_raw: &str, opt_note: Option<&str>)
 
 fn render_excerpt_ref_html(ex: &CanvasExcerptTarget, is_static: bool) -> String {
     let text = format!("[{}]", ex.short_label);
-    let tip = format!("{}#{} — {}", ex.source_id, ex.excerpt_slug, ex.title);
+    let tip = format!("{}#{} \u{00b7} {}", ex.source_id, ex.excerpt_slug, ex.title);
     if is_static {
         return format!(
             r#"<span class="ms-inline-cite" title="{}">{}</span>"#,
@@ -950,6 +992,7 @@ mod tests {
                 source_id: "han-2008".into(),
                 cite_key: "han-2008".into(),
                 title: "Hook lengths".into(),
+                is_spool: false,
             },
         );
         rmap.by_excerpt.insert(
