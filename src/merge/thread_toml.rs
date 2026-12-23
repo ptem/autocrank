@@ -1,4 +1,4 @@
-use super::{MergeOutcome, StructuredFileKind, merge_toml_table_3way};
+use super::{MergeOutcome, StructuredFileKind, merge_toml_tables_3way};
 use crate::model::{ThreadConfig, ThreadStatus};
 use anyhow::{Context, Result, anyhow};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,10 +84,10 @@ pub fn merge_structured_toml_3way(
     if kind == StructuredFileKind::ThreadToml {
         return merge_thread_toml_3way(base, ours, theirs);
     }
-    let table_key = kind
-        .toml_table_key()
+    let table_keys = kind
+        .toml_table_keys()
         .ok_or_else(|| anyhow!("not a structured TOML kind: {kind:?}"))?;
-    merge_toml_table_3way(base, ours, theirs, table_key)
+    merge_toml_tables_3way(base, ours, theirs, table_keys)
 }
 
 /// Commutative, idempotent 3-way field merger for `threads/<t>/thread.toml`.

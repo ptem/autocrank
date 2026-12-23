@@ -671,10 +671,8 @@ pub(super) fn extend_fidelity_conventions_from_closure(
             } else {
                 format!("thread `{}`", def.thread)
             };
-            if let Some((cmd, exp)) = &cv.katex_macro
-                && !exp.trim().is_empty()
-            {
-                macro_defs.push((scope_label, cmd.clone(), exp.trim().to_string()));
+            if let Some((cmd, exp)) = cv.effective_tex_macro(ck) {
+                macro_defs.push((scope_label, cmd, exp));
             }
             let label = if is_shared || def.thread == q.thread {
                 ck.clone()
@@ -711,10 +709,8 @@ pub(super) fn extend_fidelity_conventions_from_defs(
             } else {
                 format!("thread `{}`", def.thread)
             };
-            if let Some((cmd, exp)) = &cv.katex_macro
-                && !exp.trim().is_empty()
-            {
-                macro_defs.push((scope_label, cmd.clone(), exp.trim().to_string()));
+            if let Some((cmd, exp)) = cv.effective_tex_macro(ck) {
+                macro_defs.push((scope_label, cmd, exp));
             }
             let label = if is_shared || def.thread == thread {
                 ck.clone()

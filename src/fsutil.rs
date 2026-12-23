@@ -877,6 +877,36 @@ pub fn is_valid_slug(s: &str) -> bool {
         && !s.starts_with('-')
 }
 
+/// Valid `[symbols.<key>]` identifier in `conventions.toml`: allows mixed-case TeX macro stems
+/// (e.g. `Sht`, `cO`, `FrobX`) as well as traditional lowercase slugs (`frob_x`, `g-grp`).
+pub fn is_valid_convention_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !s.starts_with('-')
+}
+
+/// Valid `[defaults]` key in `conventions.toml` / `library/index.toml`: bare `snake_case`
+/// (e.g. `frobenius`, `derived_functors`) or single-dot namespaced `<domain>.<key>`
+/// (e.g. `pde.fourier_norm`, `gr.metric_signature`).
+pub fn is_valid_default_key(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let valid_seg = |seg: &str| -> bool {
+        !seg.is_empty()
+            && seg.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    match s.split_once('.') {
+        Some((dom, rest)) => !rest.contains('.') && valid_seg(dom) && valid_seg(rest),
+        None => valid_seg(s),
+    }
+}
+
 pub fn validate_no_control_bytes(s: &str, field: &str) -> std::result::Result<(), String> {
     if let Some(ctrl) = s
         .bytes()

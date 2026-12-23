@@ -6,9 +6,9 @@ pub use crate::web::types::{AccessMode, PageChrome};
 
 pub(super) fn thread_katex_macros(ws: &Workspace, thread_slug: &str) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for (cv, _, _) in ws.effective_conventions(thread_slug).values() {
-        if let Some((ref k, ref v)) = cv.katex_macro {
-            map.insert(k.clone(), v.clone());
+    for (key, (cv, _, _)) in ws.effective_conventions(thread_slug) {
+        if let Some((k, v)) = cv.effective_tex_macro(&key) {
+            map.insert(k, v);
         }
     }
     map

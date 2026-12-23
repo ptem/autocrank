@@ -281,7 +281,15 @@ pub(crate) fn run_check_command(
             source_flag_warnings.push(format!("library/{sid}: {flag}"));
         }
     }
+    let defaults_warnings = crate::workspace_ops::collect_workspace_defaults_warnings(
+        &ws,
+        thread.as_deref(),
+        thread_cited_sources.as_ref(),
+    );
     for w in &katex_warnings {
+        eprintln!("[WARN] {w}");
+    }
+    for w in &defaults_warnings {
         eprintln!("[WARN] {w}");
     }
     for w in &heading_warnings {
@@ -310,6 +318,7 @@ pub(crate) fn run_check_command(
         );
     }
     let total_warnings = katex_warnings.len()
+        + defaults_warnings.len()
         + heading_warnings.len()
         + stale_warnings.len()
         + lean_advisories.len()

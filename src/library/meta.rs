@@ -43,6 +43,8 @@ pub fn parse_citation_meta_fallback(sid: &str, citation: &str) -> ParsedSourceMe
         transcript: None,
         sha256: None,
         scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: std::collections::BTreeMap::new(),
     };
     parse_source_meta(sid, &stub)
 }
@@ -1121,6 +1123,8 @@ mod tests {
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: std::collections::BTreeMap::new(),
         }
     }
 

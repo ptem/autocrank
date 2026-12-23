@@ -1,5 +1,5 @@
 use super::{SyncConflict, run_git_ok};
-use crate::library::excerpt_body_hash;
+use crate::library::excerpt_verify_hash;
 use crate::manuscript::{
     ManuscriptSlotReceiptsFile, ManuscriptVerifyReceipt, compute_all_slot_fingerprints,
     inspect_manuscript, manuscript_slug_from_slot_receipt_path,
@@ -267,7 +267,7 @@ pub(crate) async fn resolve_deferred_evidence(
                     .and_then(|(sid, fname)| {
                         let slug = fname.strip_suffix(".json")?;
                         let ex = ws_post.as_ref()?.library.excerpts.get(sid)?.get(slug)?;
-                        Some(excerpt_body_hash(&ex.verbatim_body))
+                        Some(excerpt_verify_hash(ex))
                     });
                 let outcome = merge_excerpt_receipt_3way(
                     b.as_ref(),

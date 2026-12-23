@@ -172,6 +172,12 @@ pub struct LibrarySource {
     /// injection directives, leftover LLM artifacts). Excluded from Merkle hashes and never blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scan_flags: Vec<String>,
+    /// Optional standing assumptions governing theorems cited from this source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_assumptions: Option<String>,
+    /// Optional standing convention defaults for this source (e.g. `frobenius = "arithmetic"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, String>,
 }
 
 /// True iff `s` is an `http://` or `https://` URL with no ASCII whitespace or control bytes.
@@ -326,6 +332,12 @@ pub struct ExcerptFrontmatter {
     /// Hashed into citing cards and inlined (with `source_notation`) into blind referees.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conventions: Vec<String>,
+    /// Optional inline standing assumptions override for this specific excerpt (e.g. mid-paper shift).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_assumptions: Option<String>,
+    /// Optional inline convention defaults override for this specific excerpt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, String>,
 }
 
 impl ExcerptFrontmatter {

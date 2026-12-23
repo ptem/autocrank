@@ -1274,13 +1274,21 @@ pub fn update_route(
     Ok(())
 }
 
-pub(crate) fn upsert_convention_file(
+#[derive(Debug, Clone, Default)]
+pub struct ConventionEntryInput<'a> {
+    pub symbol: &'a str,
+    pub definition: &'a str,
+    pub katex_macro: Option<(String, String)>,
+    pub source_notation: Option<String>,
+    pub tex: Option<String>,
+    pub typst: Option<String>,
+    pub origin: Option<String>,
+}
+
+pub(crate) fn upsert_convention_file_entry(
     cpath: &Path,
     key: &str,
-    symbol: &str,
-    definition: &str,
-    katex_macro: Option<(String, String)>,
-    source_notation: Option<String>,
+    input: ConventionEntryInput<'_>,
 ) -> Result<()> {
     let mut cf: ConventionsFile = if cpath.is_file() {
         toml::from_str(&fs::read_to_string(cpath)?)
@@ -1288,7 +1296,7 @@ pub(crate) fn upsert_convention_file(
     } else {
         ConventionsFile::default()
     };
-    let clean_macro = match katex_macro {
+    let clean_macro = match input.katex_macro {
         Some((k, v)) => {
             let kt = k.trim();
             let vt = v.trim();
@@ -1299,16 +1307,33 @@ pub(crate) fn upsert_convention_file(
         }
         None => None,
     };
-    let clean_source = source_notation
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let clean_opt =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let clean_tex = clean_opt(input.tex);
+    let clean_typst = clean_opt(input.typst);
+    let clean_origin = clean_opt(input.origin);
+    let clean_source = clean_opt(input.source_notation);
+    let sym = input.symbol.trim();
+    let def = input.definition.trim();
+    if def.is_empty() && clean_tex.is_none() && clean_typst.is_none() && clean_macro.is_none() {
+        bail!(
+            "convention `{key}` requires `--def` (and `--symbol`), or a macro expansion via `--tex`/`--typst`/`--macro`"
+        );
+    }
+    if !def.is_empty() && sym.is_empty() && clean_tex.is_none() && clean_macro.is_none() {
+        bail!("convention `{key}` with `--def` also requires `--symbol` or `--tex`");
+    }
     cf.symbols.insert(
         key.to_string(),
         Convention {
-            symbol: symbol.trim().to_string(),
-            definition: definition.trim().to_string(),
+            symbol: sym.to_string(),
+            definition: def.to_string(),
             katex_macro: clean_macro,
             source_notation: clean_source,
+            tex: clean_tex,
+            typst: clean_typst,
+            origin: clean_origin,
+            ..Default::default()
         },
     );
     let body = toml::to_string_pretty(&cf)?;
@@ -1316,7 +1341,55 @@ pub(crate) fn upsert_convention_file(
     Ok(())
 }
 
+pub(crate) fn upsert_convention_file(
+    cpath: &Path,
+    key: &str,
+    symbol: &str,
+    definition: &str,
+    katex_macro: Option<(String, String)>,
+    source_notation: Option<String>,
+) -> Result<()> {
+    upsert_convention_file_entry(
+        cpath,
+        key,
+        ConventionEntryInput {
+            symbol,
+            definition,
+            katex_macro,
+            source_notation,
+            ..Default::default()
+        },
+    )
+}
+
+/// Add or update a symbol entry in `threads/<thread>/conventions.toml` (or root when `thread` is `None`).
+pub fn upsert_convention_entry(
+    root: &Path,
+    thread: Option<&str>,
+    key: &str,
+    input: ConventionEntryInput<'_>,
+) -> Result<()> {
+    if !crate::fsutil::is_valid_convention_key(key) {
+        bail!("invalid convention key `{key}`");
+    }
+    let path = match thread {
+        Some(t) => {
+            if !is_valid_slug(t) {
+                bail!("invalid thread slug `{t}`");
+            }
+            let tdir = root.join("threads").join(t);
+            if !tdir.join("thread.toml").is_file() {
+                bail!("unknown thread `{t}`");
+            }
+            tdir.join("conventions.toml")
+        }
+        None => root.join("conventions.toml"),
+    };
+    upsert_convention_file_entry(&path, key, input)
+}
+
 /// Add or update a symbol entry in `threads/<thread>/conventions.toml`.
+#[cfg(test)]
 pub fn add_convention(
     root: &Path,
     thread: &str,
@@ -1326,7 +1399,7 @@ pub fn add_convention(
     katex_macro: Option<(String, String)>,
     source_notation: Option<String>,
 ) -> Result<()> {
-    if !is_valid_slug(thread) || !is_valid_slug(key) {
+    if !is_valid_slug(thread) || !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid thread slug `{thread}` or convention key `{key}`");
     }
     let tdir = root.join("threads").join(thread);
@@ -1344,6 +1417,7 @@ pub fn add_convention(
 }
 
 /// Add or update a workspace-wide shared symbol entry in `<root>/conventions.toml`.
+#[cfg(test)]
 pub fn add_shared_convention(
     root: &Path,
     key: &str,
@@ -1352,7 +1426,7 @@ pub fn add_shared_convention(
     katex_macro: Option<(String, String)>,
     source_notation: Option<String>,
 ) -> Result<()> {
-    if !is_valid_slug(key) {
+    if !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid convention key `{key}`");
     }
     upsert_convention_file(
@@ -1432,7 +1506,7 @@ fn remove_from_convention_file(cpath: &Path, key: &str) -> Result<()> {
 /// Remove a symbol entry from `threads/<thread>/conventions.toml`, blocking removal if cards
 /// still reference it unless a workspace-root shared definition takes over.
 pub fn remove_convention(root: &Path, thread: &str, key: &str) -> Result<RemoveConventionOutcome> {
-    if !is_valid_slug(thread) || !is_valid_slug(key) {
+    if !is_valid_slug(thread) || !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid thread slug `{thread}` or convention key `{key}`");
     }
     let tdir = root.join("threads").join(thread);
@@ -1448,7 +1522,7 @@ pub fn remove_convention(root: &Path, thread: &str, key: &str) -> Result<RemoveC
 /// Remove a symbol entry from `<root>/conventions.toml`, blocking removal while any non-overriding
 /// card or library excerpt references it.
 pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventionOutcome> {
-    if !is_valid_slug(key) {
+    if !crate::fsutil::is_valid_convention_key(key) {
         bail!("invalid convention key `{key}`");
     }
     let ws = Workspace::load(root)?;

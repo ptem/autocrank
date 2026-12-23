@@ -436,6 +436,10 @@ fn hash_card_sources(
                 hasher.update(prov_lbl.as_bytes());
                 hasher.update(b"|");
                 hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
+                if ex_opt.is_none() {
+                    let src_scope = crate::conventions::resolve_source_ambient_scope(lsrc);
+                    crate::conventions::hash_ambient_scope_into(&src_scope, "SRC_", hasher);
+                }
             }
             None => {
                 hasher.update(b"MISSING_SRC");
@@ -512,6 +516,12 @@ fn compute_interface_hash(
     }
     hasher.update(b"STATEMENT:\n");
     hasher.update(canonicalize_text(&claim.statement_section).as_bytes());
+
+    let ambient = crate::conventions::resolve_thread_ambient_scope(
+        &ws.conventions,
+        Some(&thread.conventions),
+    );
+    crate::conventions::hash_ambient_scope_into(&ambient, "", &mut hasher);
 
     if !claim.frontmatter.conventions.is_empty() {
         hash_card_conventions(
@@ -766,6 +776,13 @@ fn hash_excerpt_extras(
     seen_ctx: &mut BTreeSet<(String, String)>,
     hasher: &mut Sha256,
 ) {
+    // Source + inline excerpt ambient scope (zero bytes when absent).
+    let ex_scope = crate::conventions::resolve_excerpt_ambient_scope(
+        ws.library.index.sources.get(sid),
+        &ex_doc.frontmatter,
+    );
+    crate::conventions::hash_ambient_scope_into(&ex_scope, "EX_", hasher);
+
     // Excerpt-scoped workspace-root shared conventions (excluding `suspect` and `## Notes`).
     if !ex_doc.frontmatter.conventions.is_empty() {
         let mut cids = ex_doc.frontmatter.conventions.clone();

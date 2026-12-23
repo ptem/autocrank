@@ -144,7 +144,7 @@ impl LibraryData {
                 .get(source_id)
                 .and_then(|m| m.get(excerpt_slug))
             {
-                Some(rec) if rec.body_hash == excerpt_body_hash(&ex.verbatim_body) => {
+                Some(rec) if rec.body_hash == excerpt_verify_hash(ex) => {
                     EffectiveExcerptStatus::Verified
                 }
                 Some(_) => EffectiveExcerptStatus::ModifiedAfterVerify,
@@ -272,6 +272,26 @@ impl LibraryData {
 /// SHA-256 of canonicalized `verbatim_body` for `.evidence/_excerpts/` receipt binding.
 pub fn excerpt_body_hash(verbatim_body: &str) -> String {
     sha256_bytes(canonicalize_text(verbatim_body).as_bytes())
+}
+
+/// Content-bound hash for an excerpt verification receipt.
+/// Equals `excerpt_body_hash(verbatim_body)` when no inline `standing_assumptions` or
+/// `[defaults]` overrides are set (preserving full compatibility with existing receipts), and
+/// binds inline scope overrides when present so verified excerpts cannot silently drift.
+pub fn excerpt_verify_hash_parts(fm: &ExcerptFrontmatter, verbatim_body: &str) -> String {
+    let inline_scope = crate::conventions::resolve_excerpt_ambient_scope(None, fm);
+    if inline_scope.is_empty() {
+        return excerpt_body_hash(verbatim_body);
+    }
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    hasher.update(canonicalize_text(verbatim_body).as_bytes());
+    crate::conventions::hash_ambient_scope_into(&inline_scope, "EX_INLINE_", &mut hasher);
+    hex::encode(hasher.finalize())
+}
+
+pub fn excerpt_verify_hash(doc: &ExcerptDoc) -> String {
+    excerpt_verify_hash_parts(&doc.frontmatter, &doc.verbatim_body)
 }
 
 /// Resolve an excerpt `context` entry (`"other-slug"` in same source or `"other-src#slug"`).
@@ -653,6 +673,24 @@ pub fn write_excerpt_verify_receipt(
     method: ExcerptVerifyMethod,
     signed_by: Option<String>,
 ) -> Result<ExcerptVerifyReceipt> {
+    write_excerpt_verify_receipt_with_hash(
+        root,
+        source_id,
+        excerpt_slug,
+        excerpt_body_hash(verbatim_body),
+        method,
+        signed_by,
+    )
+}
+
+pub fn write_excerpt_verify_receipt_with_hash(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    body_hash: String,
+    method: ExcerptVerifyMethod,
+    signed_by: Option<String>,
+) -> Result<ExcerptVerifyReceipt> {
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
@@ -666,7 +704,7 @@ pub fn write_excerpt_verify_receipt(
     let rec = ExcerptVerifyReceipt {
         source_id: source_id.to_string(),
         excerpt_slug: excerpt_slug.to_string(),
-        body_hash: excerpt_body_hash(verbatim_body),
+        body_hash,
         method,
         verified_at: Utc::now(),
         signed_by: attr,
@@ -1684,6 +1722,8 @@ pub fn create_excerpt_with_meta(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     let mut rendered_body = format!("\n{text}");
     if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1995,14 +2035,14 @@ pub fn save_excerpt_raw(
 
     if fm.status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&body);
-        let new_hash = excerpt_body_hash(&verbatim);
+        let new_hash = excerpt_verify_hash_parts(&fm, &verbatim);
         let existing = load_single_excerpt_receipt(root, source_id, excerpt_slug);
         if matches_tex && !fm.suspect {
-            write_excerpt_verify_receipt(
+            write_excerpt_verify_receipt_with_hash(
                 root,
                 source_id,
                 excerpt_slug,
-                &verbatim,
+                new_hash,
                 ExcerptVerifyMethod::OpenedTexExact,
                 None,
             )
@@ -2019,11 +2059,11 @@ pub fn save_excerpt_raw(
                 }
                 _ => resolve_git_user_name(root),
             };
-            write_excerpt_verify_receipt(
+            write_excerpt_verify_receipt_with_hash(
                 root,
                 source_id,
                 excerpt_slug,
-                &verbatim,
+                new_hash,
                 ExcerptVerifyMethod::HumanVerified,
                 signer,
             )
@@ -2071,11 +2111,11 @@ pub fn set_excerpt_status(
     if status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&body);
         let signer = resolve_git_user_name(root);
-        write_excerpt_verify_receipt(
+        write_excerpt_verify_receipt_with_hash(
             root,
             source_id,
             excerpt_slug,
-            &verbatim,
+            excerpt_verify_hash_parts(&fm, &verbatim),
             ExcerptVerifyMethod::HumanVerified,
             signer,
         )?;

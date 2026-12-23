@@ -1,7 +1,6 @@
 use super::{
-    excerpt_body_hash, load_library, load_library_index_strict, remove_excerpt_verify_receipt,
-    save_library_index, split_excerpt_body, split_excerpt_frontmatter,
-    write_excerpt_verify_receipt,
+    load_library, load_library_index_strict, remove_excerpt_verify_receipt, save_library_index,
+    split_excerpt_body, split_excerpt_frontmatter, write_excerpt_verify_receipt_with_hash,
 };
 use crate::fsutil::{
     atomic_write_bytes, is_valid_slug, resolve_git_user_name, safe_join,
@@ -194,11 +193,11 @@ pub fn verify_all_source_excerpts_with_options(
             let (verbatim, _) = split_excerpt_body(&body);
             // Crash-safe order: write the content-bound `.evidence/_excerpts/` receipt BEFORE
             // flipping frontmatter `status = "verified"`.
-            write_excerpt_verify_receipt(
+            write_excerpt_verify_receipt_with_hash(
                 root,
                 source_id,
                 ex_slug,
-                &verbatim,
+                super::excerpt_verify_hash_parts(&fm, &verbatim),
                 ExcerptVerifyMethod::HumanVerified,
                 signer.clone(),
             )?;
@@ -310,7 +309,7 @@ pub fn commit_verified_excerpts(
         let (fm, body) = split_excerpt_frontmatter(&raw)
             .map_err(|e| BatchVerifyError::BadInput(format!("Invalid excerpt frontmatter: {e}")))?;
         let (verbatim, _) = split_excerpt_body(&body);
-        let cur_body_hash = excerpt_body_hash(&verbatim);
+        let cur_body_hash = super::excerpt_verify_hash_parts(&fm, &verbatim);
         let ex_ref = format!("{}#{}", item.source, item.excerpt);
         let raw_mismatch = item
             .expected_raw_sha256
@@ -376,11 +375,11 @@ pub fn commit_verified_excerpts(
         match p.action {
             BatchVerifyAction::Verify => {
                 // Crash-safe order: receipt first, then frontmatter `status = "verified"`.
-                write_excerpt_verify_receipt(
+                write_excerpt_verify_receipt_with_hash(
                     root,
                     &p.source,
                     &p.excerpt,
-                    &p.verbatim,
+                    super::excerpt_verify_hash_parts(&p.fm, &p.verbatim),
                     ExcerptVerifyMethod::HumanVerified,
                     signer.clone(),
                 )

@@ -232,28 +232,39 @@ pub fn classify_structured_path_in_repo(root: &Path, rel_path: &str) -> Option<S
 }
 
 impl StructuredFileKind {
-    pub fn toml_table_key(self) -> Option<&'static str> {
+    pub fn toml_table_keys(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::ConventionsToml => Some("symbols"),
-            Self::SourcesToml => Some("sources"),
-            Self::RoutesToml => Some("routes"),
+            Self::ConventionsToml => Some(&["defaults", "symbols"]),
+            Self::SourcesToml => Some(&["sources"]),
+            Self::RoutesToml => Some(&["routes"]),
             _ => None,
         }
     }
 
     pub fn is_toml(self) -> bool {
-        self.toml_table_key().is_some() || self == Self::ThreadToml
+        self.toml_table_keys().is_some() || self == Self::ThreadToml
     }
 }
 
-/// Key-level 3-way TOML merger for registry tables (`[symbols]`, `[sources]`, `[routes]`).
-/// Disjoint key additions merge cleanly even when adjacent alphabetically; conflicting edits to
-/// the exact same key return `MergeOutcome::Conflict` rather than silently overwriting.
+/// Key-level 3-way TOML merger for registry tables (`[symbols]`, `[defaults]`, `[sources]`,
+/// `[routes]`). Disjoint key additions merge cleanly even when adjacent alphabetically;
+/// conflicting edits to the exact same key return `MergeOutcome::Conflict` rather than silently
+/// overwriting.
+#[cfg(test)]
 pub fn merge_toml_table_3way(
     base: Option<&str>,
     ours: Option<&str>,
     theirs: Option<&str>,
     table_key: &str,
+) -> Result<MergeOutcome<String>> {
+    merge_toml_tables_3way(base, ours, theirs, &[table_key])
+}
+
+pub fn merge_toml_tables_3way(
+    base: Option<&str>,
+    ours: Option<&str>,
+    theirs: Option<&str>,
+    table_keys: &[&str],
 ) -> Result<MergeOutcome<String>> {
     let parse_tbl =
         |raw: Option<&str>, label: &str| -> Result<toml::map::Map<String, toml::Value>> {
@@ -266,10 +277,12 @@ pub fn merge_toml_table_3way(
                     val.as_table().cloned().unwrap_or_default()
                 }
             };
-            if let Some(v) = map.get(table_key)
-                && !v.is_table()
-            {
-                anyhow::bail!("{label} TOML key `{table_key}` must be a table");
+            for &tk in table_keys {
+                if let Some(v) = map.get(tk)
+                    && !v.is_table()
+                {
+                    anyhow::bail!("{label} TOML key `{tk}` must be a table");
+                }
             }
             Ok(map)
         };
@@ -307,7 +320,7 @@ pub fn merge_toml_table_3way(
     let mut top_keys: BTreeSet<String> = BTreeSet::new();
     for m in [&b_root, &o_root, &t_root] {
         for k in m.keys() {
-            if k != table_key {
+            if !table_keys.contains(&k.as_str()) {
                 top_keys.insert(k.clone());
             }
         }
@@ -333,63 +346,70 @@ pub fn merge_toml_table_3way(
         }
     }
 
-    // Merge the keyed registry table entry-by-entry.
-    let sub_map =
-        |root: &toml::map::Map<String, toml::Value>| -> toml::map::Map<String, toml::Value> {
-            root.get(table_key)
-                .and_then(|v| v.as_table())
-                .cloned()
-                .unwrap_or_default()
-        };
-    let b_sub = sub_map(&b_root);
-    let o_sub = sub_map(&o_root);
-    let t_sub = sub_map(&t_root);
+    // Merge each keyed registry table entry-by-entry.
+    let mut pending_tables: Vec<(&str, toml::map::Map<String, toml::Value>, bool)> = Vec::new();
+    for &table_key in table_keys {
+        let sub_map =
+            |root: &toml::map::Map<String, toml::Value>| -> toml::map::Map<String, toml::Value> {
+                root.get(table_key)
+                    .and_then(|v| v.as_table())
+                    .cloned()
+                    .unwrap_or_default()
+            };
+        let b_sub = sub_map(&b_root);
+        let o_sub = sub_map(&o_root);
+        let t_sub = sub_map(&t_root);
 
-    let mut entry_keys: BTreeSet<String> = BTreeSet::new();
-    for m in [&b_sub, &o_sub, &t_sub] {
-        for k in m.keys() {
-            entry_keys.insert(k.clone());
+        let mut entry_keys: BTreeSet<String> = BTreeSet::new();
+        for m in [&b_sub, &o_sub, &t_sub] {
+            for k in m.keys() {
+                entry_keys.insert(k.clone());
+            }
         }
-    }
 
-    let mut merged_sub = toml::map::Map::new();
-    for k in entry_keys {
-        let bv = b_sub.get(&k);
-        let ov = o_sub.get(&k);
-        let tv = t_sub.get(&k);
-        if ov == tv {
-            if let Some(v) = ov {
-                merged_sub.insert(k, v.clone());
+        let mut merged_sub = toml::map::Map::new();
+        for k in entry_keys {
+            let bv = b_sub.get(&k);
+            let ov = o_sub.get(&k);
+            let tv = t_sub.get(&k);
+            if ov == tv {
+                if let Some(v) = ov {
+                    merged_sub.insert(k, v.clone());
+                }
+            } else if ov == bv {
+                if let Some(v) = tv {
+                    merged_sub.insert(k, v.clone());
+                }
+            } else if tv == bv {
+                if let Some(v) = ov {
+                    merged_sub.insert(k, v.clone());
+                }
+            } else {
+                conflicts.push(format!("conflicting edits to `[{table_key}.{k}]`"));
             }
-        } else if ov == bv {
-            if let Some(v) = tv {
-                merged_sub.insert(k, v.clone());
-            }
-        } else if tv == bv {
-            if let Some(v) = ov {
-                merged_sub.insert(k, v.clone());
-            }
+        }
+
+        let b_has = b_root.contains_key(table_key);
+        let o_has = o_root.contains_key(table_key);
+        let t_has = t_root.contains_key(table_key);
+        let keep_empty_table = if o_has == t_has {
+            o_has
+        } else if o_has == b_has {
+            t_has
         } else {
-            conflicts.push(format!("conflicting edits to `[{table_key}.{k}]`"));
-        }
+            o_has
+        };
+        pending_tables.push((table_key, merged_sub, keep_empty_table));
     }
 
     if !conflicts.is_empty() {
         return Ok(MergeOutcome::Conflict { reasons: conflicts });
     }
 
-    let b_has = b_root.contains_key(table_key);
-    let o_has = o_root.contains_key(table_key);
-    let t_has = t_root.contains_key(table_key);
-    let keep_empty_table = if o_has == t_has {
-        o_has
-    } else if o_has == b_has {
-        t_has
-    } else {
-        o_has
-    };
-    if !merged_sub.is_empty() || keep_empty_table {
-        merged_root.insert(table_key.to_string(), toml::Value::Table(merged_sub));
+    for (table_key, merged_sub, keep_empty_table) in pending_tables {
+        if !merged_sub.is_empty() || keep_empty_table {
+            merged_root.insert(table_key.to_string(), toml::Value::Table(merged_sub));
+        }
     }
 
     let rendered = toml::to_string_pretty(&toml::Value::Table(merged_root))
@@ -3214,6 +3234,60 @@ mod tests {
                 Some(base_t),
                 Some(ours_settle),
                 Some(theirs_mode)
+            )
+            .unwrap(),
+            MergeOutcome::Conflict { .. }
+        ));
+    }
+
+    #[test]
+    fn conventions_toml_merges_defaults_and_symbols_disjointly_and_conflicts_on_assumptions() {
+        let base = "standing_assumptions = \"Fix prime p.\"\n\n[defaults]\nrings = \"commutative_unital\"\n\n[symbols.G]\nsymbol = \"$G$\"\ndefinition = \"Group\"\n";
+        let ours = "standing_assumptions = \"Fix prime p.\"\n\n[defaults]\nrings = \"commutative_unital\"\nfrobenius = \"geometric\"\n\n[symbols.G]\nsymbol = \"$G$\"\ndefinition = \"Group\"\n\n[symbols.A]\nsymbol = \"$A$\"\ndefinition = \"Ring\"\n";
+        let theirs = "standing_assumptions = \"Fix prime p.\"\n\n[defaults]\nrings = \"commutative_unital\"\ncohomology_indexing = \"cohomological\"\n\n[symbols.G]\nsymbol = \"$G$\"\ndefinition = \"Group\"\n\n[symbols.B]\nsymbol = \"$B$\"\ndefinition = \"Module\"\n";
+
+        let MergeOutcome::Clean(ab) = merge_structured_toml_3way(
+            StructuredFileKind::ConventionsToml,
+            Some(base),
+            Some(ours),
+            Some(theirs),
+        )
+        .unwrap() else {
+            panic!("disjoint [defaults] and [symbols] additions must merge cleanly");
+        };
+        let MergeOutcome::Clean(ba) = merge_structured_toml_3way(
+            StructuredFileKind::ConventionsToml,
+            Some(base),
+            Some(theirs),
+            Some(ours),
+        )
+        .unwrap() else {
+            panic!("merge must be commutative");
+        };
+        assert_eq!(ab, ba);
+        let parsed: crate::model::ConventionsFile = toml::from_str(&ab).unwrap();
+        assert_eq!(
+            parsed.defaults.get("frobenius").map(String::as_str),
+            Some("geometric")
+        );
+        assert_eq!(
+            parsed
+                .defaults
+                .get("cohomology_indexing")
+                .map(String::as_str),
+            Some("cohomological")
+        );
+        assert!(parsed.symbols.contains_key("A") && parsed.symbols.contains_key("B"));
+
+        // Conflicting edits to `standing_assumptions` must conflict conservatively.
+        let ours_sa = "standing_assumptions = \"Fix odd prime p.\"\n";
+        let theirs_sa = "standing_assumptions = \"Fix prime p > 3.\"\n";
+        assert!(matches!(
+            merge_structured_toml_3way(
+                StructuredFileKind::ConventionsToml,
+                Some(base),
+                Some(ours_sa),
+                Some(theirs_sa)
             )
             .unwrap(),
             MergeOutcome::Conflict { .. }

@@ -875,6 +875,8 @@ pub async fn add_arxiv_source(
         transcript: None,
         sha256,
         scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     entry.scan_flags = scan_source_artifacts(root, &slug, &entry, None).await;
 
@@ -1042,6 +1044,8 @@ pub async fn add_local_pdf_with_options(
         transcript: None,
         sha256: Some(sha),
         scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     entry.scan_flags = scan_source_artifacts(root, &slug, &entry, Some(&bytes)).await;
 
@@ -1211,6 +1215,8 @@ pub(super) async fn persist_url_pdf_bytes(
         transcript: None,
         sha256: Some(sha),
         scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     entry.scan_flags = scan_source_artifacts(root, slug, &entry, Some(bytes)).await;
 
@@ -1615,6 +1621,8 @@ pub fn add_reference_source(
         transcript: None,
         sha256: None,
         scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
 
     mutate_library_index(root, |idx| {
@@ -1745,6 +1753,8 @@ pub fn import_bibtex_str(
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         };
         index.sources.insert(desired_slug.clone(), entry.clone());
         report.added.push((desired_slug, entry));
@@ -1883,6 +1893,8 @@ pub async fn add_doi_source(
                 transcript: None,
                 sha256: None,
                 scan_flags: Vec::new(),
+                standing_assumptions: None,
+                defaults: BTreeMap::new(),
             };
             fs::create_dir_all(root.join("library").join("excerpts"))?;
             mutate_library_index(root, |idx| {
@@ -2101,6 +2113,8 @@ pub fn add_grouped_reference_excerpt(
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         };
         mutate_library_index(root, |idx| {
             idx.sources.insert(slug.clone(), entry.clone());
@@ -2139,6 +2153,8 @@ pub fn add_grouped_reference_excerpt(
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         };
         mutate_library_index(root, |idx| {
             idx.sources
@@ -2180,6 +2196,8 @@ pub fn add_grouped_reference_excerpt(
         superseded_by: None,
         context: Vec::new(),
         conventions: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
     };
     let stub =
         "Transcribe the exact statement and hypotheses here, then verify against the source.\n";

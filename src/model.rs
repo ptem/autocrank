@@ -206,23 +206,124 @@ pub struct ThreadConfig {
     pub extra: BTreeMap<String, toml::Value>,
 }
 
-/// Thread-scoped notation/symbol entry in `conventions.toml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Thread- or workspace-scoped notation/symbol entry in `conventions.toml`.
+/// Keyed by bare stem (`[symbols.Sht]` -> `\Sht` in TeX/KaTeX, `Sht` in Typst) or legacy slug.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Convention {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub symbol: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub definition: String,
-    /// Optional KaTeX macro expansion, e.g. `katex_macro = ["\\cO", "\\mathcal{O}"]`.
-    #[serde(default)]
+    /// Optional LaTeX macro expansion keyed by the entry's stem (unhashed, e.g. `tex = "\\operatorname{Sht}"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tex: Option<String>,
+    /// Optional Typst expansion keyed by the entry's stem (unhashed, e.g. `typst = "op(\"Sht\")"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typst: Option<String>,
+    /// Optional provenance pointer back to the source spool (unhashed, e.g. `"@langlands/Sht"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Legacy explicit KaTeX macro mapping, e.g. `katex_macro = ["\\cO", "\\mathcal{O}"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub katex_macro: Option<(String, String)>,
-    /// Optional source-paper notation mapping (e.g. `source_notation = "D/E in kott5 §8"`).
+    /// Optional source-paper notation mapping (unhashed, e.g. `source_notation = "D/E in kott5 §8"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_notation: Option<String>,
+    /// Preserve unknown keys across round-trips and 3-way TOML merges.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl Convention {
+    /// Resolve the effective TeX/KaTeX macro pair `("\\cmd", "expansion")` for this entry.
+    /// Prefers legacy `katex_macro` when set, otherwise derives `("\\<stem>", tex)` when `tex`
+    /// is non-empty and `key` is a pure ASCII alphabetic TeX control-sequence stem.
+    pub fn effective_tex_macro(&self, key: &str) -> Option<(String, String)> {
+        if let Some((ref cmd, ref exp)) = self.katex_macro {
+            let c = cmd.trim();
+            let e = exp.trim();
+            if !c.is_empty() && !e.is_empty() {
+                return Some((c.to_string(), e.to_string()));
+            }
+        }
+        let exp = self
+            .tex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic()) {
+            Some((format!("\\{key}"), exp.to_string()))
+        } else {
+            None
+        }
+    }
+
+    /// Resolve the effective Typst `#let <stem> = <expansion>` binding when `typst` is set.
+    pub fn effective_typst_macro(&self, key: &str) -> Option<(String, String)> {
+        let exp = self
+            .typst
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if !key.is_empty()
+            && key.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            Some((key.to_string(), exp.to_string()))
+        } else {
+            None
+        }
+    }
+
+    /// Human-readable symbol display falling back to `\<stem>` when `symbol` is omitted on a `tex` macro.
+    pub fn display_symbol(&self, key: &str) -> String {
+        let s = self.symbol.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+        if let Some((cmd, _)) = self.effective_tex_macro(key) {
+            return cmd;
+        }
+        key.to_string()
+    }
+
+    /// True when this entry defines only unhashed presentation shorthand (no `symbol` or `definition`).
+    pub fn is_cosmetic_only(&self) -> bool {
+        self.symbol.trim().is_empty()
+            && self.definition.trim().is_empty()
+            && (self.tex.is_some() || self.typst.is_some() || self.katex_macro.is_some())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConventionsFile {
-    #[serde(default)]
+    /// Optional standing assumptions for this scope (root or thread).
+    /// Thread text appends after workspace root by default unless `replace_root_assumptions = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_assumptions: Option<String>,
+    /// Thread-only opt-out: replace workspace-root `standing_assumptions` instead of appending.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_root_assumptions: bool,
+    /// Optional standing convention defaults (e.g. `frobenius = "geometric"`, `grading = "cohomological"`).
+    /// Omitted keys contribute zero bytes to `interface_hash`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub symbols: BTreeMap<String, Convention>,
+    /// Preserve unknown keys across round-trips and 3-way TOML merges.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+impl ConventionsFile {
+    pub fn has_ambient_scope(&self) -> bool {
+        self.standing_assumptions
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || !self.defaults.is_empty()
+    }
 }
 
 /// Status of an exploratory approach / route tracked in `threads/<slug>/routes.toml`.
@@ -2791,6 +2892,8 @@ mod tests {
             transcript: None,
             sha256: None,
             scan_flags: Vec::new(),
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         };
         assert_eq!(
             src_pdf.downloadable_pdf_url(),
@@ -2818,6 +2921,8 @@ mod tests {
             superseded_by: None,
             context: vec![],
             conventions: vec![],
+            standing_assumptions: None,
+            defaults: BTreeMap::new(),
         };
         assert_eq!(ex_fm.effective_page_start(), Some(12));
         assert_eq!(ex_fm.display_locator().as_deref(), Some("pp. 12-15"));

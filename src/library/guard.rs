@@ -152,11 +152,10 @@ pub fn validate_excerpt_transition(
         }
         if prev.frontmatter.status == ExcerptStatus::Verified
             && after_doc.frontmatter.status == ExcerptStatus::Verified
-            && super::excerpt_body_hash(&prev.verbatim_body)
-                != super::excerpt_body_hash(&after_doc.verbatim_body)
+            && super::excerpt_verify_hash(prev) != super::excerpt_verify_hash(after_doc)
         {
             return Err(
-                "do not edit the verbatim statement of an already-verified excerpt while leaving `status = \"verified\"` (demote to `status = \"draft\"` for human re-verification, or put working remarks under `## Notes`)"
+                "do not edit the verbatim statement or inline convention overrides of an already-verified excerpt while leaving `status = \"verified\"` (demote to `status = \"draft\"` for human re-verification, or put working remarks under `## Notes`)"
                     .to_string(),
             );
         }

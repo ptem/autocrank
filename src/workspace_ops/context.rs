@@ -7,6 +7,28 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+fn render_ambient_scope_lines(
+    heading: &str,
+    scope: &crate::conventions::EffectiveAmbientScope,
+    out: &mut String,
+) {
+    if scope.is_empty() {
+        return;
+    }
+    out.push_str(&format!("\n{heading}\n"));
+    if let Some(ref sa) = scope.standing_assumptions {
+        out.push_str(&format!("{sa}\n"));
+    }
+    if !scope.defaults.is_empty() {
+        let pairs: Vec<String> = scope
+            .defaults
+            .iter()
+            .map(|(k, v)| format!("`{k} = {v}`"))
+            .collect();
+        out.push_str(&format!("- Defaults: {}\n", pairs.join(", ")));
+    }
+}
+
 fn slice_context_tail(raw: &str, max_lines: usize, max_bytes: usize) -> String {
     let trimmed = raw.trim();
     let lines: Vec<&str> = trimmed.lines().collect();
@@ -275,6 +297,10 @@ fn render_card_links_and_doubts_context(
         }
     }
 
+    let thread_scope =
+        crate::conventions::resolve_thread_ambient_scope(&ws.conventions, Some(&td.conventions));
+    render_ambient_scope_lines("### Standing Setup & Defaults", &thread_scope, out);
+
     if !doc.frontmatter.conventions.is_empty() {
         out.push_str("\n### Conventions Used\n");
         for k in &doc.frontmatter.conventions {
@@ -288,7 +314,8 @@ fn render_card_links_and_doubts_context(
                     .unwrap_or_default();
                 out.push_str(&format!(
                     "- `{k}` ({}): {}{scope}{src}\n",
-                    cv.symbol, cv.definition
+                    cv.display_symbol(k),
+                    cv.definition
                 ));
             } else {
                 out.push_str(&format!("- `{k}` [UNDEFINED]\n"));
@@ -707,6 +734,10 @@ fn render_thread_overview_context(
         }
     }
 
+    let thread_scope =
+        crate::conventions::resolve_thread_ambient_scope(&ws.conventions, Some(&td.conventions));
+    render_ambient_scope_lines("## Standing Setup & Defaults", &thread_scope, out);
+
     let eff_convs = ws.effective_conventions(thread_slug);
     if !eff_convs.is_empty() {
         out.push_str("\n## Conventions\n");
@@ -726,7 +757,8 @@ fn render_thread_overview_context(
                 .unwrap_or_default();
             out.push_str(&format!(
                 "- `{k}` ({}): {}{scope}{src}\n",
-                cv.symbol, cv.definition
+                cv.display_symbol(&k),
+                cv.definition
             ));
         }
     }

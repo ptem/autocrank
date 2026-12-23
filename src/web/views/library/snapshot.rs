@@ -709,7 +709,7 @@ fn build_library_snapshot_inner(
                 definition_html: render_md(&cv.definition),
                 source_notation_html: sn.as_deref().map(render_md),
                 source_notation: sn,
-                katex_macro: cv.katex_macro.clone(),
+                katex_macro: cv.effective_tex_macro(key),
                 ledger_href,
             }
         })

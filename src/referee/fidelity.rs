@@ -164,30 +164,73 @@ pub enum FidelityExecResult {
     Cancelled,
 }
 
-fn load_effective_conventions_at_oid(
+fn load_effective_conventions_and_scope_at_oid(
     reader: &mut GitBatchReader,
     oid: &str,
     thread: &str,
-) -> BTreeMap<String, Convention> {
-    let mut map = BTreeMap::new();
-    if let Some(bytes) = reader.read_workspace_blob(oid, "conventions.toml")
-        && let Ok(raw) = std::str::from_utf8(bytes)
-        && let Ok(cf) = toml::from_str::<ConventionsFile>(raw)
-    {
-        for (k, v) in cf.symbols {
-            map.insert(k, v);
-        }
-    }
+) -> (
+    BTreeMap<String, Convention>,
+    crate::conventions::EffectiveAmbientScope,
+) {
+    let empty_root = ConventionsFile::default();
+    let root_cf = reader
+        .read_workspace_blob(oid, "conventions.toml")
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|raw| toml::from_str::<ConventionsFile>(raw).ok());
     let thread_rel = format!("threads/{thread}/conventions.toml");
-    if let Some(bytes) = reader.read_workspace_blob(oid, &thread_rel)
-        && let Ok(raw) = std::str::from_utf8(bytes)
-        && let Ok(cf) = toml::from_str::<ConventionsFile>(raw)
-    {
-        for (k, v) in cf.symbols {
+    let thread_cf = reader
+        .read_workspace_blob(oid, &thread_rel)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|raw| toml::from_str::<ConventionsFile>(raw).ok());
+    let scope = crate::conventions::resolve_thread_ambient_scope(
+        root_cf.as_ref().unwrap_or(&empty_root),
+        thread_cf.as_ref(),
+    );
+    let mut map = root_cf.map(|cf| cf.symbols).unwrap_or_default();
+    if let Some(tcf) = thread_cf {
+        for (k, v) in tcf.symbols {
             map.insert(k, v);
         }
     }
-    map
+    (map, scope)
+}
+
+fn compute_ambient_scope_diffs(
+    old_scope: &crate::conventions::EffectiveAmbientScope,
+    cur_scope: &crate::conventions::EffectiveAmbientScope,
+) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if old_scope.standing_assumptions != cur_scope.standing_assumptions {
+        diffs.push(format!(
+            "standing_assumptions changed: BEFORE {:?} -> AFTER {:?}",
+            old_scope
+                .standing_assumptions
+                .as_deref()
+                .unwrap_or("(none)"),
+            cur_scope
+                .standing_assumptions
+                .as_deref()
+                .unwrap_or("(none)"),
+        ));
+    }
+    let mut all_keys: BTreeSet<&str> = BTreeSet::new();
+    for k in old_scope.defaults.keys() {
+        all_keys.insert(k.as_str());
+    }
+    for k in cur_scope.defaults.keys() {
+        all_keys.insert(k.as_str());
+    }
+    for k in all_keys {
+        match (old_scope.defaults.get(k), cur_scope.defaults.get(k)) {
+            (None, Some(v)) => diffs.push(format!("ambient default `{k}` added: `{v}`")),
+            (Some(v), None) => diffs.push(format!("ambient default `{k}` removed (was `{v}`)")),
+            (Some(a), Some(b)) if a != b => {
+                diffs.push(format!("ambient default `{k}` changed: `{a}` -> `{b}`"))
+            }
+            _ => {}
+        }
+    }
+    diffs
 }
 
 fn compute_convention_diffs(
@@ -258,10 +301,9 @@ fn push_conv_macros(
 ) {
     for id in ids {
         if let Some(cv) = convs.get(id)
-            && let Some((cmd, exp)) = &cv.katex_macro
-            && !exp.trim().is_empty()
+            && let Some((cmd, exp)) = cv.effective_tex_macro(id)
         {
-            out.push((scope_label.to_string(), cmd.clone(), exp.trim().to_string()));
+            out.push((scope_label.to_string(), cmd, exp));
         }
     }
 }
@@ -562,17 +604,22 @@ fn build_git_ref_baseline(
     let from_sh = compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section);
     let to_sh = compute_card_statement_hash(cur_doc.frontmatter.kind, &cur_doc.statement_section);
 
-    let old_convs = load_effective_conventions_at_oid(reader, oid, thread);
+    let (old_convs, old_scope) = load_effective_conventions_and_scope_at_oid(reader, oid, thread);
     let mut cur_convs = ws.conventions.symbols.clone();
     for (k, v) in &ws.threads[thread].conventions.symbols {
         cur_convs.insert(k.clone(), v.clone());
     }
-    let convention_diffs = compute_convention_diffs(
+    let cur_scope = crate::conventions::resolve_thread_ambient_scope(
+        &ws.conventions,
+        Some(&ws.threads[thread].conventions),
+    );
+    let mut convention_diffs = compute_ambient_scope_diffs(&old_scope, &cur_scope);
+    convention_diffs.extend(compute_convention_diffs(
         &old_doc.frontmatter.conventions,
         &cur_doc.frontmatter.conventions,
         &old_convs,
         &cur_convs,
-    );
+    ));
     let def_query = DefRevisionQuery {
         ws,
         base_oid: oid,
@@ -826,14 +873,17 @@ pub(super) fn build_git_pair_baseline(
     let from_sh = compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section);
     let to_sh = compute_card_statement_hash(new_doc.frontmatter.kind, &new_doc.statement_section);
 
-    let old_convs = load_effective_conventions_at_oid(&mut reader, &base_oid, thread);
-    let new_convs = load_effective_conventions_at_oid(&mut reader, &head_oid, thread);
-    let convention_diffs = compute_convention_diffs(
+    let (old_convs, old_scope) =
+        load_effective_conventions_and_scope_at_oid(&mut reader, &base_oid, thread);
+    let (new_convs, new_scope) =
+        load_effective_conventions_and_scope_at_oid(&mut reader, &head_oid, thread);
+    let mut convention_diffs = compute_ambient_scope_diffs(&old_scope, &new_scope);
+    convention_diffs.extend(compute_convention_diffs(
         &old_doc.frontmatter.conventions,
         &new_doc.frontmatter.conventions,
         &old_convs,
         &new_convs,
-    );
+    ));
     let def_query = DefRevisionQuery {
         ws,
         base_oid: &base_oid,
@@ -983,20 +1033,26 @@ impl<'a> AutoScanState<'a> {
         {
             return true;
         }
-        if !old_doc.frontmatter.conventions.is_empty()
-            || !self.cur_doc.frontmatter.conventions.is_empty()
-        {
-            let old_convs = load_effective_conventions_at_oid(reader, oid, self.thread);
-            if !compute_convention_diffs(
+        let (old_convs, old_scope) =
+            load_effective_conventions_and_scope_at_oid(reader, oid, self.thread);
+        let cur_scope = crate::conventions::resolve_thread_ambient_scope(
+            &self.ws.conventions,
+            self.ws.threads.get(self.thread).map(|td| &td.conventions),
+        );
+        if !compute_ambient_scope_diffs(&old_scope, &cur_scope).is_empty() {
+            return true;
+        }
+        if (!old_doc.frontmatter.conventions.is_empty()
+            || !self.cur_doc.frontmatter.conventions.is_empty())
+            && !compute_convention_diffs(
                 &old_doc.frontmatter.conventions,
                 &self.cur_doc.frontmatter.conventions,
                 &old_convs,
                 &self.cur_convs,
             )
             .is_empty()
-            {
-                return true;
-            }
+        {
+            return true;
         }
         let def_query = DefRevisionQuery {
             ws: self.ws,
