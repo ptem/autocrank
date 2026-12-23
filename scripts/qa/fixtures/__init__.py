@@ -14,7 +14,7 @@ from qa.fixtures.showcase_evidence import seed_evidence_and_history
 from qa.fixtures.showcase_lab import seed_lab_fixtures
 from qa.fixtures.showcase_manuscript import seed_showcase_manuscript
 from qa.fixtures.showcase_secondary import seed_notes, seed_secondary_cards
-from qa.fixtures.showcase_sources import seed_conventions, seed_sources_and_excerpts
+from qa.fixtures.showcase_sources import seed_conventions, seed_showcase_spools, seed_sources_and_excerpts
 from qa.fixtures.stress_sync import seed_stress_workspace, seed_sync_fixtures
 
 SCENARIOS = ("showcase", "stress", "sync", "hostile")
@@ -54,6 +54,7 @@ def seed_showcase(target: Path, ac_bin: Path, *, require_lean: bool = False) -> 
 
     seed_conventions(target)
     seed_sources_and_excerpts(target, ac_bin)
+    seed_showcase_spools(target, ac_bin)
     seed_check_scripts(target)
     qm_initial = seed_cards(target)
     seed_secondary_cards(target)

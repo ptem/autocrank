@@ -41,14 +41,17 @@ def hermetic_env() -> dict[str, str]:
     atexit.register(shutil.rmtree, tmp_root, True)
     home_dir = tmp_root / "home"
     xdg_dir = tmp_root / "xdg"
+    xdg_data_dir = tmp_root / "xdg-data"
     home_dir.mkdir(parents=True, exist_ok=True)
     xdg_dir.mkdir(parents=True, exist_ok=True)
+    xdg_data_dir.mkdir(parents=True, exist_ok=True)
 
     env = dict(os.environ)
     for k in _STRIPPED_ENV_KEYS:
         env.pop(k, None)
     env["HOME"] = str(home_dir)
     env["XDG_CONFIG_HOME"] = str(xdg_dir)
+    env["XDG_DATA_HOME"] = os.environ.get("AUTOCRANK_QA_XDG_DATA_HOME") or str(xdg_data_dir)
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
 
@@ -84,6 +87,11 @@ def hermetic_env() -> dict[str, str]:
     env["PATH"] = os.pathsep.join(clean_entries)
     _HERMETIC_ENV_CACHE = env
     return dict(env)
+
+
+def hermetic_xdg_data_dir() -> Path:
+    """Return the isolated XDG_DATA_HOME directory used by seeded QA spools."""
+    return Path(hermetic_env()["XDG_DATA_HOME"])
 
 
 def sha256_bytes(data: bytes) -> str:

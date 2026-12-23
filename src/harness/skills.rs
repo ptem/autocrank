@@ -17,8 +17,9 @@ Stay read-only during orientation unless the user asks for an edit.
 2. Run `autocrank check`, `autocrank context` (workspace-wide multi-thread map) or `autocrank thread list`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus on one target theorem and its prerequisites), and `autocrank status` from the repository root.
    `autocrank next` surfaces unblocked frontier cards ordered by urgency and effective priority (`autocrank card set-priority <thread> <card> high|normal|low`) as well as broken links to `dead_end`, `parked`, or `abandoned` cards.
 3. For the active thread (or a specific card), run `autocrank context <thread> [card]` (or `autocrank context <thread>/<card>`)
-   instead of reading every card file by hand. When looking up prior literature notes or theorems,
-   use `autocrank source search "<query>"` (searches excerpts, unpacked `.tex`, tracked transcripts, and PDF text caches).
+   instead of reading every card file by hand. When looking up prior literature notes, theorems, or mounted `.spool` packs,
+   use `autocrank search "<query>" [--spool <mount>]` (or `autocrank source search "<query>"` for unpacked `.tex`/PDF caches),
+   `autocrank spool list`, and `autocrank show @<mount>/<id> [--proof] [--deps]`.
 4. Check logged `dead_end` cards, `threads/<thread>/notes/charter.md` (if present), and any open `?` questions or exploration/triage notes under `threads/<thread>/notes/`.
 5. Report concisely:
    - Current verification state of active cards and any blockers or flags.
@@ -41,6 +42,7 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
 
 ## Choose the right depth first
 
+- **Mounted `.spool` packs:** If a reference corpus (such as the Stacks Project) or settled thread is already packaged as a `.spool` file, mount it via `autocrank spool add <file-or-url>` and cite `@<mount>/<id>` directly instead of duplicating individual statements into `library/excerpts/`. Use `autocrank spool import` + `autocrank spool lint --strict` when converting an entire external corpus.
 - **Skim / triage only:** Register the source, capture a short relevance summary or reading map in `--note` or `threads/<thread>/notes/scratch.md` (and optionally attach a Markdown transcript), then stop. Do not create excerpts or cards for material nothing cites yet.
 - **Adopted reference (cited by active research):** Register the source, map shared symbols into root `conventions.toml`, and pin **only load-bearing theorems and standing assumptions** as `SRC` excerpts.
 

@@ -73,6 +73,7 @@ GEOMETRY_JS = r"""
     '.lib-header-left',
     '.lib-header-right',
     '.lib-sub-controls',
+    '.lib-spool-trail',
     '.ms-center-controls'
   ];
   for (const sel of barSelectors) {
@@ -317,9 +318,12 @@ def build_isolated_env(repo_root: Path, tmp_dir: Path) -> dict[str, str]:
             ac_cfg.parent.mkdir(parents=True, exist_ok=True)
             ac_cfg.write_text("allow_unsandboxed_lab_scripts = true\n", encoding="utf-8")
     shim_dir = repo_root / "tests" / "fixtures" / "cli-shims"
+    from qa.fixtures.common import hermetic_xdg_data_dir
+
     srv_env = os.environ.copy()
     srv_env["HOME"] = str(qa_home)
     srv_env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+    srv_env["XDG_DATA_HOME"] = str(hermetic_xdg_data_dir())
     srv_env["PATH"] = f"{shim_dir}{os.pathsep}{qa_bin}"
     for k in (
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
