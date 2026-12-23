@@ -604,6 +604,53 @@ fn render_capped_chip_group(label: &str, chips: &[String], group_id: &str) -> St
     )
 }
 
+fn render_spool_chip(
+    ws: &crate::workspace::Workspace,
+    raw: &str,
+    mount: &str,
+    item_id: &str,
+    lib_thread: Option<&str>,
+    from_card_key: Option<&str>,
+) -> String {
+    let is_suspect = ws.spools.get_suspect(mount, item_id).is_some();
+    let mounted = ws.spools.get_mount(mount).is_some();
+    let pinned = ws.spools.get_pin(mount, item_id).is_some();
+    let tone = if !mounted || is_suspect {
+        "err"
+    } else if pinned {
+        "ok"
+    } else {
+        "warn"
+    };
+    let susp_cls = if is_suspect { " is-suspect" } else { "" };
+    if !mounted {
+        return format!(
+            r#"<span class="cm-chip-link" title="Unmounted spool"><span class="st-dot err"></span><code>{}</code></span>"#,
+            escape_html(raw),
+        );
+    }
+    let mut href = format!("/library/@{mount}/{item_id}");
+    let mut qs = Vec::new();
+    if let Some(lt) = lib_thread {
+        qs.push(format!("t={}", crate::web::types::percent_encode_query(lt)));
+    }
+    if let Some(fc) = from_card_key {
+        qs.push(format!(
+            "from={}",
+            crate::web::types::percent_encode_query(fc)
+        ));
+    }
+    if !qs.is_empty() {
+        href.push('?');
+        href.push_str(&qs.join("&"));
+    }
+    format!(
+        r#"<a class="cm-chip-link{susp_cls}" href="{}" title="Open spool item in Library"><span class="st-dot {tone}"></span><span>{}</span></a>"#,
+        escape_html(&href),
+        escape_html(raw),
+    )
+}
+
 fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
     let is_dead = ctx.doc.frontmatter.kind == CardKind::DeadEnd;
     let is_static = ctx.mode.is_static_export();
@@ -681,12 +728,24 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
         ));
     }
 
+    let from_card_key = (!is_static).then(|| format!("{}/{}", ctx.td.slug, ctx.card_id));
+
     let dep_chips: Vec<String> = ctx
         .doc
         .frontmatter
         .deps
         .iter()
         .map(|raw| {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
+                return render_spool_chip(
+                    ctx.ws,
+                    raw,
+                    mount,
+                    item_id,
+                    lib_thread,
+                    from_card_key.as_deref(),
+                );
+            }
             let (dt, dc) = crate::merkle::parse_card_ref(&ctx.td.slug, raw);
             let tone = ctx
                 .ws_eval
@@ -729,13 +788,22 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
         "usedby",
     ));
 
-    let from_card_key = (!is_static).then(|| format!("{}/{}", ctx.td.slug, ctx.card_id));
     let src_chips: Vec<String> = ctx
         .doc
         .frontmatter
         .sources
         .iter()
         .map(|raw| {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
+                return render_spool_chip(
+                    ctx.ws,
+                    raw,
+                    mount,
+                    item_id,
+                    lib_thread,
+                    from_card_key.as_deref(),
+                );
+            }
             let (sid, ex_opt) = parse_source_ref(raw);
             let flags = crate::web::views::source_flags::source_scan_flags_for(ctx.ws, sid);
             if let Some(ex) = ex_opt {

@@ -1115,6 +1115,9 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!refStr) return;
       if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }
       var pop = ensureSymPop();
+      var spoolDlgHost = spoolA.closest && spoolA.closest("dialog[open]");
+      var spoolWantParent = spoolDlgHost || document.body;
+      if (pop.parentNode !== spoolWantParent) spoolWantParent.appendChild(pop);
       var showItem = function (d) {
         pop.innerHTML = '<div class="mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind || "spool") + "</div>"
           + '<div class="ac-sym-pop-title">' + esc(d.title || d.ref) + "</div>"
@@ -1144,11 +1147,15 @@ document.addEventListener("DOMContentLoaded", function () {
       var matched = [];
       for (var i = 0; i < keys.length; i++) {
         var cmd = keys[i];
-        if (rawTex.indexOf(cmd) >= 0) matched.push(origins[cmd]);
+        var escCmd = cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(escCmd + "(?![A-Za-z])").test(rawTex)) matched.push(origins[cmd]);
       }
       if (!matched.length) return;
       if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }
       var pop2 = ensureSymPop();
+      var dlgHost = kEl.closest && kEl.closest("dialog[open]");
+      var wantParent = dlgHost || document.body;
+      if (pop2.parentNode !== wantParent) wantParent.appendChild(pop2);
       pop2.innerHTML = matched.slice(0, 3).map(function (m) {
         return '<div class="ac-sym-pop-row">'
           + '<span class="mono">\\' + esc(m.key) + "</span> "

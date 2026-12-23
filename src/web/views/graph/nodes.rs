@@ -222,11 +222,14 @@ pub(super) fn render_board_nodes_and_meta<'a>(
         let title_esc = escape_html(&n.title);
 
         if n.node_kind == "source" {
+            let is_spool = n.source_blob.as_deref() == Some("spool");
+            let kind_lbl = if is_spool { "SPOOL" } else { "SRC" };
             let sus_cls = if n.is_suspect { " is-suspect" } else { "" };
             let st_tone = n.status_tone.as_str();
             let pages_html = n
                 .source_pages
                 .as_deref()
+                .filter(|p| p.trim() != n.title.trim())
                 .map(|p| format!(r#"<span class="mono slot-sub">{}</span>"#, escape_html(p)))
                 .unwrap_or_default();
             let chip_html = render_status_chip(st_tone, &n.quiet_code, false);
@@ -235,7 +238,7 @@ pub(super) fn render_board_nodes_and_meta<'a>(
             nodes_html.push_str(&format!(
                 r#"<div class="cb-node cb-source st-{st_tone}{sus_cls}" role="group" data-id="{id_esc}" data-role="source" data-source-id="{sid_attr}" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="slot-top">
-    <span class="slot-top-left"><span class="c-kind is-src">SRC</span>{pages_html}</span>
+    <span class="slot-top-left"><span class="c-kind is-src">{kind_lbl}</span>{pages_html}</span>
     <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}" draggable="false" title="Open in Library" aria-label="Open source">&#8599;</a></span>
   </div>
   <button type="button" class="cb-card-title slot-title-1" aria-pressed="false">{title_esc}</button>

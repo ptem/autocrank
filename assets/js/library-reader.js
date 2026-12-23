@@ -1436,18 +1436,25 @@
   L.openAddSourceDialog = function (tab) {
     var dlg = L.byId("lib-add-dialog");
     if (!dlg) return;
-    if (tab) {
-      dlg.querySelectorAll("[data-lib-add-tab]").forEach(function (b) {
-        var on = b.getAttribute("data-lib-add-tab") === tab;
-        b.classList.toggle("active", on); b.setAttribute("aria-selected", on ? "true" : "false");
-      });
-      dlg.querySelectorAll("[data-lib-add-panel]").forEach(function (p) {
-        p.hidden = p.getAttribute("data-lib-add-panel") !== tab;
-      });
+    var activeTab = tab || "quick";
+    dlg.querySelectorAll("[data-lib-add-tab]").forEach(function (b) {
+      var on = b.getAttribute("data-lib-add-tab") === activeTab;
+      b.classList.toggle("active", on); b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    dlg.querySelectorAll("[data-lib-add-panel]").forEach(function (p) {
+      p.hidden = p.getAttribute("data-lib-add-panel") !== activeTab;
+    });
+    var titleEl = L.byId("lib-add-dialog-title");
+    if (titleEl) titleEl.textContent = activeTab === "spool" ? "Add spool" : "Add literature source";
+    var footEl = L.byId("lib-add-dialog-foot");
+    if (footEl) {
+      footEl.innerHTML = activeTab === "spool"
+        ? "Pack a settled thread into a reusable spool: <code>autocrank spool pack &lt;thread&gt; -o pack.spool</code>."
+        : "Local PDFs, slides, or transcripts: run <code>autocrank source add ./file.pdf [--scanned]</code> or <code>autocrank source attach-transcript &lt;id&gt; ./notes.md</code>.";
     }
     openDialogEl(dlg);
-    var inp = L.byId("lib-add-quick-input");
-    if (inp && (!tab || tab === "quick")) inp.focus();
+    var inp = activeTab === "spool" ? L.byId("lib-add-spool-target") : L.byId("lib-add-quick-input");
+    if (inp && (activeTab === "quick" || activeTab === "spool")) inp.focus();
   };
 
   L.openEditSourceModal = function (sid) {
@@ -1558,7 +1565,12 @@
       });
     };
 
-    if (addDlg) addDlg.querySelectorAll("form").forEach(function (f) { bindAjaxForm(f, "lib-add-dialog", "Added source"); });
+    if (addDlg) {
+      addDlg.querySelectorAll("form").forEach(function (f) {
+        var isSpool = f.getAttribute("data-lib-add-panel") === "spool";
+        bindAjaxForm(f, "lib-add-dialog", isSpool ? "Added spool" : "Added source");
+      });
+    }
     bindAjaxForm(L.byId("lib-edit-form"), "lib-edit-dialog", "Saved metadata");
     bindAjaxForm(L.byId("lib-suspect-form"), "lib-suspect-dialog", "Updated suspect flag");
     bindAjaxForm(L.byId("lib-erratum-form"), "lib-erratum-dialog", "Updated erratum");

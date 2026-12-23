@@ -162,26 +162,99 @@ pub fn open_mounted_spool(state: &SpoolWorkspaceState, mount: &str) -> Result<Op
 }
 
 /// Search across one or all mounted hydrated spools using per-spool read-only connections and
-/// merging top-K FTS5 hits in Rust.
-pub fn search_mounted_spools(
+/// merging top-K FTS5 hits in Rust with pagination and fair cross-mount interleaving.
+pub fn search_mounted_spools_paged(
     state: &SpoolWorkspaceState,
     mount_filter: Option<&str>,
     query: &str,
+    offset: usize,
     limit: usize,
-) -> Vec<SpoolSearchHit> {
-    let mut hits = Vec::new();
-    for (mount, m) in &state.config.spools {
-        if mount_filter.is_some_and(|f| f != mount) {
-            continue;
-        }
+) -> SpoolSearchPage {
+    let lim = limit.clamp(1, 200);
+    if let Some(mount) = mount_filter {
+        let Some(m) = state.config.spools.get(mount) else {
+            return SpoolSearchPage::default();
+        };
         let Some(blob) = find_hydrated_spool_blob(&m.file_sha256) else {
-            continue;
+            return SpoolSearchPage::default();
         };
         let Ok(reader) = SpoolReader::open(&blob) else {
+            return SpoolSearchPage::default();
+        };
+        return reader
+            .search_fts_paged(mount, query, offset, lim)
+            .unwrap_or_default();
+    }
+
+    let hydrated_mounts: Vec<(&String, std::path::PathBuf)> = state
+        .config
+        .spools
+        .iter()
+        .filter_map(|(mount, m)| find_hydrated_spool_blob(&m.file_sha256).map(|b| (mount, b)))
+        .collect();
+    if hydrated_mounts.is_empty() {
+        return SpoolSearchPage::default();
+    }
+    if hydrated_mounts.len() == 1 {
+        let (mount, blob) = &hydrated_mounts[0];
+        let Ok(reader) = SpoolReader::open(blob) else {
+            return SpoolSearchPage::default();
+        };
+        return reader
+            .search_fts_paged(mount, query, offset, lim)
+            .unwrap_or_default();
+    }
+
+    let q_empty = query.trim().is_empty();
+    let window = offset.saturating_add(lim).min(500);
+    let mut total = 0usize;
+    if q_empty {
+        let per_mount = (window / hydrated_mounts.len())
+            .saturating_add(lim)
+            .clamp(1, 200);
+        let mut buckets: Vec<std::collections::VecDeque<SpoolSearchHit>> = Vec::new();
+        for (mount, blob) in &hydrated_mounts {
+            let Ok(reader) = SpoolReader::open(blob) else {
+                continue;
+            };
+            if let Ok(page) = reader.search_fts_paged(mount, "", 0, per_mount) {
+                total = total.saturating_add(page.total);
+                buckets.push(page.hits.into());
+            }
+        }
+        let mut interleaved = Vec::new();
+        loop {
+            let mut pushed = false;
+            for b in &mut buckets {
+                if let Some(h) = b.pop_front() {
+                    interleaved.push(h);
+                    pushed = true;
+                    if interleaved.len() >= window {
+                        break;
+                    }
+                }
+            }
+            if !pushed || interleaved.len() >= window {
+                break;
+            }
+        }
+        let hits: Vec<SpoolSearchHit> = interleaved.into_iter().skip(offset).take(lim).collect();
+        let has_more = offset.saturating_add(hits.len()) < total;
+        return SpoolSearchPage {
+            hits,
+            total,
+            has_more,
+        };
+    }
+
+    let mut hits = Vec::new();
+    for (mount, blob) in &hydrated_mounts {
+        let Ok(reader) = SpoolReader::open(blob) else {
             continue;
         };
-        if let Ok(mut sub) = reader.search_fts(mount, query, limit) {
-            hits.append(&mut sub);
+        if let Ok(mut page) = reader.search_fts_paged(mount, query, 0, window.min(200)) {
+            total = total.saturating_add(page.total);
+            hits.append(&mut page.hits);
         }
     }
     hits.sort_by(|a, b| {
@@ -190,8 +263,24 @@ pub fn search_mounted_spools(
             .then_with(|| a.mount.cmp(&b.mount))
             .then_with(|| a.id.cmp(&b.id))
     });
-    hits.truncate(limit);
-    hits
+    let page_hits: Vec<SpoolSearchHit> = hits.into_iter().skip(offset).take(lim).collect();
+    let has_more = offset.saturating_add(page_hits.len()) < total;
+    SpoolSearchPage {
+        hits: page_hits,
+        total,
+        has_more,
+    }
+}
+
+/// Search across one or all mounted hydrated spools using per-spool read-only connections and
+/// merging top-K FTS5 hits in Rust.
+pub fn search_mounted_spools(
+    state: &SpoolWorkspaceState,
+    mount_filter: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Vec<SpoolSearchHit> {
+    search_mounted_spools_paged(state, mount_filter, query, 0, limit).hits
 }
 
 /// Suggest symbols from all mounted hydrated spools matching `query`.

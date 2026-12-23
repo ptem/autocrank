@@ -2823,7 +2823,7 @@ async fn library_spools_page_and_suggest_routes_work_and_render_board_portals() 
     assert!(html.contains("/assets/js/library-spools.js"));
     assert!(html.contains("data-lib-add-tab=\"spool\""));
 
-    // 2. `/api/spools/suggest` returns local cards in prose mode without mounted spools.
+    // 2. `/api/spools/suggest` stays spools-only and does not flood with local cards when no spools are mounted.
     let r_sug = app
         .get("/api/spools/suggest?q=Main&thread=t1&in_math=0")
         .await;
@@ -2831,23 +2831,31 @@ async fn library_spools_page_and_suggest_routes_work_and_render_board_portals() 
     let sug_json = TestApp::body_json(r_sug).await;
     let items = sug_json["items"].as_array().unwrap();
     assert!(
-        items.iter().any(|i| i["ref"].as_str() == Some("c1")),
-        "expected local card c1 in @ suggest: {sug_json}"
+        items.is_empty(),
+        "expected @ suggest to stay empty when no spools are mounted, got: {sug_json}"
     );
 
-    // 3. `/api/spools/search` returns empty hits cleanly when no spools are mounted.
-    let r_search = app.get("/api/spools/search?q=smooth").await;
+    // 3. `/api/spools/search` returns paginated envelope cleanly when no spools are mounted.
+    let r_search = app
+        .get("/api/spools/search?q=smooth&offset=0&limit=25")
+        .await;
     assert_eq!(r_search.status(), StatusCode::OK);
     let search_json = TestApp::body_json(r_search).await;
     assert_eq!(search_json["hits"].as_array().unwrap().len(), 0);
+    assert_eq!(search_json["total"].as_u64(), Some(0));
+    assert_eq!(search_json["has_more"].as_bool(), Some(false));
 
-    // 4. `/library/@stacks/01MB` and `/library/@stacks/detail` serve Spools tab; non-@ 2-segment path returns 404.
+    // 4. `/library/@stacks/01MB`, `/library/@stacks/detail`, and preview-drawer serve Spools routes; non-@ returns 404.
     let r_item_page = app.get("/library/@stacks/01MB").await;
     assert_eq!(r_item_page.status(), StatusCode::OK);
     let item_html = TestApp::body_text(r_item_page).await;
     assert!(item_html.contains("@stacks/01MB"));
     let r_detail_item = app.get("/library/@stacks/detail").await;
     assert_eq!(r_detail_item.status(), StatusCode::OK);
+    let r_prev = app.get("/library/spools/stacks/01MB/preview-drawer").await;
+    assert_eq!(r_prev.status(), StatusCode::OK);
+    let prev_html = TestApp::body_text(r_prev).await;
+    assert!(prev_html.contains("@stacks"));
     let r_bad = app.get("/library/not-a-spool/01MB").await;
     assert_eq!(r_bad.status(), StatusCode::NOT_FOUND);
 }

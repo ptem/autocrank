@@ -1,5 +1,5 @@
-// Library Spools segment: mounted packs rail, paginated FTS5 search, item inspector,
-// trust/suspect/adopt controls, and unhydrated hydration banner.
+// Library Spools segment: mounted spools rail, paginated FTS5 search, item inspector,
+// mount lifecycle, symbol adoption, trust/suspect/fork controls, and missing-file actions.
 (function () {
   "use strict";
   if (typeof document === "undefined" || typeof window === "undefined") return;
@@ -22,7 +22,7 @@
 
   function currentSpoolSig(st) {
     return ((st.snap && st.snap.spools) || []).map(function (m) {
-      return m.mount + ":" + (m.hydrated ? "1" : "0") + ":" + m.file_sha256;
+      return m.mount + ":" + (m.hydrated ? "1" : "0") + ":" + m.trust + ":" + m.file_sha256;
     }).join("|");
   }
 
@@ -33,6 +33,9 @@
         activeMount: "",
         query: "",
         hits: [],
+        total: 0,
+        hasMore: false,
+        offset: 0,
         loadingSearch: false,
         searchLoaded: false,
         spoolSig: sig,
@@ -44,6 +47,11 @@
     } else if (st.spoolsUi.spoolSig !== sig) {
       st.spoolsUi.spoolSig = sig;
       st.spoolsUi.searchLoaded = false;
+      var spools = (st.snap && st.snap.spools) || [];
+      if (st.spoolsUi.activeMount && st.spoolsUi.activeMount !== "__cited__"
+        && !spools.some(function (m) { return m.mount === st.spoolsUi.activeMount; })) {
+        st.spoolsUi.activeMount = "";
+      }
     }
     return st.spoolsUi;
   }
@@ -69,11 +77,14 @@
     });
   }
 
-  function fetchSpoolSearch(st, force) {
+  function fetchSpoolSearch(st, force, append) {
     var ui = ensureSpoolState(st);
     var spools = (st.snap && st.snap.spools) || [];
     if (!spools.length) {
       ui.hits = [];
+      ui.total = 0;
+      ui.hasMore = false;
+      ui.offset = 0;
       ui.searchLoaded = true;
       ui.loadingSearch = false;
       return;
@@ -82,10 +93,12 @@
     if (searchAbort) { try { searchAbort.abort(); } catch (_) {} }
     searchAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
     ui.loadingSearch = true;
+    var reqOffset = append ? ui.hits.length : 0;
     var params = new URLSearchParams();
-    if (ui.activeMount) params.set("spool", ui.activeMount);
+    if (ui.activeMount && ui.activeMount !== "__cited__") params.set("spool", ui.activeMount);
     if (ui.query) params.set("q", ui.query);
     params.set("limit", "50");
+    params.set("offset", String(reqOffset));
     fetch("/api/spools/search?" + params.toString(), {
       signal: searchAbort ? searchAbort.signal : undefined
     }).then(function (r) {
@@ -94,7 +107,11 @@
     }).then(function (data) {
       ui.loadingSearch = false;
       ui.searchLoaded = true;
-      ui.hits = (data && Array.isArray(data.hits)) ? data.hits : [];
+      var newHits = (data && Array.isArray(data.hits)) ? data.hits : [];
+      ui.hits = append ? ui.hits.concat(newHits) : newHits;
+      ui.total = (data && typeof data.total === "number") ? data.total : ui.hits.length;
+      ui.hasMore = !!(data && data.has_more);
+      ui.offset = ui.hits.length;
       patchResultsColumn(st);
     }).catch(function (err) {
       if (err && err.name === "AbortError") return;
@@ -157,9 +174,36 @@
     return '<div class="lib-spools-empty-bed">'
       + '<div class="lib-spools-empty-inner">'
       + '<div class="lib-spools-empty-title">No spools mounted in this workspace</div>'
-      + '<div class="small muted">Add a read-only pack from the catalog, paste an HTTPS URL, or point to a local <code>.spool</code> file.</div>'
+      + '<div class="small muted">Spools are read-only reference packs. Add one from the catalog, paste an HTTPS URL, or point to a local <code>.spool</code> file.</div>'
       + '<div class="lib-spool-cat-grid">' + catRows + "</div>"
       + "</div></div>";
+  }
+
+  function renderMountBarHtml(st) {
+    var ui = ensureSpoolState(st);
+    if (!ui.activeMount || ui.activeMount === "__cited__") return "";
+    var spools = (st.snap && st.snap.spools) || [];
+    var m = spools.find(function (x) { return x.mount === ui.activeMount; });
+    if (!m) return "";
+    var statusTxt = m.hydrated ? "local" : "not downloaded";
+    var btns = "";
+    if (!st.readOnly) {
+      if (!m.hydrated && m.has_remote_url) {
+        btns += '<button type="button" class="ctrl-xs primary" data-spool-fetch-all="1">Download</button>';
+      }
+      if (m.kind === "cards") {
+        btns += '<button type="button" class="ctrl-xs" data-spool-trust="' + (m.trust === "trusted" ? "adopted" : "trusted") + '" data-mount="' + esc(m.mount) + '">'
+          + (m.trust === "trusted" ? "Revert trust" : "Mark trusted") + "</button>";
+      }
+      btns += '<button type="button" class="ctrl-xs err-b" data-spool-remove="' + esc(m.mount) + '" data-cited-count="' + esc(m.cited_count || 0) + '">Remove</button>';
+    }
+    return '<div class="lib-spool-mount-bar" id="lib-spool-mount-bar">'
+      + '<div class="lib-spool-mount-meta">'
+      + '<strong class="mono">@' + esc(m.mount) + "</strong>"
+      + '<span class="mono small muted">' + esc(m.pack_name) + " v" + esc(m.version) + " &middot; " + esc(m.kind) + " &middot; " + esc(m.trust) + " &middot; " + esc(statusTxt) + "</span>"
+      + "</div>"
+      + (btns ? ('<div class="lib-spool-mount-btns">' + btns + "</div>") : "")
+      + "</div>";
   }
 
   function renderResultsHtml(st) {
@@ -176,6 +220,10 @@
       return cited.map(function (it) {
         var on = ui.selectedRef === it.ref_str ? " is-selected" : "";
         var susp = it.suspect ? '<span class="mono t-err">SUSPECT</span>' : "";
+        var showLoc = it.locator && it.locator !== it.title;
+        var metaBits = [];
+        if (showLoc) metaBits.push(esc(it.locator));
+        if (it.used_by && it.used_by.length) metaBits.push("used by " + it.used_by.length);
         return '<button type="button" class="lib-spool-row' + on + '" data-spool-select="' + esc(it.ref_str) + '">'
           + '<div class="lib-spool-row-top">'
           + '<span class="mono lib-spool-ref">' + esc(it.ref_str) + "</span>"
@@ -183,19 +231,19 @@
           + susp
           + "</div>"
           + '<div class="lib-spool-row-title">' + esc(it.title) + "</div>"
-          + '<div class="small muted">' + esc(it.locator || "") + (it.used_by && it.used_by.length ? (" &middot; used by " + it.used_by.length) : "") + "</div>"
+          + (metaBits.length ? ('<div class="small muted">' + metaBits.join(" &middot; ") + "</div>") : "")
           + "</button>";
       }).join("");
     }
-    if (ui.loadingSearch) {
+    if (ui.loadingSearch && !ui.hits.length) {
       return '<div class="lib-spools-empty small muted">Searching mounted spools…</div>';
     }
     if (!ui.hits.length) {
       return '<div class="lib-spools-empty small muted">'
-        + (ui.query ? ('No matching items for "' + esc(ui.query) + '".') : "Hydrate a mounted spool or enter a search term to browse items.")
+        + (ui.query ? ('No matching items for "' + esc(ui.query) + '".') : "Download a mounted spool or enter a search term to browse items.")
         + "</div>";
     }
-    return ui.hits.map(function (h) {
+    var rowsHtml = ui.hits.map(function (h) {
       var on = ui.selectedRef === h.ref ? " is-selected" : "";
       var susp = h.suspect ? '<span class="mono t-err">SUSPECT</span>' : "";
       var locLine = (h.locator && h.locator !== h.title) ? '<div class="small muted">' + esc(h.locator) + "</div>" : "";
@@ -209,12 +257,20 @@
         + locLine
         + "</button>";
     }).join("");
+    var pager = "";
+    if (ui.total > ui.hits.length || ui.hasMore) {
+      pager = '<div class="lib-spool-pager">'
+        + '<span class="small muted mono">Showing ' + ui.hits.length + " of " + ui.total + "</span>"
+        + (ui.hasMore ? '<button type="button" class="ctrl-xs" data-spool-load-more="1"' + (ui.loadingSearch ? " disabled" : "") + '>' + (ui.loadingSearch ? "Loading…" : "Load more") + "</button>" : "")
+        + "</div>";
+    }
+    return rowsHtml + pager;
   }
 
   function renderDetailHtml(st) {
     var ui = ensureSpoolState(st);
     if (!ui.selectedRef) {
-      return '<div class="lib-spools-empty small muted">Select a spool item to inspect its statement, standing setup, and workspace usage.</div>';
+      return '<div class="lib-spools-empty small muted">Select a spool item to inspect its statement, standing setup, symbols, and workspace usage.</div>';
     }
     if (ui.loadingItem) {
       return '<div class="lib-spools-empty small muted">Loading ' + esc(ui.selectedRef) + "…</div>";
@@ -225,29 +281,52 @@
     var d = ui.itemDetail;
     if (!d) return "";
 
-    var actions = "";
+    var actions = '<div class="lib-spool-actions">'
+      + '<button type="button" class="ctrl-xs primary" data-spool-copy-ref="' + esc(d.ref) + '">Copy ' + esc(d.ref) + "</button>";
     if (!st.readOnly) {
-      actions = '<div class="lib-spool-actions">'
-        + '<button type="button" class="ctrl-xs primary" data-spool-adopt="1" data-mount="' + esc(d.mount) + '" data-id="' + esc(d.id) + '">Copy into thread</button>'
+      actions += '<button type="button" class="ctrl-xs" data-spool-adopt="1" data-mount="' + esc(d.mount) + '" data-id="' + esc(d.id) + '"'
+        + (d.hydrated ? ' title="Copy into active thread as a local card to audit or reprove"' : ' disabled title="Download the spool first"')
+        + ">Fork into thread</button>"
         + '<button type="button" class="ctrl-xs ' + (d.suspect ? "ok-b" : "warn-b") + '" data-spool-suspect="' + (d.suspect ? "0" : "1") + '" data-mount="' + esc(d.mount) + '" data-id="' + esc(d.id) + '">'
-        + (d.suspect ? "Clear suspect" : "Flag suspect") + "</button>"
-        + (d.pack_kind === "cards"
-          ? '<button type="button" class="ctrl-xs" data-spool-trust="' + (d.trust === "trusted" ? "adopted" : "trusted") + '" data-mount="' + esc(d.mount) + '">'
-            + (d.trust === "trusted" ? "Revert trust to adopted" : "Mark spool trusted") + "</button>"
-          : "")
-        + "</div>";
+        + (d.suspect ? "Clear suspect" : "Flag suspect") + "</button>";
+    }
+    actions += "</div>";
+
+    var conflictHtml = "";
+    if (d.conflicts && d.conflicts.length) {
+      conflictHtml = d.conflicts.map(function (c) {
+        return '<div class="lib-notice-bar warn"><span>Convention conflict on <code>' + esc(c.key) + "</code>: "
+          + esc(c.thread_label) + " uses <code>" + esc(c.thread_value) + "</code>, this spool uses <code>" + esc(c.spool_value) + "</code>.</span></div>";
+      }).join("");
     }
 
     var scopeHtml = "";
-    if (d.scope) {
+    if (d.scope || conflictHtml) {
       var parts = [];
-      if (d.scope.standing_assumptions && d.scope.standing_assumptions.trim()) {
+      if (conflictHtml) parts.push(conflictHtml);
+      if (d.scope && d.scope.standing_assumptions && d.scope.standing_assumptions.trim()) {
         parts.push('<div class="small"><strong>Assumptions:</strong> ' + esc(d.scope.standing_assumptions) + "</div>");
       }
-      var defs = d.scope.defaults || {};
+      var defs = (d.scope && d.scope.defaults) || {};
       var dKeys = Object.keys(defs);
       if (dKeys.length) {
         parts.push('<div class="small mono muted">Defaults: ' + dKeys.map(function (k) { return esc(k + "=" + defs[k]); }).join(", ") + "</div>");
+      }
+      var syms = (d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
+      if (syms.length) {
+        var symRows = syms.map(function (s) {
+          var symBtn = st.readOnly
+            ? ""
+            : (s.already_adopted
+              ? '<span class="mono small muted">In conventions</span>'
+              : '<button type="button" class="ctrl-xs" data-spool-adopt-sym="1" data-mount="' + esc(d.mount) + '" data-stem="' + esc(s.stem) + '">Adopt</button>');
+          return '<div class="lib-spool-sym-row">'
+            + '<span class="mono">\\' + esc(s.stem) + "</span>"
+            + '<span class="small muted truncate">' + esc(s.definition || s.tex) + (s.tex && s.definition ? (" (" + esc(s.tex) + ")") : "") + "</span>"
+            + symBtn
+            + "</div>";
+        }).join("");
+        parts.push('<div class="lib-spool-sym-list"><div class="small muted">Symbols in scope:</div>' + symRows + "</div>");
       }
       if (parts.length) {
         scopeHtml = '<div class="lib-spool-sec"><div class="lib-spool-sec-h">Standing setup</div>' + parts.join("") + "</div>";
@@ -267,9 +346,14 @@
       ? '<div class="lib-notice-bar err"><span>Flagged suspect' + (d.suspect_reason ? (": " + esc(d.suspect_reason)) : "") + "</span></div>"
       : "";
 
+    var missingAction = d.has_remote_url
+      ? (!st.readOnly
+        ? '<button type="button" class="ctrl-xs primary" data-spool-fetch-all="1">Download missing spools</button>'
+        : '<code class="mono small">autocrank spool fetch</code>')
+      : '<div class="small muted">Local pack without a remote URL. Run <code>autocrank spool fetch --from &lt;folder&gt;</code> pointing at a folder containing the <code>.spool</code> file.</div>';
     var stmtBody = d.hydrated
       ? '<div class="lib-spool-stmt prose-body">' + (d.statement_html || esc(d.statement || "")) + "</div>"
-      : '<div class="small muted">Spool blob is not hydrated locally. Run <code>autocrank spool fetch</code> or click Download missing spools.</div>';
+      : '<div class="lib-spool-missing-box"><div class="small">Pack file is not downloaded on this machine yet.</div>' + missingAction + "</div>";
 
     var proofHtml = d.proof_html
       ? '<details class="lib-spool-proof"><summary>Proof / prose</summary><div class="prose-body">' + d.proof_html + "</div></details>"
@@ -291,6 +375,12 @@
       + proofHtml
       + scopeHtml
       + usedHtml;
+  }
+
+  function patchMountBar(st) {
+    var slot = document.getElementById("lib-spool-mount-bar-host");
+    if (!slot) return;
+    slot.innerHTML = renderMountBarHtml(st);
   }
 
   function patchResultsColumn(st) {
@@ -315,7 +405,7 @@
 
     var banner = missing > 0
       ? '<div class="lib-spool-banner">'
-        + '<span>' + missing + " mounted spool(s) are not hydrated in your local cache.</span>"
+        + '<span>' + missing + " mounted spool(s) are not downloaded on this machine yet.</span>"
         + (!st.readOnly ? '<button type="button" class="ctrl-xs primary" data-spool-fetch-all="1">Download missing spools</button>' : '<code class="mono small">autocrank spool fetch</code>')
         + "</div>"
       : "";
@@ -334,17 +424,14 @@
         + "</button>";
     });
 
-    var addSpoolBtn = !st.readOnly
-      ? '<button type="button" class="ctrl-xs primary" data-spool-open-add="1">+ Add spool</button>'
-      : "";
-
     var bodyHtml = !spools.length
       ? renderEmptyCatalogHtml(st)
       : '<div class="lib-spools-grid">'
         + '<aside class="lib-spools-rail" id="lib-spools-rail">' + railRows + "</aside>"
         + '<section class="lib-spools-center">'
+        + '<div id="lib-spool-mount-bar-host">' + renderMountBarHtml(st) + "</div>"
         + '<div class="lib-spools-searchbar">'
-        + '<input type="text" class="ctrl-sm" id="lib-spools-search-input" value="' + esc(ui.query) + '" placeholder="Search mounted spools…" aria-label="Search mounted spools" autocomplete="off" />'
+        + '<input type="text" class="ctrl-sm" id="lib-spools-search-input" value="' + esc(ui.query) + '" placeholder="Search mounted spools… (/)" aria-label="Search mounted spools" autocomplete="off" />'
         + "</div>"
         + '<div class="lib-spools-results" id="lib-spools-results">' + renderResultsHtml(st) + "</div>"
         + "</section>"
@@ -353,8 +440,7 @@
 
     return '<div class="lib-spools-shell" id="lib-spools-shell">'
       + '<div class="lib-spools-subbar">'
-      + '<span class="small muted">Read-only math packs like Stacks Project, nLab, or settled threads</span>'
-      + addSpoolBtn
+      + '<span class="small muted">Spools are read-only reference packs like Stacks Project, nLab, or settled threads.</span>'
       + "</div>"
       + banner
       + bodyHtml
@@ -364,17 +450,25 @@
   L.mountSpoolsTab = function (host) {
     var st = L.state;
     var ui = ensureSpoolState(st);
+    var shell = document.getElementById("lib-spools-shell");
     var inp = document.getElementById("lib-spools-search-input");
     if (inp) {
       inp.oninput = function (ev) {
         ui.query = ev.target.value;
-        if (ui.activeMount === "__cited__") ui.activeMount = "";
+        if (ui.activeMount === "__cited__") {
+          ui.activeMount = "";
+          if (shell) {
+            shell.querySelectorAll("[data-spool-mount]").forEach(function (b) {
+              b.classList.toggle("is-active", (b.getAttribute("data-spool-mount") || "") === "");
+            });
+          }
+          patchMountBar(st);
+        }
         if (searchTimer) clearTimeout(searchTimer);
-        searchTimer = setTimeout(function () { fetchSpoolSearch(st, true); }, 120);
+        searchTimer = setTimeout(function () { fetchSpoolSearch(st, true, false); }, 120);
       };
     }
 
-    var shell = document.getElementById("lib-spools-shell");
     if (shell) {
       shell.addEventListener("click", function (ev) {
         var t = ev.target;
@@ -384,8 +478,14 @@
           shell.querySelectorAll("[data-spool-mount]").forEach(function (b) {
             b.classList.toggle("is-active", (b.getAttribute("data-spool-mount") || "") === ui.activeMount);
           });
+          patchMountBar(st);
           if (ui.activeMount === "__cited__") patchResultsColumn(st);
-          else fetchSpoolSearch(st, true);
+          else fetchSpoolSearch(st, true, false);
+          return;
+        }
+        var loadMore = t.closest && t.closest("[data-spool-load-more]");
+        if (loadMore) {
+          fetchSpoolSearch(st, true, true);
           return;
         }
         var selBtn = t.closest && t.closest("[data-spool-select]");
@@ -397,13 +497,17 @@
           fetchSpoolItem(st, r);
           return;
         }
-        var openAdd = t.closest && t.closest("[data-spool-open-add]");
-        if (openAdd) {
-          var dlg = document.getElementById("lib-add-dialog");
-          if (dlg) {
-            var spTab = dlg.querySelector('[data-lib-add-tab="spool"]');
-            if (spTab) spTab.click();
-            if (typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+        var copyBtn = t.closest && t.closest("[data-spool-copy-ref]");
+        if (copyBtn) {
+          var refVal = copyBtn.getAttribute("data-spool-copy-ref") || "";
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(refVal).then(function () {
+              if (typeof L.showToast === "function") L.showToast("Copied " + refVal);
+            }).catch(function () {
+              if (typeof L.showToast === "function") L.showToast(refVal);
+            });
+          } else if (typeof L.showToast === "function") {
+            L.showToast(refVal);
           }
           return;
         }
@@ -429,13 +533,67 @@
           postFormJson("/library/spools/fetch", { t: st.activeThread || "" })
             .then(function (d) {
               ui.searchLoaded = false;
-              if (typeof L.showToast === "function") L.showToast(d.message || "Hydrated spools");
+              if (typeof L.showToast === "function") L.showToast(d.message || "Downloaded spools");
+              if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef);
               if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
             })
             .catch(function (err) {
               fetchBtn.disabled = false;
               if (typeof L.showToast === "function") L.showToast(err.message);
             });
+          return;
+        }
+        var remBtn = t.closest && t.closest("[data-spool-remove]");
+        if (remBtn) {
+          var rm = remBtn.getAttribute("data-spool-remove");
+          var citedN = parseInt(remBtn.getAttribute("data-cited-count") || "0", 10) || 0;
+          var msg = citedN > 0
+            ? ("Remove spool @" + rm + "? " + citedN + " card(s) cite it; removing will mark those links broken until re-mounted.")
+            : ("Remove spool @" + rm + " from this workspace?");
+          if (!window.confirm(msg)) return;
+          remBtn.disabled = true;
+          postFormJson("/library/spools/" + encodeURIComponent(rm) + "/remove", {
+            force: citedN > 0 ? "1" : "0",
+            t: st.activeThread || ""
+          }).then(function (d) {
+            ui.activeMount = "";
+            ui.selectedRef = "";
+            ui.itemDetail = null;
+            ui.searchLoaded = false;
+            if (typeof L.showToast === "function") L.showToast(d.message || ("Removed @" + rm));
+            if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
+          }).catch(function (err) {
+            remBtn.disabled = false;
+            if (typeof L.showToast === "function") L.showToast(err.message);
+          });
+          return;
+        }
+        var adoptSymBtn = t.closest && t.closest("[data-spool-adopt-sym]");
+        if (adoptSymBtn) {
+          var symM = adoptSymBtn.getAttribute("data-mount");
+          var symStem = adoptSymBtn.getAttribute("data-stem");
+          var th = st.activeThread || "";
+          if (!th) return;
+          adoptSymBtn.disabled = true;
+          fetch("/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Autocrank-Csrf": window.Autocrank.csrf || ""
+            },
+            body: JSON.stringify({ mount: symM, stem: symStem })
+          }).then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (d) {
+              if (!r.ok || !d.ok) throw new Error((d && d.error) || "Failed to adopt symbol");
+              return d;
+            });
+          }).then(function (d) {
+            if (typeof L.showToast === "function") L.showToast("Adopted \\" + d.key + " into thread conventions");
+            if (ui.selectedRef) fetchSpoolItem(st, ui.selectedRef);
+          }).catch(function (err) {
+            adoptSymBtn.disabled = false;
+            if (typeof L.showToast === "function") L.showToast(err.message);
+          });
           return;
         }
         var adoptBtn = t.closest && t.closest("[data-spool-adopt]");
@@ -445,7 +603,7 @@
           adoptBtn.disabled = true;
           postFormJson("/library/spools/adopt", { thread: st.activeThread || "", mount: am, id: aid, rewire: "1" })
             .then(function (d) {
-              if (typeof L.showToast === "function") L.showToast(d.message || "Copied into thread");
+              if (typeof L.showToast === "function") L.showToast(d.message || "Forked into thread");
               if (d.href) window.location = d.href;
             })
             .catch(function (err) {
@@ -459,7 +617,12 @@
           var val = suspBtn.getAttribute("data-spool-suspect");
           var sm = suspBtn.getAttribute("data-mount");
           var sid = suspBtn.getAttribute("data-id");
-          var reason = val === "1" ? (window.prompt("Optional reason for flagging suspect:", "") || "") : "";
+          var reason = "";
+          if (val === "1") {
+            var prompted = window.prompt("Optional reason for flagging suspect:", "");
+            if (prompted === null) return;
+            reason = prompted;
+          }
           suspBtn.disabled = true;
           postFormJson("/library/spools/suspect", { mount: sm, id: sid, suspect: val, reason: reason, t: st.activeThread || "" })
             .then(function (d) {
@@ -493,7 +656,7 @@
     }
 
     if (ui.activeMount !== "__cited__" && !ui.searchLoaded) {
-      fetchSpoolSearch(st, true);
+      fetchSpoolSearch(st, true, false);
     }
     if (ui.selectedRef && (!ui.itemDetail || ui.itemDetail.ref !== ui.selectedRef)) {
       fetchSpoolItem(st, ui.selectedRef);

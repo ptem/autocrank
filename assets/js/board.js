@@ -821,6 +821,9 @@
       if (info.kind === "card" || info.kind === "dead_end") {
         return "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/preview-drawer";
       }
+      if (info.kind === "source" && info.sourceBlob === "spool" && info.sourceId && info.excerptSlug) {
+        return "/library/spools/" + encodeURIComponent(info.sourceId) + "/" + encodeURIComponent(info.excerptSlug) + "/preview-drawer" + libTq;
+      }
       if (info.kind === "source" && info.sourceId && info.excerptSlug) {
         return "/library/" + encodeURIComponent(info.sourceId) + "/e/" + encodeURIComponent(info.excerptSlug) + "/preview-drawer" + libTq;
       }

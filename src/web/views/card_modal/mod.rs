@@ -80,6 +80,22 @@ fn collect_link_catalogs(
             sources.push(key);
         }
     }
+    for (mount, pf) in &ws.spools.pins {
+        let is_cards = ws
+            .spools
+            .get_mount(mount)
+            .is_some_and(|m| m.kind.eq_ignore_ascii_case("cards"));
+        for (item_id, pin) in &pf.pins {
+            let key = format!("@{mount}/{item_id}");
+            if pf.suspect.contains_key(item_id) {
+                suspect_sources.insert(key.clone(), true);
+            }
+            if is_cards && crate::spool::SpoolItem::is_known_dep_kind(&pin.kind) {
+                deps.push(key.clone());
+            }
+            sources.push(key);
+        }
+    }
     let conventions: Vec<String> = ws.effective_conventions(&td.slug).keys().cloned().collect();
     (deps, sources, conventions, suspect_sources)
 }

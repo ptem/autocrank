@@ -1455,20 +1455,20 @@ fn spool_node_display_info(
         },
         BadgeTone::Warning => CardStatusGlyph {
             tone: "warn",
-            quiet_code: "PACK",
-            header_code: "PACK",
+            quiet_code: "SPOOL",
+            header_code: "SPOOL",
             human_verified: false,
         },
         _ => CardStatusGlyph {
             tone: "ok",
             quiet_code: "",
-            header_code: "PACK",
+            header_code: "SPOOL",
             human_verified: false,
         },
     };
     let pg = pin
         .map(|p| p.locator.clone())
-        .filter(|l| !l.trim().is_empty());
+        .filter(|l| !l.trim().is_empty() && l.trim() != cls.title.trim());
     (g, pg, cls.title.clone())
 }
 

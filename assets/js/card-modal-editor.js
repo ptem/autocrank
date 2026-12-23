@@ -651,6 +651,18 @@
       autoHeightFor: function (ta) { return ta.getAttribute("data-cm-draft") !== "raw"; },
       ac: {
         wikiHeader: "CARDS & EXCERPTS ([[)",
+        onAccept: function (_ta, it) {
+          if (it && it.kind === "at-item" && it.source === "spool" && it.ref && draft) {
+            var isDepKind = it.itemKind === "claim" || it.itemKind === "definition" || it.itemKind === "example";
+            var field = (it.spoolKind === "cards" && isDepKind) ? "deps" : "sources";
+            if (!draft[field]) draft[field] = [];
+            if (draft[field].indexOf(it.ref) === -1) {
+              draft[field].push(it.ref);
+              refreshChipGridInPlace(dlg);
+            }
+          }
+          return false;
+        },
         getWikiItems: function (q) {
           var st = cm().getState && cm().getState();
           var cat = (st && st.catalog) || {};

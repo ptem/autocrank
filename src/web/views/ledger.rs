@@ -82,6 +82,13 @@ struct LedgerConflictPayload {
 }
 
 #[derive(Serialize)]
+struct CoreDefaultAxisPayload {
+    key: &'static str,
+    values: &'static [&'static str],
+    summary: &'static str,
+}
+
+#[derive(Serialize)]
 struct AmbientScopePayload {
     root_assumptions: String,
     thread_assumptions: String,
@@ -95,6 +102,7 @@ struct AmbientScopePayload {
     root_active_cards: usize,
     root_locked_cards: usize,
     conflicts: Vec<LedgerConflictPayload>,
+    core_axes: Vec<CoreDefaultAxisPayload>,
 }
 
 #[derive(Serialize)]
@@ -474,11 +482,46 @@ fn build_ambient_scope_payload(
     let mut cited_scopes: Vec<(String, crate::conventions::EffectiveAmbientScope)> = Vec::new();
     let mut href_by_label: BTreeMap<String, String> = BTreeMap::new();
     let mut seen_refs = std::collections::BTreeSet::new();
+    let mut spool_readers: std::collections::HashMap<String, Option<crate::spool::SpoolReader>> =
+        std::collections::HashMap::new();
     for doc in td.claims.values() {
         if doc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
             continue;
         }
+        for raw_ref in doc
+            .frontmatter
+            .deps
+            .iter()
+            .chain(doc.frontmatter.sources.iter())
+        {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_ref) {
+                let dedup_key = format!("@{mount}/{item_id}");
+                if !seen_refs.insert(dedup_key.clone()) {
+                    continue;
+                }
+                let reader_opt = spool_readers.entry(mount.to_string()).or_insert_with(|| {
+                    crate::spool::open_mounted_spool(&ws.spools, mount)
+                        .ok()
+                        .flatten()
+                });
+                if let Some(reader) = reader_opt
+                    && let Ok(Some(item)) = reader.get_item(item_id)
+                    && let Ok(sc) = reader.get_scope(&item.scope_id)
+                    && !sc.defaults.is_empty()
+                {
+                    href_by_label.insert(
+                        dedup_key.clone(),
+                        link_for(format!("/library/@{mount}/{item_id}")),
+                    );
+                    cited_scopes.push((dedup_key, sc.to_ambient_scope()));
+                }
+                continue;
+            }
+        }
         for raw_ref in &doc.frontmatter.sources {
+            if crate::identifiers::parse_spool_ref(raw_ref).is_some() {
+                continue;
+            }
             let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
             let dedup_key = match ex_opt {
                 Some(ex) => format!("{sid}#{ex}"),
@@ -576,6 +619,14 @@ fn build_ambient_scope_payload(
         root_active_cards,
         root_locked_cards,
         conflicts,
+        core_axes: crate::conventions::CORE_DEFAULT_AXES
+            .iter()
+            .map(|a| CoreDefaultAxisPayload {
+                key: a.key,
+                values: a.values,
+                summary: a.summary,
+            })
+            .collect(),
     }
 }
 
@@ -861,6 +912,7 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
         <option value="shared">Shared (workspace root)</option>
       </select>
     </label>
+    <div class="conv-setup-inherited" id="conv-setup-inherited" hidden></div>
     <label>Standing assumptions (KaTeX Markdown)
       <textarea name="standing_assumptions" id="conv-setup-sa" rows="4" placeholder="e.g. All rings are commutative with 1. Fix a prime p."></textarea>
     </label>
@@ -868,12 +920,21 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
       <input type="checkbox" name="replace_root_assumptions" id="conv-setup-replace" value="1" />
       <span>Replace workspace-root assumptions instead of appending</span>
     </label>
+    <div class="conv-def-picker-wrap">
+      <div class="small muted">Add a standard default (or type custom <code>domain.key = value</code> below)</div>
+      <div class="conv-def-picker" id="conv-def-picker">
+        <select id="conv-def-axis" aria-label="Standard default key"></select>
+        <select id="conv-def-val" aria-label="Standard default value"></select>
+        <button type="button" class="btn ctrl-sm" id="conv-def-add">+ Set</button>
+      </div>
+      <div class="small muted" id="conv-def-summary"></div>
+    </div>
     <label><span>Defaults (<code>key = value</code>, one per line)</span>
-      <textarea name="defaults_text" id="conv-setup-defaults" rows="5" placeholder="rings = commutative_unital&#10;frobenius = geometric"></textarea>
+      <textarea name="defaults_text" id="conv-setup-defaults" rows="5" placeholder="ring = commutative_unital&#10;frobenius = geometric"></textarea>
     </label>
     <div class="small muted" id="conv-setup-impact"></div>
-    <div class="conv-form-foot">
-      <span class="small muted" id="conv-setup-file-label"></span>
+    <div class="conv-setup-foot">
+      <div class="small muted mono conv-setup-file" id="conv-setup-file-label"></div>
       <div class="conv-form-btns">
         <button type="button" class="btn ctrl-sm" id="conv-setup-cancel">Cancel</button>
         <button type="submit" class="btn primary ctrl-sm">Save setup</button>

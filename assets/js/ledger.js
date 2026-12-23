@@ -795,9 +795,52 @@
     if (flAttn) flAttn.hidden = state.facet.kind !== "all";
   }
 
+  function syncDefaultAxisPicker() {
+    var axisEl = document.getElementById("conv-def-axis");
+    var valEl = document.getElementById("conv-def-val");
+    var sumEl = document.getElementById("conv-def-summary");
+    var axes = ambient.core_axes || [];
+    if (!axisEl || !valEl || !axes.length) return;
+    if (!axisEl.options.length) {
+      axisEl.innerHTML = axes.map(function (a) {
+        return '<option value="' + esc(a.key) + '">' + esc(a.key) + "</option>";
+      }).join("");
+    }
+    var picked = axes.find(function (a) { return a.key === axisEl.value; }) || axes[0];
+    valEl.innerHTML = (picked.values || []).map(function (v) {
+      return '<option value="' + esc(v) + '">' + esc(v) + "</option>";
+    }).join("");
+    if (sumEl) sumEl.textContent = picked.summary || "";
+  }
+
+  function upsertDefaultLine(key, value) {
+    var defEl = document.getElementById("conv-setup-defaults");
+    if (!defEl || !key || !value) return;
+    var lines = defEl.value.split(/\r?\n/);
+    var out = [];
+    var replaced = false;
+    lines.forEach(function (raw) {
+      var trimmed = raw.trim();
+      if (!trimmed) return;
+      var eq = trimmed.indexOf("=");
+      if (eq > 0 && trimmed.slice(0, eq).trim() === key) {
+        if (!replaced) {
+          out.push(key + " = " + value);
+          replaced = true;
+        }
+      } else {
+        out.push(raw);
+      }
+    });
+    if (!replaced) out.push(key + " = " + value);
+    defEl.value = out.join("\n");
+    window.Autocrank.dirtyScope("ledger", true);
+  }
+
   function populateSetupForm() {
     if (readOnly) return;
     var scEl = document.getElementById("conv-setup-scope");
+    var inhEl = document.getElementById("conv-setup-inherited");
     var saEl = document.getElementById("conv-setup-sa");
     var repWrap = document.getElementById("conv-setup-replace-wrap");
     var repEl = document.getElementById("conv-setup-replace");
@@ -811,11 +854,31 @@
     if (repEl) repEl.checked = !isShared && !!ambient.replace_root;
     var defs = isShared ? (ambient.root_defaults || {}) : (ambient.thread_defaults || {});
     defEl.value = Object.keys(defs).map(function (k) { return k + " = " + defs[k]; }).join("\n");
+    if (inhEl) {
+      var rSa = (ambient.root_assumptions || "").trim();
+      var rDefs = ambient.root_defaults || {};
+      var rKeys = Object.keys(rDefs);
+      if (!isShared && (rSa || rKeys.length)) {
+        var bits = [];
+        if (rSa) bits.push('<div class="small">' + esc(rSa) + "</div>");
+        if (rKeys.length) {
+          bits.push('<div class="conv-ambient-defs">' + rKeys.map(function (k) {
+            return '<span class="conv-def-pair"><code>' + esc(k) + "</code> = <span>" + esc(rDefs[k]) + "</span></span>";
+          }).join("") + "</div>");
+        }
+        inhEl.innerHTML = '<div class="small muted">Inherited from workspace root (<code>conventions.toml</code>):</div>' + bits.join("");
+        inhEl.hidden = false;
+      } else {
+        inhEl.hidden = true;
+        inhEl.innerHTML = "";
+      }
+    }
+    syncDefaultAxisPicker();
     if (fileEl) fileEl.textContent = isShared ? "conventions.toml" : "threads/" + threadSlug + "/conventions.toml";
     if (impEl) {
       var act = isShared ? (ambient.root_active_cards || 0) : (ambient.thread_active_cards || 0);
       var lck = isShared ? (ambient.root_locked_cards || 0) : (ambient.thread_locked_cards || 0);
-      impEl.textContent = "Scope covers " + act + " active card(s)" + (lck ? " (" + lck + " locked)" : "") + ". Changing standing setup or defaults re-hashes cards in scope.";
+      impEl.textContent = "Scope covers " + act + " active card(s)" + (lck ? " (" + lck + " locked)" : "") + ". Changing standing setup or defaults marks verified proofs in scope stale.";
     }
   }
 
@@ -842,6 +905,12 @@
   function openSetup() {
     if (readOnly) return;
     if ((state.tab === "edit" || state.tab === "new") && !confirmDiscardConvEdits("You have unsaved convention edits. Discard them and open standing setup?")) return;
+    var scEl = document.getElementById("conv-setup-scope");
+    if (scEl) {
+      var hasThread = !!((ambient.thread_assumptions || "").trim()) || Object.keys(ambient.thread_defaults || {}).length > 0;
+      var hasRoot = !!((ambient.root_assumptions || "").trim()) || Object.keys(ambient.root_defaults || {}).length > 0;
+      scEl.value = (!hasThread && hasRoot) ? "shared" : "thread";
+    }
     state.tab = "setup";
     state.armedAction = null;
     ensureRightRailOpen();
@@ -1004,6 +1073,16 @@
   });
   var setupScope = document.getElementById("conv-setup-scope");
   if (setupScope) setupScope.addEventListener("change", populateSetupForm);
+  var defAxis = document.getElementById("conv-def-axis");
+  if (defAxis) defAxis.addEventListener("change", syncDefaultAxisPicker);
+  var defAdd = document.getElementById("conv-def-add");
+  if (defAdd) {
+    defAdd.addEventListener("click", function () {
+      var a = document.getElementById("conv-def-axis");
+      var v = document.getElementById("conv-def-val");
+      if (a && v) upsertDefaultLine(a.value, v.value);
+    });
+  }
   var setupCancel = document.getElementById("conv-setup-cancel");
   if (setupCancel) setupCancel.addEventListener("click", function () { setTab("details"); });
 
