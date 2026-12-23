@@ -75,11 +75,14 @@
   }
 
   function texToPlain(text) {
-    return String(text || "")
+    var s = String(text || "")
       .replace(/\\begin\{[^}]+\}(?:\[[^\]]*\])?/g, " ")
       .replace(/\\end\{[^}]+\}/g, " ")
-      .replace(/\\label\{[^}]+\}/g, "")
-      .replace(/\\(?:mathrm|operatorname|text|mathbf|mathcal|mathfrak)\{([^}]+)\}/g, "$1")
+      .replace(/\\label\{[^}]+\}/g, "");
+    for (var pass = 0; pass < 2; pass++) {
+      s = s.replace(/\\(?:mathrm|operatorname|text|textit|textbf|texttt|textsf|mathsf|emph|mathbf|mathcal|mathfrak|mathscr|underline|overline)\{([^{}]+)\}/g, "$1");
+    }
+    return s
       .replace(/\\mathbb\{?([A-Za-z])\}?/g, function (_, ch) {
         var m = { R: "ℝ", C: "ℂ", Z: "ℤ", Q: "ℚ", N: "ℕ", F: "𝔽", P: "ℙ" };
         return m[ch.toUpperCase()] || ch;
@@ -90,6 +93,8 @@
       .replace(/\\le\b|\\leq\b/g, "≤").replace(/\\ge\b|\\geq\b/g, "≥")
       .replace(/\\neq\b|\\ne\b/g, "≠").replace(/\\in\b/g, "∈").replace(/\\to\b|\\rightarrow\b/g, "→")
       .replace(/\\infty\b/g, "∞").replace(/\\cdot\b/g, "·").replace(/\\times\b/g, "×").replace(/\\sum\b/g, "∑")
+      .replace(/_\{([^{}]+)\}/g, function (_, inner) { return inner.length > 2 ? ("_(" + inner + ")") : ("_" + inner); })
+      .replace(/\^\{([^{}]+)\}/g, function (_, inner) { return inner.length > 2 ? ("^(" + inner + ")") : ("^" + inner); })
       .replace(/\$\$?/g, "").replace(/[{}]/g, "").replace(/\s+/g, " ").trim();
   }
 

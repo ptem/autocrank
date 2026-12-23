@@ -13066,19 +13066,19 @@ textarea.ac-hl-ta::selection {
   margin-top: 8px;
 }
 .lib-spool-sym-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(110px, 165px) 68px minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   padding: 5px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
 }
 .lib-spool-sym-preview {
-  flex: 0 0 auto;
   min-width: 22px;
   text-align: center;
+  overflow: hidden;
 }
 .lib-spool-filters {
   display: flex;
@@ -13101,13 +13101,10 @@ textarea.ac-hl-ta::selection {
   margin-bottom: 10px;
 }
 .lib-spool-trail {
-  position: sticky;
-  top: 0;
-  z-index: 6;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: -16px -20px 12px;
   padding: 6px 20px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
@@ -13168,13 +13165,34 @@ textarea.ac-hl-ta::selection {
 .lib-spool-edge-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   border-radius: var(--radius);
   padding: 2px 4px;
 }
 .lib-spool-edge-row:hover {
   background: var(--surface);
+}
+.lib-spool-edge-toggle {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.lib-spool-edge-toggle:hover,
+.lib-spool-edge-toggle[aria-expanded="true"] {
+  color: var(--fg);
+  background: var(--active-row);
 }
 .lib-spool-edge-link {
   display: flex;
@@ -13187,13 +13205,11 @@ textarea.ac-hl-ta::selection {
   text-decoration: none;
   font-size: 12.5px;
 }
-.lib-spool-edge-peek {
-  flex: 0 0 auto;
-  opacity: 0.72;
+.lib-spool-edge-link:hover {
+  text-decoration: none;
 }
-.lib-spool-edge-row:hover .lib-spool-edge-peek,
-.lib-spool-edge-peek:focus-visible {
-  opacity: 1;
+.lib-spool-edge-link:hover .lib-spool-edge-title {
+  text-decoration: underline;
 }
 .lib-spool-setup-fold > summary {
   cursor: pointer;
@@ -13232,10 +13248,18 @@ textarea.ac-hl-ta::selection {
   overflow-wrap: anywhere;
 }
 .lib-spools-detail {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  min-height: 0;
+  background: var(--bg);
+}
+.lib-spools-detail-body {
+  flex: 1 1 auto;
   overflow-y: auto;
   padding: 16px 20px;
   min-height: 0;
-  background: var(--bg);
 }
 .lib-spool-detail-head {
   padding-bottom: 12px;
