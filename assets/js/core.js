@@ -1162,8 +1162,10 @@ document.addEventListener("DOMContentLoaded", function () {
       var matched = [];
       for (var i = 0; i < keys.length; i++) {
         var cmd = keys[i];
+        var entry = origins[cmd];
+        if (!entry || typeof entry !== "object") continue;
         var escCmd = cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        if (new RegExp(escCmd + "(?![A-Za-z])").test(rawTex)) matched.push(origins[cmd]);
+        if (new RegExp(escCmd + "(?![A-Za-z])").test(rawTex)) matched.push(entry);
       }
       if (!matched.length) return;
       if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }

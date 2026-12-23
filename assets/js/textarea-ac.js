@@ -377,10 +377,11 @@
       }).then(function (data) {
         if (data && data._conflict) {
           var cd = data.data || {};
-          var alias = cd.suggested_alias || (it.mount.replace(/-/g, "_") + "_" + it.stem);
+          var alias = cd.suggested_alias || suggestCamelAlias(it.mount, it.stem);
+          var conflictKey = cd.key || it.stem;
           showAcToast(
             ta,
-            "\\" + it.stem + " already exists locally with a different definition.",
+            "\\" + conflictKey + " already exists locally with a different definition.",
             function () {
               var newText = insertedText.charAt(0) === "\\" ? ("\\" + alias) : alias;
               if (ta && ta.value.slice(startPos, startPos + insertedText.length) === insertedText) {
@@ -397,14 +398,14 @@
           window.Autocrank.macros["\\" + data.key] = data.tex;
           if (cfg.symbolOrigins) {
             cfg.symbolOrigins["\\" + data.key] = {
-              key: data.key, tex: data.tex, definition: it.spoolDef || it.sub || "", origin: data.origin || ""
+              key: data.key, tex: data.tex, definition: data.definition || it.spoolDef || it.sub || "", origin: data.origin || ""
             };
           }
           if (ta && ta.isConnected) {
             try { ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
           }
         }
-        showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to conventions.toml", function () {
+        showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to threads/" + th + "/conventions.toml", function () {
           if (ta && it.tex && ta.value.slice(startPos, startPos + insertedText.length) === insertedText) {
             insertTextareaText(ta, startPos, startPos + insertedText.length, it.tex, 0);
           }
@@ -494,9 +495,19 @@
             ins = "[[" + it.ref + "|" + conciseLbl + "]]";
             shiftIns = "[[" + it.ref + "|" + fullLbl + "]]";
           }
+          var shortChapter = "";
+          if (loc) {
+            var stripped = loc.replace(new RegExp("^Tag\\s+" + String(it.id || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*·\\s*", "i"), "");
+            var parts = stripped.split(/\s*[›·]\s*/).filter(Boolean);
+            if (parts.length) shortChapter = parts[0];
+          }
+          var rowSub = it.label || "";
+          if (shortChapter && rowSub.toLowerCase().indexOf(shortChapter.toLowerCase()) === -1) {
+            rowSub = rowSub ? (rowSub + " · " + shortChapter) : shortChapter;
+          }
           out.push({
             lead: it.ref,
-            sub: it.label || "",
+            sub: rowSub,
             key: it.kind || "spool",
             insert: ins,
             shiftInsert: shiftIns,
@@ -514,7 +525,9 @@
     }
 
     function scheduleAtSuggest(ta, trig) {
-      close();
+      if (atTimer) { clearTimeout(atTimer); atTimer = null; }
+      if (atAbort) { try { atAbort.abort(); } catch (_) {} atAbort = null; }
+      if (state.kind !== "at-item" && state.kind !== "at-symbol") close();
       var mode = detectEditorMode(ta);
       var triggerSnap = ta.value.slice(trig.start, trig.end);
       atTimer = setTimeout(function () {
@@ -536,7 +549,22 @@
           if (!data || document.activeElement !== ta) return;
           if (ta.selectionStart !== trig.end || ta.value.slice(trig.start, trig.end) !== triggerSnap) return;
           var items = buildAtItems(data, mode, trig.inMath);
-          if (!items.length) { close(); return; }
+          if (!items.length) {
+            if (!trig.q) { close(); return; }
+            state.ta = ta;
+            state.kind = trig.inMath ? "at-symbol" : "at-item";
+            state.header = trig.inMath ? "SPOOL SYMBOLS (@)" : "SPOOL REFS (@)";
+            state.start = trig.start;
+            state.end = trig.end;
+            state.triggerText = triggerSnap;
+            state.items = [];
+            state.idx = 0;
+            ensureMounted(ta);
+            pop.innerHTML = '<div class="ms-pop-head mono">' + escHtml(state.header) + '</div><div class="small muted" style="padding:8px 10px">No spool matches for "' + escHtml(trig.q) + '".</div>';
+            pop.hidden = false;
+            position(ta);
+            return;
+          }
           state.ta = ta;
           state.kind = trig.inMath ? "at-symbol" : "at-item";
           state.header = trig.inMath ? "SPOOL SYMBOLS (@ · Shift+Enter raw TeX)" : "SPOOL REFS (@ · Shift+Enter full title)";
@@ -586,15 +614,19 @@
       ensureMounted(ta);
       state.conflictMode = true;
       var mode = detectEditorMode(ta);
+      var cfg = window.Autocrank.shellConfig || {};
+      var th = cfg.activeThread || "";
       var defAlias = it.suggestedAlias || suggestCamelAlias(it.mount, it.stem);
       var localDesc = it.localTex || it.localDef || "(custom local definition)";
       var spoolDesc = it.tex || it.spoolDef || ("\\" + it.stem);
+      var destNote = th ? ("Saves to <code>threads/" + escHtml(th) + "/conventions.toml</code>") : "";
       pop.innerHTML = '<div class="ms-pop-head mono">CONFLICT ON \\' + escHtml(it.stem) + ' (@' + escHtml(it.mount) + ')</div>'
         + '<div class="ac-conflict-card">'
         + '<div class="ac-conflict-row"><span class="mono small muted">Local</span><code class="mono small truncate">' + escHtml(localDesc) + '</code></div>'
         + '<div class="ac-conflict-row"><span class="mono small muted">@' + escHtml(it.mount) + '</span><code class="mono small truncate">' + escHtml(spoolDesc) + '</code></div>'
-        + '<label class="ac-conflict-alias"><span class="small muted">Alias name</span>'
+        + '<label class="ac-conflict-alias"><span class="small muted">Alias name (inserts <code data-ac-conflict-preview="1">' + escHtml(mode === "typst" ? defAlias : ("\\" + defAlias)) + '</code>)</span>'
         + '<input type="text" class="ctrl-xs mono" data-ac-conflict-alias="1" value="' + escHtml(defAlias) + '" autocomplete="off" /></label>'
+        + (destNote ? ('<div class="small muted">' + destNote + '</div>') : '')
         + '<div class="small t-err" data-ac-conflict-err="1" hidden></div>'
         + '<div class="ac-conflict-acts">'
         + '<button type="button" class="ctrl-xs primary" data-ac-conflict-act="alias">Adopt alias</button>'
@@ -604,7 +636,13 @@
       pop.hidden = false;
       position(ta);
       var aliasInp = pop.querySelector("[data-ac-conflict-alias]");
+      var previewEl = pop.querySelector("[data-ac-conflict-preview]");
       var errEl = pop.querySelector("[data-ac-conflict-err]");
+      var bAlias = pop.querySelector('[data-ac-conflict-act="alias"]');
+      var runCancel = function () {
+        close();
+        ta.focus({ preventScroll: true });
+      };
       var runAlias = function () {
         var raw = ((aliasInp && aliasInp.value) || defAlias).trim().replace(/^\\+/, "");
         if (!raw) return;
@@ -613,28 +651,69 @@
           return;
         }
         var insTxt = mode === "typst" ? raw : ("\\" + raw);
-        close();
-        insertTextareaText(ta, startPos, endPos, insTxt, 0);
-        adoptSymbolInBackground(ta, it, startPos, insTxt, raw);
+        if (!th || !window.Autocrank.csrf) {
+          close();
+          insertTextareaText(ta, startPos, endPos, insTxt, 0);
+          return;
+        }
+        if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+        if (bAlias) { bAlias.disabled = true; bAlias.textContent = "Adopting…"; }
+        fetch("/t/" + encodeURIComponent(th) + "/conventions/adopt-symbol", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Autocrank-Csrf": window.Autocrank.csrf
+          },
+          body: JSON.stringify({ mount: it.mount, stem: it.stem, alias: raw })
+        }).then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (data) {
+            if (!r.ok || !data || !data.ok) {
+              throw new Error((data && data.error) || ("Could not adopt \\" + raw));
+            }
+            return data;
+          });
+        }).then(function (data) {
+          if (data.tex) {
+            window.Autocrank.macros = window.Autocrank.macros || {};
+            window.Autocrank.macros["\\" + data.key] = data.tex;
+            if (cfg.symbolOrigins) {
+              cfg.symbolOrigins["\\" + data.key] = {
+                key: data.key, tex: data.tex, definition: data.definition || it.spoolDef || it.sub || "", origin: data.origin || ""
+              };
+            }
+          }
+          close();
+          insertTextareaText(ta, startPos, endPos, insTxt, 0);
+          showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to threads/" + th + "/conventions.toml");
+        }).catch(function (err) {
+          if (bAlias) { bAlias.disabled = false; bAlias.textContent = "Adopt alias"; }
+          if (errEl) { errEl.hidden = false; errEl.textContent = (err && err.message) || "Failed to adopt alias."; }
+        });
       };
       var runRaw = function () {
         var rawTxt = it.tex || ("\\" + it.stem);
         close();
         insertTextareaText(ta, startPos, endPos, rawTxt, 0);
       };
-      var runCancel = function () {
-        close();
-        ta.focus({ preventScroll: true });
-      };
-      var bAlias = pop.querySelector('[data-ac-conflict-act="alias"]');
       var bRaw = pop.querySelector('[data-ac-conflict-act="raw"]');
       var bCancel = pop.querySelector('[data-ac-conflict-act="cancel"]');
       if (bAlias) bAlias.onclick = runAlias;
       if (bRaw) bRaw.onclick = runRaw;
       if (bCancel) bCancel.onclick = runCancel;
+      pop.onkeydown = function (ev) {
+        if (state.conflictMode && ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          runCancel();
+        }
+      };
       if (aliasInp) {
         aliasInp.focus();
         aliasInp.select();
+        aliasInp.addEventListener("input", function () {
+          var v = aliasInp.value.trim().replace(/^\\+/, "") || defAlias;
+          if (previewEl) previewEl.textContent = mode === "typst" ? v : ("\\" + v);
+        });
         aliasInp.addEventListener("keydown", function (ev) {
           if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); runAlias(); }
           else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); runCancel(); }

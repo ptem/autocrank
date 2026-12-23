@@ -6,6 +6,7 @@ use crate::markdown::{escape_html, render_markdown_in_spool};
 use crate::model::SpoolTrust;
 use crate::spool::{
     SpoolEdgeStub, SpoolSearchFilters, search_mounted_spools, search_mounted_spools_filtered,
+    store::{MAX_SPOOL_DOWNLOAD_BYTES, spool_store_root},
     suggest_mounted_spool_symbols,
 };
 use crate::web::handlers::library::{LibraryQuery, append_thread_param, resolve_library_thread};
@@ -19,11 +20,13 @@ use crate::web::urls;
 use crate::web::views::{self, LibraryViewOpts};
 use crate::workspace::is_valid_slug;
 use crate::workspace_ops::{
-    adopt_spool_item_into_thread, adopt_spool_symbol, find_spool_citers, set_spool_item_suspect,
-    spool_add, spool_fetch, spool_remove, spool_set_trust,
+    adopt_spool_item_into_thread, adopt_spool_symbol, commit_prepared_spool_add, find_spool_citers,
+    hydrate_spool_from_file, prepare_spool_add, set_spool_item_suspect, spool_fetch, spool_remove,
+    spool_set_trust,
 };
 use axum::{
     Form, Json,
+    body::Body,
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
@@ -31,6 +34,7 @@ use axum::{
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio_stream::StreamExt;
 
 fn spool_form_err(headers: &HeaderMap, status: StatusCode, msg: impl AsRef<str>) -> Response {
     if wants_json(headers) {
@@ -406,7 +410,21 @@ pub async fn api_spools_suggest_handler(
             return serde_json::json!({ "items": [], "symbols": symbols });
         }
 
-        let spool_hits = search_mounted_spools(&ws.spools, mount_filter, inner_q, lim);
+        let mut spool_hits = search_mounted_spools(&ws.spools, mount_filter, inner_q, lim);
+        if spool_hits.is_empty() && mount_filter.is_none() && inner_q.len() >= 2 {
+            let lower = inner_q.to_ascii_lowercase();
+            let mut prefix_matches = ws
+                .spools
+                .config
+                .spools
+                .keys()
+                .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
+            if let Some(first) = prefix_matches.next()
+                && prefix_matches.next().is_none()
+            {
+                spool_hits = search_mounted_spools(&ws.spools, Some(first.as_str()), "", lim);
+            }
+        }
         let items: Vec<serde_json::Value> = spool_hits
             .into_iter()
             .map(|h| {
@@ -796,6 +814,99 @@ fn build_spool_item_json(
     }
 }
 
+pub async fn library_spool_stack_preview_drawer_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(mount): AxPath<String>,
+    Query(q): Query<LibraryQuery>,
+) -> Result<Response, Response> {
+    if !is_valid_spool_mount(&mount) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid spool mount").into_response());
+    }
+    let cw = load_ws_cached(&state).await?;
+    let ws = &cw.ws;
+    let Some(m) = ws.spools.get_mount(&mount) else {
+        return Ok(axum::response::Html(format!(
+            r#"<div class="cb-preview-math-col small muted">Spool <code>@{}</code> is not mounted.</div><div class="cb-preview-ctx-col"></div>"#,
+            escape_html(&mount)
+        ))
+        .into_response());
+    };
+    let thread_slug =
+        q.t.as_deref()
+            .filter(|s| ws.threads.contains_key(*s))
+            .or_else(|| ws.threads.keys().next().map(String::as_str))
+            .unwrap_or("");
+    let t_q = if thread_slug.is_empty() {
+        String::new()
+    } else {
+        format!("?t={}", percent_encode_query(thread_slug))
+    };
+    let citers = find_spool_citers(ws, &mount, None);
+    let pins = ws.spools.pins.get(&mount);
+    let mut item_rows = String::new();
+    if let Some(pf) = pins {
+        for (item_id, pin) in &pf.pins {
+            let is_susp = pf.suspect.contains_key(item_id);
+            let susp_tag = if is_susp {
+                r#" <span class="mono t-err">SUSPECT</span>"#
+            } else {
+                ""
+            };
+            let title = if pin.title.trim().is_empty() {
+                item_id.as_str()
+            } else {
+                pin.title.trim()
+            };
+            let href = format!(
+                "/library/@{}/{}{t_q}",
+                percent_encode_query(&mount),
+                percent_encode_query(item_id)
+            );
+            item_rows.push_str(&format!(
+                r#"<div class="cb-prev-title-row" style="margin-bottom:5px"><a class="lib-txt-link" href="{href}"><span class="mono" style="margin-right:8px">@{m_e}/{id_e}</span><span>{t_e}</span></a>{susp_tag}</div>"#,
+                m_e = escape_html(&mount),
+                id_e = escape_html(item_id),
+                t_e = escape_html(title),
+            ));
+        }
+    }
+    if item_rows.is_empty() {
+        item_rows = r#"<div class="small muted">No pinned items yet.</div>"#.to_string();
+    }
+    let mut ctx_html = format!(
+        r#"<div class="cb-prev-sec-lbl mono">SPOOL</div><div class="small muted" style="margin-bottom:8px"><code>@{m_e}</code> ({pk_e} v{v_e}, {tr_e})</div>"#,
+        m_e = escape_html(&mount),
+        pk_e = escape_html(&m.pack_name),
+        v_e = escape_html(&m.version),
+        tr_e = escape_html(m.trust.label()),
+    );
+    if !citers.is_empty() {
+        ctx_html.push_str(&format!(
+            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:8px">CITED BY ({})</div><div class="cb-prev-chips">"#,
+            citers.len()
+        ));
+        for (th, cid, _) in &citers {
+            let lbl = ws
+                .card(th, cid)
+                .map(|c| c.frontmatter.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("{th}/{cid}"));
+            ctx_html.push_str(&format!(
+                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{t_e}/{c_e}" title="{t_e}/{c_e}"><span>{l_e}</span></button>"#,
+                t_e = escape_html(th),
+                c_e = escape_html(cid),
+                l_e = escape_html(&lbl),
+            ));
+        }
+        ctx_html.push_str("</div>");
+    }
+    let html = format!(
+        r#"<div class="cb-preview-math-col"><div class="cb-prev-sec-lbl mono">CITED ITEMS IN @{m_e}</div>{item_rows}</div><div class="cb-preview-ctx-col">{ctx_html}</div>"#,
+        m_e = escape_html(&mount),
+    );
+    Ok(axum::response::Html(html).into_response())
+}
+
 pub async fn library_spool_preview_drawer_handler(
     State(state): State<Arc<AppState>>,
     AxPath((mount, item_id)): AxPath<(String, String)>,
@@ -932,6 +1043,14 @@ fn render_drawer_scope_bits(
         parts.push(format!(r#"<div class="cb-prev-chips">{chips}</div>"#));
     }
     let mut conflicts_html = String::new();
+    let conf_href = if thread_slug.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "/t/{}/ledger?tab=conflicts",
+            percent_encode_query(thread_slug)
+        )
+    };
     if !sc.defaults.is_empty() && !thread_slug.is_empty() {
         let thread_eff = crate::conventions::resolve_thread_ambient_scope(
             &ws.conventions,
@@ -943,12 +1062,30 @@ fn render_drawer_scope_bits(
             &[(format!("@{mount}/{canonical_id}"), sc.to_ambient_scope())],
         ) {
             conflicts_html.push_str(&format!(
-                r#"<div class="lib-notice-bar warn" style="margin-bottom:6px"><span>Convention conflict on <code>{}</code>: {} uses <code>{}</code>, spool uses <code>{}</code>.</span></div>"#,
+                r#"<div class="lib-notice-bar warn" style="margin-bottom:6px"><span>Convention conflict on <code>{}</code>: {} uses <code>{}</code>, spool uses <code>{}</code>.</span><a class="ctrl-xs" href="{}">Review &rarr;</a></div>"#,
                 escape_html(&c.key),
                 escape_html(&c.left_scope),
                 escape_html(&c.left_value),
                 escape_html(&c.right_value),
+                escape_html(&conf_href),
             ));
+        }
+    }
+    if !sc.symbols.is_empty() && !thread_slug.is_empty() {
+        let eff_convs = ws.effective_conventions(thread_slug);
+        for sym in sc.symbols.values() {
+            let cls =
+                classify_symbol_adoption(&eff_convs, mount, &sym.stem, &sym.tex, &sym.definition);
+            if cls.status == "conflict" {
+                conflicts_html.push_str(&format!(
+                    r#"<div class="lib-notice-bar warn" style="margin-bottom:6px"><span>Notation conflict on <code>\{}</code>: local uses <code>{}</code>, @{} uses <code>{}</code>.</span><a class="ctrl-xs" href="{}">Resolve &rarr;</a></div>"#,
+                    escape_html(&sym.stem),
+                    escape_html(if cls.local_tex.is_empty() { &cls.local_def } else { &cls.local_tex }),
+                    escape_html(mount),
+                    escape_html(if sym.tex.trim().is_empty() { sym.definition.trim() } else { sym.tex.trim() }),
+                    escape_html(&conf_href),
+                ));
+            }
         }
     }
     let mut macro_map = serde_json::Map::new();
@@ -1036,18 +1173,30 @@ fn render_spool_preview_drawer_html(
             citers.len()
         ));
         for (th, cid, _) in &citers {
+            let lbl = ws
+                .card(th, cid)
+                .map(|c| c.frontmatter.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("{th}/{cid}"));
             ctx_html.push_str(&format!(
-                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{t_e}/{c_e}"><span>{t_e}/{c_e}</span></button>"#,
+                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{t_e}/{c_e}" title="{t_e}/{c_e}"><span>{l_e}</span></button>"#,
                 t_e = escape_html(th),
                 c_e = escape_html(cid),
+                l_e = escape_html(&lbl),
             ));
         }
         ctx_html.push_str("</div>");
     }
-    let loc_badge = if !det.locator.is_empty() && det.locator != det.title {
+    let clean_loc = det
+        .locator
+        .strip_prefix(&format!("{} \u{00b7} ", det.title))
+        .or_else(|| det.locator.strip_prefix(&format!("{} · ", det.title)))
+        .unwrap_or(&det.locator)
+        .trim();
+    let loc_badge = if !clean_loc.is_empty() && clean_loc != det.title {
         format!(
-            r#" <span class="mono muted small">{}</span>"#,
-            escape_html(&det.locator)
+            r#" <span class="mono muted small">&middot; {}</span>"#,
+            escape_html(clean_loc)
         )
     } else {
         String::new()
@@ -1069,9 +1218,8 @@ fn render_spool_preview_drawer_html(
         )
     };
     format!(
-        r#"{macros_island}<div class="cb-preview-math-col"><div class="cb-prev-title-row"><span class="mono small muted">{ref_e}</span>{loc_badge}</div><div class="cb-prev-title">{title_e}</div>{suspect_html}{conflicts_html}<div class="cb-prev-math math-render">{stmt_html}</div>{proof_block}</div><div class="cb-preview-ctx-col">{ctx_html}</div>"#,
+        r#"{macros_island}<div class="cb-preview-math-col"><div class="cb-prev-title-row"><span class="mono small muted">{ref_e}</span>{loc_badge}</div>{suspect_html}{conflicts_html}<div class="cb-prev-math math-render">{stmt_html}</div>{proof_block}</div><div class="cb-preview-ctx-col">{ctx_html}</div>"#,
         ref_e = escape_html(&ref_str),
-        title_e = escape_html(&det.title),
         conflicts_html = det.conflicts_html,
         stmt_html = det.stmt_html,
     )
@@ -1105,8 +1253,20 @@ pub async fn library_spools_add_handler(
     }
     let mount_as = (!form.mount_as.trim().is_empty()).then_some(form.mount_as.trim());
     let note = (!form.note.trim().is_empty()).then(|| form.note.trim().to_string());
+    // Download, install, and verify the `.spool` BEFORE acquiring evidence_lock so slow network
+    // fetches never block concurrent card edits or receipt writes in the workspace.
+    let prep = match prepare_spool_add(target).await {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(spool_form_err(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+            ));
+        }
+    };
     let _g = state.evidence_lock.lock().await;
-    match spool_add(&state.root, target, mount_as, note).await {
+    match commit_prepared_spool_add(&state.root, prep, mount_as, note) {
         Ok(out) => {
             let msg = format!(
                 "Added spool @{} ({} v{}, {} items)",
@@ -1133,6 +1293,124 @@ pub async fn library_spools_add_handler(
             StatusCode::BAD_REQUEST,
             e.to_string(),
         )),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct UploadSpoolQuery {
+    #[serde(default)]
+    mount_as: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    hydrate_mount: String,
+}
+
+async fn stream_spool_upload_to_tmp(body: Body) -> Result<PathBuf, Response> {
+    let store_root = spool_store_root()
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tmp_dir = store_root.join("tmp");
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tmp_path = tmp_dir.join(format!(
+        "upload-{}-{}.spool.part",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut file = std::fs::File::create(&tmp_path)
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut written: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("upload stream failed: {e}"),
+                ));
+            }
+        };
+        written = written.saturating_add(chunk.len() as u64);
+        if written > MAX_SPOOL_DOWNLOAD_BYTES {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Uploaded .spool file exceeds maximum size limit",
+            ));
+        }
+        if let Err(e) = std::io::Write::write_all(&mut file, &chunk) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+    }
+    drop(file);
+    if written == 0 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(json_error(StatusCode::BAD_REQUEST, "Empty .spool upload"));
+    }
+    Ok(tmp_path)
+}
+
+pub async fn library_spools_upload_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UploadSpoolQuery>,
+    body: Body,
+) -> Result<Response, Response> {
+    verify_mutation_json(&state, &headers, None).map_err(IntoResponse::into_response)?;
+    let tmp_path = stream_spool_upload_to_tmp(body).await?;
+
+    let hydrate_m = q.hydrate_mount.trim();
+    if !hydrate_m.is_empty() {
+        if !is_valid_spool_mount(hydrate_m) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid spool mount name",
+            ));
+        }
+        let res = hydrate_spool_from_file(&state.root, hydrate_m, &tmp_path);
+        let _ = std::fs::remove_file(&tmp_path);
+        return match res {
+            Ok(_) => Ok(Json(serde_json::json!({
+                "ok": true,
+                "mount": hydrate_m,
+                "message": format!("Loaded local file for @{hydrate_m}"),
+            }))
+            .into_response()),
+            Err(e) => Err(json_error(StatusCode::BAD_REQUEST, e.to_string())),
+        };
+    }
+
+    let target_str = tmp_path.to_string_lossy().to_string();
+    let prep = prepare_spool_add(&target_str).await;
+    let _ = std::fs::remove_file(&tmp_path);
+    let prep = match prep {
+        Ok(p) => p,
+        Err(e) => return Err(json_error(StatusCode::BAD_REQUEST, e.to_string())),
+    };
+    let mount_as = (!q.mount_as.trim().is_empty()).then_some(q.mount_as.trim());
+    let note = (!q.note.trim().is_empty()).then(|| q.note.trim().to_string());
+    let _g = state.evidence_lock.lock().await;
+    match commit_prepared_spool_add(&state.root, prep, mount_as, note) {
+        Ok(out) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "mount": out.mount,
+            "message": format!(
+                "Added spool @{} ({} v{}, {} items)",
+                out.mount, out.pack_name, out.version, out.item_count
+            ),
+        }))
+        .into_response()),
+        Err(e) => Err(json_error(StatusCode::BAD_REQUEST, e.to_string())),
     }
 }
 
@@ -1502,11 +1780,12 @@ pub async fn adopt_spool_symbol_handler(
     }
     let _g = state.evidence_lock.lock().await;
     match adopt_spool_symbol(&state.root, scope_thread, mount_t, stem_t, alias_opt) {
-        Ok((key, tex, typst)) => Ok(Json(serde_json::json!({
+        Ok((key, tex, typst, definition)) => Ok(Json(serde_json::json!({
             "ok": true,
             "key": key,
             "tex": tex,
             "typst": typst,
+            "definition": definition,
             "origin": format!("@{mount_t}/{stem_t}"),
         }))
         .into_response()),

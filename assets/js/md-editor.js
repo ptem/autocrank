@@ -13,7 +13,7 @@
     macro: { label: "\\ Macro", title: "Insert convention or KaTeX macro" },
     slash: { label: "/ Block", title: "Insert math or markdown block" },
     math: { label: "$$ Math", title: "Insert display math block" },
-    question: { label: "- [?]", title: "Insert open question bullet" }
+    question: { label: "? Question", title: "Insert open question bullet (- [?])" }
   };
 
   var BASE_SLASH_ITEMS = [

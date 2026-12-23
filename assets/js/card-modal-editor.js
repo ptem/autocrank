@@ -229,13 +229,13 @@
   function buildConsequence(st, isRaw) {
     var resets = [];
     if (st.hasCurrentReferee) resets.push("blind referee");
-    if (st.checksCount > 0) resets.push(st.checksCount + " bound check(s)");
+    if (st.checksCount > 0) resets.push(st.checksCount + (st.checksCount === 1 ? " bound check" : " bound checks"));
     if (st.hasCurrentHumanSignoff) resets.push("human sign-off");
     var segs = [];
     if (resets.length) segs.push((isRaw ? "May reset " : "Resets ") + joinList(resets));
     else if (st.kind === "dead_end") segs.push("Updates hashed obstruction record");
-    else if (st.kind === "claim") segs.push("Updates revision hash for referee");
-    if (st.staleDependents > 0) segs.push("marks " + st.staleDependents + " dependent card(s) stale");
+    else if (st.kind === "claim") segs.push("Updates revision hash");
+    if (st.staleDependents > 0) segs.push("marks " + st.staleDependents + (st.staleDependents === 1 ? " dependent card" : " dependent cards") + " stale");
     return segs.length ? (segs.join(" \u00b7 ") + ".") : "Changes the card revision hash.";
   }
 
@@ -328,7 +328,7 @@
     }
 
     var stmtHint = st.staleDependents > 0
-      ? ("Editing affects " + st.staleDependents + " dependent card(s)")
+      ? ("Editing affects " + st.staleDependents + (st.staleDependents === 1 ? " dependent card" : " dependent cards"))
       : (st.checksCount > 0 ? "Editing resets bound checks" : "Hashed section");
     var stmtRow = isLocked
       ? '<div class="cm-ed-lbl"><span>' + esc(st.primaryLabel) + "</span>"
@@ -346,10 +346,14 @@
         + '<button type="button" class="btn xs ghost" data-cm-copy-text="' + esc(st.proofFile) + '">Copy path</button>'
         + "</div></div></div>";
     } else {
+      var hasVerifyState = !!(st.hasCurrentReferee || st.checksCount > 0);
       var pHint = isDead
         ? "Editing updates obstruction record"
-        : (st.kind === "claim" ? "Editing resets referee" + (st.checksCount ? " & checks" : "") : (st.checksCount ? "Editing resets bound checks" : "Hashed section"));
-      proofRow = '<div class="cm-ed-row"><div class="cm-ed-lbl"><span>' + esc(st.secondaryLabel) + '</span><span class="xs t-warn">' + esc(pHint) + "</span></div>"
+        : (st.kind === "claim" && st.hasCurrentReferee
+          ? "Editing resets referee" + (st.checksCount ? " & checks" : "")
+          : (st.checksCount ? "Editing resets bound checks" : "Hashed section"));
+      var pTone = (hasVerifyState && !isDead) ? "t-warn" : "muted";
+      proofRow = '<div class="cm-ed-row"><div class="cm-ed-lbl"><span>' + esc(st.secondaryLabel) + '</span><span class="xs ' + pTone + '">' + esc(pHint) + "</span></div>"
         + '<textarea class="cm-ed-ta cm-autogrow is-proof" data-cm-draft="proof">' + esc(draft.proof) + "</textarea></div>";
     }
 
@@ -360,7 +364,7 @@
 
     var linkHint = isDead
       ? "Staged until save \u00b7 targets unhashed"
-      : (st.kind === "claim"
+      : (st.kind === "claim" && st.hasCurrentReferee
         ? ("Staged until save \u00b7 resets " + (st.checksCount ? "checks & referee" : "referee"))
         : (st.checksCount ? "Staged until save \u00b7 resets bound checks" : "Staged until save"));
 
@@ -432,7 +436,7 @@
         : editMode === "raw"
           ? '<span class="muted">Raw Markdown edit: checks and referee re-evaluate on save</span>'
           : info.needsConfirm
-            ? '<span class="t-warn">' + esc(info.hashedReasons.length + " hashed change(s): " + info.consequence) + "</span>"
+            ? '<span class="t-warn">' + esc(info.hashedReasons.length + " hashed " + (info.hashedReasons.length === 1 ? "change" : "changes") + ": " + info.consequence) + "</span>"
             : '<span class="t-ok">Unhashed edit only: revision hash unchanged</span>';
 
     var saveDisabled = (!info.dirty || !!conflictDiskRaw || saving) ? " disabled" : "";
@@ -653,7 +657,7 @@
         wikiHeader: "CARDS & EXCERPTS ([[)",
         onAccept: function (_ta, it) {
           var isNotesTa = _ta && (_ta.getAttribute("data-cm-draft") === "notes" || _ta.id === "cm-note-ta");
-          if (!isNotesTa && it && it.kind === "at-item" && it.source === "spool" && it.ref && draft) {
+          if (editMode !== "raw" && !isNotesTa && it && it.kind === "at-item" && it.source === "spool" && it.ref && draft) {
             var isDepKind = it.itemKind === "claim" || it.itemKind === "definition" || it.itemKind === "example";
             var field = (it.spoolKind === "cards" && isDepKind) ? "deps" : "sources";
             if (!draft[field]) draft[field] = [];
