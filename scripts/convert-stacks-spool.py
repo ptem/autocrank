@@ -148,7 +148,11 @@ def detect_git_version(root: Path) -> tuple[str, str]:
         return "0.1.0", "1970-01-01T00:00:00Z"
 
 
-def clean_inline_tex(s: str) -> str:
+def clean_inline_tex(
+    s: str,
+    chapter: str = "",
+    label_to_tag: dict[str, str] | None = None,
+) -> str:
     for src_seq, dst_ch in (
         (r"{\v C}", "Č"),
         (r"\v{C}", "Č"),
@@ -183,6 +187,13 @@ def clean_inline_tex(s: str) -> str:
     s = re.sub(r"\\etale\b", "étale", s)
     s = s.replace("``", '"').replace("''", '"').replace("~", " ")
     s = re.sub(r"\\ ", " ", s)
+    if label_to_tag is not None:
+        def _repl_ref(m: re.Match[str]) -> str:
+            lbl = m.group(1).strip()
+            tag = resolve_label(chapter, lbl, label_to_tag)
+            return f"Tag {tag}" if tag else lbl
+
+        s = re.sub(r"\\(?:eq)?ref\{([^}]+)\}", _repl_ref, s)
     s = re.sub(r"\\emph\{([^{}]*)\}", r"*\1*", s)
     s = re.sub(r"\\textit\{([^{}]*)\}", r"*\1*", s)
     s = re.sub(r"\\textbf\{([^{}]*)\}", r"**\1**", s)
@@ -231,9 +242,35 @@ def extract_xymatrix_diagrams(text: str) -> tuple[str, list[str]]:
         if idx == -1:
             out.append(text[pos:])
             break
-        # Locate opening brace of \xymatrix...{...}
+        # Locate opening brace of \xymatrix...{...}, skipping braced @-modifiers (@C={2em}, @*{[F]})
         brace = idx + len(r"\xymatrix")
-        while brace < n and text[brace] != "{":
+        while brace < n:
+            while brace < n and text[brace].isspace():
+                brace += 1
+            if brace >= n or text[brace] == "{":
+                break
+            if text[brace] == "@":
+                brace += 1
+                if brace >= n:
+                    break
+                if text[brace] == "{":
+                    brace = find_balanced_brace(text, brace) + 1
+                elif text[brace] in "([<":
+                    close_ch = { "(": ")", "[": "]", "<": ">" }[text[brace]]
+                    end_m = text.find(close_ch, brace + 1)
+                    brace = end_m + 1 if end_m != -1 else brace + 1
+                else:
+                    brace += 1
+                    if brace < n and text[brace] == "=":
+                        brace += 1
+                        if brace < n and text[brace] == "{":
+                            brace = find_balanced_brace(text, brace) + 1
+                        else:
+                            while brace < n and not text[brace].isspace() and text[brace] not in "@{":
+                                brace += 1
+                    elif brace < n and text[brace] == "{":
+                        brace = find_balanced_brace(text, brace) + 1
+                continue
             if text[brace] == "\\" and brace + 1 < n:
                 brace += 2
             else:
@@ -638,6 +675,10 @@ def restore_diagrams_outside_math(
         inner = m.group(1)
         if "\x00XY" not in inner:
             return m.group(0)
+        # If \xymatrix sits inside \begin{align*}/\begin{gather*}/\begin{multline*}, strip the outer
+        # math environment wrapper around it so we never split mid-environment.
+        inner = re.sub(r"\\begin\{(align|gather|multline)\*?\}", "", inner)
+        inner = re.sub(r"\\end\{(align|gather|multline)\*?\}", "", inner)
         pieces: list[str] = []
         pos = 0
         for tm in xy_tok_re.finditer(inner):
@@ -709,6 +750,9 @@ def humanize_label(local_label: str, env: str, section_title: str) -> str:
             break
     words = slug.replace("-", " ").replace("_", " ").strip()
     if words:
+        words = re.sub(r"\bpro etale\b", "pro-étale", words, flags=re.IGNORECASE)
+        words = re.sub(r"\betale\b", "étale", words, flags=re.IGNORECASE)
+        words = re.sub(r"\bcech\b", "Čech", words, flags=re.IGNORECASE)
         words = words[0].upper() + words[1:]
     return words or section_title or local_label
 
@@ -782,7 +826,7 @@ def parse_chapter(
             continue
 
         env = m.group("env")
-        explicit_title = clean_inline_tex(m.group("title") or "")
+        explicit_title = clean_inline_tex(m.group("title") or "", chapter_slug, label_to_tag)
         end_marker = f"\\end{{{env}}}"
         end_idx = txt.find(end_marker, m.end())
         if end_idx == -1:
@@ -821,11 +865,15 @@ def parse_chapter(
         def collect_meta(mm: re.Match[str]) -> str:
             nonlocal slogan
             k = mm.group(1)
-            val = clean_inline_tex(mm.group(2))
-            if k == "slogan" and val and not slogan:
-                slogan = val
-            elif k in ("reference", "history") and val:
-                notes_parts.append(f"{k.title()}: {val}")
+            if k == "slogan":
+                val = clean_inline_tex(mm.group(2), chapter_slug, label_to_tag)
+                if val and not slogan:
+                    slogan = val
+            elif k in ("reference", "history"):
+                note_refs: list[tuple[str, str]] = []
+                val = tex_to_markdown(mm.group(2), chapter_slug, label_to_tag, item_tags, note_refs)
+                if val:
+                    notes_parts.append(f"{k.title()}: {val}")
             return ""
 
         body_clean_meta = STRIP_ENV_RE.sub(collect_meta, body_raw)

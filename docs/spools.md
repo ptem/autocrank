@@ -8,27 +8,34 @@ Spools are read-only reference packs stored outside Git (in `~/.local/share/auto
    ```bash
    autocrank spool pack schemes morphisms -o algebra.spool --name algebra --version 1.0.0
    ```
-   `spool pack` exports all exported cards from the selected threads, bundles transitive definition stubs, copies ambient standing assumptions, defaults, and symbols, and writes a deterministic `.spool` file.
+   `spool pack` exports cards from the selected threads, bundles transitive definition stubs, copies standing assumptions, defaults, and symbols, and writes a deterministic `.spool` file.
 
 2. **Convert an external corpus or textbook via JSONL:**
    ```bash
    python3 scripts/convert-stacks-spool.py /path/to/stacks-project \
      | autocrank spool import - -o stacks.spool
    autocrank spool lint stacks.spool --strict
-   autocrank spool inspect stacks.spool --sample 10
+   autocrank spool inspect stacks.spool --sample 10 --strategy stratified
    ```
-   `autocrank spool import`, `spool lint`, and `spool inspect` all work outside any workspace.
+   `autocrank spool import`, `spool lint`, and `spool inspect` all run outside any workspace.
 
 ## What `autocrank` owns vs. what stays external
 
-External math corpora (Stacks Project, nLab, Kerodon, Mathlib, lecture notes, textbooks) each have their own LaTeX or Markdown dialect, numbering schemes, and macro quirks. Splitting conversion cleanly at the JSONL boundary keeps both sides simple:
+External math corpora (Stacks Project, nLab, Kerodon, Mathlib, lecture notes, textbooks) each have their own LaTeX or Markdown dialect, numbering schemes, and macro quirks. Splitting conversion at the JSONL boundary keeps both sides simple:
 
-* **`autocrank` owns:** the `.spool` SQLite schema, diacritic-aware search and citation-authority ranking, deterministic logical `content_hash`, item hash generation when omitted, security scanning for control characters and prompt injections, static corpus hygiene linting (`spool lint`), offline SVG commutative diagram rendering (`xymatrix` and `tikzcd`), and mount-independent `[[@self/<id>|label]]` link resolution. Converter authors never write SQL or re-implement hashing.
+* **`autocrank` owns:** the `.spool` SQLite schema, diacritic-aware search and citation-authority ranking, deterministic logical `content_hash`, item hash generation when omitted, security scanning for control characters and prompt injections, static corpus hygiene linting (`spool lint`), offline SVG commutative diagram rendering (`xymatrix` including 2-cells and `tikzcd`), and mount-independent `[[@self/<id>|label]]` link resolution. Converter authors never write SQL or re-implement hashing.
 * **External converters own:** parsing the upstream source format, choosing stable item IDs and clean titles, extracting chapter or section context, cleaning dialect-specific macros in prose while preserving math mode, and emitting JSONL records.
 
 ## JSONL interchange format
 
 Each non-empty line in the input stream is one JSON object tagged by `"record"`.
+
+### Validation rules for identifiers
+
+* **Mount / pack `name`:** 1 to 64 characters of lowercase ASCII letters, digits, `_`, or `-`, starting with a letter or digit (`[a-z0-9][a-z0-9_-]*`).
+* **Item `id`:** 1 to 128 characters of ASCII letters, digits, `.`, `_`, `:`, or `-`, starting with a letter or digit.
+* **`cite_key`:** 1 to 96 characters of ASCII letters, digits, `.`, `_`, `:`, or `-`.
+* **Chapter facets in `locator`:** format `locator` as `<short-id> · <Chapter> › <Section>` (for example `Tag 01VB · Morphisms of Schemes › Smooth morphisms`). `autocrank` extracts `<Chapter>` automatically for the Library chapter filter and uses `<short-id>` as the concise label in `@` editor autocomplete.
 
 ### `manifest` (one record; CLI flags override fields)
 
@@ -48,7 +55,7 @@ Each non-empty line in the input stream is one JSON object tagged by `"record"`.
 
 * `kind` is `"corpus"` (external reference corpus, cited in card `sources`) or `"cards"` (proven card pack, allowed in card `deps`).
 
-### `scope` (optional; an empty `"root"` scope is created automatically if omitted)
+### `scope` and `scope_patch` (optional; an empty `"root"` scope is created if omitted)
 
 ```json
 {
@@ -63,11 +70,11 @@ Each non-empty line in the input stream is one JSON object tagged by `"record"`.
 }
 ```
 
-Declare the corpus's math-mode preamble macros in `symbols` rather than expanding them globally. `autocrank` loads a spool's scope symbols automatically when rendering its items and commutative diagrams in the Library and hover popovers, and lets users adopt individual macros into their own `conventions.toml` with one click or `$@` math autocomplete (handling collisions via inline alias recovery).
+Declare the corpus's math-mode preamble macros in `symbols` rather than expanding them globally. `autocrank` loads a spool's scope symbols automatically when rendering its items, Board preview drawers, hover popovers, and commutative diagrams, and lets users adopt individual macros into `conventions.toml` with one click or `$@` math autocomplete (resolving collisions with an inline alias chooser).
 
-### `item` (one record per theorem, definition, lemma, remark, or page)
+### `item` and `item_patch`
 
-Minimal required fields are `id`, `kind`, `title`, and `statement`. Optional fields default cleanly (`scope_id` to `"root"`, `slug` to `id`, `exported` to `true`, `state` to `"corpus"` for corpus packs, and `interface_hash`/`full_hash` computed deterministically from canonical fields).
+Minimal required fields on `item` are `id`, `kind`, `title`, and `statement`. Optional fields default cleanly (`scope_id` to `"root"`, `slug` to `id`, `exported` to `true`, `state` to `"corpus"` for corpus packs, and `interface_hash`/`full_hash` computed deterministically from canonical fields).
 
 ```json
 {
@@ -75,7 +82,7 @@ Minimal required fields are `id`, `kind`, `title`, and `statement`. Optional fie
   "id": "0GNA",
   "slug": "descent-lemma-compare-etale-zariski-flat",
   "kind": "lemma",
-  "title": "Compare etale zariski flat",
+  "title": "Compare étale Zariski flat",
   "statement": "In [[@self/070S|Lemma 070S]] the morphism of ringed sites $\\text{id}_{small,\\etale,Zar} : S_\\etale \\to S_{Zar}$ is flat.",
   "proof": "Recall that étale morphisms are open, see [[@self/03WT|Lemma 03WT]].[^1]\n\n[^1]: Pick an affine open covering...",
   "notes": "Reference: EGA IV.",
@@ -86,12 +93,18 @@ Minimal required fields are `id`, `kind`, `title`, and `statement`. Optional fie
 }
 ```
 
+When fixing individual items in a small overlay stream (with `--allow-overrides`), use `item_patch` or `scope_patch` so you only specify the fields you want to change without repeating the whole record:
+
+```json
+{"record": "item_patch", "id": "0GNA", "statement": "Corrected statement text..."}
+{"record": "scope_patch", "scope_id": "root", "symbols": [{"stem": "Spec", "tex": "\\mathop{\\mathrm{Spec}}", "definition": "Prime spectrum"}]}
+```
+
 Formatting conventions supported natively by `autocrank`:
 
-* **Mount-independent links:** write `[[@self/<id>|label]]` in item prose or proofs. `autocrank` resolves `@self` to whatever mount alias the user chose (`@stacks`, `@sp`, etc.), opens links in-pane in the Library reader, supports `Shift+click` inline peeking, and rewrites `@self` to `@<mount>` automatically when an item is forked into a thread.
-* **Commutative diagrams:** emit ```` ```xymatrix ```` or ```` ```tikzcd ```` fenced code blocks outside math mode. `autocrank` renders them offline to SVG + KaTeX using the spool's scope macros, with a `TeX` source toggle button on every diagram.
+* **Mount-independent links:** write `[[@self/<id>|label]]` in item prose or proofs. `autocrank` resolves `@self` to whatever short name the user mounted (`@stacks`, `@sp`, etc.). Clicking prose links in the Library Spools reader opens an inline peek right beneath the paragraph (`Open` navigates in-pane; `Esc` closes peeks), while structured `Prerequisites`, `Cited in proof`, and `Used by` rows open in-pane on click and include a `Peek` button. Forking an item into a thread rewrites `@self` to `@<mount>` automatically.
+* **Commutative diagrams:** emit ```` ```xymatrix ```` or ```` ```tikzcd ```` fenced code blocks outside math mode. `autocrank` renders them offline to SVG + KaTeX using the spool's scope macros (including reversed arrows, empty/phantom arrows, double arrows, crossing breaks, and xy-pic 2-cells), with a `TeX` source toggle button on every diagram.
 * **Footnotes:** use standard CommonMark footnotes (`[^1]` with `[^1]: ...` at the bottom of the statement or proof).
-* **Chapter facets:** format `locator` as `<short-id> · <Chapter> › <Section>` (for example `Tag 01VB · Morphisms of Schemes › Smooth morphisms`). `autocrank` extracts `<Chapter>` automatically for the Library chapter filter and uses `<short-id>` as the concise label in `@` editor autocomplete.
 
 ### `dep`, `link`, `external_ref`, and `retired` (optional graph and lookup records)
 
@@ -102,9 +115,9 @@ Formatting conventions supported natively by `autocrank`:
 {"record": "retired", "old_id": "0000", "reason": "split", "targets": ["01W6"], "note": "Split into two lemmas."}
 ```
 
-By default `autocrank spool import` drops edges pointing to IDs not present in the spool and reports dropped `deps`, `links`, and `external_refs` counts separately. Pass `--strict-edges` to fail on any dangling edge, `--dry-run` to validate without writing a `.spool` file, or `--allow-overrides` to apply overlay patch records on top of a base JSONL stream.
+By default `autocrank spool import` drops edges pointing to IDs not present in the spool and reports dropped `deps`, `links`, and `external_refs` counts separately. Pass `--strict-edges` to fail on any dangling edge, `--dry-run` to validate and run security scans without writing a `.spool` file, or `--allow-overrides` to apply overlay records (`item`, `scope`, `item_patch`, `scope_patch`) on top of a base JSONL stream.
 
-## Fast quality loop: `spool lint` + lightweight agent spot-checking
+## Fast quality loop: `spool lint` + worker spot-checking
 
 For messy corpora (decades-old wikis like nLab, multi-author lecture notes, or PDF transcriptions), keep the deterministic converter lean and pair it with a two-step verification loop:
 
@@ -112,10 +125,15 @@ For messy corpora (decades-old wikis like nLab, multi-author lecture notes, or P
    ```bash
    autocrank spool lint corpus.spool --strict
    ```
-   Catches broken accented math scripts (`S_étale`), leaked raw TeX prose (`\footnote{`, `{\it `, `\ref{`), code fences nested inside `$$...$$`, unbalanced `$` delimiters, dangling `[[@self/<id>]]` links, and security scan flags across the entire corpus in under a second.
+   Checks statements, proofs, notes, titles, and scope assumptions for broken accented math scripts (`S_étale`), leaked raw TeX prose (`\footnote{`, `\emph{`, `{\it `, `\ref{`, `\cite{`, `\begin{itemize}`), code fences nested inside `$$...$$`, unclosed code fences, unbalanced `$` delimiters, malformed commutative diagrams, dangling `[[@self/<id>]]` links, and security scan flags across the entire corpus in under a second.
 
-2. **Lightweight worker spot-check + JSONL overlay (`--allow-overrides`):**
-   Sample items by kind or citation authority with `autocrank spool inspect corpus.spool --sample 15 --json`, hand small slices (10 to 20 items each) to fast worker subagents to compare against the upstream source for missing assumptions, garbled diagrams, or mangled macros, and either fix the converter or append a small `patches.jsonl` overlay:
+2. **Worker spot-check + JSONL overlay (`--allow-overrides`):**
+   Sample full items across kinds or chapters with `autocrank spool inspect`:
+   ```bash
+   autocrank spool inspect corpus.spool --sample 15 --strategy stratified --seed 7 --full --json
+   autocrank spool inspect corpus.spool --has-diagram --sample 10 --full --json
+   ```
+   Hand small slices (10 to 20 items each) to fast worker subagents to compare against the upstream source for missing assumptions, garbled diagrams, or mangled macros, and either fix the converter or append a small `patches.jsonl` overlay using `item_patch` / `scope_patch`:
    ```bash
    cat base.jsonl patches.jsonl | autocrank spool import - -o corpus.spool --allow-overrides
    ```
@@ -135,7 +153,7 @@ autocrank spool add /tmp/stacks.spool
 
 ### Lessons from converting a 16,513-item corpus
 
-1. **Keep prose and math modes strictly separate.** Running text-mode replacements (like `\etale -> étale` or `{\it ...} -> *...*`) globally breaks math-mode expressions like `$S_\etale$` into `$S_étale$` (rendered by KaTeX as `S_{\acute{e}}tale`). Parse math delimiters first, keep math macros in `scope.symbols`, and apply text cleanups only to prose segments.
-2. **Unwrap display wrappers around diagrams.** TeX authors frequently wrap `\xymatrix{...}` inside `$$...$$`, `\[...\]`, `\begin{equation*}`, or `\vcenter{...}`. Unwrap those outer containers before emitting a ```` ```xymatrix ```` block so Markdown parsers never trap a code fence inside math delimiters.
+1. **Keep prose and math modes separate.** Running text-mode replacements (like `\etale -> étale` or `{\it ...} -> *...*`) globally breaks math-mode expressions like `$S_\etale$` into `$S_étale$` (rendered by KaTeX as `S_{\acute{e}}tale`). Parse math delimiters first, keep math macros in `scope.symbols`, and apply text cleanups only to prose segments.
+2. **Unwrap display wrappers around diagrams.** TeX authors frequently wrap `\xymatrix{...}` inside `$$...$$`, `\[...\]`, `\begin{equation*}`, `\begin{align*}`, or `\vcenter{...}`. Unwrap those outer containers before emitting a ```` ```xymatrix ```` block so Markdown parsers never trap a code fence inside math delimiters.
 3. **Do not repeat section titles in item titles or `aliases`.** Repeating `"Zariski topology of schemes"` inside every lemma title and alias in that section drowns out landmark results (`Zariski's Main Theorem`, `Zariski topology`) in full-text ranking. Keep `title` focused on the result itself and put `Chapter › Section` in `locator`.
-4. **Emit `[[@self/<id>|label]]` instead of dead text or hardcoded mount names.** Cross-references become live in-pane links and `Shift+click` peeks regardless of what mount alias the workspace uses, and `spool lint` catches any broken target ID automatically.
+4. **Emit `[[@self/<id>|label]]` instead of dead text or hardcoded mount names.** Cross-references become live inline peeks and navigation links regardless of what short name the workspace uses, and `spool lint` catches any broken target ID automatically.

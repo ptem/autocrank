@@ -300,13 +300,13 @@ pub fn is_valid_spool_item_id(raw: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-/// Validate a spool bibliography `cite_key` (`[A-Za-z0-9-_:]+`, <= 80 bytes).
+/// Validate a spool bibliography `cite_key` (`[A-Za-z0-9._:-]+`, <= 80 bytes).
 pub fn is_valid_spool_cite_key(raw: &str) -> bool {
     let s = raw.trim();
     !s.is_empty()
         && s.len() <= 80
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
 }
 
 /// Parse a mount-independent internal spool reference `@self/<id>` into `<id>`.

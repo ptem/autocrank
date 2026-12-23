@@ -888,7 +888,7 @@ pub fn spool_bundle(root: &Path, out_dir: &Path) -> Result<Vec<(String, PathBuf)
     for (mount, m) in &ws.spools.config.spools {
         let Some(blob) = find_hydrated_spool_blob(&m.file_sha256) else {
             bail!(
-                "spool `{mount}` is not hydrated locally; run `autocrank spool fetch {mount}` before bundling"
+                "spool `{mount}` is not downloaded locally; run `autocrank spool fetch {mount}` before bundling"
             );
         };
         let short = &m.file_sha256[..8.min(m.file_sha256.len())];
@@ -937,7 +937,9 @@ pub fn adopt_spool_item_into_thread(
         bail!("thread `{thread}` is settled; reopen it before copying a spool item into it");
     }
     let Some(reader) = open_mounted_spool(&ws.spools, mount)? else {
-        bail!("spool `{mount}` is not hydrated locally; run `autocrank spool fetch {mount}` first");
+        bail!(
+            "spool `{mount}` is not downloaded locally; run `autocrank spool fetch {mount}` first"
+        );
     };
     let item = reader
         .get_item_loose(item_id)?
@@ -989,14 +991,28 @@ pub fn adopt_spool_item_into_thread(
         None,
     )?;
 
-    // Auto-adopt non-colliding macros used in the copied statement into the target thread.
+    // Auto-adopt non-colliding macros used in the copied statement into the target thread,
+    // and note any local macro collision in `## Notes` so nothing fails silently.
     let eff_convs = ws.effective_conventions(thread);
     if let Some(ref sc) = scope_opt {
         for sym in sc.symbols.values() {
             if !statement_uses_macro(&rewritten_stmt, &sym.stem) {
                 continue;
             }
-            if eff_convs.contains_key(&sym.stem) {
+            if let Some((local_cv, _, _)) = eff_convs.get(&sym.stem) {
+                let local_tex = local_cv.tex.as_deref().unwrap_or("").trim();
+                let local_def = local_cv.definition.trim();
+                let same_tex = local_tex == sym.tex.trim();
+                let same_def =
+                    local_def == sym.definition.trim() || sym.definition.trim().is_empty();
+                if !(same_tex && same_def) {
+                    notes_lines.push(format!(
+                        "Notation conflict: `\\{}` already exists locally (`{}`), while `@{mount}` defines it as `{}`. Check the statement above or adopt under an alias.",
+                        sym.stem,
+                        if local_tex.is_empty() { local_def } else { local_tex },
+                        if sym.tex.trim().is_empty() { sym.definition.trim() } else { sym.tex.trim() },
+                    ));
+                }
                 continue;
             }
             let _ = adopt_spool_symbol(root, Some(thread), mount, &sym.stem, None);
