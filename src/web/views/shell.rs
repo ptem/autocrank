@@ -347,6 +347,7 @@ pub fn page_shell(
     let boot_js_url = crate::web::assets::app_js_url("boot.js", mode);
     let appearance_js_url = crate::web::assets::app_js_url("appearance.js", mode);
     let dom_js_url = crate::web::assets::app_js_url("dom.js", mode);
+    let comm_diagram_js_url = crate::web::assets::app_js_url("comm-diagram.js", mode);
     let core_js_url = crate::web::assets::app_js_url("core.js", mode);
     let nav_js_url = crate::web::assets::app_js_url("nav.js", mode);
     let stamped_body = crate::web::assets::stamp_versioned_app_js_tags(body_inner, mode);
@@ -366,6 +367,7 @@ pub fn page_shell(
   <script type="application/json" id="autocrank-shell-config">{shell_cfg_json}</script>{vendor_tags}
   <script src="{appearance_js_url}" defer></script>
   <script src="{dom_js_url}" defer></script>
+  <script src="{comm_diagram_js_url}" defer></script>
   <script src="{core_js_url}" defer></script>
   <script src="{nav_js_url}" defer></script>{cook_pan_tag}
 </head>

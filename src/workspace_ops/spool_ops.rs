@@ -900,8 +900,25 @@ pub fn spool_bundle(root: &Path, out_dir: &Path) -> Result<Vec<(String, PathBuf)
     Ok(copied)
 }
 
+fn statement_uses_macro(stmt: &str, stem: &str) -> bool {
+    let needle = format!("\\{stem}");
+    let bytes = stmt.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = stmt[pos..].find(&needle) {
+        let end = pos + rel + needle.len();
+        let next_alpha = end < bytes.len() && bytes[end].is_ascii_alphabetic();
+        if !next_alpha {
+            return true;
+        }
+        pos = end;
+    }
+    false
+}
+
 /// Copy a mounted spool item into an editable local card in `thread` (optionally rewiring active
 /// workspace citers from `@<mount>/<item_id>` to `<thread>/<slug>`).
+/// Rewrites `[[@self/<id>` links to `[[@<mount>/<id>`, auto-adopts non-colliding macros used in
+/// the statement into thread conventions, and wires direct spool dependencies.
 pub fn adopt_spool_item_into_thread(
     root: &Path,
     thread: &str,
@@ -923,36 +940,97 @@ pub fn adopt_spool_item_into_thread(
         bail!("spool `{mount}` is not hydrated locally; run `autocrank spool fetch {mount}` first");
     };
     let item = reader
-        .get_item(item_id)?
+        .get_item_loose(item_id)?
         .ok_or_else(|| anyhow!("unknown spool item `@{mount}/{item_id}`"))?;
+    let canonical_id = item.id.clone();
     let card_kind = match item.kind.to_ascii_lowercase().as_str() {
         "definition" => CardKind::Definition,
         "example" => CardKind::Example,
         _ => CardKind::Claim,
     };
-    let prov = format!(
-        "Adopted from `@{mount}/{item_id}` (pack `{}`, interface `{}`).",
+    let rewritten_stmt = item.statement.replace("[[@self/", &format!("[[@{mount}/"));
+    let scope_opt = reader.get_scope(&item.scope_id).ok();
+    let direct_deps = reader.list_deps(&canonical_id).unwrap_or_default();
+    let is_cards_spool = ws
+        .spools
+        .get_mount(mount)
+        .is_some_and(|m| m.kind == "cards");
+
+    let mut notes_lines = vec![format!(
+        "Adopted from `@{mount}/{canonical_id}` (pack `{}`, interface `{}`).",
         reader.manifest().name,
         &item.interface_hash[..7.min(item.interface_hash.len())]
-    );
+    )];
+    if let Some(ref sc) = scope_opt {
+        let thread_eff = crate::conventions::resolve_thread_ambient_scope(
+            &ws.conventions,
+            Some(&td.conventions),
+        );
+        let conflicts = crate::conventions::detect_scope_default_conflicts(
+            &format!("thread {thread}"),
+            &thread_eff,
+            &[(format!("@{mount}/{canonical_id}"), sc.to_ambient_scope())],
+        );
+        for c in conflicts {
+            notes_lines.push(format!(
+                "Convention note: `{}` differs from `@{mount}` (thread uses `{}`, spool uses `{}`).",
+                c.key, c.left_value, c.right_value
+            ));
+        }
+    }
+
     let (slug, path) = create_card_with_seed(
         root,
         thread,
         &item.title,
         card_kind,
         None,
-        Some(&item.statement),
+        Some(&rewritten_stmt),
         None,
     )?;
-    // Append provenance under `## Notes` cleanly.
+
+    // Auto-adopt non-colliding macros used in the copied statement into the target thread.
+    let eff_convs = ws.effective_conventions(thread);
+    if let Some(ref sc) = scope_opt {
+        for sym in sc.symbols.values() {
+            if !statement_uses_macro(&rewritten_stmt, &sym.stem) {
+                continue;
+            }
+            if eff_convs.contains_key(&sym.stem) {
+                continue;
+            }
+            let _ = adopt_spool_symbol(root, Some(thread), mount, &sym.stem, None);
+        }
+    }
+
+    // Wire direct spool deps (and body [[@mount/id]] refs) into card sources/deps + pins.
+    let link_field = if is_cards_spool {
+        CardLinkField::Deps
+    } else {
+        CardLinkField::Sources
+    };
+    let mut refs_to_wire: BTreeSet<String> = direct_deps.into_iter().map(|d| d.to_id).collect();
+    for (bm, bid) in extract_body_spool_refs(&rewritten_stmt, "") {
+        if bm == mount {
+            refs_to_wire.insert(bid);
+        }
+    }
+    for dep_id in refs_to_wire {
+        let dep_ref = format!("@{mount}/{dep_id}");
+        if pin_spool_item_for_link(root, mount, &dep_id).is_ok() {
+            let _ = update_claim_link(root, thread, &slug, link_field, &dep_ref, true);
+        }
+    }
+
+    // Append provenance and any standing-setup conflict notes under `## Notes`.
     let raw = fs::read_to_string(&path)?;
-    let updated = format!("{}\n{prov}\n", raw.trim_end());
+    let updated = format!("{}\n{}\n", raw.trim_end(), notes_lines.join("\n"));
     crate::fsutil::atomic_write_bytes(&path, updated.as_bytes())?;
 
     let mut rewired = 0usize;
     if rewire {
-        let old_ref = format!("@{mount}/{item_id}");
-        let citers = find_spool_citers(&ws, mount, Some(item_id));
+        let old_ref = format!("@{mount}/{canonical_id}");
+        let citers = find_spool_citers(&ws, mount, Some(&canonical_id));
         for (ct, cc, locked) in citers {
             if locked {
                 continue;

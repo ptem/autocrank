@@ -38,6 +38,9 @@ function renderAutocrankMath(root, extraMacros) {
   var txt = target.textContent || "";
   var isScope = !!(target.classList && target.classList.contains("katex-macro-scope"));
   if (txt.indexOf("$") === -1 && txt.indexOf("\\") === -1) {
+    if (typeof window.Autocrank.renderDiagrams === "function") {
+      try { window.Autocrank.renderDiagrams(target, Object.assign({}, window.Autocrank.macros || {}, extraMacros || {})); } catch (_) {}
+    }
     if (!isScope) {
       try {
         document.dispatchEvent(new CustomEvent("autocrank:math-rendered", { detail: { target: target } }));
@@ -46,7 +49,11 @@ function renderAutocrankMath(root, extraMacros) {
     return;
   }
   var scopeMacros = isScope ? readScopeMacros(target) : null;
-  var macros = Object.assign({}, scopeMacros || window.Autocrank.macros || {}, extraMacros || {});
+  var inheritedMacros = null;
+  for (var anc = target; anc; anc = anc.parentElement) {
+    if (anc._acExtraMacros) { inheritedMacros = anc._acExtraMacros; break; }
+  }
+  var macros = Object.assign({}, scopeMacros || window.Autocrank.macros || {}, inheritedMacros || {}, extraMacros || {});
   var skippedDetails = [];
   if (target.querySelectorAll) {
     target.querySelectorAll("details:not([open])").forEach(function (d) {
@@ -63,6 +70,9 @@ function renderAutocrankMath(root, extraMacros) {
       macros: macros, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false, errorColor: "var(--error)"
     });
   } catch (_) {}
+  if (typeof window.Autocrank.renderDiagrams === "function") {
+    try { window.Autocrank.renderDiagrams(target, macros); } catch (_) {}
+  }
   for (var i = 0; i < skippedDetails.length; i++) skippedDetails[i].classList.remove("ac-math-skip");
   if (!isScope && target.querySelectorAll) {
     target.querySelectorAll(".katex-macro-scope").forEach(function (scEl) {

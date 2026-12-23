@@ -926,21 +926,52 @@ pub async fn edit_claim_handler(
     let res = state
         .run_evidence_blocking(move || {
             let out = edit_card_structured(&root, &t_bg, &c_bg, &payload)?;
-            // Auto-pin any `@mount/id` spool references written to deps or sources.
+            // Auto-wire body `[[@mount/id]]` citations and pin any `@mount/id` spool references.
             if let Ok(ws) = Workspace::load(&root)
                 && let Some(doc) = ws.card(&t_bg, &c_bg)
             {
-                for raw in doc
+                let mut existing: std::collections::BTreeSet<String> = doc
                     .frontmatter
                     .deps
                     .iter()
                     .chain(doc.frontmatter.sources.iter())
-                {
+                    .cloned()
+                    .collect();
+                for raw in &existing {
                     if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw)
                         && ws.spools.get_pin(mount, item_id).is_none()
                     {
                         let _ =
                             crate::workspace_ops::pin_spool_item_for_link(&root, mount, item_id);
+                    }
+                }
+                for (mount, item_id) in crate::workspace_ops::extract_body_spool_refs(
+                    &doc.statement_section,
+                    &doc.proof_section,
+                ) {
+                    let full_ref = format!("@{mount}/{item_id}");
+                    if existing.contains(&full_ref) || ws.spools.get_mount(&mount).is_none() {
+                        continue;
+                    }
+                    if crate::workspace_ops::pin_spool_item_for_link(&root, &mount, &item_id)
+                        .is_ok()
+                    {
+                        let is_cards = ws
+                            .spools
+                            .get_mount(&mount)
+                            .is_some_and(|m| m.kind == "cards");
+                        let field = if is_cards {
+                            crate::workspace::CardLinkField::Deps
+                        } else {
+                            crate::workspace::CardLinkField::Sources
+                        };
+                        if crate::workspace::update_claim_link(
+                            &root, &t_bg, &c_bg, field, &full_ref, true,
+                        )
+                        .is_ok()
+                        {
+                            existing.insert(full_ref);
+                        }
                     }
                 }
             }

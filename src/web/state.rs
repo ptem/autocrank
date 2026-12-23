@@ -9,7 +9,78 @@ pub(crate) const MAX_JOBS_RETAINED: usize = 50;
 pub(crate) const MAX_JOB_LOG_LINES: usize = 4_000;
 pub(crate) const MAX_JOB_LOG_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_PDF_PAGE_CACHE_ENTRIES: usize = 256;
+pub(crate) const MAX_SPOOL_READER_CACHE_ENTRIES: usize = 16;
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type CachedSpoolReader = Arc<Mutex<crate::spool::SpoolReader>>;
+
+struct SpoolReaderCacheInner {
+    map: HashMap<String, CachedSpoolReader>,
+    lru: VecDeque<String>,
+}
+
+/// Bounded LRU cache of read-only SQLite `.spool` readers keyed by `file_sha256`.
+/// Keeps SQLite mmap and page caches warm across repeated search/suggest/navigation calls.
+pub(crate) struct SpoolReaderCache {
+    max_entries: usize,
+    inner: Mutex<SpoolReaderCacheInner>,
+}
+
+impl SpoolReaderCache {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(SpoolReaderCacheInner {
+                map: HashMap::new(),
+                lru: VecDeque::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn get_or_open(
+        &self,
+        sha256: &str,
+        blob_path: &std::path::Path,
+    ) -> anyhow::Result<CachedSpoolReader> {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.map.get(sha256).cloned() {
+                if let Some(pos) = guard.lru.iter().position(|k| k == sha256) {
+                    guard.lru.remove(pos);
+                }
+                guard.lru.push_back(sha256.to_string());
+                return Ok(existing);
+            }
+        }
+        let opened = Arc::new(Mutex::new(crate::spool::SpoolReader::open(blob_path)?));
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.map.get(sha256).cloned() {
+            return Ok(existing);
+        }
+        guard.map.insert(sha256.to_string(), Arc::clone(&opened));
+        guard.lru.push_back(sha256.to_string());
+        while guard.lru.len() > self.max_entries {
+            if let Some(evicted) = guard.lru.pop_front() {
+                guard.map.remove(&evicted);
+            }
+        }
+        Ok(opened)
+    }
+
+    pub(crate) fn open_mounted(
+        &self,
+        spools: &crate::model::SpoolWorkspaceState,
+        mount: &str,
+    ) -> anyhow::Result<Option<CachedSpoolReader>> {
+        let Some(m) = spools.get_mount(mount) else {
+            return Ok(None);
+        };
+        let Some(blob) = crate::spool::find_hydrated_spool_blob(&m.file_sha256) else {
+            return Ok(None);
+        };
+        self.get_or_open(&m.file_sha256, &blob).map(Some)
+    }
+}
 
 struct PdfPageCacheInner {
     dir: Option<tempfile::TempDir>,
@@ -452,6 +523,7 @@ pub struct AppState {
     pub last_sync: Mutex<Option<SyncWebReport>>,
     pub last_probe: Mutex<Option<crate::sync::UpstreamProbe>>,
     pub(crate) pdf_page_cache: PdfPageCache,
+    pub(crate) spool_readers: SpoolReaderCache,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: crate::subprocess::ActiveTaskTracker,
     workspace_cache: Mutex<WorkspaceCacheState>,
@@ -489,6 +561,7 @@ impl AppState {
             last_sync: Mutex::new(None),
             last_probe: Mutex::new(None),
             pdf_page_cache: PdfPageCache::new(MAX_PDF_PAGE_CACHE_ENTRIES),
+            spool_readers: SpoolReaderCache::new(MAX_SPOOL_READER_CACHE_ENTRIES),
             shutdown_tx,
             bg_tasks,
             workspace_cache: Mutex::new(WorkspaceCacheState {
