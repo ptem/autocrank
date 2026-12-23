@@ -480,6 +480,7 @@ async fn scan_branch_name_status_drift(
     let mut touched_library_index = false;
     let mut touched_library_transcripts = false;
     let mut touched_thread_sources = false;
+    let mut touched_spools_toml = false;
 
     let ns_out = match run_git_raw_stdout(
         repo_dir,
@@ -524,6 +525,9 @@ async fn scan_branch_name_status_drift(
             if primary == thread_sources_rel || path1 == thread_sources_rel {
                 touched_thread_sources = true;
             }
+            if primary == "spools.toml" || path1 == "spools.toml" {
+                touched_spools_toml = true;
+            }
             let in_checks_or_formal =
                 |p: &str| p.starts_with(&checks_prefix) || p.starts_with(&formal_prefix);
             let is_added = status.starts_with('A');
@@ -566,6 +570,9 @@ async fn scan_branch_name_status_drift(
     }
     if touched_thread_sources {
         reasons.push(format!("Branch modified `{thread_sources_rel}`"));
+    }
+    if touched_spools_toml {
+        reasons.push("Branch modified `spools.toml`".into());
     }
     diff_paths
 }

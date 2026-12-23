@@ -3,6 +3,7 @@ pub(crate) mod eval;
 mod exec;
 mod fidelity;
 mod prompt;
+mod spools;
 
 pub use exec::*;
 pub use fidelity::*;

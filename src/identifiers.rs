@@ -274,6 +274,55 @@ pub fn is_valid_lean_decl_name(raw: &str) -> bool {
     !in_guillemet && seg_len > 0
 }
 
+/// Validate a spool mount name or canonical `pack_name` (`[a-z0-9][a-z0-9_-]*`, <= 64 bytes).
+pub fn is_valid_spool_mount(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
+/// Validate a spool item ID (`[A-Za-z0-9._:-]+`, <= 128 bytes, no `/`, no `..`, not `.`).
+pub fn is_valid_spool_item_id(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 128 || s == "." || s.contains("..") {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Validate a spool bibliography `cite_key` (`[A-Za-z0-9-_:]+`, <= 80 bytes).
+pub fn is_valid_spool_cite_key(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 80
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+}
+
+/// Parse an `@<mount>/<id>` spool reference strictly into `(<mount>, <id>)`.
+pub fn parse_spool_ref(raw: &str) -> Option<(&str, &str)> {
+    let s = raw.trim();
+    let rest = s.strip_prefix('@')?;
+    let (mount, id) = rest.split_once('/')?;
+    if id.contains('/') {
+        return None;
+    }
+    if is_valid_spool_mount(mount) && is_valid_spool_item_id(id) {
+        Some((mount, id))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +338,20 @@ mod tests {
             Some("math/0502183".into())
         );
         assert_eq!(normalize_arxiv_id("./local_book.pdf"), None);
+    }
+
+    #[test]
+    fn parses_and_validates_spool_refs() {
+        assert_eq!(parse_spool_ref("@stacks/01MB"), Some(("stacks", "01MB")));
+        assert_eq!(
+            parse_spool_ref("@langlands_v2/satake-equiv:1"),
+            Some(("langlands_v2", "satake-equiv:1"))
+        );
+        assert_eq!(parse_spool_ref("stacks/01MB"), None);
+        assert_eq!(parse_spool_ref("@Stacks/01MB"), None);
+        assert_eq!(parse_spool_ref("@stacks/../etc"), None);
+        assert_eq!(parse_spool_ref("@stacks/a/b"), None);
+        assert!(is_valid_spool_cite_key("spool-stacks"));
+        assert!(!is_valid_spool_cite_key("spool{bad}"));
     }
 }

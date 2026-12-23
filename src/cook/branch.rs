@@ -311,10 +311,11 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
             }
             Some(
                 StructuredFileKind::ManuscriptReceiptJson
-                | StructuredFileKind::ManuscriptSlotReceiptJson,
+                | StructuredFileKind::ManuscriptSlotReceiptJson
+                | StructuredFileKind::SpoolPinsJson,
             ) => {
                 findings.push(format!(
-                    "Unauthorized change to manuscript verification receipt `{rel}` on branch"
+                    "Unauthorized change to verification/spool receipt `{rel}` on branch"
                 ));
             }
             Some(StructuredFileKind::CardEvidenceJson) => {

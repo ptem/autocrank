@@ -297,7 +297,7 @@ pub fn compose_referee_packet_with_budget(
     )
 }
 
-fn push_anchored_bullet(
+pub(super) fn push_anchored_bullet(
     out: &mut String,
     corpus: Option<&mut AuditCorpus>,
     tag: &'static str,
@@ -333,13 +333,13 @@ fn push_anchored_bullet(
     }
 }
 
-struct PromptCtx<'a> {
-    ws: &'a Workspace,
+pub(super) struct PromptCtx<'a> {
+    pub(super) ws: &'a Workspace,
     ws_eval: &'a WorkspaceEvaluation,
     thread: &'a ThreadData,
     eval: &'a ThreadEvaluation,
     role: PromptRole,
-    use_anchors: bool,
+    pub(super) use_anchors: bool,
     explicit_check_diff_base: Option<&'a str>,
     cited_sources: Option<Vec<(String, crate::library::ParsedSourceMeta)>>,
 }
@@ -784,6 +784,9 @@ fn render_upstream_deps_section(
     let thread_slug = ctx.thread.slug.as_str();
     let mut project_deps = Vec::new();
     for raw_dep in &claim.frontmatter.deps {
+        if super::spools::is_spool_ref(raw_dep) {
+            continue;
+        }
         let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
         let disp = CardKey::new(dt, dc_id).display_for(thread_slug);
         if let (Some(dc), Some(dst)) = (ctx.ws.card(dt, dc_id), ctx.ws_eval.card(dt, dc_id)) {
@@ -1060,7 +1063,11 @@ fn render_cited_ambient_scopes_and_conflicts(
 ) {
     let mut cited_scopes: Vec<(String, crate::conventions::EffectiveAmbientScope)> = Vec::new();
     let mut seen_labels: BTreeSet<String> = BTreeSet::new();
+    super::spools::collect_cited_spool_scopes(ctx, claim, &mut cited_scopes, &mut seen_labels);
     for raw_ref in &claim.frontmatter.sources {
+        if super::spools::is_spool_ref(raw_ref) {
+            continue;
+        }
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         let lsrc = ctx.ws.library.index.sources.get(sid);
         let (label, sc) = if let Some(ex_slug) = ex_opt
@@ -1160,13 +1167,11 @@ fn render_cited_ambient_scopes_and_conflicts(
 
 fn render_excerpt_shared_convs(
     ctx: &PromptCtx<'_>,
-    claim: &ClaimDoc,
     excerpt_shared_convs: &BTreeSet<String>,
     emitted_convs: &BTreeSet<(Option<String>, String)>,
     out: &mut String,
     corpus: &mut AuditCorpus,
 ) {
-    render_cited_ambient_scopes_and_conflicts(ctx, claim, out, corpus);
     if excerpt_shared_convs.is_empty() {
         return;
     }
@@ -1329,6 +1334,9 @@ fn render_cited_sources_and_excerpts(
 
     let mut seeds: Vec<(String, String)> = Vec::new();
     for raw_ref in &claim.frontmatter.sources {
+        if super::spools::is_spool_ref(raw_ref) {
+            continue;
+        }
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         if let Some(resolved) = ctx.ws.resolve_source(thread_slug, sid) {
             let meta = if ctx.role == PromptRole::Referee || resolved.ref_note().trim().is_empty() {
@@ -1458,15 +1466,17 @@ fn render_cited_sources_and_excerpts(
     }
 
     out.push('\n');
-    render_excerpt_shared_convs(
-        ctx,
-        claim,
-        &excerpt_shared_convs,
-        emitted_convs,
-        out,
-        corpus,
-    );
+    render_excerpt_shared_convs(ctx, &excerpt_shared_convs, emitted_convs, out, corpus);
     excerpt_shared_convs
+}
+
+fn render_cited_spool_items(
+    ctx: &PromptCtx<'_>,
+    claim: &ClaimDoc,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    super::spools::render_cited_spool_items(ctx, claim, out, corpus);
 }
 
 fn render_target_deps_and_sources(
@@ -1481,7 +1491,11 @@ fn render_target_deps_and_sources(
     render_upstream_deps_section(ctx, cid, claim, emitted_convs, out, corpus);
     render_used_by_section(ctx, cid, out);
     render_audited_excerpt_provenance(ctx, claim, out);
-    render_cited_sources_and_excerpts(ctx, claim, emitted_convs, out, corpus, budget)
+    render_cited_spool_items(ctx, claim, out, corpus);
+    let excerpt_shared =
+        render_cited_sources_and_excerpts(ctx, claim, emitted_convs, out, corpus, budget);
+    render_cited_ambient_scopes_and_conflicts(ctx, claim, out, corpus);
+    excerpt_shared
 }
 
 fn render_single_check_receipt<'a>(

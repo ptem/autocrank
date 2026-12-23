@@ -62,6 +62,18 @@ pub(super) fn analyze_manuscript_dependencies(
         }
 
         for raw_src in &claim.frontmatter.sources {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_src) {
+                let flagged = ws
+                    .spools
+                    .get_mount(mount)
+                    .is_some_and(|m| !m.scan_flags.is_empty())
+                    || ws.spools.get_suspect(mount, item_id).is_some();
+                if flagged {
+                    diag.flagged_source_placed
+                        .push((card_ref.clone(), format!("@{mount}/{item_id}")));
+                }
+                continue;
+            }
             let (sid, _) = parse_source_ref(raw_src);
             if let Some(lib_src) = ws.library.index.sources.get(sid)
                 && !lib_src.scan_flags.is_empty()
@@ -100,6 +112,18 @@ pub(super) fn analyze_manuscript_dependencies(
 
         let effective_proof_pos = proof_pos.get(card_ref).copied().unwrap_or(pos);
         for dep in &claim.frontmatter.deps {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(dep) {
+                let flagged = ws
+                    .spools
+                    .get_mount(mount)
+                    .is_some_and(|m| !m.scan_flags.is_empty())
+                    || ws.spools.get_suspect(mount, item_id).is_some();
+                if flagged {
+                    diag.flagged_source_placed
+                        .push((card_ref.clone(), format!("@{mount}/{item_id}")));
+                }
+                continue;
+            }
             let dep_ref = if dep.contains('/') {
                 dep.clone()
             } else {

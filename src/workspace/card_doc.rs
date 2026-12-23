@@ -204,6 +204,12 @@ pub(super) fn normalize_card_ref_for_field(
     raw: &str,
 ) -> std::result::Result<String, String> {
     let val = raw.trim();
+    if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(val) {
+        if field == "targets" {
+            return Err("spool references cannot be placed in `targets`".to_string());
+        }
+        return Ok(format!("@{mount}/{item_id}"));
+    }
     let (dep_t, dep_c) = crate::identifiers::parse_card_ref(thread, val);
     if dep_t == thread && dep_c == claim {
         return Err(format!("card cannot reference itself in `{field}`"));

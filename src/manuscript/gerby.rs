@@ -1,4 +1,4 @@
-use super::bib::render_bib_for_source_ids;
+use super::bib::render_bib_for_sources_and_spools;
 use super::format::{detect_tex_macro_arity, workspace_katex_macros_map};
 use super::model::{CardEnvKind, CardRenderMode, ManuscriptEngine, PaperItem};
 use super::render::{
@@ -218,9 +218,28 @@ pdflatex -no-shell-escape document.tex\n\
     )
 }
 
-fn collect_card_sources(ws: &Workspace, td: &ThreadData, cid: &str, out: &mut BTreeSet<String>) {
+fn collect_card_sources(
+    ws: &Workspace,
+    td: &ThreadData,
+    cid: &str,
+    out: &mut BTreeSet<String>,
+    spool_mounts: &mut BTreeSet<String>,
+) {
     if let Some(card) = td.claims.get(cid) {
+        for raw in &card.frontmatter.deps {
+            if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw)
+                && ws.spools.get_mount(mount).is_some()
+            {
+                spool_mounts.insert(mount.to_string());
+            }
+        }
         for raw in &card.frontmatter.sources {
+            if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw) {
+                if ws.spools.get_mount(mount).is_some() {
+                    spool_mounts.insert(mount.to_string());
+                }
+                continue;
+            }
             let (sid, _) = parse_source_ref(raw);
             if ws.library.index.sources.contains_key(sid) {
                 out.insert(sid.to_string());
@@ -344,6 +363,7 @@ struct GerbyBundle<'a> {
     macros: &'a BTreeMap<String, String>,
     chapters: &'a [(String, String)],
     source_ids: &'a BTreeSet<String>,
+    spool_mounts: &'a BTreeSet<String>,
     ledger: &'a GerbyTagLedger,
     cards_exported: usize,
     cards_skipped_unverified: usize,
@@ -380,7 +400,8 @@ fn write_gerby_bundle(
         render_gerby_preamble(bundle.macros).as_bytes(),
     )?;
 
-    let (bib_content, bib_entries) = render_bib_for_source_ids(ws, bundle.source_ids);
+    let (bib_content, bib_entries) =
+        render_bib_for_sources_and_spools(ws, bundle.source_ids, bundle.spool_mounts);
     atomic_write_bytes(&out_dir.join("my.bib"), bib_content.as_bytes())?;
 
     let mut doc = String::new();
@@ -435,6 +456,7 @@ struct GerbyManuscriptExporter<'a> {
     ledger: GerbyTagLedger,
     used_in_run: BTreeSet<String>,
     source_ids: BTreeSet<String>,
+    spool_mounts: BTreeSet<String>,
     legacy_to_gerby: BTreeMap<String, String>,
     cards_exported: usize,
     cards_skipped_unverified: usize,
@@ -465,7 +487,13 @@ impl GerbyManuscriptExporter<'_> {
             self.cards_skipped_unverified += 1;
             return Ok(());
         }
-        collect_card_sources(self.ws, td, cid, &mut self.source_ids);
+        collect_card_sources(
+            self.ws,
+            td,
+            cid,
+            &mut self.source_ids,
+            &mut self.spool_mounts,
+        );
         let (env_name, _, _) = env.resolve(claim.frontmatter.kind, &claim.frontmatter.title);
         let g_lbl_opt = if mode == CardRenderMode::Proof {
             None
@@ -536,8 +564,9 @@ fn collect_prose_cited_sources(
     ws: &Workspace,
     chapters: &[(String, String)],
     source_ids: &mut BTreeSet<String>,
+    spool_mounts: &mut BTreeSet<String>,
 ) {
-    // Also include any library source cited directly inside prose blocks via \cite{...}.
+    // Also include any library source or spool cited directly inside prose blocks via \cite{...}.
     let all_tex: String = chapters.iter().map(|(_, b)| b.as_str()).collect();
     let all_low = all_tex.to_ascii_lowercase();
     for (sid, src) in &ws.library.index.sources {
@@ -549,6 +578,16 @@ fn collect_prose_cited_sources(
                 .any(|k| all_low.contains(&k.to_ascii_lowercase()))
         {
             source_ids.insert(sid.clone());
+        }
+    }
+    for (mount, m) in &ws.spools.config.spools {
+        let key = crate::spool::open_mounted_spool(&ws.spools, mount)
+            .ok()
+            .flatten()
+            .map(|r| r.manifest().effective_cite_key())
+            .unwrap_or_else(|| format!("spool-{}", m.pack_name));
+        if all_low.contains(&key.to_ascii_lowercase()) {
+            spool_mounts.insert(mount.clone());
         }
     }
 }
@@ -579,6 +618,7 @@ pub fn export_manuscript_to_gerby_with_backing(
         ledger: GerbyTagLedger::load(&out_dir.join("tags").join("tags"))?,
         used_in_run: BTreeSet::new(),
         source_ids: BTreeSet::new(),
+        spool_mounts: BTreeSet::new(),
         legacy_to_gerby: BTreeMap::new(),
         cards_exported: 0,
         cards_skipped_unverified: 0,
@@ -662,7 +702,7 @@ pub fn export_manuscript_to_gerby_with_backing(
         chapters.push((fname, std::mem::take(&mut cur_body)));
     }
     rewrite_gerby_refs(&mut chapters, &exp.legacy_to_gerby);
-    collect_prose_cited_sources(ws, &chapters, &mut exp.source_ids);
+    collect_prose_cited_sources(ws, &chapters, &mut exp.source_ids, &mut exp.spool_mounts);
 
     let macros =
         super::format::collect_manuscript_macros_with_backing(ws, &insp.manifest, include_backing)
@@ -676,6 +716,7 @@ pub fn export_manuscript_to_gerby_with_backing(
             macros: &macros,
             chapters: &chapters,
             source_ids: &exp.source_ids,
+            spool_mounts: &exp.spool_mounts,
             ledger: &exp.ledger,
             cards_exported: exp.cards_exported,
             cards_skipped_unverified: exp.cards_skipped_unverified,
@@ -698,6 +739,7 @@ pub fn export_workspace_to_gerby(
     let mut ledger = GerbyTagLedger::load(&out_dir.join("tags").join("tags"))?;
     let mut used_in_run: BTreeSet<String> = BTreeSet::new();
     let mut source_ids: BTreeSet<String> = BTreeSet::new();
+    let mut spool_mounts: BTreeSet<String> = BTreeSet::new();
 
     let tg = crate::workspace_ops::compute_thread_graph(ws);
     let ordered_threads: Vec<String> = tg
@@ -790,7 +832,7 @@ pub fn export_workspace_to_gerby(
                 cards_skipped_unverified += 1;
                 continue;
             }
-            collect_card_sources(ws, td, cid, &mut source_ids);
+            collect_card_sources(ws, td, cid, &mut source_ids, &mut spool_mounts);
             let (env_name, _, _) =
                 CardEnvKind::Auto.resolve(card.frontmatter.kind, &card.frontmatter.title);
             let g_lbl = unique_label(env_name, &format!("{th}-{cid}"), &mut used_in_run);
@@ -834,6 +876,7 @@ pub fn export_workspace_to_gerby(
             macros: &macros,
             chapters: &chapters,
             source_ids: &source_ids,
+            spool_mounts: &spool_mounts,
             ledger: &ledger,
             cards_exported,
             cards_skipped_unverified,

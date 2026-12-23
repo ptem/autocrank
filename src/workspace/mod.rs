@@ -83,6 +83,8 @@ pub struct Workspace {
     pub conventions: ConventionsFile,
     pub threads: BTreeMap<String, ThreadData>,
     pub library: LibraryData,
+    /// Pure flat-file spool declarations (`spools.toml`) and CLI-owned pins (`.evidence/_spools/`).
+    pub spools: SpoolWorkspaceState,
     pub parse_errors: Vec<String>,
 }
 
@@ -202,6 +204,10 @@ impl Workspace {
         }
 
         let library = load_library(&root);
+        let spools = crate::spool::load_spools_workspace_state(&root);
+        if let Some(ref err) = spools.config_error {
+            parse_errors.push(format!("spools.toml: {err}"));
+        }
 
         Ok(Self {
             root,
@@ -210,6 +216,7 @@ impl Workspace {
             conventions,
             threads,
             library,
+            spools,
             parse_errors,
         })
     }

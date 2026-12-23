@@ -233,6 +233,31 @@ pub struct RenderLinkContext {
     pub card_titles: BTreeMap<String, String>,
     /// Library source id -> preferred BibTeX cite key (or source id).
     pub source_cite_keys: BTreeMap<String, String>,
+    /// Mounted spool name -> preferred BibTeX cite key (`manifest.cite_key` or `spool-<pack_name>`).
+    pub spool_cite_keys: BTreeMap<String, String>,
+    /// `(mount, item_id)` -> locator string from `.evidence/_spools/<mount>.json` (or `item_id`).
+    pub spool_locators: BTreeMap<(String, String), String>,
+}
+
+fn populate_spool_link_context(ws: &Workspace, ctx: &mut RenderLinkContext) {
+    for (mount, m) in &ws.spools.config.spools {
+        let cite_key = crate::spool::open_mounted_spool(&ws.spools, mount)
+            .ok()
+            .flatten()
+            .map(|r| r.manifest().effective_cite_key())
+            .unwrap_or_else(|| format!("spool-{}", m.pack_name));
+        ctx.spool_cite_keys.insert(mount.clone(), cite_key);
+        if let Some(pf) = ws.spools.pins.get(mount) {
+            for (id, pin) in &pf.pins {
+                let loc = if pin.locator.trim().is_empty() {
+                    id.clone()
+                } else {
+                    pin.locator.trim().to_string()
+                };
+                ctx.spool_locators.insert((mount.clone(), id.clone()), loc);
+            }
+        }
+    }
 }
 
 impl RenderLinkContext {
@@ -254,6 +279,7 @@ impl RenderLinkContext {
                 .unwrap_or_else(|| sid.clone());
             ctx.source_cite_keys.insert(sid.clone(), key);
         }
+        populate_spool_link_context(ws, &mut ctx);
         let mut threads_per_slug: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (th, cid) in exported_cards {
             threads_per_slug
@@ -300,6 +326,7 @@ impl RenderLinkContext {
                 .unwrap_or_else(|| sid.clone());
             ctx.source_cite_keys.insert(sid.clone(), key);
         }
+        populate_spool_link_context(ws, &mut ctx);
         for b in manifest.backing_cards() {
             ctx.backing_cards.insert(b);
         }
@@ -519,6 +546,42 @@ fn resolve_wikilink_token(raw_inner: &str, scope: &mut WikilinkResolveScope<'_>)
         Some((t, l)) => (t.trim(), Some(l.trim()).filter(|s| !s.is_empty())),
         None => (trimmed, None),
     };
+
+    // 0. Mounted spool wikilink (`[[@spool/id]]` or `[[@spool/id|label]]`).
+    if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(target_raw) {
+        let cite_key = scope
+            .ctx
+            .spool_cite_keys
+            .get(mount)
+            .cloned()
+            .unwrap_or_else(|| format!("spool-{mount}"));
+        let locator = scope
+            .ctx
+            .spool_locators
+            .get(&(mount.to_string(), item_id.to_string()))
+            .map(String::as_str)
+            .unwrap_or(item_id);
+        return match scope.engine {
+            ManuscriptEngine::Tex => {
+                let mut loc_esc = String::new();
+                escape_tex_plain_chunk(locator, &mut loc_esc, false, false);
+                if let Some(lbl) = custom_lbl {
+                    let mut esc = String::new();
+                    escape_tex_plain_chunk(lbl, &mut esc, false, false);
+                    format!("{esc}~\\cite[{loc_esc}]{{{cite_key}}}")
+                } else {
+                    format!("\\cite[{loc_esc}]{{{cite_key}}}")
+                }
+            }
+            ManuscriptEngine::Typst => {
+                if let Some(lbl) = custom_lbl {
+                    format!("{lbl} #cite(<{cite_key}>, supplement: [{locator}])")
+                } else {
+                    format!("#cite(<{cite_key}>, supplement: [{locator}])")
+                }
+            }
+        };
+    }
 
     // 1. Source or excerpt wikilink (`source#excerpt` or registered library source id).
     let (sid, ex_opt) = parse_source_ref(target_raw);

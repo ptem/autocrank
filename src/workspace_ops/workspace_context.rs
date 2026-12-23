@@ -100,6 +100,26 @@ pub fn render_workspace_context(ws: &Workspace) -> String {
     if !ws.config.description.trim().is_empty() {
         out.push_str(&format!("{}\n", ws.config.description.trim()));
     }
+    if !ws.spools.config.spools.is_empty() {
+        out.push_str("\n## Mounted Spools\n");
+        for (mount, m) in &ws.spools.config.spools {
+            let hydrated = crate::spool::find_hydrated_spool_blob(&m.file_sha256).is_some();
+            let pin_cnt = ws.spools.pins.get(mount).map_or(0, |pf| pf.pins.len());
+            let loc_lbl = if hydrated { "hydrated" } else { "unhydrated" };
+            let flag_lbl = if m.scan_flags.is_empty() {
+                ""
+            } else {
+                ", flagged"
+            };
+            out.push_str(&format!(
+                "- `@{mount}` ({}, {}, v{}, {}, {pin_cnt} cited, {loc_lbl}{flag_lbl})\n",
+                m.pack_name,
+                m.kind,
+                m.version,
+                m.trust.label()
+            ));
+        }
+    }
     if !ws.library.index.sources.is_empty() {
         let n_src = ws.library.index.sources.len();
         let mut n_ex = 0usize;

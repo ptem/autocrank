@@ -284,10 +284,46 @@ pub(crate) async fn resolve_deferred_evidence(
                     theirs_txt.is_some(),
                 )?;
             }
+            StructuredFileKind::SpoolPinsJson => {
+                let Some((b, o, t)) = parse_json_triple::<crate::model::SpoolPinsFile>(
+                    &base_txt,
+                    &ours_txt,
+                    &theirs_txt,
+                    path,
+                    &mut sink,
+                ) else {
+                    continue;
+                };
+                let expected_sha = path
+                    .strip_prefix(".evidence/_spools/")
+                    .and_then(|fname| fname.strip_suffix(".json"))
+                    .and_then(|mount| {
+                        ws_post
+                            .as_ref()?
+                            .spools
+                            .get_mount(mount)
+                            .map(|m| m.file_sha256.as_str())
+                    });
+                let outcome = crate::merge::merge_spool_pins_3way(
+                    b.as_ref(),
+                    o.as_ref(),
+                    t.as_ref(),
+                    expected_sha,
+                );
+                apply_json_merge_outcome(
+                    &mut sink,
+                    &full,
+                    path,
+                    outcome,
+                    ours_txt.is_some(),
+                    theirs_txt.is_some(),
+                )?;
+            }
             StructuredFileKind::ConventionsToml
             | StructuredFileKind::SourcesToml
             | StructuredFileKind::RoutesToml
-            | StructuredFileKind::ThreadToml => {}
+            | StructuredFileKind::ThreadToml
+            | StructuredFileKind::SpoolsToml => {}
         }
     }
 

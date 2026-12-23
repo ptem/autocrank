@@ -260,11 +260,13 @@ fn is_evidence_structured_kind(kind: StructuredFileKind) -> bool {
         StructuredFileKind::CardEvidenceJson
         | StructuredFileKind::ManuscriptReceiptJson
         | StructuredFileKind::ManuscriptSlotReceiptJson
-        | StructuredFileKind::ExcerptReceiptJson => true,
+        | StructuredFileKind::ExcerptReceiptJson
+        | StructuredFileKind::SpoolPinsJson => true,
         StructuredFileKind::ConventionsToml
         | StructuredFileKind::SourcesToml
         | StructuredFileKind::RoutesToml
-        | StructuredFileKind::ThreadToml => false,
+        | StructuredFileKind::ThreadToml
+        | StructuredFileKind::SpoolsToml => false,
     }
 }
 
@@ -280,10 +282,14 @@ fn is_valid_structured_json(kind: StructuredFileKind, text: &str) -> bool {
         StructuredFileKind::ExcerptReceiptJson => {
             serde_json::from_str::<ExcerptVerifyReceipt>(text).is_ok()
         }
+        StructuredFileKind::SpoolPinsJson => {
+            serde_json::from_str::<crate::model::SpoolPinsFile>(text).is_ok()
+        }
         StructuredFileKind::ConventionsToml
         | StructuredFileKind::SourcesToml
         | StructuredFileKind::RoutesToml
-        | StructuredFileKind::ThreadToml => false,
+        | StructuredFileKind::ThreadToml
+        | StructuredFileKind::SpoolsToml => false,
     }
 }
 
@@ -474,6 +480,23 @@ fn load_remote_interface_workspace(
     let mut parse_errors = Vec::new();
     let conventions =
         parse_optional_toml_blob(reader, git_ref, "conventions.toml", &mut parse_errors);
+    let spools_cfg: crate::model::SpoolsConfig =
+        parse_optional_toml_blob(reader, git_ref, "spools.toml", &mut parse_errors);
+    let mut spool_pins = BTreeMap::new();
+    let mut corrupt_pins = BTreeSet::new();
+    for mount in spools_cfg.spools.keys() {
+        let rel = format!(".evidence/_spools/{mount}.json");
+        if let Some(raw) = reader.read_workspace_blob(git_ref, &rel) {
+            match serde_json::from_slice::<crate::model::SpoolPinsFile>(raw) {
+                Ok(pf) => {
+                    spool_pins.insert(mount.clone(), pf);
+                }
+                Err(_) => {
+                    corrupt_pins.insert(mount.clone());
+                }
+            }
+        }
+    }
     let mut ws = Workspace {
         root: PathBuf::new(),
         root_alias: None,
@@ -481,6 +504,12 @@ fn load_remote_interface_workspace(
         conventions,
         threads: BTreeMap::new(),
         library: crate::library::LibraryData::default(),
+        spools: crate::model::SpoolWorkspaceState {
+            config: spools_cfg,
+            pins: spool_pins,
+            corrupt_pins,
+            config_error: None,
+        },
         parse_errors,
     };
     ws.library.index =
@@ -813,7 +842,8 @@ async fn merge_target_ref(
             StructuredFileKind::ConventionsToml
             | StructuredFileKind::SourcesToml
             | StructuredFileKind::RoutesToml
-            | StructuredFileKind::ThreadToml => {
+            | StructuredFileKind::ThreadToml
+            | StructuredFileKind::SpoolsToml => {
                 resolve_structured_toml_path(
                     root,
                     &merge_base,
@@ -828,7 +858,8 @@ async fn merge_target_ref(
             StructuredFileKind::CardEvidenceJson
             | StructuredFileKind::ManuscriptReceiptJson
             | StructuredFileKind::ManuscriptSlotReceiptJson
-            | StructuredFileKind::ExcerptReceiptJson => {
+            | StructuredFileKind::ExcerptReceiptJson
+            | StructuredFileKind::SpoolPinsJson => {
                 deferred_evidence.push((path.clone(), kind));
             }
         }
@@ -936,6 +967,26 @@ async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog
         changelog
             .missing_local_pdfs
             .push(format!("{slug} (sha256 {sha_short}) — {citation}"));
+    }
+    if root.join("spools.toml").is_file() {
+        match crate::workspace_ops::spool_fetch(root, None, &[], false).await {
+            Ok(srep) => {
+                for mount in srep.hydrated_remote {
+                    changelog.hydrated_sources.push(format!("@{mount} (spool)"));
+                }
+                for (mount, sha) in srep.missing {
+                    let short = &sha[..12.min(sha.len())];
+                    changelog.hydrate_warnings.push(format!(
+                        "spool `@{mount}` (sha256 {short}) is not hydrated locally; run `autocrank spool fetch --from <dir>`"
+                    ));
+                }
+            }
+            Err(e) => {
+                changelog
+                    .hydrate_warnings
+                    .push(format!("spool hydration skipped: {e}"));
+            }
+        }
     }
 }
 

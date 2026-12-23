@@ -96,6 +96,49 @@ fn strip_comment_leaders(norm: &str) -> &str {
     s.trim_start()
 }
 
+/// Detect Unicode bidi override / hidden control characters that could mislead human or LLM review.
+pub fn detect_bidi_or_control_char(text: &str) -> Option<&'static str> {
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if matches!(
+            cp,
+            0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C
+        ) {
+            return Some("unicode bidi control character");
+        }
+        if (cp < 0x20 && !matches!(ch, '\n' | '\r' | '\t')) || cp == 0x7f {
+            return Some("non-printable control character");
+        }
+    }
+    None
+}
+
+/// Scan an arbitrary text field (such as a `.spool` item statement, title, or note) for prompt
+/// injections, LLM artifacts, and bidi/control characters using the shared `library::scan_core` rules.
+pub fn scan_text_field_into_flags(
+    field_label: &str,
+    text: &str,
+    out_flags: &mut BTreeMap<&'static str, String>,
+) {
+    if let Some(kind) = detect_bidi_or_control_char(text) {
+        out_flags
+            .entry("hidden_control")
+            .or_insert_with(|| sanitize_flag_detail(&format!("{field_label}: {kind}")));
+    }
+    for line in text.lines() {
+        if let Some(pat) = detect_prompt_injection_line(line) {
+            out_flags.entry("prompt_injection").or_insert_with(|| {
+                sanitize_flag_detail(&format!("{field_label}: matched \"{pat}\""))
+            });
+        }
+        if let Some(pat) = detect_llm_chat_artifact_line(line) {
+            out_flags.entry("llm_artifact").or_insert_with(|| {
+                sanitize_flag_detail(&format!("{field_label}: matched \"{pat}\""))
+            });
+        }
+    }
+}
+
 /// Detect unmistakable leftover LLM chat personas, assistant closers, or placeholder instructions.
 /// Safe to run across both body text and raw `%` / `//` / `/* */` comments.
 pub(crate) fn detect_llm_chat_artifact_line(line: &str) -> Option<&'static str> {

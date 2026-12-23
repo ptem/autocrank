@@ -316,8 +316,12 @@ fn normalized_dep_keys(thread: &str, deps: &[String]) -> BTreeSet<(String, Strin
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|s| {
-            let (dt, dc) = parse_card_ref(thread, s);
-            (dt.to_string(), dc.to_string())
+            if let Some((mount, id)) = crate::identifiers::parse_spool_ref(s) {
+                (format!("@{mount}"), id.to_string())
+            } else {
+                let (dt, dc) = parse_card_ref(thread, s);
+                (dt.to_string(), dc.to_string())
+            }
         })
         .collect()
 }
@@ -403,7 +407,22 @@ pub fn check_locked_frontmatter_edit(
             );
         }
     }
+    let mut spools_state: Option<crate::model::SpoolWorkspaceState> = None;
     for (dt, dc) in old_deps.symmetric_difference(&new_deps) {
+        if let Some(mount) = dt.strip_prefix('@') {
+            let st =
+                spools_state.get_or_insert_with(|| crate::spool::load_spools_workspace_state(root));
+            let blocks = st.corrupt_pins.contains(mount)
+                || st
+                    .get_pin(mount, dc)
+                    .is_none_or(crate::model::SpoolPinEntry::is_definition);
+            if blocks {
+                return Err(format!(
+                    "Statement is locked. Unlock statement before modifying spool Definition dependency `@{mount}/{dc}`."
+                ));
+            }
+            continue;
+        }
         if card_kind_on_disk(root, dt, dc) == Some(CardKind::Definition) {
             return Err(format!(
                 "Statement is locked. Unlock statement before modifying Definition dependency `{dt}/{dc}`."
