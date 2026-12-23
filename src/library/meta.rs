@@ -17,8 +17,34 @@ pub struct ParsedSourceMeta {
 pub struct ScopedNotationMatch {
     pub expr: String,
     pub where_label: String,
+    /// Original trimmed clause verbatim from `source_notation` (preserves human phrasing).
+    pub raw_clause: String,
     pub diverges: bool,
     pub applies_specifically: bool,
+}
+
+/// Build display/matching metadata from a bare citation string (used for thread-local `sources.toml`
+/// entries that do not live in `library/index.toml`).
+pub fn parse_citation_meta_fallback(sid: &str, citation: &str) -> ParsedSourceMeta {
+    let stub = LibrarySource {
+        citation: citation.to_string(),
+        provenance: crate::model::SourceProvenance::ExternalRef,
+        kind: None,
+        arxiv_id: None,
+        doi: None,
+        url: None,
+        pdf_url: None,
+        identifier: None,
+        bibtex: None,
+        ref_note: String::new(),
+        pdf_blob: None,
+        tex_dir: None,
+        text_cache: None,
+        transcript: None,
+        sha256: None,
+        scan_flags: Vec::new(),
+    };
+    parse_source_meta(sid, &stub)
 }
 
 /// Parse cleaned display title, formatted authors, publication year, cite key, and author surnames
@@ -656,22 +682,23 @@ pub fn strip_suspect_bullet_from_notes(notes: &str, suspect_reason: Option<&str>
 }
 
 /// Parse a potentially multi-paper semicolon-separated `source_notation` string and extract
-/// only the concise clause applying to `(sid, cite_key, authors, year)` (if any).
-pub fn parse_rosetta_for_source(
+/// all clauses applying to `(sid, cite_key, authors, year)` (preserving intra-paper multi-span
+/// clauses such as `lec02 pp. 2-5; ... lec02 p. 6`).
+pub fn parse_rosetta_clauses_for_source(
     symbol: &str,
     source_notation: &str,
     sid: &str,
     cite_key: &str,
     authors: &str,
     year: &str,
-) -> Option<ScopedNotationMatch> {
+) -> Vec<ScopedNotationMatch> {
     let clauses = split_semicolon_outside_math(source_notation);
     if clauses.is_empty() {
-        return None;
+        return Vec::new();
     }
 
-    let mut matched_specific: Option<(String, String)> = None;
-    let mut matched_generic: Option<(String, String)> = None;
+    let mut matched_specific: Vec<(String, String, String)> = Vec::new();
+    let mut matched_generic: Vec<(String, String, String)> = Vec::new();
     let mut any_clause_named_paper = false;
 
     for clause in &clauses {
@@ -682,41 +709,137 @@ pub fn parse_rosetta_for_source(
         }
         match loc_opt {
             Some(where_str) => {
-                if clause_names_a_source(where_str) {
+                // Always check direct source match BEFORE `clause_names_a_source` so short slugs
+                // without 4-digit years (e.g. `lec02 p. 6`, `kott5 §8`) are never dropped.
+                if clause_matches_source(where_str, sid, cite_key, authors, year) {
                     any_clause_named_paper = true;
-                    if clause_matches_source(where_str, sid, cite_key, authors, year) {
-                        matched_specific =
-                            Some((expr_clean.to_string(), where_str.trim().to_string()));
-                        break;
-                    }
-                } else if matched_generic.is_none() {
-                    matched_generic = Some((expr_clean.to_string(), where_str.trim().to_string()));
+                    matched_specific.push((
+                        expr_clean.to_string(),
+                        where_str.trim().to_string(),
+                        clause.clone(),
+                    ));
+                } else if clause_names_a_source(where_str) {
+                    any_clause_named_paper = true;
+                } else {
+                    matched_generic.push((
+                        expr_clean.to_string(),
+                        where_str.trim().to_string(),
+                        clause.clone(),
+                    ));
                 }
             }
             None => {
-                if matched_generic.is_none() {
-                    matched_generic = Some((expr_clean.to_string(), String::new()));
-                }
+                matched_generic.push((expr_clean.to_string(), String::new(), clause.clone()));
             }
         }
     }
 
-    let (expr, where_label, applies_specifically) = if let Some((e, w)) = matched_specific {
-        (e, w, true)
-    } else if !any_clause_named_paper && let Some((e, w)) = matched_generic {
-        (e, w, false)
+    let (chosen, applies_specifically) = if !matched_specific.is_empty() {
+        (matched_specific, true)
+    } else if !any_clause_named_paper && !matched_generic.is_empty() {
+        (matched_generic, false)
     } else {
         // Every clause named other papers (e.g. `in Milne Ch. V` while viewing Deligne): skip noise!
-        return None;
+        return Vec::new();
     };
 
-    let diverges = !expressions_match(symbol, &expr);
-    Some(ScopedNotationMatch {
-        expr,
-        where_label,
-        diverges,
-        applies_specifically,
-    })
+    chosen
+        .into_iter()
+        .map(|(expr, where_label, raw_clause)| {
+            let diverges = !expressions_match(symbol, &expr);
+            ScopedNotationMatch {
+                expr,
+                where_label,
+                raw_clause,
+                diverges,
+                applies_specifically,
+            }
+        })
+        .collect()
+}
+
+/// Parse a potentially multi-paper semicolon-separated `source_notation` string and extract
+/// the primary concise clause applying to `(sid, cite_key, authors, year)` (if any).
+pub fn parse_rosetta_for_source(
+    symbol: &str,
+    source_notation: &str,
+    sid: &str,
+    cite_key: &str,
+    authors: &str,
+    year: &str,
+) -> Option<ScopedNotationMatch> {
+    parse_rosetta_clauses_for_source(symbol, source_notation, sid, cite_key, authors, year)
+        .into_iter()
+        .next()
+}
+
+/// Filter a potentially multi-paper `source_notation` string down to verbatim clauses relevant to
+/// `cited_sources`. When `cited_sources` is empty, preserves generic unscoped notes while skipping
+/// clauses naming unrelated papers.
+pub fn filter_rosetta_for_sources(
+    symbol: &str,
+    source_notation: &str,
+    cited_sources: &[(String, ParsedSourceMeta)],
+) -> Option<String> {
+    let trimmed = source_notation.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if cited_sources.is_empty() {
+        let clauses = split_semicolon_outside_math(trimmed);
+        let generic: Vec<String> = clauses
+            .into_iter()
+            .filter(|clause| {
+                let (_, loc_opt) = split_clause_expr_and_where(clause);
+                loc_opt.is_none_or(|w| !clause_names_a_source(w))
+            })
+            .collect();
+        return (!generic.is_empty()).then(|| generic.join("; "));
+    }
+
+    let mut specific: Vec<String> = Vec::new();
+    let mut unscoped: Vec<String> = Vec::new();
+    let mut generic: Vec<String> = Vec::new();
+    for clause in split_semicolon_outside_math(trimmed) {
+        let (expr, loc_opt) = split_clause_expr_and_where(&clause);
+        if !expr.trim().is_empty() && loc_opt.is_none() && !unscoped.contains(&clause) {
+            unscoped.push(clause);
+        }
+    }
+    for (sid, meta) in cited_sources {
+        for m in parse_rosetta_clauses_for_source(
+            symbol,
+            trimmed,
+            sid,
+            &meta.cite_key,
+            &meta.authors,
+            &meta.year,
+        ) {
+            let target = if m.applies_specifically {
+                &mut specific
+            } else {
+                &mut generic
+            };
+            if !target.contains(&m.raw_clause) {
+                target.push(m.raw_clause);
+            }
+        }
+    }
+    let mut chosen = if !specific.is_empty() {
+        let mut merged = unscoped;
+        for c in specific {
+            if !merged.contains(&c) {
+                merged.push(c);
+            }
+        }
+        merged
+    } else if !generic.is_empty() {
+        generic
+    } else {
+        unscoped
+    };
+    chosen.retain(|c| !c.trim().is_empty());
+    (!chosen.is_empty()).then(|| chosen.join("; "))
 }
 
 fn split_semicolon_outside_math(s: &str) -> Vec<String> {
@@ -759,6 +882,7 @@ fn split_clause_expr_and_where(clause: &str) -> (&str, Option<&str>) {
     let mut depth = 0usize;
     let bytes = clause.as_bytes();
     let mut i = 0usize;
+    let mut fallback_on: Option<(&str, &str)> = None;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 2;
@@ -775,11 +899,37 @@ fn split_clause_expr_and_where(clause: &str) -> (&str, Option<&str>) {
                     return (expr, Some(loc));
                 }
             }
+            _ if !in_math
+                && depth == 0
+                && fallback_on.is_none()
+                && bytes[i..].starts_with(b" on ") =>
+            {
+                let expr = clause[..i].trim();
+                let loc = clause[i + 4..].trim();
+                // Do not split math prose like `$\mu$ on $SL_2$` where the RHS begins with `$`.
+                if !expr.is_empty() && !loc.is_empty() && !loc.starts_with('$') {
+                    fallback_on = Some((expr, loc));
+                }
+            }
             _ => {}
         }
         i += 1;
     }
+    if let Some((expr, loc)) = fallback_on {
+        return (expr, Some(loc));
+    }
     (clause.trim(), None)
+}
+
+fn is_alnum_source_slug(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let letter_prefix = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    let rest = &bytes[letter_prefix..];
+    if letter_prefix < 2 || rest.is_empty() || !rest.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let low = tok[..letter_prefix].to_ascii_lowercase();
+    bytes[0].is_ascii_lowercase() || matches!(low.as_str(), "sga" | "ega")
 }
 
 fn clause_names_a_source(where_str: &str) -> bool {
@@ -787,18 +937,51 @@ fn clause_names_a_source(where_str: &str) -> bool {
     if lower.contains("standard ") && lower.contains("literature") {
         return false;
     }
-    // Contains a 4-digit year, a hyphenated slug (`anible-keith-2018`), `sga`, `ega`, or capitalized author surname.
+    // Contains a 4-digit year, a hyphenated slug (`anible-keith-2018`), a lowercase alphanumeric
+    // slug (`lec02`, `kott5`, `sga4`), or a well-known reference surname/series.
     if extract_publication_year(where_str).is_some() {
         return true;
     }
     where_str.split_whitespace().any(|tok| {
+        if tok.starts_with('$') || tok.ends_with('$') {
+            return false;
+        }
         let clean = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
-        (clean.contains('-') && clean.chars().any(|c| c.is_ascii_digit()))
+        (clean.contains('-')
+            && clean.chars().any(|c| c.is_ascii_alphabetic())
+            && clean.chars().any(|c| c.is_ascii_digit()))
+            || is_alnum_source_slug(clean)
             || matches!(
                 clean.to_ascii_lowercase().as_str(),
                 "milne" | "hartshorne" | "fulton" | "sga" | "ega" | "stacks" | "serre" | "deligne"
             )
     })
+}
+
+/// ASCII alphanumeric word-boundary substring match (UTF-8 char-boundary safe; prevents `lec1`
+/// matching `lec10` or `p1` matching `step1`).
+fn contains_word_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + nb.len();
+        let left_ok = abs == 0 || !hb[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    false
 }
 
 fn clause_matches_source(
@@ -810,11 +993,11 @@ fn clause_matches_source(
 ) -> bool {
     let w_low = where_str.to_ascii_lowercase();
     let sid_low = sid.to_ascii_lowercase();
-    if w_low.contains(&sid_low) {
+    if contains_word_boundary(&w_low, &sid_low) {
         return true;
     }
     let ck_low = cite_key.to_ascii_lowercase();
-    if ck_low.len() >= 4 && w_low.contains(&ck_low) {
+    if ck_low.len() >= 4 && contains_word_boundary(&w_low, &ck_low) {
         return true;
     }
     // Match surname(s) from `sid` / `authors` (e.g. `Bourgain-Gamburd 2008` matches `bourgain-gamburd-2008`,
@@ -830,7 +1013,9 @@ fn clause_matches_source(
             key_tokens.push(s_low);
         }
     }
-    let matched_name = key_tokens.iter().any(|t| w_low.contains(t.as_str()));
+    let matched_name = key_tokens
+        .iter()
+        .any(|t| contains_word_boundary(&w_low, t.as_str()));
     if !matched_name {
         return false;
     }
@@ -1026,5 +1211,72 @@ mod tests {
         let (expr, loc) = split_clause_expr_and_where(sn);
         assert_eq!(expr, "$k = \\bar{k}/\\mathbb{F}_q$");
         assert_eq!(loc, Some("lec02 pp. 3, 5\u{2013}7"));
+    }
+
+    #[test]
+    fn parse_rosetta_clauses_handles_short_slugs_on_preposition_multi_span_and_word_boundaries() {
+        let sn = "$S/\\mathbb{F}_q$ on lec02 pp. 2\u{2013}5; $S$ profinite on lec02 p. 6; $D/E$ in kott5 §8; $X$ in Milne 2017";
+        let lec02 = parse_rosetta_clauses_for_source("$S$", sn, "lec02", "lec02", "", "");
+        assert_eq!(
+            lec02.len(),
+            2,
+            "must return both clauses for lec02: {lec02:?}"
+        );
+        assert!(lec02[0].raw_clause.contains("pp. 2"));
+        assert!(lec02[1].raw_clause.contains("p. 6"));
+
+        let kott5 = parse_rosetta_clauses_for_source("$Q$", sn, "kott5", "kott5", "", "");
+        assert_eq!(kott5.len(), 1);
+        assert_eq!(kott5[0].raw_clause, "$D/E$ in kott5 §8");
+
+        // Word-boundary guard: `lec` / `lec0` / `lec1` must not false-match `lec02` or `lec10`.
+        let sn_num = "$A$ in lec10 §2; $B$ in step1 §3";
+        assert!(
+            parse_rosetta_clauses_for_source("$A$", sn_num, "lec1", "lec1", "", "").is_empty(),
+            "lec1 must not match lec10"
+        );
+        assert!(
+            parse_rosetta_clauses_for_source("$B$", sn_num, "p1", "p1", "", "").is_empty(),
+            "p1 must not match step1"
+        );
+
+        // UTF-8 multi-byte author surname must not panic on non-boundary match.
+        let utf8_res = parse_rosetta_clauses_for_source(
+            "$R$",
+            "$R$ in Écalle1981 §2",
+            "ecalle-1981",
+            "Écalle1981",
+            "J. Écalle",
+            "1981",
+        );
+        assert_eq!(utf8_res.len(), 1);
+
+        // `on` before `in` must split on `in`, and `on $SL2$` / `on pp. 2-5` stay generic.
+        let (e1, w1) = split_clause_expr_and_where("$\\mathcal{F}$ on $X$ in Hartshorne Ch. II §5");
+        assert_eq!(e1, "$\\mathcal{F}$ on $X$");
+        assert_eq!(w1, Some("Hartshorne Ch. II §5"));
+        let (e2, w2) = split_clause_expr_and_where("$\\mu$ on $SL2$");
+        assert_eq!(e2, "$\\mu$ on $SL2$");
+        assert_eq!(w2, None);
+        assert!(
+            !clause_names_a_source("pp. 2-5"),
+            "numeric page range must not be mistaken for a source slug"
+        );
+        assert!(
+            !clause_names_a_source("$SL2$"),
+            "math token must not be mistaken for a source slug"
+        );
+
+        // Truly unscoped default clauses survive alongside unrelated paper clauses.
+        let deligne = parse_citation_meta_fallback("deligne-1980", "P. Deligne, Weil II, 1980");
+        let filtered = filter_rosetta_for_sources(
+            "$F$",
+            "geometric Frobenius unless noted; $F_{\\mathrm{arith}}$ in Milne 2017",
+            &[("deligne-1980".into(), deligne)],
+        );
+        assert_eq!(
+            filtered.as_deref(),
+            Some("geometric Frobenius unless noted")
+        );
     }
 }

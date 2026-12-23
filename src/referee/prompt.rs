@@ -1,14 +1,16 @@
 use super::defs::{
-    collect_same_thread_linked_conventions, collect_transitive_defs_workspace,
-    collect_upstream_convention_lines, format_inherited_def_lines,
+    collect_cited_source_metas, collect_same_thread_linked_conventions,
+    collect_tex_control_sequences, collect_transitive_defs_workspace,
+    collect_upstream_convention_lines, format_inherited_def_lines, format_scoped_source_notation,
 };
 use super::{
     AuditCorpus, ContextBudgetReport, FidelityTarget, MAX_CHECK_DIFF_BYTES,
-    MAX_INLINED_CHECK_BYTES, MAX_INLINED_PROOF_FILE_BYTES, MAX_REFEREE_CHECK_STDERR_BYTES,
-    MAX_REFEREE_CHECK_STDOUT_BYTES, PromptRole, compose_fidelity_prompt, fence_lang_for_path,
-    format_numbered_source, git_show_file_bytes, render_unified_diff_tracked,
+    MAX_EXCERPT_CLOSURE_NODES, MAX_INLINED_CHECK_BYTES, MAX_INLINED_EXCERPT_BYTES,
+    MAX_INLINED_PROOF_FILE_BYTES, MAX_REFEREE_CHECK_STDERR_BYTES, MAX_REFEREE_CHECK_STDOUT_BYTES,
+    PromptRole, compose_fidelity_prompt, fence_lang_for_path, format_numbered_source,
+    git_show_file_bytes, render_unified_diff_tracked,
 };
-use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
+use crate::library::parse_source_ref;
 use crate::merkle::{
     CardKey, ThreadEvaluation, WorkspaceEvaluation, current_check_file_hashes, evaluate_workspace,
     parse_card_ref,
@@ -339,6 +341,7 @@ struct PromptCtx<'a> {
     role: PromptRole,
     use_anchors: bool,
     explicit_check_diff_base: Option<&'a str>,
+    cited_sources: Option<Vec<(String, crate::library::ParsedSourceMeta)>>,
 }
 
 fn render_conventions_section(
@@ -349,24 +352,15 @@ fn render_conventions_section(
 ) -> BTreeSet<(Option<String>, String)> {
     let thread_slug = ctx.thread.slug.as_str();
     let eff_convs = ctx.ws.effective_conventions(thread_slug);
-    let linked_convs: Option<BTreeSet<String>> = if ctx.role == PromptRole::Referee
-        && let Some(cid) = claim_id
-        && let Some(cl) = ctx.thread.claims.get(cid)
+    let target_claim = claim_id.and_then(|cid| ctx.thread.claims.get(cid));
+    let linked_convs: Option<BTreeSet<String>> = if matches!(
+        ctx.role,
+        PromptRole::Referee | PromptRole::Fix | PromptRole::Context
+    ) && let Some(cid) = claim_id
+        && let Some(cl) = target_claim
     {
-        // Blind referees see ONLY the conventions hashed into this card's mathematical prerequisites
-        // (its own declared `conventions`, same-thread direct `deps`, and same-thread inherited `DEF`s),
-        // even when that set is empty, so unhashed ambient conventions never mask gaps.
-        Some(collect_same_thread_linked_conventions(
-            ctx.ws,
-            thread_slug,
-            cid,
-            cl,
-        ))
-    } else if matches!(ctx.role, PromptRole::Fix | PromptRole::Context)
-        && let Some(cid) = claim_id
-        && let Some(cl) = ctx.thread.claims.get(cid)
-        && !cl.frontmatter.conventions.is_empty()
-    {
+        // Blind referees see ONLY the conventions hashed into this card's mathematical prerequisites,
+        // and Fix/Context also scope to linked conventions instead of dumping all ambient entries.
         Some(collect_same_thread_linked_conventions(
             ctx.ws,
             thread_slug,
@@ -402,12 +396,11 @@ fn render_conventions_section(
                 } else {
                     ""
                 };
-                let src = cv
-                    .source_notation
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| format!(" [source notation: {}]", s.trim()))
-                    .unwrap_or_default();
+                let src = format_scoped_source_notation(
+                    &cv.symbol,
+                    cv.source_notation.as_deref(),
+                    ctx.cited_sources.as_deref(),
+                );
                 let entry = format!("`{k}` ({}): {}{scope}{src}", cv.symbol, cv.definition);
                 push_anchored_bullet(
                     out,
@@ -420,8 +413,64 @@ fn render_conventions_section(
             }
             out.push('\n');
         }
+        if matches!(ctx.role, PromptRole::Fix | PromptRole::Context)
+            && let Some(ref linked) = linked_convs
+        {
+            render_unlinked_convention_hint(&eff_convs, linked, target_claim, out);
+        }
     }
     emitted_convs
+}
+
+/// Compact one-line index of unlinked convention keys for `Fix`/`Context` (prioritizing any whose
+/// `katex_macro` occurs in the card body) so workers avoid hallucinating keys without dumping huge tables.
+fn render_unlinked_convention_hint(
+    eff_convs: &BTreeMap<String, (&Convention, bool, bool)>,
+    linked: &BTreeSet<String>,
+    target_claim: Option<&ClaimDoc>,
+    out: &mut String,
+) {
+    let mut used_cmds = BTreeSet::new();
+    if let Some(cl) = target_claim {
+        collect_tex_control_sequences(&cl.statement_section, &mut used_cmds);
+        collect_tex_control_sequences(&cl.proof_section, &mut used_cmds);
+    }
+    let mut matched: Vec<&str> = Vec::new();
+    let mut other: Vec<&str> = Vec::new();
+    for (k, (cv, _, _)) in eff_convs {
+        if linked.contains(k.as_str()) {
+            continue;
+        }
+        let macro_hit = cv
+            .katex_macro
+            .as_ref()
+            .is_some_and(|(cmd, _)| used_cmds.contains(cmd.as_str()));
+        if macro_hit {
+            matched.push(k.as_str());
+        } else {
+            other.push(k.as_str());
+        }
+    }
+    let total = matched.len() + other.len();
+    if total == 0 {
+        return;
+    }
+    const MAX_KEYS: usize = 20;
+    let shown: Vec<String> = matched
+        .into_iter()
+        .map(|k| format!("`{k}` (macro used)"))
+        .chain(other.into_iter().map(|k| format!("`{k}`")))
+        .take(MAX_KEYS)
+        .collect();
+    let tail = if total > MAX_KEYS {
+        format!(" (+{} more)", total - MAX_KEYS)
+    } else {
+        String::new()
+    };
+    out.push_str(&format!(
+        "Available unlinked convention keys (add to frontmatter if used): {}{tail}\n\n",
+        shown.join(", ")
+    ));
 }
 
 fn render_frontier_and_dead_ends(ctx: &PromptCtx<'_>, claim_id: Option<&str>, out: &mut String) {
@@ -758,6 +807,7 @@ fn render_upstream_deps_section(
         thread_slug,
         &claim.frontmatter.deps,
         &def_closure,
+        ctx.cited_sources.as_deref(),
         emitted_convs,
     );
     if !conv_lines.is_empty() {
@@ -846,96 +896,117 @@ fn render_audited_excerpt_provenance(ctx: &PromptCtx<'_>, claim: &ClaimDoc, out:
     out.push('\n');
 }
 
-fn render_excerpt_closure(
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn push_excerpt_blockquote(
     ctx: &PromptCtx<'_>,
-    sid: &str,
-    ex_slug: &str,
-    seen_excerpts: &mut BTreeSet<(String, String)>,
-    excerpt_shared_convs: &mut BTreeSet<String>,
+    hdr: &str,
+    body: Option<&str>,
     out: &mut String,
     corpus: &mut AuditCorpus,
 ) {
-    if ctx
-        .ws
-        .library
-        .excerpts
-        .get(sid)
-        .and_then(|m| m.get(ex_slug))
-        .is_none()
-    {
-        return;
+    if ctx.use_anchors {
+        out.push_str(&format!("  > {}\n", corpus.push_line("EX", hdr)));
+        if let Some(text) = body {
+            for line in text.lines() {
+                out.push_str(&format!("  > {}\n", corpus.push_line("EX", line)));
+            }
+        }
+    } else {
+        out.push_str(&format!("  > {hdr}\n"));
+        if let Some(text) = body {
+            out.push_str(&format!("  > {}\n", text.replace('\n', "\n  > ")));
+        }
     }
-    let mut queue = std::collections::VecDeque::new();
-    if seen_excerpts.insert((sid.to_string(), ex_slug.to_string())) {
-        queue.push_back((sid.to_string(), ex_slug.to_string(), false));
+}
+
+/// Isolated override-delta banner helper (extension slot for future scoped standing assumptions and
+/// hybrid Layer-2 convention facet diffs). Emits explicit thread-vs-shared override deltas for any
+/// cited-excerpt shared convention shadowed in an active or upstream thread, returning the keys
+/// already rendered so `render_excerpt_shared_convs` does not double-emit them.
+fn render_convention_override_deltas(
+    ctx: &PromptCtx<'_>,
+    excerpt_shared_convs: &BTreeSet<String>,
+    emitted_convs: &BTreeSet<(Option<String>, String)>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) -> BTreeSet<String> {
+    let mut handled = BTreeSet::new();
+    let mut delta_lines = Vec::new();
+    let thread_slug = ctx.thread.slug.as_str();
+
+    for ck in excerpt_shared_convs {
+        let Some(shared_cv) = ctx.ws.conventions.symbols.get(ck) else {
+            continue;
+        };
+        let mut override_threads: BTreeSet<String> = emitted_convs
+            .iter()
+            .filter_map(|(scope, k)| {
+                if k == ck {
+                    scope.as_ref().cloned()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // For non-blind roles, surface target-thread shadowing even if the card omitted `ck`.
+        if ctx.role != PromptRole::Referee && ctx.thread.conventions.symbols.contains_key(ck) {
+            override_threads.insert(thread_slug.to_string());
+        }
+
+        let mut diffs_for_ck = Vec::new();
+        for ot in override_threads {
+            let Some(local_cv) = ctx
+                .ws
+                .threads
+                .get(&ot)
+                .and_then(|td| td.conventions.symbols.get(ck))
+            else {
+                continue;
+            };
+            if local_cv.symbol == shared_cv.symbol && local_cv.definition == shared_cv.definition {
+                continue;
+            }
+            let src = format_scoped_source_notation(
+                &shared_cv.symbol,
+                shared_cv.source_notation.as_deref(),
+                ctx.cited_sources.as_deref(),
+            );
+            diffs_for_ck.push(format!(
+                "`{ck}` overridden in thread `{ot}` (`{}` := {}) vs cited-excerpt shared convention (`{}` := {}){src} — verify translation carefully",
+                local_cv.symbol, local_cv.definition, shared_cv.symbol, shared_cv.definition
+            ));
+        }
+        if !diffs_for_ck.is_empty() {
+            handled.insert(ck.clone());
+            delta_lines.extend(diffs_for_ck);
+        }
     }
-    while let Some((cur_sid, cur_slug, is_ctx)) = queue.pop_front() {
-        let Some(cur_ex) = ctx
-            .ws
-            .library
-            .excerpts
-            .get(&cur_sid)
-            .and_then(|m| m.get(&cur_slug))
-        else {
-            let missing = format!("Context excerpt `{cur_sid}#{cur_slug}` [MISSING]");
+
+    if !delta_lines.is_empty() {
+        out.push_str("### Convention override deltas (thread vs cited excerpts)\n");
+        for l in &delta_lines {
             push_anchored_bullet(
                 out,
                 ctx.use_anchors.then_some(&mut *corpus),
-                "EX",
-                &missing,
-                "  > ",
-                "  > ",
+                "CONV",
+                l,
+                "- ",
+                "  ",
             );
-            continue;
-        };
-        for ck in &cur_ex.frontmatter.conventions {
-            excerpt_shared_convs.insert(ck.clone());
         }
-        let status_tag = ctx
-            .ws
-            .library
-            .effective_excerpt_status(&cur_sid, &cur_slug)
-            .prompt_tag();
-        let suspect_tag = if cur_ex.frontmatter.suspect {
-            " [SUSPECT — DO NOT TRUST]"
-        } else if cur_ex.frontmatter.has_erratum() {
-            " [CONFIRMED ERRATUM — DO NOT RELY ON PUBLISHED STATEMENT]"
-        } else {
-            ""
-        };
-        let role_tag = if is_ctx { "Context excerpt" } else { "Excerpt" };
-        let excerpt_text = if ctx.role == PromptRole::Referee {
-            cur_ex.verbatim_body.trim()
-        } else {
-            cur_ex.body.trim()
-        };
-        let loc_part = cur_ex
-            .frontmatter
-            .display_locator()
-            .map(|l| format!(", {l}"))
-            .unwrap_or_default();
-        let ex_hdr = format!(
-            "{role_tag} `{cur_sid}#{cur_slug}` ({}{loc_part}, status={status_tag}{suspect_tag}):",
-            cur_ex.frontmatter.title
-        );
-        if ctx.use_anchors {
-            out.push_str(&format!("  > {}\n", corpus.push_line("EX", &ex_hdr)));
-            for line in excerpt_text.lines() {
-                out.push_str(&format!("  > {}\n", corpus.push_line("EX", line)));
-            }
-        } else {
-            out.push_str(&format!(
-                "  > {ex_hdr}\n  > {}\n",
-                excerpt_text.replace('\n', "\n  > ")
-            ));
-        }
-        for raw_ctx in &cur_ex.frontmatter.context {
-            let (csid, cex) = resolve_excerpt_context_ref(&cur_sid, raw_ctx);
-            if seen_excerpts.insert((csid.to_string(), cex.to_string())) {
-                queue.push_back((csid.to_string(), cex.to_string(), true));
-            }
-        }
+        out.push('\n');
     }
+    handled
 }
 
 fn render_excerpt_shared_convs(
@@ -948,18 +1019,19 @@ fn render_excerpt_shared_convs(
     if excerpt_shared_convs.is_empty() {
         return;
     }
+    let delta_handled =
+        render_convention_override_deltas(ctx, excerpt_shared_convs, emitted_convs, out, corpus);
     let mut conv_lines = Vec::new();
     for ck in excerpt_shared_convs {
-        if emitted_convs.contains(&(None, ck.clone())) {
+        if emitted_convs.contains(&(None, ck.clone())) || delta_handled.contains(ck) {
             continue;
         }
         if let Some(cv) = ctx.ws.conventions.symbols.get(ck) {
-            let src = cv
-                .source_notation
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| format!(" [source notation: {}]", s.trim()))
-                .unwrap_or_default();
+            let src = format_scoped_source_notation(
+                &cv.symbol,
+                cv.source_notation.as_deref(),
+                ctx.cited_sources.as_deref(),
+            );
             conv_lines.push(format!("`{ck}` ({}): {}{src}", cv.symbol, cv.definition));
         } else {
             conv_lines.push(format!("`{ck}` [MISSING SHARED CONVENTION]"));
@@ -982,26 +1054,115 @@ fn render_excerpt_shared_convs(
     out.push('\n');
 }
 
+/// Emit selective KaTeX macro expansions strictly for non-standard macros actually occurring in the
+/// packet AND declared on already-in-scope conventions (preserving blind-referee Merkle isolation
+/// and monotonic `[CONV:N]` anchor ordering).
+fn render_used_macro_expansions(
+    ctx: &PromptCtx<'_>,
+    emitted_convs: &BTreeSet<(Option<String>, String)>,
+    excerpt_shared_convs: &BTreeSet<String>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    let mut used_cmds = BTreeSet::new();
+    if ctx.use_anchors {
+        for line in corpus.all_lines() {
+            collect_tex_control_sequences(line, &mut used_cmds);
+        }
+    } else {
+        collect_tex_control_sequences(out, &mut used_cmds);
+    }
+    if used_cmds.is_empty() {
+        return;
+    }
+
+    let mut macro_map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut record = |cmd: &str, exp: &str, scope_label: String| {
+        if !used_cmds.contains(cmd) || exp.trim().is_empty() {
+            return;
+        }
+        let entries = macro_map.entry(cmd.to_string()).or_default();
+        if !entries
+            .iter()
+            .any(|(s, e)| s == &scope_label && e == exp.trim())
+        {
+            entries.push((scope_label, exp.trim().to_string()));
+        }
+    };
+
+    for (scope_opt, ck) in emitted_convs {
+        match scope_opt {
+            None => {
+                if let Some(cv) = ctx.ws.conventions.symbols.get(ck)
+                    && let Some((cmd, exp)) = &cv.katex_macro
+                {
+                    record(cmd, exp, "shared".into());
+                }
+            }
+            Some(t) => {
+                if let Some(cv) = ctx
+                    .ws
+                    .threads
+                    .get(t)
+                    .and_then(|td| td.conventions.symbols.get(ck))
+                    && let Some((cmd, exp)) = &cv.katex_macro
+                {
+                    record(cmd, exp, format!("thread `{t}`"));
+                }
+            }
+        }
+    }
+    for ck in excerpt_shared_convs {
+        if let Some(cv) = ctx.ws.conventions.symbols.get(ck)
+            && let Some((cmd, exp)) = &cv.katex_macro
+        {
+            record(cmd, exp, "shared".into());
+        }
+    }
+
+    if macro_map.is_empty() {
+        return;
+    }
+    out.push_str("### Macro expansions used in this packet\n");
+    for (cmd, entries) in macro_map {
+        let distinct_exps: BTreeSet<&str> = entries.iter().map(|(_, e)| e.as_str()).collect();
+        let line = if distinct_exps.len() == 1 {
+            format!("`{cmd}` := `{}`", entries[0].1)
+        } else {
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(scope, exp)| format!("`{exp}` [{scope}]"))
+                .collect();
+            format!("`{cmd}` [CONFLICT across scopes]: {}", parts.join(" vs "))
+        };
+        push_anchored_bullet(
+            out,
+            ctx.use_anchors.then_some(&mut *corpus),
+            "CONV",
+            &line,
+            "- ",
+            "  ",
+        );
+    }
+    out.push('\n');
+}
+
 fn render_cited_sources_and_excerpts(
     ctx: &PromptCtx<'_>,
     claim: &ClaimDoc,
     emitted_convs: &BTreeSet<(Option<String>, String)>,
     out: &mut String,
     corpus: &mut AuditCorpus,
-) {
+    budget: &mut ContextBudgetReport,
+) -> BTreeSet<String> {
+    let mut excerpt_shared_convs: BTreeSet<String> = BTreeSet::new();
     if claim.frontmatter.sources.is_empty() {
-        return;
+        return excerpt_shared_convs;
     }
     let thread_slug = ctx.thread.slug.as_str();
     out.push_str("### Cited sources & excerpts\n");
-    let mut excerpt_shared_convs: BTreeSet<String> = BTreeSet::new();
-    let mut seen_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
-    if let Some(ref ae) = claim.frontmatter.audited_excerpt {
-        let (ae_sid, ae_ex) = parse_source_ref(ae);
-        if let Some(ae_slug) = ae_ex {
-            seen_excerpts.insert((ae_sid.to_string(), ae_slug.to_string()));
-        }
-    }
+
+    let mut seeds: Vec<(String, String)> = Vec::new();
     for raw_ref in &claim.frontmatter.sources {
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         if let Some(resolved) = ctx.ws.resolve_source(thread_slug, sid) {
@@ -1029,19 +1190,111 @@ fn render_cited_sources_and_excerpts(
             );
         }
         if let Some(ex_slug) = ex_opt {
-            render_excerpt_closure(
-                ctx,
-                sid,
-                ex_slug,
-                &mut seen_excerpts,
-                &mut excerpt_shared_convs,
-                out,
-                corpus,
-            );
+            seeds.push((sid.to_string(), ex_slug.to_string()));
         }
     }
+
+    let skip_ae = claim.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
+        let (s, e) = parse_source_ref(ae);
+        e.map(|ex| (s, ex))
+    });
+    let mut remaining_bytes = MAX_INLINED_EXCERPT_BYTES;
+    let mut inlined_nodes = 0usize;
+
+    // Single packet-wide BFS ensures all directly cited excerpts render at depth 0 before any
+    // transitive context excerpts can consume the packet byte/node budget.
+    for visited in ctx.ws.library.walk_excerpt_bfs(seeds, skip_ae) {
+        let cur_sid = visited.source_id.as_str();
+        let cur_slug = visited.excerpt_slug.as_str();
+        let Some(cur_ex) = ctx
+            .ws
+            .library
+            .excerpts
+            .get(cur_sid)
+            .and_then(|m| m.get(cur_slug))
+        else {
+            if !visited.is_direct {
+                let missing = format!("Context excerpt `{cur_sid}#{cur_slug}` [MISSING]");
+                push_anchored_bullet(
+                    out,
+                    ctx.use_anchors.then_some(&mut *corpus),
+                    "EX",
+                    &missing,
+                    "  > ",
+                    "  > ",
+                );
+            }
+            continue;
+        };
+        for ck in &cur_ex.frontmatter.conventions {
+            excerpt_shared_convs.insert(ck.clone());
+        }
+        let status_tag = ctx
+            .ws
+            .library
+            .effective_excerpt_status(cur_sid, cur_slug)
+            .prompt_tag();
+        let is_flagged = cur_ex.frontmatter.suspect || cur_ex.frontmatter.has_erratum();
+        let suspect_tag = if cur_ex.frontmatter.suspect {
+            " [SUSPECT — DO NOT TRUST]"
+        } else if cur_ex.frontmatter.has_erratum() {
+            " [CONFIRMED ERRATUM — DO NOT RELY ON PUBLISHED STATEMENT]"
+        } else {
+            ""
+        };
+        let role_tag = if visited.is_direct {
+            "Excerpt"
+        } else {
+            "Context excerpt"
+        };
+        let excerpt_text = if ctx.role == PromptRole::Referee {
+            cur_ex.verbatim_body.trim()
+        } else {
+            cur_ex.body.trim()
+        };
+        let total_bytes = excerpt_text.len();
+        let loc_part = cur_ex
+            .frontmatter
+            .display_locator()
+            .map(|l| format!(", {l}"))
+            .unwrap_or_default();
+        let ex_hdr = format!(
+            "{role_tag} `{cur_sid}#{cur_slug}` ({}{loc_part}, status={status_tag}{suspect_tag}):",
+            cur_ex.frontmatter.title
+        );
+
+        if inlined_nodes >= MAX_EXCERPT_CLOSURE_NODES || remaining_bytes == 0 {
+            budget.record("excerpt", format!("{cur_sid}#{cur_slug}"), 0, total_bytes);
+            let omitted_hdr = if is_flagged {
+                format!("{ex_hdr} [body omitted due to packet budget; {total_bytes} bytes]")
+            } else {
+                format!(
+                    "{role_tag} `{cur_sid}#{cur_slug}` ({}): [omitted due to packet budget; {total_bytes} bytes]",
+                    cur_ex.frontmatter.title
+                )
+            };
+            push_excerpt_blockquote(ctx, &omitted_hdr, None, out, corpus);
+            continue;
+        }
+
+        inlined_nodes += 1;
+        if total_bytes > remaining_bytes {
+            let prefix = truncate_utf8_prefix(excerpt_text, remaining_bytes);
+            let inc = prefix.len();
+            remaining_bytes = 0;
+            budget.record("excerpt", format!("{cur_sid}#{cur_slug}"), inc, total_bytes);
+            let clipped =
+                format!("{prefix}\n... [truncated; included {inc} of {total_bytes} bytes]");
+            push_excerpt_blockquote(ctx, &ex_hdr, Some(&clipped), out, corpus);
+        } else {
+            remaining_bytes = remaining_bytes.saturating_sub(total_bytes);
+            push_excerpt_blockquote(ctx, &ex_hdr, Some(excerpt_text), out, corpus);
+        }
+    }
+
     out.push('\n');
     render_excerpt_shared_convs(ctx, &excerpt_shared_convs, emitted_convs, out, corpus);
+    excerpt_shared_convs
 }
 
 fn render_target_deps_and_sources(
@@ -1051,11 +1304,12 @@ fn render_target_deps_and_sources(
     emitted_convs: &mut BTreeSet<(Option<String>, String)>,
     out: &mut String,
     corpus: &mut AuditCorpus,
-) {
+    budget: &mut ContextBudgetReport,
+) -> BTreeSet<String> {
     render_upstream_deps_section(ctx, cid, claim, emitted_convs, out, corpus);
     render_used_by_section(ctx, cid, out);
     render_audited_excerpt_provenance(ctx, claim, out);
-    render_cited_sources_and_excerpts(ctx, claim, emitted_convs, out, corpus);
+    render_cited_sources_and_excerpts(ctx, claim, emitted_convs, out, corpus, budget)
 }
 
 fn render_single_check_receipt<'a>(
@@ -1578,11 +1832,30 @@ fn render_packet_truncation_notice(budget: &ContextBudgetReport, out: &mut Strin
     if budget.is_empty() {
         return;
     }
+    let has_checks = budget.truncated_items.iter().any(|i| i.kind != "excerpt");
+    let has_excerpts = budget.truncated_items.iter().any(|i| i.kind == "excerpt");
     out.push_str("### Packet truncation notice\n");
-    out.push_str(
-        "The following check artifacts exceeded the packet byte budget and were truncated. \
-         If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN` instead of guessing:\n",
-    );
+    match (has_checks, has_excerpts) {
+        (true, true) => {
+            out.push_str(
+                "The following check and source excerpt artifacts exceeded the packet budget and were truncated. \
+                 If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN`; \
+                 if verifying an external citation depends on omitted excerpt text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
+            );
+        }
+        (false, true) => {
+            out.push_str(
+                "The following source excerpts exceeded the packet budget and were truncated or omitted. \
+                 If verifying an external citation depends on omitted excerpt text, mark `EXCERPT_COVERAGE: ABSTAIN` instead of guessing:\n",
+            );
+        }
+        _ => {
+            out.push_str(
+                "The following check artifacts exceeded the packet byte budget and were truncated. \
+                 If auditing a bound check depends on omitted lines, mark `CHECK_AUDIT: ABSTAIN` instead of guessing:\n",
+            );
+        }
+    }
     for item in &budget.truncated_items {
         out.push_str(&format!(
             "- `{}` ({}): included {} of {} bytes\n",
@@ -1618,6 +1891,9 @@ fn compose_prompt_with_corpus(
         bail!("prompt role `{lbl}` requires a target `<claim>` id");
     }
 
+    let cited_sources = claim_id
+        .and_then(|cid| thread.claims.get(cid))
+        .map(|cl| collect_cited_source_metas(ws, thread_slug, cl, role != PromptRole::Referee));
     let ctx = PromptCtx {
         ws,
         ws_eval: &ws_eval,
@@ -1626,6 +1902,7 @@ fn compose_prompt_with_corpus(
         role,
         use_anchors,
         explicit_check_diff_base,
+        cited_sources,
     };
 
     let mut out = String::new();
@@ -1660,7 +1937,22 @@ fn compose_prompt_with_corpus(
             .ok_or_else(|| anyhow!("unknown card `{thread_slug}/{cid}`"))?;
         let st = &eval.states[cid];
         render_target_card_body(&ctx, cid, claim, st, &mut out, &mut corpus, &mut budget);
-        render_target_deps_and_sources(&ctx, cid, claim, &mut emitted_convs, &mut out, &mut corpus);
+        let excerpt_shared_convs = render_target_deps_and_sources(
+            &ctx,
+            cid,
+            claim,
+            &mut emitted_convs,
+            &mut out,
+            &mut corpus,
+            &mut budget,
+        );
+        render_used_macro_expansions(
+            &ctx,
+            &emitted_convs,
+            &excerpt_shared_convs,
+            &mut out,
+            &mut corpus,
+        );
         render_target_checks_and_history(&ctx, cid, claim, st, &mut out, &mut corpus, &mut budget);
     }
 

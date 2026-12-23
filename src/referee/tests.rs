@@ -2706,3 +2706,178 @@ fn referee_packet_exposes_check_stdout_tail_and_context_budget_report() {
     // HITL compose_prompt must NOT advertise autocrank-eval blocks.
     assert!(!prompt.contains("autocrank-eval"));
 }
+
+#[test]
+fn referee_prompt_rosetta_scoping_override_deltas_macros_fix_hint_and_excerpt_budget() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "prompt-hygiene", "t1", VerificationMode::Hybrid).unwrap();
+
+    // Shared conventions:
+    // - `frob`: multi-paper Rosetta (`kott5` + unrelated `milne-2017`) AND a custom macro `\fM`
+    // - `unlinked_ambient`: has macro `\uA` that must NOT leak into blind Referee
+    crate::workspace::add_shared_convention(
+        root,
+        "frob",
+        "$F$",
+        "Geometric Frobenius",
+        Some(("\\fM".into(), "\\mathfrak{M}".into())),
+        Some("$D/E$ in kott5 §8; $X/Y$ in Milne 2017".into()),
+    )
+    .unwrap();
+    crate::workspace::add_shared_convention(
+        root,
+        "unlinked_ambient",
+        "$U$",
+        "Ambient unlinked object",
+        Some(("\\uA".into(), "\\mathcal{U}_{\\mathrm{amb}}".into())),
+        None,
+    )
+    .unwrap();
+    // Thread `t1` overrides `frob` semantically (`Arithmetic Frobenius`)!
+    crate::workspace::add_convention(
+        root,
+        "t1",
+        "frob",
+        "$F$",
+        "Arithmetic Frobenius (thread override)",
+        Some(("\\fM".into(), "\\mathfrak{M}".into())),
+        Some("$D/E$ in kott5 §8; $X/Y$ in Milne 2017".into()),
+    )
+    .unwrap();
+
+    // Register `kott5` source and two excerpts: direct `thm1` (citing `frob`) + huge `ctx-huge` (flagged suspect).
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("kott5"),
+            kind: crate::model::SourceKind::Paper,
+            citation: "Kottwitz, Points on some Shimura varieties, 1992",
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    let huge_body = format!(
+        "Standing setup for Kottwitz.\n{}",
+        "Long lemma line about Shimura varieties. ".repeat(900)
+    );
+    crate::library::create_excerpt_with_meta(
+        root,
+        "kott5",
+        "Huge Standing Setup",
+        crate::library::CreateExcerptOpts {
+            slug: Some("ctx-huge"),
+            locator: Some("§1"),
+            body: Some(&huge_body),
+            conventions: &["frob".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    crate::library::set_excerpt_suspect(root, "kott5", "ctx-huge", true).unwrap();
+    crate::library::create_excerpt_with_meta(
+        root,
+        "kott5",
+        "Main Kottwitz Lemma",
+        crate::library::CreateExcerptOpts {
+            slug: Some("thm1"),
+            locator: Some("§8"),
+            body: Some("In $\\fM$, the quotient $D/E$ is finite."),
+            context: &["ctx-huge".to_string()],
+            conventions: &["frob".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Card `c1` links `frob` and cites `kott5#thm1`, uses `\fM` and also mentions `\uA` without linking `unlinked_ambient`.
+    create_card(root, "t1", "c1", "Kottwitz application", CardKind::Claim).unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Kottwitz application\"\nconventions = [\"frob\"]\nsources = [\"kott5#thm1\"]\n+++\n\n## Statement\n\nOver $\\fM$ and $\\uA$, the count is finite.\n\n## Proof\n\nApply `kott5#thm1`.\n",
+    )
+    .unwrap();
+    // Card `c_empty` has `conventions = []` and uses `\uA` to verify Fix/Context hint without dumping all definitions.
+    create_card(root, "t1", "c-empty", "Unlinked card", CardKind::Claim).unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c-empty.md"),
+        "+++\ntitle = \"Unlinked card\"\n+++\n\n## Statement\n\nConsider $\\uA$.\n\n## Proof\n\nTrivial.\n",
+    )
+    .unwrap();
+
+    let ws = Workspace::load(root).unwrap();
+    let (prompt, corpus, budget) =
+        compose_referee_packet_with_budget(&ws, "t1", "c1", None).unwrap();
+
+    // 1. Scoped Rosetta: keeps `kott5 §8` and strips unrelated `Milne 2017`!
+    assert!(prompt.contains("$D/E$ in kott5 §8"), "prompt:\n{prompt}");
+    assert!(
+        !prompt.contains("Milne 2017"),
+        "unrelated paper Rosetta clause must be stripped:\n{prompt}"
+    );
+
+    // 2. Thread-vs-root override delta banner fires without double-emitting root bullet.
+    assert!(
+        prompt.contains("### Convention override deltas (thread vs cited excerpts)"),
+        "expected override delta banner:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("### Shared conventions referenced by cited excerpts"),
+        "overridden root convention must not be double-emitted:\n{prompt}"
+    );
+
+    // 3. Selective `katex_macro`: expands in-scope `\fM`, NEVER leaks unlinked `\uA`!
+    assert!(
+        prompt.contains("### Macro expansions used in this packet")
+            && prompt.contains("`\\fM` := `\\mathfrak{M}`"),
+        "in-scope used macro must be expanded:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("\\mathcal{U}_{\\mathrm{amb}}"),
+        "unlinked ambient convention macro must NOT leak into blind Referee:\n{prompt}"
+    );
+
+    // 4. Bounded excerpt closure tracks truncation in budget & instructs EXCERPT_COVERAGE: ABSTAIN,
+    //    while keeping the flagged [SUSPECT] header anchored under EX.
+    assert!(
+        budget
+            .truncated_items
+            .iter()
+            .any(|t| t.kind == "excerpt" && t.label == "kott5#ctx-huge"),
+        "expected huge context excerpt to be recorded in ContextBudgetReport: {budget:?}"
+    );
+    assert!(prompt.contains("EXCERPT_COVERAGE: ABSTAIN"));
+    assert!(
+        !prompt.contains("CHECK_AUDIT: ABSTAIN\n"),
+        "excerpt-only truncation must not emit check-only abstain header"
+    );
+    assert!(
+        corpus
+            .section_lines("EX")
+            .unwrap_or(&[])
+            .iter()
+            .any(|l| l.contains("kott5#ctx-huge") && l.contains("SUSPECT")),
+        "suspect context excerpt header must stay anchored under EX even when truncated"
+    );
+
+    // 5. Fix/Context on card with `conventions = []` does NOT dump full convention definitions,
+    //    and surfaces the compact unlinked-keys hint prioritizing macro-matched `unlinked_ambient`.
+    for role in [PromptRole::Fix, PromptRole::Context] {
+        let p = compose_prompt(&ws, "t1", Some("c-empty"), role).unwrap();
+        assert!(
+            !p.contains("Ambient unlinked object"),
+            "{role:?} must not dump full definitions of unlinked conventions:\n{p}"
+        );
+        assert!(
+            p.contains("Available unlinked convention keys")
+                && p.contains("`unlinked_ambient` (macro used)"),
+            "{role:?} must include compact macro-prioritized unlinked hint:\n{p}"
+        );
+    }
+}
