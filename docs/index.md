@@ -1,4 +1,4 @@
-[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
+[Home](./index.md) · [Getting started](./getting-started.md) · [Cards & sources](./cards.md) · [Spools](./spools.md) · [Workflows](./workflows.md) · [Agents](./agents.md) · [Web app](./workbench.md) · [Sharing](./sharing.md) · [CLI reference](./cli-reference.md)
 
 # autocrank
 
@@ -32,6 +32,7 @@ Pull in arXiv papers, DOIs, `.bib` files, Stacks/Kerodon/Mathlib references, loc
 
 - [Getting started](./getting-started.md): install `autocrank`, initialize a workspace, and wire up Python, Sage, or Lean 4.
 - [Cards & sources](./cards.md): direct guide to Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`), Library cards (`SRC`), states, visual cues, and automation vs human-only actions.
+- [Spools](./spools.md): build, import, and convert read-only reference packs (`autocrank spool pack`, `autocrank spool import`, and the Stacks Project reference converter).
 - [Workflows](./workflows.md): the 4-step daily loop, five ways to work (from zero AI to coding agents), reading papers, checks, and blind audits.
 - [Agents](./agents.md): point Claude Code, OpenAI Codex, or Antigravity at your math repo using the seven built-in skills and deterministic hooks.
 - [Web app](./workbench.md): tour of the Board and Project Map, Card modal, Lab, Conventions, Manuscript editor, Library verifier, and themes.

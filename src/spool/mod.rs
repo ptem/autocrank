@@ -1,9 +1,11 @@
 pub mod builder;
+pub mod import;
 pub mod reader;
 pub mod schema;
 pub mod store;
 
 pub use builder::{BuiltSpoolSummary, SpoolBuildSpec, build_spool_file};
+pub use import::{SpoolImportOptions, import_spool_from_jsonl};
 pub use reader::SpoolReader;
 pub use schema::*;
 pub use store::{

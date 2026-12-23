@@ -132,6 +132,29 @@ pub(crate) enum SpoolAction {
         #[arg(long)]
         timestamp: Option<String>,
     },
+    /// Build a deterministic `.spool` file from a JSONL interchange stream (use `-` for stdin)
+    Import {
+        /// Input JSONL file path, or `-` to read from stdin
+        input: PathBuf,
+        /// Output `.spool` file path
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Override canonical pack name (defaults to `manifest` record)
+        #[arg(long)]
+        name: Option<String>,
+        /// Override pack kind (`corpus` or `cards`, defaults to `manifest` record)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Override version string (defaults to `manifest` record)
+        #[arg(long)]
+        version: Option<String>,
+        /// Deterministic build timestamp override (e.g. `0` or ISO-8601)
+        #[arg(long)]
+        timestamp: Option<String>,
+        /// Fail if any `dep` or `link` edge references an unknown item ID
+        #[arg(long = "strict-edges")]
+        strict_edges: bool,
+    },
     /// Human-only: mark a mounted `cards` spool as `trusted` (or revert with `--revoke`)
     Trust {
         /// Mount name in `spools.toml`
@@ -152,8 +175,64 @@ pub(crate) async fn run_spool_command(
     cli_root: Option<PathBuf>,
     action: SpoolAction,
 ) -> Result<()> {
+    if let SpoolAction::Import {
+        input,
+        out,
+        name,
+        kind,
+        version,
+        timestamp,
+        strict_edges,
+    } = action
+    {
+        let opts = crate::spool::SpoolImportOptions {
+            name,
+            kind,
+            version,
+            built_at: timestamp,
+            strict_edges,
+        };
+        let rep = if input.as_os_str() == "-" {
+            let stdin = std::io::stdin();
+            crate::spool::import_spool_from_jsonl(stdin.lock(), &out, &opts)?
+        } else {
+            let f = std::fs::File::open(&input)
+                .map_err(|e| anyhow!("open `{}`: {e}", input.display()))?;
+            crate::spool::import_spool_from_jsonl(std::io::BufReader::new(f), &out, &opts)?
+        };
+        println!(
+            "Imported `{}` ({}, v{}) -> {} ({} items, {} scopes, {} deps, {} links, {} ext refs, {} retired, sha256 {}, content {})",
+            rep.pack_name,
+            rep.kind,
+            rep.version,
+            out.display(),
+            rep.summary.exported_items,
+            rep.scopes,
+            rep.deps,
+            rep.links,
+            rep.external_refs,
+            rep.retired,
+            &rep.summary.file_sha256[..12],
+            &rep.summary.content_hash[..12.min(rep.summary.content_hash.len())]
+        );
+        if rep.dropped_edges > 0 {
+            eprintln!(
+                "Note: dropped {} edge(s) pointing to items outside this spool.",
+                rep.dropped_edges
+            );
+        }
+        for flag in &rep.scan_flags {
+            eprintln!("[WARN] scan flag: {flag}");
+        }
+        println!(
+            "Mount in any workspace:\n  autocrank spool add {}",
+            out.display()
+        );
+        return Ok(());
+    }
     let root = resolve_root(cli_root)?;
     match action {
+        SpoolAction::Import { .. } => unreachable!(),
         SpoolAction::Add {
             target,
             mount_as,
@@ -623,8 +702,12 @@ pub(crate) fn run_neighbors_command(
             if want_link && want_out {
                 for l in reader.list_links(cur)? {
                     if visited.insert(l.to_id.clone()) {
+                        let title = reader
+                            .get_item(&l.to_id)?
+                            .map(|i| i.title)
+                            .unwrap_or_default();
                         println!(
-                            "  [hop {hop} out link] @{mount}/{}  ({})",
+                            "  [hop {hop} out link] @{mount}/{}  ({})  {title}",
                             l.to_id, l.relation
                         );
                         next.push(l.to_id);
@@ -634,8 +717,12 @@ pub(crate) fn run_neighbors_command(
             if want_link && want_in {
                 for l in reader.list_reverse_links(cur)? {
                     if visited.insert(l.from_id.clone()) {
+                        let title = reader
+                            .get_item(&l.from_id)?
+                            .map(|i| i.title)
+                            .unwrap_or_default();
                         println!(
-                            "  [hop {hop} in  link] @{mount}/{}  ({})",
+                            "  [hop {hop} in  link] @{mount}/{}  ({})  {title}",
                             l.from_id, l.relation
                         );
                         next.push(l.from_id);
