@@ -194,14 +194,6 @@ pub struct SourceDetailPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SpoolCatalogItem {
-    pub alias: String,
-    pub display_name: String,
-    pub kind: String,
-    pub summary: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct SpoolMountSummary {
     pub mount: String,
     pub pack_name: String,
@@ -246,7 +238,6 @@ pub struct LibraryWorkspaceSnapshot {
     pub spools: Vec<SpoolMountSummary>,
     pub cited_spools: Vec<CitedSpoolItemSummary>,
     pub missing_spool_count: usize,
-    pub spool_catalog: Vec<SpoolCatalogItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -798,15 +789,6 @@ fn build_library_snapshot_inner(
     }
     let (spools, cited_spools, missing_spool_count) =
         build_spools_snapshot_data(ws, eval, &card_href, &mut etag_buf);
-    let spool_catalog: Vec<SpoolCatalogItem> = crate::spool::BUILTIN_SPOOL_CATALOG
-        .iter()
-        .map(|e| SpoolCatalogItem {
-            alias: e.alias.to_string(),
-            display_name: e.display_name.to_string(),
-            kind: e.kind.to_string(),
-            summary: e.summary.to_string(),
-        })
-        .collect();
     LibraryWorkspaceSnapshot {
         version_etag: crate::merkle::sha256_bytes(etag_buf.as_bytes())[..16].to_string(),
         active_thread: active_thread.slug.clone(),
@@ -822,7 +804,6 @@ fn build_library_snapshot_inner(
         spools,
         cited_spools,
         missing_spool_count,
-        spool_catalog,
     }
 }
 

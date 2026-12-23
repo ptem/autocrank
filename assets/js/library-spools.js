@@ -160,22 +160,20 @@
     });
   }
 
-  function renderEmptyCatalogHtml(st) {
-    var cat = (st.snap && st.snap.spool_catalog) || [];
-    var catRows = cat.map(function (c) {
-      return '<div class="lib-spool-cat-card">'
-        + '<div class="lib-spool-cat-head"><strong>' + esc(c.display_name) + '</strong> <span class="mono small muted">' + esc(c.kind) + "</span></div>"
-        + '<div class="small muted">' + esc(c.summary) + "</div>"
-        + (!st.readOnly
-          ? '<button type="button" class="ctrl-xs" data-spool-install="' + esc(c.alias) + '">Add ' + esc(c.alias) + "</button>"
-          : '<code class="mono small">autocrank spool add ' + esc(c.alias) + "</code>")
-        + "</div>";
-    }).join("");
+  function renderEmptySpoolsHtml(st) {
+    var addCta = !st.readOnly
+      ? '<div class="lib-spools-empty-actions"><button type="button" class="ctrl-sm primary" data-lib-add-open="1">+ Add spool</button></div>'
+      : "";
     return '<div class="lib-spools-empty-bed">'
       + '<div class="lib-spools-empty-inner">'
       + '<div class="lib-spools-empty-title">No spools mounted in this workspace</div>'
-      + '<div class="small muted">Spools are read-only reference packs. Add one from the catalog, paste an HTTPS URL, or point to a local <code>.spool</code> file.</div>'
-      + '<div class="lib-spool-cat-grid">' + catRows + "</div>"
+      + '<div class="small muted">Spools are read-only reference packs built from settled threads or external math corpora. Point to a local <code>.spool</code> file or an HTTPS URL.</div>'
+      + addCta
+      + '<div class="lib-spools-empty-cli">'
+      + '<div class="small muted">Pack one of your settled threads to share across workspaces:</div>'
+      + '<code class="mono small">autocrank spool pack &lt;thread&gt; -o pack.spool</code>'
+      + '<code class="mono small">autocrank spool add ./pack.spool</code>'
+      + "</div>"
       + "</div></div>";
   }
 
@@ -211,7 +209,7 @@
     var spools = (st.snap && st.snap.spools) || [];
     var cited = (st.snap && st.snap.cited_spools) || [];
     if (!spools.length) {
-      return renderEmptyCatalogHtml(st);
+      return renderEmptySpoolsHtml(st);
     }
     if (ui.activeMount === "__cited__") {
       if (!cited.length) {
@@ -425,7 +423,7 @@
     });
 
     var bodyHtml = !spools.length
-      ? renderEmptyCatalogHtml(st)
+      ? renderEmptySpoolsHtml(st)
       : '<div class="lib-spools-grid">'
         + '<aside class="lib-spools-rail" id="lib-spools-rail">' + railRows + "</aside>"
         + '<section class="lib-spools-center">'
@@ -440,7 +438,7 @@
 
     return '<div class="lib-spools-shell" id="lib-spools-shell">'
       + '<div class="lib-spools-subbar">'
-      + '<span class="small muted">Spools are read-only reference packs like Stacks Project, nLab, or settled threads.</span>'
+      + '<span class="small muted">Spools are read-only reference packs built from settled threads or external math corpora.</span>'
       + "</div>"
       + banner
       + bodyHtml
@@ -509,22 +507,6 @@
           } else if (typeof L.showToast === "function") {
             L.showToast(refVal);
           }
-          return;
-        }
-        var instBtn = t.closest && t.closest("[data-spool-install]");
-        if (instBtn) {
-          var alias = instBtn.getAttribute("data-spool-install");
-          instBtn.disabled = true;
-          postFormJson("/library/spools/add", { target: alias, t: st.activeThread || "" })
-            .then(function (d) {
-              ui.searchLoaded = false;
-              if (typeof L.showToast === "function") L.showToast(d.message || "Spool added");
-              if (typeof L.fetchSnapshotState === "function") L.fetchSnapshotState({ force: true });
-            })
-            .catch(function (err) {
-              instBtn.disabled = false;
-              if (typeof L.showToast === "function") L.showToast(err.message);
-            });
           return;
         }
         var fetchBtn = t.closest && t.closest("[data-spool-fetch-all]");
@@ -664,15 +646,4 @@
       window.Autocrank.renderMath(host);
     }
   };
-
-  // Wire catalog quick-fill buttons inside #lib-add-dialog
-  document.addEventListener("click", function (ev) {
-    var qBtn = ev.target && ev.target.closest && ev.target.closest("[data-spool-quick]");
-    if (!qBtn) return;
-    var inp = document.getElementById("lib-add-spool-target");
-    if (inp) {
-      inp.value = qBtn.getAttribute("data-spool-quick") || "";
-      inp.focus();
-    }
-  });
 })();

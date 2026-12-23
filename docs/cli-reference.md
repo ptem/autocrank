@@ -102,7 +102,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 
 | Command | What it does |
 | --- | --- |
-| `autocrank spool add <alias\|url\|file.spool> [--as <name>] [--note "<text>"]` | Cache a read-only SQLite `.spool` pack by SHA-256 in `~/.local/share/autocrank/spools`, verify its logical `content_hash`, scan text fields, and register it in `spools.toml`. |
+| `autocrank spool add <file.spool\|url> [--as <name>] [--note "<text>"]` | Cache a read-only SQLite `.spool` pack by SHA-256 in `~/.local/share/autocrank/spools`, verify its logical `content_hash`, scan text fields, and register it in `spools.toml`. |
 | `autocrank spool list [--json]` | List mounted spools in `spools.toml` with kind, version, trust level, cited pin count, and local hydration state. |
 | `autocrank spool fetch [name] [--from <dir>...] [--offline]` | Hydrate missing `.spool` blobs from `--from` directories (matching exact `file_sha256` regardless of filename) or declared HTTPS `sources` URLs. |
 | `autocrank spool update <name> [--from <file.spool>] [--dry-run]` | Update a mounted spool (human-only without `--dry-run`) and print a statement, convention, and retired-item diff alongside affected `STALE` and `LOCKED` cards. |

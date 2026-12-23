@@ -296,35 +296,3 @@ pub struct SpoolSymbolHit {
     pub typst: String,
     pub definition: String,
 }
-
-/// Built-in well-known catalog metadata for quick discovery in UI and CLI.
-#[derive(Debug, Clone, Copy)]
-pub struct SpoolCatalogEntry {
-    pub alias: &'static str,
-    pub display_name: &'static str,
-    pub kind: &'static str,
-    pub summary: &'static str,
-    pub default_url: &'static str,
-}
-
-pub const BUILTIN_SPOOL_CATALOG: &[SpoolCatalogEntry] = &[
-    SpoolCatalogEntry {
-        alias: "stacks",
-        display_name: "The Stacks Project",
-        kind: "corpus",
-        summary: "Algebraic geometry reference corpus indexed by 4-character tags.",
-        default_url: "https://stacks.math.columbia.edu/spools/stacks-latest.spool",
-    },
-    SpoolCatalogEntry {
-        alias: "nlab",
-        display_name: "nLab",
-        kind: "corpus",
-        summary: "Category theory, homotopy theory, and mathematical physics wiki corpus.",
-        default_url: "https://ncatlab.org/spools/nlab-latest.spool",
-    },
-];
-
-pub fn find_catalog_entry(alias: &str) -> Option<&'static SpoolCatalogEntry> {
-    let low = alias.trim().to_ascii_lowercase();
-    BUILTIN_SPOOL_CATALOG.iter().find(|e| e.alias == low)
-}

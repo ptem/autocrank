@@ -8,10 +8,9 @@ use crate::model::{
 };
 use crate::spool::{
     BuiltSpoolSummary, SpoolBody, SpoolBuildSpec, SpoolDep, SpoolItem, SpoolReader, SpoolScope,
-    SpoolSymbol, build_spool_file, download_spool_url_into_store, find_catalog_entry,
-    find_hydrated_spool_blob, find_local_spool_by_sha256, hash_file_sha256,
-    install_spool_file_into_store, open_mounted_spool, remove_spool_pins, save_spool_pins,
-    save_spools_config,
+    SpoolSymbol, build_spool_file, download_spool_url_into_store, find_hydrated_spool_blob,
+    find_local_spool_by_sha256, hash_file_sha256, install_spool_file_into_store,
+    open_mounted_spool, remove_spool_pins, save_spool_pins, save_spools_config,
 };
 use crate::workspace::{
     CardLinkField, ConventionEntryInput, Workspace, create_card_with_seed, update_claim_link,
@@ -97,7 +96,7 @@ fn pin_from_item(reader: &SpoolReader, item: &SpoolItem) -> SpoolPinEntry {
     }
 }
 
-/// Add a `.spool` (built-in alias, public HTTPS URL, or local file) into the content-addressed
+/// Add a `.spool` (public HTTPS URL or local file) into the content-addressed
 /// machine store and register `[spools.<mount>]` in `spools.toml`.
 pub async fn spool_add(
     root: &Path,
@@ -110,16 +109,14 @@ pub async fn spool_add(
         bail!("spool target cannot be empty");
     }
     let mut source_urls: Vec<String> = Vec::new();
-    let (file_sha256, blob_path) = if let Some(cat) = find_catalog_entry(trimmed) {
-        source_urls.push(cat.default_url.to_string());
-        download_spool_url_into_store(cat.default_url, None).await?
-    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        source_urls.push(trimmed.to_string());
-        download_spool_url_into_store(trimmed, None).await?
-    } else {
-        let local_path = PathBuf::from(trimmed);
-        install_spool_file_into_store(&local_path)?
-    };
+    let (file_sha256, blob_path) =
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            source_urls.push(trimmed.to_string());
+            download_spool_url_into_store(trimmed, None).await?
+        } else {
+            let local_path = PathBuf::from(trimmed);
+            install_spool_file_into_store(&local_path)?
+        };
 
     let reader = SpoolReader::open(&blob_path)?;
     let mf = reader.manifest().clone();
