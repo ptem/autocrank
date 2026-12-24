@@ -7,6 +7,8 @@ window.Autocrank.syncTopbarThread = function (target) {
   try { sessionStorage.setItem("autocrank_last_thread", target); } catch (_) {}
   var enc = encodeURIComponent(target);
   sel.value = target;
+  sel.setAttribute("data-prev-thread", target);
+  Array.from(sel.options).forEach(function (o) { o.defaultSelected = o.value === target; });
   var selOpt = sel.options[sel.selectedIndex];
   var modeEl = document.querySelector("header.topbar .topbar-meta > span:first-child");
   if (selOpt && modeEl && selOpt.getAttribute("data-mode")) {
@@ -105,24 +107,26 @@ window.Autocrank.syncBoardScope = function () {
 window.Autocrank.switchThread = function (sel) {
   if (!sel || !sel.value) return;
   var next = sel.value;
+  var curOpt = sel.querySelector("option[selected]");
+  var prev = sel.getAttribute("data-prev-thread") || (curOpt ? curOpt.value : "");
   var enc = encodeURIComponent(next);
   var activeTab = sel.getAttribute("data-active-tab") || "";
   var isStatic = !!(document.body && document.body.hasAttribute("data-static-export")) || location.protocol === "file:";
   var p = location.pathname || "";
 
+  if (window.Autocrank.dirty) {
+    if (!window.confirm("You have unsaved edits. Discard them and switch threads?")) {
+      if (prev) sel.value = prev;
+      return;
+    }
+    window.Autocrank.clearAllDirtyScopes();
+  }
+
+  sel.setAttribute("data-prev-thread", next);
   if ((activeTab === "library" || /^\/library(\/|$)/.test(p)) && !isStatic && typeof window.Autocrank.syncLibraryThread === "function") {
     try { sessionStorage.setItem("autocrank_last_thread", next); } catch (_) {}
     window.Autocrank.syncLibraryThread();
     return;
-  }
-
-  if (window.Autocrank.dirty) {
-    if (!window.confirm("You have unsaved edits. Discard them and switch threads?")) {
-      var curOpt = sel.querySelector("option[selected]");
-      if (curOpt) sel.value = curOpt.value;
-      return;
-    }
-    window.Autocrank.clearAllDirtyScopes();
   }
 
   if (!isStatic) {

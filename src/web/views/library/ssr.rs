@@ -13,7 +13,6 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
         r#"<dialog id="lib-full-modal" class="lib-full-dialog" data-no-dirty="1" aria-labelledby="lib-fm-title"></dialog>
 <dialog id="lib-modal" class="confirm-dialog lib-add-dialog" data-no-dirty="1" aria-labelledby="lib-modal-title"></dialog>
 <div class="lib-menu-pop" id="lib-action-menu" role="menu" hidden></div>
-<div class="lib-conv-pop" id="lib-conv-popover" role="tooltip" hidden></div>
 <div class="lib-toast" id="lib-toast" role="status" aria-live="polite" hidden></div>"#,
     );
     if mode.is_read_only() {

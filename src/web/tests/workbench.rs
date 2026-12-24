@@ -751,7 +751,7 @@ provenance = "abstract_only"
     // 2. Board uses SRC? badge and updated legend, never TAINT
     let board_html = app.get_ok("/t/t1/graph").await;
     assert!(board_html.contains("SRC?"));
-    assert!(board_html.contains("Stale / Deps / Source"));
+    assert!(board_html.contains("Stale / Caveat / Adopt / Source"));
     assert!(!board_html.contains("Stale / Tainted"));
 
     // 3. Stats page renders Flagged instead of Tainted

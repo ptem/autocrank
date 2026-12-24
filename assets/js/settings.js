@@ -2,7 +2,7 @@
   var PRESETS = {
     dark: {
       "default": { custom_dark_live: "#60a5fa", custom_dark_success: "#4ade80", custom_dark_warning: "#fbbf24", custom_dark_error: "#f87171", custom_dark_brand: "#e85d26" },
-      balmer: { custom_dark_live: "#00efff", custom_dark_success: "#00efff", custom_dark_warning: "#c88cff", custom_dark_error: "#ff5c5c", custom_dark_brand: "#00efff" }
+      balmer: { custom_dark_live: "#7c9eff", custom_dark_success: "#00efff", custom_dark_warning: "#c88cff", custom_dark_error: "#ff5c5c", custom_dark_brand: "#00efff" }
     },
     light: {
       "default": { custom_light_live: "#2563eb", custom_light_success: "#15803d", custom_light_warning: "#854d0e", custom_light_error: "#b91c1c", custom_light_brand: "#c2410c" },

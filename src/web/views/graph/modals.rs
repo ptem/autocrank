@@ -418,7 +418,7 @@ pub(super) fn render_board_footer_and_modals(
         <div class="cb-legend-items">
           <span><i class="cb-dot dot-blocker"></i>Blocker / Gap / Broken</span>
           <span><i class="cb-dot dot-clean"></i>Clean / Verified</span>
-          <span><i class="cb-dot dot-warn"></i>Stale / Deps / Source</span>
+          <span><i class="cb-dot dot-warn"></i>Stale / Caveat / Adopt / Source</span>
           <span><i class="cb-dot dot-muted"></i>Untested</span>
           {live_ref_legend}
           <span>Dashed = cross-thread</span>

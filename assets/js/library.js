@@ -400,7 +400,7 @@
       slots.push(
         '<div class="lib-pdf-page-slot' + (pn === activePg ? " is-target" : "") + '" id="' + esc(idPrefix + pn)
         + '" data-page-num="' + pn + '" data-loaded="0">'
-        + '<div class="lib-pdf-slot-ph"><span class="mono subtle">p. ' + pn + " / " + maxPg + "</span></div></div>"
+        + '<div class="lib-pdf-slot-ph"><span class="mono">p. ' + pn + " / " + maxPg + "</span></div></div>"
       );
     }
     canvas.innerHTML = slots.join("");
@@ -747,9 +747,11 @@
     return params.length ? (base + "?" + params.join("&")) : base;
   };
 
-  L.pdfUrl = function (sid, page) {
+  L.pdfUrl = function (sid, page, externalTab) {
     var st = L.state;
-    var hash = (page != null && page > 0) ? ("#page=" + page + "&toolbar=0&navpanes=0&view=FitH") : "#toolbar=0&navpanes=0&view=FitH";
+    var hash = externalTab
+      ? ((page != null && page > 0) ? ("#page=" + page) : "")
+      : ((page != null && page > 0) ? ("#page=" + page + "&toolbar=0&navpanes=0&view=FitH") : "#toolbar=0&navpanes=0&view=FitH");
     if (st.staticExport) return st.includePdfs ? ((st.staticPrefix || "") + "library/pdf/" + encodeURIComponent(sid) + ".pdf" + hash) : null;
     return "/library/pdf/" + encodeURIComponent(sid) + hash;
   };
@@ -2125,6 +2127,16 @@
         return;
       }
 
+      if (!inInput && !ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+        var fullDlg = L.byId("lib-full-modal");
+        if (fullDlg && fullDlg.open && document.querySelectorAll("dialog[open]").length === 1) {
+          ev.preventDefault();
+          var navBtn = L.byId(ev.key === "ArrowLeft" ? "lib-qv-prev" : "lib-qv-next");
+          if (navBtn && !navBtn.disabled) navBtn.click();
+          return;
+        }
+      }
+
       if (!inInput && !L.isAnyDialogOpen() && ev.altKey && !ev.ctrlKey && !ev.metaKey && st.tab === "spools" && typeof L.handleSpoolsKeydown === "function") {
         if (L.handleSpoolsKeydown(ev)) return;
       }
@@ -2277,7 +2289,7 @@
       st.darkPaper = !st.darkPaper;
       L.savePref("autocrank_lib_dark_paper", st.darkPaper);
       var patchedDark = false;
-      ["lib-doc-canvas", "lib-verify-pdf-stage"].forEach(function (cid) {
+      ["lib-doc-canvas", "lib-verify-doc-canvas"].forEach(function (cid) {
         var c = L.byId(cid);
         if (c) { c.classList.toggle("is-dark-paper", st.darkPaper); patchedDark = true; }
       });
@@ -2285,7 +2297,14 @@
         document.querySelectorAll('[data-act="toggle-dark-paper"]').forEach(function (btn) {
           btn.classList.toggle("active", st.darkPaper);
           btn.setAttribute("aria-pressed", String(st.darkPaper));
-          btn.textContent = st.darkPaper ? "Paper: Dark" : "Paper: Light";
+          var full = btn.querySelector(".lib-full-lbl");
+          var sh = btn.querySelector(".lib-short-lbl");
+          if (full && sh) {
+            full.textContent = st.darkPaper ? "Paper: Dark" : "Paper: Light";
+            sh.textContent = st.darkPaper ? "Dark" : "Light";
+          } else {
+            btn.textContent = st.darkPaper ? "Paper: Dark" : "Paper: Light";
+          }
         });
       } else {
         L.renderAll({ preserveScroll: true, skipUrl: true });
@@ -2346,6 +2365,9 @@
   window.Autocrank.onLibraryThreadChange = function (target) {
     if (!L.state || !target || L.state.activeThread === target) return;
     L.state.activeThread = target;
+    L.state.editingFullKey = null;
+    L.state.editingNoteKey = null;
+    L.state.activeDraft = null;
     if (window.Autocrank.shellConfig) window.Autocrank.shellConfig.activeThread = target;
     L.detailCache.clear();
     L.detailPending.clear();

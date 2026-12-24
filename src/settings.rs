@@ -1374,7 +1374,7 @@ mod tests {
             (
                 "balmer-dark",
                 CUSTOM_THEME_DARK_REF_BG,
-                ["#00efff", "#00efff", "#c88cff", "#ff5c5c", "#00efff"],
+                ["#7c9eff", "#00efff", "#c88cff", "#ff5c5c", "#00efff"],
             ),
             (
                 "default-light",

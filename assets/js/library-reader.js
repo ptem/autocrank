@@ -126,7 +126,7 @@
       var hiresBtn = (canPng && (src.scan_flags.length || src.has_transcript))
         ? '<button type="button" class="ctrl-xs' + (st.hires ? " active" : "") + '" aria-pressed="' + st.hires + '" data-act="toggle-hires" title="300 DPI scan">Hi-res</button>'
         : "";
-      var pdfHref = L.pdfUrl(src.id, activePg);
+      var pdfHref = L.pdfUrl(src.id, activePg, true);
 
       if (o.isVerify) {
         var recPg = (o.verifyEx && o.verifyEx.page_start) || 1;
@@ -140,7 +140,7 @@
           + (pgChanged && !st.readOnly ? '<button type="button" class="ctrl-xs active" data-act="update-ex-page" data-sid="' + esc(src.id) + '" data-slug="' + esc(o.verifyEx.slug) + '" data-pg="' + activePg + '" title="Update recorded page (u)"><span class="lib-full-lbl">Set page to p. ' + activePg + '</span><span class="lib-short-lbl">Use p. ' + activePg + "</span></button>" : "")
           + "</div>"
           + '<div class="lib-doc-head-right">' + hiresBtn + darkToggle
-          + (pdfHref ? '<a class="lib-txt-link" href="' + esc(pdfHref) + '" target="_blank" rel="noopener">New tab &#8599;</a>' : "")
+          + (pdfHref ? '<a class="lib-txt-link" href="' + esc(pdfHref) + '" target="_blank" rel="noopener" title="Open original selectable PDF in new tab"><span class="lib-full-lbl">Open PDF &#8599;</span><span class="lib-short-lbl">PDF &#8599;</span></a>' : "")
           + "</div></div>"
           + '<div class="lib-doc-canvas' + (st.darkPaper ? " is-dark-paper" : "") + (st.hires ? " is-hires" : "") + '" id="lib-verify-doc-canvas">'
           + '<div class="lib-pdf-single-stage lib-pdf-stage" id="lib-verify-pdf-stage" data-pdf-ready="0"></div></div>';
@@ -154,7 +154,7 @@
         + (!st.readOnly ? '<button type="button" class="ctrl-xs" id="lib-doc-add-ex-btn" data-live-pg-btn="1" data-add-ex="' + esc(src.id) + '" data-page="' + activePg + '"><span class="lib-full-lbl">+ Excerpt from p. ' + activePg + '</span><span class="lib-short-lbl">+ p. ' + activePg + "</span></button>" : "")
         + "</div>"
         + '<div class="lib-doc-head-right">' + hiresBtn + darkToggle
-        + (pdfHref ? '<a class="lib-txt-link" href="' + esc(pdfHref) + '" target="_blank" rel="noopener"><span class="lib-full-lbl">New tab &#8599;</span><span class="lib-short-lbl">&#8599;</span></a>' : "")
+        + (pdfHref ? '<a class="lib-txt-link" id="lib-reader-open-pdf" href="' + esc(pdfHref) + '" target="_blank" rel="noopener" title="Open original selectable PDF in new tab"><span class="lib-full-lbl">Open PDF &#8599;</span><span class="lib-short-lbl">PDF &#8599;</span></a>' : "")
         + "</div></div>"
         + '<div class="lib-doc-canvas' + (st.darkPaper ? " is-dark-paper" : "") + (st.hires ? " is-hires" : "") + '" id="lib-doc-canvas"></div>';
     }
@@ -641,6 +641,11 @@
       var full = btn.querySelector(".lib-full-lbl"), sh = btn.querySelector(".lib-short-lbl");
       if (full && sh) { full.textContent = "+ Excerpt from p. " + pgNum; sh.textContent = "+ p. " + pgNum; }
     });
+    var openPdf = L.byId("lib-reader-open-pdf");
+    if (openPdf && src) {
+      var openHref = L.pdfUrl(src.id, pgNum, true);
+      if (openHref) openPdf.setAttribute("href", openHref);
+    }
   };
 
   L.scrollReaderDocToPage = function (pgNum) {
@@ -989,7 +994,7 @@
     fm.page = curPg;
     var exs = L.orderedExcerpts(src);
     var canPng = !!(st.snap.pdf_png_available && !st.staticExport);
-    var pdfHref = L.pdfUrl(src.id, curPg);
+    var pdfHref = L.pdfUrl(src.id, curPg, true);
 
     dlg.innerHTML = '<div class="lib-qv-shell">'
       + '<div class="lib-qv-head">'
@@ -1007,7 +1012,7 @@
       + '<div class="lib-qv-right">'
       + (!st.readOnly && src.scan_flags.length ? '<button type="button" class="ctrl-xs warn-b" data-confirm-clear-flags="' + esc(src.id) + '">Clear scan note</button>' : "")
       + (canPng ? '<button type="button" class="ctrl-xs' + (st.darkPaper ? " active" : "") + '" id="lib-qv-dark-btn" aria-pressed="' + st.darkPaper + '" data-act="toggle-dark-paper-modal">' + (st.darkPaper ? "Paper: Dark" : "Paper: Light") + "</button>" : "")
-      + (pdfHref ? '<a class="ctrl-xs ghost lib-link-ctrl" id="lib-qv-newtab" href="' + esc(pdfHref) + '" target="_blank" rel="noopener">New tab &#8599;</a>' : "")
+      + (pdfHref ? '<a class="ctrl-xs ghost lib-link-ctrl" id="lib-qv-newtab" href="' + esc(pdfHref) + '" target="_blank" rel="noopener" title="Open original selectable PDF in new tab">Open PDF &#8599;</a>' : "")
       + (st.staticExport
           ? '<a class="ctrl-xs primary lib-link-ctrl" href="' + esc(L.sourceUrl(src.id, fm.slug, "reader")) + '">Open in Excerpts</a>'
           : '<button type="button" class="ctrl-xs primary" id="lib-qv-reader-btn" data-open-reader="' + esc(src.id) + '" data-pg="' + curPg + '"' + (fm.slug ? (' data-slug="' + esc(fm.slug) + '"') : "") + '>Open in Excerpts</button>')
@@ -1022,7 +1027,7 @@
       var prev = L.byId("lib-qv-prev"); if (prev) { prev.setAttribute("data-modal-pg", String(vis - 1)); prev.disabled = vis <= 1; }
       var next = L.byId("lib-qv-next"); if (next) { next.setAttribute("data-modal-pg", String(vis + 1)); next.disabled = !!(maxPg && vis >= maxPg); }
       var rb = L.byId("lib-qv-reader-btn"); if (rb) rb.setAttribute("data-pg", String(vis));
-      var nt = L.byId("lib-qv-newtab"); if (nt) nt.setAttribute("href", L.pdfUrl(src.id, vis) || "#");
+      var nt = L.byId("lib-qv-newtab"); if (nt) nt.setAttribute("href", L.pdfUrl(src.id, vis, true) || "#");
     };
 
     var canvas = L.byId("lib-qv-canvas");

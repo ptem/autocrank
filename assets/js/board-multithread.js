@@ -564,19 +564,32 @@
     window.addEventListener("mouseup", function () {
       dragging = false;
     });
+    function zoomAt(factor, cx, cy) {
+      var next = Math.max(0.35, Math.min(1.6, scale * factor));
+      var ratio = next / scale;
+      tx = cx - (cx - tx) * ratio;
+      ty = cy - (cy - ty) * ratio;
+      scale = next;
+      applyTransform();
+    }
+
     vp.addEventListener(
       "wheel",
       function (ev) {
         ev.preventDefault();
-        var rect = vp.getBoundingClientRect();
-        var mx = ev.clientX - rect.left;
-        var my = ev.clientY - rect.top;
-        var factor = ev.deltaY < 0 ? 1.1 : 0.9;
-        var next = Math.max(0.35, Math.min(1.6, scale * factor));
-        tx = mx - (mx - tx) * (next / scale);
-        ty = my - (my - ty) * (next / scale);
-        scale = next;
-        applyTransform();
+        if (ev.ctrlKey || ev.metaKey) {
+          if (!ev.deltaY) return;
+          var rect = vp.getBoundingClientRect();
+          var factor = ev.deltaMode !== 0
+            ? (ev.deltaY < 0 ? 1.12 : 0.89)
+            : Math.exp(-Math.max(-60, Math.min(60, ev.deltaY)) * 0.01);
+          zoomAt(factor, ev.clientX - rect.left, ev.clientY - rect.top);
+        } else {
+          var mult = ev.deltaMode === 1 ? 28 : (ev.deltaMode === 2 ? 240 : 1);
+          tx -= ev.deltaX * mult;
+          ty -= ev.deltaY * mult;
+          applyTransform();
+        }
       },
       { passive: false }
     );
@@ -586,19 +599,24 @@
     var zfit = qs("#pm-zoom-fit");
     if (zin)
       zin.addEventListener("click", function () {
-        scale = Math.min(1.6, scale * 1.15);
-        applyTransform();
+        var rect = vp.getBoundingClientRect();
+        zoomAt(1.15, rect.width * 0.5, rect.height * 0.5);
       });
     if (zout)
       zout.addEventListener("click", function () {
-        scale = Math.max(0.35, scale / 1.15);
-        applyTransform();
+        var rect = vp.getBoundingClientRect();
+        zoomAt(1 / 1.15, rect.width * 0.5, rect.height * 0.5);
       });
     if (zfit) zfit.addEventListener("click", fitMap);
 
     var findEl = qs("#pm-find");
     if (findEl) {
       findEl.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          findEl.blur();
+          return;
+        }
         if (ev.key !== "Enter") return;
         var q = findEl.value.trim().toLowerCase();
         if (!q) return;
