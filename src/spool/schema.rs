@@ -416,6 +416,8 @@ pub struct SpoolSearchPage {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capped_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facets_by_mount: Option<BTreeMap<String, SpoolFacets>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

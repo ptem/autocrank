@@ -260,7 +260,8 @@ pub async fn api_spools_search_handler(
             })
         })
         .collect();
-    Ok(Json(serde_json::json!({
+    let inline_facets = page.facets_by_mount.map(merge_facets_json);
+    let mut payload = serde_json::json!({
         "query": query_trimmed,
         "spool": spool_filter,
         "kind": filters.kind,
@@ -271,8 +272,49 @@ pub async fn api_spools_search_handler(
         "capped_total": page.capped_total,
         "has_more": page.has_more,
         "hits": rows,
-    }))
-    .into_response())
+    });
+    if let Some(f) = inline_facets
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("facets".to_string(), f);
+    }
+    Ok(Json(payload).into_response())
+}
+
+fn merge_facets_json(
+    by_mount: std::collections::BTreeMap<String, crate::spool::SpoolFacets>,
+) -> serde_json::Value {
+    let mut kind_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut chap_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut chap_by_mount: std::collections::BTreeMap<String, Vec<(String, usize)>> =
+        std::collections::BTreeMap::new();
+    for (mount, f) in by_mount {
+        for (k, c) in f.kinds {
+            *kind_counts.entry(k).or_insert(0) += c;
+        }
+        let mut m_chaps = Vec::new();
+        for (ch, c) in f.chapters {
+            *chap_counts.entry(ch.clone()).or_insert(0) += c;
+            m_chaps.push((ch, c));
+        }
+        if !m_chaps.is_empty() {
+            m_chaps.sort_by_key(|a| a.0.to_ascii_lowercase());
+            m_chaps.truncate(300);
+            chap_by_mount.insert(mount, m_chaps);
+        }
+    }
+    let mut kinds: Vec<(String, usize)> = kind_counts.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut chapters: Vec<(String, usize)> = chap_counts.into_iter().collect();
+    chapters.sort_by_key(|a| a.0.to_ascii_lowercase());
+    chapters.truncate(500);
+    serde_json::json!({
+        "kinds": kinds,
+        "chapters": chapters,
+        "chapters_by_mount": chap_by_mount,
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -363,42 +405,16 @@ pub async fn api_spools_facets_handler(
         });
     }
 
-    let mut kind_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    let mut chap_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    let mut chap_by_mount: std::collections::BTreeMap<String, Vec<(String, usize)>> =
+    let mut by_mount: std::collections::BTreeMap<String, crate::spool::SpoolFacets> =
         std::collections::BTreeMap::new();
     while let Some(res) = join_set.join_next().await {
         if let Ok(Some((mount, f))) = res {
-            for (k, c) in f.kinds {
-                *kind_counts.entry(k).or_insert(0) += c;
-            }
-            let mut m_chaps = Vec::new();
-            for (ch, c) in f.chapters {
-                *chap_counts.entry(ch.clone()).or_insert(0) += c;
-                m_chaps.push((ch, c));
-            }
-            if !m_chaps.is_empty() {
-                m_chaps.sort_by_key(|a| a.0.to_ascii_lowercase());
-                m_chaps.truncate(300);
-                chap_by_mount.insert(mount, m_chaps);
-            }
+            by_mount.insert(mount, f);
         }
     }
     cancel_guard.disarm();
 
-    let mut kinds: Vec<(String, usize)> = kind_counts.into_iter().collect();
-    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut chapters: Vec<(String, usize)> = chap_counts.into_iter().collect();
-    chapters.sort_by_key(|a| a.0.to_ascii_lowercase());
-    chapters.truncate(500);
-    Ok(Json(serde_json::json!({
-        "kinds": kinds,
-        "chapters": chapters,
-        "chapters_by_mount": chap_by_mount,
-    }))
-    .into_response())
+    Ok(Json(merge_facets_json(by_mount)).into_response())
 }
 
 #[derive(Deserialize, Default)]
