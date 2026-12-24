@@ -525,3 +525,216 @@ fn spool_pack_add_link_referee_tamper_and_adopt_end_to_end() {
     assert!(upd_out.contains("Dry run spool `@algebra` (v1.0.0 -> v2.0.0"));
     assert!(upd_out.contains("changed"));
 }
+
+#[test]
+fn spool_store_cli_sha256_add_and_expanded_tex_roundtrip() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let provider_dir = tempfile::tempdir().unwrap();
+    let consumer_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let store = store_dir.path();
+    let provider = provider_dir.path();
+    let consumer = consumer_dir.path();
+
+    let run_with_store = |cwd: &std::path::Path, args: &[&str]| {
+        ac_cmd(cwd)
+            .env("AUTOCRANK_SPOOL_DIR", store)
+            .args(args)
+            .output()
+            .expect("run autocrank with custom spool store")
+    };
+
+    // 1. Seed a provider workspace with an expanded_tex convention and pack it.
+    assert_ok(
+        &run_with_store(
+            provider,
+            &[
+                "init",
+                provider.to_str().unwrap(),
+                "--name",
+                "langlands-pack",
+                "--thread",
+                "sheaves",
+                "--no-nix",
+                "--no-git",
+            ],
+        ),
+        "init provider",
+    );
+    assert_ok(
+        &run_with_store(
+            provider,
+            &[
+                "convention",
+                "add",
+                "--shared",
+                "cF",
+                "--tex",
+                "\\mathcal{F}",
+                "--expanded-tex",
+                "\\operatorname{Perv}(\\operatorname{Bun}_G)",
+                "--def",
+                "Perverse sheaf on Bun_G",
+            ],
+        ),
+        "add expanded_tex convention",
+    );
+    assert_ok(
+        &run_with_store(provider, &["new-card", "sheaves", "Hecke eigenobject"]),
+        "new card",
+    );
+    assert_ok(
+        &run_with_store(
+            provider,
+            &["thread", "export", "sheaves", "hecke-eigenobject"],
+        ),
+        "export card",
+    );
+    let packed = provider.join("langlands.spool");
+    assert_ok(
+        &run_with_store(
+            provider,
+            &[
+                "spool",
+                "pack",
+                "sheaves",
+                "-o",
+                packed.to_str().unwrap(),
+                "--name",
+                "langlands",
+                "--version",
+                "1.0.0",
+                "--timestamp",
+                "2026-01-01T00:00:00Z",
+            ],
+        ),
+        "pack langlands",
+    );
+
+    // 2. Mount into consumer workspace by path first (populates the shared machine store).
+    assert_ok(
+        &run_with_store(
+            consumer,
+            &[
+                "init",
+                consumer.to_str().unwrap(),
+                "--name",
+                "consumer-ws",
+                "--thread",
+                "main",
+                "--no-nix",
+                "--no-git",
+            ],
+        ),
+        "init consumer",
+    );
+    assert_ok(
+        &run_with_store(consumer, &["spool", "add", packed.to_str().unwrap()]),
+        "add by file path",
+    );
+
+    // 3. `spool store list --json` works outside any workspace and reports the cached pack.
+    let list_out = assert_ok(
+        &run_with_store(outside_dir.path(), &["spool", "store", "list", "--json"]),
+        "spool store list outside workspace",
+    );
+    let list_json: serde_json::Value = serde_json::from_str(&list_out).unwrap();
+    let entries = list_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["pack_name"], "langlands");
+    let sha = entries[0]["file_sha256"].as_str().unwrap().to_string();
+
+    // 4. Mount into a second workspace directly via `sha256:<hex>` without the original file.
+    let consumer2_dir = tempfile::tempdir().unwrap();
+    let consumer2 = consumer2_dir.path();
+    assert_ok(
+        &run_with_store(
+            consumer2,
+            &[
+                "init",
+                consumer2.to_str().unwrap(),
+                "--name",
+                "consumer-2",
+                "--thread",
+                "main",
+                "--no-nix",
+                "--no-git",
+            ],
+        ),
+        "init consumer2",
+    );
+    let sha_ref = format!("sha256:{sha}");
+    assert_ok(
+        &run_with_store(consumer2, &["spool", "add", &sha_ref]),
+        "add via sha256:<hex>",
+    );
+
+    // 5. `spool store prune` in worker mode is refused; dry-run works cleanly outside a workspace.
+    let worker_out = ac_cmd(outside_dir.path())
+        .env("AUTOCRANK_SPOOL_DIR", store)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .args(["spool", "store", "prune", &sha[..12]])
+        .output()
+        .unwrap();
+    assert!(
+        !worker_out.status.success(),
+        "spool store prune must be refused inside AUTOCRANK_COOK_WORKER"
+    );
+
+    let dry_out = assert_ok(
+        &run_with_store(
+            outside_dir.path(),
+            &["spool", "store", "prune", &sha[..12], "--json"],
+        ),
+        "dry-run prune by prefix",
+    );
+    let dry_json: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
+    assert_eq!(dry_json["applied"], false);
+    assert_eq!(dry_json["matched"].as_array().unwrap().len(), 1);
+
+    // 6. `--unused-in-workspace` fails closed when `spools.toml` is malformed.
+    fs::write(consumer2.join("spools.toml"), "not = [valid toml\n").unwrap();
+    let bad_prune = run_with_store(
+        consumer2,
+        &["spool", "store", "prune", "--unused-in-workspace"],
+    );
+    assert!(
+        !bad_prune.status.success(),
+        "prune --unused-in-workspace must fail closed on invalid spools.toml"
+    );
+
+    // 7. Corrupting the cached blob causes `spool add sha256:<hex>` to fail integrity verification.
+    let blob_path = store
+        .join("blobs/sha256")
+        .join(&sha[..2])
+        .join(format!("{sha}.spool"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fs::write(&blob_path, b"corrupted spool bytes").unwrap();
+    let consumer3_dir = tempfile::tempdir().unwrap();
+    let consumer3 = consumer3_dir.path();
+    assert_ok(
+        &run_with_store(
+            consumer3,
+            &[
+                "init",
+                consumer3.to_str().unwrap(),
+                "--name",
+                "consumer-3",
+                "--thread",
+                "main",
+                "--no-nix",
+                "--no-git",
+            ],
+        ),
+        "init consumer3",
+    );
+    let corrupt_add = run_with_store(consumer3, &["spool", "add", &sha_ref]);
+    assert!(
+        !corrupt_add.status.success(),
+        "corrupted cached blob must be rejected on sha256:<hex> add"
+    );
+}

@@ -102,7 +102,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 
 | Command | What it does |
 | --- | --- |
-| `autocrank spool add <file.spool\|url> [--as <name>] [--note "<text>"]` | Cache a read-only SQLite `.spool` pack by SHA-256 in `~/.local/share/autocrank/spools`, verify its logical `content_hash`, scan text fields, and register it in `spools.toml`. |
+| `autocrank spool add <file.spool\|url\|sha256:<hex>> [--as <name>] [--note "<text>"]` | Cache (or mount an already-cached `sha256:<hex>`) read-only SQLite `.spool` pack in `~/.local/share/autocrank/spools`, verify its logical `content_hash`, scan text fields, and register it in `spools.toml`. |
 | `autocrank spool list [--json]` | List mounted spools in `spools.toml` with kind, version, trust level, cited pin count, and local hydration state. |
 | `autocrank spool fetch [name] [--from <dir>...] [--offline]` | Hydrate missing `.spool` blobs from `--from` directories (matching exact `file_sha256` regardless of filename) or declared HTTPS `sources` URLs. |
 | `autocrank spool update <name> [--from <file.spool>] [--dry-run]` | Update a mounted spool (human-only without `--dry-run`) and print a statement, convention, and retired-item diff alongside affected `STALE` and `LOCKED` cards. |
@@ -113,6 +113,8 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank spool inspect <file.spool> [--sample 5] [--offset 0] [--strategy top\|random\|stratified] [--seed 1] [--kind <k>] [--chapter <ch>] [--has-diagram] [--full] [--id <id>] [--json]` | Inspect an unmounted `.spool` file's item counts, kind/chapter facets, duplicate titles, diagram stats, and sampled or targeted items (`--full` includes full statements, proofs, notes, and aliases for spot-checking; works outside a workspace). |
 | `autocrank spool trust <name> [--revoke]` | Human-only interactive command to promote a mounted `cards` spool to `trusted` (displaying its SHA-256) or revert to `adopted` (`--revoke`). |
 | `autocrank spool bundle --out <dir>` | Copy all hydrated mounted `.spool` blobs referenced by `spools.toml` into `<dir>` for offline sharing or archival. |
+| `autocrank spool store list [--json]` | List all `.spool` blobs cached in the shared machine-local store (`~/.local/share/autocrank/spools`) with pack metadata, size, and workspace mount status (works outside a workspace). |
+| `autocrank spool store prune [<sha256>...] [--unused-in-workspace] [--apply] [--json]` | Preview (dry-run by default) or delete cached `.spool` blobs from the shared machine-local store by SHA-256 prefix or relative to the current workspace (`--apply` is human-only and fails closed if `spools.toml` is invalid). |
 | `autocrank search "<query>" [--spool <name>] [--limit 10] [--json]` | Search local cards, library excerpts, and mounted `.spool` packs in one compact output (10 rows by default). |
 | `autocrank show <ref...> [--proof] [--deps] [--max-chars 2500]` | Show the statement/interface (and optional `--proof` / `--deps`) of one or more `<thread>/<card>`, `<source>#<excerpt>`, or `@<spool>/<id>` items. |
 | `autocrank neighbors <@spool/id> [--dir in\|out\|both] [--edge dep\|link\|both] [--depth 1\|2]` | Traverse 1-2 hop dependency or wiki-link neighbors of a mounted spool item. |

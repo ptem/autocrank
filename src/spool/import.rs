@@ -51,6 +51,8 @@ struct SymbolInput {
     typst: String,
     #[serde(default)]
     definition: String,
+    #[serde(default)]
+    expanded_tex: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +263,7 @@ fn apply_scope_record(
                 tex: s.tex,
                 typst: s.typst,
                 definition: s.definition,
+                expanded_tex: s.expanded_tex,
             },
         );
     }
@@ -318,6 +321,7 @@ fn apply_scope_patch(
                 tex: s.tex,
                 typst: s.typst,
                 definition: s.definition,
+                expanded_tex: s.expanded_tex,
             },
         );
     }

@@ -13206,6 +13206,68 @@ textarea.ac-hl-ta::selection {
   margin-bottom: 6px;
   border-bottom: 1px solid var(--border);
 }
+.lib-spool-store {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lib-spool-store-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lib-spool-store-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 156px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.lib-spool-store-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 7px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  line-height: 1.3;
+  white-space: normal;
+  cursor: pointer;
+}
+.lib-spool-store-row:last-child {
+  border-bottom: 0;
+}
+.lib-spool-store-row:hover {
+  background: var(--surface);
+}
+.lib-spool-store-row.is-selected {
+  background: var(--accent-bg);
+}
+.lib-spool-store-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.lib-spool-store-main > strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.lib-spool-store-main > .mono {
+  font-size: 11px;
+}
 .lib-spool-dropzone {
   padding: 14px 12px;
   border: 1px dashed var(--border-strong);

@@ -1457,6 +1457,9 @@
         : "Local PDFs, slides, or transcripts: run <code>autocrank source add ./file.pdf [--scanned]</code> or <code>autocrank source attach-transcript &lt;id&gt; ./notes.md</code>.";
     }
     openDialogEl(dlg);
+    if (activeTab === "spool" && typeof L.loadCachedSpoolsIntoDialog === "function") {
+      L.loadCachedSpoolsIntoDialog();
+    }
     var inp = activeTab === "spool" ? L.byId("lib-add-spool-target") : L.byId("lib-add-quick-input");
     if (inp && (activeTab === "quick" || activeTab === "spool")) inp.focus();
   };
@@ -1589,6 +1592,17 @@
     var spoolFileInp = L.byId("lib-add-spool-file");
     var spoolDropLbl = L.byId("lib-add-spool-drop-lbl");
     var spoolTargetInp = L.byId("lib-add-spool-target");
+    var spoolStoreBox = L.byId("lib-add-spool-store");
+    var spoolStoreList = L.byId("lib-add-spool-store-list");
+    var spoolStoreCnt = L.byId("lib-add-spool-store-cnt");
+    var syncStoreRowSelection = function () {
+      if (!spoolStoreList) return;
+      var cur = (spoolTargetInp && spoolTargetInp.value || "").trim().toLowerCase();
+      spoolStoreList.querySelectorAll("[data-store-sha]").forEach(function (btn) {
+        var sha = (btn.getAttribute("data-store-sha") || "").toLowerCase();
+        btn.classList.toggle("is-selected", !selectedSpoolFile && cur === ("sha256:" + sha));
+      });
+    };
     var setSelectedSpoolFile = function (f) {
       selectedSpoolFile = f || null;
       if (spoolDropLbl) {
@@ -1600,7 +1614,66 @@
         }
       }
       if (spoolDrop) spoolDrop.classList.toggle("has-file", !!f);
+      syncStoreRowSelection();
     };
+    var formatStoreSize = function (bytes) {
+      if (!bytes || bytes < 1024) return (bytes || 0) + " B";
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(0) + " KB";
+      return (bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1) + " MB";
+    };
+    L.loadCachedSpoolsIntoDialog = function () {
+      if (!spoolStoreBox || !spoolStoreList) return;
+      var st = L.state;
+      if (!st || st.readOnly || st.staticExport) {
+        spoolStoreBox.hidden = true;
+        return;
+      }
+      fetch("/api/spools/store", { cache: "no-store", headers: { "Accept": "application/json" } })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          var entries = (data && Array.isArray(data.entries)) ? data.entries.filter(function (e) { return e.compatible && !e.error; }) : [];
+          if (!entries.length) {
+            spoolStoreBox.hidden = true;
+            spoolStoreList.innerHTML = "";
+            return;
+          }
+          spoolStoreBox.hidden = false;
+          if (spoolStoreCnt) spoolStoreCnt.textContent = entries.length + (entries.length === 1 ? " pack" : " packs");
+          spoolStoreList.innerHTML = entries.map(function (e) {
+            var mounted = Array.isArray(e.mounted_as) && e.mounted_as.length > 0;
+            var metaParts = [];
+            if (e.version) metaParts.push("v" + e.version);
+            if (e.kind) metaParts.push(e.kind);
+            if (typeof e.item_count === "number") metaParts.push(e.item_count + " items");
+            metaParts.push(formatStoreSize(e.file_size));
+            var badge = mounted
+              ? '<span class="mono t-sub">mounted @' + esc(e.mounted_as.join(", @")) + "</span>"
+              : '<span class="lib-txt-link live">Use</span>';
+            return '<button type="button" class="lib-spool-store-row" data-store-sha="' + esc(e.file_sha256) + '">'
+              + '<span class="lib-spool-store-main"><strong class="truncate">' + esc(e.pack_name || e.file_sha256.slice(0, 12)) + "</strong>"
+              + '<span class="mono subtle">' + esc(metaParts.join(" · ")) + "</span></span>"
+              + badge + "</button>";
+          }).join("");
+          syncStoreRowSelection();
+        })
+        .catch(function () {
+          spoolStoreBox.hidden = true;
+        });
+    };
+    if (spoolStoreList) {
+      spoolStoreList.addEventListener("click", function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest("[data-store-sha]") : null;
+        if (!btn) return;
+        var sha = btn.getAttribute("data-store-sha") || "";
+        if (!sha) return;
+        setSelectedSpoolFile(null);
+        if (spoolFileInp) spoolFileInp.value = "";
+        if (spoolTargetInp) spoolTargetInp.value = "sha256:" + sha;
+        var eb = spoolForm ? spoolForm.querySelector("[data-dlg-err]") : null;
+        if (eb) { eb.hidden = true; eb.textContent = ""; }
+        syncStoreRowSelection();
+      });
+    }
     if (spoolDrop && spoolFileInp) {
       spoolDrop.onclick = function () { spoolFileInp.click(); };
       spoolDrop.onkeydown = function (ev) {
@@ -1627,6 +1700,7 @@
     if (spoolTargetInp) {
       spoolTargetInp.addEventListener("input", function () {
         if (spoolTargetInp.value.trim()) setSelectedSpoolFile(null);
+        syncStoreRowSelection();
       });
     }
 

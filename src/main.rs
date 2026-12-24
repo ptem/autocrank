@@ -802,7 +802,16 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
             cli::spool::SpoolAction::Remove { .. } | cli::spool::SpoolAction::Add { .. } => {
                 refuse("spool add/remove", "workers must not mutate `spools.toml`")
             }
-            cli::spool::SpoolAction::List { .. }
+            cli::spool::SpoolAction::Store {
+                action: cli::spool::StoreAction::Prune { .. },
+            } => refuse(
+                "spool store prune",
+                "pruning the shared machine spool store is human-only",
+            ),
+            cli::spool::SpoolAction::Store {
+                action: cli::spool::StoreAction::List { .. },
+            }
+            | cli::spool::SpoolAction::List { .. }
             | cli::spool::SpoolAction::Fetch { .. }
             | cli::spool::SpoolAction::Update { dry_run: true, .. }
             | cli::spool::SpoolAction::Pack { .. }
@@ -1790,25 +1799,36 @@ mod doctor_tests {
                 break;
             };
             let span = &after[..end];
-            let mut parts = span.split_whitespace();
-            if let Some(top) = parts.next() {
-                documented.insert(vec![top.to_string()]);
-                if let Some(next_tok) = parts.next() {
-                    let is_arg_or_flag = next_tok.starts_with('-')
-                        || next_tok.starts_with('<')
-                        || next_tok.starts_with('[')
-                        || next_tok.starts_with('"')
-                        || next_tok.starts_with('\'')
-                        || next_tok.starts_with('.');
-                    if !is_arg_or_flag {
-                        for alt in next_tok.split('|') {
-                            let clean = alt.trim_end_matches('\\');
-                            if !clean.is_empty() {
-                                documented.insert(vec![top.to_string(), clean.to_string()]);
-                            }
-                        }
+            let mut prefixes: Vec<Vec<String>> = vec![Vec::new()];
+            for tok in span.split_whitespace() {
+                let is_arg_or_flag = tok.starts_with('-')
+                    || tok.starts_with('<')
+                    || tok.starts_with('[')
+                    || tok.starts_with('(')
+                    || tok.starts_with('"')
+                    || tok.starts_with('\'')
+                    || tok.starts_with('.');
+                if is_arg_or_flag {
+                    break;
+                }
+                let alts: Vec<String> = tok
+                    .split('|')
+                    .map(|alt| alt.trim_end_matches('\\').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if alts.is_empty() {
+                    break;
+                }
+                let mut next_prefixes = Vec::new();
+                for p in &prefixes {
+                    for alt in &alts {
+                        let mut extended = p.clone();
+                        extended.push(alt.clone());
+                        documented.insert(extended.clone());
+                        next_prefixes.push(extended);
                     }
                 }
+                prefixes = next_prefixes;
             }
             rest = &after[end + 1..];
         }

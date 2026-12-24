@@ -2858,4 +2858,15 @@ async fn library_spools_page_and_suggest_routes_work_and_render_board_portals() 
     assert!(prev_html.contains("@stacks"));
     let r_bad = app.get("/library/not-a-spool/01MB").await;
     assert_eq!(r_bad.status(), StatusCode::NOT_FOUND);
+
+    // 5. `/api/spools/store` returns 200 JSON in LocalEdit and 404 in ReadOnly mode.
+    assert!(html.contains("id=\"lib-add-spool-store\""));
+    let r_store = app.get("/api/spools/store").await;
+    assert_eq!(r_store.status(), StatusCode::OK);
+    let store_json = TestApp::body_json(r_store).await;
+    assert!(store_json["entries"].is_array());
+
+    let ro_app = TestApp::read_only(root);
+    let r_store_ro = ro_app.get("/api/spools/store").await;
+    assert_eq!(r_store_ro.status(), StatusCode::NOT_FOUND);
 }

@@ -111,42 +111,6 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(library_sources::library_add_source_handler),
         ),
         (
-            "/library/spools/add",
-            Method::POST,
-            post(library_spools::library_spools_add_handler),
-        ),
-        (
-            "/library/spools/upload",
-            Method::POST,
-            post(library_spools::library_spools_upload_handler)
-                .layer(axum::extract::DefaultBodyLimit::disable()),
-        ),
-        (
-            "/library/spools/fetch",
-            Method::POST,
-            post(library_spools::library_spools_fetch_handler),
-        ),
-        (
-            "/library/spools/{mount}/trust",
-            Method::POST,
-            post(library_spools::library_spools_trust_handler),
-        ),
-        (
-            "/library/spools/{mount}/remove",
-            Method::POST,
-            post(library_spools::library_spools_remove_handler),
-        ),
-        (
-            "/library/spools/suspect",
-            Method::POST,
-            post(library_spools::library_spools_suspect_handler),
-        ),
-        (
-            "/library/spools/adopt",
-            Method::POST,
-            post(library_spools::library_spools_adopt_handler),
-        ),
-        (
             "/library/{source}/edit",
             Method::POST,
             post(library_sources::library_edit_source_handler),
@@ -369,9 +333,57 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             get(workbench_jobs::referee_status_handler),
         ),
     ];
+    routes.extend(spool_local_edit_routes());
     routes.extend(swarm_sync_settings_local_edit_routes());
     routes.extend(manuscript_local_edit_routes());
     routes
+}
+
+fn spool_local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
+    use handlers::library_spools;
+    vec![
+        (
+            "/api/spools/store",
+            Method::GET,
+            get(library_spools::api_spools_store_handler),
+        ),
+        (
+            "/library/spools/add",
+            Method::POST,
+            post(library_spools::library_spools_add_handler),
+        ),
+        (
+            "/library/spools/upload",
+            Method::POST,
+            post(library_spools::library_spools_upload_handler)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        ),
+        (
+            "/library/spools/fetch",
+            Method::POST,
+            post(library_spools::library_spools_fetch_handler),
+        ),
+        (
+            "/library/spools/{mount}/trust",
+            Method::POST,
+            post(library_spools::library_spools_trust_handler),
+        ),
+        (
+            "/library/spools/{mount}/remove",
+            Method::POST,
+            post(library_spools::library_spools_remove_handler),
+        ),
+        (
+            "/library/spools/suspect",
+            Method::POST,
+            post(library_spools::library_spools_suspect_handler),
+        ),
+        (
+            "/library/spools/adopt",
+            Method::POST,
+            post(library_spools::library_spools_adopt_handler),
+        ),
+    ]
 }
 
 fn swarm_sync_settings_local_edit_routes()

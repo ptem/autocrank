@@ -5,7 +5,7 @@ use crate::identifiers::{
 use crate::markdown::{escape_html, render_markdown_in_spool};
 use crate::model::SpoolTrust;
 use crate::spool::{
-    SpoolEdgeStub, SpoolSearchFilters, search_spools_with,
+    SpoolEdgeStub, SpoolSearchFilters, list_cached_spools, search_spools_with,
     store::{MAX_SPOOL_DOWNLOAD_BYTES, spool_store_root},
     suggest_spool_symbols_with, suggest_spools_with,
 };
@@ -114,6 +114,52 @@ pub struct SpoolSearchQuery {
     chapter: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+}
+
+pub async fn api_spools_store_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, Response> {
+    let spools_state = state.cached_spools_state();
+    let entries = tokio::task::spawn_blocking(list_cached_spools)
+        .await
+        .map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            )
+        })?
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut mounted_by_sha: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (mount, m) in &spools_state.config.spools {
+        mounted_by_sha
+            .entry(m.file_sha256.to_ascii_lowercase())
+            .or_default()
+            .push(mount.clone());
+    }
+    let rows: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|e| {
+            let mounted = mounted_by_sha
+                .get(&e.file_sha256)
+                .cloned()
+                .unwrap_or_default();
+            serde_json::json!({
+                "file_sha256": e.file_sha256,
+                "file_size": e.file_size,
+                "pack_name": e.pack_name,
+                "kind": e.kind,
+                "version": e.version,
+                "citation": e.citation,
+                "item_count": e.item_count,
+                "compatible": e.compatible,
+                "error": e.error,
+                "mounted_as": mounted,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "entries": rows })).into_response())
 }
 
 pub async fn api_spools_search_handler(
@@ -693,7 +739,14 @@ fn resolve_spool_math_suggest_symbols(
         {
             continue;
         }
-        let cls = classify_symbol_adoption(eff_convs, &s.mount, &s.stem, &s.tex, &s.definition);
+        let cls = classify_symbol_adoption(
+            eff_convs,
+            &s.mount,
+            &s.stem,
+            &s.tex,
+            &s.definition,
+            &s.expanded_tex,
+        );
         if matches!(cls.status, "matched") && seen_local_stems.contains(&s.stem) {
             continue;
         }
@@ -708,6 +761,7 @@ fn resolve_spool_math_suggest_symbols(
             "stem": s.stem,
             "tex": s.tex,
             "typst": s.typst,
+            "expanded_tex": s.expanded_tex,
             "definition": s.definition,
             "arity": arity,
             "origin": format!("@{}/{}", s.mount, s.stem),
@@ -717,6 +771,7 @@ fn resolve_spool_math_suggest_symbols(
             "adopted_shared": cls.adopted_shared,
             "local_tex": cls.local_tex,
             "local_definition": cls.local_def,
+            "local_expanded_tex": cls.local_expanded_tex,
             "suggested_alias": suggest_spool_symbol_alias(&s.mount, &s.stem),
         }));
         if symbols.len() >= lim {
@@ -781,6 +836,7 @@ struct SymbolAdoptionClass {
     adopted_shared: bool,
     local_tex: String,
     local_def: String,
+    local_expanded_tex: String,
 }
 
 fn classify_symbol_adoption(
@@ -789,6 +845,7 @@ fn classify_symbol_adoption(
     stem: &str,
     spool_tex: &str,
     spool_def: &str,
+    spool_expanded_tex: &str,
 ) -> SymbolAdoptionClass {
     let expected_origin = format!("@{mount}/{stem}");
     if let Some((cv, is_shared, _)) = eff_convs.get(stem) {
@@ -798,15 +855,18 @@ fn classify_symbol_adoption(
             .unwrap_or_else(|| cv.tex.clone().unwrap_or_default());
         let local_tex_t = local_tex.trim();
         let local_def = cv.definition.trim();
+        let local_exp = cv.normalized_expanded_tex().unwrap_or("");
         let same_tex = local_tex_t == spool_tex.trim();
         let same_def = local_def == spool_def.trim() || spool_def.trim().is_empty();
-        if same_tex && same_def {
+        let same_exp = local_exp == spool_expanded_tex.trim();
+        if same_tex && same_def && same_exp {
             return SymbolAdoptionClass {
                 status: "matched",
                 adopted_key: stem.to_string(),
                 adopted_shared: *is_shared,
                 local_tex: local_tex_t.to_string(),
                 local_def: local_def.to_string(),
+                local_expanded_tex: local_exp.to_string(),
             };
         }
         // Check if already resolved via an alias carrying origin = "@<mount>/<stem>".
@@ -824,6 +884,7 @@ fn classify_symbol_adoption(
                 adopted_shared: *a_shared,
                 local_tex: a_tex.trim().to_string(),
                 local_def: acv.definition.trim().to_string(),
+                local_expanded_tex: acv.normalized_expanded_tex().unwrap_or("").to_string(),
             };
         }
         return SymbolAdoptionClass {
@@ -832,6 +893,7 @@ fn classify_symbol_adoption(
             adopted_shared: *is_shared,
             local_tex: local_tex_t.to_string(),
             local_def: local_def.to_string(),
+            local_expanded_tex: local_exp.to_string(),
         };
     }
     if let Some((alias_k, (acv, a_shared, _))) = eff_convs
@@ -848,6 +910,7 @@ fn classify_symbol_adoption(
             adopted_shared: *a_shared,
             local_tex: a_tex.trim().to_string(),
             local_def: acv.definition.trim().to_string(),
+            local_expanded_tex: acv.normalized_expanded_tex().unwrap_or("").to_string(),
         };
     }
     SymbolAdoptionClass {
@@ -856,6 +919,7 @@ fn classify_symbol_adoption(
         adopted_shared: false,
         local_tex: String::new(),
         local_def: String::new(),
+        local_expanded_tex: String::new(),
     }
 }
 
@@ -1044,11 +1108,13 @@ fn build_spool_item_json(
                             &s.stem,
                             &s.tex,
                             &s.definition,
+                            &s.expanded_tex,
                         );
                         serde_json::json!({
                             "stem": s.stem,
                             "tex": s.tex,
                             "typst": s.typst,
+                            "expanded_tex": s.expanded_tex,
                             "definition": s.definition,
                             "already_adopted": matches!(cls.status, "matched" | "aliased"),
                             "adoption_status": cls.status,
@@ -1056,6 +1122,7 @@ fn build_spool_item_json(
                             "adopted_shared": cls.adopted_shared,
                             "local_tex": cls.local_tex,
                             "local_definition": cls.local_def,
+                            "local_expanded_tex": cls.local_expanded_tex,
                             "suggested_alias": suggest_spool_symbol_alias(mount, &s.stem),
                         })
                     }).collect::<Vec<_>>(),
@@ -1424,8 +1491,14 @@ fn render_drawer_scope_bits(
     if !sc.symbols.is_empty() && !thread_slug.is_empty() {
         let eff_convs = ws.effective_conventions(thread_slug);
         for sym in sc.symbols.values() {
-            let cls =
-                classify_symbol_adoption(&eff_convs, mount, &sym.stem, &sym.tex, &sym.definition);
+            let cls = classify_symbol_adoption(
+                &eff_convs,
+                mount,
+                &sym.stem,
+                &sym.tex,
+                &sym.definition,
+                &sym.expanded_tex,
+            );
             if cls.status == "conflict" {
                 conflicts_html.push_str(&format!(
                     r#"<div class="lib-notice-bar warn" style="margin-bottom:6px"><span>Notation conflict on <code>\{}</code>: local uses <code>{}</code>, @{} uses <code>{}</code>.</span><a class="ctrl-xs" href="{}">Resolve &rarr;</a></div>"#,
@@ -2100,8 +2173,14 @@ pub async fn adopt_spool_symbol_handler(
         && let Ok(hits) = reader.suggest_symbols(mount_t, stem_t, 20)
         && let Some(sym) = hits.into_iter().find(|s| s.stem == stem_t)
     {
-        let cls =
-            classify_symbol_adoption(&eff_convs, mount_t, target_key, &sym.tex, &sym.definition);
+        let cls = classify_symbol_adoption(
+            &eff_convs,
+            mount_t,
+            target_key,
+            &sym.tex,
+            &sym.definition,
+            &sym.expanded_tex,
+        );
         if cls.status == "conflict" {
             let suggested = suggest_spool_symbol_alias(mount_t, stem_t);
             return Err((
@@ -2113,8 +2192,10 @@ pub async fn adopt_spool_symbol_handler(
                     "key": target_key,
                     "local_tex": cls.local_tex,
                     "local_definition": cls.local_def,
+                    "local_expanded_tex": cls.local_expanded_tex,
                     "spool_tex": sym.tex,
                     "spool_definition": sym.definition,
+                    "spool_expanded_tex": sym.expanded_tex,
                     "suggested_alias": suggested,
                 })),
             )
