@@ -167,6 +167,13 @@ pub async fn save_note_handler(
     if form.file.contains('/') || form.file.contains('\\') || form.file.trim().is_empty() {
         return save_err_response(&headers, StatusCode::BAD_REQUEST, "Invalid note filename");
     }
+    if crate::conventions::is_generated_macros_sidecar(form.file.trim()) {
+        return save_err_response(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Generated macro sidecars are refreshed automatically from conventions.toml on compile.",
+        );
+    }
     let allowed_ext = std::path::Path::new(&form.file)
         .extension()
         .and_then(|e| e.to_str())

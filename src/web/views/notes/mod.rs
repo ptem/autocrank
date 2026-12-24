@@ -328,6 +328,7 @@ fn render_lab_left_rail(
 }
 
 fn render_manuscript_note_main(
+    ws: &Workspace,
     td: &ThreadData,
     note: &NoteDoc,
     slug: &str,
@@ -363,6 +364,30 @@ fn render_manuscript_note_main(
             r##"<button type="button" data-compile-pdf-url="/t/{slug}/compile-pdf" data-compile-pdf-source="{src_rel}" data-compile-pdf-btn="1" data-compile-warn-dirty="1">{compile_label}</button>"##
         )
     };
+    let has_conv_macros = !mode.is_read_only()
+        && ws
+            .effective_conventions(&td.slug)
+            .into_iter()
+            .any(|(k, (cv, _, _))| {
+                if is_typ {
+                    cv.effective_typst_macro(&k).is_some()
+                } else {
+                    cv.effective_tex_macro(&k).is_some()
+                }
+            });
+    let macros_btn = if has_conv_macros {
+        let hint = if is_typ {
+            r##"Insert #import "_autocrank_macros.typ": * (refreshed from conventions.toml on compile)"##
+        } else {
+            r#"Insert \input{_autocrank_macros} (refreshed from conventions.toml on compile)"#
+        };
+        format!(
+            r#"<button type="button" data-lab-insert-macros="1" title="{}">Macros</button>"#,
+            escape_html(hint)
+        )
+    } else {
+        String::new()
+    };
     let ed_mode = if is_typ { "typst" } else { "tex" };
     let editor_col = if mode.is_read_only() {
         format!(
@@ -377,7 +402,7 @@ fn render_manuscript_note_main(
   <input type="hidden" name="expected_sha256" value="{raw_sha}" />
   <div class="col-bar">
     <span><code>notes/{f_esc}</code></span>
-    <div style="display:flex;gap:6px">{compile_btn}<button type="submit" class="primary">{save_label}</button></div>
+    <div style="display:flex;gap:6px">{macros_btn}{compile_btn}<button type="submit" class="primary">{save_label}</button></div>
   </div>
   <textarea name="raw_text" id="lab-editor" class="code-ed" data-editor-mode="{ed_mode}" spellcheck="false">{raw}</textarea>
 </form>"#,
@@ -1022,7 +1047,9 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
             r#"<div style="padding:28px" class="muted">No notes in this thread yet.</div>"#
                 .to_string(),
         ),
-        Some(n) if n.is_manuscript() => render_manuscript_note_main(td, n, &slug, mode, csrf_token),
+        Some(n) if n.is_manuscript() => {
+            render_manuscript_note_main(ws, td, n, &slug, mode, csrf_token)
+        }
         Some(n) => render_markdown_note_main(MarkdownMainCtx {
             ws,
             td,

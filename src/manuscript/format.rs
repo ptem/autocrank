@@ -519,57 +519,6 @@ pub fn uses_ams_document_class(fmt: &ResolvedManuscriptFormat) -> bool {
     }
 }
 
-fn order_typst_macros_topologically(macros: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (name, exp) in macros {
-        let mut refs = BTreeSet::new();
-        let bytes = exp.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_alphabetic() {
-                let start = i;
-                i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
-                {
-                    i += 1;
-                }
-                let tok = &exp[start..i];
-                if tok != name && macros.contains_key(tok) {
-                    refs.insert(tok.to_string());
-                }
-            } else {
-                i += 1;
-            }
-        }
-        deps.insert(name.clone(), refs);
-    }
-    let mut remaining: BTreeSet<String> = macros.keys().cloned().collect();
-    let mut ordered = Vec::with_capacity(macros.len());
-    while !remaining.is_empty() {
-        let ready: Vec<String> = remaining
-            .iter()
-            .filter(|k| {
-                deps.get(*k)
-                    .is_none_or(|d| d.iter().all(|dep| !remaining.contains(dep)))
-            })
-            .cloned()
-            .collect();
-        if ready.is_empty() {
-            // Cycle fallback: emit remaining deterministically in lexical order.
-            for k in &remaining {
-                ordered.push((k.clone(), macros[k].clone()));
-            }
-            break;
-        }
-        for k in ready {
-            remaining.remove(&k);
-            ordered.push((k.clone(), macros[&k].clone()));
-        }
-    }
-    ordered
-}
-
 fn render_typst_preamble(
     manifest: &PaperManifest,
     fmt: &ResolvedManuscriptFormat,
@@ -599,7 +548,9 @@ fn render_typst_preamble(
             "// Shared macros from conventions.toml ({} symbol(s))",
             macros.typst_macros.len()
         ));
-        for (name, exp) in order_typst_macros_topologically(&macros.typst_macros) {
+        for (name, exp) in
+            crate::conventions::order_typst_macros_topologically(&macros.typst_macros)
+        {
             lines.push(format!("#let {name} = {exp}"));
         }
     }
