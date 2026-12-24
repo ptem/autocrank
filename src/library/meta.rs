@@ -243,6 +243,10 @@ fn split_citation_authors_and_title(
                 break;
             }
             let lower = seg.to_ascii_lowercase();
+            if lower == "et al." || lower == "et al" {
+                author_seg_count += 1;
+                break;
+            }
             let starts_conj = lower.starts_with("and ") || seg.starts_with("& ");
             if starts_conj {
                 let name_part = seg

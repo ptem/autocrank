@@ -1851,7 +1851,7 @@
       });
     });
     var docHits = (st.remoteSearch.query === q ? st.remoteSearch.hits : []).filter(function (h) {
-      return h.tier === "tex" || h.tier === "transcript" || h.tier === "pdf";
+      return h.tier === "tex" || h.tier === "transcript" || h.tier === "pdf-cache" || h.tier === "pdf";
     });
     var totalRows = Math.min(4, srcHits.length) + Math.min(4, exHits.length) + Math.min(4, docHits.length);
     if (st.searchActiveIdx >= totalRows) st.searchActiveIdx = 0;
@@ -1888,8 +1888,9 @@
             var hi = (idx++) === st.searchActiveIdx;
             var s = L.findSource(h.source_id);
             var ref = s ? (s._ref || s.id) : h.source_id;
+            var hitLoc = h.location || (h.page ? ("p. " + h.page) : h.tier);
             return '<button type="button" class="lib-pop-row lib-sp-row' + (hi ? " is-hi" : "") + '" data-open-reader="' + esc(h.source_id) + '" data-pg="' + (h.page || 1) + '">'
-              + '<span class="lib-pop-body"><span class="lib-pop-top"><strong class="mono">' + esc(ref) + '</strong><span class="mono muted">' + esc(h.locator || (h.page ? ("p. " + h.page) : h.tier)) + "</span></span>"
+              + '<span class="lib-pop-body"><span class="lib-pop-top"><strong class="mono">' + esc(ref) + '</strong><span class="mono muted">' + esc(hitLoc) + "</span></span>"
               + '<span class="lib-pop-snip">' + esc((h.snippet || "").slice(0, 108)) + "</span></span>"
               + '<span class="lib-txt-link live">Open &rarr;</span></button>';
           }).join("");
@@ -1907,7 +1908,7 @@
     st.remoteSearch.loading = true;
     remoteSearchTimer = setTimeout(function () {
       remoteSearchTimer = null;
-      fetch("/api/library/search?q=" + encodeURIComponent(q) + "&limit=24", { cache: "no-store" })
+      fetch("/api/library/search?q=" + encodeURIComponent(q) + "&tier=body&limit=24", { cache: "no-store" })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (data) {
           st.remoteSearch.loading = false;

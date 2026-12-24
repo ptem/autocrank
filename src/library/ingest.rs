@@ -565,7 +565,11 @@ pub(super) fn extract_arxiv_citation(atom_xml: &str, arxiv_id: &str) -> String {
         0 => String::new(),
         1 => format!("{}, ", authors[0]),
         2 => format!("{} & {}, ", authors[0], authors[1]),
-        _ => format!("{} et al., ", authors[0]),
+        3..=8 => {
+            let (head, last) = authors.split_at(authors.len() - 1);
+            format!("{}, and {}, ", head.join(", "), last[0])
+        }
+        _ => format!("{}, et al., ", authors[..8].join(", ")),
     };
     if year.is_empty() {
         format!("{author_str}{title} (arXiv:{arxiv_id})")
@@ -767,6 +771,16 @@ pub async fn add_local_pdf_with_options(
         .and_then(|s| s.to_str())
         .unwrap_or("source");
     let index = load_library_index_strict(root)?;
+    let sha = sha256_bytes(&bytes);
+    if let Some((existing_slug, _)) = index
+        .sources
+        .iter()
+        .find(|(_, src)| src.sha256.as_deref() == Some(sha.as_str()))
+    {
+        bail!(
+            "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
+        );
+    }
     let slug = match opts.explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             let cand = if is_valid_slug(s) {
@@ -787,7 +801,6 @@ pub async fn add_local_pdf_with_options(
         }
     };
 
-    let sha = sha256_bytes(&bytes);
     let pdf_rel = format!("blobs/{slug}.pdf");
     let blobs_c = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     let dest = blobs_c.join(format!("{slug}.pdf"));
@@ -863,15 +876,30 @@ pub async fn add_local_pdf_with_options(
     };
     entry.scan_flags = scan_source_artifacts(root, &slug, &entry, Some(&bytes)).await;
 
-    mutate_library_index(root, |idx| {
+    let sha_check = entry.sha256.clone();
+    if let Err(e) = mutate_library_index(root, |idx| {
         if idx.sources.contains_key(&slug) {
             bail!(
                 "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
             );
         }
+        if let Some(ref s) = sha_check
+            && let Some((existing_slug, _)) = idx
+                .sources
+                .iter()
+                .find(|(_, src)| src.sha256.as_deref() == Some(s.as_str()))
+        {
+            bail!(
+                "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
+            );
+        }
         idx.sources.insert(slug.clone(), entry.clone());
         Ok(())
-    })?;
+    }) {
+        let _ = fs::remove_file(&dest);
+        remove_local_text_cache(&lib_dir, &slug);
+        return Err(e);
+    }
     if let Some(tr_path) = opts.transcript {
         let _ = attach_transcript(root, &slug, tr_path)?;
         if let Some(refreshed) = load_library_index_strict(root)?.sources.get(&slug).cloned() {
@@ -969,6 +997,15 @@ pub(super) async fn persist_url_pdf_bytes(
     let blobs_dir = crate::fsutil::verify_anchored_dir_chain(root, "library/blobs")?;
     fs::create_dir_all(&blobs_dir)?;
     let sha = sha256_bytes(bytes);
+    if let Some((existing_slug, _)) = _index
+        .sources
+        .iter()
+        .find(|(_, src)| src.sha256.as_deref() == Some(sha.as_str()))
+    {
+        bail!(
+            "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
+        );
+    }
     let pdf_rel = format!("blobs/{slug}.pdf");
     let dest = crate::fsutil::safe_join_strict_child_anchored(
         root,
@@ -1034,15 +1071,30 @@ pub(super) async fn persist_url_pdf_bytes(
     };
     entry.scan_flags = scan_source_artifacts(root, slug, &entry, Some(bytes)).await;
 
-    mutate_library_index(root, |idx| {
+    let sha_check = entry.sha256.clone();
+    if let Err(e) = mutate_library_index(root, |idx| {
         if idx.sources.contains_key(slug) {
             bail!(
                 "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
             );
         }
+        if let Some(ref s) = sha_check
+            && let Some((existing_slug, _)) = idx
+                .sources
+                .iter()
+                .find(|(_, src)| src.sha256.as_deref() == Some(s.as_str()))
+        {
+            bail!(
+                "PDF with identical SHA-256 is already registered as `{existing_slug}`; use `autocrank source edit {existing_slug}` or `autocrank source fetch {existing_slug}`"
+            );
+        }
         idx.sources.insert(slug.to_string(), entry.clone());
         Ok(())
-    })?;
+    }) {
+        let _ = fs::remove_file(&dest);
+        remove_local_text_cache(&lib_dir, slug);
+        return Err(e);
+    }
     if let Some(tr_path) = opts.transcript {
         let _ = attach_transcript(root, slug, tr_path)?;
         if let Some(refreshed) = load_library_index_strict(root)?.sources.get(slug).cloned() {

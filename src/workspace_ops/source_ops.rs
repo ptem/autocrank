@@ -6,11 +6,11 @@ use crate::library::{
     load_library, load_library_index_strict, mutate_library_index, validate_library_subpath,
     validate_library_tex_dir,
 };
-use crate::model::ExcerptVerifyReceipt;
+use crate::model::{ExcerptVerifyReceipt, LibrarySource, SourceProvenance};
 use crate::workspace::Workspace;
 use anyhow::{Result, bail};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -97,15 +97,23 @@ fn rewrite_source_references(root: &Path, old_id: &str, new_id: &str) -> Result<
         for (c_slug, card) in &td.claims {
             let mut fm = card.frontmatter.clone();
             let mut changed = false;
-            for s in &mut fm.sources {
+            let mut seen_src = BTreeSet::new();
+            let mut deduped = Vec::with_capacity(fm.sources.len());
+            for mut s in std::mem::take(&mut fm.sources) {
                 if s == old_id {
-                    *s = new_id.to_string();
+                    s = new_id.to_string();
                     changed = true;
                 } else if let Some(rest) = s.strip_prefix(&format!("{old_id}#")) {
-                    *s = format!("{new_id}#{rest}");
+                    s = format!("{new_id}#{rest}");
+                    changed = true;
+                }
+                if seen_src.insert(s.clone()) {
+                    deduped.push(s);
+                } else {
                     changed = true;
                 }
             }
+            fm.sources = deduped;
             if let Some(ref mut ae) = fm.audited_excerpt
                 && let Some(rest) = ae.strip_prefix(&format!("{old_id}#"))
             {
@@ -124,12 +132,20 @@ fn rewrite_source_references(root: &Path, old_id: &str, new_id: &str) -> Result<
         for (ex, doc) in ex_map {
             let mut fm = doc.frontmatter.clone();
             let mut changed = false;
-            for ctx in &mut fm.context {
+            let mut seen_ctx = BTreeSet::new();
+            let mut deduped = Vec::with_capacity(fm.context.len());
+            for mut ctx in std::mem::take(&mut fm.context) {
                 if let Some(rest) = ctx.strip_prefix(&format!("{old_id}#")) {
-                    *ctx = format!("{new_id}#{rest}");
+                    ctx = format!("{new_id}#{rest}");
+                    changed = true;
+                }
+                if seen_ctx.insert(ctx.clone()) {
+                    deduped.push(ctx);
+                } else {
                     changed = true;
                 }
             }
+            fm.context = deduped;
             if changed {
                 let p = safe_join_anchored(root, "library/excerpts", &format!("{sid}/{ex}.md"))?;
                 let updated = serialize_toml_frontmatter(&fm, &doc.body)?;
@@ -314,6 +330,172 @@ fn move_excerpts_and_receipts(root: &Path, src_id: &str, dst_id: &str) -> Result
     Ok((moved_ex, moved_rec))
 }
 
+fn relocate_source_artifact_files(
+    root: &Path,
+    src: &mut LibrarySource,
+    old_id: &str,
+    new_id: &str,
+) -> Result<()> {
+    if src.pdf_blob.as_deref() == Some(&format!("blobs/{old_id}.pdf")) {
+        let blobs_dir = verify_anchored_dir_chain(root, "library/blobs")?;
+        let old_p = blobs_dir.join(format!("{old_id}.pdf"));
+        let new_p = blobs_dir.join(format!("{new_id}.pdf"));
+        if old_p.symlink_metadata().is_ok() {
+            if new_p.symlink_metadata().is_ok() {
+                bail!(
+                    "artifact collision relocating `{old_id}` -> `{new_id}`: `library/blobs/{new_id}.pdf` already exists on disk"
+                );
+            }
+            fs::rename(&old_p, &new_p)?;
+        }
+        src.pdf_blob = Some(format!("blobs/{new_id}.pdf"));
+    }
+    if let Some(ref tex_rel) = src.tex_dir
+        && (tex_rel == &format!("blobs/{old_id}-src") || tex_rel == &format!("tex/{old_id}"))
+        && let Ok((base_dir, sub)) = validate_library_tex_dir(tex_rel)
+    {
+        let old_p = safe_join_strict_child_anchored(root, &format!("library/{base_dir}"), &sub)?;
+        let new_sub = if base_dir == "blobs" {
+            format!("{new_id}-src")
+        } else {
+            new_id.to_string()
+        };
+        let new_p =
+            safe_join_strict_child_anchored(root, &format!("library/{base_dir}"), &new_sub)?;
+        if fs::symlink_metadata(&old_p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+            if new_p.symlink_metadata().is_ok() {
+                bail!(
+                    "artifact collision relocating `{old_id}` -> `{new_id}`: `library/{base_dir}/{new_sub}` already exists on disk"
+                );
+            }
+            fs::rename(&old_p, &new_p)?;
+        }
+        src.tex_dir = Some(format!("{base_dir}/{new_sub}"));
+    }
+    if src.text_cache.as_deref() == Some(&format!("cache/{old_id}.pages.txt")) {
+        let old_p =
+            safe_join_strict_child_anchored(root, "library/cache", &format!("{old_id}.pages.txt"))?;
+        let new_p =
+            safe_join_strict_child_anchored(root, "library/cache", &format!("{new_id}.pages.txt"))?;
+        if fs::symlink_metadata(&old_p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+            if new_p.symlink_metadata().is_ok() {
+                bail!(
+                    "artifact collision relocating `{old_id}` -> `{new_id}`: `library/cache/{new_id}.pages.txt` already exists on disk"
+                );
+            }
+            fs::rename(&old_p, &new_p)?;
+        }
+        src.text_cache = Some(format!("cache/{new_id}.pages.txt"));
+    }
+    if src.transcript.as_deref() == Some(&format!("transcripts/{old_id}.md")) {
+        let old_p =
+            safe_join_strict_child_anchored(root, "library/transcripts", &format!("{old_id}.md"))?;
+        let new_p =
+            safe_join_strict_child_anchored(root, "library/transcripts", &format!("{new_id}.md"))?;
+        if fs::symlink_metadata(&old_p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+            if new_p.symlink_metadata().is_ok() {
+                bail!(
+                    "artifact collision relocating `{old_id}` -> `{new_id}`: `library/transcripts/{new_id}.md` already exists on disk"
+                );
+            }
+            fs::rename(&old_p, &new_p)?;
+        }
+        src.transcript = Some(format!("transcripts/{new_id}.md"));
+    }
+    if let Ok(old_pages) = safe_join_strict_child_anchored(root, "library/cache/pages", old_id)
+        && let Ok(new_pages) = safe_join_strict_child_anchored(root, "library/cache/pages", new_id)
+        && fs::symlink_metadata(&old_pages).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && !new_pages.exists()
+    {
+        let _ = fs::rename(&old_pages, &new_pages);
+    }
+    Ok(())
+}
+
+fn cleanup_redundant_source_files(
+    root: &Path,
+    src_id: &str,
+    src: &LibrarySource,
+    keep_dst: Option<&LibrarySource>,
+) {
+    if let Some(ref rel) = src.pdf_blob
+        && keep_dst.and_then(|d| d.pdf_blob.as_deref()) != Some(rel.as_str())
+        && let Ok(sub) = validate_library_subpath(rel, "blobs")
+        && let Ok(p) = safe_join_strict_child_anchored(root, "library/blobs", &sub)
+        && p.symlink_metadata().is_ok()
+    {
+        let _ = fs::remove_file(&p);
+    }
+    if let Some(ref tex_rel) = src.tex_dir
+        && keep_dst.and_then(|d| d.tex_dir.as_deref()) != Some(tex_rel.as_str())
+        && let Ok((base_dir, sub)) = validate_library_tex_dir(tex_rel)
+        && let Ok(p) = safe_join_strict_child_anchored(root, &format!("library/{base_dir}"), &sub)
+        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        let _ = fs::remove_dir_all(&p);
+    }
+    if let Some(ref tc_rel) = src.text_cache
+        && keep_dst.and_then(|d| d.text_cache.as_deref()) != Some(tc_rel.as_str())
+        && let Ok(sub) = validate_library_subpath(tc_rel, "cache")
+        && let Ok(p) = safe_join_strict_child_anchored(root, "library/cache", &sub)
+        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        let _ = fs::remove_file(&p);
+    }
+    if let Some(ref tr_rel) = src.transcript
+        && keep_dst.and_then(|d| d.transcript.as_deref()) != Some(tr_rel.as_str())
+        && let Ok(sub) = validate_library_subpath(tr_rel, "transcripts")
+        && let Ok(p) = safe_join_strict_child_anchored(root, "library/transcripts", &sub)
+        && fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        let _ = fs::remove_file(&p);
+    }
+    if let Ok(pages_dir) = safe_join_strict_child_anchored(root, "library/cache/pages", src_id)
+        && fs::symlink_metadata(&pages_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        let _ = fs::remove_dir_all(&pages_dir);
+    }
+}
+
+fn read_source_transcript_bytes(root: &Path, src: &LibrarySource) -> Option<Vec<u8>> {
+    let rel = src.transcript.as_deref()?;
+    let sub = validate_library_subpath(rel, "transcripts").ok()?;
+    let p = safe_join_strict_child_anchored(root, "library/transcripts", &sub).ok()?;
+    if fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+        fs::read(&p).ok()
+    } else {
+        None
+    }
+}
+
+fn merge_source_provenance(dst: SourceProvenance, src: SourceProvenance) -> SourceProvenance {
+    if dst == SourceProvenance::UnrefereedPreprint || src == SourceProvenance::UnrefereedPreprint {
+        return SourceProvenance::UnrefereedPreprint;
+    }
+    let rank = |p: SourceProvenance| -> u8 {
+        match p {
+            SourceProvenance::OpenedTex => 4,
+            SourceProvenance::LocalPdf => 3,
+            SourceProvenance::ScannedPdf => 2,
+            SourceProvenance::ExternalRef => 1,
+            SourceProvenance::AbstractOnly | SourceProvenance::RecalledUnverified => 0,
+            SourceProvenance::UnrefereedPreprint => 5,
+        }
+    };
+    if rank(src) > rank(dst) { src } else { dst }
+}
+
+fn merge_optional_text_dedup(dst: &mut Option<String>, src: Option<&str>) {
+    let Some(s) = src.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match dst.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        None => *dst = Some(s.to_string()),
+        Some(d) if d == s || d.contains(s) => {}
+        Some(d) => *dst = Some(format!("{d}\n\n{s}")),
+    }
+}
+
 /// Rename a source slug (`old_id` -> `new_id`), moving excerpts, receipts, blobs, and rewiring citations.
 pub fn rename_source(
     root: &Path,
@@ -350,27 +532,7 @@ pub fn rename_source(
         });
     }
 
-    if src.pdf_blob.as_deref() == Some(&format!("blobs/{old_id}.pdf")) {
-        let blobs_dir = verify_anchored_dir_chain(root, "library/blobs")?;
-        let old_p = blobs_dir.join(format!("{old_id}.pdf"));
-        let new_p = blobs_dir.join(format!("{new_id}.pdf"));
-        if old_p.symlink_metadata().is_ok() && !new_p.exists() {
-            fs::rename(&old_p, &new_p)?;
-        }
-        src.pdf_blob = Some(format!("blobs/{new_id}.pdf"));
-    }
-    if src.transcript.as_deref() == Some(&format!("transcripts/{old_id}.md")) {
-        let old_p =
-            safe_join_strict_child_anchored(root, "library/transcripts", &format!("{old_id}.md"))?;
-        let new_p =
-            safe_join_strict_child_anchored(root, "library/transcripts", &format!("{new_id}.md"))?;
-        if fs::symlink_metadata(&old_p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-            && !new_p.exists()
-        {
-            fs::rename(&old_p, &new_p)?;
-        }
-        src.transcript = Some(format!("transcripts/{new_id}.md"));
-    }
+    relocate_source_artifact_files(root, &mut src, old_id, new_id)?;
 
     let (moved_excerpts, moved_receipts) = move_excerpts_and_receipts(root, old_id, new_id)?;
     mutate_library_index(root, |idx| {
@@ -389,7 +551,131 @@ pub fn rename_source(
     })
 }
 
-/// Merge duplicate source `src_id` into existing `dst_id`, moving excerpts/receipts and rewiring citations.
+fn validate_merge_sources_conflicts(
+    root: &Path,
+    src_id: &str,
+    dst_id: &str,
+    src_entry: &LibrarySource,
+    dst_entry: &LibrarySource,
+    lib: &crate::library::LibraryData,
+) -> Result<()> {
+    if let (Some(src_ex), Some(dst_ex)) = (lib.excerpts.get(src_id), lib.excerpts.get(dst_id)) {
+        for slug in src_ex.keys() {
+            if dst_ex.contains_key(slug) {
+                bail!("cannot merge `{src_id}` into `{dst_id}`: both define excerpt `{slug}`");
+            }
+        }
+    }
+    for (axis, sval) in &src_entry.defaults {
+        if let Some(dval) = dst_entry.defaults.get(axis)
+            && dval != sval
+        {
+            bail!(
+                "cannot merge `{src_id}` into `{dst_id}`: conflicting `[defaults]` for `{axis}` (`{sval}` vs `{dval}`)"
+            );
+        }
+    }
+    if let (Some(s_sha), Some(d_sha)) = (
+        src_entry
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        dst_entry
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) && s_sha != d_sha
+    {
+        bail!(
+            "cannot merge `{src_id}` into `{dst_id}`: conflicting PDF SHA-256 hashes ({} vs {})",
+            &s_sha[..12.min(s_sha.len())],
+            &d_sha[..12.min(d_sha.len())]
+        );
+    }
+    if src_entry.transcript.is_some() && dst_entry.transcript.is_some() {
+        let s_bytes = read_source_transcript_bytes(root, src_entry);
+        let d_bytes = read_source_transcript_bytes(root, dst_entry);
+        if s_bytes.is_some() && d_bytes.is_some() && s_bytes != d_bytes {
+            bail!(
+                "cannot merge `{src_id}` into `{dst_id}`: both sources have different attached transcripts"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply_merged_source_fields(
+    dst: &mut LibrarySource,
+    src_entry: &LibrarySource,
+    inherited: &LibrarySource,
+) {
+    if dst.kind.is_none() {
+        dst.kind = src_entry.kind;
+    }
+    if dst.doi.is_none() {
+        dst.doi = src_entry.doi.clone();
+    }
+    if dst.arxiv_id.is_none() {
+        dst.arxiv_id = src_entry.arxiv_id.clone();
+    }
+    if dst.url.is_none() {
+        dst.url = src_entry.url.clone();
+    }
+    if dst.pdf_url.is_none() {
+        dst.pdf_url = src_entry.pdf_url.clone();
+    }
+    if dst.identifier.is_none() {
+        dst.identifier = src_entry.identifier.clone();
+    }
+    if dst.bibtex.is_none() {
+        dst.bibtex = src_entry.bibtex.clone();
+    }
+    if dst.sha256.is_none() {
+        dst.sha256 = src_entry.sha256.clone();
+    }
+    if dst.pdf_blob.is_none() {
+        dst.pdf_blob = inherited.pdf_blob.clone();
+    }
+    if dst.tex_dir.is_none() {
+        dst.tex_dir = inherited.tex_dir.clone();
+    }
+    if dst.text_cache.is_none() {
+        dst.text_cache = inherited.text_cache.clone();
+    }
+    if inherited.transcript.is_some() {
+        dst.transcript = inherited.transcript.clone();
+    }
+    dst.provenance = merge_source_provenance(dst.provenance, src_entry.provenance);
+    for flag in &src_entry.scan_flags {
+        if !dst.scan_flags.contains(flag) {
+            dst.scan_flags.push(flag.clone());
+        }
+    }
+    for (axis, val) in &src_entry.defaults {
+        dst.defaults
+            .entry(axis.clone())
+            .or_insert_with(|| val.clone());
+    }
+    merge_optional_text_dedup(
+        &mut dst.standing_assumptions,
+        src_entry.standing_assumptions.as_deref(),
+    );
+    let s_note = src_entry.ref_note.trim();
+    if !s_note.is_empty() {
+        let d_note = dst.ref_note.trim();
+        if d_note.is_empty() {
+            dst.ref_note = s_note.to_string();
+        } else if d_note != s_note && !d_note.contains(s_note) {
+            dst.ref_note = format!("{d_note}\n\n{s_note}");
+        }
+    }
+}
+
+/// Merge duplicate source `src_id` into existing `dst_id`, moving excerpts/receipts, preserving
+/// artifacts/metadata, and rewiring citations. Fails closed before any filesystem mutation when
+/// `src_id` and `dst_id` hold conflicting excerpts, `[defaults]`, PDFs, or transcripts.
 pub fn merge_sources(
     root: &Path,
     src_id: &str,
@@ -406,19 +692,13 @@ pub fn merge_sources(
     let Some(src_entry) = index.sources.get(src_id).cloned() else {
         bail!("unknown source `{src_id}`");
     };
-    if !index.sources.contains_key(dst_id) {
+    let Some(dst_entry) = index.sources.get(dst_id).cloned() else {
         bail!("unknown destination source `{dst_id}`");
-    }
+    };
     let impact = collect_source_ref_impact(root, src_id, None);
     let lib = load_library(root);
     let ex_count = lib.excerpts.get(src_id).map_or(0, BTreeMap::len);
-    if let (Some(src_ex), Some(dst_ex)) = (lib.excerpts.get(src_id), lib.excerpts.get(dst_id)) {
-        for slug in src_ex.keys() {
-            if dst_ex.contains_key(slug) {
-                bail!("cannot merge `{src_id}` into `{dst_id}`: both define excerpt `{slug}`");
-            }
-        }
-    }
+    validate_merge_sources_conflicts(root, src_id, dst_id, &src_entry, &dst_entry, &lib)?;
     if dry_run {
         return Ok(SourceRefactorSummary {
             from: src_id.to_string(),
@@ -430,25 +710,57 @@ pub fn merge_sources(
         });
     }
 
+    // Inherit missing local artifacts from `src_entry` onto `dst_entry`, relocating to `{dst_id}` paths,
+    // and remove any redundant `{src_id}` files that `dst_entry` does not reference.
+    let dst_missing_transcript =
+        dst_entry.transcript.is_none() || read_source_transcript_bytes(root, &dst_entry).is_none();
+    let mut inherited = LibrarySource {
+        citation: String::new(),
+        provenance: src_entry.provenance,
+        kind: None,
+        arxiv_id: None,
+        doi: None,
+        url: None,
+        pdf_url: None,
+        identifier: None,
+        bibtex: None,
+        ref_note: String::new(),
+        pdf_blob: dst_entry
+            .pdf_blob
+            .is_none()
+            .then(|| src_entry.pdf_blob.clone())
+            .flatten(),
+        tex_dir: dst_entry
+            .tex_dir
+            .is_none()
+            .then(|| src_entry.tex_dir.clone())
+            .flatten(),
+        text_cache: dst_entry
+            .text_cache
+            .is_none()
+            .then(|| src_entry.text_cache.clone())
+            .flatten(),
+        transcript: dst_missing_transcript
+            .then(|| src_entry.transcript.clone())
+            .flatten(),
+        sha256: None,
+        scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
+    };
+    relocate_source_artifact_files(root, &mut inherited, src_id, dst_id)?;
+
     let (moved_excerpts, moved_receipts) = move_excerpts_and_receipts(root, src_id, dst_id)?;
+    let mut final_dst: Option<LibrarySource> = None;
     mutate_library_index(root, |idx| {
         if let Some(dst) = idx.sources.get_mut(dst_id) {
-            if dst.doi.is_none() {
-                dst.doi = src_entry.doi.clone();
-            }
-            if dst.arxiv_id.is_none() {
-                dst.arxiv_id = src_entry.arxiv_id.clone();
-            }
-            if dst.url.is_none() {
-                dst.url = src_entry.url.clone();
-            }
-            if dst.bibtex.is_none() {
-                dst.bibtex = src_entry.bibtex.clone();
-            }
+            apply_merged_source_fields(dst, &src_entry, &inherited);
+            final_dst = Some(dst.clone());
         }
         idx.sources.remove(src_id);
         Ok(())
     })?;
+    cleanup_redundant_source_files(root, src_id, &src_entry, final_dst.as_ref());
     let rewritten_files = rewrite_source_references(root, src_id, dst_id)?;
     Ok(SourceRefactorSummary {
         from: src_id.to_string(),

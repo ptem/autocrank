@@ -1455,7 +1455,7 @@ async fn library_ssrf_guard_rejects_private_and_non_https_urls() {
         "url-paper-2",
         "paper2",
         "https://example.org/paper2.pdf",
-        b"%PDF-1.4\n%%EOF\n",
+        b"%PDF-1.4\n% paper2\n%%EOF\n",
         &PdfAddOptions {
             url: Some("javascript:alert(1)"),
             scanned: true,
@@ -1465,6 +1465,29 @@ async fn library_ssrf_guard_rejects_private_and_non_https_urls() {
     .await
     .unwrap();
     assert_eq!(unsafe_url_entry.url, None);
+
+    // Duplicate PDF bytes must be rejected by SHA-256 dedup before writing a duplicate blob.
+    let mut idx3 = load_library_index_strict(root).unwrap();
+    let dup_err = ingest::persist_url_pdf_bytes(
+        root,
+        &mut idx3,
+        "url-paper-dup",
+        "dup",
+        "https://example.org/dup.pdf",
+        b"%PDF-1.4\n%%EOF\n",
+        &PdfAddOptions {
+            scanned: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        dup_err
+            .to_string()
+            .contains("already registered as `url-paper`")
+    );
+    assert!(!root.join("library/blobs/url-paper-dup.pdf").exists());
 }
 
 #[tokio::test]
@@ -2048,6 +2071,62 @@ fn library_offline_edge_cases_render_cap_locators_xml_backfill_transcript_and_do
         cite,
         "Ada Lovelace & Emmy Noether, A &lt; B & \"Quotes\" 'Ok' 'Num' (2024, arXiv:2403.00001)"
     );
+    let atom3 = r#"<feed><entry>
+      <title>Three Authors Paper</title>
+      <published>2025-05-01T00:00:00Z</published>
+      <author><name>C. Brennan</name></author>
+      <author><name>A. Knopfmacher</name></author>
+      <author><name>S. Wagner</name></author>
+    </entry></feed>"#;
+    let cite3 = extract_arxiv_citation(atom3, "2505.00001");
+    assert_eq!(
+        cite3,
+        "C. Brennan, A. Knopfmacher, and S. Wagner, Three Authors Paper (2025, arXiv:2505.00001)"
+    );
+    let src3 = LibrarySource {
+        citation: cite3.clone(),
+        provenance: SourceProvenance::OpenedTex,
+        kind: Some(SourceKind::Arxiv),
+        arxiv_id: Some("2505.00001".into()),
+        doi: None,
+        url: None,
+        pdf_url: None,
+        identifier: None,
+        bibtex: None,
+        ref_note: String::new(),
+        pdf_blob: None,
+        tex_dir: None,
+        text_cache: None,
+        transcript: None,
+        sha256: None,
+        scan_flags: Vec::new(),
+        standing_assumptions: None,
+        defaults: BTreeMap::new(),
+    };
+    let meta3 = super::meta::parse_source_meta("s3", &src3);
+    assert_eq!(meta3.authors, "C. Brennan, A. Knopfmacher & S. Wagner");
+    assert!(meta3.title.starts_with("Three Authors Paper"));
+
+    // 9+ authors: `et al.` stays inside authors and never leaks into `meta.title`.
+    let atom9 = r#"<feed><entry>
+      <title>Nine Authors Collaboration</title>
+      <published>2026-01-01T00:00:00Z</published>
+      <author><name>A. One</name></author><author><name>B. Two</name></author>
+      <author><name>C. Three</name></author><author><name>D. Four</name></author>
+      <author><name>E. Five</name></author><author><name>F. Six</name></author>
+      <author><name>G. Seven</name></author><author><name>H. Eight</name></author>
+      <author><name>I. Nine</name></author>
+    </entry></feed>"#;
+    let cite9 = extract_arxiv_citation(atom9, "2601.00001");
+    let mut src9 = src3.clone();
+    src9.citation = cite9;
+    let meta9 = super::meta::parse_source_meta("s9", &src9);
+    assert!(meta9.authors.contains("et al."));
+    assert!(
+        meta9.title.starts_with("Nine Authors Collaboration"),
+        "et al. must not leak into title: {:?}",
+        meta9.title
+    );
 
     // 4. `backfill_excerpt_receipts` positive backfill + idempotence, and `attach_transcript` non-UTF-8 rejection.
     crate::workspace::init_workspace(
@@ -2318,4 +2397,215 @@ fn pax_path_malformed_and_symlink_loop_safe() {
     let found = collect_pdf_files(&[dir.path().to_path_buf()]);
     assert_eq!(found.len(), 1);
     assert!(found[0].ends_with("paper.pdf"));
+}
+
+#[tokio::test]
+async fn merge_sources_preserves_artifacts_dedups_refs_and_fails_closed_on_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+    crate::workspace::create_card(root, "t1", "c1", "Main", CardKind::Claim).unwrap();
+
+    // Seed `src-pdf` with PDF blob + text cache + transcript + defaults + scan_flags, and `dst-ref` as AbstractOnly.
+    let pdf_src = dir.path().join("paper.pdf");
+    fs::write(&pdf_src, b"%PDF-1.4\n% unique-merge-pdf\n%%EOF\n").unwrap();
+    let tr_src = dir.path().join("notes.md");
+    fs::write(&tr_src, "=== PAGE 3 ===\nUnique theorem on page three.\n").unwrap();
+    let (src_id, _) = add_local_pdf_with_options(
+        root,
+        &pdf_src,
+        &PdfAddOptions {
+            explicit_id: Some("src-pdf"),
+            citation: Some("Author (2025), Merge Paper"),
+            scanned: true,
+            transcript: Some(&tr_src),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut dst_defaults = BTreeMap::new();
+    dst_defaults.insert("grading".to_string(), "cohomological".to_string());
+    let mut src_defaults = BTreeMap::new();
+    src_defaults.insert("frobenius".to_string(), "geometric".to_string());
+    mutate_library_index(root, |idx| {
+        idx.sources.get_mut(&src_id).unwrap().defaults = src_defaults;
+        idx.sources
+            .get_mut(&src_id)
+            .unwrap()
+            .scan_flags
+            .push("hidden_text".into());
+        idx.sources.insert(
+            "dst-ref".into(),
+            LibrarySource {
+                citation: "Author (2025), Merge Paper".into(),
+                provenance: SourceProvenance::AbstractOnly,
+                kind: None,
+                arxiv_id: None,
+                doi: None,
+                url: None,
+                pdf_url: None,
+                identifier: None,
+                bibtex: None,
+                ref_note: String::new(),
+                pdf_blob: None,
+                tex_dir: None,
+                text_cache: None,
+                transcript: None,
+                sha256: None,
+                scan_flags: Vec::new(),
+                standing_assumptions: None,
+                defaults: dst_defaults,
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    // Card cites both `src-pdf` and `dst-ref`; merge must deduplicate to one `dst-ref`.
+    crate::workspace::update_claim_link(
+        root,
+        "t1",
+        "c1",
+        crate::workspace::CardLinkField::Sources,
+        "src-pdf",
+        true,
+    )
+    .unwrap();
+    crate::workspace::update_claim_link(
+        root,
+        "t1",
+        "c1",
+        crate::workspace::CardLinkField::Sources,
+        "dst-ref",
+        true,
+    )
+    .unwrap();
+
+    // Merge preserves blob, sha256, transcript, provenance upgrade, defaults, and scan_flags.
+    crate::workspace_ops::merge_sources(root, "src-pdf", "dst-ref", false).unwrap();
+    let idx = load_library_index_strict(root).unwrap();
+    assert!(!idx.sources.contains_key("src-pdf"));
+    let dst = &idx.sources["dst-ref"];
+    assert_eq!(dst.pdf_blob.as_deref(), Some("blobs/dst-ref.pdf"));
+    assert_eq!(dst.transcript.as_deref(), Some("transcripts/dst-ref.md"));
+    assert!(dst.sha256.is_some());
+    assert_eq!(dst.provenance, SourceProvenance::ScannedPdf);
+    assert_eq!(
+        dst.defaults.get("grading").map(String::as_str),
+        Some("cohomological")
+    );
+    assert_eq!(
+        dst.defaults.get("frobenius").map(String::as_str),
+        Some("geometric")
+    );
+    assert_eq!(dst.scan_flags, vec!["hidden_text"]);
+    assert!(root.join("library/blobs/dst-ref.pdf").is_file());
+    assert!(root.join("library/transcripts/dst-ref.md").is_file());
+    let ws = crate::workspace::Workspace::load(root).unwrap();
+    assert_eq!(
+        ws.card("t1", "c1").unwrap().frontmatter.sources,
+        vec!["dst-ref"]
+    );
+
+    // SearchTier::Body finds the relocated transcript hit with parsed page = Some(3), excluding meta.
+    let body_rep = search_library_in_data_with_options(
+        root,
+        &ws.library,
+        "Unique theorem",
+        &SearchOptions {
+            tier: Some(SearchTier::Body),
+            max_hits: 10,
+            ..Default::default()
+        },
+    );
+    assert_eq!(body_rep.hits.len(), 1);
+    assert_eq!(body_rep.hits[0].tier, "transcript");
+    assert_eq!(body_rep.hits[0].page, Some(3));
+
+    // Conflicting PDF SHA-256 fails closed without removing either source.
+    let pdf2 = dir.path().join("other.pdf");
+    fs::write(&pdf2, b"%PDF-1.4\n% different-pdf\n%%EOF\n").unwrap();
+    add_local_pdf_with_options(
+        root,
+        &pdf2,
+        &PdfAddOptions {
+            explicit_id: Some("other-pdf"),
+            scanned: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let conflict = crate::workspace_ops::merge_sources(root, "other-pdf", "dst-ref", false)
+        .expect_err("merging sources with distinct PDF SHA-256 must fail closed");
+    assert!(conflict.to_string().contains("conflicting PDF SHA-256"));
+    assert!(
+        load_library_index_strict(root)
+            .unwrap()
+            .sources
+            .contains_key("other-pdf")
+    );
+
+    // Non-canonical inherited blob must NOT be deleted by cleanup_redundant_source_files.
+    fs::write(
+        root.join("library/blobs/custom-name.pdf"),
+        b"%PDF-1.4\n% custom\n%%EOF\n",
+    )
+    .unwrap();
+    let custom_sha = crate::merkle::sha256_bytes(b"%PDF-1.4\n% custom\n%%EOF\n");
+    mutate_library_index(root, |idx| {
+        idx.sources.insert(
+            "src-custom".into(),
+            LibrarySource {
+                citation: "Custom Blob".into(),
+                provenance: SourceProvenance::LocalPdf,
+                kind: Some(SourceKind::Pdf),
+                arxiv_id: None,
+                doi: None,
+                url: None,
+                pdf_url: None,
+                identifier: None,
+                bibtex: None,
+                ref_note: String::new(),
+                pdf_blob: Some("blobs/custom-name.pdf".into()),
+                tex_dir: None,
+                text_cache: None,
+                transcript: None,
+                sha256: Some(custom_sha.clone()),
+                scan_flags: Vec::new(),
+                standing_assumptions: None,
+                defaults: BTreeMap::new(),
+            },
+        );
+        idx.sources.insert(
+            "dst-custom".into(),
+            LibrarySource {
+                citation: "Custom Blob".into(),
+                provenance: SourceProvenance::AbstractOnly,
+                kind: None,
+                arxiv_id: None,
+                doi: None,
+                url: None,
+                pdf_url: None,
+                identifier: None,
+                bibtex: None,
+                ref_note: String::new(),
+                pdf_blob: None,
+                tex_dir: None,
+                text_cache: None,
+                transcript: None,
+                sha256: None,
+                scan_flags: Vec::new(),
+                standing_assumptions: None,
+                defaults: BTreeMap::new(),
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    crate::workspace_ops::merge_sources(root, "src-custom", "dst-custom", false).unwrap();
+    assert!(
+        root.join("library/blobs/custom-name.pdf").is_file(),
+        "inherited non-canonical PDF blob must remain intact on disk"
+    );
 }

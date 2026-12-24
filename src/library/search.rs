@@ -16,6 +16,7 @@ pub enum SearchTier {
     Tex,
     Transcript,
     PdfCache,
+    Body,
 }
 
 impl SearchTier {
@@ -26,6 +27,7 @@ impl SearchTier {
             "tex" | "latex" => Some(Self::Tex),
             "transcript" | "transcripts" => Some(Self::Transcript),
             "pdf-cache" | "pdf" | "cache" => Some(Self::PdfCache),
+            "body" => Some(Self::Body),
             _ => None,
         }
     }
@@ -45,6 +47,8 @@ pub struct SearchHit {
     pub tier: &'static str,
     pub source_id: String,
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
     pub snippet: String,
     pub excerpt_slug: Option<String>,
 }
@@ -379,7 +383,14 @@ impl<'a> SearchState<'a> {
     }
 
     fn allow_tier(&self, tier: SearchTier) -> bool {
-        self.opts.tier.is_none_or(|want| want == tier)
+        match self.opts.tier {
+            None => true,
+            Some(SearchTier::Body) => matches!(
+                tier,
+                SearchTier::Tex | SearchTier::Transcript | SearchTier::PdfCache
+            ),
+            Some(want) => want == tier,
+        }
     }
 
     fn record(&mut self, src_id: &str, hit_fn: impl FnOnce() -> SearchHit) {
@@ -511,6 +522,7 @@ pub fn search_library_in_data_with_options(
                     tier: "meta",
                     source_id: src_id.clone(),
                     location: format!("{} ({})", src_id, src.provenance.label()),
+                    page: None,
                     snippet: snip,
                     excerpt_slug: None,
                 });
@@ -545,6 +557,7 @@ pub fn search_library_in_data_with_options(
                                 ln + 1,
                                 eff_status
                             ),
+                            page: None,
                             snippet: line.trim().chars().take(180).collect(),
                             excerpt_slug: Some(ex_slug.clone()),
                         });
@@ -566,6 +579,7 @@ pub fn search_library_in_data_with_options(
                             "{src_id}#{ex_slug} — {} (title, {})",
                             doc.frontmatter.title, eff_status
                         ),
+                        page: None,
                         snippet: first_non_empty.chars().take(180).collect(),
                         excerpt_slug: Some(ex_slug.clone()),
                     });
@@ -700,10 +714,16 @@ fn search_anchored_text(content: &str, tier: &'static str, src_id: &str, st: &mu
             } else {
                 cur_loc.clone()
             };
+            let page = loc
+                .strip_prefix("page ")
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|&p| p >= 1);
             st.record(src_id, || SearchHit {
                 tier,
                 source_id: src_id.to_string(),
                 location: loc,
+                page,
                 snippet: trimmed.chars().take(180).collect(),
                 excerpt_slug: None,
             });
@@ -755,6 +775,7 @@ fn search_tex_dir(dir: &Path, src_id: &str, depth: usize, st: &mut SearchState<'
                             tier: "tex",
                             source_id: src_id.to_string(),
                             location: format!("{fname}:L{}", idx + 1),
+                            page: None,
                             snippet: line.trim().chars().take(180).collect(),
                             excerpt_slug: None,
                         });

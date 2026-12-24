@@ -236,7 +236,7 @@ pub(crate) struct SourceSearchArgs {
     /// Filter to specific source slug(s) (repeatable)
     #[arg(long = "source")]
     pub sources: Vec<String>,
-    /// Restrict search to a single tier: meta | excerpt | tex | transcript | pdf-cache
+    /// Restrict search to a single tier: meta | excerpt | tex | transcript | pdf-cache | body
     #[arg(long)]
     pub tier: Option<String>,
     /// Maximum hits returned per source
@@ -264,7 +264,7 @@ pub(super) fn run_source_search(root: &Path, args: SourceSearchArgs) -> Result<(
     let tier = match args.tier.as_deref() {
         Some(raw) => Some(SearchTier::parse(raw).ok_or_else(|| {
             anyhow!(
-                "invalid --tier `{raw}` (expected meta | excerpt | tex | transcript | pdf-cache)"
+                "invalid --tier `{raw}` (expected meta | excerpt | tex | transcript | pdf-cache | body)"
             )
         })?),
         None => None,
