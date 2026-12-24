@@ -327,7 +327,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
     ) or {}
     ms_ta_open = wait_until(
         cdp,
-        "document.querySelector('.ms-slot-editor textarea') !== null",
+        "document.querySelector('.ms-slab-editor:not([hidden]) textarea') !== null",
         timeout=4.0,
     )
     ms_ac_items = 0
@@ -335,7 +335,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
         eval_js(
             cdp,
             """(() => {
-                  const ta = document.querySelector('.ms-slot-editor textarea');
+                  const ta = document.querySelector('.ms-slab-editor:not([hidden]) textarea');
                   if (!ta) return;
                   ta.focus();
                   ta.value = 'Check \\\\sg';
@@ -353,7 +353,7 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
             cdp,
             """(() => {
                   const n = document.querySelectorAll('#ms-ac-pop:not([hidden]) [data-ms-ac-idx]').length;
-                  document.querySelector('.ms-slot-editor [data-ms-cancel-edit]')?.click();
+                  document.querySelector('.ms-slab-editor:not([hidden]) [data-ms-slot-cancel]')?.click();
                   window.Autocrank.dirty = false;
                   return n;
                 })()""",
