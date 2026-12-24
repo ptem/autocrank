@@ -122,9 +122,17 @@ jobs:
           smoketest_bin() (
             smoke_dir=$(mktemp -d)
             trap 'rm -rf "$smoke_dir"' EXIT
+            export AUTOCRANK_SPOOL_DIR="$smoke_dir/store"
             "$@" --version
             "$@" init --no-nix --no-git "$smoke_dir/ws"
             "$@" --root "$smoke_dir/ws" check
+            printf '%s\n' \
+              '{"record":"manifest","name":"smoke","kind":"corpus","version":"1.0","built_at":"2026-01-01T00:00:00Z"}' \
+              '{"record":"scope","scope_id":"root","symbols":[{"stem":"cF","tex":"\\mathcal{F}","expanded_tex":"\\mathrm{Sheaf}","definition":"Test sheaf"}]}' \
+              '{"record":"item","id":"S001","kind":"theorem","title":"Smoke FTS theorem","statement":"Every coherent sheaf satisfies smoke convergence."}' \
+              | "$@" spool import - -o "$smoke_dir/smoke.spool"
+            "$@" --root "$smoke_dir/ws" spool add "$smoke_dir/smoke.spool"
+            "$@" --root "$smoke_dir/ws" search "convergence" --spool smoke | grep -q "@smoke/S001"
           )
           for target in $(printf '%s' "${{ matrix.targets }}" | tr ',' ' '); do
             bin="target/${target}/release/autocrank"
