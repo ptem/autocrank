@@ -3,6 +3,7 @@ use crate::model::SpoolTaintEntry;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, params};
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -11,6 +12,8 @@ pub struct SpoolReader {
     conn: Connection,
     manifest: SpoolManifest,
     has_item_rank: bool,
+    max_in_degree: usize,
+    unfiltered_facets: OnceCell<SpoolFacets>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,25 +158,29 @@ fn rerank_hit_score(
     in_degree: usize,
     norm_q: &str,
     q_tokens: &[String],
-) -> f64 {
+) -> (u8, f64) {
     let norm_t = normalize_rank_text(title);
     let title_words: Vec<&str> = norm_t.split_whitespace().collect();
-    let mut title_boost = 0.0;
-    if !norm_q.is_empty() {
-        if norm_t == norm_q {
-            title_boost = if q_tokens.len() >= 2 { 28.0 } else { 18.0 };
-        } else if norm_t.starts_with(&format!("{norm_q} ")) {
-            title_boost = 15.0;
-        } else if !q_tokens.is_empty()
-            && q_tokens
-                .iter()
-                .all(|tk| token_matches_title(&title_words, tk))
-        {
-            title_boost = 10.0;
-        }
-    }
+    let (match_tier, title_boost) = if norm_q.is_empty() {
+        (4u8, 0.0)
+    } else if norm_t == norm_q {
+        (1u8, if q_tokens.len() >= 2 { 28.0 } else { 18.0 })
+    } else if norm_t.starts_with(&format!("{norm_q} ")) {
+        (2u8, 15.0)
+    } else if !q_tokens.is_empty()
+        && q_tokens
+            .iter()
+            .all(|tk| token_matches_title(&title_words, tk))
+    {
+        (3u8, 10.0)
+    } else {
+        (4u8, 0.0)
+    };
     let auth_boost = 3.0 * ((1.0 + in_degree as f64).ln());
-    bm25_raw - title_boost - kind_ranking_prior(kind) - auth_boost
+    (
+        match_tier,
+        bm25_raw - title_boost - kind_ranking_prior(kind) - auth_boost,
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -292,10 +299,24 @@ impl SpoolReader {
             .optional()
             .unwrap_or(None)
             .unwrap_or(false);
+        let max_in_degree: usize = if has_item_rank {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(in_degree), 0) FROM item_rank",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            usize::try_from(n.max(0)).unwrap_or(0)
+        } else {
+            0
+        };
         Ok(Self {
             conn,
             manifest,
             has_item_rank,
+            max_in_degree,
+            unfiltered_facets: OnceCell::new(),
         })
     }
 
@@ -368,6 +389,21 @@ impl SpoolReader {
 
     pub fn manifest(&self) -> &SpoolManifest {
         &self.manifest
+    }
+
+    pub fn max_in_degree(&self) -> usize {
+        self.max_in_degree
+    }
+
+    pub fn list_scope_macros(&self, scope_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT stem, tex FROM scope_symbols WHERE scope_id = ?1 AND tex != '' ORDER BY stem",
+        )?;
+        let rows = stmt.query_map(params![scope_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("list spool scope macros")
     }
 
     pub fn item_count(&self) -> Result<usize> {
@@ -710,13 +746,58 @@ impl SpoolReader {
             .context("list hydrated spool deps")
     }
 
-    pub fn list_hydrated_links(&self, from_id: &str) -> Result<Vec<SpoolEdgeStub>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.kind, i.title, i.locator, l.relation \
-             FROM links l JOIN items i ON i.id = l.to_id \
-             WHERE l.from_id = ?1 ORDER BY i.id, l.relation",
-        )?;
-        let rows = stmt.query_map(params![from_id], |r| {
+    pub fn list_hydrated_links_capped(
+        &self,
+        from_id: &str,
+        exclude_deps: bool,
+        limit: usize,
+    ) -> Result<(Vec<SpoolEdgeStub>, usize)> {
+        let count_sql = if exclude_deps {
+            "SELECT COUNT(*) FROM links l \
+             WHERE l.from_id = ?1 AND l.to_id NOT IN (SELECT to_id FROM deps WHERE from_id = ?1)"
+        } else {
+            "SELECT COUNT(*) FROM links WHERE from_id = ?1"
+        };
+        let total_i64: i64 = self
+            .conn
+            .query_row(count_sql, params![from_id], |r| r.get(0))?;
+        let total = usize::try_from(total_i64.max(0)).unwrap_or(0);
+        if total == 0 || limit == 0 {
+            return Ok((Vec::new(), total));
+        }
+        let lim = i64::try_from(limit.min(200)).unwrap_or(30);
+        let sql = match (exclude_deps, self.has_item_rank) {
+            (true, true) => {
+                "SELECT i.id, i.kind, i.title, i.locator, l.relation \
+                 FROM links l JOIN items i ON i.id = l.to_id \
+                 LEFT JOIN item_rank r ON r.item_id = i.id \
+                 WHERE l.from_id = ?1 \
+                   AND l.to_id NOT IN (SELECT to_id FROM deps WHERE from_id = ?1) \
+                 ORDER BY COALESCE(r.in_degree, 0) DESC, i.id ASC, l.relation ASC LIMIT ?2"
+            }
+            (true, false) => {
+                "SELECT i.id, i.kind, i.title, i.locator, l.relation \
+                 FROM links l JOIN items i ON i.id = l.to_id \
+                 WHERE l.from_id = ?1 \
+                   AND l.to_id NOT IN (SELECT to_id FROM deps WHERE from_id = ?1) \
+                 ORDER BY i.id ASC, l.relation ASC LIMIT ?2"
+            }
+            (false, true) => {
+                "SELECT i.id, i.kind, i.title, i.locator, l.relation \
+                 FROM links l JOIN items i ON i.id = l.to_id \
+                 LEFT JOIN item_rank r ON r.item_id = i.id \
+                 WHERE l.from_id = ?1 \
+                 ORDER BY COALESCE(r.in_degree, 0) DESC, i.id ASC, l.relation ASC LIMIT ?2"
+            }
+            (false, false) => {
+                "SELECT i.id, i.kind, i.title, i.locator, l.relation \
+                 FROM links l JOIN items i ON i.id = l.to_id \
+                 WHERE l.from_id = ?1 \
+                 ORDER BY i.id ASC, l.relation ASC LIMIT ?2"
+            }
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![from_id, lim], |r| {
             Ok(SpoolEdgeStub {
                 id: r.get(0)?,
                 kind: r.get(1)?,
@@ -725,8 +806,10 @@ impl SpoolReader {
                 relation: r.get(4)?,
             })
         })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("list hydrated spool links")
+        let stubs = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("list capped hydrated spool links")?;
+        Ok((stubs, total))
     }
 
     pub fn list_hydrated_reverse_edges(
@@ -799,12 +882,29 @@ impl SpoolReader {
         chapter_filter: Option<&str>,
     ) -> Result<SpoolFacets> {
         let trimmed_q = query.map(str::trim).filter(|s| !s.is_empty());
+        let kind_f = kind_filter.map(str::trim).filter(|s| !s.is_empty());
+        let chap_f = chapter_filter.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_q.is_none() && kind_f.is_none() && chap_f.is_none() {
+            if let Some(cached) = self.unfiltered_facets.get() {
+                return Ok(cached.clone());
+            }
+            let computed = self.query_facets_filtered(None, None, None)?;
+            let _ = self.unfiltered_facets.set(computed.clone());
+            return Ok(computed);
+        }
+        self.query_facets_filtered(trimmed_q, kind_f, chap_f)
+    }
+
+    fn query_facets_filtered(
+        &self,
+        trimmed_q: Option<&str>,
+        kind_f: Option<&str>,
+        chap_f: Option<&str>,
+    ) -> Result<SpoolFacets> {
         let q_fts = trimmed_q.and_then(build_safe_fts_query);
         if trimmed_q.is_some() && q_fts.is_none() {
             return Ok(SpoolFacets::default());
         }
-        let kind_f = kind_filter.map(str::trim).filter(|s| !s.is_empty());
-        let chap_f = chapter_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let mut kinds = Vec::new();
         {
@@ -1072,7 +1172,8 @@ impl SpoolReader {
                 |r| r.get(0),
             )?;
             let mut stmt = self.conn.prepare(
-                "SELECT i.id, i.kind, i.title, i.locator, i.state, i.statement, COALESCE(r.in_degree, 0) \
+                "SELECT i.id, i.kind, i.title, i.locator, i.state, i.statement, \
+                        COALESCE(r.in_degree, 0), COALESCE(r.chapter, '') \
                  FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
                  WHERE i.exported = 1 \
                    AND (?1 IS NULL OR lower(i.kind) = lower(?1)) \
@@ -1099,6 +1200,8 @@ impl SpoolReader {
                         snippet: stmt_txt.chars().take(160).collect(),
                         score: 0.0,
                         in_degree: usize::try_from(deg.max(0)).unwrap_or(0),
+                        match_tier: 4,
+                        chapter: r.get(7)?,
                     })
                 },
             )?;
@@ -1136,6 +1239,8 @@ impl SpoolReader {
                     snippet: stmt_txt.chars().take(160).collect(),
                     score: 0.0,
                     in_degree: 0,
+                    match_tier: 4,
+                    chapter: String::new(),
                 })
             })?;
             (
@@ -1192,6 +1297,7 @@ impl SpoolReader {
             })
         {
             let deg = self.item_in_degree(&exact.id).unwrap_or(0);
+            let ch = self.item_chapter(&exact.id).unwrap_or_default();
             exact_id = Some(exact.id.clone());
             hits.push(SpoolSearchHit {
                 mount: mount.to_string(),
@@ -1206,6 +1312,8 @@ impl SpoolReader {
                 snippet: exact.statement.chars().take(160).collect(),
                 score: -1000.0,
                 in_degree: deg,
+                match_tier: 0,
+                chapter: ch,
             });
         }
 
@@ -1260,7 +1368,7 @@ impl SpoolReader {
                 "SELECT i.id, i.kind, i.title, i.locator, i.state, \
                         snippet(fts, 3, '', '', '...', 24), \
                         bm25(fts, 0.0, 12.0, 2.5, 1.0), \
-                        COALESCE(r.in_degree, 0) \
+                        COALESCE(r.in_degree, 0), COALESCE(r.chapter, '') \
                  FROM fts JOIN items i ON i.id = fts.item_id \
                  LEFT JOIN item_rank r ON r.item_id = i.id \
                  WHERE fts MATCH ?1 AND i.exported = 1 \
@@ -1270,7 +1378,7 @@ impl SpoolReader {
             } else {
                 "SELECT i.id, i.kind, i.title, i.locator, i.state, \
                         snippet(fts, 3, '', '', '...', 24), \
-                        bm25(fts, 0.0, 12.0, 2.5, 1.0), 0 \
+                        bm25(fts, 0.0, 12.0, 2.5, 1.0), 0, '' \
                  FROM fts JOIN items i ON i.id = fts.item_id \
                  WHERE fts MATCH ?1 AND i.exported = 1 \
                    AND (?2 IS NULL OR lower(i.kind) = lower(?2)) \
@@ -1286,7 +1394,7 @@ impl SpoolReader {
                     let bm25_raw: f64 = r.get(6)?;
                     let deg_i64: i64 = r.get(7)?;
                     let in_degree = usize::try_from(deg_i64.max(0)).unwrap_or(0);
-                    let score =
+                    let (match_tier, score) =
                         rerank_hit_score(bm25_raw, &title, &kind, in_degree, &norm_q, &q_tokens);
                     Ok(SpoolSearchHit {
                         mount: mount.to_string(),
@@ -1301,6 +1409,8 @@ impl SpoolReader {
                         snippet: r.get(5)?,
                         score,
                         in_degree,
+                        match_tier,
+                        chapter: r.get(8)?,
                     })
                 })?;
             let mut fts_hits = Vec::new();
@@ -1329,6 +1439,145 @@ impl SpoolReader {
             has_more,
             capped_total,
         })
+    }
+
+    /// Lightweight autocomplete search: skips `COUNT(*)` and `snippet()`, caps FTS pool to 60.
+    pub fn suggest_fts(
+        &self,
+        mount: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SpoolSearchHit>> {
+        let lim = limit.clamp(1, 60);
+        let q_trim = query.trim();
+        let cite_key = self.manifest.effective_cite_key();
+        if q_trim.is_empty() {
+            let lim_i64 = i64::try_from(lim).unwrap_or(20);
+            let sql = if self.has_item_rank {
+                "SELECT i.id, i.kind, i.title, i.locator, i.state, \
+                        COALESCE(r.in_degree, 0), COALESCE(r.chapter, '') \
+                 FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
+                 WHERE i.exported = 1 \
+                 ORDER BY (CASE WHEN lower(i.kind) IN ('situation','remark','example','exercise') THEN 1 ELSE 0 END), \
+                          COALESCE(r.in_degree, 0) DESC, i.id ASC LIMIT ?1"
+            } else {
+                "SELECT id, kind, title, locator, state, 0, '' \
+                 FROM items WHERE exported = 1 ORDER BY id ASC LIMIT ?1"
+            };
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map(params![lim_i64], |r| {
+                let raw_state: String = r.get(4)?;
+                let deg: i64 = r.get(5)?;
+                Ok(SpoolSearchHit {
+                    mount: mount.to_string(),
+                    pack_name: self.manifest.name.clone(),
+                    spool_kind: self.manifest.kind.clone(),
+                    cite_key: cite_key.clone(),
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    title: r.get(2)?,
+                    locator: r.get(3)?,
+                    state: SpoolItem::normalized_state(&raw_state),
+                    snippet: String::new(),
+                    score: 0.0,
+                    in_degree: usize::try_from(deg.max(0)).unwrap_or(0),
+                    match_tier: 4,
+                    chapter: r.get(6)?,
+                })
+            })?;
+            return rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("suggest top spool items");
+        }
+
+        let mut hits = Vec::new();
+        let mut exact_id: Option<String> = None;
+        if let Some(exact) = self.get_item_loose(q_trim)?
+            && exact.exported
+        {
+            let deg = self.item_in_degree(&exact.id).unwrap_or(0);
+            let ch = self.item_chapter(&exact.id).unwrap_or_default();
+            exact_id = Some(exact.id.clone());
+            hits.push(SpoolSearchHit {
+                mount: mount.to_string(),
+                pack_name: self.manifest.name.clone(),
+                spool_kind: self.manifest.kind.clone(),
+                cite_key: cite_key.clone(),
+                id: exact.id,
+                kind: exact.kind,
+                title: exact.title,
+                locator: exact.locator,
+                state: exact.state,
+                snippet: String::new(),
+                score: -1000.0,
+                in_degree: deg,
+                match_tier: 0,
+                chapter: ch,
+            });
+        }
+        if let Some(fts_q) = build_safe_fts_query(q_trim) {
+            let norm_q = normalize_rank_text(q_trim);
+            let q_tokens: Vec<String> = norm_q.split_whitespace().map(str::to_string).collect();
+            let pool_n = i64::try_from(lim.max(60)).unwrap_or(60);
+            let sql = if self.has_item_rank {
+                "SELECT i.id, i.kind, i.title, i.locator, i.state, \
+                        bm25(fts, 0.0, 12.0, 2.5, 1.0), \
+                        COALESCE(r.in_degree, 0), COALESCE(r.chapter, '') \
+                 FROM fts JOIN items i ON i.id = fts.item_id \
+                 LEFT JOIN item_rank r ON r.item_id = i.id \
+                 WHERE fts MATCH ?1 AND i.exported = 1 \
+                 ORDER BY bm25(fts, 0.0, 12.0, 2.5, 1.0), i.id LIMIT ?2"
+            } else {
+                "SELECT i.id, i.kind, i.title, i.locator, i.state, \
+                        bm25(fts, 0.0, 12.0, 2.5, 1.0), 0, '' \
+                 FROM fts JOIN items i ON i.id = fts.item_id \
+                 WHERE fts MATCH ?1 AND i.exported = 1 \
+                 ORDER BY bm25(fts, 0.0, 12.0, 2.5, 1.0), i.id LIMIT ?2"
+            };
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map(params![fts_q, pool_n], |r| {
+                let raw_state: String = r.get(4)?;
+                let kind: String = r.get(1)?;
+                let title: String = r.get(2)?;
+                let bm25_raw: f64 = r.get(5)?;
+                let deg_i64: i64 = r.get(6)?;
+                let in_degree = usize::try_from(deg_i64.max(0)).unwrap_or(0);
+                let (match_tier, score) =
+                    rerank_hit_score(bm25_raw, &title, &kind, in_degree, &norm_q, &q_tokens);
+                Ok(SpoolSearchHit {
+                    mount: mount.to_string(),
+                    pack_name: self.manifest.name.clone(),
+                    spool_kind: self.manifest.kind.clone(),
+                    cite_key: cite_key.clone(),
+                    id: r.get(0)?,
+                    kind,
+                    title,
+                    locator: r.get(3)?,
+                    state: SpoolItem::normalized_state(&raw_state),
+                    snippet: String::new(),
+                    score,
+                    in_degree,
+                    match_tier,
+                    chapter: r.get(7)?,
+                })
+            })?;
+            let mut fts_hits = Vec::new();
+            for row in rows {
+                let h = row?;
+                if exact_id.as_deref() != Some(h.id.as_str()) {
+                    fts_hits.push(h);
+                }
+            }
+            fts_hits.sort_by(|a, b| {
+                a.score
+                    .total_cmp(&b.score)
+                    .then_with(|| b.in_degree.cmp(&a.in_degree))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            hits.extend(fts_hits);
+        }
+        hits.truncate(lim);
+        Ok(hits)
     }
 
     pub fn suggest_symbols(

@@ -5,9 +5,9 @@ use crate::identifiers::{
 use crate::markdown::{escape_html, render_markdown_in_spool};
 use crate::model::SpoolTrust;
 use crate::spool::{
-    SpoolEdgeStub, SpoolSearchFilters, search_mounted_spools, search_mounted_spools_filtered,
+    SpoolEdgeStub, SpoolSearchFilters, search_spools_with,
     store::{MAX_SPOOL_DOWNLOAD_BYTES, spool_store_root},
-    suggest_mounted_spool_symbols,
+    suggest_spool_symbols_with, suggest_spools_with,
 };
 use crate::web::handlers::library::{LibraryQuery, append_thread_param, resolve_library_thread};
 use crate::web::http::{
@@ -158,22 +158,21 @@ pub async fn api_spools_search_handler(
     let query_bg = query.clone();
     let filters_bg = filters.clone();
     let page = tokio::task::spawn_blocking(move || {
-        if let Some(mount) = spool_bg.as_deref()
-            && let Ok(Some(reader_arc)) =
-                state_bg.spool_readers.open_mounted(&cw_bg.ws.spools, mount)
-        {
-            let guard = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
-            return guard
-                .search_fts_filtered(mount, &query_bg, &filters_bg, offset, limit)
-                .unwrap_or_default();
-        }
-        search_mounted_spools_filtered(
+        search_spools_with(
             &cw_bg.ws.spools,
             spool_bg.as_deref(),
             &query_bg,
             &filters_bg,
             offset,
             limit,
+            |mount, _m, f| {
+                if let Ok(Some(reader_arc)) =
+                    state_bg.spool_readers.open_mounted(&cw_bg.ws.spools, mount)
+                {
+                    let guard = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    f(&guard);
+                }
+            },
         )
     })
     .await
@@ -271,6 +270,8 @@ pub async fn api_spools_facets_handler(
             std::collections::BTreeMap::new();
         let mut chap_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
+        let mut chap_by_mount: std::collections::BTreeMap<String, Vec<(String, usize)>> =
+            std::collections::BTreeMap::new();
         for mount in cw_bg.ws.spools.config.spools.keys() {
             if spool_bg.as_deref().is_some_and(|f| f != mount.as_str()) {
                 continue;
@@ -287,8 +288,15 @@ pub async fn api_spools_facets_handler(
                     for (k, c) in f.kinds {
                         *kind_counts.entry(k).or_insert(0) += c;
                     }
+                    let mut m_chaps = Vec::new();
                     for (ch, c) in f.chapters {
-                        *chap_counts.entry(ch).or_insert(0) += c;
+                        *chap_counts.entry(ch.clone()).or_insert(0) += c;
+                        m_chaps.push((ch, c));
+                    }
+                    if !m_chaps.is_empty() {
+                        m_chaps.sort_by_key(|a| a.0.to_ascii_lowercase());
+                        m_chaps.truncate(300);
+                        chap_by_mount.insert(mount.clone(), m_chaps);
                     }
                 }
             }
@@ -298,7 +306,11 @@ pub async fn api_spools_facets_handler(
         let mut chapters: Vec<(String, usize)> = chap_counts.into_iter().collect();
         chapters.sort_by_key(|a| a.0.to_ascii_lowercase());
         chapters.truncate(500);
-        serde_json::json!({ "kinds": kinds, "chapters": chapters })
+        serde_json::json!({
+            "kinds": kinds,
+            "chapters": chapters,
+            "chapters_by_mount": chap_by_mount,
+        })
     })
     .await
     .map_err(|e| {
@@ -338,8 +350,19 @@ pub async fn api_spools_suggest_handler(
     }
 
     let cw_bg = Arc::clone(&cw);
+    let state_bg = Arc::clone(&state);
     let payload = tokio::task::spawn_blocking(move || {
         let ws = &cw_bg.ws;
+        let with_cached =
+            |mount: &str,
+             _m: &crate::model::SpoolMount,
+             f: &mut dyn FnMut(&crate::spool::SpoolReader)| {
+                if let Ok(Some(reader_arc)) = state_bg.spool_readers.open_mounted(&ws.spools, mount)
+                {
+                    let guard = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    f(&guard);
+                }
+            };
         let (mount_filter, inner_q) = if let Some((m, rest)) = raw_q.split_once('/') {
             let m_clean = m.trim_start_matches('@');
             if is_valid_spool_mount(m_clean) && ws.spools.get_mount(m_clean).is_some() {
@@ -361,7 +384,8 @@ pub async fn api_spools_suggest_handler(
                 .as_deref()
                 .map(|th| ws.effective_conventions(th))
                 .unwrap_or_default();
-            let mut spool_syms = suggest_mounted_spool_symbols(&ws.spools, inner_q, lim * 2);
+            let mut spool_syms =
+                suggest_spool_symbols_with(&ws.spools, inner_q, lim * 2, with_cached);
             let mut eff_mount_filter = mount_filter;
             if spool_syms.is_empty() && eff_mount_filter.is_none() && inner_q.len() >= 2 {
                 let lower = inner_q.to_ascii_lowercase();
@@ -375,7 +399,7 @@ pub async fn api_spools_suggest_handler(
                     && prefix_matches.next().is_none()
                 {
                     eff_mount_filter = Some(first.as_str());
-                    spool_syms = suggest_mounted_spool_symbols(&ws.spools, "", lim * 2);
+                    spool_syms = suggest_spool_symbols_with(&ws.spools, "", lim * 2, with_cached);
                 }
             }
             let mut symbols = Vec::new();
@@ -410,7 +434,8 @@ pub async fn api_spools_suggest_handler(
             return serde_json::json!({ "items": [], "symbols": symbols });
         }
 
-        let mut spool_hits = search_mounted_spools(&ws.spools, mount_filter, inner_q, lim);
+        let mut spool_hits =
+            suggest_spools_with(&ws.spools, mount_filter, inner_q, lim, with_cached);
         if spool_hits.is_empty() && mount_filter.is_none() && inner_q.len() >= 2 {
             let lower = inner_q.to_ascii_lowercase();
             let mut prefix_matches = ws
@@ -422,7 +447,8 @@ pub async fn api_spools_suggest_handler(
             if let Some(first) = prefix_matches.next()
                 && prefix_matches.next().is_none()
             {
-                spool_hits = search_mounted_spools(&ws.spools, Some(first.as_str()), "", lim);
+                spool_hits =
+                    suggest_spools_with(&ws.spools, Some(first.as_str()), "", lim, with_cached);
             }
         }
         let items: Vec<serde_json::Value> = spool_hits
@@ -437,6 +463,7 @@ pub async fn api_spools_suggest_handler(
                     "kind": h.kind,
                     "spool_kind": h.spool_kind,
                     "locator": h.locator,
+                    "chapter": h.chapter,
                     "state": h.state,
                     "cite_key": h.cite_key,
                 })
@@ -460,6 +487,7 @@ pub struct SpoolItemQuery {
     #[serde(rename = "ref")]
     item_ref: Option<String>,
     t: Option<String>,
+    peek: Option<String>,
 }
 
 pub async fn api_spools_item_handler(
@@ -475,6 +503,7 @@ pub async fn api_spools_item_handler(
     };
     let mount = mount_s.to_string();
     let item_id = item_id_s.to_string();
+    let is_peek = matches!(q.peek.as_deref(), Some("1" | "true"));
     let cw = load_ws_cached(&state).await?;
     let req_thread = q.t.clone();
     let cw_bg = Arc::clone(&cw);
@@ -486,6 +515,7 @@ pub async fn api_spools_item_handler(
             &mount,
             &item_id,
             req_thread.as_deref(),
+            is_peek,
         )
     })
     .await
@@ -602,6 +632,7 @@ fn build_spool_item_json(
     mount: &str,
     item_id: &str,
     req_thread: Option<&str>,
+    is_peek: bool,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let Some(m) = ws.spools.get_mount(mount) else {
         return Err((
@@ -614,22 +645,26 @@ fn build_spool_item_json(
         .or_else(|| ws.threads.keys().next().map(String::as_str))
         .unwrap_or("");
     let has_remote_url = m.sources.iter().any(|s| !s.trim().is_empty());
-    let used_by: Vec<serde_json::Value> = find_spool_citers(ws, mount, Some(item_id))
-        .into_iter()
-        .map(|(th, cid, _)| {
-            let title = ws
-                .card(&th, &cid)
-                .map(|c| c.frontmatter.title.clone())
-                .unwrap_or_else(|| cid.clone());
-            serde_json::json!({
-                "key": format!("{th}/{cid}"),
-                "thread": th,
-                "card": cid,
-                "title": title,
-                "href": urls::card_url(&th, &cid),
+    let used_by: Vec<serde_json::Value> = if is_peek {
+        Vec::new()
+    } else {
+        find_spool_citers(ws, mount, Some(item_id))
+            .into_iter()
+            .map(|(th, cid, _)| {
+                let title = ws
+                    .card(&th, &cid)
+                    .map(|c| c.frontmatter.title.clone())
+                    .unwrap_or_else(|| cid.clone());
+                serde_json::json!({
+                    "key": format!("{th}/{cid}"),
+                    "thread": th,
+                    "card": cid,
+                    "title": title,
+                    "href": urls::card_url(&th, &cid),
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
     let suspect_rec = ws.spools.get_suspect(mount, item_id);
 
     match state.spool_readers.open_mounted(&ws.spools, mount) {
@@ -648,20 +683,48 @@ fn build_spool_item_json(
             let loc = reader.manifest().format_locator(&item);
             let url = reader.manifest().format_item_url(&item);
             let cite_key = reader.manifest().effective_cite_key();
+            if is_peek {
+                let macros = reader.list_scope_macros(&item.scope_id).unwrap_or_default();
+                drop(reader);
+                let stmt_html = render_markdown_in_spool(&item.statement, ws, thread_slug, mount);
+                let sym_json: Vec<serde_json::Value> = macros
+                    .into_iter()
+                    .map(|(stem, tex)| serde_json::json!({ "stem": stem, "tex": tex }))
+                    .collect();
+                return Ok(serde_json::json!({
+                    "mount": mount,
+                    "id": canonical_id,
+                    "ref": format!("@{mount}/{canonical_id}"),
+                    "pack_name": m.pack_name,
+                    "pack_kind": m.kind,
+                    "version": m.version,
+                    "trust": m.trust.label(),
+                    "hydrated": true,
+                    "kind": item.kind,
+                    "state": item.state,
+                    "title": item.title,
+                    "locator": loc,
+                    "url": url,
+                    "cite_key": cite_key,
+                    "statement": item.statement,
+                    "statement_html": stmt_html,
+                    "scope": { "scope_id": item.scope_id, "symbols": sym_json },
+                    "suspect": suspect_rec.is_some(),
+                    "suspect_reason": suspect_rec.map(|s| s.reason.clone()).unwrap_or_default(),
+                }));
+            }
             let scope = reader.get_scope(&item.scope_id).ok();
             let body = reader.get_body(&canonical_id).ok().flatten();
             let raw_deps = reader.list_hydrated_deps(&canonical_id).unwrap_or_default();
-            let dep_ids: std::collections::BTreeSet<String> =
-                raw_deps.iter().map(|d| d.id.clone()).collect();
             let deps: Vec<serde_json::Value> = raw_deps
                 .into_iter()
                 .map(|d| edge_stub_to_json(mount, d))
                 .collect();
-            let links: Vec<serde_json::Value> = reader
-                .list_hydrated_links(&canonical_id)
-                .unwrap_or_default()
+            let (raw_links, links_total) = reader
+                .list_hydrated_links_capped(&canonical_id, true, 30)
+                .unwrap_or_default();
+            let links: Vec<serde_json::Value> = raw_links
                 .into_iter()
-                .filter(|l| !dep_ids.contains(&l.id))
                 .map(|l| edge_stub_to_json(mount, l))
                 .collect();
             let (rev_stubs, reverse_total) = reader
@@ -780,6 +843,7 @@ fn build_spool_item_json(
                 "conflicts": conflicts,
                 "deps": deps,
                 "links": links,
+                "links_total": links_total,
                 "reverse_edges": reverse_edges,
                 "reverse_total": reverse_total,
                 "used_by": used_by,
@@ -810,6 +874,7 @@ fn build_spool_item_json(
                 "conflicts": [],
                 "deps": [],
                 "links": [],
+                "links_total": 0,
                 "reverse_edges": [],
                 "reverse_total": 0,
                 "used_by": used_by,
@@ -838,24 +903,60 @@ pub async fn library_spool_stack_preview_drawer_handler(
         ))
         .into_response());
     };
-    let thread_slug =
-        q.t.as_deref()
-            .filter(|s| ws.threads.contains_key(*s))
-            .or_else(|| ws.threads.keys().next().map(String::as_str))
-            .unwrap_or("");
+    let scope_thread = q.t.as_deref().filter(|s| ws.threads.contains_key(*s));
+    let thread_slug = scope_thread
+        .or_else(|| ws.threads.keys().next().map(String::as_str))
+        .unwrap_or("");
     let t_q = if thread_slug.is_empty() {
         String::new()
     } else {
         format!("?t={}", percent_encode_query(thread_slug))
     };
-    let citers = find_spool_citers(ws, &mount, None);
+    let all_citers = find_spool_citers(ws, &mount, None);
+    let citers: Vec<(String, String, bool)> = if let Some(th) = scope_thread {
+        let scoped: Vec<_> = all_citers
+            .iter()
+            .filter(|(t, _, _)| t == th)
+            .cloned()
+            .collect();
+        if scoped.is_empty() {
+            all_citers
+        } else {
+            scoped
+        }
+    } else {
+        all_citers
+    };
+    let mut thread_cited_ids: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for (th, cid, _) in &citers {
+        if let Some(doc) = ws.card(th, cid) {
+            for raw in doc
+                .frontmatter
+                .deps
+                .iter()
+                .chain(doc.frontmatter.sources.iter())
+            {
+                if let Some((rm, rid)) = parse_spool_ref(raw)
+                    && rm == mount
+                {
+                    thread_cited_ids.insert(rid.to_string());
+                }
+            }
+        }
+    }
     let pins = ws.spools.pins.get(&mount);
     let mut item_rows = String::new();
+    let mut shown_count = 0usize;
     if let Some(pf) = pins {
         for (item_id, pin) in &pf.pins {
+            if !thread_cited_ids.is_empty() && !thread_cited_ids.contains(item_id) {
+                continue;
+            }
+            shown_count += 1;
             let is_susp = pf.suspect.contains_key(item_id);
-            let susp_tag = if is_susp {
-                r#" <span class="mono t-err">SUSPECT</span>"#
+            let status_chip = if is_susp {
+                r#"<span class="st-chip err">SUSPECT</span>"#
             } else {
                 ""
             };
@@ -870,7 +971,7 @@ pub async fn library_spool_stack_preview_drawer_handler(
                 percent_encode_query(item_id)
             );
             item_rows.push_str(&format!(
-                r#"<div class="cb-prev-title-row" style="margin-bottom:5px"><a class="lib-txt-link" href="{href}"><span class="mono" style="margin-right:8px">@{m_e}/{id_e}</span><span>{t_e}</span></a>{susp_tag}</div>"#,
+                r#"<div class="cb-stack-prev-row"><a href="{href}"><strong>{t_e}</strong> <span class="mono t-sub">@{m_e}/{id_e}</span></a>{status_chip}</div>"#,
                 m_e = escape_html(&mount),
                 id_e = escape_html(item_id),
                 t_e = escape_html(title),
@@ -881,7 +982,7 @@ pub async fn library_spool_stack_preview_drawer_handler(
         item_rows = r#"<div class="small muted">No pinned items yet.</div>"#.to_string();
     }
     let mut ctx_html = format!(
-        r#"<div class="cb-prev-sec-lbl mono">SPOOL</div><div class="small muted" style="margin-bottom:8px"><code>@{m_e}</code> ({pk_e} v{v_e}, {tr_e})</div>"#,
+        r#"<div class="cb-prev-sec-lbl mono">SPOOL</div><div class="small muted" style="margin-bottom:8px"><code>@{m_e}</code> ({pk_e} v{v_e}, {tr_e})</div><div style="margin-bottom:8px"><button type="button" class="btn ctrl-xs" data-cb-expand-stack="{m_e}">Expand stack</button></div>"#,
         m_e = escape_html(&mount),
         pk_e = escape_html(&m.pack_name),
         v_e = escape_html(&m.version),
@@ -908,7 +1009,7 @@ pub async fn library_spool_stack_preview_drawer_handler(
         ctx_html.push_str("</div>");
     }
     let html = format!(
-        r#"<div class="cb-preview-math-col"><div class="cb-prev-sec-lbl mono">CITED ITEMS IN @{m_e}</div>{item_rows}</div><div class="cb-preview-ctx-col">{ctx_html}</div>"#,
+        r#"<div class="cb-preview-math-col"><div class="cb-prev-sec-lbl mono">CITED ITEMS IN @{m_e} ({shown_count})</div><div class="cb-stack-prev-list">{item_rows}</div></div><div class="cb-preview-ctx-col">{ctx_html}</div>"#,
         m_e = escape_html(&mount),
     );
     Ok(axum::response::Html(html).into_response())
