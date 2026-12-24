@@ -482,24 +482,33 @@
           var loc = (it.locator || "").trim();
           var shortLoc = loc ? loc.split("·")[0].trim() : "";
           var ck = (it.cite_key || ("spool-" + (it.mount || ""))).trim();
+          var mountLow = String(it.mount || "").toLowerCase();
+          var ckLow = ck.toLowerCase();
+          var fullLbl = it.label ? (it.label.length > 48 ? it.label.slice(0, 47) + "…" : it.label) : it.id;
+          var isGenericLoc = !shortLoc
+            || shortLoc.toLowerCase() === mountLow
+            || shortLoc.toLowerCase() === ckLow
+            || (!/\d/.test(shortLoc) && /^(entry|wiki|article|concept|page)$/i.test(String(it.kind || "")));
+          var citeSup = isGenericLoc ? fullLbl : shortLoc;
           var shiftIns = "";
           if (mode === "tex") {
-            ins = shortLoc ? ("\\cite[" + shortLoc + "]{" + ck + "}") : ("\\cite{" + ck + "}");
+            ins = citeSup ? ("\\cite[" + citeSup + "]{" + ck + "}") : ("\\cite{" + ck + "}");
             shiftIns = ins;
           } else if (mode === "typst") {
-            ins = shortLoc ? ("#cite(<" + ck + ">, supplement: [" + shortLoc + "])") : ("#cite(<" + ck + ">)");
+            ins = citeSup ? ("#cite(<" + ck + ">, supplement: [" + citeSup + "])") : ("#cite(<" + ck + ">)");
             shiftIns = ins;
           } else {
-            var fullLbl = it.label ? (it.label.length > 48 ? it.label.slice(0, 47) + "…" : it.label) : it.id;
-            var conciseLbl = shortLoc || fullLbl;
+            var conciseLbl = isGenericLoc ? fullLbl : shortLoc;
             ins = "[[" + it.ref + "|" + conciseLbl + "]]";
             shiftIns = "[[" + it.ref + "|" + fullLbl + "]]";
           }
-          var shortChapter = "";
-          if (loc) {
+          var shortChapter = String(it.chapter || "").trim();
+          if (!shortChapter && loc) {
             var stripped = loc.replace(new RegExp("^Tag\\s+" + String(it.id || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*·\\s*", "i"), "");
             var parts = stripped.split(/\s*[›·]\s*/).filter(Boolean);
-            if (parts.length) shortChapter = parts[0];
+            if (parts.length && parts[0].toLowerCase() !== mountLow && parts[0].toLowerCase() !== ckLow) {
+              shortChapter = parts[0];
+            }
           }
           var rowSub = it.label || "";
           if (shortChapter && rowSub.toLowerCase().indexOf(shortChapter.toLowerCase()) === -1) {
@@ -725,7 +734,7 @@
       var caret = getCaretViewportRect(ta, state.end);
       var vw = window.innerWidth || 1280;
       var vh = window.innerHeight || 800;
-      var w = Math.min(440, Math.max(290, Math.round(caret.taRect.width * 0.72)));
+      var w = Math.min(500, Math.max(300, Math.round(caret.taRect.width * 0.78)));
       var left = Math.max(10, Math.min(caret.left, vw - w - 12));
       pop.style.width = w + "px";
       pop.style.left = Math.round(left) + "px";

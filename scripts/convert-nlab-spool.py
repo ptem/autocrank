@@ -252,6 +252,8 @@ def clean_topic_label(raw: str) -> str:
     s = re.sub(r"\s+", " ", s)
     if not s or s.startswith("+--") or s.startswith("=--") or s.startswith("{:"):
         return "General"
+    if any(ch in s for ch in ("\\", "{", "}", "^", "_")) or len(s) > 48:
+        return "General"
     low = s.lower()
     if low in TOPIC_CANON:
         return TOPIC_CANON[low]
@@ -338,6 +340,13 @@ def load_pages(root: Path, include_people: bool, limit: int | None) -> list[RawP
                 redirects=redirects,
             )
         )
+    if limit is None and len(pages) >= 20:
+        chap_counts: dict[str, int] = {}
+        for pg in pages:
+            chap_counts[pg.chapter] = chap_counts.get(pg.chapter, 0) + 1
+        for pg in pages:
+            if chap_counts.get(pg.chapter, 0) <= 2:
+                pg.chapter = "General"
     return pages
 
 
@@ -749,6 +758,8 @@ def clean_math_span(
     )
     # Collapse simple double subscript typo `B_ G_1` -> `B_{G_1}`
     s = re.sub(r"([A-Za-z0-9}])_[ \t]*([A-Za-z])_([A-Za-z0-9])", r"\1_{\2_\3}", s)
+    # Brace unbraced `^op` -> `^{\mathrm{op}}` so KaTeX does not render `^o p`
+    s = re.sub(r"\^op(?![A-Za-z{])", r"^{\\mathrm{op}}", s)
     # Brace unbraced non-ASCII scripts (`_é` -> `_{é}`)
     s = re.sub(r"([_^])([^\x00-\x7f])", r"\1{\2}", s)
     # Collapse blank lines inside display math so CommonMark never breaks $$ blocks
@@ -1221,6 +1232,13 @@ def clean_prose_segment(
         flags=re.M,
     )
 
+    # Close nLab's unclosed `**(subtitle)` bold lines so asterisks never leak into prose
+    s = re.sub(
+        r"^(\s*)\*\*(\([^*\n]+\))\s*$",
+        r"\1**\2**",
+        s,
+        flags=re.M,
+    )
     # Resolve \ref{...}, \eqref{...}, and nLab `(eq:Label)` references without noun stutter
     noun_ref_re = re.compile(
         r"\b(Def\.|Definition|Prop\.|Proposition|Thm\.|Theorem|Lem\.|Lemma|Rem\.|Remark|Ex\.|Example|Cor\.|Corollary)[ \t]*\\(eq)?ref\{([^}]*)\}",
@@ -1551,9 +1569,9 @@ def split_entry_sections(cleaned_md: str) -> tuple[str, str, str]:
     body_prose = "\n\n".join(body_parts).strip()
     notes_refs = "\n\n".join(notes_parts).strip()
 
-    # Keep statement scannable only for truly huge (>12 KB) intro walls,
+    # Keep statement scannable for huge (>4 KB) intro walls,
     # never splitting inside a `$$...$$` math block or fenced code block.
-    if len(stmt) > 12000:
+    if len(stmt) > 4096:
         paras = stmt.split("\n\n")
         kept: list[str] = []
         moved: list[str] = []
@@ -1562,7 +1580,7 @@ def split_entry_sections(cleaned_md: str) -> tuple[str, str, str]:
         in_code_fence = False
         for p in paras:
             if not moved and (
-                not kept or in_disp_math or in_code_fence or acc + len(p) <= 6000
+                not kept or in_disp_math or in_code_fence or acc + len(p) <= 3200
             ):
                 kept.append(p)
                 acc += len(p)

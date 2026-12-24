@@ -678,10 +678,13 @@
         inspCounts.textContent = "Spool pack \u00b7 Cited by " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
         if (info.isSuspect) {
           inspBlockers.className = "cb-insp-blockers cb-insp-err";
-          inspBlockers.textContent = "Contains suspect spool item. Expand stack to inspect.";
+          inspBlockers.textContent = "Contains suspect spool item.";
+        } else if (info.state === "adopted") {
+          inspBlockers.className = "cb-insp-blockers muted";
+          inspBlockers.textContent = "Read-only reference pack (adopted trust).";
         } else {
           inspBlockers.className = "cb-insp-blockers muted";
-          inspBlockers.textContent = "Read-only reference pack · expand stack to inspect items.";
+          inspBlockers.textContent = "Read-only reference pack.";
         }
       } else {
         inspCounts.textContent = "Prerequisites: " + chain.prereqs.length + " \u00b7 Dependents: " + info.dependentCards + (info.dependentCards === 1 ? " card" : " cards");
@@ -1014,6 +1017,16 @@
 
     if (previewDrawer) {
       previewDrawer.addEventListener("click", function (ev) {
+        var expBtn = ev.target && ev.target.closest ? ev.target.closest("[data-cb-expand-stack]") : null;
+        if (expBtn) {
+          ev.preventDefault();
+          var sid = expBtn.getAttribute("data-cb-expand-stack");
+          if (sid) {
+            var toggle = document.querySelector('#cb-stage [data-toggle-stack="' + CSS.escape(sid) + '"]');
+            if (toggle) toggle.click();
+          }
+          return;
+        }
         var jump = ev.target && ev.target.closest ? ev.target.closest("[data-cb-jump]") : null;
         if (!jump) return;
         ev.preventDefault();

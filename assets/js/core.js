@@ -1143,7 +1143,7 @@ document.addEventListener("DOMContentLoaded", function () {
         }
       };
       if (spoolItemCache[refStr]) { showItem(spoolItemCache[refStr]); return; }
-      fetch("/api/spools/item?ref=" + encodeURIComponent(refStr))
+      fetch("/api/spools/item?peek=1&ref=" + encodeURIComponent(refStr))
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (d) {
           if (d) { spoolItemCache[refStr] = d; showItem(d); }

@@ -73,6 +73,12 @@ struct SourceSummary {
     href: String,
 }
 
+#[derive(Clone, Serialize)]
+struct LedgerConflictRef {
+    label: String,
+    href: String,
+}
+
 #[derive(Serialize)]
 struct LedgerConflictPayload {
     /// `"default"` | `"symbol"`
@@ -84,6 +90,8 @@ struct LedgerConflictPayload {
     right_label: String,
     right_value: String,
     right_href: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cited_refs: Vec<LedgerConflictRef>,
     mount: Option<String>,
     stem: Option<String>,
     suggested_alias: Option<String>,
@@ -532,12 +540,16 @@ fn collect_spool_symbol_conflicts(
         } else {
             format!("conv-{}", sym.stem)
         };
-        let left_val = if !local_tex_t.is_empty() {
+        let left_val = if !local_tex_t.is_empty() && !local_def.is_empty() && same_tex {
+            format!("{local_tex_t} ({local_def})")
+        } else if !local_tex_t.is_empty() {
             local_tex_t.to_string()
         } else {
             local_def.to_string()
         };
-        let right_val = if !spool_tex_t.is_empty() {
+        let right_val = if !spool_tex_t.is_empty() && !spool_def.is_empty() && same_tex {
+            format!("{spool_tex_t} ({spool_def})")
+        } else if !spool_tex_t.is_empty() {
             spool_tex_t.to_string()
         } else {
             spool_def.to_string()
@@ -552,9 +564,13 @@ fn collect_spool_symbol_conflicts(
             },
             left_value: left_val,
             left_anchor: Some(left_anchor),
-            right_label: item_ref.to_string(),
+            right_label: format!("@{mount}"),
             right_value: right_val,
             right_href: Some(item_href.to_string()),
+            cited_refs: vec![LedgerConflictRef {
+                label: item_ref.to_string(),
+                href: item_href.to_string(),
+            }],
             mount: Some(mount.to_string()),
             stem: Some(sym.stem.clone()),
             suggested_alias: Some(crate::identifiers::suggest_spool_symbol_alias(
@@ -608,10 +624,18 @@ fn build_ambient_scope_payload(
 
     let eff_convs = ws.effective_conventions(&td.slug);
     let mut cited_scopes: Vec<(String, crate::conventions::EffectiveAmbientScope)> = Vec::new();
+    let mut spool_scope_refs: BTreeMap<
+        (String, String),
+        (
+            crate::conventions::EffectiveAmbientScope,
+            Vec<LedgerConflictRef>,
+        ),
+    > = BTreeMap::new();
     let mut symbol_conflicts: Vec<LedgerConflictPayload> = Vec::new();
     let mut seen_sym_conflicts: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     let mut href_by_label: BTreeMap<String, String> = BTreeMap::new();
+    let mut refs_by_label: BTreeMap<String, Vec<LedgerConflictRef>> = BTreeMap::new();
     let mut seen_refs = std::collections::BTreeSet::new();
     let mut spool_readers: std::collections::HashMap<String, Option<crate::spool::SpoolReader>> =
         std::collections::HashMap::new();
@@ -641,8 +665,13 @@ fn build_ambient_scope_payload(
                 {
                     let item_href = link_for(format!("/library/@{mount}/{item_id}"));
                     if !sc.defaults.is_empty() {
-                        href_by_label.insert(dedup_key.clone(), item_href.clone());
-                        cited_scopes.push((dedup_key.clone(), sc.to_ambient_scope()));
+                        let entry = spool_scope_refs
+                            .entry((mount.to_string(), item.scope_id.clone()))
+                            .or_insert_with(|| (sc.to_ambient_scope(), Vec::new()));
+                        entry.1.push(LedgerConflictRef {
+                            label: dedup_key.clone(),
+                            href: item_href.clone(),
+                        });
                     }
                     if !sc.symbols.is_empty() {
                         collect_spool_symbol_conflicts(
@@ -693,6 +722,22 @@ fn build_ambient_scope_payload(
             }
         }
     }
+    for ((mount, scope_id), (amb, refs)) in spool_scope_refs {
+        let lbl = if scope_id == "root" || scope_id.is_empty() {
+            format!("@{mount}")
+        } else {
+            format!("@{mount} ({scope_id})")
+        };
+        href_by_label.insert(
+            lbl.clone(),
+            link_for(format!(
+                "/library/spools?mount={}",
+                crate::web::types::percent_encode_query(&mount)
+            )),
+        );
+        refs_by_label.insert(lbl.clone(), refs);
+        cited_scopes.push((lbl, amb));
+    }
 
     let raw_conflicts = crate::conventions::detect_scope_default_conflicts(
         &format!("thread {}", td.slug),
@@ -703,6 +748,10 @@ fn build_ambient_scope_payload(
         .into_iter()
         .map(|c| {
             let right_href = href_by_label.get(&c.right_scope).cloned();
+            let cited_refs = refs_by_label
+                .get(&c.right_scope)
+                .cloned()
+                .unwrap_or_default();
             LedgerConflictPayload {
                 kind: "default",
                 key: c.key,
@@ -712,6 +761,7 @@ fn build_ambient_scope_payload(
                 right_label: c.right_scope,
                 right_value: c.right_value,
                 right_href,
+                cited_refs,
                 mount: None,
                 stem: None,
                 suggested_alias: None,
@@ -1120,7 +1170,20 @@ pub fn render_ledger_page(
     let ambient = build_ambient_scope_payload(ws, td, is_static);
     let threads: Vec<String> = ws.threads.keys().cloned().collect();
     let override_count = items.iter().filter(|i| i.scope == "override").count();
-    let conflict_count = ambient.conflicts.len();
+    let conflict_count = {
+        let defaults = ambient
+            .conflicts
+            .iter()
+            .filter(|c| c.kind != "symbol")
+            .count();
+        let sym_keys: std::collections::BTreeSet<&str> = ambient
+            .conflicts
+            .iter()
+            .filter(|c| c.kind == "symbol")
+            .map(|c| c.key.as_str())
+            .collect();
+        defaults + sym_keys.len()
+    };
     let flagged_count = items
         .iter()
         .filter(|i| {

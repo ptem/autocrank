@@ -294,7 +294,7 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
-  overflow: hidden;
+  overflow: clip;
   background: var(--bg);
   color: var(--fg);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
@@ -322,7 +322,7 @@ code, pre {
   height: 100vh;
   height: 100dvh;
   width: 100%;
-  overflow: hidden;
+  overflow: clip;
 }
 
 /* Cross-document MPA View Transitions: pin topbar cleanly (instant cut so spinning crank
@@ -4158,7 +4158,10 @@ button.cb-src-group-bar:focus-visible {
 }
 
 .cb-node.is-dim {
-  opacity: 0.19;
+  opacity: 1;
+}
+.cb-node.is-dim > * {
+  opacity: 0.42;
 }
 
 .slot-top-right {
@@ -6388,11 +6391,11 @@ button:disabled,
 
 .conv-warn-strip {
   padding: 10px 11px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
   border-radius: var(--radius);
-  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border));
+  border: 1px solid var(--border);
   border-left: 2px solid var(--warning);
-  background: var(--warning-bg);
+  background: var(--surface);
   font-size: 12px;
 }
 .conv-warn-title {
@@ -8070,6 +8073,7 @@ button:disabled,
 .ms-ac-pop {
   position: fixed;
   z-index: 65;
+  max-width: 520px;
   max-height: 260px;
   overflow-y: auto;
   background: var(--card);
@@ -8096,7 +8100,7 @@ button:disabled,
 }
 .ms-ac-row:hover,
 .ms-ac-row.is-active { background: var(--active-row); }
-.ms-ac-lead { font-weight: 600; color: var(--live); white-space: nowrap; }
+.ms-ac-lead { font-weight: 600; color: var(--live); white-space: nowrap; max-width: 210px; overflow: hidden; text-overflow: ellipsis; }
 .ms-ac-title { color: var(--muted); }
 .ms-ac-key { font-size: 10.5px; color: var(--subtle); max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -10106,7 +10110,7 @@ details.cm-disc[open] > summary .cm-chev { transform: rotate(90deg); }
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
   background: var(--bg);
   color: var(--fg);
   font-size: 13.5px;
@@ -10337,10 +10341,10 @@ input[type="checkbox"].lib-chk:indeterminate::after { content: ""; width: 8px; h
 }
 
 /* Workspace Containers */
-.lib-workspace-outer { flex: 1 1 auto; min-height: 0; display: flex; overflow: hidden; }
-.lib-workspace { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; overflow: hidden; }
-.lib-workspace-col { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.lib-workspace-inner { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; overflow: hidden; }
+.lib-workspace-outer { flex: 1 1 auto; min-height: 0; display: flex; overflow: clip; }
+.lib-workspace { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; overflow: clip; }
+.lib-workspace-col { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: clip; }
+.lib-workspace-inner { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; overflow: clip; }
 .lib-pane-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 
 /* ---------- Sources Tab (1/2/3/4-col hairline grid on recessed bed + zero-reflow Preview) ---------- */
@@ -12808,7 +12812,7 @@ textarea.ac-hl-ta::selection {
   height: 100%;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 .lib-spools-empty-bed {
   flex: 1 1 auto;
@@ -12837,7 +12841,14 @@ textarea.ac-hl-ta::selection {
   grid-template-columns: 240px minmax(280px, 1fr) minmax(360px, 1.35fr);
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
+}
+.lib-spools-grid.is-focus-reader {
+  grid-template-columns: minmax(0, 1fr);
+}
+.lib-spools-grid.is-focus-reader .lib-spools-rail,
+.lib-spools-grid.is-focus-reader .lib-spools-center {
+  display: none;
 }
 .lib-spools-rail {
   border-right: 1px solid var(--border);
@@ -12887,7 +12898,7 @@ textarea.ac-hl-ta::selection {
   flex-direction: column;
   border-right: 1px solid var(--border);
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 .lib-spools-searchbar {
   padding: 8px 12px;
@@ -13128,6 +13139,14 @@ textarea.ac-hl-ta::selection {
   border-radius: var(--radius);
   background: var(--surface);
 }
+.lib-spool-peek.is-wiki {
+  max-height: 240px;
+}
+.lib-spool-peek h2,
+.lib-spool-peek h3 {
+  font-size: 13px;
+  margin: 8px 0 4px;
+}
 .lib-spool-peek .katex-display,
 .lib-spool-stmt .katex-display {
   overflow-x: auto;
@@ -13274,10 +13293,49 @@ textarea.ac-hl-ta::selection {
 .lib-spools-detail {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
   padding: 0;
   min-height: 0;
   background: var(--bg);
+}
+.lib-spool-toc {
+  position: sticky;
+  top: -16px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 0;
+  margin: -4px 0 10px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.lib-spool-toc-btn {
+  flex: 0 0 auto;
+  height: var(--ctrl-h-xs);
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.lib-spool-toc-btn:hover {
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+.lib-spool-wiki-prose {
+  margin: 10px 0 14px;
+}
+.lib-spool-wiki-prose .katex-display {
+  overflow-x: auto;
+  max-width: 100%;
+  padding-bottom: 2px;
 }
 .lib-spools-detail-body {
   flex: 1 1 auto;
