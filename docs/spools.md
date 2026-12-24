@@ -6,10 +6,13 @@ Spools are read-only reference packs stored outside Git (in `~/.local/share/auto
 
 ## Using spools in a workspace
 
-- **Mount a `.spool` file:** run `autocrank spool add ./stacks.spool` (or an HTTPS URL) in the terminal, or open **Library -> Spools -> + Add spool** in the browser and drop a local `.spool` file onto the picker. Mounting writes metadata into `spools.toml` and copies the `.spool` pack into `~/.local/share/autocrank/spools/`.
-- **Cite items and adopt symbols:** type `@` in prose (Card modal, Lab, or Manuscript) to search mounted spools and insert `[[@<mount>/<id>]]` (also wired automatically into frontmatter `sources` for `corpus` spools or `deps` for `cards` spools). Inside math mode (`$...$`), type `$@` to search spool scope symbols and adopt a macro into `conventions.toml` with one keystroke (resolving collisions via an inline alias chooser).
+- **Mount a `.spool` file:** run `autocrank spool add ./stacks.spool` (an HTTPS URL, or `sha256:<hex>` for a pack already cached on your machine) in the terminal, or open **Library -> Spools -> + Add spool** in the browser to pick from **Cached on this machine**, drop a local `.spool` file, or paste a path/URL. Mounting writes metadata into `spools.toml` and caches the `.spool` pack in `~/.local/share/autocrank/spools/`.
+- **Inspect or clean the local store:** run `autocrank spool store list` from any directory to see all cached `.spool` packs and disk usage, or `autocrank spool store prune [<sha256>...] [--unused-in-workspace]` (dry-run by default; pass `--apply` in an interactive terminal to delete blobs).
+- **Cite items and adopt symbols:** type `@` in prose (Card modal, Lab, or Manuscript) to search mounted spools and insert `[[@<mount>/<id>]]` (also wired automatically into frontmatter `sources` for `corpus` spools or `deps` for `cards` spools). Inside math mode (`$...$`), type `$@` to search local conventions and spool scope symbols and adopt a macro into `conventions.toml` with one keystroke (resolving collisions via an inline alias chooser).
 - **Trust levels (`adopted`, `trusted`, `corpus`):** newly mounted spools default to `adopted`, which adds a non-blocking caveat (`1 cav`) on citing cards until a human promotes the pack via `autocrank spool trust <mount> trusted`. You can also copy an item into an editable Thread card with `autocrank card adopt <thread> @<mount>/<id>` (or **Fork into thread** in Library -> Spools).
 - **Update or hydrate across machines:** run `autocrank spool update <mount> <new.spool>` (human-only) to upgrade a pack and flag changed pinned hashes, or `autocrank spool fetch` after `git clone` to restore missing spools (or pick a local `.spool` file directly inside Library -> Spools).
+
+![Library Spools view showing mounted pack search and filters, rendered KaTeX with an offline commutative diagram, standing setup, and symbol adoption controls](./images/library-spools.png)
 
 ## Two ways to build a spool
 
@@ -32,7 +35,7 @@ Spools are read-only reference packs stored outside Git (in `~/.local/share/auto
 
 External math corpora (Stacks Project, nLab, Kerodon, Mathlib, lecture notes, textbooks) each have their own LaTeX or Markdown dialect, numbering schemes, and macro quirks. Splitting conversion at the JSONL boundary keeps both sides simple:
 
-* **`autocrank` owns:** the `.spool` SQLite schema, diacritic-aware search and citation-authority ranking, deterministic logical `content_hash`, item hash generation when omitted, security scanning for control characters and prompt injections, static corpus hygiene linting (`spool lint`), offline SVG commutative diagram rendering (`xymatrix` including 2-cells and `tikzcd`), and mount-independent `[[@self/<id>|label]]` link resolution. Converter authors never write SQL or re-implement hashing.
+* **`autocrank` owns:** the `.spool` v1.2 SQLite schema (with contentless full-text indexing and citation-authority ranking), deterministic logical `content_hash`, item hash generation when omitted, security scanning for control characters and prompt injections (including symbol `expanded_tex` fields), static corpus hygiene linting (`spool lint`), offline SVG commutative diagram rendering (`xymatrix` including 2-cells and `tikzcd`), and mount-independent `[[@self/<id>|label]]` link resolution. Converter authors never write SQL or re-implement hashing.
 * **External converters own:** parsing the upstream source format, choosing stable item IDs and clean titles, extracting chapter or section context, cleaning dialect-specific macros in prose while preserving math mode, and emitting JSONL records.
 
 ## JSONL interchange format
@@ -75,13 +78,13 @@ Each non-empty line in the input stream is one JSON object tagged by `"record"`.
   "standing_assumptions": "All rings are commutative with $1$.",
   "defaults": { "ring": "commutative_unital", "natural_numbers": "from_1" },
   "symbols": [
-    { "stem": "Spec", "tex": "\\mathop{\\mathrm{Spec}}", "typst": "Spec", "definition": "Prime spectrum of a ring" },
+    { "stem": "Spec", "tex": "\\mathop{\\mathrm{Spec}}", "typst": "Spec", "expanded_tex": "\\operatorname{Spec}", "definition": "Prime spectrum of a ring" },
     { "stem": "etale", "tex": "\\mathrm{\\acute{e}tale}", "typst": "etale", "definition": "Étale topology or site subscript" }
   ]
 }
 ```
 
-Declare the corpus's math-mode preamble macros in `symbols` rather than expanding them globally. `autocrank` loads a spool's scope symbols automatically when rendering its items, Board preview drawers, hover popovers, and commutative diagrams, and lets users adopt individual macros into `conventions.toml` with one click or `$@` math autocomplete (resolving collisions with an inline alias chooser).
+Declare the corpus's math-mode preamble macros in `symbols` rather than expanding them globally (with optional `expanded_tex` for compact shorthands that unpack on hover or in expanded view). `autocrank` loads a spool's scope symbols automatically when rendering its items, Board preview drawers, hover popovers, and commutative diagrams, and lets users adopt individual macros (including `expanded_tex`) into `conventions.toml` with one click or `$@` math autocomplete (resolving collisions with an inline alias chooser).
 
 ### `item` and `item_patch`
 

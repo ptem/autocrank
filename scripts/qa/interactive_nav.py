@@ -250,6 +250,61 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
     elif not suite5_errs:
         print(f"[PASS] card-studio-sash-and-dag-nav       -> 0 reloads, sash {cm_sash['w0']}px->{cm_w_grow}px, DAG->{next_chip}->Back ok")
 
+    # 5b. Card modal Compact/Expanded notation toggle (click + Shift+E) and pinned symbol popover
+    eval_js(
+        cdp,
+        "localStorage.removeItem('autocrank_notation_mode')",
+        return_by_value=False,
+    )
+    navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph?card=cheeger-inequality")
+    not_ready = wait_until(
+        cdp,
+        "document.querySelector('#card-modal[open] .katex [data-ac-sym^=\"e\"]') !== null "
+        "&& document.querySelector('#card-modal [data-ac-notation-toggle]') !== null",
+        timeout=5.0,
+    )
+    not_res = eval_js(
+        cdp,
+        """(() => {
+              const toggle = document.querySelector('#card-modal [data-ac-notation-toggle]');
+              const sym = document.querySelector('#card-modal .katex [data-ac-sym^="e"]');
+              if (!toggle || !sym) return { ok: false };
+              sym.click();
+              const pop = document.querySelector('.ac-sym-pop');
+              const popShown = !!pop && !pop.hidden && !!pop.querySelector('.ac-sym-pop-exp .katex');
+              pop?.querySelector('[data-pop-close]')?.click();
+              const popClosed = !pop || pop.hidden;
+              const compactPressed = toggle.getAttribute('aria-pressed');
+              toggle.click();
+              const expandedPressed = toggle.getAttribute('aria-pressed');
+              const expandedAttr = document.documentElement.getAttribute('data-notation-mode');
+              const katexErrsExp = document.querySelectorAll('#card-modal .katex-error').length;
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'E', shiftKey: true, bubbles: true }));
+              const afterShiftE = toggle.getAttribute('aria-pressed');
+              return {
+                ok: true, popShown, popClosed, compactPressed, expandedPressed,
+                expandedAttr, katexErrsExp, afterShiftE,
+              };
+            })()""",
+    ) or {}
+    eval_js(cdp, "localStorage.removeItem('autocrank_notation_mode')", return_by_value=False)
+    suite5b_errs = _check_errors(cdp, base_url, "card-modal-notation-toggle-popover", failures)
+    if (
+        not not_ready
+        or not not_res.get("ok")
+        or not not_res.get("popShown")
+        or not not_res.get("popClosed")
+        or not_res.get("compactPressed") != "false"
+        or not_res.get("expandedPressed") != "true"
+        or not_res.get("expandedAttr") != "expanded"
+        or not_res.get("katexErrsExp", 1) != 0
+        or not_res.get("afterShiftE") != "false"
+    ):
+        failures.append(f"card-modal-notation-toggle-popover: ready={not_ready} res={not_res!r}")
+        print(f"[FAIL] card-modal-notation-toggle-popover -> ready={not_ready} res={not_res!r}")
+    elif not suite5b_errs:
+        print("[PASS] card-modal-notation-toggle-popover -> pinned popover, Compact/Expanded click + Shift+E, 0 KaTeX errors")
+
     # 6. Card Studio Modal Lean companion tab + navigation to non-Lean card
     navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph?card=quasirandom-multiplicity")
     lean_open = wait_until(

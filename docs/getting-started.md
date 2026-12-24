@@ -135,7 +135,7 @@ To add or change Nix tools later, edit the `tools = [ ... ]` list in `flake.nix`
 tools = [ "python" "sympy" "mpmath" "lean4" ];
 ```
 
-`mkResearchShell` always bundles `autocrank`, `git`, and `poppler-utils`.
+`mkResearchShell` always bundles `autocrank`, `git`, `poppler-utils`, and `bubblewrap` on Linux (for offline Lab script and check sandboxing).
 
 To override how a file extension runs (for example switching from standalone `["lean"]` to a Lake project `["lake", "env", "lean"]`), edit `[runners]` in `project.toml` or per-thread `thread.toml`:
 

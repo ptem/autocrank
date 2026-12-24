@@ -21,6 +21,7 @@ _STRIPPED_ENV_KEYS = (
     "CLAUDECODE",
     "CODEX_CI",
     "AGY_ACCOUNT",
+    "AUTOCRANK_SPOOL_DIR",
 )
 HARNESS_BY_DRIVER: dict[str, str] = {
     "claude-code": "cli:claude",

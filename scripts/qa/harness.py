@@ -328,6 +328,7 @@ def build_isolated_env(repo_root: Path, tmp_dir: Path) -> dict[str, str]:
     for k in (
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
         "CLAUDECODE", "CODEX_CI", "AUTOCRANK_SHIM_SCENARIO", "AUTOCRANK_SHIM_LOG",
+        "AUTOCRANK_SPOOL_DIR",
     ):
         srv_env.pop(k, None)
     return srv_env
