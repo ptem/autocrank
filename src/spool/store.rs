@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 /// Maximum `.spool` download size (2 GiB).
 pub const MAX_SPOOL_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -54,12 +57,12 @@ pub fn find_hydrated_spool_blob(file_sha256: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Compute lowercase hex SHA-256 of a file using streaming 64 KiB reads.
+/// Compute lowercase hex SHA-256 of a file using streaming 1 MiB reads.
 pub fn hash_file_sha256(path: &Path) -> Result<String> {
     let mut file =
         fs::File::open(path).with_context(|| format!("open `{}` for hashing", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -68,6 +71,64 @@ pub fn hash_file_sha256(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlobDigestCacheKey {
+    path: PathBuf,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    ino: u64,
+}
+
+fn blob_digest_cache_key(path: &Path) -> Result<BlobDigestCacheKey> {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let md = fs::metadata(&canon)
+        .with_context(|| format!("stat `{}` for cached hashing", canon.display()))?;
+    let (mtime_secs, mtime_nanos) = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        md.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Ok(BlobDigestCacheKey {
+        path: canon,
+        len: md.len(),
+        mtime_secs,
+        mtime_nanos,
+        ino,
+    })
+}
+
+/// Process-wide verified SHA-256 cache keyed by `(canonical_path, len, mtime, ino)` so immutable
+/// `.spool` blobs (tens to hundreds of MB) are hashed once per process unless changed on disk.
+pub fn hash_file_sha256_cached(path: &Path) -> Result<String> {
+    static CACHE: OnceLock<Mutex<HashMap<BlobDigestCacheKey, String>>> = OnceLock::new();
+    let key = blob_digest_cache_key(path)?;
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = map
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let digest = hash_file_sha256(&key.path)?;
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(key, digest.clone());
+    Ok(digest)
 }
 
 #[cfg(unix)]
@@ -110,7 +171,7 @@ pub fn install_spool_file_into_store(src_path: &Path) -> Result<(String, PathBuf
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     let mut src = fs::File::open(src_path)?;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let n = src.read(&mut buf)?;
         if n == 0 {

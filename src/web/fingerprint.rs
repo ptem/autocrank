@@ -119,12 +119,23 @@ pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
             hash_file_metadata(&md, &mut hasher);
         }
     }
-    if root.join("spools.toml").is_file()
-        && let Ok(store_root) = crate::spool::store::spool_store_root()
+    let spools_toml = root.join("spools.toml");
+    if spools_toml.is_file()
+        && let Ok(raw) = fs::read_to_string(&spools_toml)
+        && let Ok(cfg) = toml::from_str::<crate::model::SpoolsConfig>(&raw)
     {
-        let blobs_dir = store_root.join("blobs").join("sha256");
         "spool-blobs:".hash(&mut hasher);
-        hash_dir_metadata(&blobs_dir, 0, DirFilter::All, &mut hasher);
+        for (mount, m) in &cfg.spools {
+            mount.hash(&mut hasher);
+            m.file_sha256.hash(&mut hasher);
+            if let Ok(blob) = crate::spool::store::spool_blob_path(&m.file_sha256)
+                && let Ok(md) = fs::symlink_metadata(&blob)
+            {
+                hash_file_metadata(&md, &mut hasher);
+            } else {
+                "missing".hash(&mut hasher);
+            }
+        }
     }
     if let Some(user_drv) = crate::drivers::user_drivers_path()
         && let Ok(md) = fs::symlink_metadata(&user_drv)

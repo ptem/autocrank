@@ -87,6 +87,7 @@ CREATE TABLE external_refs (
     PRIMARY KEY (authority, ref_key, item_id)
 ) WITHOUT ROWID;
 CREATE INDEX idx_ext_refs_item ON external_refs(item_id);
+CREATE INDEX idx_ext_refs_key_nocase ON external_refs(ref_key COLLATE NOCASE);
 
 CREATE TABLE retired (
     old_id       TEXT PRIMARY KEY,
@@ -345,6 +346,10 @@ pub struct SpoolSearchHit {
     pub score: f64,
     #[serde(default)]
     pub in_degree: usize,
+    #[serde(default)]
+    pub match_tier: u8,
+    #[serde(default)]
+    pub chapter: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

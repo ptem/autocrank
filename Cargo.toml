@@ -32,6 +32,9 @@ url = "2.5"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
+[profile.dev.package.sha2]
+opt-level = 3
+
 [lints.rust]
 unsafe_code = "forbid"
 rust_2018_idioms = { level = "warn", priority = -1 }
