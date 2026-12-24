@@ -492,6 +492,44 @@ fn render_unplaced_card_ref_html(tgt: &CanvasCardTarget, is_static: bool) -> Str
     )
 }
 
+fn render_single_cite_part(refs: &CanvasRefMap, key: &str, text: &str) -> String {
+    let Some(ct) = refs.by_cite.get(key) else {
+        return escape_html(text);
+    };
+    let tip = if ct.title.is_empty() {
+        if ct.is_spool {
+            format!("@{}", ct.source_id)
+        } else {
+            ct.source_id.clone()
+        }
+    } else if ct.is_spool {
+        format!("@{} \u{00b7} {}", ct.source_id, ct.title)
+    } else {
+        format!("{} \u{00b7} {}", ct.source_id, ct.title)
+    };
+    if refs.is_static_export || refs.inert_chips {
+        return format!(
+            r#"<span class="ms-inline-cite" title="{}">{}</span>"#,
+            escape_html(&tip),
+            escape_html(text),
+        );
+    }
+    let href = if ct.is_spool {
+        format!(
+            "/library/spools?mount={}",
+            crate::web::types::percent_encode_query(&ct.source_id)
+        )
+    } else {
+        crate::web::urls::library_source_url(&ct.source_id, None)
+    };
+    format!(
+        r#"<a class="ms-inline-cite" href="{}" title="{}">{}</a>"#,
+        escape_html(&href),
+        escape_html(&tip),
+        escape_html(text),
+    )
+}
+
 fn render_cite_html(refs: &CanvasRefMap, keys_raw: &str, opt_note: Option<&str>) -> String {
     let keys: Vec<&str> = keys_raw
         .split(',')
@@ -506,47 +544,40 @@ fn render_cite_html(refs: &CanvasRefMap, keys_raw: &str, opt_note: Option<&str>)
         .filter(|s| !s.is_empty())
         .map(|s| format!(", {s}"))
         .unwrap_or_default();
-    if keys.len() == 1
-        && let Some(ct) = refs.by_cite.get(keys[0])
-    {
-        let text = format!("[{}{note_suffix}]", ct.cite_key);
-        let tip = if ct.title.is_empty() {
-            if ct.is_spool {
-                format!("@{}", ct.source_id)
-            } else {
-                ct.source_id.clone()
-            }
-        } else if ct.is_spool {
-            format!("@{} \u{00b7} {}", ct.source_id, ct.title)
-        } else {
-            format!("{} \u{00b7} {}", ct.source_id, ct.title)
-        };
-        if refs.is_static_export || refs.inert_chips {
-            return format!(
-                r#"<span class="ms-inline-cite" title="{}">{}</span>"#,
-                escape_html(&tip),
-                escape_html(&text),
-            );
+    if keys.len() == 1 {
+        if let Some(ct) = refs.by_cite.get(keys[0]) {
+            let text = format!("[{}{note_suffix}]", ct.cite_key);
+            return render_single_cite_part(refs, keys[0], &text);
         }
-        let href = if ct.is_spool {
-            format!(
-                "/library/spools?mount={}",
-                crate::web::types::percent_encode_query(&ct.source_id)
-            )
-        } else {
-            crate::web::urls::library_source_url(&ct.source_id, None)
-        };
+        let joined = format!("[{}{note_suffix}]", keys[0]);
         return format!(
-            r#"<a class="ms-inline-cite" href="{}" title="{}">{}</a>"#,
-            escape_html(&href),
-            escape_html(&tip),
-            escape_html(&text),
+            r#"<span class="ms-inline-cite">{}</span>"#,
+            escape_html(&joined)
         );
     }
-    let joined = format!("[{}{note_suffix}]", keys.join(", "));
+    let any_resolved = keys.iter().any(|k| refs.by_cite.contains_key(*k));
+    if !any_resolved {
+        let joined = format!("[{}{note_suffix}]", keys.join(", "));
+        return format!(
+            r#"<span class="ms-inline-cite">{}</span>"#,
+            escape_html(&joined)
+        );
+    }
+    let parts: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            let disp = refs
+                .by_cite
+                .get(*k)
+                .map(|ct| ct.cite_key.as_str())
+                .unwrap_or(*k);
+            render_single_cite_part(refs, k, disp)
+        })
+        .collect();
     format!(
-        r#"<span class="ms-inline-cite">{}</span>"#,
-        escape_html(&joined)
+        r#"<span class="ms-inline-cite">[{}{}]</span>"#,
+        parts.join(", "),
+        escape_html(&note_suffix)
     )
 }
 

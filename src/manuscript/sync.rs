@@ -45,6 +45,8 @@ pub struct ManuscriptInspection {
     pub unverified_placed: Vec<String>,
     pub unverified_backing: Vec<(String, String)>,
     pub flagged_source_placed: Vec<(String, String)>,
+    pub spool_conv_conflicts: Vec<String>,
+    pub bib_keys: Vec<String>,
     pub unplaced_wikilinks: Vec<(String, String)>,
     pub has_pdf: bool,
     pub pdf_is_stale: bool,
@@ -413,6 +415,8 @@ pub fn inspect_manuscript(
             .ok()
             .zip(fs::metadata(&pdf_path).and_then(|pm| pm.modified()).ok())
             .is_some_and(|(src_t, pdf_t)| src_t > pdf_t);
+    let bib_keys = read_manuscript_bib_keys(&dir);
+    let spool_conv_conflicts = collect_manuscript_spool_conflicts(ws, &manifest);
 
     Ok(ManuscriptInspection {
         slug: slug.to_string(),
@@ -432,10 +436,121 @@ pub fn inspect_manuscript(
         unverified_placed: diag.unverified_placed,
         unverified_backing: diag.unverified_backing,
         flagged_source_placed: diag.flagged_source_placed,
+        spool_conv_conflicts,
+        bib_keys,
         unplaced_wikilinks: all_unplaced_wikilinks,
         has_pdf,
         pdf_is_stale,
     })
+}
+
+fn read_manuscript_bib_keys(dir: &std::path::Path) -> Vec<String> {
+    let bib_path = dir.join("references.bib");
+    let Ok(raw) = fs::read_to_string(&bib_path) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = crate::bibtex::extract_bibtex_cite_keys(&raw)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn collect_manuscript_spool_conflicts(ws: &Workspace, manifest: &PaperManifest) -> Vec<String> {
+    let mut card_refs: BTreeSet<String> = manifest
+        .placed_cards()
+        .into_iter()
+        .map(|(c, _, _, _)| c)
+        .collect();
+    card_refs.extend(manifest.backing_cards());
+    let mut thread_spools: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    for cref in card_refs {
+        let Some((th, cid)) = cref.split_once('/') else {
+            continue;
+        };
+        let Some(card) = ws.card(th, cid) else {
+            continue;
+        };
+        for raw in card
+            .frontmatter
+            .deps
+            .iter()
+            .chain(card.frontmatter.sources.iter())
+        {
+            if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw) {
+                thread_spools
+                    .entry(th.to_string())
+                    .or_default()
+                    .insert((mount.to_string(), item_id.to_string()));
+            }
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (th, refs) in thread_spools {
+        let thread_eff = crate::conventions::resolve_thread_ambient_scope(
+            &ws.conventions,
+            ws.threads.get(&th).map(|t| &t.conventions),
+        );
+        let eff_convs = ws.effective_conventions(&th);
+        let mut seen_scopes: BTreeSet<(String, String)> = BTreeSet::new();
+        for (mount, item_id) in refs {
+            let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, &mount) else {
+                continue;
+            };
+            let Ok(Some(item)) = reader.get_item(&item_id) else {
+                continue;
+            };
+            if !seen_scopes.insert((mount.clone(), item.scope_id.clone())) {
+                continue;
+            }
+            let Ok(sc) = reader.get_scope(&item.scope_id) else {
+                continue;
+            };
+            let d_conflicts = crate::conventions::detect_scope_default_conflicts(
+                &format!("thread {th}"),
+                &thread_eff,
+                &[(format!("@{mount}"), sc.to_ambient_scope())],
+            );
+            for c in d_conflicts {
+                let msg = format!(
+                    "Default `{}`: thread `{th}` uses `{}` vs `@{mount}` uses `{}`",
+                    c.key, c.left_value, c.right_value
+                );
+                if seen.insert(msg.clone()) {
+                    out.push(msg);
+                }
+            }
+            for sym in sc.symbols.values() {
+                if let Some((local_cv, _, _)) = eff_convs.get(&sym.stem) {
+                    let lt = local_cv
+                        .effective_tex_macro(&sym.stem)
+                        .map(|(_, e)| e)
+                        .unwrap_or_else(|| local_cv.tex.clone().unwrap_or_default());
+                    let lt = lt.trim();
+                    let st = sym.tex.trim();
+                    let ld = local_cv.definition.trim();
+                    let sd = sym.definition.trim();
+                    let same_tex = lt == st;
+                    let same_def = ld == sd || sd.is_empty() || ld.is_empty();
+                    if !same_tex || !same_def {
+                        let msg = format!(
+                            "Symbol `\\{}` differs between thread `{th}` (`{}`) and `@{mount}` (`{}`)",
+                            sym.stem,
+                            if lt.is_empty() { ld } else { lt },
+                            if st.is_empty() { sd } else { st },
+                        );
+                        if seen.insert(msg.clone()) {
+                            out.push(msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Rewrite `paper.tex` (or `paper.typ`) deterministically from `manifest`, preserving prose blocks,

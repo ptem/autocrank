@@ -1218,7 +1218,7 @@ fn verify_hydrated_spool_pin(
         let Some(blob) = crate::spool::find_hydrated_spool_blob(&mount_cfg.file_sha256) else {
             return CachedSpoolBlob::Unhydrated;
         };
-        match crate::spool::hash_file_sha256(&blob) {
+        match crate::spool::hash_file_sha256_cached(&blob) {
             Ok(actual) if actual == mount_cfg.file_sha256 => {}
             Ok(actual) => {
                 return CachedSpoolBlob::IntegrityError(format!(
@@ -1349,7 +1349,7 @@ fn validate_spool_ref_taints(
             excerpt_ref: None,
         });
     }
-    if mount_cfg.kind.eq_ignore_ascii_case("cards") && mount_cfg.trust == SpoolTrust::Adopted {
+    if mount_cfg.trust == SpoolTrust::Adopted {
         acc.push_taint(TaintEntry {
             category: TaintCategory::Caveat,
             kind: TaintKind::SourceCaveat,
