@@ -20,24 +20,31 @@ def seed_conventions(target: Path) -> None:
     (target / "conventions.toml").write_text(
         textwrap.dedent("""\
             [symbols.cayley_graph]
-            symbol = '$G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$'
+            symbol = '$G_p$'
             definition = 'Symmetric $d$-regular Cayley graph of $\\mathrm{SL}_2(\\mathbb{F}_p)$ with generating set $S = S^{-1}$ ($|G_p| = p(p^2 - 1)$).'
+            katex_macro = ['\\cG', 'G_p']
+            expanded_tex = '\\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)'
             source_notation = '$\\mathcal{G}(G, S)$ in Bourgain-Gamburd 2008 §2'
 
             [symbols.laplacian]
             symbol = '$\\mathcal{L}_G$'
             definition = 'Normalized graph Laplacian $\\mathcal{L}_G = I - \\frac{1}{d} A_G$ with eigenvalues $0 = \\lambda_0 < \\lambda_1(\\mathcal{L}_G) \\le \\dots \\le \\lambda_{n-1} \\le 2$.'
             katex_macro = ['\\cL', '\\mathcal{L}']
+            expanded_tex = '\\mathrm{Lap}^{\\mathrm{norm}}'
             source_notation = '$I - T_G$ in Bourgain-Gamburd 2008 §2'
 
             [symbols.spectral_gap]
             symbol = '$\\lambda_1(\\mathcal{L}_G)$'
             definition = 'First nontrivial eigenvalue of the normalized Laplacian $\\mathcal{L}_G$ on $L^2_0(V) = \\{f : \\sum f = 0\\}$.'
+            katex_macro = ['\\sgap', '\\lambda_1(#1)']
+            expanded_tex = '\\inf_{f \\perp \\mathbf{1}} \\frac{\\langle \\cL_{#1} f, f \\rangle}{\\|f\\|_2^2}'
             source_notation = '$1 - \\lambda_1(T_G)$ in Bourgain-Gamburd 2008 §1'
 
             [symbols.cheeger]
             symbol = '$h(G)$'
             definition = 'Edge expansion (Cheeger constant) $h(G) = \\min_{0 < |U| \\le |V|/2} \\frac{|\\partial U|}{d |U|}$.'
+            katex_macro = ['\\cheeg', 'h(#1)']
+            expanded_tex = '\\min_{0 < |U| \\le |V(#1)|/2} \\frac{|\\partial U|}{d |U|}'
             source_notation = '$\\phi(G)$ in standard conductance literature'
 
             [symbols.additive_char]
@@ -48,6 +55,8 @@ def seed_conventions(target: Path) -> None:
             [symbols.mixing_time]
             symbol = '$t_{\\mathrm{mix}}(\\varepsilon)$'
             definition = 'Total-variation mixing time $t_{\\mathrm{mix}}(\\varepsilon) = \\min\\{t : \\max_x \\|P^t(x,\\cdot) - \\pi\\|_{\\mathrm{TV}} \\le \\varepsilon\\}$ for the lazy walk $P = \\frac{1}{2}(I + T_G)$.'
+            katex_macro = ['\\tmix', 't_{\\mathrm{mix}}(#1)']
+            expanded_tex = '\\min\\{t \\ge 0 : \\max_{x \\in \\cG} \\|P^t(x, \\cdot) - \\pi\\|_{\\mathrm{TV}} \\le #1\\}'
         """),
         encoding="utf-8",
     )
@@ -57,11 +66,15 @@ def seed_conventions(target: Path) -> None:
             [symbols.flattening_exp]
             symbol = '$\\varepsilon(\\delta)$'
             definition = 'Positive $\\ell^2$-flattening exponent in $\\|\\mu * \\mu\\|_2 \\le |G|^{-\\varepsilon(\\delta)} \\|\\mu\\|_2$ for non-concentrated symmetric measures $\\mu$.'
+            katex_macro = ['\\fexp', '\\varepsilon(#1)']
+            expanded_tex = '\\varepsilon_{\\mathrm{flat}}(\\cG; #1)'
             source_notation = '$\\varepsilon_1(\\delta)$ in Bourgain-Gamburd 2008 Thm 3.4'
 
             [symbols.quasirandom_dim]
-            symbol = '$D(G)$'
-            definition = 'Minimal dimension of a nontrivial complex irreducible representation of $G$; for $\\mathrm{SL}_2(\\mathbb{F}_p)$ ($p \\ge 3$), $D(\\mathrm{SL}_2(\\mathbb{F}_p)) = (p - 1)/2$.'
+            symbol = '$D_p$'
+            definition = 'Minimal dimension of a nontrivial complex irreducible representation of $\\mathrm{SL}_2(\\mathbb{F}_p)$; for $p \\ge 3$, $D_p = (p - 1)/2$.'
+            katex_macro = ['\\qdim', 'D_p']
+            expanded_tex = '\\min\\{\\dim \\rho : 1 \\ne \\rho \\in \\mathrm{Irr}(\\mathrm{SL}_2(\\mathbb{F}_p))\\}'
             source_notation = '$D_{\\min}$ in Gowers (2008) quasirandom groups'
         """),
         encoding="utf-8",

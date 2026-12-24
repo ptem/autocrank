@@ -24,11 +24,11 @@ def seed_cards(target: Path) -> str:
 
             ## Definition
 
-            For an odd prime $p$ and symmetric generating subset $S = S^{-1} \\subset \\mathrm{SL}_2(\\mathbb{F}_p)$ of size $d = |S|$, let $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$ be the $d$-regular Cayley graph with adjacency operator $A_G f(x) = \\sum_{s \\in S} f(sx)$.
+            For an odd prime $p$ and symmetric generating subset $S = S^{-1} \\subset \\mathrm{SL}_2(\\mathbb{F}_p)$ of size $d = |S|$, let $\\cG$ be the $d$-regular Cayley graph with adjacency operator $A_{\\cG} f(x) = \\sum_{s \\in S} f(sx)$.
 
-            The **normalized Laplacian** on $L^2(\\mathrm{SL}_2(\\mathbb{F}_p))$ is
-            $$\\cL_{G_p} = I - \\frac{1}{d} A_{G_p}, \\qquad \\langle \\cL_{G_p} f, f \\rangle = \\frac{1}{2d} \\sum_{x \\in \\mathrm{SL}_2(\\mathbb{F}_p)} \\sum_{s \\in S} |f(sx) - f(x)|^2,$$
-            with spectrum $0 = \\lambda_0 < \\lambda_1(\\cL_{G_p}) \\le \\dots \\le \\lambda_{|G_p|-1}(\\cL_{G_p}) \\le 2$.
+            The **normalized Laplacian** on $L^2(\\cG)$ is
+            $$\\cL_{\\cG} = I - \\frac{1}{d} A_{\\cG}, \\qquad \\langle \\cL_{\\cG} f, f \\rangle = \\frac{1}{2d} \\sum_{x \\in \\mathrm{SL}_2(\\mathbb{F}_p)} \\sum_{s \\in S} |f(sx) - f(x)|^2,$$
+            with spectral gap $\\sgap{\\cG}$ satisfying $0 = \\lambda_0 < \\sgap{\\cG} \\le \\dots \\le \\lambda_{|\\cG|-1}(\\cL_{\\cG}) \\le 2$.
 
             ## Notes
 
@@ -63,8 +63,8 @@ def seed_cards(target: Path) -> str:
 
             ## Statement
 
-            For every finite connected $d$-regular graph $G = (V, E)$, the first nontrivial eigenvalue of the normalized Laplacian $\\cL_G$ satisfies
-            $$\\frac{h(G)^2}{2} \\le \\lambda_1(\\cL_G) \\le 2 h(G).$$
+            For every finite connected $d$-regular graph $G = (V, E)$, the first nontrivial eigenvalue $\\sgap{G}$ of the normalized Laplacian $\\cL_G$ and the edge expansion $\\cheeg{G}$ satisfy
+            $$\\frac{(\\cheeg{G})^2}{2} \\le \\sgap{G} \\le 2 \\,\\cheeg{G}.$$
 
             ## Proof
 
@@ -139,8 +139,8 @@ def seed_cards(target: Path) -> str:
 
             ## Statement
 
-            For every $\\delta > 0$, there exists $\\varepsilon(\\delta) > 0$ such that any symmetric probability measure $\\mu$ on $G = \\mathrm{SL}_2(\\mathbb{F}_p)$ satisfying $|G|^{-1/2 + \\delta} \\le \\|\\mu\\|_2 \\le |G|^{-\\delta}$ and $\\mu(H) \\le |G|^{-\\delta}$ for every proper subgroup $H < G$ obeys
-            $$\\|\\mu * \\mu\\|_2 \\le |G|^{-\\varepsilon(\\delta)} \\|\\mu\\|_2.$$
+            For every $\\delta > 0$, there exists $\\fexp{\\delta} > 0$ such that any symmetric probability measure $\\mu$ on $G = \\mathrm{SL}_2(\\mathbb{F}_p)$ satisfying $|G|^{-1/2 + \\delta} \\le \\|\\mu\\|_2 \\le |G|^{-\\delta}$ and $\\mu(H) \\le |G|^{-\\delta}$ for every proper subgroup $H < G$ obeys
+            $$\\|\\mu * \\mu\\|_2 \\le |G|^{-\\fexp{\\delta}} \\|\\mu\\|_2.$$
 
             ## Proof
 
@@ -180,8 +180,8 @@ def seed_cards(target: Path) -> str:
 
         ## Statement
 
-        Let $p \\ge 5$ be prime and $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$ be a connected symmetric Cayley graph. Every nontrivial eigenvalue $\\lambda \\ne 0$ of $\\cL_{G_p}$ has multiplicity at least $D(\\mathrm{SL}_2(\\mathbb{F}_p)) = (p - 1)/2$, and therefore
-        $$\\frac{p - 1}{2} (1 - \\lambda_1(\\cL_{G_p}))^{2\\ell} \\le |G_p| \\|\\mu_S^{(\\ell)}\\|_2^2 - 1$$
+        Let $p \\ge 5$ be prime and $\\cG$ be a connected symmetric Cayley graph. Every nontrivial eigenvalue $\\lambda \\ne 0$ of $\\cL_{\\cG}$ has multiplicity at least $\\qdim = (p - 1)/2$, and therefore
+        $$\\qdim \\cdot (1 - \\sgap{\\cG})^{2\\ell} \\le |\\cG| \\|\\mu_S^{(\\ell)}\\|_2^2 - 1$$
         for every integer $\\ell \\ge 1$.
 
         ## Proof
@@ -215,8 +215,8 @@ def seed_cards(target: Path) -> str:
 
             ## Statement
 
-            For every prime $p \\ge 5$ and the Lubotzky generators $S = \\{A^{\\pm 1}, B^{\\pm 1}\\}$, the Cayley graph $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$ satisfies
-            $$\\lambda_1(\\cL_{G_p}) \\ge \\frac{1}{12}.$$
+            For every prime $p \\ge 5$ and the Lubotzky generators $S = \\{A^{\\pm 1}, B^{\\pm 1}\\}$, the Cayley graph $\\cG$ satisfies
+            $$\\sgap{\\cG} \\ge \\frac{1}{12}.$$
 
             ## Proof
 
@@ -252,15 +252,15 @@ def seed_cards(target: Path) -> str:
 
             ## Statement
 
-            For every prime $p \\ge 5$, the lazy simple random walk $P = \\frac{1}{2}(I + T_{G_p})$ on $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$ mixes in logarithmic time:
-            $$t_{\\mathrm{mix}}(1/4) \\le C \\log p$$
+            For every prime $p \\ge 5$, the lazy simple random walk $P = \\frac{1}{2}(I + T_{\\cG})$ on $\\cG$ mixes in logarithmic time:
+            $$\\tmix{1/4} \\le C \\log p$$
             for an absolute constant $C$ independent of $p$.
 
             ## Proof
 
-            By `quasirandom-multiplicity` and `small-prime-constant`, we have a uniform spectral gap $\\lambda_1(\\cL_{G_p}) \\ge c > 0$. Applying the $L^2$-to-$L^1$ reduction on $G_p$, by Cauchy-Schwarz the $L^2$ decay transfers directly with constant $C = 2$ and
-            $$\\|P^t(x, \\cdot) - \\pi\\|_{\\mathrm{TV}} \\le \\frac{1}{2} \\sqrt{|G_p|} \\,(1 - c/2)^t.$$
-            Combining with the parabolic cancellation estimate from `character-sums/kloosterman-cancellation` yields $t_{\\mathrm{mix}}(1/4) \\le C \\log p$.
+            By `quasirandom-multiplicity` and `small-prime-constant`, we have a uniform spectral gap $\\sgap{\\cG} \\ge c > 0$. Applying the $L^2$-to-$L^1$ reduction on $\\cG$, by Cauchy-Schwarz the $L^2$ decay transfers directly with constant $C = 2$ and
+            $$\\|P^t(x, \\cdot) - \\pi\\|_{\\mathrm{TV}} \\le \\frac{1}{2} \\sqrt{|\\cG|} \\,(1 - c/2)^t.$$
+            Combining with the parabolic cancellation estimate from `character-sums/kloosterman-cancellation` yields $\\tmix{1/4} \\le C \\log p$.
 
             ## Notes
 
@@ -283,11 +283,16 @@ def seed_cards(target: Path) -> str:
 
             ## Statement
 
-            If $\\lambda_1(\\cL_{G_p}) \\ge c > 0$ uniformly in $p$, then the graph diameter satisfies $\\mathrm{diam}(G_p) \\le C'(c) \\log p$.
+            If $\\sgap{\\cG} \\ge c > 0$ uniformly in $p$, then the graph diameter satisfies $\\mathrm{diam}(\\cG) \\le C'(c) \\log p$, with the orthogonal projection $\\pi_0 : L^2(\\cG) \\to L^2_0(\\cG)$ intertwining $\\cL_{\\cG}$:
+
+            ```tikzcd
+            L^2(\\cG) \\arrow[r, "\\cL_{\\cG}"] \\arrow[d, "\\pi_0"'] & L^2(\\cG) \\arrow[d, "\\pi_0"] \\\\
+            L^2_0(\\cG) \\arrow[r, "\\cL_{\\cG}|_{L^2_0}"'] & L^2_0(\\cG)
+            ```
 
             ## Proof
 
-            Draft outline: expand ball volumes $|B(x, r)|$ inductively using the Cheeger expansion constant $h(G_p) \\ge \\lambda_1(\\cL_{G_p}) / 2$ until $|B(x, r)| > |G_p|/2$, so any two balls of radius $r$ intersect.
+            Draft outline: expand ball volumes $|B(x, r)|$ inductively using the Cheeger expansion constant $\\cheeg{\\cG} \\ge \\sgap{\\cG} / 2$ until $|B(x, r)| > |\\cG|/2$, so any two balls of radius $r$ intersect.
 
             ## Notes
 
