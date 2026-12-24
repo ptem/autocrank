@@ -175,6 +175,32 @@
     return [m, ui.query || "", ui.kindFilter || "", ui.chapterFilter || ""].join("|");
   }
 
+  function applyFacetsData(st, ui, key, data) {
+    var parsed = {
+      kinds: (data && Array.isArray(data.kinds)) ? data.kinds : [],
+      chapters: (data && Array.isArray(data.chapters)) ? data.chapters : [],
+      chaptersByMount: (data && data.chapters_by_mount && typeof data.chapters_by_mount === "object") ? data.chapters_by_mount : {}
+    };
+    lruSet(facetsCache, cacheSig + "|" + key, parsed, 40);
+    ui.facets = {
+      cacheKey: key,
+      kinds: parsed.kinds,
+      chapters: parsed.chapters,
+      chaptersByMount: parsed.chaptersByMount
+    };
+    var pruned = false;
+    if (ui.kindFilter && !ui.facets.kinds.some(function (k) { return k[0] === ui.kindFilter; })) {
+      ui.kindFilter = "";
+      pruned = true;
+    }
+    if (ui.chapterFilter && !ui.facets.chapters.some(function (ch) { return ch[0] === ui.chapterFilter; })) {
+      ui.chapterFilter = "";
+      pruned = true;
+    }
+    patchFiltersBar(st);
+    return pruned;
+  }
+
   function fetchSpoolFacets(st) {
     var ui = ensureSpoolState(st);
     var spools = (st.snap && st.snap.spools) || [];
@@ -211,28 +237,7 @@
       return r.json();
     }).then(function (data) {
       if (myFacetsSeq !== facetsSeq) return;
-      var parsed = {
-        kinds: (data && Array.isArray(data.kinds)) ? data.kinds : [],
-        chapters: (data && Array.isArray(data.chapters)) ? data.chapters : [],
-        chaptersByMount: (data && data.chapters_by_mount && typeof data.chapters_by_mount === "object") ? data.chapters_by_mount : {}
-      };
-      lruSet(facetsCache, cacheSig + "|" + key, parsed, 40);
-      ui.facets = {
-        cacheKey: key,
-        kinds: parsed.kinds,
-        chapters: parsed.chapters,
-        chaptersByMount: parsed.chaptersByMount
-      };
-      var pruned = false;
-      if (ui.kindFilter && !ui.facets.kinds.some(function (k) { return k[0] === ui.kindFilter; })) {
-        ui.kindFilter = "";
-        pruned = true;
-      }
-      if (ui.chapterFilter && !ui.facets.chapters.some(function (ch) { return ch[0] === ui.chapterFilter; })) {
-        ui.chapterFilter = "";
-        pruned = true;
-      }
-      patchFiltersBar(st);
+      var pruned = applyFacetsData(st, ui, key, data);
       if (pruned) {
         ui.facets.cacheKey = "__init__";
         fetchSpoolSearch(st, true, false);
@@ -314,7 +319,13 @@
       }
       patchSummaryBar(st);
       patchResultsColumn(st, append);
-      if (!append) fetchSpoolFacets(st);
+      if (!append) {
+        if (data && data.facets && !ui.kindFilter && !ui.chapterFilter) {
+          applyFacetsData(st, ui, facetsCacheKey(ui), data.facets);
+        } else {
+          fetchSpoolFacets(st);
+        }
+      }
     }).catch(function (err) {
       if (mySearchSeq !== searchSeq) return;
       if (err && err.name === "AbortError") return;

@@ -68,8 +68,72 @@ fn sqlite_immutable_ro_uri(path: &Path) -> Result<String> {
 }
 
 const FTS_RERANK_POOL: usize = 600;
-const FTS_EXACT_FACET_CAP: usize = 2_000;
+const FTS_EXACT_FACET_CAP: usize = FTS_RERANK_POOL;
 const FTS_BOUNDED_FACET_SAMPLE: usize = 600;
+const LARGE_SPOOL_SUGGEST_THRESHOLD: usize = 25_000;
+
+fn is_high_freq_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "and"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "for"
+            | "if"
+            | "in"
+            | "is"
+            | "it"
+            | "let"
+            | "of"
+            | "on"
+            | "or"
+            | "the"
+            | "to"
+            | "we"
+    )
+}
+
+fn next_nocase_prefix_bound(prefix: &str) -> Option<(String, String)> {
+    let lower = prefix.to_ascii_lowercase();
+    if lower.is_empty() || !lower.is_ascii() {
+        return None;
+    }
+    let mut upper = lower.as_bytes().to_vec();
+    while let Some(last) = upper.pop() {
+        if last < 0x7e {
+            let next = last + 1;
+            // Skip ASCII uppercase range (A..=Z) since COLLATE NOCASE folds uppercase to lowercase.
+            let bumped = if next.is_ascii_uppercase() {
+                b'['
+            } else {
+                next
+            };
+            upper.push(bumped);
+            return String::from_utf8(upper).ok().map(|u| (lower, u));
+        }
+    }
+    None
+}
+
+fn tally_facets_from_hits(hits: &[SpoolSearchHit]) -> SpoolFacets {
+    let mut kind_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut chap_map: BTreeMap<String, usize> = BTreeMap::new();
+    for h in hits {
+        *kind_map.entry(h.kind.clone()).or_insert(0) += 1;
+        if !h.chapter.is_empty() {
+            *chap_map.entry(h.chapter.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut kinds: Vec<(String, usize)> = kind_map.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut chapters: Vec<(String, usize)> = chap_map.into_iter().collect();
+    chapters.sort_by_key(|a| a.0.to_ascii_lowercase());
+    chapters.truncate(500);
+    SpoolFacets { kinds, chapters }
+}
 
 fn extract_statement_snippet(statement: &str, q_tokens: &[String]) -> String {
     let trimmed = statement.trim();
@@ -1086,6 +1150,18 @@ impl SpoolReader {
         self.query_facets_filtered(trimmed_q, kind_f, chap_f)
     }
 
+    fn has_fts_match(&self, fts_q: &str) -> Result<bool> {
+        let hit = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM fts WHERE fts MATCH ?1 LIMIT 1",
+                params![fts_q],
+                |_| Ok(true),
+            )
+            .optional()?;
+        Ok(hit.unwrap_or(false))
+    }
+
     fn count_fts_matches(&self, fts_q: &str) -> Result<usize> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM fts WHERE fts MATCH ?1",
@@ -1125,9 +1201,9 @@ impl SpoolReader {
         &self,
         ctx: &FtsHydrateCtx<'_>,
         rowids: &[(i64, f64)],
-    ) -> Result<Vec<(SpoolSearchHit, String)>> {
+    ) -> Result<Vec<SpoolSearchHit>> {
         let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.kind, i.title, i.locator, i.state, i.statement, \
+            "SELECT i.id, i.kind, i.title, i.locator, i.state, \
                     COALESCE(r.in_degree, 0), COALESCE(r.chapter, '') \
              FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
              WHERE i.seq = ?1 AND i.exported = 1",
@@ -1142,14 +1218,12 @@ impl SpoolReader {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 })
                 .optional()?;
-            let Some((id, kind, title, locator, raw_state, statement, deg_i64, chapter)) = row
-            else {
+            let Some((id, kind, title, locator, raw_state, deg_i64, chapter)) = row else {
                 continue;
             };
             if ctx.exact_id == Some(id.as_str()) {
@@ -1158,25 +1232,22 @@ impl SpoolReader {
             let in_degree = usize::try_from(deg_i64.max(0)).unwrap_or(0);
             let (match_tier, score) =
                 rerank_hit_score(bm25_raw, &title, &kind, in_degree, ctx.norm_q, ctx.q_tokens);
-            out.push((
-                SpoolSearchHit {
-                    mount: ctx.mount.to_string(),
-                    pack_name: self.shared.manifest.name.clone(),
-                    spool_kind: self.shared.manifest.kind.clone(),
-                    cite_key: ctx.cite_key.to_string(),
-                    id,
-                    kind,
-                    title,
-                    locator,
-                    state: SpoolItem::normalized_state(&raw_state),
-                    snippet: String::new(),
-                    score,
-                    in_degree,
-                    match_tier,
-                    chapter,
-                },
-                statement,
-            ));
+            out.push(SpoolSearchHit {
+                mount: ctx.mount.to_string(),
+                pack_name: self.shared.manifest.name.clone(),
+                spool_kind: self.shared.manifest.kind.clone(),
+                cite_key: ctx.cite_key.to_string(),
+                id,
+                kind,
+                title,
+                locator,
+                state: SpoolItem::normalized_state(&raw_state),
+                snippet: String::new(),
+                score,
+                in_degree,
+                match_tier,
+                chapter,
+            });
         }
         Ok(out)
     }
@@ -1185,14 +1256,14 @@ impl SpoolReader {
         &self,
         ctx: &FtsHydrateCtx<'_>,
         fts_ids: &[(String, f64)],
-    ) -> Result<Vec<(SpoolSearchHit, String)>> {
+    ) -> Result<Vec<SpoolSearchHit>> {
         let sql = if self.shared.has_item_rank {
-            "SELECT i.id, i.kind, i.title, i.locator, i.state, i.statement, \
+            "SELECT i.id, i.kind, i.title, i.locator, i.state, \
                     COALESCE(r.in_degree, 0), COALESCE(r.chapter, '') \
              FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
              WHERE i.id = ?1 AND i.exported = 1"
         } else {
-            "SELECT id, kind, title, locator, state, statement, 0, '' \
+            "SELECT id, kind, title, locator, state, 0, '' \
              FROM items WHERE id = ?1 AND exported = 1"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -1209,14 +1280,12 @@ impl SpoolReader {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 })
                 .optional()?;
-            let Some((id, kind, title, locator, raw_state, statement, deg_i64, chapter)) = row
-            else {
+            let Some((id, kind, title, locator, raw_state, deg_i64, chapter)) = row else {
                 continue;
             };
             let in_degree = usize::try_from(deg_i64.max(0)).unwrap_or(0);
@@ -1228,27 +1297,57 @@ impl SpoolReader {
                 ctx.norm_q,
                 ctx.q_tokens,
             );
-            out.push((
-                SpoolSearchHit {
-                    mount: ctx.mount.to_string(),
-                    pack_name: self.shared.manifest.name.clone(),
-                    spool_kind: self.shared.manifest.kind.clone(),
-                    cite_key: ctx.cite_key.to_string(),
-                    id,
-                    kind,
-                    title,
-                    locator,
-                    state: SpoolItem::normalized_state(&raw_state),
-                    snippet: String::new(),
-                    score,
-                    in_degree,
-                    match_tier,
-                    chapter,
-                },
-                statement,
-            ));
+            out.push(SpoolSearchHit {
+                mount: ctx.mount.to_string(),
+                pack_name: self.shared.manifest.name.clone(),
+                spool_kind: self.shared.manifest.kind.clone(),
+                cite_key: ctx.cite_key.to_string(),
+                id,
+                kind,
+                title,
+                locator,
+                state: SpoolItem::normalized_state(&raw_state),
+                snippet: String::new(),
+                score,
+                in_degree,
+                match_tier,
+                chapter,
+            });
         }
         Ok(out)
+    }
+
+    fn populate_hit_snippets(
+        &self,
+        hits: &mut [SpoolSearchHit],
+        q_tokens: &[String],
+    ) -> Result<()> {
+        if hits.iter().all(|h| !h.snippet.is_empty()) {
+            return Ok(());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT statement FROM items WHERE id = ?1")?;
+        for h in hits {
+            if !h.snippet.is_empty() {
+                continue;
+            }
+            if let Some(body) = stmt
+                .query_row(params![&h.id], |r| r.get::<_, String>(0))
+                .optional()?
+                && !body.is_empty()
+            {
+                h.snippet = extract_statement_snippet(&body, q_tokens);
+            }
+        }
+        Ok(())
+    }
+
+    /// Populate deferred statement snippets for a final sliced page of hits.
+    pub fn fill_hit_snippets(&self, hits: &mut [SpoolSearchHit], query: &str) -> Result<()> {
+        let norm_q = normalize_rank_text(query.trim());
+        let q_tokens: Vec<String> = norm_q.split_whitespace().map(str::to_string).collect();
+        self.populate_hit_snippets(hits, &q_tokens)
     }
 
     fn tally_bounded_fts_facets(
@@ -1321,18 +1420,20 @@ impl SpoolReader {
         let Some(smart_q) = build_safe_fts_query_mode(raw_q, FtsQueryMode::SearchSmart) else {
             return Ok(None);
         };
+        let p3 = build_safe_fts_query_mode(raw_q, FtsQueryMode::Prefix3);
+        if p3.as_deref() == Some(smart_q.as_str()) {
+            return Ok(Some(smart_q));
+        }
         let test_expr = if self.shared.fts_contentless_v2 {
             compose_v2_fts_expr(&smart_q, None, None)
         } else {
             smart_q.clone()
         };
-        if self.count_fts_matches(&test_expr)? > 0 {
+        if self.has_fts_match(&test_expr)? {
             return Ok(Some(smart_q));
         }
-        if let Some(p3) = build_safe_fts_query_mode(raw_q, FtsQueryMode::Prefix3)
-            && p3 != smart_q
-        {
-            return Ok(Some(p3));
+        if let Some(p3_q) = p3 {
+            return Ok(Some(p3_q));
         }
         Ok(Some(smart_q))
     }
@@ -1927,11 +2028,16 @@ impl SpoolReader {
                     })
                     .collect();
                 let has_more = offset.saturating_add(hits.len()) < *total;
+                let facets_by_mount = (offset == 0)
+                    .then(|| self.list_facets().ok())
+                    .flatten()
+                    .map(|f| BTreeMap::from([(mount.to_string(), f)]));
                 return Ok(SpoolSearchPage {
                     hits,
                     total: *total,
                     has_more,
                     capped_total: None,
+                    facets_by_mount,
                 });
             }
             let (total, hits) = self.query_unfiltered_ranked(mount, offset, lim)?;
@@ -1941,6 +2047,7 @@ impl SpoolReader {
                 total,
                 has_more,
                 capped_total: None,
+                facets_by_mount: None,
             });
         }
 
@@ -1953,6 +2060,7 @@ impl SpoolReader {
                 total,
                 has_more,
                 capped_total: None,
+                facets_by_mount: None,
             });
         }
 
@@ -2050,11 +2158,16 @@ impl SpoolReader {
         };
         let total = usize::try_from(total_i64.max(0)).unwrap_or(0);
         let has_more = offset.saturating_add(hits.len()) < total;
+        let facets_by_mount = (offset == 0 && kind_filter.is_none() && chapter_filter.is_none())
+            .then(|| self.list_facets().ok())
+            .flatten()
+            .map(|f| BTreeMap::from([(mount.to_string(), f)]));
         Ok(SpoolSearchPage {
             hits,
             total,
             has_more,
             capped_total: None,
+            facets_by_mount,
         })
     }
 
@@ -2065,6 +2178,29 @@ impl SpoolReader {
         filters: &SpoolSearchFilters,
         offset: usize,
         limit: usize,
+    ) -> Result<SpoolSearchPage> {
+        self.search_fts_filtered_opts(mount, query, filters, offset, limit, true)
+    }
+
+    pub(crate) fn search_fts_filtered_no_snippets(
+        &self,
+        mount: &str,
+        query: &str,
+        filters: &SpoolSearchFilters,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SpoolSearchPage> {
+        self.search_fts_filtered_opts(mount, query, filters, offset, limit, false)
+    }
+
+    fn search_fts_filtered_opts(
+        &self,
+        mount: &str,
+        query: &str,
+        filters: &SpoolSearchFilters,
+        offset: usize,
+        limit: usize,
+        populate_snippets: bool,
     ) -> Result<SpoolSearchPage> {
         let lim = limit.clamp(1, 600);
         let kind_filter = filters
@@ -2083,7 +2219,7 @@ impl SpoolReader {
         }
 
         let cite_key = self.shared.manifest.effective_cite_key();
-        let mut hits: Vec<(SpoolSearchHit, String)> = Vec::new();
+        let mut hits: Vec<SpoolSearchHit> = Vec::new();
         let mut exact_id: Option<String> = None;
         if let Some(exact) = self.get_item_loose(q_trim)?
             && exact.exported
@@ -2098,25 +2234,22 @@ impl SpoolReader {
             let deg = self.item_in_degree(&exact.id)?;
             let ch = self.item_chapter(&exact.id)?;
             exact_id = Some(exact.id.clone());
-            hits.push((
-                SpoolSearchHit {
-                    mount: mount.to_string(),
-                    pack_name: self.shared.manifest.name.clone(),
-                    spool_kind: self.shared.manifest.kind.clone(),
-                    cite_key: cite_key.clone(),
-                    id: exact.id,
-                    kind: exact.kind,
-                    title: exact.title,
-                    locator: exact.locator,
-                    state: exact.state,
-                    snippet: exact.statement.chars().take(160).collect(),
-                    score: -1000.0,
-                    in_degree: deg,
-                    match_tier: 0,
-                    chapter: ch,
-                },
-                String::new(),
-            ));
+            hits.push(SpoolSearchHit {
+                mount: mount.to_string(),
+                pack_name: self.shared.manifest.name.clone(),
+                spool_kind: self.shared.manifest.kind.clone(),
+                cite_key: cite_key.clone(),
+                id: exact.id,
+                kind: exact.kind,
+                title: exact.title,
+                locator: exact.locator,
+                state: exact.state,
+                snippet: exact.statement.chars().take(160).collect(),
+                score: -1000.0,
+                in_degree: deg,
+                match_tier: 0,
+                chapter: ch,
+            });
         }
 
         let norm_q = normalize_rank_text(q_trim);
@@ -2205,7 +2338,7 @@ impl SpoolReader {
             } else {
                 fts_count.saturating_add(usize::from(exact_id.is_some()))
             };
-            fts_hits.sort_by(|(a, _), (b, _)| {
+            fts_hits.sort_by(|a, b| {
                 a.score
                     .total_cmp(&b.score)
                     .then_with(|| b.in_degree.cmp(&a.in_degree))
@@ -2214,18 +2347,13 @@ impl SpoolReader {
             hits.extend(fts_hits);
         }
 
+        let facets_by_mount = (offset == 0 && kind_filter.is_none() && chapter_filter.is_none())
+            .then(|| BTreeMap::from([(mount.to_string(), tally_facets_from_hits(&hits))]));
         let reachable = hits.len();
-        let page_hits: Vec<SpoolSearchHit> = hits
-            .into_iter()
-            .skip(offset)
-            .take(lim)
-            .map(|(mut h, stmt)| {
-                if h.snippet.is_empty() && !stmt.is_empty() {
-                    h.snippet = extract_statement_snippet(&stmt, &q_tokens);
-                }
-                h
-            })
-            .collect();
+        let mut page_hits: Vec<SpoolSearchHit> = hits.into_iter().skip(offset).take(lim).collect();
+        if populate_snippets {
+            self.populate_hit_snippets(&mut page_hits, &q_tokens)?;
+        }
         let has_more = offset.saturating_add(page_hits.len()) < reachable;
         let capped_total = (total > reachable).then_some(reachable);
         Ok(SpoolSearchPage {
@@ -2233,6 +2361,7 @@ impl SpoolReader {
             total,
             has_more,
             capped_total,
+            facets_by_mount,
         })
     }
 
@@ -2242,10 +2371,10 @@ impl SpoolReader {
         fts_q: &str,
         kind_filter: Option<&str>,
         chapter_filter: Option<&str>,
-    ) -> Result<Vec<(SpoolSearchHit, String)>> {
+    ) -> Result<Vec<SpoolSearchHit>> {
         let pool_n = i64::try_from(FTS_RERANK_POOL).unwrap_or(600);
         let query_sql = if self.shared.has_item_rank {
-            "SELECT i.id, i.kind, i.title, i.locator, i.state, i.statement, \
+            "SELECT i.id, i.kind, i.title, i.locator, i.state, \
                     bm25(fts, 0.0, 12.0, 2.5, 1.0), \
                     COALESCE(r.in_degree, 0), COALESCE(r.chapter, '') \
              FROM fts JOIN items i ON i.id = fts.item_id \
@@ -2255,7 +2384,7 @@ impl SpoolReader {
                AND (?3 IS NULL OR r.chapter = ?3) \
              ORDER BY bm25(fts, 0.0, 12.0, 2.5, 1.0), i.id LIMIT ?4"
         } else {
-            "SELECT i.id, i.kind, i.title, i.locator, i.state, i.statement, \
+            "SELECT i.id, i.kind, i.title, i.locator, i.state, \
                     bm25(fts, 0.0, 12.0, 2.5, 1.0), 0, '' \
              FROM fts JOIN items i ON i.id = fts.item_id \
              WHERE fts MATCH ?1 AND i.exported = 1 \
@@ -2268,40 +2397,93 @@ impl SpoolReader {
             let raw_state: String = r.get(4)?;
             let kind: String = r.get(1)?;
             let title: String = r.get(2)?;
-            let statement: String = r.get(5)?;
-            let bm25_raw: f64 = r.get(6)?;
-            let deg_i64: i64 = r.get(7)?;
+            let bm25_raw: f64 = r.get(5)?;
+            let deg_i64: i64 = r.get(6)?;
             let in_degree = usize::try_from(deg_i64.max(0)).unwrap_or(0);
             let (match_tier, score) =
                 rerank_hit_score(bm25_raw, &title, &kind, in_degree, ctx.norm_q, ctx.q_tokens);
-            Ok((
-                SpoolSearchHit {
-                    mount: ctx.mount.to_string(),
-                    pack_name: self.shared.manifest.name.clone(),
-                    spool_kind: self.shared.manifest.kind.clone(),
-                    cite_key: ctx.cite_key.to_string(),
-                    id: r.get(0)?,
-                    kind,
-                    title,
-                    locator: r.get(3)?,
-                    state: SpoolItem::normalized_state(&raw_state),
-                    snippet: String::new(),
-                    score,
-                    in_degree,
-                    match_tier,
-                    chapter: r.get(8)?,
-                },
-                statement,
-            ))
+            Ok(SpoolSearchHit {
+                mount: ctx.mount.to_string(),
+                pack_name: self.shared.manifest.name.clone(),
+                spool_kind: self.shared.manifest.kind.clone(),
+                cite_key: ctx.cite_key.to_string(),
+                id: r.get(0)?,
+                kind,
+                title,
+                locator: r.get(3)?,
+                state: SpoolItem::normalized_state(&raw_state),
+                snippet: String::new(),
+                score,
+                in_degree,
+                match_tier,
+                chapter: r.get(7)?,
+            })
         })?;
         let mut collected = Vec::new();
         for row in rows {
-            let pair = row?;
-            if ctx.exact_id != Some(pair.0.id.as_str()) {
-                collected.push(pair);
+            let hit = row?;
+            if ctx.exact_id != Some(hit.id.as_str()) {
+                collected.push(hit);
             }
         }
         Ok(collected)
+    }
+
+    fn suggest_id_prefix(
+        &self,
+        mount: &str,
+        cite_key: &str,
+        prefix: &str,
+        exact_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SpoolSearchHit>> {
+        let Some((lo, hi)) = next_nocase_prefix_bound(prefix) else {
+            return Ok(Vec::new());
+        };
+        let lim_i64 = i64::try_from(limit.clamp(1, 30)).unwrap_or(20);
+        let sql = if self.shared.has_item_rank {
+            "SELECT i.id, i.kind, i.title, i.locator, i.state, \
+                    COALESCE(r.in_degree, 0), COALESCE(r.chapter, '') \
+             FROM items i LEFT JOIN item_rank r ON r.item_id = i.id \
+             WHERE i.id COLLATE NOCASE >= ?1 AND i.id COLLATE NOCASE < ?2 \
+               AND i.exported = 1 \
+             ORDER BY i.id COLLATE NOCASE ASC LIMIT ?3"
+        } else {
+            "SELECT id, kind, title, locator, state, 0, '' \
+             FROM items \
+             WHERE id COLLATE NOCASE >= ?1 AND id COLLATE NOCASE < ?2 \
+               AND exported = 1 \
+             ORDER BY id COLLATE NOCASE ASC LIMIT ?3"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![lo, hi, lim_i64], |r| {
+            let raw_state: String = r.get(4)?;
+            let deg_i64: i64 = r.get(5)?;
+            Ok(SpoolSearchHit {
+                mount: mount.to_string(),
+                pack_name: self.shared.manifest.name.clone(),
+                spool_kind: self.shared.manifest.kind.clone(),
+                cite_key: cite_key.to_string(),
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                locator: r.get(3)?,
+                state: SpoolItem::normalized_state(&raw_state),
+                snippet: String::new(),
+                score: -500.0,
+                in_degree: usize::try_from(deg_i64.max(0)).unwrap_or(0),
+                match_tier: 1,
+                chapter: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let hit = row?;
+            if exact_id != Some(hit.id.as_str()) {
+                out.push(hit);
+            }
+        }
+        Ok(out)
     }
 
     /// Lightweight autocomplete search: skips `COUNT(*)` and `snippet()`, caps FTS pool to 60.
@@ -2347,10 +2529,25 @@ impl SpoolReader {
                 chapter: ch,
             });
         }
-        // Avoid scanning 1M+ statements on 1-char typing (`@s`); restrict 1-2 char queries to title+aliases.
-        if let Some(base_fts) = build_safe_fts_query_mode(query, FtsQueryMode::Suggest) {
-            let norm_q = normalize_rank_text(q_trim);
-            let q_tokens: Vec<String> = norm_q.split_whitespace().map(str::to_string).collect();
+        let mut seen_ids: BTreeSet<String> = hits.iter().map(|h| h.id.clone()).collect();
+        if q_trim.len() >= 2 && !q_trim.chars().any(char::is_whitespace) {
+            let id_hits =
+                self.suggest_id_prefix(mount, &cite_key, q_trim, exact_id.as_deref(), lim.min(20))?;
+            for h in id_hits {
+                if seen_ids.insert(h.id.clone()) {
+                    hits.push(h);
+                }
+            }
+        }
+        let large_spool = self.item_count().unwrap_or(0) > LARGE_SPOOL_SUGGEST_THRESHOLD;
+        let norm_q = normalize_rank_text(q_trim);
+        let q_tokens: Vec<String> = norm_q.split_whitespace().map(str::to_string).collect();
+        let skip_heavy_fts = large_spool
+            && (q_trim.chars().count() <= 2
+                || (q_tokens.len() == 1 && is_high_freq_stopword(&q_tokens[0])));
+        if !skip_heavy_fts
+            && let Some(base_fts) = build_safe_fts_query_mode(query, FtsQueryMode::Suggest)
+        {
             let title_only = q_trim.len() <= 2;
             let hctx = FtsHydrateCtx {
                 mount,
@@ -2359,7 +2556,7 @@ impl SpoolReader {
                 norm_q: &norm_q,
                 q_tokens: &q_tokens,
             };
-            let mut pairs = if self.shared.fts_contentless_v2 {
+            let mut fts_hits = if self.shared.fts_contentless_v2 {
                 let expr = if title_only {
                     format!("{{title aliases_text}} : ({base_fts})")
                 } else {
@@ -2376,13 +2573,17 @@ impl SpoolReader {
                 let top_ids = self.fts_top_ids(&fts_q, lim.max(60))?;
                 self.hydrate_fts_hits(&hctx, &top_ids)?
             };
-            pairs.sort_by(|(a, _), (b, _)| {
+            fts_hits.sort_by(|a, b| {
                 a.score
                     .total_cmp(&b.score)
                     .then_with(|| b.in_degree.cmp(&a.in_degree))
                     .then_with(|| a.id.cmp(&b.id))
             });
-            hits.extend(pairs.into_iter().map(|(h, _)| h));
+            for h in fts_hits {
+                if seen_ids.insert(h.id.clone()) {
+                    hits.push(h);
+                }
+            }
         }
         hits.truncate(lim);
         Ok(hits)

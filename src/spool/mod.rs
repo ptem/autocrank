@@ -254,9 +254,16 @@ where
     let mut fused: Vec<(f64, f64, SpoolSearchHit)> = Vec::new();
     let mut matched_mounts: Vec<(&String, &crate::model::SpoolMount)> = Vec::new();
     let mut single_hits: Option<Vec<SpoolSearchHit>> = None;
+    let mut merged_facets: std::collections::BTreeMap<String, SpoolFacets> =
+        std::collections::BTreeMap::new();
+    let want_inline_facets = offset == 0 && filters.kind.is_none() && filters.chapter.is_none();
     for &(mount, m) in &hydrated_mounts {
         with_reader(mount, m, &mut |reader| {
-            if let Ok(page) = reader.search_fts_filtered(mount, query, filters, 0, 600) {
+            if let Ok(page) = reader.search_fts_filtered_no_snippets(mount, query, filters, 0, 600)
+            {
+                if want_inline_facets && let Some(fbm) = page.facets_by_mount {
+                    merged_facets.extend(fbm);
+                }
                 if page.total > 0 {
                     matched_mounts.push((mount, m));
                 }
@@ -283,12 +290,18 @@ where
             }
         });
     }
+    let facets_by_mount = want_inline_facets.then_some(merged_facets);
     if matched_mounts.len() == 1 {
+        let (only_mount, only_m) = matched_mounts[0];
         if let Some(hits) = single_hits
             && offset.saturating_add(lim) <= hits.len()
         {
             let reachable = hits.len();
-            let page_hits: Vec<SpoolSearchHit> = hits.into_iter().skip(offset).take(lim).collect();
+            let mut page_hits: Vec<SpoolSearchHit> =
+                hits.into_iter().skip(offset).take(lim).collect();
+            with_reader(only_mount, only_m, &mut |reader| {
+                let _ = reader.fill_hit_snippets(&mut page_hits, query);
+            });
             let has_more = offset.saturating_add(page_hits.len()) < reachable;
             let capped_total = (total > reachable).then_some(reachable);
             return SpoolSearchPage {
@@ -296,9 +309,9 @@ where
                 total,
                 has_more,
                 capped_total,
+                facets_by_mount,
             };
         }
-        let (only_mount, only_m) = matched_mounts[0];
         let mut direct = None;
         with_reader(only_mount, only_m, &mut |reader| {
             direct = reader
@@ -311,7 +324,25 @@ where
     }
     let ordered = fuse_multi_spool_hits(fused);
     let reachable = ordered.len();
-    let page_hits: Vec<SpoolSearchHit> = ordered.into_iter().skip(offset).take(lim).collect();
+    let mut page_hits: Vec<SpoolSearchHit> = ordered.into_iter().skip(offset).take(lim).collect();
+    for &(mount, m) in &matched_mounts {
+        let mut mount_slice: Vec<(usize, SpoolSearchHit)> = page_hits
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.mount == *mount && h.snippet.is_empty())
+            .map(|(i, h)| (i, h.clone()))
+            .collect();
+        if mount_slice.is_empty() {
+            continue;
+        }
+        let mut temp: Vec<SpoolSearchHit> = mount_slice.iter().map(|(_, h)| h.clone()).collect();
+        with_reader(mount, m, &mut |reader| {
+            let _ = reader.fill_hit_snippets(&mut temp, query);
+        });
+        for ((idx, _), filled) in mount_slice.drain(..).zip(temp) {
+            page_hits[idx].snippet = filled.snippet;
+        }
+    }
     let has_more = offset.saturating_add(page_hits.len()) < reachable;
     let capped_total = (total > reachable).then_some(reachable);
     SpoolSearchPage {
@@ -319,6 +350,7 @@ where
         total,
         has_more,
         capped_total,
+        facets_by_mount,
     }
 }
 
@@ -336,9 +368,15 @@ where
     let per_spool_cap = offset.saturating_add(lim).clamp(50, MULTI_BROWSE_CAP);
     let mut total = 0usize;
     let mut buckets: Vec<std::collections::VecDeque<SpoolSearchHit>> = Vec::new();
+    let mut merged_facets: std::collections::BTreeMap<String, SpoolFacets> =
+        std::collections::BTreeMap::new();
+    let want_inline_facets = offset == 0 && filters.kind.is_none() && filters.chapter.is_none();
     for &(mount, m) in hydrated_mounts {
         with_reader(mount, m, &mut |reader| {
             if let Ok(page) = reader.search_fts_filtered(mount, "", filters, 0, per_spool_cap) {
+                if want_inline_facets && let Some(fbm) = page.facets_by_mount {
+                    merged_facets.extend(fbm);
+                }
                 total = total.saturating_add(page.total);
                 buckets.push(page.hits.into());
             }
@@ -369,6 +407,7 @@ where
         total,
         has_more,
         capped_total,
+        facets_by_mount: want_inline_facets.then_some(merged_facets),
     }
 }
 
@@ -741,6 +780,25 @@ mod tests {
             .unwrap();
         assert_eq!(only_def.hits.len(), 1);
         assert_eq!(only_def.hits[0].id, "00E1");
+        assert!(
+            !only_def.hits[0].snippet.is_empty(),
+            "deferred snippet should populate for returned page hits"
+        );
+        assert!(
+            only_def.facets_by_mount.is_none(),
+            "filtered queries should defer cross-facets to /api/spools/facets"
+        );
+        let unfilt_page = rdr
+            .search_fts_filtered("stacks", "zariski", &SpoolSearchFilters::default(), 0, 5)
+            .unwrap();
+        let inline_f = unfilt_page
+            .facets_by_mount
+            .as_ref()
+            .and_then(|m| m.get("stacks"))
+            .expect("unfiltered search page should carry inline facets");
+        assert_eq!(inline_f.kinds.iter().map(|(_, c)| *c).sum::<usize>(), 2);
+        let id_pref = rdr.suggest_fts("stacks", "00e", 5).unwrap();
+        assert_eq!(id_pref.first().map(|h| h.id.as_str()), Some("00E1"));
 
         // Hydrated edges work forward and reverse.
         let deps = rdr.list_hydrated_deps("00Q9").unwrap();
