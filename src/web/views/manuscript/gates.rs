@@ -22,7 +22,8 @@ pub(super) fn summarize_gates_issues(
         + insp.flagged_source_placed.len()
         + insp.unverified_placed.len()
         + insp.unverified_backing.len()
-        + insp.macro_conflicts().len();
+        + insp.macro_conflicts().len()
+        + insp.spool_conv_conflicts.len();
     (count, !pre.blockers.is_empty() || conflicts > 0)
 }
 
@@ -52,6 +53,63 @@ pub(super) fn render_gates_drawer_inner(
     let issue_count = ctx.issue_count;
     let has_err = ctx.has_gate_err;
 
+    // 1. Checks tab body.
+    let checks_html = render_checks_pane(insp, pre, ctx);
+
+    // 2. Seam audit tab body.
+    let (seam_tone, seam_html) = render_seam_pane(insp, pre, &slug_esc, &csrf_esc, ctx);
+
+    // 3. Export tab body.
+    let src_name = insp.manifest.engine.source_filename();
+    let export_html = render_export_pane(insp, &slug_esc, src_name, ro);
+
+    let active_seam = ctx.active_job.is_some();
+    let checks_badge = if issue_count > 0 {
+        let tone = if has_err { "err" } else { "warn" };
+        format!(r#" <span class="ms-st {tone} tabular">{issue_count}</span>"#)
+    } else {
+        String::new()
+    };
+    let seam_dot = if !pre.blockers.is_empty() || pre.is_over_seam_budget() || seam_tone == "err" {
+        r#" <span class="ms-dot err"></span>"#
+    } else {
+        ""
+    };
+
+    format!(
+        r##"<div class="ms-gates-head">
+  <span class="ms-gates-title">Publication gates</span>
+  <button type="button" class="btn ms-icon-xs" data-ms-close-gates="1" aria-label="Close gates drawer" title="Close (Esc)">&times;</button>
+</div>
+<div class="ms-rail-tabs" role="tablist">
+  <button type="button" class="ms-rail-tab{c_act}" data-ms-rtab="checks" role="tab" aria-selected="{c_sel}" title="Card sync status, dependency order, and offline prechecks">Checks{checks_badge}</button>
+  <button type="button" class="ms-rail-tab{s_act}" data-ms-rtab="seam" role="tab" aria-selected="{s_sel}" title="Run blind whole-manuscript referee audit">Manuscript audit{seam_dot}</button>
+  <button type="button" class="ms-rail-tab" data-ms-rtab="export" role="tab" aria-selected="false" title="Compile PDF, sync cards, configure formatting, or export to Gerby">Export</button>
+</div>
+<div class="ms-pane-scroll">
+  <div data-ms-rpanel="checks"{c_hid}>{checks_html}</div>
+  <div data-ms-rpanel="seam"{s_hid}>{seam_html}</div>
+  <div data-ms-rpanel="export" hidden>{export_html}</div>
+</div>
+<div class="ms-rr-footer">
+  <span class="ms-st ok"><span class="ms-dot ok"></span>{src_name} live</span>
+  <span class="mono subtle">synced to disk</span>
+</div>"##,
+        c_act = if active_seam { "" } else { " is-active" },
+        s_act = if active_seam { " is-active" } else { "" },
+        c_sel = if active_seam { "false" } else { "true" },
+        s_sel = if active_seam { "true" } else { "false" },
+        c_hid = if active_seam { " hidden" } else { "" },
+        s_hid = if active_seam { "" } else { " hidden" },
+    )
+}
+
+fn render_checks_pane(
+    insp: &ManuscriptInspection,
+    pre: &ManuscriptPrecheckReport,
+    ctx: &GatesDrawerCtx<'_>,
+) -> String {
+    let ro = ctx.mode.is_read_only();
     let clean_slots = insp.clean_update_slots();
     let conflict_slots = insp.conflict_slots();
     let macro_conflicts = insp.macro_conflicts();
@@ -62,7 +120,6 @@ pub(super) fn render_gates_drawer_inner(
         .map(|s| s.slot.as_str())
         .collect();
 
-    // 1. Checks tab body.
     let mut checks_html = String::new();
     let accept_all_btn = if !ro && !clean_slots.is_empty() {
         format!(
@@ -83,7 +140,8 @@ pub(super) fn render_gates_drawer_inner(
         || !clean_slots.is_empty()
         || !insp.missing_deps.is_empty()
         || !insp.out_of_order_deps.is_empty()
-        || !macro_conflicts.is_empty();
+        || !macro_conflicts.is_empty()
+        || !insp.spool_conv_conflicts.is_empty();
 
     if !has_sync_or_order {
         checks_html.push_str(
@@ -145,6 +203,12 @@ pub(super) fn render_gates_drawer_inner(
             checks_html.push_str(&format!(
                 r#"<div class="ms-gate-row is-warn"><span class="muted">Macro clash:</span> <span class="mono">{}</span> differs across placed threads.</div>"#,
                 escape_html(&mc.command)
+            ));
+        }
+        for sc in &insp.spool_conv_conflicts {
+            checks_html.push_str(&format!(
+                r#"<div class="ms-gate-row is-warn"><span class="muted">Convention clash:</span> {}</div>"#,
+                escape_html(sc)
             ));
         }
     }
@@ -226,53 +290,7 @@ pub(super) fn render_gates_drawer_inner(
         }
     }
     checks_html.push_str("</div>");
-
-    // 2. Seam audit tab body.
-    let (seam_tone, seam_html) = render_seam_pane(insp, pre, &slug_esc, &csrf_esc, ctx);
-
-    // 3. Export tab body.
-    let src_name = insp.manifest.engine.source_filename();
-    let export_html = render_export_pane(insp, &slug_esc, src_name, ro);
-
-    let active_seam = ctx.active_job.is_some();
-    let checks_badge = if issue_count > 0 {
-        let tone = if has_err { "err" } else { "warn" };
-        format!(r#" <span class="ms-st {tone} tabular">{issue_count}</span>"#)
-    } else {
-        String::new()
-    };
-    let seam_dot = if !pre.blockers.is_empty() || pre.is_over_seam_budget() || seam_tone == "err" {
-        r#" <span class="ms-dot err"></span>"#
-    } else {
-        ""
-    };
-
-    format!(
-        r##"<div class="ms-gates-head">
-  <span class="ms-gates-title">Publication gates</span>
-  <button type="button" class="btn ms-icon-xs" data-ms-close-gates="1" aria-label="Close gates drawer" title="Close (Esc)">&times;</button>
-</div>
-<div class="ms-rail-tabs" role="tablist">
-  <button type="button" class="ms-rail-tab{c_act}" data-ms-rtab="checks" role="tab" aria-selected="{c_sel}" title="Card sync status, dependency order, and offline prechecks">Checks{checks_badge}</button>
-  <button type="button" class="ms-rail-tab{s_act}" data-ms-rtab="seam" role="tab" aria-selected="{s_sel}" title="Run blind whole-manuscript referee audit">Manuscript audit{seam_dot}</button>
-  <button type="button" class="ms-rail-tab" data-ms-rtab="export" role="tab" aria-selected="false" title="Compile PDF, sync cards, configure formatting, or export to Gerby">Export</button>
-</div>
-<div class="ms-pane-scroll">
-  <div data-ms-rpanel="checks"{c_hid}>{checks_html}</div>
-  <div data-ms-rpanel="seam"{s_hid}>{seam_html}</div>
-  <div data-ms-rpanel="export" hidden>{export_html}</div>
-</div>
-<div class="ms-rr-footer">
-  <span class="ms-st ok"><span class="ms-dot ok"></span>{src_name} live</span>
-  <span class="mono subtle">synced to disk</span>
-</div>"##,
-        c_act = if active_seam { "" } else { " is-active" },
-        s_act = if active_seam { " is-active" } else { "" },
-        c_sel = if active_seam { "false" } else { "true" },
-        s_sel = if active_seam { "true" } else { "false" },
-        c_hid = if active_seam { " hidden" } else { "" },
-        s_hid = if active_seam { "" } else { " hidden" },
-    )
+    checks_html
 }
 
 fn render_seam_pane(
@@ -473,11 +491,32 @@ fn render_export_pane(
 </div>"#
         )
     };
+    let bib_sub = if insp.bib_keys.is_empty() {
+        "0 entries (run Sync to generate)".to_string()
+    } else {
+        let preview: Vec<&str> = insp.bib_keys.iter().take(6).map(String::as_str).collect();
+        let more = if insp.bib_keys.len() > 6 {
+            format!(", +{} more", insp.bib_keys.len() - 6)
+        } else {
+            String::new()
+        };
+        format!(
+            "{} {}: {}{}",
+            insp.bib_keys.len(),
+            if insp.bib_keys.len() == 1 {
+                "entry"
+            } else {
+                "entries"
+            },
+            escape_html(&preview.join(", ")),
+            more
+        )
+    };
     format!(
         r#"<div class="ms-rr-sec"><div class="ms-rr-head"><span>Manuscript files</span><span class="mono">{slug_esc}</span></div>
   <div class="ms-gate-row"><div class="mono ms-gate-sub">{src_name}</div><div class="subtle small">Fenced cards + live prose</div></div>
   <div class="ms-gate-row"><div class="mono ms-gate-sub">paper.toml</div><div class="subtle small">Sections, subsections &amp; modes</div></div>
-  <div class="ms-gate-row"><div class="mono ms-gate-sub">references.bib</div><div class="subtle small">From library/index.toml &amp; spools.toml</div></div>
+  <div class="ms-gate-row"><div class="mono ms-gate-sub">references.bib</div><div class="subtle small">{bib_sub}</div></div>
   {pdf_row}
 </div>
 <div class="ms-rr-sec"><div class="ms-rr-head"><span>Actions</span></div>

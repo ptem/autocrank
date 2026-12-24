@@ -556,6 +556,9 @@ pub fn run_referee_prechecks(
         }
     }
 
+    // 6b. Advisory: cited spool items whose `.spool` blob is not hydrated locally
+    warn_unhydrated_cited_spools(ws, doc, &mut report);
+
     // 7. Advisory: surface structural diagnostics and suspect source warnings from Merkle evaluator
     if let Some(st) = eval.states.get(claim_id) {
         if st.has_suspect_taint() {
@@ -579,6 +582,33 @@ pub fn run_referee_prechecks(
     }
 
     report
+}
+
+fn warn_unhydrated_cited_spools(
+    ws: &crate::workspace::Workspace,
+    doc: &ClaimDoc,
+    report: &mut PrecheckReport,
+) {
+    let mut warned = std::collections::BTreeSet::new();
+    for raw_ref in doc
+        .frontmatter
+        .deps
+        .iter()
+        .chain(doc.frontmatter.sources.iter())
+    {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw_ref)
+            && let Some(m) = ws.spools.get_mount(mount)
+            && crate::spool::find_hydrated_spool_blob(&m.file_sha256).is_none()
+            && warned.insert(mount.to_string())
+        {
+            report.warnings.push(PrecheckFinding {
+                code: "unhydrated_spool",
+                message: format!(
+                    "Cited spool `@{mount}` (e.g. `@{mount}/{item_id}`) is not downloaded locally; run `autocrank spool fetch {mount}` before refereeing so the referee can inspect its statement."
+                ),
+            });
+        }
+    }
 }
 
 #[cfg(test)]

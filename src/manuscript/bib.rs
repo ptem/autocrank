@@ -175,32 +175,48 @@ pub fn export_manuscript_bib(
         }
     }
 
-    // 2. Also include any library source or spool whose cite key appears in the source file.
+    // 2. Also include any library source or spool parsed from `\cite{...}` / `@key` commands.
     let src_path = dir.join(manifest.engine.source_filename());
     if let Ok(raw_doc) = fs::read_to_string(&src_path) {
-        let mut bib_key_to_sid: BTreeMap<String, String> = BTreeMap::new();
-        for (sid, src) in &ws.library.index.sources {
-            bib_key_to_sid.insert(sid.to_ascii_lowercase(), sid.clone());
-            if let Some(ref bib) = src.bibtex {
-                for key in extract_bibtex_cite_keys(bib) {
-                    bib_key_to_sid.insert(key.to_ascii_lowercase(), sid.clone());
+        let is_typst = manifest.engine == super::model::ManuscriptEngine::Typst;
+        let parsed_keys: BTreeSet<String> =
+            super::citations::extract_document_cite_keys(&raw_doc, is_typst)
+                .into_iter()
+                .map(|(_, k)| k.to_ascii_lowercase())
+                .collect();
+        if !parsed_keys.is_empty() {
+            let mut bib_key_to_sid: BTreeMap<String, String> = BTreeMap::new();
+            for (sid, src) in &ws.library.index.sources {
+                bib_key_to_sid.insert(sid.to_ascii_lowercase(), sid.clone());
+                if let Some(ref bib) = src.bibtex {
+                    for key in extract_bibtex_cite_keys(bib) {
+                        bib_key_to_sid.insert(key.to_ascii_lowercase(), sid.clone());
+                    }
                 }
             }
-        }
-        let doc_low = raw_doc.to_ascii_lowercase();
-        for (key_low, sid) in &bib_key_to_sid {
-            if doc_low.contains(key_low) {
-                source_ids.insert(sid.clone());
+            for key_low in &parsed_keys {
+                if let Some(sid) = bib_key_to_sid.get(key_low) {
+                    source_ids.insert(sid.clone());
+                }
             }
-        }
-        for (mount, m) in &ws.spools.config.spools {
-            let ck = crate::spool::open_mounted_spool(&ws.spools, mount)
-                .ok()
-                .flatten()
-                .map(|r| r.manifest().effective_cite_key())
-                .unwrap_or_else(|| format!("spool-{}", m.pack_name));
-            if doc_low.contains(&ck.to_ascii_lowercase()) {
-                spool_mounts.insert(mount.clone());
+            for (mount, m) in &ws.spools.config.spools {
+                let mut candidates = vec![
+                    mount.to_ascii_lowercase(),
+                    format!("spool-{}", m.pack_name).to_ascii_lowercase(),
+                    format!("spool-{mount}").to_ascii_lowercase(),
+                ];
+                if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
+                    let mf = reader.manifest();
+                    candidates.push(mf.effective_cite_key().to_ascii_lowercase());
+                    if let Some(ref bib) = mf.bibtex {
+                        for k in extract_bibtex_cite_keys(bib) {
+                            candidates.push(k.to_ascii_lowercase());
+                        }
+                    }
+                }
+                if candidates.iter().any(|c| parsed_keys.contains(c)) {
+                    spool_mounts.insert(mount.clone());
+                }
             }
         }
     }

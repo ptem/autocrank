@@ -1007,23 +1007,54 @@ pub fn adopt_spool_item_into_thread(
         .ok_or_else(|| anyhow!("unknown spool item `@{mount}/{item_id}`"))?;
     let canonical_id = item.id.clone();
     let card_kind = match item.kind.to_ascii_lowercase().as_str() {
-        "definition" => CardKind::Definition,
+        "definition" | "entry" => CardKind::Definition,
         "example" => CardKind::Example,
         _ => CardKind::Claim,
     };
-    let rewritten_stmt = item.statement.replace("[[@self/", &format!("[[@{mount}/"));
+    let rewritten_stmt_full = item.statement.replace("[[@self/", &format!("[[@{mount}/"));
+    let rewritten_stmt = if rewritten_stmt_full.len() > 60_000 {
+        let mut end = 60_000;
+        while end > 0 && !rewritten_stmt_full.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "{}\n\n[Truncated after 60 KB; see `@{mount}/{canonical_id}` for full text.]",
+            &rewritten_stmt_full[..end]
+        )
+    } else {
+        rewritten_stmt_full
+    };
     let scope_opt = reader.get_scope(&item.scope_id).ok();
+    let body_opt = reader.get_body(&canonical_id).ok().flatten();
     let direct_deps = reader.list_deps(&canonical_id).unwrap_or_default();
     let is_cards_spool = ws
         .spools
         .get_mount(mount)
         .is_some_and(|m| m.kind == "cards");
+    let locator = reader.manifest().format_locator(&item);
+    let upstream_url = reader.manifest().format_item_url(&item);
 
+    let mut prov_parts = vec![
+        format!("pack `{}`", reader.manifest().name),
+        format!("kind `{}`", item.kind),
+        format!(
+            "interface `{}`",
+            &item.interface_hash[..7.min(item.interface_hash.len())]
+        ),
+    ];
+    if !reader.manifest().version.trim().is_empty() {
+        prov_parts.push(format!("version `{}`", reader.manifest().version.trim()));
+    }
+    if !locator.trim().is_empty() {
+        prov_parts.push(format!("locator `{locator}`"));
+    }
     let mut notes_lines = vec![format!(
-        "Adopted from `@{mount}/{canonical_id}` (pack `{}`, interface `{}`).",
-        reader.manifest().name,
-        &item.interface_hash[..7.min(item.interface_hash.len())]
+        "Adopted from `@{mount}/{canonical_id}` ({}).",
+        prov_parts.join(", ")
     )];
+    if let Some(url) = upstream_url {
+        notes_lines.push(format!("Upstream URL: {url}"));
+    }
     if let Some(ref sc) = scope_opt {
         let thread_eff = crate::conventions::resolve_thread_ambient_scope(
             &ws.conventions,
@@ -1084,18 +1115,14 @@ pub fn adopt_spool_item_into_thread(
         }
     }
 
-    // Wire direct spool deps (and body [[@mount/id]] refs) into card sources/deps + pins.
+    // Wire ONLY formal `deps` table edges into card sources/deps + pins (do not auto-wire
+    // prose `[[@mount/...]]` wiki hyperlinks, which would flood sources and pin files).
     let link_field = if is_cards_spool {
         CardLinkField::Deps
     } else {
         CardLinkField::Sources
     };
-    let mut refs_to_wire: BTreeSet<String> = direct_deps.into_iter().map(|d| d.to_id).collect();
-    for (bm, bid) in extract_body_spool_refs(&rewritten_stmt, "") {
-        if bm == mount {
-            refs_to_wire.insert(bid);
-        }
-    }
+    let refs_to_wire: BTreeSet<String> = direct_deps.into_iter().map(|d| d.to_id).collect();
     for dep_id in refs_to_wire {
         let dep_ref = format!("@{mount}/{dep_id}");
         if pin_spool_item_for_link(root, mount, &dep_id).is_ok() {
@@ -1103,8 +1130,41 @@ pub fn adopt_spool_item_into_thread(
         }
     }
 
-    // Append provenance and any standing-setup conflict notes under `## Notes`.
+    // Preserve proof_or_prose from spool body (demoting `## ` headings so card structure stays valid)
+    // and append provenance + standing-setup conflict notes under `## Notes`.
     let raw = fs::read_to_string(&path)?;
+    if let Some(body) = body_opt {
+        let prose = body
+            .proof_or_prose
+            .trim()
+            .replace("[[@self/", &format!("[[@{mount}/"));
+        if !prose.is_empty() {
+            let demoted: String = prose
+                .lines()
+                .map(|l| {
+                    if let Some(rest) = l.strip_prefix("## ") {
+                        format!("### {rest}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let clipped = if demoted.len() > 24_000 {
+                let mut end = 24_000;
+                while end > 0 && !demoted.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!(
+                    "{}\n\n[Truncated after 24 KB; inspect `@{mount}/{canonical_id}` for full body.]",
+                    &demoted[..end]
+                )
+            } else {
+                demoted
+            };
+            notes_lines.push(format!("\n### Imported proof / prose\n\n{clipped}"));
+        }
+    }
     let updated = format!("{}\n{}\n", raw.trim_end(), notes_lines.join("\n"));
     crate::fsutil::atomic_write_bytes(&path, updated.as_bytes())?;
 

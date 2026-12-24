@@ -336,7 +336,7 @@ pub(super) fn push_anchored_bullet(
 pub(super) struct PromptCtx<'a> {
     pub(super) ws: &'a Workspace,
     ws_eval: &'a WorkspaceEvaluation,
-    thread: &'a ThreadData,
+    pub(super) thread: &'a ThreadData,
     eval: &'a ThreadEvaluation,
     role: PromptRole,
     pub(super) use_anchors: bool,
@@ -1117,7 +1117,17 @@ fn render_cited_ambient_scopes_and_conflicts(
         &target_scope,
         &cited_scopes,
     );
-    if !conflicts.is_empty() {
+    let mut used_cmds = BTreeSet::new();
+    if ctx.use_anchors {
+        for line in corpus.all_lines() {
+            collect_tex_control_sequences(line, &mut used_cmds);
+        }
+    } else {
+        collect_tex_control_sequences(out, &mut used_cmds);
+    }
+    let symbol_conflict_lines =
+        super::spools::collect_spool_symbol_conflicts(ctx, claim, &target_label, &used_cmds);
+    if !conflicts.is_empty() || !symbol_conflict_lines.is_empty() {
         out.push_str("### Convention conflicts (explicit contradictions; verify translation)\n");
         for c in &conflicts {
             let line = format!(
@@ -1129,6 +1139,16 @@ fn render_cited_ambient_scopes_and_conflicts(
                 ctx.use_anchors.then_some(&mut *corpus),
                 "CONV",
                 &line,
+                "- ",
+                "  ",
+            );
+        }
+        for line in &symbol_conflict_lines {
+            push_anchored_bullet(
+                out,
+                ctx.use_anchors.then_some(&mut *corpus),
+                "CONV",
+                line,
                 "- ",
                 "  ",
             );
@@ -1215,6 +1235,7 @@ fn render_excerpt_shared_convs(
 /// and monotonic `[CONV:N]` anchor ordering).
 fn render_used_macro_expansions(
     ctx: &PromptCtx<'_>,
+    claim: &ClaimDoc,
     emitted_convs: &BTreeSet<(Option<String>, String)>,
     excerpt_shared_convs: &BTreeSet<String>,
     out: &mut String,
@@ -1287,6 +1308,11 @@ fn render_used_macro_expansions(
                 format!("thread `{}`", ctx.thread.slug)
             };
             record(&cmd, &exp, lbl);
+        }
+    }
+    for (sp_lbl, sym) in super::spools::collect_cited_spool_symbols(ctx, claim) {
+        if !sym.tex.trim().is_empty() {
+            record(&format!("\\{}", sym.stem), &sym.tex, sp_lbl);
         }
     }
 
@@ -1475,8 +1501,9 @@ fn render_cited_spool_items(
     claim: &ClaimDoc,
     out: &mut String,
     corpus: &mut AuditCorpus,
+    budget: &mut ContextBudgetReport,
 ) {
-    super::spools::render_cited_spool_items(ctx, claim, out, corpus);
+    super::spools::render_cited_spool_items(ctx, claim, out, corpus, budget);
 }
 
 fn render_target_deps_and_sources(
@@ -1491,7 +1518,7 @@ fn render_target_deps_and_sources(
     render_upstream_deps_section(ctx, cid, claim, emitted_convs, out, corpus);
     render_used_by_section(ctx, cid, out);
     render_audited_excerpt_provenance(ctx, claim, out);
-    render_cited_spool_items(ctx, claim, out, corpus);
+    render_cited_spool_items(ctx, claim, out, corpus, budget);
     let excerpt_shared =
         render_cited_sources_and_excerpts(ctx, claim, emitted_convs, out, corpus, budget);
     render_cited_ambient_scopes_and_conflicts(ctx, claim, out, corpus);
@@ -2134,6 +2161,7 @@ fn compose_prompt_with_corpus(
         );
         render_used_macro_expansions(
             &ctx,
+            claim,
             &emitted_convs,
             &excerpt_shared_convs,
             &mut out,

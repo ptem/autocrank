@@ -1211,21 +1211,18 @@ fn classify_spool_node(ws: &Workspace, mount: &str, item_id: &str) -> SourceNode
     if pin.is_none() {
         blockers.push(format!("Unpinned spool reference `@{mount}/{item_id}`"));
     }
-    let is_adopted_cards =
-        m.kind.eq_ignore_ascii_case("cards") && m.trust == crate::model::SpoolTrust::Adopted;
-    if is_adopted_cards {
+    let is_adopted = m.trust == crate::model::SpoolTrust::Adopted;
+    if is_adopted {
         blockers.push("Adopted spool trust (adds adopted caveat)".into());
     }
     let (state_label, tone, severity) = if suspect {
         ("suspect".into(), BadgeTone::Error, EdgeSeverity::Blocker)
     } else if pin.is_none() {
         ("unpinned".into(), BadgeTone::Error, EdgeSeverity::Blocker)
-    } else if is_adopted_cards {
+    } else if is_adopted {
         ("adopted".into(), BadgeTone::Warning, EdgeSeverity::Warn)
-    } else if m.kind.eq_ignore_ascii_case("cards") {
-        ("trusted".into(), BadgeTone::Success, EdgeSeverity::Clean)
     } else {
-        ("spool".into(), BadgeTone::Muted, EdgeSeverity::Clean)
+        ("trusted".into(), BadgeTone::Success, EdgeSeverity::Clean)
     };
     SourceNodeClassification {
         title,
@@ -1557,7 +1554,13 @@ fn append_source_nodes(
             let cit = ws
                 .spools
                 .get_mount(m)
-                .map(|sm| format!("@{} ({} v{})", m, sm.pack_name, sm.version))
+                .map(|sm| {
+                    if sm.pack_name.eq_ignore_ascii_case(m) {
+                        format!("@{m}")
+                    } else {
+                        format!("@{m} ({})", sm.pack_name)
+                    }
+                })
                 .unwrap_or_else(|| format!("@{m}"));
             (cit, Some("spool".to_string()))
         } else if ex_opt.is_some() {

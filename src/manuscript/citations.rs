@@ -735,10 +735,20 @@ impl WorkspaceManuscriptCitations {
     }
 }
 
+pub(super) fn extract_document_cite_keys(raw: &str, is_typst: bool) -> Vec<(usize, String)> {
+    if is_typst {
+        extract_typst_citation_data(raw).0
+    } else {
+        let body = crate::tex_scan::extract_document_body(raw);
+        extract_tex_citation_data(raw, body, 1).cites
+    }
+}
+
 struct CitationIndex<'a> {
     known_keys: BTreeSet<String>,
     lib_key_map: BTreeMap<String, Vec<String>>,
     spool_key_map: BTreeMap<String, Vec<String>>,
+    spool_canonical_keys: BTreeMap<String, String>,
     thread_src_map: BTreeMap<String, Vec<String>>,
     thread_cited_excerpts: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
@@ -754,6 +764,7 @@ fn build_citation_index<'a>(
     let mut known_keys = bibitems;
     let mut lib_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut spool_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut spool_canonical_keys: BTreeMap<String, String> = BTreeMap::new();
     let mut thread_src_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     if let Some(ws) = ws {
@@ -778,13 +789,16 @@ fn build_citation_index<'a>(
                 format!("spool-{}", m.pack_name),
                 format!("spool-{mount}"),
             ];
+            let mut canonical_key = format!("spool-{}", m.pack_name);
             if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
                 let mf = reader.manifest();
-                candidates.push(mf.effective_cite_key());
+                canonical_key = mf.effective_cite_key();
+                candidates.push(canonical_key.clone());
                 if let Some(ref bib) = mf.bibtex {
                     candidates.extend(extract_bibtex_cite_keys(bib));
                 }
             }
+            spool_canonical_keys.insert(mount.clone(), canonical_key);
             for ck in candidates {
                 let low = ck.to_ascii_lowercase();
                 if low.is_empty() {
@@ -837,6 +851,7 @@ fn build_citation_index<'a>(
         known_keys,
         lib_key_map,
         spool_key_map,
+        spool_canonical_keys,
         thread_src_map,
         thread_cited_excerpts,
     }
@@ -845,6 +860,7 @@ fn build_citation_index<'a>(
 fn audit_spool_citation(
     ws: &Workspace,
     mount: &str,
+    canonical_key: Option<&str>,
     lno: usize,
     key: &str,
     reported: &mut BTreeSet<(&'static str, String)>,
@@ -853,6 +869,18 @@ fn audit_spool_citation(
     let Some(m) = ws.spools.get_mount(mount) else {
         return;
     };
+    if let Some(canon) = canonical_key
+        && !canon.is_empty()
+        && !key.eq_ignore_ascii_case(canon)
+        && reported.insert(("cite_key_alias", format!("{mount}:{key}")))
+    {
+        report.warnings.push(ManuscriptPrecheckFinding {
+            code: "cite_key_alias".into(),
+            message: format!(
+                "Line {lno}: citation `{key}` resolves to spool `@{mount}`, but `references.bib` uses `{canon}`. Replace with `{canon}` so BibTeX resolves it."
+            ),
+        });
+    }
     if !m.scan_flags.is_empty() && reported.insert(("flagged_spool", mount.to_string())) {
         report.warnings.push(ManuscriptPrecheckFinding {
             code: "flagged_source".into(),
@@ -875,8 +903,7 @@ fn audit_spool_citation(
             ),
         });
     }
-    if m.kind == "cards"
-        && m.trust == crate::model::SpoolTrust::Adopted
+    if m.trust == crate::model::SpoolTrust::Adopted
         && reported.insert(("adopted_spool", mount.to_string()))
     {
         report.warnings.push(ManuscriptPrecheckFinding {
@@ -1021,7 +1048,8 @@ pub(super) fn check_citations_and_sources(
             && let Some(mounts) = idx.spool_key_map.get(&low)
         {
             for mount in mounts {
-                audit_spool_citation(ws, mount, lno, &key, &mut reported, report);
+                let canon = idx.spool_canonical_keys.get(mount).map(String::as_str);
+                audit_spool_citation(ws, mount, canon, lno, &key, &mut reported, report);
             }
         }
         if let Some(ws) = ws
