@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducibly regenerate all 19 `docs/images/*.png` screenshots from the showcase fixtures.
+"""Reproducibly regenerate all 21 `docs/images/*.png` screenshots from the showcase fixtures.
 
 Run inside `nix develop .#qa`:
     python3 ./scripts/capture-docs-screenshots.py [--only stats-share,cards-workbench-anatomy]
@@ -116,7 +116,7 @@ def main() -> int:
     try:
         chrome_proc, cdp = launch_chromium(chromium_bin, tmp_dir / "chrome-profile", timeout=20.0)
 
-        # 1. Core showcase screenshots (16 images)
+        # 1. Core showcase screenshots (18 images)
         # Note: Loaded card/dead-end/excerpt previews carry `.cb-preview-math-col.prose`;
         # collapsed paper-stack previews use `.cb-stack-prev-list` without `.prose`.
         showcase_shots: list[dict[str, Any]] = [
@@ -229,6 +229,11 @@ def main() -> int:
                 "extra_wait_s": 0.8,
             },
             {
+                "name": "library-spools",
+                "path": "/library/@spectral-ref/00A1",
+                "ready_js": "document.querySelectorAll('#lib-spools-detail .ac-cd-wrap').length >= 1 && document.querySelectorAll('#lib-spools-detail .katex').length >= 1 && document.querySelectorAll('#lib-spools-results .lib-spool-row').length >= 3",
+            },
+            {
                 "name": "manuscript-editor",
                 "path": "/manuscript/sl2-spectral-gap",
                 "after_js": (
@@ -252,6 +257,16 @@ def main() -> int:
                     "if (a) { a.href = '/settings?t=spectral-gap&section=appearance&scope=repo'; a.click(); }"
                 ),
                 "ready_js": "document.querySelector('#settings-dialog[open] [data-settings-root=\"1\"][data-settings-scope=\"repo\"]') !== null",
+            },
+            {
+                "name": "settings-sandbox",
+                "path": "/t/spectral-gap/graph",
+                "after_js": (
+                    "const a = document.querySelector('[data-settings-trigger=\"1\"]');"
+                    "if (a) { a.href = '/settings?t=spectral-gap&section=sandbox&scope=repo'; a.click(); }"
+                    "(function openAdv(){ const d = document.querySelector('#settings-dialog[open] [data-settings-panel=\"sandbox\"] details.settings-sb-details'); if (d) d.open = true; else setTimeout(openAdv, 30); })()"
+                ),
+                "ready_js": "document.querySelector('#settings-dialog[open] [data-settings-panel=\"sandbox\"]:not([hidden]) details.settings-sb-details[open]') !== null",
             },
         ]
 

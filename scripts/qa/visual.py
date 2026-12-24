@@ -87,6 +87,7 @@ ALL_CHECKS: list[tuple[str, str, str | None, str | None, float]] = [
     ("settings-overlay", "/t/spectral-gap/graph", "document.querySelector('[data-settings-trigger=\"1\"]').click()", "document.querySelector('#settings-dialog[open] [data-settings-root=\"1\"]') !== null", 0.0),
     ("settings-custom-hex", "/settings?t=spectral-gap&section=local", "const r = document.querySelector('input[name=\"theme\"][value=\"custom\"]'); if (r) r.checked = true; const p = document.getElementById('settings-custom-theme'); if (p) { p.style.display = ''; p.scrollIntoView({block:'center'}); }", "(() => { const el = document.getElementById('settings-custom-theme'); return !!el && getComputedStyle(el).display !== 'none'; })()", 0.0),
     ("settings-workspace", "/settings?t=spectral-gap&section=workspace", None, None, 0.0),
+    ("settings-sandbox", "/settings?t=spectral-gap&section=sandbox", None, "document.querySelector('[data-settings-panel=\"sandbox\"]:not([hidden])') !== null", 0.0),
     ("settings-env", "/settings?t=spectral-gap&section=env", None, None, 0.0),
     ("sync", "/sync?t=spectral-gap", None, None, 0.0),
 ]

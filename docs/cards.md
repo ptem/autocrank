@@ -19,7 +19,7 @@
 | **Visual rule** | `2px` top horizontal rule on a raised surface (`DEAD` uses muted dead-end styling). | `2.5px` left vertical rule on a recessed surface. |
 | **Board position** | Main dependency graph (`DEAD` cards hide by default behind **Dead ends (`D`)** inline overlays). | Left source column, toggled by **Sources (`S`)**. |
 | **Edges on Board** | Solid arrows within a thread; dashed arrows across threads. | Dashed arrows from the source column into citing thread cards. |
-| **Hashed content** | `## Statement` / `## Definition` / `## Example`, `## Proof`, `proof_file` (whole file or scoped `path#label` with transitive macros), linked `deps`, linked `sources`, linked `conventions`. | Verbatim body, linked `context` excerpts, and linked workspace-root `conventions`. |
+| **Hashed content** | `## Statement` / `## Definition` / `## Example`, `## Proof`, `proof_file` (whole file or scoped `path#label` with transitive macros), linked `deps`, linked `sources`, ambient `standing_assumptions` and `[defaults]`, and linked `conventions` (including `expanded_tex`). | Verbatim body, linked `context` excerpts, and linked workspace-root `conventions`. |
 | **Unhashed content** | `## Notes` (excluded from hashes and hidden from blind referees). | `## Notes` (excluded from hashes and hidden from blind referees). |
 | **Verification** | Bound checks (`run-check`), blind referee (`referee run`), and optional human sign-off (`verify`). | Transcription check only: exact arXiv `.tex` environment match (`OpenedTex`) or human check against the PDF (`source verify-excerpt`). |
 | **Reuse scope** | Cited via `deps = ["slug"]` or `deps = ["other-thread/slug"]`. | Cited from any thread via `sources = ["source#slug"]`. |
@@ -202,7 +202,7 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 | **Human card sign-off / waive a `GAP`** | `verify [--waive-gap]`, Card modal **Verify (human sign-off)** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. `FAIL` is never waivable. |
 | **Unlock a locked statement** | `lock-statement --unlock`, Card modal **Unlock statement** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and `claude-pre-bash` hook. |
 | **Reopen a settled thread** | `thread reopen`, Project Map **Reopen** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. |
-| **Change spool trust, upgrade a spool, or force-remove a cited spool** | `spool trust`, `spool update`, `spool remove --force`, Library **Spools** trust/remove controls | **Blocked** | **Human-only** | Interactive TTY / browser gate and agent-env check; upgrading updates `spools.toml` and marks changed pinned hashes stale. |
+| **Change spool trust, upgrade a spool, force-remove a cited spool, or prune the local spool store** | `spool trust`, `spool update`, `spool remove --force`, `spool store prune --apply`, Library **Spools** trust/remove controls | **Blocked** | **Human-only** | Interactive TTY / browser gate and agent-env check; upgrading updates `spools.toml` and marks changed pinned hashes stale, and store prune defaults to dry-run. |
 | Direct edits to `.evidence/` | Manual file edit | **Blocked** | **Do not edit** | Hooks and `cook` reject writes; only `autocrank` CLI/web handlers write receipts. |
 
 ### Upgrading older workspaces

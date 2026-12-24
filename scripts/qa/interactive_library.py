@@ -191,6 +191,82 @@ def run_library_read_suites(cdp: SimpleCDPClient, base_url: str, failures: list[
             f"Quick-View PDF modal, 0-reload nav + popstate ok ({r_init['katex']} KaTeX)"
         )
 
+    # L3: Library Spools search, diagram + inline peek, and Cached-on-this-machine store picker
+    navigate_and_wait(cdp, f"{base_url}/library/@spectral-ref/00A1")
+    sp_ready = wait_until(
+        cdp,
+        "document.querySelectorAll('#lib-spools-detail .ac-cd-wrap').length >= 1 "
+        "&& document.querySelectorAll('#lib-spools-detail .katex').length >= 1 "
+        "&& document.querySelectorAll('#lib-spools-results .lib-spool-row').length >= 3",
+        timeout=6.0,
+    )
+    eval_js(
+        cdp,
+        "document.querySelector('#lib-spools-detail [data-spool-peek]')?.click()",
+        return_by_value=False,
+    )
+    peek_open = wait_until(
+        cdp,
+        "document.querySelector('#lib-spools-detail .lib-spool-peek') !== null",
+        timeout=5.0,
+    )
+    eval_js(
+        cdp,
+        "document.querySelector('#lib-spools-detail [data-spool-peek-close]')?.click()",
+        return_by_value=False,
+    )
+    peek_closed = wait_until(
+        cdp,
+        "document.querySelector('#lib-spools-detail .lib-spool-peek') === null",
+        timeout=3.0,
+    )
+    eval_js(
+        cdp,
+        "document.getElementById('lib-add-source-btn')?.click()",
+        return_by_value=False,
+    )
+    store_loaded = wait_until(
+        cdp,
+        "document.getElementById('lib-add-dialog')?.open "
+        "&& !document.getElementById('lib-add-spool-store')?.hidden "
+        "&& document.querySelectorAll('#lib-add-spool-store-list [data-store-sha]').length >= 1",
+        timeout=5.0,
+    )
+    store_pick = eval_js(
+        cdp,
+        """(() => {
+              const row = document.querySelector('#lib-add-spool-store-list [data-store-sha]');
+              if (!row) return { ok: false };
+              row.click();
+              const target = document.getElementById('lib-add-spool-target')?.value || '';
+              const selected = row.classList.contains('is-selected');
+              document.querySelector('#lib-add-dialog [data-lib-add-cancel]')?.click();
+              return { ok: true, target, selected };
+            })()""",
+    ) or {}
+    l3_errs = _check_errors(cdp, base_url, "library-spools-peek-and-store-picker", failures)
+    if (
+        not sp_ready
+        or not peek_open
+        or not peek_closed
+        or not store_loaded
+        or not store_pick.get("ok")
+        or not str(store_pick.get("target", "")).startswith("sha256:")
+        or not store_pick.get("selected")
+    ):
+        failures.append(
+            f"library-spools-peek-and-store-picker: ready={sp_ready} peek=({peek_open},{peek_closed}) "
+            f"store={store_loaded} pick={store_pick!r}"
+        )
+        print(
+            f"[FAIL] library-spools-peek-and-store-picker -> ready={sp_ready} peek=({peek_open},{peek_closed}) "
+            f"store={store_loaded} pick={store_pick!r}"
+        )
+    elif not l3_errs:
+        print(
+            "[PASS] library-spools-peek-and-store-picker -> diagram, inline peek/close, and cached store picker ok"
+        )
+
 
 def check_library_static_export(
     cdp: SimpleCDPClient,

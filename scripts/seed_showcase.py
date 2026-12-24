@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -52,6 +53,7 @@ def main() -> int:
     elif args.scenario == "hostile":
         seed_hostile_workspace(target, ac_bin)
     else:
+        os.environ.setdefault("AUTOCRANK_SHOWCASE_PERSIST_SPOOL", "1")
         seed_showcase(target, ac_bin, require_lean=args.require_lean)
     print(f"Seeded {args.scenario} workspace at {target}")
     return 0

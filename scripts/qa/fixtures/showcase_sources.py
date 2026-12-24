@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import textwrap
@@ -353,7 +354,23 @@ def seed_showcase_spools(target: Path, ac_bin: Path) -> None:
         {"record": "link", "from_id": "00A1", "to_id": "00A3", "relation": "proof_ref", "anchor_text": "Definition 00A3"},
     ]
     jsonl = "\n".join(json.dumps(r) for r in records) + "\n"
+    add_env: dict[str, str] | None = None
+    if os.environ.get("AUTOCRANK_SHOWCASE_PERSIST_SPOOL") == "1":
+        real_spool_dir = os.environ.get("AUTOCRANK_SPOOL_DIR", "").strip()
+        if not real_spool_dir:
+            xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+            if xdg_data:
+                real_spool_dir = str(Path(xdg_data) / "autocrank" / "spools")
+            else:
+                home = os.environ.get("HOME", "").strip()
+                if home:
+                    real_spool_dir = str(Path(home) / ".local" / "share" / "autocrank" / "spools")
+        if real_spool_dir:
+            add_env = {"AUTOCRANK_SPOOL_DIR": real_spool_dir}
     with tempfile.TemporaryDirectory(prefix="autocrank-showcase-spool-") as td:
         spool_path = Path(td) / "spectral-ref.spool"
         run_cmd([str(ac_bin), "spool", "import", "-", "-o", str(spool_path)], input_text=jsonl)
-        run_cmd([str(ac_bin), "--root", str(target), "spool", "add", str(spool_path)])
+        run_cmd(
+            [str(ac_bin), "--root", str(target), "spool", "add", str(spool_path)],
+            extra_env=add_env,
+        )

@@ -112,16 +112,19 @@ def run_settings_overlay_suite(
         cdp,
         """(() => {
               const root = document.querySelector('#settings-dialog [data-settings-root="1"]');
+              root?.querySelector('[data-settings-tab="sandbox"]')?.click();
+              const sandboxPanel = root?.querySelector('[data-settings-panel="sandbox"]');
+              const sandboxVisible = !!sandboxPanel && !sandboxPanel.hidden && !!sandboxPanel.querySelector('input[name="sandbox_backend"]');
               root?.querySelector('[data-settings-tab="workspace"]')?.click();
               const desc = root?.querySelector('[data-shared-form="workspace"] textarea[name="description"]');
-              if (!desc) return { ok: false };
+              if (!desc) return { ok: false, sandboxVisible };
               const orig = desc.value;
               desc.value = orig + ' (edited)';
               desc.dispatchEvent(new Event('input', { bubbles: true }));
               const footerDirty = root.querySelector('[data-shared-footer="workspace"]')?.classList.contains('is-dirty');
               root.querySelector('[data-settings-discard="workspace"]')?.click();
               const footerAfterDiscard = root.querySelector('[data-shared-footer="workspace"]')?.classList.contains('is-dirty');
-              return { ok: true, footerDirty, footerAfterDiscard, restored: desc.value === orig };
+              return { ok: true, sandboxVisible, footerDirty, footerAfterDiscard, restored: desc.value === orig };
             })()""",
     ) or {}
     _dispatch_key(cdp, "Escape", "Escape", 27)
@@ -178,6 +181,7 @@ def run_settings_overlay_suite(
         and after_esc1.get("stillOpen")
         and after_esc1.get("searchVal") == ""
         and ws_dirty_check.get("ok")
+        and ws_dirty_check.get("sandboxVisible")
         and ws_dirty_check.get("footerDirty")
         and not ws_dirty_check.get("footerAfterDiscard")
         and ws_dirty_check.get("restored")
