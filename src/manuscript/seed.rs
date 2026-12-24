@@ -118,6 +118,7 @@ pub fn create_manuscript_with_options(
         authors: opts.authors,
         engine: opts.engine,
         format,
+        notation: None,
         abstract_prose: abstract_prose.clone(),
         sections: vec![PaperSection {
             id: "sec-1".to_string(),

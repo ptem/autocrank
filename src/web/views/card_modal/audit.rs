@@ -651,6 +651,27 @@ fn render_spool_chip(
     )
 }
 
+fn substitute_tex_arg_placeholders(e: &str) -> String {
+    let mut preview = String::with_capacity(e.len());
+    let bytes = e.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            preview.push(bytes[i] as char);
+            preview.push(bytes[i + 1] as char);
+            i += 2;
+        } else if bytes[i] == b'#' && i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
+            preview.push_str("{\\bullet}");
+            i += 2;
+        } else {
+            let ch = e[i..].chars().next().unwrap_or(' ');
+            preview.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    preview
+}
+
 fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
     let is_dead = ctx.doc.frontmatter.kind == CardKind::DeadEnd;
     let is_static = ctx.mode.is_static_export();
@@ -863,8 +884,19 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
         let mut conv_rows = String::new();
         for key in &ctx.doc.frontmatter.conventions {
             if let Some((cv, _, _)) = eff_convs.get(key) {
-                let sym = crate::web::views::ledger_sym::render_convention_symbol_html(&cv.symbol);
+                let sym = crate::web::views::ledger_sym::render_convention_symbol_html(
+                    &cv.display_symbol(key),
+                );
                 let def = render_markdown_with_math(&cv.definition);
+                let exp_html = cv
+                    .normalized_expanded_tex()
+                    .map(|e| {
+                        format!(
+                            r#" <span class="subtle">(${}$)</span>"#,
+                            escape_html(&substitute_tex_arg_placeholders(e))
+                        )
+                    })
+                    .unwrap_or_default();
                 let sn = cv
                     .source_notation
                     .as_deref()
@@ -877,7 +909,7 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
                     })
                     .unwrap_or_default();
                 conv_rows.push_str(&format!(
-                    r#"<div class="cm-conv-row"><span class="cm-conv-sym">{sym}</span><span class="cm-conv-def">{def}{sn}</span></div>"#
+                    r#"<div class="cm-conv-row"><span class="cm-conv-sym">{sym}</span><span class="cm-conv-def">{def}{exp_html}{sn}</span></div>"#
                 ));
             } else {
                 conv_rows.push_str(&format!(

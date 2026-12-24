@@ -45,6 +45,7 @@ pub struct SharedConventionItem {
     pub source_notation: Option<String>,
     pub source_notation_html: Option<String>,
     pub katex_macro: Option<(String, String)>,
+    pub expanded_tex: Option<String>,
     pub ledger_href: String,
 }
 
@@ -744,6 +745,7 @@ fn build_library_snapshot_inner(
                 source_notation_html: sn.as_deref().map(render_md),
                 source_notation: sn,
                 katex_macro: cv.effective_tex_macro(key),
+                expanded_tex: cv.normalized_expanded_tex().map(str::to_string),
                 ledger_href,
             }
         })
@@ -781,11 +783,12 @@ fn build_library_snapshot_inner(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .unwrap_or(("", ""));
         etag_buf.push_str(&format!(
-            "C:{}:{}:{}:{km_k}={km_v}:{};",
+            "C:{}:{}:{}:{km_k}={km_v}:{}:{};",
             cv.key,
             cv.symbol,
             cv.definition,
-            cv.source_notation.as_deref().unwrap_or("")
+            cv.source_notation.as_deref().unwrap_or(""),
+            cv.expanded_tex.as_deref().unwrap_or("")
         ));
     }
     let (spools, cited_spools, missing_spool_count) =

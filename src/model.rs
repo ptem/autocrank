@@ -219,9 +219,15 @@ pub struct Convention {
     /// Optional LaTeX macro expansion keyed by the entry's stem (unhashed, e.g. `tex = "\\operatorname{Sht}"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tex: Option<String>,
+    /// Optional expanded TeX meaning for a compact shorthand (Merkle-hashed when non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded_tex: Option<String>,
     /// Optional Typst expansion keyed by the entry's stem (unhashed, e.g. `typst = "op(\"Sht\")"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typst: Option<String>,
+    /// Optional expanded Typst meaning for a compact shorthand (unhashed, mirrors `expanded_tex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded_typst: Option<String>,
     /// Optional provenance pointer back to the source spool (unhashed, e.g. `"@langlands/Sht"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -260,6 +266,18 @@ impl Convention {
         }
     }
 
+    /// Resolve the effective expanded TeX macro pair `("\\cmd", "expanded_tex")` when both
+    /// a base TeX macro and a non-empty `expanded_tex` are defined.
+    pub fn effective_expanded_tex_macro(&self, key: &str) -> Option<(String, String)> {
+        let (cmd, _) = self.effective_tex_macro(key)?;
+        let exp = self
+            .expanded_tex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((cmd, exp.to_string()))
+    }
+
     /// Resolve the effective Typst `#let <stem> = <expansion>` binding when `typst` is set.
     pub fn effective_typst_macro(&self, key: &str) -> Option<(String, String)> {
         let exp = self
@@ -279,6 +297,18 @@ impl Convention {
         }
     }
 
+    /// Resolve the effective expanded Typst binding `("<stem>", "expanded_typst")` when both
+    /// `typst` and a non-empty `expanded_typst` are defined.
+    pub fn effective_expanded_typst_macro(&self, key: &str) -> Option<(String, String)> {
+        let (name, _) = self.effective_typst_macro(key)?;
+        let exp = self
+            .expanded_typst
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((name, exp.to_string()))
+    }
+
     /// Human-readable symbol display falling back to `\<stem>` when `symbol` is omitted on a `tex` macro.
     pub fn display_symbol(&self, key: &str) -> String {
         let s = self.symbol.trim();
@@ -291,11 +321,53 @@ impl Convention {
         key.to_string()
     }
 
-    /// True when this entry defines only unhashed presentation shorthand (no `symbol` or `definition`).
+    /// Normalized non-empty `expanded_tex` slice, if present.
+    pub fn normalized_expanded_tex(&self) -> Option<&str> {
+        self.expanded_tex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// True when this entry defines only unhashed presentation shorthand (no `symbol`, `definition`,
+    /// `expanded_tex`, or `expanded_typst`).
     pub fn is_cosmetic_only(&self) -> bool {
         self.symbol.trim().is_empty()
             && self.definition.trim().is_empty()
+            && self.normalized_expanded_tex().is_none()
+            && self
+                .expanded_typst
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
             && (self.tex.is_some() || self.typst.is_some() || self.katex_macro.is_some())
+    }
+
+    /// True when all Merkle-relevant fields (`symbol`, `definition`, `source_notation`, `expanded_tex`) match.
+    pub fn hashed_fields_match(&self, other: &Self) -> bool {
+        fn norm(opt: Option<&str>) -> Option<&str> {
+            opt.map(str::trim).filter(|s| !s.is_empty())
+        }
+        self.symbol.trim() == other.symbol.trim()
+            && self.definition.trim() == other.definition.trim()
+            && norm(self.source_notation.as_deref()) == norm(other.source_notation.as_deref())
+            && self.normalized_expanded_tex() == other.normalized_expanded_tex()
+    }
+
+    /// True when all semantic and presentation macro fields match (used by cook integrity drift guards).
+    pub fn all_fields_match(&self, other: &Self) -> bool {
+        fn norm(opt: Option<&str>) -> Option<&str> {
+            opt.map(str::trim).filter(|s| !s.is_empty())
+        }
+        fn norm_km(opt: Option<&(String, String)>) -> Option<(&str, &str)> {
+            opt.map(|(c, e)| (c.trim(), e.trim()))
+                .filter(|(c, e)| !c.is_empty() || !e.is_empty())
+        }
+        self.hashed_fields_match(other)
+            && norm(self.tex.as_deref()) == norm(other.tex.as_deref())
+            && norm(self.typst.as_deref()) == norm(other.typst.as_deref())
+            && norm(self.expanded_typst.as_deref()) == norm(other.expanded_typst.as_deref())
+            && norm_km(self.katex_macro.as_ref()) == norm_km(other.katex_macro.as_ref())
     }
 }
 

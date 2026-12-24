@@ -15,6 +15,24 @@ pub const WORKSPACE_MANUSCRIPT_NAMESPACE: &str = "_workspace";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum NotationStyle {
+    #[default]
+    Compact,
+    Expanded,
+}
+
+impl NotationStyle {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Some(Self::Compact),
+            "expanded" | "verbose" => Some(Self::Expanded),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum ManuscriptEngine {
     #[default]
     Tex,
@@ -320,6 +338,10 @@ pub struct PaperManifest {
     pub engine: ManuscriptEngine,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<ManuscriptFormatConfig>,
+    /// Preamble macro notation mode: `"compact"` (default, emits `tex`/`typst`) or `"expanded"`
+    /// (emits `expanded_tex`/`expanded_typst` when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notation: Option<NotationStyle>,
     /// Optional fenced prose block ID (conventionally `"abstract"`) rendered as the paper abstract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abstract_prose: Option<String>,
@@ -328,6 +350,10 @@ pub struct PaperManifest {
 }
 
 impl PaperManifest {
+    pub fn effective_notation(&self) -> NotationStyle {
+        self.notation.unwrap_or_default()
+    }
+
     pub fn rel_source_path(&self, slug: &str) -> String {
         format!("manuscripts/{slug}/{}", self.engine.source_filename())
     }

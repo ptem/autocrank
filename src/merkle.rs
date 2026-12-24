@@ -432,6 +432,7 @@ fn hash_card_conventions(
     let mut conv_ids = conventions.to_vec();
     conv_ids.sort();
     conv_ids.dedup();
+    let mut any_expanded = false;
     for cid in &conv_ids {
         hasher.update(b"\nCONV:");
         hasher.update(cid.as_bytes());
@@ -447,8 +448,34 @@ fn hash_card_conventions(
                 hasher.update(b"|SRC:");
                 hasher.update(canonicalize_text(sn).as_bytes());
             }
+            if let Some(exp) = cv.normalized_expanded_tex() {
+                any_expanded = true;
+                hasher.update(b"|EXP:");
+                hasher.update(canonicalize_text(exp).as_bytes());
+            }
         } else {
             hasher.update(b"MISSING_CONV");
+        }
+    }
+    if any_expanded {
+        let eff_raw = ws.effective_conventions(thread_slug);
+        let eff_map: BTreeMap<String, &crate::model::Convention> =
+            eff_raw.into_iter().map(|(k, (cv, _, _))| (k, cv)).collect();
+        for dep_key in
+            crate::conventions::resolve_expanded_transitive_keys(&conv_ids, &eff_map, false)
+        {
+            if let Some(cv) = eff_map.get(&dep_key) {
+                hasher.update(b"\nCONV_EXP_DEP:");
+                hasher.update(dep_key.as_bytes());
+                hasher.update(b"=");
+                hasher.update(canonicalize_text(&cv.symbol).as_bytes());
+                hasher.update(b"|");
+                hasher.update(canonicalize_text(&cv.definition).as_bytes());
+                if let Some(exp) = cv.normalized_expanded_tex() {
+                    hasher.update(b"|EXP:");
+                    hasher.update(canonicalize_text(exp).as_bytes());
+                }
+            }
         }
     }
 }
@@ -853,6 +880,7 @@ fn hash_excerpt_extras(
         let mut cids = ex_doc.frontmatter.conventions.clone();
         cids.sort();
         cids.dedup();
+        let mut any_expanded = false;
         for cid in &cids {
             hasher.update(b"\nEX_CONV:");
             hasher.update(cid.as_bytes());
@@ -868,8 +896,37 @@ fn hash_excerpt_extras(
                     hasher.update(b"|SRC:");
                     hasher.update(canonicalize_text(sn).as_bytes());
                 }
+                if let Some(exp) = cv.normalized_expanded_tex() {
+                    any_expanded = true;
+                    hasher.update(b"|EXP:");
+                    hasher.update(canonicalize_text(exp).as_bytes());
+                }
             } else {
                 hasher.update(b"MISSING_SHARED_CONV");
+            }
+        }
+        if any_expanded {
+            let root_map: BTreeMap<String, &crate::model::Convention> = ws
+                .conventions
+                .symbols
+                .iter()
+                .map(|(k, cv)| (k.clone(), cv))
+                .collect();
+            for dep_key in
+                crate::conventions::resolve_expanded_transitive_keys(&cids, &root_map, false)
+            {
+                if let Some(cv) = root_map.get(&dep_key) {
+                    hasher.update(b"\nEX_CONV_EXP_DEP:");
+                    hasher.update(dep_key.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(canonicalize_text(&cv.symbol).as_bytes());
+                    hasher.update(b"|");
+                    hasher.update(canonicalize_text(&cv.definition).as_bytes());
+                    if let Some(exp) = cv.normalized_expanded_tex() {
+                        hasher.update(b"|EXP:");
+                        hasher.update(canonicalize_text(exp).as_bytes());
+                    }
+                }
             }
         }
     }

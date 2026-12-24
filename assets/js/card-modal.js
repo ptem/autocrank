@@ -111,12 +111,22 @@
   function renderMathIn(root) {
     if (!root || typeof window.Autocrank.renderMath !== "function") return;
     var macros = null;
+    var origins = null;
     var dlg = getDialog();
     var sc = dlg && dlg.querySelector('script[data-cm-macros="1"]');
     if (sc && sc.textContent) {
       try { macros = JSON.parse(sc.textContent); } catch (_) { macros = null; }
     }
-    window.Autocrank.renderMath(root, macros);
+    var scOrig = dlg && dlg.querySelector('script[data-cm-origins="1"]');
+    if (scOrig && scOrig.textContent) {
+      try { origins = JSON.parse(scOrig.textContent); } catch (_) { origins = null; }
+    }
+    var mount = dlg && dlg.querySelector(".cm-mount");
+    if (mount) {
+      mount._acExtraMacros = macros;
+      mount._acExtraOrigins = origins;
+    }
+    window.Autocrank.renderMath(root, macros, origins);
   }
 
   function readEmbeddedState(dlg) {

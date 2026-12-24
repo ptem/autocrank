@@ -307,6 +307,7 @@ pub fn render_manuscript_page(
         Some(slug),
         insp.manifest.format.as_ref(),
         Some(&inherited_fmt),
+        insp.manifest.effective_notation(),
     );
     let report_modal_html = if mode.is_static_export() {
         String::new()

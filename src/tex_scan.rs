@@ -577,3 +577,59 @@ pub(crate) fn mask_typst(src: &str, opts: TypstMaskOptions) -> String {
     )]
     String::from_utf8(out).expect("mask_typst preserves valid UTF-8")
 }
+
+/// Detect the highest `#1`..`#9` parameter slot referenced in a TeX macro body (ignoring `\#` and `##`).
+pub fn detect_tex_macro_arity(expansion: &str) -> u8 {
+    let bytes = expansion.as_bytes();
+    let mut i = 0usize;
+    let mut max_arg = 0u8;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
+                let n = bytes[i + 1] - b'0';
+                if n > max_arg {
+                    max_arg = n;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    max_arg
+}
+
+/// Extract all LaTeX control sequences (`\foo` with 1+ ASCII letters) present in `text`,
+/// skipping unescaped `%` comments and `\\` line breaks so `\\foo` does not match `\foo`.
+pub fn collect_tex_control_sequences(text: &str, out: &mut std::collections::BTreeSet<String>) {
+    for raw_line in text.split_inclusive('\n') {
+        let code = strip_tex_comment_line(raw_line);
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                let start = i;
+                i += 1;
+                if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    out.insert(code[start..i].to_string());
+                } else if i < bytes.len() {
+                    // Single non-alphabetic control symbol (`\\`, `\%`, `\{`, etc.)
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+}

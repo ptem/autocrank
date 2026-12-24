@@ -260,6 +260,58 @@ pub fn apply_ambient_scope_edit(
     Ok(impact)
 }
 
+/// Lint `expanded_tex`/`expanded_typst` arity/base invariants and cross-scope macro cycles
+/// across workspace-root shared conventions and thread-scoped effective conventions.
+pub fn lint_workspace_expanded_conventions(
+    ws: &Workspace,
+    thread_filter: Option<&str>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if thread_filter.is_none() {
+        for (key, cv) in &ws.conventions.symbols {
+            if let Err(e) = crate::conventions::validate_expanded_fields(key, cv) {
+                warnings.push(format!("conventions.toml: {e}"));
+            }
+        }
+        let root_eff: BTreeMap<String, &crate::model::Convention> = ws
+            .conventions
+            .symbols
+            .iter()
+            .map(|(k, cv)| (k.clone(), cv))
+            .collect();
+        for cyc in crate::conventions::detect_macro_cycles(&root_eff) {
+            warnings.push(format!(
+                "conventions.toml: circular macro expansion {}",
+                cyc.join(" -> ")
+            ));
+        }
+    }
+    for (slug, td) in &ws.threads {
+        if let Some(tf) = thread_filter
+            && tf != slug
+        {
+            continue;
+        }
+        for (key, cv) in &td.conventions.symbols {
+            if let Err(e) = crate::conventions::validate_expanded_fields(key, cv) {
+                warnings.push(format!("threads/{slug}/conventions.toml: {e}"));
+            }
+        }
+        let eff: BTreeMap<String, &crate::model::Convention> = ws
+            .effective_conventions(slug)
+            .into_iter()
+            .map(|(k, (cv, _, _))| (k, cv))
+            .collect();
+        for cyc in crate::conventions::detect_macro_cycles(&eff) {
+            warnings.push(format!(
+                "threads/{slug}/conventions.toml: circular macro expansion {}",
+                cyc.join(" -> ")
+            ));
+        }
+    }
+    warnings
+}
+
 /// Collect non-blocking `[defaults]` vocabulary lint warnings across workspace root,
 /// threads, and cited library sources for `autocrank check`.
 pub fn collect_workspace_defaults_warnings(

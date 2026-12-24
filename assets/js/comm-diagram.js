@@ -738,7 +738,7 @@
     }));
   }
 
-  function renderTexHtml(tex, macros) {
+  function renderTexHtml(tex, macros, extraOrigins) {
     if (!tex) return "";
     // Clean xcolor rgb,255 and \scalebox{...}{$...$} inside diagram node/arrow labels
     var cleanTex = String(tex)
@@ -750,6 +750,33 @@
         return "\\textcolor{#" + hx(r) + hx(g) + hx(b) + "}";
       });
     if (window.katex && typeof window.katex.renderToString === "function") {
+      var buildCfg = window.Autocrank && window.Autocrank.buildKatexConfig;
+      if (typeof buildCfg === "function") {
+        try {
+          var cfg = buildCfg(macros || {}, extraOrigins || null, { wrap: true });
+          return window.katex.renderToString(cleanTex, {
+            macros: cfg.macros,
+            displayMode: false,
+            throwOnError: true,
+            trust: cfg.trust,
+            strict: cfg.strict,
+            maxSize: 20,
+            maxExpand: 500
+          });
+        } catch (_) {
+          try {
+            var plain = buildCfg(macros || {}, extraOrigins || null, { wrap: false });
+            return window.katex.renderToString(cleanTex, {
+              macros: plain.macros,
+              displayMode: false,
+              throwOnError: false,
+              trust: false,
+              maxSize: 20,
+              maxExpand: 500
+            });
+          } catch (_) {}
+        }
+      }
       try {
         return window.katex.renderToString(cleanTex, {
           macros: Object.assign({}, macros || {}),
@@ -766,7 +793,7 @@
     return sp.innerHTML;
   }
 
-  function layoutDiagram(canvas, model, macros) {
+  function layoutDiagram(canvas, model, macros, extraOrigins) {
     var cRect = canvas.getBoundingClientRect();
     if (!cRect.width || !cRect.height) return false;
     var svg = canvas.querySelector(".ac-cd-svg");
@@ -848,7 +875,7 @@
           if (!lb.text) return;
           var el = document.createElement("div");
           el.className = "ac-cd-label";
-          el.innerHTML = renderTexHtml(lb.text, macros);
+          el.innerHTML = renderTexHtml(lb.text, macros, extraOrigins);
           el.style.left = (tmx + ux * 12).toFixed(1) + "px";
           el.style.top = (tmy + uy * 12).toFixed(1) + "px";
           labelLayer.appendChild(el);
@@ -965,7 +992,7 @@
         var py = omt * omt * sy + 2 * omt * t * my + t * t * ey;
         var el = document.createElement("div");
         el.className = lb.side === "|" ? "ac-cd-label ac-cd-label-mid" : "ac-cd-label";
-        el.innerHTML = renderTexHtml(lb.text, macros);
+        el.innerHTML = renderTexHtml(lb.text, macros, extraOrigins);
         el.style.left = px.toFixed(1) + "px";
         el.style.top = py.toFixed(1) + "px";
         labelLayer.appendChild(el);
@@ -983,7 +1010,29 @@
     return true;
   }
 
-  function upgradeBlock(pre, kind, macros) {
+  function renderDiagramCells(grid, model, macros, extraOrigins) {
+    var cells = grid.querySelectorAll(".ac-cd-node");
+    for (var i = 0; i < cells.length; i++) {
+      var cell = cells[i];
+      var r = parseInt(cell.getAttribute("data-r") || "0", 10);
+      var c = parseInt(cell.getAttribute("data-c") || "0", 10);
+      var tex = (model.grid[r] && model.grid[r][c]) || "";
+      cell.innerHTML = tex ? renderTexHtml(tex, macros, extraOrigins) : "";
+    }
+  }
+
+  function relayoutWrap(wrap) {
+    var st = wrap && wrap._acCdState;
+    if (!st) return;
+    renderDiagramCells(st.grid, st.model, st.baseMacros, st.extraOrigins);
+    if (!layoutDiagram(st.canvas, st.model, st.baseMacros, st.extraOrigins)) {
+      wrap.setAttribute("data-cd-needs-layout", "1");
+    } else {
+      wrap.removeAttribute("data-cd-needs-layout");
+    }
+  }
+
+  function upgradeBlock(pre, kind, macros, extraOrigins) {
     var code = pre.querySelector("code");
     if (!code) return;
     var raw = code.textContent || "";
@@ -1018,7 +1067,7 @@
         cell.setAttribute("data-r", String(r));
         cell.setAttribute("data-c", String(c));
         var tex = (model.grid[r] && model.grid[r][c]) || "";
-        if (tex) cell.innerHTML = renderTexHtml(tex, macros);
+        if (tex) cell.innerHTML = renderTexHtml(tex, macros, extraOrigins);
         grid.appendChild(cell);
       }
     }
@@ -1036,9 +1085,22 @@
     pre.hidden = true;
     wrap.appendChild(pre);
 
-    var laidOut = layoutDiagram(canvas, model, macros);
+    wrap._acCdState = {
+      model: model,
+      baseMacros: Object.assign({}, macros || {}),
+      extraOrigins: extraOrigins || null,
+      canvas: canvas,
+      grid: grid
+    };
+
+    var laidOut = layoutDiagram(canvas, model, macros, extraOrigins);
     if (!laidOut) {
-      requestAnimationFrame(function () { layoutDiagram(canvas, model, macros); });
+      wrap.setAttribute("data-cd-needs-layout", "1");
+      requestAnimationFrame(function () {
+        if (layoutDiagram(canvas, model, macros, extraOrigins)) {
+          wrap.removeAttribute("data-cd-needs-layout");
+        }
+      });
     }
 
     toggle.addEventListener("click", function () {
@@ -1046,11 +1108,11 @@
       pre.hidden = showingSrc;
       stage.hidden = !showingSrc;
       toggle.textContent = showingSrc ? "TeX" : "Diagram";
-      if (showingSrc) layoutDiagram(canvas, model, macros);
+      if (showingSrc) relayoutWrap(wrap);
     });
   }
 
-  function renderAutocrankDiagrams(root, macros) {
+  function renderAutocrankDiagrams(root, macros, extraOrigins) {
     var target = root || document.body;
     if (!target || !target.querySelectorAll) return;
     var codes = target.querySelectorAll("pre > code.language-xymatrix, pre > code.language-tikzcd");
@@ -1063,12 +1125,22 @@
       pre.setAttribute("data-cd-done", "1");
       var kind = code.classList.contains("language-tikzcd") ? "tikzcd" : "xymatrix";
       try {
-        upgradeBlock(pre, kind, macros || window.Autocrank.macros || {});
+        upgradeBlock(pre, kind, macros || window.Autocrank.macros || {}, extraOrigins || null);
       } catch (_) {
         pre.removeAttribute("data-cd-done");
       }
     }
   }
 
+  function relayoutAutocrankDiagrams(root) {
+    var target = root || document.body;
+    if (!target || !target.querySelectorAll) return;
+    var wraps = target.querySelectorAll(".ac-cd-wrap");
+    for (var i = 0; i < wraps.length; i++) {
+      relayoutWrap(wraps[i]);
+    }
+  }
+
   window.Autocrank.renderDiagrams = renderAutocrankDiagrams;
+  window.Autocrank.relayoutDiagrams = relayoutAutocrankDiagrams;
 })();

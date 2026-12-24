@@ -45,10 +45,11 @@ pub use model::StashedProseEntry;
 pub use model::{
     BibStyle, CardEnvKind, CardRenderMode, CardSlotInspection, CardSyncState, EqNumbering,
     ManuscriptEngine, ManuscriptFormatConfig, ManuscriptStartPreset, ManuscriptSummary,
-    PaperFontSize, PaperItem, PaperManifest, PaperMargins, PaperPreset, PaperSection,
-    ProseStashFile, ResolvedManuscriptFormat, ThmNumbering, WORKSPACE_MANUSCRIPT_NAMESPACE,
-    list_manuscripts, load_paper_manifest, load_prose_stash, manuscript_dir, read_optional_file,
-    save_paper_manifest, save_prose_stash, validate_manuscript_slug,
+    NotationStyle, PaperFontSize, PaperItem, PaperManifest, PaperMargins, PaperPreset,
+    PaperSection, ProseStashFile, ResolvedManuscriptFormat, ThmNumbering,
+    WORKSPACE_MANUSCRIPT_NAMESPACE, list_manuscripts, load_paper_manifest, load_prose_stash,
+    manuscript_dir, read_optional_file, save_paper_manifest, save_prose_stash,
+    validate_manuscript_slug,
 };
 pub use ops::{
     AbstractEdit, PlaceCardOpts, SectionBlockEdit, UpdateManuscriptMetaInput, add_prose_op,

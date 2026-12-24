@@ -437,21 +437,7 @@ async fn diff_conventions_file(
                     None => reasons.push(format!(
                         "{scope_label} convention `{k}` was deleted from {file_disp}"
                     )),
-                    Some(now_v)
-                        if (
-                            old_v.symbol.trim(),
-                            old_v.definition.trim(),
-                            old_v.source_notation.as_deref().map(str::trim),
-                            old_v.tex.as_deref().map(str::trim),
-                            old_v.typst.as_deref().map(str::trim),
-                        ) != (
-                            now_v.symbol.trim(),
-                            now_v.definition.trim(),
-                            now_v.source_notation.as_deref().map(str::trim),
-                            now_v.tex.as_deref().map(str::trim),
-                            now_v.typst.as_deref().map(str::trim),
-                        ) =>
-                    {
+                    Some(now_v) if !old_v.all_fields_match(now_v) => {
                         reasons.push(format!(
                             "{scope_label} convention `{k}` was modified in {file_disp}"
                         ));

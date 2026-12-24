@@ -414,7 +414,9 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
             katex_macro: cv.katex_macro,
             source_notation: cv.source_notation,
             tex: cv.tex,
+            expanded_tex: cv.expanded_tex,
             typst: cv.typst,
+            expanded_typst: cv.expanded_typst,
             origin: cv.origin,
         },
     )?;
@@ -590,18 +592,12 @@ fn check_no_leftovers_for_delete_src(
                     }
                     let already_matches =
                         match dst_td_opt.and_then(|d| d.conventions.symbols.get(*k)) {
-                            Some(dst_cv) => {
-                                dst_cv.symbol.trim() == src_cv.symbol.trim()
-                                    && dst_cv.definition.trim() == src_cv.definition.trim()
-                                    && dst_cv.source_notation.as_deref().map(str::trim)
-                                        == src_cv.source_notation.as_deref().map(str::trim)
-                            }
-                            None => ws.conventions.symbols.get(*k).is_some_and(|sh_cv| {
-                                sh_cv.symbol.trim() == src_cv.symbol.trim()
-                                    && sh_cv.definition.trim() == src_cv.definition.trim()
-                                    && sh_cv.source_notation.as_deref().map(str::trim)
-                                        == src_cv.source_notation.as_deref().map(str::trim)
-                            }),
+                            Some(dst_cv) => dst_cv.hashed_fields_match(src_cv),
+                            None => ws
+                                .conventions
+                                .symbols
+                                .get(*k)
+                                .is_some_and(|sh_cv| sh_cv.hashed_fields_match(src_cv)),
                         };
                     !already_matches
                 })

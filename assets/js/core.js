@@ -25,21 +25,214 @@ var KATEX_DELIMS_FULL = KATEX_DELIMS_FAST.slice(0, 2).concat([
   "equation", "equation*", "align", "align*", "alignat", "alignat*", "gather", "gather*", "CD"
 ].map(function (e) { return { left: "\\begin{" + e + "}", right: "\\end{" + e + "}", display: true }; }), KATEX_DELIMS_FAST.slice(2));
 
+var NOTATION_MODE_KEY = "autocrank_notation_mode";
+var notationMode = "compact";
+try {
+  if (localStorage.getItem(NOTATION_MODE_KEY) === "expanded") notationMode = "expanded";
+} catch (_) {}
+
+var symRegistry = Object.create(null);
+var symSigToId = Object.create(null);
+var symSeq = 0;
+
+function genRenderNonce() {
+  try {
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      var arr = new Uint8Array(8);
+      window.crypto.getRandomValues(arr);
+      var hex = "";
+      for (var i = 0; i < arr.length; i++) hex += arr[i].toString(16).padStart(2, "0");
+      return hex;
+    }
+  } catch (_) {}
+  return Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+var UNSAFE_WRAP_BODY_RE = /[&%]|\\\\|\\(limits|nolimits|left|right|big|Big|bigg|Bigg|bigl|bigr|Bigl|Bigr|biggl|biggr|Biggl|Biggr|mathbin|mathrel|mathop|operatorname\*|sum|prod|int|oint|lim|limsup|liminf|sup|inf|max|min|det|Pr|gcd|bigoplus|bigotimes|bigcup|bigcap|bigsqcup|coprod)(?![A-Za-z])/;
+var BARE_DELIM_RE = /^(\||\\\||\(|\)|\[|\]|\\\{|\\\}|\\(langle|rangle|lvert|rvert|lVert|rVert|lfloor|rfloor|lceil|rceil))$/;
+var BARE_PREFIX_RE = /^\\(mathcal|mathbb|mathfrak|mathrm|mathbf|mathit|mathsf|mathtt|mathscr|operatorname|text|textbf|textit|textrm|hat|tilde|bar|vec|dot|ddot|overline|underline|widehat|widetilde|sqrt|not)$/;
+
+function isSafeToWrapMacro(body) {
+  var s = String(body || "").trim();
+  if (!s) return false;
+  if (UNSAFE_WRAP_BODY_RE.test(s)) return false;
+  if (BARE_DELIM_RE.test(s)) return false;
+  if (BARE_PREFIX_RE.test(s)) return false;
+  return true;
+}
+
+function registerSymEntry(cmd, entry) {
+  var hasExp = !!(entry && entry.expanded_tex);
+  var sig = cmd + "\0" + (entry.key || "") + "\0" + (entry.expanded_tex || "") + "\0" + (entry.scope || "") + "\0" + (entry.definition || "");
+  if (Object.prototype.hasOwnProperty.call(symSigToId, sig)) return symSigToId[sig];
+  var id = (hasExp ? "e" : "d") + String(symSeq++);
+  symSigToId[sig] = id;
+  symRegistry[id] = { cmd: cmd, entry: entry };
+  return id;
+}
+
+function scanTexCommands(rawTex) {
+  var found = Object.create(null);
+  var lines = String(rawTex || "").split(/\r?\n/);
+  for (var li = 0; li < lines.length; li++) {
+    var line = lines[li];
+    for (var i = 0; i < line.length; i++) {
+      var ch = line.charAt(i);
+      if (ch === "%") break;
+      if (ch === "\\") {
+        var next = line.charAt(i + 1);
+        if (!next) break;
+        if (/[A-Za-z]/.test(next)) {
+          var j = i + 1;
+          while (j < line.length && /[A-Za-z]/.test(line.charAt(j))) j++;
+          found[line.slice(i, j)] = true;
+          i = j - 1;
+        } else {
+          i++;
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function buildKatexConfig(baseMacros, extraOrigins, opts) {
+  var wrap = !(opts && opts.wrap === false);
+  var mode = (opts && opts.mode) || notationMode;
+  var skipCmd = (opts && opts.skipCmd) || "";
+  var globalMacros = (window.Autocrank && window.Autocrank.macros) || {};
+  var globalOrigins = (window.Autocrank && window.Autocrank.shellConfig && window.Autocrank.shellConfig.symbolOrigins) || {};
+  var origins = Object.assign({}, globalOrigins, extraOrigins || {});
+  var macros = Object.assign({}, baseMacros || {});
+  var nonce = wrap ? genRenderNonce() : "";
+  var usedWrap = false;
+  var cmdKeys = Object.keys(origins);
+  for (var i = 0; i < cmdKeys.length; i++) {
+    var cmd = cmdKeys[i];
+    var entry = origins[cmd];
+    if (!entry || typeof entry !== "object") continue;
+    if (cmd === skipCmd) {
+      delete macros[cmd];
+      continue;
+    }
+    var fromExtra = !!(extraOrigins && Object.prototype.hasOwnProperty.call(extraOrigins, cmd));
+    var hasBase = !!(baseMacros && Object.prototype.hasOwnProperty.call(baseMacros, cmd));
+    var baseVal = hasBase ? baseMacros[cmd] : undefined;
+    if (!fromExtra && (!hasBase || baseVal !== globalMacros[cmd])) continue;
+    var activeBody = (mode === "expanded" && entry.expanded_tex) ? entry.expanded_tex : (baseVal || entry.tex || "");
+    if (!activeBody) continue;
+    if (wrap && isSafeToWrapMacro(activeBody)) {
+      var sid = registerSymEntry(cmd, entry);
+      macros[cmd] = "{\\htmlData{ac-sym=" + sid + ",ac-n=" + nonce + "}{" + activeBody + "}}";
+      usedWrap = true;
+    } else {
+      macros[cmd] = activeBody;
+    }
+  }
+  var trustOpt = false;
+  var strictOpt = "warn";
+  if (usedWrap) {
+    trustOpt = function (ctx) {
+      if (!ctx || ctx.command !== "\\htmlData" || !ctx.attributes) return false;
+      var attrs = ctx.attributes;
+      var ks = Object.keys(attrs);
+      if (ks.length !== 2) return false;
+      if (!Object.prototype.hasOwnProperty.call(attrs, "data-ac-n") || !Object.prototype.hasOwnProperty.call(attrs, "data-ac-sym")) return false;
+      return attrs["data-ac-n"] === nonce && Object.prototype.hasOwnProperty.call(symRegistry, attrs["data-ac-sym"]);
+    };
+    strictOpt = function (code) { return code === "htmlExtension" ? "ignore" : "warn"; };
+  }
+  return { macros: macros, trust: trustOpt, strict: strictOpt, usedWrap: usedWrap, origins: origins };
+}
+window.Autocrank.buildKatexConfig = buildKatexConfig;
+
 function readScopeMacros(el) {
   var sc = el && el.querySelector(':scope > script[data-katex-macros="1"]');
   if (!sc) return null;
   try { var p = JSON.parse(sc.textContent || "{}"); return p && typeof p === "object" ? p : null; } catch (_) { return null; }
 }
 
-function renderAutocrankMath(root, extraMacros) {
+function resolveAncestorMathContext(el) {
+  var scopeMacros = null, inheritedMacros = null, inheritedOrigins = null;
+  for (var anc = el; anc; anc = anc.parentElement) {
+    if (!inheritedMacros && anc._acExtraMacros) inheritedMacros = anc._acExtraMacros;
+    if (!inheritedOrigins && anc._acExtraOrigins) inheritedOrigins = anc._acExtraOrigins;
+    if (!scopeMacros && anc.classList && anc.classList.contains("katex-macro-scope")) {
+      scopeMacros = readScopeMacros(anc);
+    }
+  }
+  return {
+    baseMacros: Object.assign({}, scopeMacros || window.Autocrank.macros || {}, inheritedMacros || {}),
+    extraOrigins: inheritedOrigins
+  };
+}
+
+function stampAndRecoverRenderedMath(target, baseMacros, extraOrigins, usedWrap) {
+  if (!target || !target.querySelectorAll) return;
+  var topNodes = target.querySelectorAll(".katex-display, .katex");
+  for (var i = 0; i < topNodes.length; i++) {
+    var el = topNodes[i];
+    if (el.hasAttribute("data-ac-tex")) continue;
+    if (el.closest && el.closest(".ac-cd-wrap")) continue;
+    if (el.classList.contains("katex") && el.closest && el.closest(".katex-display")) continue;
+    var ann = el.querySelector('annotation[encoding="application/x-tex"]');
+    if (!ann) continue;
+    el.setAttribute("data-ac-tex", ann.textContent || "");
+    el.setAttribute("data-ac-display", el.classList.contains("katex-display") ? "1" : "0");
+  }
+  var errNodes = target.querySelectorAll(".katex-error");
+  for (var j = 0; j < errNodes.length; j++) {
+    var errEl = errNodes[j];
+    if (errEl.closest && errEl.closest(".ac-cd-wrap")) continue;
+    var host = (errEl.parentElement && errEl.parentElement.classList && errEl.parentElement.classList.contains("katex-display"))
+      ? errEl.parentElement : errEl;
+    var rawTex = host.getAttribute("data-ac-tex") || errEl.textContent || "";
+    var isDisp = host.classList.contains("katex-display");
+    if (usedWrap && window.katex && typeof window.katex.render === "function") {
+      try {
+        var plain = buildKatexConfig(baseMacros, extraOrigins, { wrap: false });
+        var scratch = document.createElement("span");
+        window.katex.render(rawTex, scratch, {
+          macros: plain.macros, displayMode: isDisp, trust: false, maxSize: 20, maxExpand: 500, throwOnError: true
+        });
+        if (scratch.firstElementChild) {
+          scratch.firstElementChild.setAttribute("data-ac-tex", rawTex);
+          scratch.firstElementChild.setAttribute("data-ac-display", isDisp ? "1" : "0");
+          host.replaceWith(scratch.firstElementChild);
+          continue;
+        }
+      } catch (_) {}
+    }
+    host.setAttribute("data-ac-tex", rawTex);
+    host.setAttribute("data-ac-display", isDisp ? "1" : "0");
+  }
+}
+
+function isInsideClosedDetailsBody(node) {
+  var det = node && node.closest && node.closest("details:not([open])");
+  if (!det) return false;
+  var sum = node.closest && node.closest("summary");
+  return !(sum && sum.parentElement === det);
+}
+
+function renderAutocrankMath(root, extraMacros, extraOrigins) {
   if (typeof window.renderMathInElement !== "function") return;
   var target = root || document.body;
   if (!target) return;
   var txt = target.textContent || "";
   var isScope = !!(target.classList && target.classList.contains("katex-macro-scope"));
+  var scopeMacros = isScope ? readScopeMacros(target) : null;
+  var inheritedMacros = null;
+  var inheritedOrigins = null;
+  for (var anc = target; anc; anc = anc.parentElement) {
+    if (!inheritedMacros && anc._acExtraMacros) inheritedMacros = anc._acExtraMacros;
+    if (!inheritedOrigins && anc._acExtraOrigins) inheritedOrigins = anc._acExtraOrigins;
+  }
+  var baseMacros = Object.assign({}, scopeMacros || window.Autocrank.macros || {}, inheritedMacros || {}, extraMacros || {});
+  var mergedOrigins = (inheritedOrigins || extraOrigins) ? Object.assign({}, inheritedOrigins || {}, extraOrigins || {}) : null;
   if (txt.indexOf("$") === -1 && txt.indexOf("\\") === -1) {
     if (typeof window.Autocrank.renderDiagrams === "function") {
-      try { window.Autocrank.renderDiagrams(target, Object.assign({}, window.Autocrank.macros || {}, extraMacros || {})); } catch (_) {}
+      try { window.Autocrank.renderDiagrams(target, baseMacros, mergedOrigins); } catch (_) {}
     }
     if (!isScope) {
       try {
@@ -48,12 +241,8 @@ function renderAutocrankMath(root, extraMacros) {
     }
     return;
   }
-  var scopeMacros = isScope ? readScopeMacros(target) : null;
-  var inheritedMacros = null;
-  for (var anc = target; anc; anc = anc.parentElement) {
-    if (anc._acExtraMacros) { inheritedMacros = anc._acExtraMacros; break; }
-  }
-  var macros = Object.assign({}, scopeMacros || window.Autocrank.macros || {}, inheritedMacros || {}, extraMacros || {});
+  var kCfg = buildKatexConfig(baseMacros, mergedOrigins, { wrap: true });
+  var plainCfg = null;
   var skippedDetails = [];
   if (target.querySelectorAll) {
     target.querySelectorAll("details:not([open])").forEach(function (d) {
@@ -63,15 +252,45 @@ function renderAutocrankMath(root, extraMacros) {
       }
     });
   }
+  var origKatexRender = window.katex && typeof window.katex.render === "function" ? window.katex.render : null;
+  if (origKatexRender) {
+    window.katex.render = function (tex, el, opts) {
+      var isDisp = !!(opts && opts.displayMode);
+      var ok = false;
+      if (kCfg.usedWrap) {
+        try {
+          origKatexRender.call(window.katex, tex, el, Object.assign({}, opts, { throwOnError: true }));
+          ok = true;
+        } catch (_) {}
+      }
+      if (!ok) {
+        if (kCfg.usedWrap) {
+          if (!plainCfg) plainCfg = buildKatexConfig(baseMacros, mergedOrigins, { wrap: false });
+          origKatexRender.call(window.katex, tex, el, Object.assign({}, opts, {
+            macros: plainCfg.macros, trust: false, strict: "warn", throwOnError: false
+          }));
+        } else {
+          origKatexRender.call(window.katex, tex, el, opts);
+        }
+      }
+      if (el && el.firstElementChild) {
+        el.firstElementChild.setAttribute("data-ac-tex", tex);
+        el.firstElementChild.setAttribute("data-ac-display", isDisp ? "1" : "0");
+      }
+    };
+  }
   try {
     window.renderMathInElement(target, {
       delimiters: txt.indexOf("\\begin{") === -1 ? KATEX_DELIMS_FAST : KATEX_DELIMS_FULL,
       ignoredClasses: ["diff-view", "sync-diff-code", "lib-tex-diff"].concat(isScope ? ["ac-math-skip", "katex"] : ["ac-math-skip", "katex", "katex-macro-scope"]),
-      macros: macros, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false, errorColor: "var(--error)"
+      macros: kCfg.macros, trust: kCfg.trust, strict: kCfg.strict, maxSize: 20, maxExpand: 500, throwOnError: false, errorColor: "var(--error)"
     });
-  } catch (_) {}
+  } catch (_) {} finally {
+    if (origKatexRender) window.katex.render = origKatexRender;
+  }
+  stampAndRecoverRenderedMath(target, baseMacros, mergedOrigins, false);
   if (typeof window.Autocrank.renderDiagrams === "function") {
-    try { window.Autocrank.renderDiagrams(target, macros); } catch (_) {}
+    try { window.Autocrank.renderDiagrams(target, baseMacros, mergedOrigins); } catch (_) {}
   }
   for (var i = 0; i < skippedDetails.length; i++) skippedDetails[i].classList.remove("ac-math-skip");
   if (!isScope && target.querySelectorAll) {
@@ -86,6 +305,76 @@ function renderAutocrankMath(root, extraMacros) {
   }
 }
 window.Autocrank.renderMath = renderAutocrankMath;
+
+function rerenderFormulaNode(node) {
+  if (!window.katex || typeof window.katex.render !== "function") return;
+  if (!node || !node.parentNode) return;
+  if (node.closest && (node.closest(".ac-cd-wrap") || node.closest(".ac-sym-pop"))) return;
+  var tex = node.getAttribute("data-ac-tex");
+  if (tex === null) return;
+  var isDisp = node.getAttribute("data-ac-display") === "1";
+  var ctx = resolveAncestorMathContext(node);
+  var scratch = document.createElement("span");
+  var rendered = false;
+  try {
+    var cfg = buildKatexConfig(ctx.baseMacros, ctx.extraOrigins, { wrap: true });
+    window.katex.render(tex, scratch, {
+      macros: cfg.macros, displayMode: isDisp, trust: cfg.trust, strict: cfg.strict, maxSize: 20, maxExpand: 500, throwOnError: true
+    });
+    rendered = !!scratch.firstElementChild;
+  } catch (_) {}
+  if (!rendered) {
+    try {
+      scratch.innerHTML = "";
+      var plain = buildKatexConfig(ctx.baseMacros, ctx.extraOrigins, { wrap: false });
+      window.katex.render(tex, scratch, {
+        macros: plain.macros, displayMode: isDisp, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false, errorColor: "var(--error)"
+      });
+      rendered = !!scratch.firstElementChild;
+    } catch (_) {}
+  }
+  if (rendered && scratch.firstElementChild) {
+    scratch.firstElementChild.setAttribute("data-ac-tex", tex);
+    scratch.firstElementChild.setAttribute("data-ac-display", isDisp ? "1" : "0");
+    node.replaceWith(scratch.firstElementChild);
+  }
+}
+
+function syncNotationToggleBtn() {
+  document.documentElement.setAttribute("data-notation-mode", notationMode);
+  var btn = document.getElementById("ac-notation-toggle");
+  if (!btn) return;
+  var isExp = notationMode === "expanded";
+  btn.setAttribute("aria-pressed", isExp ? "true" : "false");
+  btn.classList.toggle("is-expanded", isExp);
+  var lbl = btn.querySelector(".notation-label");
+  if (lbl) lbl.textContent = isExp ? "Expanded" : "Compact";
+}
+
+function setNotationMode(nextMode, persist) {
+  notationMode = nextMode === "expanded" ? "expanded" : "compact";
+  if (persist !== false) {
+    try { localStorage.setItem(NOTATION_MODE_KEY, notationMode); } catch (_) {}
+  }
+  syncNotationToggleBtn();
+  var openPop = document.querySelector(".ac-sym-pop");
+  if (openPop) openPop.hidden = true;
+  document.querySelectorAll("details:not([open])").forEach(function (d) {
+    if (d.dataset) d.dataset.acMathStale = "1";
+  });
+  var nodes = Array.from(document.querySelectorAll("[data-ac-tex]"));
+  for (var i = 0; i < nodes.length; i++) {
+    if (isInsideClosedDetailsBody(nodes[i])) continue;
+    rerenderFormulaNode(nodes[i]);
+  }
+  if (typeof window.Autocrank.relayoutDiagrams === "function") {
+    try { window.Autocrank.relayoutDiagrams(document.body); } catch (_) {}
+  }
+  try {
+    document.dispatchEvent(new CustomEvent("autocrank:notation-mode-changed", { detail: { mode: notationMode } }));
+    document.dispatchEvent(new CustomEvent("autocrank:math-rendered", { detail: { target: document.body, notationMode: notationMode } }));
+  } catch (_) {}
+}
 
 function applyRailState(side, hidden, persist) {
   document.documentElement.removeAttribute("data-boot-hide-" + side);
@@ -606,13 +895,21 @@ document.addEventListener("keydown", function (e) {
     }
     return;
   }
-  if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "[" || e.key === "]")) {
+  if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "[" || e.key === "]" || (e.shiftKey && e.key === "E"))) {
     var t = e.target;
     var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
-    var openDlg2 = document.querySelector("dialog[open]");
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable) || openDlg2) {
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) {
       return;
     }
+    if (e.shiftKey && e.key === "E") {
+      if (document.getElementById("ac-notation-toggle")) {
+        e.preventDefault();
+        setNotationMode(notationMode === "expanded" ? "compact" : "expanded", true);
+      }
+      return;
+    }
+    var openDlg2 = document.querySelector("dialog[open]");
+    if (openDlg2) return;
     if (document.querySelector(".shell-3col")) {
       e.preventDefault();
       toggleRail(e.key === "[" ? "left" : "right");
@@ -860,6 +1157,20 @@ document.addEventListener("toggle", function (e) {
     d.dataset.acMathDone = "1";
     renderAutocrankMath(d);
   }
+  if (d.dataset && d.dataset.acMathStale === "1") {
+    delete d.dataset.acMathStale;
+    var staleNodes = Array.from(d.querySelectorAll("[data-ac-tex]"));
+    for (var si = 0; si < staleNodes.length; si++) {
+      if (!isInsideClosedDetailsBody(staleNodes[si])) rerenderFormulaNode(staleNodes[si]);
+    }
+    if (typeof window.Autocrank.relayoutDiagrams === "function") {
+      try { window.Autocrank.relayoutDiagrams(d); } catch (_) {}
+    }
+  } else if (d.querySelector && d.querySelector('[data-cd-needs-layout="1"]')) {
+    if (typeof window.Autocrank.relayoutDiagrams === "function") {
+      try { window.Autocrank.relayoutDiagrams(d); } catch (_) {}
+    }
+  }
   if (!d.classList || !d.classList.contains("pdf-drawer")) return;
   var fr = d.querySelector("iframe.pdf-frame[data-pdf-src]");
   if (fr && !fr.getAttribute("src")) {
@@ -1104,20 +1415,214 @@ document.addEventListener("DOMContentLoaded", function () {
     return symPop;
   }
 
-  function positionSymPop(el, pop) {
+  function fallbackEsc(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function positionSymPop(el, pop, ev) {
     var r = el.getBoundingClientRect();
     var vw = window.innerWidth || 1280;
-    var left = Math.max(10, Math.min(r.left, vw - 330));
-    var top = r.bottom + 6;
-    if (top + 130 > (window.innerHeight || 800)) top = Math.max(10, r.top - 120);
+    var vh = window.innerHeight || 800;
+    var pr = pop.getBoundingClientRect();
+    var pw = Math.max(160, Math.min(pr.width || 320, vw - 20));
+    var ph = Math.max(48, pr.height || 120);
+    var anchorX = (r.width > 360 && ev && typeof ev.clientX === "number") ? (ev.clientX - 24) : r.left;
+    var anchorBot = (r.height > 180 && ev && typeof ev.clientY === "number") ? (ev.clientY + 14) : (r.bottom + 6);
+    var anchorTop = (r.height > 180 && ev && typeof ev.clientY === "number") ? (ev.clientY - ph - 10) : (r.top - ph - 6);
+    var left = Math.max(10, Math.min(anchorX, vw - pw - 10));
+    var top = anchorBot;
+    if (top + ph > vh - 10) top = Math.max(10, anchorTop);
     pop.style.left = Math.round(left) + "px";
     pop.style.top = Math.round(top) + "px";
   }
 
+  function conventionsHrefForEntry(entry) {
+    if (!entry || !entry.key) return "";
+    var anchor = (entry.scope === "shared" ? "shared-conv-" : "conv-") + encodeURIComponent(entry.key);
+    var thread = entry.thread || (window.Autocrank.shellConfig && window.Autocrank.shellConfig.activeThread) || "";
+    if (!thread) return "";
+    var isStatic = document.body && document.body.getAttribute("data-static-export") === "1";
+    if (isStatic) {
+      var sel = document.querySelector('select[data-switch-thread="1"]');
+      var pref = (sel && sel.getAttribute("data-static-prefix")) || "";
+      return pref + "t/" + encodeURIComponent(thread) + "/ledger/index.html#" + anchor;
+    }
+    return "/t/" + encodeURIComponent(thread) + "/ledger#" + anchor;
+  }
+
+  function substitutePlaceholders(tex) {
+    var s = String(tex || ""), out = "";
+    for (var i = 0; i < s.length; i++) {
+      if (s.charAt(i) === "\\" && i + 1 < s.length) {
+        out += s.slice(i, i + 2);
+        i++;
+      } else if (s.charAt(i) === "#" && i + 1 < s.length && s.charAt(i + 1) === "#") {
+        out += "##";
+        i++;
+      } else if (s.charAt(i) === "#" && i + 1 < s.length && /[1-9]/.test(s.charAt(i + 1))) {
+        out += "{\\bullet}";
+        i++;
+      } else {
+        out += s.charAt(i);
+      }
+    }
+    return out;
+  }
+
+  function hasNestedExpandable(expandedTex, selfCmd, origins) {
+    if (!expandedTex) return false;
+    var cmds = scanTexCommands(expandedTex);
+    var ks = Object.keys(cmds);
+    for (var i = 0; i < ks.length; i++) {
+      var c = ks[i];
+      if (c === selfCmd) continue;
+      if (origins[c] && origins[c].expanded_tex) return true;
+    }
+    return false;
+  }
+
+  var popStack = [];
+  var popFullExpand = false;
+  var popAnchorEl = null;
+  var popLastEv = null;
+  var popContext = null;
+
+  function renderSymPopEntry(pop, item) {
+    var esc = (window.Autocrank.dom && window.Autocrank.dom.esc) || fallbackEsc;
+    var cmd = item.cmd;
+    var entry = item.entry;
+    var ctx = popContext || { baseMacros: window.Autocrank.macros || {}, extraOrigins: null };
+    var origins = Object.assign({}, (window.Autocrank.shellConfig && window.Autocrank.shellConfig.symbolOrigins) || {}, ctx.extraOrigins || {});
+    var nested = hasNestedExpandable(entry.expanded_tex, cmd, origins);
+
+    var crumbsHtml = "";
+    if (popStack.length > 1) {
+      crumbsHtml = '<div class="ac-sym-pop-crumbs">' + popStack.map(function (st, idx) {
+        if (idx === popStack.length - 1) return '<span class="mono">' + esc(st.cmd) + "</span>";
+        return '<button type="button" class="ac-sym-pop-crumb mono" data-pop-crumb="' + idx + '">' + esc(st.cmd) + "</button> &rsaquo; ";
+      }).join("") + "</div>";
+    }
+
+    var toggleHtml = nested
+      ? '<button type="button" class="ac-sym-pop-toggle" data-pop-full-toggle="1">' + (popFullExpand ? "One step" : "Expand all") + "</button>"
+      : "";
+    var headHtml = '<div class="ac-sym-pop-head">'
+      + '<span class="ac-sym-pop-cmd mono">' + esc(cmd) + "</span>"
+      + (entry.key && ("\\" + entry.key) !== cmd ? (' <span class="xs muted mono">' + esc(entry.key) + "</span>") : "")
+      + (entry.origin ? (' <span class="xs muted mono">(' + esc(entry.origin) + ")</span>") : "")
+      + toggleHtml
+      + "</div>";
+
+    var expHtml = entry.expanded_tex ? '<div class="ac-sym-pop-exp"></div>' : "";
+    var defHtml = entry.definition_html
+      ? ('<div class="ac-sym-pop-def">' + entry.definition_html + "</div>")
+      : (entry.definition ? ('<div class="ac-sym-pop-def">' + esc(entry.definition) + "</div>") : "");
+    var href = conventionsHrefForEntry(entry);
+    var footHtml = href
+      ? ('<div class="ac-sym-pop-foot small muted"><a href="' + esc(href) + '">Conventions &rarr;</a></div>')
+      : "";
+
+    pop.innerHTML = crumbsHtml + headHtml + expHtml + defHtml + footHtml;
+
+    if (entry.expanded_tex && window.katex && typeof window.katex.render === "function") {
+      var expEl = pop.querySelector(".ac-sym-pop-exp");
+      if (expEl) {
+        var previewTex = substitutePlaceholders(entry.expanded_tex);
+        var expMode = popFullExpand ? "expanded" : "compact";
+        var ok = false;
+        try {
+          var cfg = buildKatexConfig(ctx.baseMacros, ctx.extraOrigins, { wrap: !popFullExpand, mode: expMode, skipCmd: cmd });
+          window.katex.render(previewTex, expEl, {
+            macros: cfg.macros, displayMode: false, trust: cfg.trust, strict: cfg.strict, maxSize: 20, maxExpand: 500, throwOnError: true
+          });
+          ok = true;
+        } catch (_) {}
+        if (!ok) {
+          try {
+            var plain = buildKatexConfig(ctx.baseMacros, ctx.extraOrigins, { wrap: false, mode: expMode, skipCmd: cmd });
+            window.katex.render(previewTex, expEl, {
+              macros: plain.macros, displayMode: false, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false, errorColor: "var(--error)"
+            });
+          } catch (_) {
+            expEl.textContent = entry.expanded_tex;
+          }
+        }
+      }
+    }
+
+    var defEl = pop.querySelector(".ac-sym-pop-def");
+    if (defEl && typeof window.renderMathInElement === "function") {
+      try {
+        var dPlain = buildKatexConfig(ctx.baseMacros, ctx.extraOrigins, { wrap: false, mode: "compact", skipCmd: cmd });
+        window.renderMathInElement(defEl, {
+          delimiters: KATEX_DELIMS_FAST, macros: dPlain.macros, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false
+        });
+      } catch (_) {}
+    }
+
+    pop.hidden = false;
+    if (popAnchorEl) positionSymPop(popAnchorEl, pop, popLastEv);
+  }
+
+  var notBtn = document.getElementById("ac-notation-toggle");
+  if (notBtn) {
+    syncNotationToggleBtn();
+    notBtn.addEventListener("click", function () {
+      setNotationMode(notationMode === "expanded" ? "compact" : "expanded", true);
+    });
+  }
+
+  document.addEventListener("autocrank:notation-mode-changed", function () {
+    popStack = [];
+    popAnchorEl = null;
+    if (symPop) symPop.hidden = true;
+  });
+
+  document.addEventListener("click", function (ev) {
+    if (!symPop || symPop.hidden) return;
+    var t = ev.target;
+    if (!t || !t.closest || !t.closest(".ac-sym-pop")) return;
+    var toggleBtn = t.closest("[data-pop-full-toggle]");
+    if (toggleBtn && popStack.length) {
+      ev.preventDefault();
+      popFullExpand = !popFullExpand;
+      renderSymPopEntry(symPop, popStack[popStack.length - 1]);
+      return;
+    }
+    var crumbBtn = t.closest("[data-pop-crumb]");
+    if (crumbBtn) {
+      ev.preventDefault();
+      var idx = parseInt(crumbBtn.getAttribute("data-pop-crumb") || "0", 10);
+      if (idx >= 0 && idx < popStack.length) {
+        popStack = popStack.slice(0, idx + 1);
+        popFullExpand = false;
+        renderSymPopEntry(symPop, popStack[popStack.length - 1]);
+      }
+      return;
+    }
+    var nestedSym = t.closest("[data-ac-sym]");
+    if (nestedSym) {
+      var sid = nestedSym.getAttribute("data-ac-sym");
+      var hit = sid && symRegistry[sid];
+      if (hit && popStack.length < 8) {
+        ev.preventDefault();
+        popStack.push(hit);
+        popFullExpand = false;
+        renderSymPopEntry(symPop, hit);
+      }
+    }
+  });
+
   document.addEventListener("mouseover", function (ev) {
     var t = ev.target;
     if (!t || !t.closest) return;
-    var esc = (window.Autocrank.dom && window.Autocrank.dom.esc) || function (s) { return String(s || ""); };
+    if (t.closest(".ac-sym-pop")) return;
+    var esc = (window.Autocrank.dom && window.Autocrank.dom.esc) || fallbackEsc;
 
     var spoolA = t.closest("a.wikilink[data-spool-ref]");
     if (spoolA && !spoolA.closest("#lib-spools-detail")) {
@@ -1129,17 +1634,21 @@ document.addEventListener("DOMContentLoaded", function () {
       var spoolWantParent = spoolDlgHost || document.body;
       if (pop.parentNode !== spoolWantParent) spoolWantParent.appendChild(pop);
       var showItem = function (d) {
+        popStack = [];
+        popAnchorEl = spoolA;
+        popLastEv = ev;
         pop.innerHTML = '<div class="mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind || "spool") + "</div>"
           + '<div class="ac-sym-pop-title">' + esc(d.title || d.ref) + "</div>"
           + (d.statement_html ? ('<div class="ac-sym-pop-body">' + d.statement_html + "</div>") : "")
           + '<div class="small muted"><a href="/library/' + esc(d.ref) + '">Open in Library &rarr;</a></div>';
         pop.hidden = false;
-        positionSymPop(spoolA, pop);
+        positionSymPop(spoolA, pop, ev);
         if (typeof window.Autocrank.renderMath === "function") {
           var spoolMacros = {};
           var syms = (d && d.scope && Array.isArray(d.scope.symbols)) ? d.scope.symbols : [];
           syms.forEach(function (s) { if (s && s.stem && s.tex) spoolMacros["\\" + s.stem] = s.tex; });
           window.Autocrank.renderMath(pop, spoolMacros);
+          positionSymPop(spoolA, pop, ev);
         }
       };
       if (spoolItemCache[refStr]) { showItem(spoolItemCache[refStr]); return; }
@@ -1151,21 +1660,45 @@ document.addEventListener("DOMContentLoaded", function () {
       return;
     }
 
+    var symSpan = t.closest(".katex [data-ac-sym]");
+    if (symSpan) {
+      var sid = symSpan.getAttribute("data-ac-sym");
+      var hit = sid && symRegistry[sid];
+      if (hit) {
+        if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }
+        var popSym = ensureSymPop();
+        var dlgHost0 = symSpan.closest && symSpan.closest("dialog[open]");
+        var wantParent0 = dlgHost0 || document.body;
+        if (popSym.parentNode !== wantParent0) wantParent0.appendChild(popSym);
+        popStack = [hit];
+        popFullExpand = false;
+        popAnchorEl = symSpan;
+        popLastEv = ev;
+        popContext = resolveAncestorMathContext(symSpan);
+        renderSymPopEntry(popSym, hit);
+        return;
+      }
+    }
+
     var kEl = t.closest(".katex");
     if (kEl) {
-      var origins = (window.Autocrank.shellConfig && window.Autocrank.shellConfig.symbolOrigins) || {};
+      var ctx = resolveAncestorMathContext(kEl);
+      var globalMacros = window.Autocrank.macros || {};
+      var origins = Object.assign({}, (window.Autocrank.shellConfig && window.Autocrank.shellConfig.symbolOrigins) || {}, ctx.extraOrigins || {});
       var keys = Object.keys(origins);
       if (!keys.length) return;
       var ann = kEl.querySelector('annotation[encoding="application/x-tex"]');
       if (!ann) return;
-      var rawTex = ann.textContent || "";
+      var cmds = scanTexCommands(ann.textContent || "");
       var matched = [];
       for (var i = 0; i < keys.length; i++) {
         var cmd = keys[i];
         var entry = origins[cmd];
         if (!entry || typeof entry !== "object") continue;
-        var escCmd = cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        if (new RegExp(escCmd + "(?![A-Za-z])").test(rawTex)) matched.push(entry);
+        var fromExtra = !!(ctx.extraOrigins && Object.prototype.hasOwnProperty.call(ctx.extraOrigins, cmd));
+        var hasBase = !!(ctx.baseMacros && Object.prototype.hasOwnProperty.call(ctx.baseMacros, cmd));
+        if (!fromExtra && (!hasBase || ctx.baseMacros[cmd] !== globalMacros[cmd])) continue;
+        if (cmds[cmd]) matched.push({ cmd: cmd, entry: entry });
       }
       if (!matched.length) return;
       if (symHideTimer) { clearTimeout(symHideTimer); symHideTimer = null; }
@@ -1173,15 +1706,50 @@ document.addEventListener("DOMContentLoaded", function () {
       var dlgHost = kEl.closest && kEl.closest("dialog[open]");
       var wantParent = dlgHost || document.body;
       if (pop2.parentNode !== wantParent) wantParent.appendChild(pop2);
-      pop2.innerHTML = matched.slice(0, 3).map(function (m) {
+      if (matched.length === 1) {
+        popStack = [matched[0]];
+        popFullExpand = false;
+        popAnchorEl = kEl;
+        popLastEv = ev;
+        popContext = ctx;
+        renderSymPopEntry(pop2, matched[0]);
+        return;
+      }
+      popStack = [];
+      popAnchorEl = kEl;
+      popLastEv = ev;
+      popContext = ctx;
+      pop2.innerHTML = matched.slice(0, 4).map(function (m) {
+        var e = m.entry;
         return '<div class="ac-sym-pop-row">'
-          + '<span class="mono">\\' + esc(m.key) + "</span> "
-          + '<span>' + esc(m.definition || m.tex) + "</span>"
-          + (m.origin ? (' <span class="mono small muted">(' + esc(m.origin) + ")</span>") : "")
+          + '<span class="mono">' + esc(m.cmd) + "</span> "
+          + (e.expanded_tex ? ('<span class="ac-sym-pop-exp" data-row-exp="' + esc(e.expanded_tex) + '"></span> ') : "")
+          + (e.definition_html ? ('<span class="ac-sym-pop-def">' + e.definition_html + "</span>") : ('<span>' + esc(e.definition || e.tex) + "</span>"))
+          + (e.origin ? (' <span class="mono small muted">(' + esc(e.origin) + ")</span>") : "")
           + "</div>";
       }).join("");
+      var plainRow = buildKatexConfig(ctx.baseMacros, ctx.extraOrigins, { wrap: false, mode: "compact" });
+      if (window.katex && typeof window.katex.render === "function") {
+        pop2.querySelectorAll("[data-row-exp]").forEach(function (el) {
+          var rawE = el.getAttribute("data-row-exp") || "";
+          try {
+            window.katex.render(substitutePlaceholders(rawE), el, {
+              macros: plainRow.macros, displayMode: false, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false
+            });
+          } catch (_) { el.textContent = rawE; }
+        });
+      }
+      if (typeof window.renderMathInElement === "function") {
+        pop2.querySelectorAll(".ac-sym-pop-def").forEach(function (defEl) {
+          try {
+            window.renderMathInElement(defEl, {
+              delimiters: KATEX_DELIMS_FAST, macros: plainRow.macros, trust: false, maxSize: 20, maxExpand: 500, throwOnError: false
+            });
+          } catch (_) {}
+        });
+      }
       pop2.hidden = false;
-      positionSymPop(kEl, pop2);
+      positionSymPop(kEl, pop2, ev);
     }
   });
 
@@ -1190,6 +1758,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var rel = ev.relatedTarget;
     if (rel && (rel === symPop || (symPop.contains && symPop.contains(rel)))) return;
     if (ev.target && ev.target.closest && (ev.target.closest(".katex") || ev.target.closest("a.wikilink[data-spool-ref]"))) {
+      if (symHideTimer) clearTimeout(symHideTimer);
       symHideTimer = setTimeout(function () { if (symPop) symPop.hidden = true; }, 180);
     }
   });

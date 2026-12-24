@@ -186,6 +186,9 @@ pub(crate) fn run_check_command(
             katex_warnings.push(format!("conventions.toml: {w}"));
         }
     }
+    for w in crate::workspace_ops::lint_workspace_expanded_conventions(&ws, thread.as_deref()) {
+        katex_warnings.push(w);
+    }
 
     for (slug, td) in &ws.threads {
         if let Some(ref tf) = thread

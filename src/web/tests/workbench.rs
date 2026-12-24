@@ -2667,3 +2667,222 @@ async fn card_studio_structured_edit_conflict_lock_and_legacy_redirects() {
         .await;
     assert_eq!(r_locked.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn expanded_notation_merkle_locks_referee_manuscript_and_web_invariants() {
+    use crate::workspace::{ConventionEntryInput, remove_convention, upsert_convention_entry};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "langlands", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Equivalence", CardKind::Claim).unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Equivalence\"\nconventions = [\"cF\"]\n+++\n\n## Statement\n\nThere is a canonical functor $\\cF$.\n\n## Proof\n\nFollows directly from the definition of $\\cF$.\n",
+    )
+    .unwrap();
+
+    // 1. Before any `expanded_tex`, topbar omits `#ac-notation-toggle`.
+    let app = TestApp::local_edit(root);
+    let initial_board = app.get_ok("/t/t1/graph").await;
+    assert!(!initial_board.contains("id=\"ac-notation-toggle\""));
+
+    // 2. Create nested shorthands: cL -> LocSys, cI -> IndCoh(\cL), cF -> Fun(\cI, Vect).
+    upsert_convention_entry(
+        root,
+        None,
+        "cL",
+        ConventionEntryInput {
+            symbol: "",
+            definition: "Restricted local systems <script>alert(1)</script>",
+            tex: Some("\\mathcal{L}".into()),
+            expanded_tex: Some("\\mathrm{LocSys}_{\\check{G}}^{\\mathrm{restr}}(X)".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    upsert_convention_entry(
+        root,
+        Some("t1"),
+        "cI",
+        ConventionEntryInput {
+            symbol: "",
+            definition: "",
+            tex: Some("\\mathcal{I}".into()),
+            expanded_tex: Some("\\mathrm{IndCoh}_{\\mathrm{Nilp}}(\\cL)".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    upsert_convention_entry(
+        root,
+        Some("t1"),
+        "cF",
+        ConventionEntryInput {
+            symbol: "",
+            definition: "",
+            tex: Some("\\mathcal{F}".into()),
+            expanded_tex: Some("\\mathrm{Fun}(\\cI, \\mathrm{Vect})".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 3. Reject circular macro expansion and arity mismatch.
+    let cyc_err = upsert_convention_entry(
+        root,
+        None,
+        "cL",
+        ConventionEntryInput {
+            symbol: "",
+            definition: "",
+            tex: Some("\\mathcal{L}".into()),
+            expanded_tex: Some("\\mathrm{LocSys}(\\cF)".into()),
+            ..Default::default()
+        },
+    );
+    assert!(cyc_err.is_err(), "circular expanded_tex must be rejected");
+
+    let arity_err = upsert_convention_entry(
+        root,
+        Some("t1"),
+        "cBad",
+        ConventionEntryInput {
+            symbol: "",
+            definition: "",
+            tex: Some("\\mathcal{B}".into()),
+            expanded_tex: Some("\\mathrm{Bad}(#1)".into()),
+            ..Default::default()
+        },
+    );
+    assert!(arity_err.is_err(), "arity mismatch must be rejected");
+
+    // 4. Cannot delete `cI` while `cF.expanded_tex` references `\cI`.
+    let ws_before = Workspace::load(root).unwrap();
+    let hash_before = crate::merkle::compute_card_interface_hash(&ws_before, "t1", "c1");
+    assert!(
+        remove_convention(root, "t1", "cI").is_err(),
+        "deleting cI referenced by cF.expanded_tex must fail"
+    );
+
+    // 5. Blind referee prompt includes `expanded_tex` and transitive nested macros (`\cI`, `\cL`).
+    let (ref_prompt, _) =
+        crate::referee::compose_referee_packet(&ws_before, "t1", "c1", None).unwrap();
+    assert!(
+        ref_prompt.contains("\\mathrm{Fun}(\\cI, \\mathrm{Vect})"),
+        "referee prompt must include direct expanded_tex: {ref_prompt}"
+    );
+    assert!(
+        ref_prompt.contains("\\mathrm{IndCoh}_{\\mathrm{Nilp}}(\\cL)"),
+        "referee prompt must include transitive cI expansion: {ref_prompt}"
+    );
+    assert!(
+        ref_prompt.contains("\\mathrm{LocSys}_{\\check{G}}^{\\mathrm{restr}}(X)"),
+        "referee prompt must include transitive cL expansion: {ref_prompt}"
+    );
+
+    // 6. Lock `c1`, then verify editing transitive `cI.expanded_tex` is blocked by statement lock.
+    crate::workspace_ops::lock_card_statement(&ws_before, "t1", "c1", false).unwrap();
+    let lock_block = upsert_convention_entry(
+        root,
+        Some("t1"),
+        "cI",
+        ConventionEntryInput {
+            symbol: "",
+            definition: "",
+            tex: Some("\\mathcal{I}".into()),
+            expanded_tex: Some("\\mathrm{QCoh}(\\cL)".into()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        lock_block.is_err(),
+        "editing transitive cI.expanded_tex must be blocked while c1 is locked"
+    );
+    crate::workspace_ops::lock_card_statement(&ws_before, "t1", "c1", true).unwrap();
+
+    // 7. After unlocking, editing transitive `cI.expanded_tex` changes `c1`'s interface hash.
+    upsert_convention_entry(
+        root,
+        Some("t1"),
+        "cI",
+        ConventionEntryInput {
+            symbol: "",
+            definition: "",
+            tex: Some("\\mathcal{I}".into()),
+            expanded_tex: Some("\\mathrm{QCoh}(\\cL)".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ws_after = Workspace::load(root).unwrap();
+    let hash_after = crate::merkle::compute_card_interface_hash(&ws_after, "t1", "c1");
+    assert_ne!(
+        hash_before, hash_after,
+        "changing transitive cI.expanded_tex must change c1 interface hash"
+    );
+
+    // 8. Manuscript `notation = "compact"` vs `"expanded"` switches preamble macros & includes transitive `\cI`.
+    let mut manifest = crate::manuscript::PaperManifest {
+        title: "Langlands Notes".into(),
+        authors: vec![],
+        engine: crate::manuscript::ManuscriptEngine::Tex,
+        format: None,
+        notation: None,
+        abstract_prose: None,
+        sections: vec![crate::manuscript::PaperSection {
+            id: "s1".into(),
+            title: "Main".into(),
+            level: 1,
+            appendix: false,
+            items: vec![crate::manuscript::PaperItem::Card {
+                card: "t1/c1".into(),
+                mode: crate::manuscript::CardRenderMode::Full,
+                env: crate::manuscript::CardEnvKind::Auto,
+                display_title: None,
+                slot: None,
+                backing: vec![],
+            }],
+            subsections: vec![],
+        }],
+    };
+    let compact_macros = crate::manuscript::format::collect_manuscript_macros(&ws_after, &manifest);
+    assert_eq!(
+        compact_macros.macros.get("\\cF").map(String::as_str),
+        Some("\\mathcal{F}")
+    );
+    assert_eq!(
+        compact_macros.macros.get("\\cI").map(String::as_str),
+        Some("\\mathcal{I}")
+    );
+
+    manifest.notation = Some(crate::manuscript::NotationStyle::Expanded);
+    let exp_macros = crate::manuscript::format::collect_manuscript_macros(&ws_after, &manifest);
+    assert_eq!(
+        exp_macros.macros.get("\\cF").map(String::as_str),
+        Some("\\mathrm{Fun}(\\cI, \\mathrm{Vect})")
+    );
+    assert_eq!(
+        exp_macros.macros.get("\\cI").map(String::as_str),
+        Some("\\mathrm{QCoh}(\\cL)")
+    );
+
+    // 9. Web shell shows `#ac-notation-toggle`, sanitizes `definition_html`, and card modal emits `data-cm-origins`.
+    let board_html = app.get_ok("/t/t1/graph").await;
+    assert!(board_html.contains("id=\"ac-notation-toggle\""));
+    assert!(!board_html.contains("<script>alert(1)</script>"));
+    let modal_html = app.get_ok("/t/t1/c/c1/modal").await;
+    assert!(modal_html.contains("data-cm-origins=\"1\""));
+
+    // 10. Ledger form saves shorthand-only `expanded_tex` cleanly without requiring `definition`.
+    let save_resp = app
+        .post_form(
+            "/t/t1/conventions/save",
+            "csrf=test-csrf&scope=thread&key=cD&symbol=&definition=&katex_macro=%5CcD%3D%5Cmathcal%7BD%7D&expanded_tex=%5Cmathrm%7BDMod%7D",
+        )
+        .await;
+    assert_eq!(save_resp.status(), StatusCode::SEE_OTHER);
+    let ws_saved = Workspace::load(root).unwrap();
+    let cd = &ws_saved.threads["t1"].conventions.symbols["cD"];
+    assert_eq!(cd.normalized_expanded_tex(), Some("\\mathrm{DMod}"));
+}

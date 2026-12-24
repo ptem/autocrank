@@ -152,10 +152,7 @@ fn expand_in_thread_upstream(
 }
 
 fn conventions_match(a: &crate::model::Convention, b: &crate::model::Convention) -> bool {
-    a.symbol.trim() == b.symbol.trim()
-        && a.definition.trim() == b.definition.trim()
-        && a.source_notation.as_deref().map(str::trim)
-            == b.source_notation.as_deref().map(str::trim)
+    a.hashed_fields_match(b)
 }
 
 fn check_moved_files(
@@ -259,6 +256,17 @@ fn plan_conventions_and_sources(
             }
         }
     }
+    let src_eff: BTreeMap<String, &crate::model::Convention> = ws
+        .effective_conventions(src_thread)
+        .into_iter()
+        .map(|(k, (cv, _, _))| (k, cv))
+        .collect();
+    let seed_convs: Vec<String> = needed_convs.iter().cloned().collect();
+    needed_convs.extend(crate::conventions::resolve_expanded_transitive_keys(
+        &seed_convs,
+        &src_eff,
+        false,
+    ));
 
     let mut promoted_convs: Vec<String> = Vec::new();
     for ck in needed_convs {

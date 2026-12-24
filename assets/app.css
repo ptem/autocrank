@@ -671,6 +671,37 @@ html[data-theme="balmer"] .badge.muted   { border: 1px solid var(--border); }
   gap: 8px;
 }
 
+.btn-topbar-notation {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 140ms ease-out, border-color 140ms ease-out, background-color 140ms ease-out;
+}
+.btn-topbar-notation:hover {
+  color: var(--fg);
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.btn-topbar-notation.is-expanded {
+  color: var(--fg);
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+}
+.notation-glyph {
+  font-size: 12px;
+  line-height: 1;
+}
+
 .settings-nav-link {
   display: inline-flex;
   align-items: center;
@@ -703,6 +734,7 @@ html[data-theme="balmer"] .settings-nav-link.active { border-bottom-color: var(-
   .nav { gap: 2px; }
   .nav a { padding: 0 6px; font-size: 13px; }
   .settings-nav-label { display: none; }
+  .notation-label { display: none; }
 }
 
 .ro-strip {
@@ -13414,14 +13446,90 @@ textarea.ac-hl-ta::selection {
 .ac-sym-pop {
   position: fixed;
   z-index: 2600;
-  max-width: 320px;
-  padding: 8px 10px;
+  max-width: min(480px, calc(100vw - 24px));
+  padding: 8px 11px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--card);
   color: var(--fg);
   font-size: 12.5px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+.ac-sym-pop-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.ac-sym-pop-cmd {
+  font-weight: 600;
+  color: var(--fg);
+}
+.ac-sym-pop-toggle {
+  margin-left: auto;
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.ac-sym-pop-toggle:hover {
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+.ac-sym-pop-crumbs {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.ac-sym-pop-crumb {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.ac-sym-pop-crumb:hover {
+  text-decoration: underline;
+}
+.ac-sym-pop-exp {
+  padding: 4px 0 6px;
+  overflow-x: auto;
+  max-width: 100%;
+}
+.ac-sym-pop-def {
+  font-size: 12px;
+  color: var(--fg);
+}
+.ac-sym-pop-def p {
+  margin: 2px 0;
+}
+.ac-sym-pop-foot {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+html:not([data-notation-mode="expanded"]) .katex [data-ac-sym^="e"] {
+  border-bottom: 1px dotted color-mix(in srgb, var(--primary) 55%, transparent);
+  cursor: help;
+}
+.katex [data-ac-sym^="e"]:hover {
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  border-radius: 2px;
+  cursor: help;
+}
+.ac-sym-pop .katex [data-ac-sym^="e"] {
+  border-bottom: 1px dotted color-mix(in srgb, var(--primary) 55%, transparent);
+  cursor: pointer;
+}
+.conv-det-exp {
+  padding: 4px 0;
+  overflow-x: auto;
 }
 .ac-sym-pop-row {
   padding: 2px 0;
