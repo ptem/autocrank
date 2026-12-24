@@ -372,6 +372,9 @@ impl Workspace {
                 let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     continue;
                 };
+                if crate::conventions::is_generated_macros_sidecar(&fname) {
+                    continue;
+                }
                 let raw_text = crate::fsutil::read_regular_file_bounded(
                     &p,
                     crate::fsutil::MAX_WORKSPACE_TEXT_FILE_BYTES,

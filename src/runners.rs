@@ -1550,6 +1550,58 @@ pub(crate) async fn compile_pdf_cancellable(
     .await
 }
 
+fn sync_lab_macro_sidecar(
+    ws: &Workspace,
+    thread_slug: &str,
+    parent: &Path,
+    src_path: &Path,
+    is_typst: bool,
+) -> Result<()> {
+    let sidecar_name = if is_typst {
+        crate::conventions::LAB_MACROS_TYPST_FILENAME
+    } else {
+        crate::conventions::LAB_MACROS_TEX_FILENAME
+    };
+    let sidecar_path = parent.join(sidecar_name);
+    let existing_meta = std::fs::symlink_metadata(&sidecar_path).ok();
+    if let Some(ref md) = existing_meta
+        && md.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write generated macro sidecar through symlink `{}`",
+            sidecar_path.display()
+        );
+    }
+    let already_exists = existing_meta.as_ref().is_some_and(|m| m.is_file());
+    if !already_exists {
+        let src_text = std::fs::read_to_string(src_path).unwrap_or_default();
+        if !crate::conventions::source_references_macro_sidecar(&src_text, is_typst) {
+            return Ok(());
+        }
+    }
+    let mut macros = std::collections::BTreeMap::new();
+    for (key, (cv, _, _)) in ws.effective_conventions(thread_slug) {
+        if is_typst {
+            if let Some((name, exp)) = cv.effective_typst_macro(&key) {
+                macros.insert(name, exp);
+            }
+        } else if let Some((cmd, exp)) = cv.effective_tex_macro(&key) {
+            macros.insert(cmd, exp);
+        }
+    }
+    let rendered = if is_typst {
+        crate::conventions::render_typst_macro_defs(&macros)
+    } else {
+        crate::conventions::render_tex_macro_defs(&macros)
+    };
+    let unchanged = already_exists
+        && std::fs::read(&sidecar_path).is_ok_and(|existing| existing == rendered.as_bytes());
+    if !unchanged {
+        crate::fsutil::atomic_write_bytes(&sidecar_path, rendered.as_bytes())?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn compile_pdf_with_sandbox(
     ws: &Workspace,
     thread_slug: &str,
@@ -1590,6 +1642,7 @@ pub(crate) async fn compile_pdf_with_sandbox(
     }
     let guarded_fname = Path::new(".").join(fname);
     let is_typst = ext == "typ";
+    sync_lab_macro_sidecar(ws, thread_slug, parent, &src_path, is_typst)?;
     let cmd_parts = resolve_pdf_compiler_cmd(ws.resolve_pdf_compiler(thread), is_typst);
     crate::settings::verify_or_require_pdf_compiler_trust(&ws.root, &cmd_parts, is_typst)?;
     let (bin, args) = cmd_parts
@@ -4228,5 +4281,65 @@ Formalized in Lean.
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sync_lab_macro_sidecar_is_opt_in_excluded_from_notes_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "sidecar-test", "t1", VerificationMode::Informal)
+            .unwrap();
+        std::fs::write(
+            root.join("conventions.toml"),
+            "[symbols.cG]\ntex = \"G_p\"\n[symbols.pair]\nkatex_macro = [\"\\\\pair\", \"\\\\langle #1, #2 \\\\rangle\"]\n",
+        )
+        .unwrap();
+        let notes_dir = root.join("threads/t1/notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        let draft = notes_dir.join("draft.tex");
+        std::fs::write(
+            &draft,
+            "\\documentclass{article}\n% \\input{_autocrank_macros}\n\\begin{document}Hi\\end{document}\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        sync_lab_macro_sidecar(&ws, "t1", &notes_dir, &draft, false).unwrap();
+        assert!(
+            !notes_dir.join("_autocrank_macros.tex").exists(),
+            "commented-out reference must not generate sidecar"
+        );
+
+        std::fs::write(
+            &draft,
+            "\\documentclass{article}\n\\input{_autocrank_macros}\n\\begin{document}\\cG\\end{document}\n",
+        )
+        .unwrap();
+        sync_lab_macro_sidecar(&ws, "t1", &notes_dir, &draft, false).unwrap();
+        let sidecar = notes_dir.join("_autocrank_macros.tex");
+        let content = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(content.contains("\\providecommand{\\cG}{G_p}"));
+        assert!(content.contains("\\providecommand{\\pair}[2]{\\langle #1, #2 \\rangle}"));
+
+        // Generated sidecar must stay excluded from Workspace::load `td.notes`.
+        let ws2 = Workspace::load(root).unwrap();
+        assert!(
+            !ws2.threads["t1"]
+                .notes
+                .iter()
+                .any(|n| n.slug == "_autocrank_macros.tex")
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&sidecar).unwrap();
+            let target_outside = dir.path().join("outside.tex");
+            std::fs::write(&target_outside, "untouched").unwrap();
+            std::os::unix::fs::symlink(&target_outside, &sidecar).unwrap();
+            assert!(sync_lab_macro_sidecar(&ws, "t1", &notes_dir, &draft, false).is_err());
+            assert_eq!(
+                std::fs::read_to_string(&target_outside).unwrap(),
+                "untouched"
+            );
+        }
     }
 }

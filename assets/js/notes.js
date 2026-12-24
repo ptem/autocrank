@@ -901,6 +901,30 @@
     editor.addEventListener("select", captureEditorSelection);
     editor.addEventListener("mouseup", captureEditorSelection);
     editor.addEventListener("keyup", captureEditorSelection);
+    document.querySelectorAll("[data-lab-insert-macros]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var line = editorMode === "typst"
+          ? '#import "_autocrank_macros.typ": *\n'
+          : "\\input{_autocrank_macros}\n";
+        var val = editor.value || "";
+        if (val.indexOf("_autocrank_macros") !== -1) {
+          editor.focus();
+          return;
+        }
+        var insAt = 0;
+        if (editorMode === "tex") {
+          var bd = val.indexOf("\\begin{document}");
+          if (bd > 0) insAt = bd;
+        }
+        editor.value = val.slice(0, insAt) + line + val.slice(insAt);
+        editor.focus();
+        editor.selectionStart = editor.selectionEnd = insAt + line.length;
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+        if (window.Autocrank && typeof window.Autocrank.dirtyScope === "function") {
+          window.Autocrank.dirtyScope("notes", true);
+        }
+      });
+    });
     document.querySelectorAll("[data-lab-insert]").forEach(function (btn) {
       btn.addEventListener("mousedown", function (ev) { ev.preventDefault(); });
       btn.addEventListener("click", function () {
