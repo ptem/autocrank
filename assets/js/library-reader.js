@@ -1649,7 +1649,7 @@
             var badge = mounted
               ? '<span class="mono t-sub">mounted @' + esc(e.mounted_as.join(", @")) + "</span>"
               : '<span class="lib-txt-link live">Use</span>';
-            return '<button type="button" class="lib-spool-store-row" data-store-sha="' + esc(e.file_sha256) + '">'
+            return '<button type="button" class="lib-spool-store-row' + (mounted ? " is-mounted" : "") + '" data-store-sha="' + esc(e.file_sha256) + '"' + (mounted ? " disabled" : "") + ">"
               + '<span class="lib-spool-store-main"><strong class="truncate">' + esc(e.pack_name || e.file_sha256.slice(0, 12)) + "</strong>"
               + '<span class="mono subtle">' + esc(metaParts.join(" · ")) + "</span></span>"
               + badge + "</button>";
@@ -1663,7 +1663,7 @@
     if (spoolStoreList) {
       spoolStoreList.addEventListener("click", function (ev) {
         var btn = ev.target && ev.target.closest ? ev.target.closest("[data-store-sha]") : null;
-        if (!btn) return;
+        if (!btn || btn.disabled) return;
         var sha = btn.getAttribute("data-store-sha") || "";
         if (!sha) return;
         setSelectedSpoolFile(null);

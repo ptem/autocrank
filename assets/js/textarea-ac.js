@@ -57,6 +57,7 @@
     var inFence = false;
     var inInlineCode = false;
     var mathKind = null; // "$", "$$", "\\(", "\\[", "env"
+    var mathEnvName = "";
     var i = 0;
 
     // Leading +++ TOML frontmatter
@@ -114,7 +115,15 @@
           if (mathKind === "\\[" && nextC === "]") { mathKind = null; i += 2; continue; }
           if (mathKind === "env" && text.slice(i, i + 5) === "\\end{") {
             var cb = text.indexOf("}", i + 5);
-            if (cb > i && cb < limit) { mathKind = null; i = cb + 1; continue; }
+            if (cb > i && cb < limit) {
+              var endEnv = text.slice(i + 5, cb);
+              if (endEnv === mathEnvName) {
+                mathKind = null;
+                mathEnvName = "";
+              }
+              i = cb + 1;
+              continue;
+            }
           }
           i += 2;
           continue;
@@ -143,7 +152,7 @@
           if (bEnd > i && bEnd < limit) {
             var env = text.slice(i + 7, bEnd);
             if (/^(equation|align|alignat|gather|multline|CD)\*?$/.test(env)) {
-              mathKind = "env"; i = bEnd + 1; continue;
+              mathKind = "env"; mathEnvName = env; i = bEnd + 1; continue;
             }
           }
         }
@@ -584,6 +593,10 @@
       var out = [];
       if (inMath) {
         ((data && data.symbols) || []).forEach(function (s) {
+          if (s.source === "local") {
+            if (mode === "typst" && !s.typst_name && !s.typst) return;
+            if (mode !== "typst" && !s.tex) return;
+          }
           var effectiveKey = (s.adoption_status === "aliased" && s.adopted_key) ? s.adopted_key : s.stem;
           var typName = (s.typst_name || effectiveKey);
           var leadTxt = mode === "typst" ? typName : ("\\" + effectiveKey);

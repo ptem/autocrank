@@ -1,5 +1,5 @@
 (function () {
-  var cfg = { macros: {}, symbolOrigins: {}, activeThread: "", csrf: "", liveSync: false, swarmPoll: false, settingsJsUrl: "" };
+  var cfg = { macros: {}, symbolOrigins: {}, acConventions: [], activeThread: "", csrf: "", liveSync: false, swarmPoll: false, settingsJsUrl: "" };
   var cfgEl = document.getElementById("autocrank-shell-config");
   if (cfgEl) {
     try {
@@ -7,6 +7,7 @@
       if (p && typeof p === "object") {
         cfg.macros = (p.macros && typeof p.macros === "object") ? p.macros : {};
         cfg.symbolOrigins = (p.symbolOrigins && typeof p.symbolOrigins === "object") ? p.symbolOrigins : {};
+        cfg.acConventions = Array.isArray(p.acConventions) ? p.acConventions : [];
         cfg.activeThread = typeof p.activeThread === "string" ? p.activeThread : "";
         cfg.csrf = typeof p.csrf === "string" ? p.csrf : "";
         cfg.liveSync = !!p.liveSync; cfg.swarmPoll = !!p.swarmPoll;

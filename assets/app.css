@@ -13254,6 +13254,14 @@ textarea.ac-hl-ta::selection {
 .lib-spool-store-row.is-selected {
   background: var(--accent-bg);
 }
+.lib-spool-store-row.is-mounted,
+.lib-spool-store-row:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.lib-spool-store-row:disabled:hover {
+  background: transparent;
+}
 .lib-spool-store-main {
   display: flex;
   flex-direction: column;
