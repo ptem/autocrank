@@ -274,7 +274,7 @@ async fn suspect_excerpt_blocks_verification_and_read_only_rejects_mutations() {
     assert_eq!(
         app.post_form(
             &format!("/library/{sid}/e/{ex_slug}/suspect"),
-            "csrf=tok&suspect=1",
+            "csrf=tok&suspect=1&reason=Sign+error+in+Lemma+2",
         )
         .await
         .status(),
@@ -284,12 +284,26 @@ async fn suspect_excerpt_blocks_verification_and_read_only_rejects_mutations() {
     assert!(ws3.library.excerpts[&sid][&ex_slug].frontmatter.suspect);
 
     let smodal_html = app.get_ok("/t/t1/signoff-modal").await;
+    assert_eq!(
+        smodal_html.matches(r#"class="cb-modal-row""#).count(),
+        1,
+        "suspect + draft excerpt must render as one combined row in thread sign-off modal"
+    );
     assert!(smodal_html.contains("Suspect source"));
+    assert!(smodal_html.contains("Sign error in Lemma 2"));
     assert!(smodal_html.contains("Clear suspect"));
+    assert!(smodal_html.contains(r#"data-cb-armed="0""#));
+    assert!(smodal_html.contains(r#"data-cb-still-unverified="1""#));
     assert!(smodal_html.contains(&format!("/library/{sid}/e/{ex_slug}/suspect")));
     assert!(
         !smodal_html.contains("Mark verified"),
         "suspect excerpts must not offer Mark verified in sign-off modal"
+    );
+    let cmodal_html = app.get_ok("/t/t1/c/main-claim/signoff-modal").await;
+    assert_eq!(
+        cmodal_html.matches(r#"class="cb-modal-row""#).count(),
+        1,
+        "suspect + draft excerpt must render as one combined row in card sign-off modal"
     );
     let r_susp_verify = app
         .post_form_json(&format!("/library/{sid}/e/{ex_slug}/verify"), "csrf=tok")

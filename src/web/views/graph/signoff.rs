@@ -184,6 +184,29 @@ fn render_suspect_source_row(
         .get(sid)
         .map(|s| s.citation.as_str())
         .unwrap_or(sid);
+    let eff_status = ws.library.effective_excerpt_status(sid, ex);
+    let still_unverified = !eff_status.is_verified();
+    let unverified_badge = if still_unverified {
+        let bcls = match eff_status {
+            crate::library::EffectiveExcerptStatus::UnreadableReceipt => "error",
+            _ => "warning",
+        };
+        format!(
+            r#" <span class="badge {bcls} cb-modal-status-secondary">{}</span>"#,
+            escape_html(eff_status.short_label())
+        )
+    } else {
+        String::new()
+    };
+    let suspect_reason_html = ex_doc
+        .and_then(|d| crate::library::extract_latest_suspect_reason(&d.notes_section))
+        .map(|r| {
+            format!(
+                r#"<div class="cb-modal-row-meta small"><strong>Suspect reason:</strong> {}</div>"#,
+                escape_html(&r)
+            )
+        })
+        .unwrap_or_default();
     let via_html = via_origin
         .map(|o| {
             format!(
@@ -193,8 +216,13 @@ fn render_suspect_source_row(
         })
         .unwrap_or_default();
     let clear_btn = if !mode.is_read_only() {
+        let unv_attr = if still_unverified {
+            r#" data-cb-still-unverified="1""#
+        } else {
+            ""
+        };
         format!(
-            r#"<button type="button" class="cb-modal-verify-btn" data-cb-clear-suspect-url="/library/{s}/e/{e}/suspect">Clear suspect</button>"#,
+            r#"<button type="button" class="cb-modal-verify-btn" data-cb-clear-suspect-url="/library/{s}/e/{e}/suspect" data-cb-armed="0"{unv_attr}>Clear suspect</button>"#,
             s = escape_html(sid),
             e = escape_html(ex),
         )
@@ -221,11 +249,16 @@ fn render_suspect_source_row(
         ex,
         (!mode.is_static_export() && !thread_slug.is_empty()).then_some(thread_slug),
     ));
+    let tail_note = if still_unverified {
+        "Downstream frontier paused until cleared; excerpt still requires verification afterward."
+    } else {
+        "Downstream frontier paused until cleared."
+    };
     format!(
         r#"<div class="cb-modal-row">
   <div class="cb-modal-row-head">
     <div class="cb-modal-row-title-wrap">
-      <span class="badge error cb-modal-status">Suspect source</span>
+      <span class="badge error cb-modal-status">Suspect source</span>{unverified_badge}
       <span class="cb-modal-row-title">{title}</span>
       {via_html}
     </div>
@@ -234,7 +267,8 @@ fn render_suspect_source_row(
       {clear_btn}
     </div>
   </div>
-  <div class="cb-modal-row-meta small muted"><code>{s}#{e}</code>{pages} &middot; {cit} &middot; Downstream frontier paused until cleared.</div>
+  <div class="cb-modal-row-meta small muted"><code>{s}#{e}</code>{pages} &middot; {cit} &middot; {tail_note}</div>
+  {suspect_reason_html}
   {preview_html}
 </div>"#,
         title = escape_html(title),
@@ -273,7 +307,7 @@ fn collect_taint_signoff_rows(
             if entry.direct == direct_only
                 && entry.category == TaintCategory::SuspectSource
                 && let Some((ref sid, ref ex)) = entry.excerpt_ref
-                && seen.insert(format!("sus:{sid}#{ex}"))
+                && seen.insert(format!("ex:{sid}#{ex}"))
             {
                 let via = if direct_only {
                     None
@@ -343,7 +377,7 @@ pub fn render_signoff_modal_fragment(
                 true,
             );
 
-            let mut seen_inherited: BTreeSet<String> = BTreeSet::new();
+            let mut seen_inherited: BTreeSet<String> = seen_direct;
             let inherited_rows = collect_taint_signoff_rows(
                 ws,
                 thread,
@@ -437,7 +471,7 @@ pub(super) fn render_signoff_queue_modal(
         };
         let mut rows = Vec::new();
         for (sid, ex) in &item.suspect_excerpts {
-            if seen_global.insert(format!("sus:{sid}#{ex}")) {
+            if seen_global.insert(format!("ex:{sid}#{ex}")) {
                 rows.push(render_suspect_source_row(
                     ws,
                     &item.thread,

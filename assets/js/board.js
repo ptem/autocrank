@@ -1086,8 +1086,12 @@
     }
 
     // ---- Sign-off Queue Modal ----
+    var lastSignoffUrl = null;
+    var lastSignoffHeading = null;
     function openSignoffModal(url, heading) {
       if (!signoffModal || !modalBody) return;
+      lastSignoffUrl = url;
+      lastSignoffHeading = heading;
       var seq = ++signoffSeq;
       if (signoffAbort) { try { signoffAbort.abort(); } catch (_) {} signoffAbort = null; }
       var opts = { cache: "no-store" };
@@ -1097,7 +1101,7 @@
       }
       if (modalTitle) modalTitle.textContent = heading || "Human sign-off";
       modalBody.innerHTML = '<div class="cb-modal-empty small muted">Loading sign-off items\u2026</div>';
-      if (typeof signoffModal.showModal === "function") signoffModal.showModal();
+      if (!signoffModal.open && typeof signoffModal.showModal === "function") signoffModal.showModal();
       fetch(url, opts)
         .then(function (r) {
           return r.text().then(function (txt) {
@@ -1199,13 +1203,30 @@
             var cUrl = cBtn.getAttribute("data-cb-clear-suspect-url");
             var cRow = cBtn.closest(".cb-modal-row");
             setModalRowError(cRow, null);
+            if (cBtn.getAttribute("data-cb-armed") !== "1") {
+              cBtn.setAttribute("data-cb-armed", "1");
+              cBtn.textContent = "Confirm clear suspect";
+              cBtn.classList.add("danger");
+              if (cRow) {
+                var det = cRow.querySelector("details.cb-modal-preview");
+                if (det) det.open = true;
+              }
+              return;
+            }
+            var stillUnverified = cBtn.getAttribute("data-cb-still-unverified") === "1";
+            var clearSeq = signoffSeq;
             cBtn.disabled = true;
             cBtn.textContent = "Clearing\u2026";
             window.Autocrank.dom.postForm(cUrl, { csrf: DATA.csrf, suspect: "0" }, { headers: { "Accept": "application/json" } })
               .then(function (r) { if (!r.ok) throw new Error(r.error || ("HTTP " + r.status)); return r.data; })
               .then(function () {
                 ctx.markBoardReloadPending();
+                if (stillUnverified && lastSignoffUrl && signoffModal && signoffModal.open && clearSeq === signoffSeq) {
+                  openSignoffModal(lastSignoffUrl, lastSignoffHeading);
+                  return;
+                }
                 cBtn.textContent = "Cleared \u2713";
+                cBtn.classList.remove("danger");
                 if (cRow) {
                   cRow.classList.add("is-verified");
                   var badge = cRow.querySelector(".cb-modal-status");
@@ -1214,6 +1235,7 @@
               })
               .catch(function (err) {
                 cBtn.disabled = false;
+                cBtn.setAttribute("data-cb-armed", "1");
                 cBtn.textContent = "Retry clear";
                 setModalRowError(cRow, (err && err.message) ? err.message : "Clear suspect request failed.");
               });
