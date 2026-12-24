@@ -14,7 +14,7 @@ use crate::web::http::{
     form_error_response, html_partial_vary, is_partial_request, json_error, json_partial_vary,
     load_ws_api, load_ws_cached, verify_mutation, verify_mutation_json, wants_json,
 };
-use crate::web::state::AppState;
+use crate::web::state::{AppState, RequestCancelToken};
 use crate::web::types::percent_encode_query;
 use crate::web::urls;
 use crate::web::views::{self, LibraryViewOpts};
@@ -120,7 +120,7 @@ pub async fn api_spools_search_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SpoolSearchQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state).await?;
+    let spools_state = state.cached_spools_state();
     let spool_filter = q
         .spool
         .as_deref()
@@ -135,7 +135,8 @@ pub async fn api_spools_search_handler(
             "Invalid spool mount name",
         ));
     }
-    let query = q.q.as_deref().unwrap_or("").trim().to_string();
+    let query = q.q.as_deref().unwrap_or("").to_string();
+    let query_trimmed = query.trim().to_string();
     let filters = SpoolSearchFilters {
         kind: q
             .kind
@@ -152,48 +153,104 @@ pub async fn api_spools_search_handler(
     };
     let limit = q.limit.unwrap_or(50).clamp(1, 100);
     let offset = q.offset.unwrap_or(0).min(100_000);
-    let cw_bg = Arc::clone(&cw);
-    let state_bg = Arc::clone(&state);
-    let spool_bg = spool_filter.clone();
-    let query_bg = query.clone();
-    let filters_bg = filters.clone();
-    let page = tokio::task::spawn_blocking(move || {
-        search_spools_with(
-            &cw_bg.ws.spools,
-            spool_bg.as_deref(),
-            &query_bg,
-            &filters_bg,
-            offset,
-            limit,
-            |mount, _m, f| {
-                if let Ok(Some(reader_arc)) =
-                    state_bg.spool_readers.open_mounted(&cw_bg.ws.spools, mount)
-                {
-                    let guard = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    f(&guard);
-                }
-            },
-        )
-    })
-    .await
-    .map_err(|e| {
-        json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("task failed: {e}"),
-        )
-    })?;
+    let (cancel_tok, mut cancel_guard) = RequestCancelToken::new();
 
-    let ws = &cw.ws;
+    // Fast path: single-spool search checks out a pooled reader asynchronously (respecting
+    // connection permits and cancelling cleanly on drop before occupying a blocking thread).
+    let page = if let Some(ref mount) = spool_filter {
+        let state_p = Arc::clone(&state);
+        let sp_p = Arc::clone(&spools_state);
+        let m_p = mount.clone();
+        let pool_opt = tokio::task::spawn_blocking(move || {
+            state_p.spool_readers.pool_for_mounted(&sp_p, &m_p)
+        })
+        .await
+        .map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            )
+        })?
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(pool) = pool_opt {
+            let reader = pool
+                .checkout(false)
+                .await
+                .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let m_run = mount.clone();
+            let q_run = query.clone();
+            let f_run = filters.clone();
+            let tok_run = cancel_tok.clone();
+            let search_res = tokio::task::spawn_blocking(move || {
+                let Some(_sql_guard) = tok_run.register(reader.interrupt_handle()) else {
+                    return Err(anyhow::anyhow!("cancelled"));
+                };
+                reader.search_fts_filtered(&m_run, &q_run, &f_run, offset, limit)
+            })
+            .await
+            .map_err(|e| {
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("task failed: {e}"),
+                )
+            })?;
+            match search_res {
+                Ok(p) => p,
+                Err(e) if crate::spool::is_sqlite_interrupted(&e) || cancel_tok.is_cancelled() => {
+                    return Err(json_error(StatusCode::REQUEST_TIMEOUT, "Search cancelled"));
+                }
+                Err(_) => crate::spool::SpoolSearchPage::default(),
+            }
+        } else {
+            crate::spool::SpoolSearchPage::default()
+        }
+    } else {
+        let sp_bg = Arc::clone(&spools_state);
+        let state_bg = Arc::clone(&state);
+        let query_bg = query.clone();
+        let filters_bg = filters.clone();
+        let tok_bg = cancel_tok.clone();
+        tokio::task::spawn_blocking(move || {
+            search_spools_with(
+                &sp_bg,
+                None,
+                &query_bg,
+                &filters_bg,
+                offset,
+                limit,
+                |mount, _m, f| {
+                    if tok_bg.is_cancelled() {
+                        return;
+                    }
+                    if let Ok(Some(reader)) = state_bg.spool_readers.open_mounted(&sp_bg, mount)
+                        && let Some(_sql_guard) = tok_bg.register(reader.interrupt_handle())
+                    {
+                        f(&reader);
+                    }
+                },
+            )
+        })
+        .await
+        .map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            )
+        })?
+    };
+    cancel_guard.disarm();
+
     let rows: Vec<serde_json::Value> = page
         .hits
         .into_iter()
         .map(|h| {
-            let suspect = ws.spools.get_suspect(&h.mount, &h.id).is_some();
+            let suspect = spools_state.get_suspect(&h.mount, &h.id).is_some();
             serde_json::json!({
                 "mount": h.mount,
                 "id": h.id,
                 "ref": format!("@{}/{}", h.mount, h.id),
                 "kind": h.kind,
+                "spool_kind": h.spool_kind,
                 "title": h.title,
                 "locator": h.locator,
                 "state": h.state,
@@ -204,7 +261,7 @@ pub async fn api_spools_search_handler(
         })
         .collect();
     Ok(Json(serde_json::json!({
-        "query": query,
+        "query": query_trimmed,
         "spool": spool_filter,
         "kind": filters.kind,
         "chapter": filters.chapter,
@@ -230,7 +287,7 @@ pub async fn api_spools_facets_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SpoolFacetsQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state).await?;
+    let spools_state = state.cached_spools_state();
     let spool_filter = q
         .spool
         .as_deref()
@@ -247,8 +304,7 @@ pub async fn api_spools_facets_handler(
     }
     let query_bg =
         q.q.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
     let kind_bg = q
         .kind
@@ -262,64 +318,87 @@ pub async fn api_spools_facets_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let cw_bg = Arc::clone(&cw);
-    let state_bg = Arc::clone(&state);
-    let spool_bg = spool_filter.clone();
-    let payload = tokio::task::spawn_blocking(move || {
-        let mut kind_counts: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        let mut chap_counts: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        let mut chap_by_mount: std::collections::BTreeMap<String, Vec<(String, usize)>> =
-            std::collections::BTreeMap::new();
-        for mount in cw_bg.ws.spools.config.spools.keys() {
-            if spool_bg.as_deref().is_some_and(|f| f != mount.as_str()) {
-                continue;
+    let (cancel_tok, mut cancel_guard) = RequestCancelToken::new();
+
+    let target_mounts: Vec<String> = spools_state
+        .config
+        .spools
+        .keys()
+        .filter(|m| spool_filter.as_deref().is_none_or(|f| f == m.as_str()))
+        .cloned()
+        .collect();
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for mount in target_mounts {
+        let state_m = Arc::clone(&state);
+        let sp_m = Arc::clone(&spools_state);
+        let q_m = query_bg.clone();
+        let k_m = kind_bg.clone();
+        let c_m = chapter_bg.clone();
+        let tok_m = cancel_tok.clone();
+        join_set.spawn(async move {
+            let m_open = mount.clone();
+            let sp_open = Arc::clone(&sp_m);
+            let st_open = Arc::clone(&state_m);
+            let Ok(Ok(Some(pool))) = tokio::task::spawn_blocking(move || {
+                st_open.spool_readers.pool_for_mounted(&sp_open, &m_open)
+            })
+            .await
+            else {
+                return None;
+            };
+            let Ok(reader) = pool.checkout(true).await else {
+                return None;
+            };
+            let res = tokio::task::spawn_blocking(move || {
+                let _sql_guard = tok_m.register(reader.interrupt_handle())?;
+                reader
+                    .list_facets_filtered(q_m.as_deref(), k_m.as_deref(), c_m.as_deref())
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten()?;
+            Some((mount, res))
+        });
+    }
+
+    let mut kind_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut chap_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut chap_by_mount: std::collections::BTreeMap<String, Vec<(String, usize)>> =
+        std::collections::BTreeMap::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some((mount, f))) = res {
+            for (k, c) in f.kinds {
+                *kind_counts.entry(k).or_insert(0) += c;
             }
-            if let Ok(Some(reader_arc)) =
-                state_bg.spool_readers.open_mounted(&cw_bg.ws.spools, mount)
-            {
-                let guard = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(f) = guard.list_facets_filtered(
-                    query_bg.as_deref(),
-                    kind_bg.as_deref(),
-                    chapter_bg.as_deref(),
-                ) {
-                    for (k, c) in f.kinds {
-                        *kind_counts.entry(k).or_insert(0) += c;
-                    }
-                    let mut m_chaps = Vec::new();
-                    for (ch, c) in f.chapters {
-                        *chap_counts.entry(ch.clone()).or_insert(0) += c;
-                        m_chaps.push((ch, c));
-                    }
-                    if !m_chaps.is_empty() {
-                        m_chaps.sort_by_key(|a| a.0.to_ascii_lowercase());
-                        m_chaps.truncate(300);
-                        chap_by_mount.insert(mount.clone(), m_chaps);
-                    }
-                }
+            let mut m_chaps = Vec::new();
+            for (ch, c) in f.chapters {
+                *chap_counts.entry(ch.clone()).or_insert(0) += c;
+                m_chaps.push((ch, c));
+            }
+            if !m_chaps.is_empty() {
+                m_chaps.sort_by_key(|a| a.0.to_ascii_lowercase());
+                m_chaps.truncate(300);
+                chap_by_mount.insert(mount, m_chaps);
             }
         }
-        let mut kinds: Vec<(String, usize)> = kind_counts.into_iter().collect();
-        kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut chapters: Vec<(String, usize)> = chap_counts.into_iter().collect();
-        chapters.sort_by_key(|a| a.0.to_ascii_lowercase());
-        chapters.truncate(500);
-        serde_json::json!({
-            "kinds": kinds,
-            "chapters": chapters,
-            "chapters_by_mount": chap_by_mount,
-        })
-    })
-    .await
-    .map_err(|e| {
-        json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("task failed: {e}"),
-        )
-    })?;
-    Ok(Json(payload).into_response())
+    }
+    cancel_guard.disarm();
+
+    let mut kinds: Vec<(String, usize)> = kind_counts.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut chapters: Vec<(String, usize)> = chap_counts.into_iter().collect();
+    chapters.sort_by_key(|a| a.0.to_ascii_lowercase());
+    chapters.truncate(500);
+    Ok(Json(serde_json::json!({
+        "kinds": kinds,
+        "chapters": chapters,
+        "chapters_by_mount": chap_by_mount,
+    }))
+    .into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -334,10 +413,97 @@ pub async fn api_spools_suggest_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SpoolSuggestQuery>,
 ) -> Result<Response, Response> {
-    let cw = load_ws_cached(&state).await?;
     let raw_q = q.q.as_deref().unwrap_or("").trim().to_string();
     let lim = q.limit.unwrap_or(12).clamp(1, 25);
     let in_math = matches!(q.in_math.as_deref(), Some("1" | "true"));
+    let (cancel_tok, mut cancel_guard) = RequestCancelToken::new();
+
+    if !in_math {
+        let spools_state = state.cached_spools_state();
+        if spools_state.config.spools.is_empty() {
+            cancel_guard.disarm();
+            return Ok(Json(serde_json::json!({ "items": [], "symbols": [] })).into_response());
+        }
+        let sp_bg = Arc::clone(&spools_state);
+        let state_bg = Arc::clone(&state);
+        let tok_bg = cancel_tok.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            let with_cached =
+                |mount: &str,
+                 _m: &crate::model::SpoolMount,
+                 f: &mut dyn FnMut(&crate::spool::SpoolReader)| {
+                    if tok_bg.is_cancelled() {
+                        return;
+                    }
+                    if let Ok(Some(reader)) = state_bg.spool_readers.open_mounted(&sp_bg, mount)
+                        && let Some(_sql_guard) = tok_bg.register(reader.interrupt_handle())
+                    {
+                        f(&reader);
+                    }
+                };
+            let (mount_filter, inner_q) = if let Some((m, rest)) = raw_q.split_once('/') {
+                let m_clean = m.trim_start_matches('@');
+                if is_valid_spool_mount(m_clean) && sp_bg.get_mount(m_clean).is_some() {
+                    (Some(m_clean), rest.trim())
+                } else {
+                    (None, raw_q.trim_start_matches('@'))
+                }
+            } else {
+                let clean = raw_q.trim_start_matches('@');
+                if !clean.is_empty() && sp_bg.get_mount(clean).is_some() {
+                    (Some(clean), "")
+                } else {
+                    (None, clean)
+                }
+            };
+            let mut spool_hits =
+                suggest_spools_with(&sp_bg, mount_filter, inner_q, lim, with_cached);
+            if spool_hits.is_empty() && mount_filter.is_none() && inner_q.len() >= 2 {
+                let lower = inner_q.to_ascii_lowercase();
+                let mut prefix_matches = sp_bg
+                    .config
+                    .spools
+                    .keys()
+                    .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
+                if let Some(first) = prefix_matches.next()
+                    && prefix_matches.next().is_none()
+                {
+                    spool_hits =
+                        suggest_spools_with(&sp_bg, Some(first.as_str()), "", lim, with_cached);
+                }
+            }
+            let items: Vec<serde_json::Value> = spool_hits
+                .into_iter()
+                .map(|h| {
+                    serde_json::json!({
+                        "source": "spool",
+                        "mount": h.mount,
+                        "id": h.id,
+                        "ref": format!("@{}/{}", h.mount, h.id),
+                        "label": h.title,
+                        "kind": h.kind,
+                        "spool_kind": h.spool_kind,
+                        "locator": h.locator,
+                        "chapter": h.chapter,
+                        "state": h.state,
+                        "cite_key": h.cite_key,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "items": items, "symbols": [] })
+        })
+        .await
+        .map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            )
+        })?;
+        cancel_guard.disarm();
+        return Ok(Json(payload).into_response());
+    }
+
+    let cw = load_ws_cached(&state).await?;
     let active_thread = q
         .thread
         .as_deref()
@@ -346,21 +512,26 @@ pub async fn api_spools_suggest_handler(
         .map(str::to_string);
 
     if cw.ws.spools.config.spools.is_empty() {
+        cancel_guard.disarm();
         return Ok(Json(serde_json::json!({ "items": [], "symbols": [] })).into_response());
     }
 
     let cw_bg = Arc::clone(&cw);
     let state_bg = Arc::clone(&state);
+    let tok_bg = cancel_tok.clone();
     let payload = tokio::task::spawn_blocking(move || {
         let ws = &cw_bg.ws;
         let with_cached =
             |mount: &str,
              _m: &crate::model::SpoolMount,
              f: &mut dyn FnMut(&crate::spool::SpoolReader)| {
-                if let Ok(Some(reader_arc)) = state_bg.spool_readers.open_mounted(&ws.spools, mount)
+                if tok_bg.is_cancelled() {
+                    return;
+                }
+                if let Ok(Some(reader)) = state_bg.spool_readers.open_mounted(&ws.spools, mount)
+                    && let Some(_sql_guard) = tok_bg.register(reader.interrupt_handle())
                 {
-                    let guard = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    f(&guard);
+                    f(&reader);
                 }
             };
         let (mount_filter, inner_q) = if let Some((m, rest)) = raw_q.split_once('/') {
@@ -379,64 +550,13 @@ pub async fn api_spools_suggest_handler(
             }
         };
 
-        if in_math {
-            let eff_convs = active_thread
-                .as_deref()
-                .map(|th| ws.effective_conventions(th))
-                .unwrap_or_default();
-            let mut spool_syms =
-                suggest_spool_symbols_with(&ws.spools, inner_q, lim * 2, with_cached);
-            let mut eff_mount_filter = mount_filter;
-            if spool_syms.is_empty() && eff_mount_filter.is_none() && inner_q.len() >= 2 {
-                let lower = inner_q.to_ascii_lowercase();
-                let mut prefix_matches = ws
-                    .spools
-                    .config
-                    .spools
-                    .keys()
-                    .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
-                if let Some(first) = prefix_matches.next()
-                    && prefix_matches.next().is_none()
-                {
-                    eff_mount_filter = Some(first.as_str());
-                    spool_syms = suggest_spool_symbols_with(&ws.spools, "", lim * 2, with_cached);
-                }
-            }
-            let mut symbols = Vec::new();
-            for s in spool_syms {
-                if let Some(mf) = eff_mount_filter
-                    && s.mount != mf
-                {
-                    continue;
-                }
-                let cls =
-                    classify_symbol_adoption(&eff_convs, &s.mount, &s.stem, &s.tex, &s.definition);
-                symbols.push(serde_json::json!({
-                    "source": "spool",
-                    "mount": s.mount,
-                    "stem": s.stem,
-                    "tex": s.tex,
-                    "typst": s.typst,
-                    "definition": s.definition,
-                    "origin": format!("@{}/{}", s.mount, s.stem),
-                    "already_adopted": matches!(cls.status, "matched" | "aliased"),
-                    "adoption_status": cls.status,
-                    "adopted_key": cls.adopted_key,
-                    "adopted_shared": cls.adopted_shared,
-                    "local_tex": cls.local_tex,
-                    "local_definition": cls.local_def,
-                    "suggested_alias": suggest_spool_symbol_alias(&s.mount, &s.stem),
-                }));
-                if symbols.len() >= lim {
-                    break;
-                }
-            }
-            return serde_json::json!({ "items": [], "symbols": symbols });
-        }
-
-        let mut spool_hits =
-            suggest_spools_with(&ws.spools, mount_filter, inner_q, lim, with_cached);
-        if spool_hits.is_empty() && mount_filter.is_none() && inner_q.len() >= 2 {
+        let eff_convs = active_thread
+            .as_deref()
+            .map(|th| ws.effective_conventions(th))
+            .unwrap_or_default();
+        let mut spool_syms = suggest_spool_symbols_with(&ws.spools, inner_q, lim * 2, with_cached);
+        let mut eff_mount_filter = mount_filter;
+        if spool_syms.is_empty() && eff_mount_filter.is_none() && inner_q.len() >= 2 {
             let lower = inner_q.to_ascii_lowercase();
             let mut prefix_matches = ws
                 .spools
@@ -447,29 +567,40 @@ pub async fn api_spools_suggest_handler(
             if let Some(first) = prefix_matches.next()
                 && prefix_matches.next().is_none()
             {
-                spool_hits =
-                    suggest_spools_with(&ws.spools, Some(first.as_str()), "", lim, with_cached);
+                eff_mount_filter = Some(first.as_str());
+                spool_syms = suggest_spool_symbols_with(&ws.spools, "", lim * 2, with_cached);
             }
         }
-        let items: Vec<serde_json::Value> = spool_hits
-            .into_iter()
-            .map(|h| {
-                serde_json::json!({
-                    "source": "spool",
-                    "mount": h.mount,
-                    "id": h.id,
-                    "ref": format!("@{}/{}", h.mount, h.id),
-                    "label": h.title,
-                    "kind": h.kind,
-                    "spool_kind": h.spool_kind,
-                    "locator": h.locator,
-                    "chapter": h.chapter,
-                    "state": h.state,
-                    "cite_key": h.cite_key,
-                })
-            })
-            .collect();
-        serde_json::json!({ "items": items, "symbols": [] })
+        let mut symbols = Vec::new();
+        for s in spool_syms {
+            if let Some(mf) = eff_mount_filter
+                && s.mount != mf
+            {
+                continue;
+            }
+            let cls =
+                classify_symbol_adoption(&eff_convs, &s.mount, &s.stem, &s.tex, &s.definition);
+            symbols.push(serde_json::json!({
+                "source": "spool",
+                "mount": s.mount,
+                "stem": s.stem,
+                "tex": s.tex,
+                "typst": s.typst,
+                "definition": s.definition,
+                "origin": format!("@{}/{}", s.mount, s.stem),
+                "already_adopted": matches!(cls.status, "matched" | "aliased"),
+                "adoption_status": cls.status,
+                "adopted_key": cls.adopted_key,
+                "adopted_shared": cls.adopted_shared,
+                "local_tex": cls.local_tex,
+                "local_definition": cls.local_def,
+                "suggested_alias": suggest_spool_symbol_alias(&s.mount, &s.stem),
+            }));
+            if symbols.len() >= lim {
+                break;
+            }
+        }
+        serde_json::json!({ "items": [], "symbols": symbols })
     })
     .await
     .map_err(|e| {
@@ -478,6 +609,7 @@ pub async fn api_spools_suggest_handler(
             format!("task failed: {e}"),
         )
     })?;
+    cancel_guard.disarm();
 
     Ok(Json(payload).into_response())
 }
@@ -668,8 +800,7 @@ fn build_spool_item_json(
     let suspect_rec = ws.spools.get_suspect(mount, item_id);
 
     match state.spool_readers.open_mounted(&ws.spools, mount) {
-        Ok(Some(reader_arc)) => {
-            let reader = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Some(reader)) => {
             let Some(item) = reader
                 .get_item_loose(item_id)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1063,8 +1194,7 @@ fn load_spool_drawer_details(
     thread_slug: &str,
 ) -> SpoolDrawerDetails {
     let ref_str = format!("@{mount}/{item_id}");
-    if let Ok(Some(reader_arc)) = state.spool_readers.open_mounted(&ws.spools, mount) {
-        let reader = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(Some(reader)) = state.spool_readers.open_mounted(&ws.spools, mount) {
         if let Some(item) = reader.get_item_loose(item_id).ok().flatten() {
             let loc = reader.manifest().format_locator(&item);
             let upstream_url = reader.manifest().format_item_url(&item);
@@ -1854,36 +1984,29 @@ pub async fn adopt_spool_symbol_handler(
     let stem_t = body.stem.trim();
     let target_key = alias_opt.unwrap_or(stem_t);
     let eff_convs = ws.effective_conventions(&thread);
-    if let Ok(Some(reader_arc)) = state.spool_readers.open_mounted(&ws.spools, mount_t) {
-        let reader = reader_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(hits) = reader.suggest_symbols(mount_t, stem_t, 20)
-            && let Some(sym) = hits.into_iter().find(|s| s.stem == stem_t)
-        {
-            let cls = classify_symbol_adoption(
-                &eff_convs,
-                mount_t,
-                target_key,
-                &sym.tex,
-                &sym.definition,
-            );
-            if cls.status == "conflict" {
-                let suggested = suggest_spool_symbol_alias(mount_t, stem_t);
-                return Err((
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "ok": false,
-                        "conflict": true,
-                        "error": format!("Convention `\\{target_key}` already exists with a different definition"),
-                        "key": target_key,
-                        "local_tex": cls.local_tex,
-                        "local_definition": cls.local_def,
-                        "spool_tex": sym.tex,
-                        "spool_definition": sym.definition,
-                        "suggested_alias": suggested,
-                    })),
-                )
-                    .into_response());
-            }
+    if let Ok(Some(reader)) = state.spool_readers.open_mounted(&ws.spools, mount_t)
+        && let Ok(hits) = reader.suggest_symbols(mount_t, stem_t, 20)
+        && let Some(sym) = hits.into_iter().find(|s| s.stem == stem_t)
+    {
+        let cls =
+            classify_symbol_adoption(&eff_convs, mount_t, target_key, &sym.tex, &sym.definition);
+        if cls.status == "conflict" {
+            let suggested = suggest_spool_symbol_alias(mount_t, stem_t);
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "conflict": true,
+                    "error": format!("Convention `\\{target_key}` already exists with a different definition"),
+                    "key": target_key,
+                    "local_tex": cls.local_tex,
+                    "local_definition": cls.local_def,
+                    "spool_tex": sym.tex,
+                    "spool_definition": sym.definition,
+                    "suggested_alias": suggested,
+                })),
+            )
+                .into_response());
         }
     }
     let _g = state.evidence_lock.lock().await;

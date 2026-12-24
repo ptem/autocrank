@@ -1,15 +1,17 @@
 use crate::model::SpoolTaintEntry;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// SQLite `PRAGMA application_id` identifying `.spool` files (`"ACSP"` in ASCII).
 pub const SPOOL_APPLICATION_ID: i32 = 0x4143_5350;
 pub const READER_SCHEMA_MAJOR: u32 = 1;
-pub const READER_SCHEMA_MINOR: u32 = 1;
+pub const READER_SCHEMA_MINOR: u32 = 2;
 pub const SPOOL_HASH_SPEC: &str = "autocrank-merkle-v2";
 
-/// Canonical SQLite DDL for `.spool` v1.0.
-pub const SPOOL_SCHEMA_SQL: &str = r#"
+/// Canonical SQLite table DDL for `.spool` v1.2 (created before bulk insert; secondary indexes
+/// are applied afterwards via `SPOOL_SCHEMA_INDEXES_SQL` to avoid per-row B-tree split thrash).
+pub const SPOOL_SCHEMA_TABLES_SQL: &str = r#"
 CREATE TABLE manifest (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -37,7 +39,8 @@ CREATE TABLE scope_symbols (
 ) WITHOUT ROWID;
 
 CREATE TABLE items (
-    id             TEXT PRIMARY KEY,
+    seq            INTEGER PRIMARY KEY,
+    id             TEXT UNIQUE NOT NULL,
     slug           TEXT NOT NULL,
     kind           TEXT NOT NULL,
     title          TEXT NOT NULL,
@@ -52,13 +55,13 @@ CREATE TABLE items (
     scope_id       TEXT NOT NULL,
     locator        TEXT NOT NULL DEFAULT '',
     aliases_text   TEXT NOT NULL DEFAULT ''
-) WITHOUT ROWID;
+);
 
 CREATE TABLE bodies (
     item_id        TEXT PRIMARY KEY,
     proof_or_prose TEXT NOT NULL DEFAULT '',
     notes          TEXT NOT NULL DEFAULT ''
-) WITHOUT ROWID;
+);
 
 CREATE TABLE deps (
     from_id     TEXT NOT NULL,
@@ -67,18 +70,14 @@ CREATE TABLE deps (
     origin_id   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (from_id, to_id)
 ) WITHOUT ROWID;
-CREATE INDEX idx_deps_to ON deps(to_id);
 
 CREATE TABLE links (
     from_id     TEXT NOT NULL,
     to_id       TEXT NOT NULL,
-    relation    TEXT NOT NULL DEFAULT 'see_also',
+    relation    TEXT NOT NULL DEFAULT 'ref',
     anchor_text TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (from_id, to_id, relation)
 ) WITHOUT ROWID;
-CREATE INDEX idx_links_to ON links(to_id);
-CREATE INDEX idx_items_exp_kind ON items(exported, kind);
-CREATE INDEX idx_items_id_nocase ON items(id COLLATE NOCASE);
 
 CREATE TABLE external_refs (
     item_id   TEXT NOT NULL,
@@ -86,8 +85,6 @@ CREATE TABLE external_refs (
     ref_key   TEXT NOT NULL,
     PRIMARY KEY (authority, ref_key, item_id)
 ) WITHOUT ROWID;
-CREATE INDEX idx_ext_refs_item ON external_refs(item_id);
-CREATE INDEX idx_ext_refs_key_nocase ON external_refs(ref_key COLLATE NOCASE);
 
 CREATE TABLE retired (
     old_id       TEXT PRIMARY KEY,
@@ -98,20 +95,59 @@ CREATE TABLE retired (
 
 CREATE TABLE item_rank (
     item_id       TEXT PRIMARY KEY,
+    item_rowid    INTEGER NOT NULL DEFAULT 0,
+    exported      INTEGER NOT NULL DEFAULT 1,
+    kind          TEXT NOT NULL DEFAULT '',
+    kind_tier     INTEGER NOT NULL DEFAULT 0,
     in_degree     INTEGER NOT NULL DEFAULT 0,
     dep_in_degree INTEGER NOT NULL DEFAULT 0,
     chapter       TEXT NOT NULL DEFAULT ''
 ) WITHOUT ROWID;
-CREATE INDEX idx_item_rank_chapter ON item_rank(chapter, in_degree DESC);
 
 CREATE VIRTUAL TABLE fts USING fts5(
-    item_id UNINDEXED,
     title,
     aliases_text,
     statement,
+    facet_toks,
+    content='',
     tokenize='porter unicode61 remove_diacritics 2'
 );
 "#;
+
+/// Secondary indexes applied after bulk `INSERT` (before `ANALYZE` and `VACUUM`).
+pub const SPOOL_SCHEMA_INDEXES_SQL: &str = r#"
+CREATE INDEX idx_deps_to ON deps(to_id);
+CREATE INDEX idx_links_to ON links(to_id);
+CREATE INDEX idx_items_exp_kind ON items(exported, kind);
+CREATE INDEX idx_items_id_nocase ON items(id COLLATE NOCASE);
+CREATE INDEX idx_ext_refs_item ON external_refs(item_id);
+CREATE INDEX idx_ext_refs_key_nocase ON external_refs(ref_key COLLATE NOCASE);
+CREATE INDEX idx_item_rank_browse ON item_rank(kind_tier, in_degree DESC, item_rowid ASC) WHERE exported = 1;
+CREATE INDEX idx_item_rank_kind ON item_rank(kind, in_degree DESC, item_rowid ASC) WHERE exported = 1;
+CREATE INDEX idx_item_rank_chapter ON item_rank(chapter, kind_tier, in_degree DESC, item_rowid ASC) WHERE exported = 1;
+CREATE INDEX idx_item_rank_chap_knd ON item_rank(chapter, kind, in_degree DESC, item_rowid ASC) WHERE exported = 1;
+"#;
+
+/// Return true for auxiliary kinds deprioritized below main results in unfiltered browse.
+pub fn is_minor_browse_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "situation" | "remark" | "example" | "exercise"
+    )
+}
+
+/// Deterministic Porter-stemmer-invariant FTS5 token for a facet value (`'k'` for lowercased kind,
+/// `'c'` for exact chapter). Uses base-10 digits so Porter never strips alphabetic suffixes.
+pub fn fts_facet_token(prefix: char, value: &str) -> String {
+    let mut h = Sha256::new();
+    h.update([prefix as u8, b':']);
+    h.update(value.as_bytes());
+    let digest = h.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    let num = u64::from_le_bytes(bytes);
+    format!("{prefix}{num}")
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpoolManifest {

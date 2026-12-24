@@ -76,9 +76,12 @@ pub fn hash_file_sha256(path: &Path) -> Result<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BlobDigestCacheKey {
     path: PathBuf,
+    dev: u64,
     len: u64,
     mtime_secs: u64,
     mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: i64,
     ino: u64,
 }
 
@@ -93,17 +96,20 @@ fn blob_digest_cache_key(path: &Path) -> Result<BlobDigestCacheKey> {
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
     #[cfg(unix)]
-    let ino = {
+    let (dev, ino, ctime_secs, ctime_nanos) = {
         use std::os::unix::fs::MetadataExt;
-        md.ino()
+        (md.dev(), md.ino(), md.ctime(), md.ctime_nsec())
     };
     #[cfg(not(unix))]
-    let ino = 0u64;
+    let (dev, ino, ctime_secs, ctime_nanos) = (0u64, 0u64, 0i64, 0i64);
     Ok(BlobDigestCacheKey {
         path: canon,
+        dev,
         len: md.len(),
         mtime_secs,
         mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
         ino,
     })
 }
@@ -146,16 +152,32 @@ fn set_readonly_blob_mode(path: &Path) {
 }
 
 /// Copy a local `.spool` file into the content-addressed machine store (`0444`, atomic rename)
-/// and return `(sha256, dest_path)`.
+/// in a single streaming pass (computing SHA-256 while staging) and return `(sha256, dest_path)`.
 pub fn install_spool_file_into_store(src_path: &Path) -> Result<(String, PathBuf)> {
     if !src_path.is_file() {
         bail!("spool file `{}` does not exist", src_path.display());
     }
-    let sha = hash_file_sha256(src_path)?;
+    let store = spool_store_root()?;
+    let tmp_dir = store.join("tmp");
+    fs::create_dir_all(&tmp_dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)?;
+    let mut src = fs::File::open(src_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n])?;
+    }
+    tmp.as_file().sync_all()?;
+    let sha = hex::encode(hasher.finalize());
     let dest = spool_blob_path(&sha)?;
     if dest.is_file() {
-        // Verify existing blob integrity before trusting it.
-        if hash_file_sha256(&dest).ok().as_deref() == Some(sha.as_str()) {
+        if hash_file_sha256_cached(&dest).ok().as_deref() == Some(sha.as_str()) {
+            drop(tmp);
             return Ok((sha, dest));
         }
         #[cfg(unix)]
@@ -169,17 +191,6 @@ pub fn install_spool_file_into_store(src_path: &Path) -> Result<(String, PathBuf
         .parent()
         .ok_or_else(|| anyhow!("spool destination has no parent"))?;
     fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut src = fs::File::open(src_path)?;
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        tmp.write_all(&buf[..n])?;
-    }
-    tmp.as_file().sync_all()?;
     tmp.persist(&dest)
         .map_err(|e| anyhow!("persist spool blob: {}", e.error))?;
     set_readonly_blob_mode(&dest);
