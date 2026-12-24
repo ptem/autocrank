@@ -710,6 +710,11 @@
       }
     }
 
+    document.addEventListener("autocrank:notation-mode-changed", function () {
+      markOverfullDisplayMath();
+      if (ctx && typeof ctx.onMathTypeset === "function") ctx.onMathTypeset();
+    });
+
     function disconnectLayoutResizeObserver() {
       if (layoutResizeObserver) {
         try { layoutResizeObserver.disconnect(); } catch (_) {}

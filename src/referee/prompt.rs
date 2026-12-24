@@ -441,11 +441,8 @@ fn render_conventions_section(
                     cv.source_notation.as_deref(),
                     ctx.cited_sources.as_deref(),
                 );
-                let entry = format!(
-                    "`{k}` ({}): {}{scope}{src}",
-                    cv.display_symbol(k),
-                    cv.definition
-                );
+                let def_desc = super::defs::format_convention_def_with_expanded(cv);
+                let entry = format!("`{k}` ({}): {def_desc}{scope}{src}", cv.display_symbol(k),);
                 push_anchored_bullet(
                     out,
                     ctx.use_anchors.then_some(&mut *corpus),
@@ -1019,7 +1016,7 @@ fn render_convention_override_deltas(
             else {
                 continue;
             };
-            if local_cv.symbol == shared_cv.symbol && local_cv.definition == shared_cv.definition {
+            if local_cv.hashed_fields_match(shared_cv) {
                 continue;
             }
             let src = format_scoped_source_notation(
@@ -1029,7 +1026,10 @@ fn render_convention_override_deltas(
             );
             diffs_for_ck.push(format!(
                 "`{ck}` overridden in thread `{ot}` (`{}` := {}) vs cited-excerpt shared convention (`{}` := {}){src} — verify translation carefully",
-                local_cv.symbol, local_cv.definition, shared_cv.symbol, shared_cv.definition
+                local_cv.display_symbol(ck),
+                super::defs::format_convention_def_with_expanded(local_cv),
+                shared_cv.display_symbol(ck),
+                super::defs::format_convention_def_with_expanded(shared_cv)
             ));
         }
         if !diffs_for_ck.is_empty() {
@@ -1208,7 +1208,11 @@ fn render_excerpt_shared_convs(
                 cv.source_notation.as_deref(),
                 ctx.cited_sources.as_deref(),
             );
-            conv_lines.push(format!("`{ck}` ({}): {}{src}", cv.symbol, cv.definition));
+            conv_lines.push(format!(
+                "`{ck}` ({}): {}{src}",
+                cv.display_symbol(ck),
+                super::defs::format_convention_def_with_expanded(cv)
+            ));
         } else {
             conv_lines.push(format!("`{ck}` [MISSING SHARED CONVENTION]"));
         }
@@ -1253,27 +1257,20 @@ fn render_used_macro_expansions(
         return;
     }
 
-    let mut macro_map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut record = |cmd: &str, exp: &str, scope_label: String| {
-        if !used_cmds.contains(cmd) || exp.trim().is_empty() {
-            return;
-        }
-        let entries = macro_map.entry(cmd.to_string()).or_default();
-        if !entries
-            .iter()
-            .any(|(s, e)| s == &scope_label && e == exp.trim())
-        {
-            entries.push((scope_label, exp.trim().to_string()));
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    let mut push_conv_cand = |ck: &str, cv: &Convention, scope_label: String| {
+        if let Some((cmd, exp)) = cv.effective_tex_macro(ck) {
+            let formatted =
+                super::defs::format_macro_with_expanded(&exp, cv.normalized_expanded_tex());
+            candidates.push((cmd, formatted, scope_label));
         }
     };
 
     for (scope_opt, ck) in emitted_convs {
         match scope_opt {
             None => {
-                if let Some(cv) = ctx.ws.conventions.symbols.get(ck)
-                    && let Some((cmd, exp)) = cv.effective_tex_macro(ck)
-                {
-                    record(&cmd, &exp, "shared".into());
+                if let Some(cv) = ctx.ws.conventions.symbols.get(ck) {
+                    push_conv_cand(ck, cv, "shared".into());
                 }
             }
             Some(t) => {
@@ -1282,37 +1279,99 @@ fn render_used_macro_expansions(
                     .threads
                     .get(t)
                     .and_then(|td| td.conventions.symbols.get(ck))
-                    && let Some((cmd, exp)) = cv.effective_tex_macro(ck)
                 {
-                    record(&cmd, &exp, format!("thread `{t}`"));
+                    push_conv_cand(ck, cv, format!("thread `{t}`"));
                 }
             }
         }
     }
     for ck in excerpt_shared_convs {
-        if let Some(cv) = ctx.ws.conventions.symbols.get(ck)
-            && let Some((cmd, exp)) = cv.effective_tex_macro(ck)
-        {
-            record(&cmd, &exp, "shared".into());
+        if let Some(cv) = ctx.ws.conventions.symbols.get(ck) {
+            push_conv_cand(ck, cv, "shared".into());
         }
     }
-    // Also expand purely cosmetic shorthand macros (unhashed `tex`-only entries in thread/root)
-    // when they literally appear in the packet corpus.
-    for (k, (cv, is_shared, _)) in ctx.ws.effective_conventions(&ctx.thread.slug) {
-        if cv.is_cosmetic_only()
-            && let Some((cmd, exp)) = cv.effective_tex_macro(&k)
+    // Resolve transitive `expanded_tex` macros in their respective scopes so cross-thread
+    // Definition deps and shared excerpt conventions do not cross-contaminate scopes.
+    let mut seeds_by_thread: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut shared_seeds: Vec<String> = excerpt_shared_convs.iter().cloned().collect();
+    for (scope_opt, ck) in emitted_convs {
+        match scope_opt {
+            Some(t) => seeds_by_thread
+                .entry(t.clone())
+                .or_default()
+                .push(ck.clone()),
+            None => shared_seeds.push(ck.clone()),
+        }
+    }
+    let root_lookup: BTreeMap<String, &Convention> = ctx
+        .ws
+        .conventions
+        .symbols
+        .iter()
+        .map(|(k, cv)| (k.clone(), cv))
+        .collect();
+    for dep_k in
+        crate::conventions::resolve_expanded_transitive_keys(&shared_seeds, &root_lookup, false)
+    {
+        if let Some(cv) = root_lookup.get(&dep_k) {
+            push_conv_cand(&dep_k, cv, "shared".into());
+        }
+    }
+    for (th, seeds) in &seeds_by_thread {
+        let th_eff = ctx.ws.effective_conventions(th);
+        let th_lookup: BTreeMap<String, &Convention> = th_eff
+            .iter()
+            .map(|(k, (cv, _, _))| (k.clone(), *cv))
+            .collect();
+        for dep_k in crate::conventions::resolve_expanded_transitive_keys(seeds, &th_lookup, false)
         {
+            if let Some((cv, is_shared, _)) = th_eff.get(&dep_k) {
+                let lbl = if *is_shared {
+                    "shared".to_string()
+                } else {
+                    format!("thread `{th}`")
+                };
+                push_conv_cand(&dep_k, cv, lbl);
+            }
+        }
+    }
+    for (k, (cv, is_shared, _)) in ctx.ws.effective_conventions(&ctx.thread.slug) {
+        if cv.is_cosmetic_only() {
             let lbl = if is_shared {
                 "shared".to_string()
             } else {
                 format!("thread `{}`", ctx.thread.slug)
             };
-            record(&cmd, &exp, lbl);
+            push_conv_cand(&k, cv, lbl);
         }
     }
     for (sp_lbl, sym) in super::spools::collect_cited_spool_symbols(ctx, claim) {
         if !sym.tex.trim().is_empty() {
-            record(&format!("\\{}", sym.stem), &sym.tex, sp_lbl);
+            candidates.push((
+                format!("\\{}", sym.stem),
+                sym.tex.trim().to_string(),
+                sp_lbl,
+            ));
+        }
+    }
+
+    // Cycle-safe fixed-point expansion: if a used macro expands into another in-scope macro,
+    // include the nested macro in `used_cmds` as well.
+    let mut macro_map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for _ in 0..8 {
+        let before = used_cmds.len();
+        for (cmd, exp, scope_label) in &candidates {
+            if !used_cmds.contains(cmd.as_str()) || exp.trim().is_empty() {
+                continue;
+            }
+            let entries = macro_map.entry(cmd.clone()).or_default();
+            if !entries.iter().any(|(s, e)| s == scope_label && e == exp) {
+                entries.push((scope_label.clone(), exp.clone()));
+                collect_tex_control_sequences(exp, &mut used_cmds);
+            }
+        }
+        if used_cmds.len() == before {
+            break;
         }
     }
 

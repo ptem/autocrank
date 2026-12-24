@@ -828,6 +828,11 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                 .effective_typst_macro(&k)
                 .map(|(_, e)| e)
                 .unwrap_or_default();
+            let def_str = if cv.definition.trim().is_empty() {
+                cv.normalized_expanded_tex().unwrap_or("").to_string()
+            } else {
+                cv.definition.clone()
+            };
             symbols.insert(
                 k.clone(),
                 SpoolSymbol {
@@ -835,7 +840,7 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                     stem: k,
                     tex: tex_exp,
                     typst: typst_exp,
-                    definition: cv.definition.clone(),
+                    definition: def_str,
                 },
             );
         }
@@ -1238,7 +1243,8 @@ pub fn adopt_spool_symbol(
             .unwrap_or_else(|| existing.tex.clone().unwrap_or_default());
         let same_def = existing.definition.trim() == sym.definition.trim();
         let same_tex = existing_tex.trim() == tex_str;
-        if !same_def || !same_tex {
+        let has_expanded = existing.normalized_expanded_tex().is_some();
+        if !same_def || !same_tex || has_expanded {
             bail!(
                 "convention `{key}` already exists with a different definition; pass an explicit alias instead of overwriting it"
             );
@@ -1254,7 +1260,9 @@ pub fn adopt_spool_symbol(
             katex_macro: None,
             source_notation: None,
             tex: (!tex_str.is_empty()).then_some(tex_str.clone()),
+            expanded_tex: None,
             typst: (!typst_str.is_empty()).then_some(typst_str.clone()),
+            expanded_typst: None,
             origin: Some(format!("@{mount}/{stem}")),
         },
     )?;

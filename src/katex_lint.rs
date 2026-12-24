@@ -1272,6 +1272,14 @@ pub fn lint_katex_conventions(conv: &crate::model::ConventionsFile) -> Vec<Strin
                 out.push(format!("convention `{key}` tex expansion: {}", w.message));
             }
         }
+        if let Some(exp) = cv.normalized_expanded_tex() {
+            for w in lint_katex_math_expr(exp, false, 1) {
+                out.push(format!(
+                    "convention `{key}` expanded_tex expansion: {}",
+                    w.message
+                ));
+            }
+        }
     }
     out
 }

@@ -39,7 +39,9 @@ struct ConvShadowedShared {
     macro_cmd: Option<String>,
     macro_exp: Option<String>,
     tex: Option<String>,
+    expanded_tex: Option<String>,
     typst: Option<String>,
+    expanded_typst: Option<String>,
     origin: Option<String>,
 }
 
@@ -59,7 +61,9 @@ struct ConvItemPayload {
     macro_cmd: Option<String>,
     macro_exp: Option<String>,
     tex: Option<String>,
+    expanded_tex: Option<String>,
     typst: Option<String>,
+    expanded_typst: Option<String>,
     origin: Option<String>,
     shadowed_shared: Option<ConvShadowedShared>,
     cards: Vec<ConvCardRef>,
@@ -208,7 +212,9 @@ fn build_shadowed(
         macro_cmd: eff_mac.as_ref().map(|(k, _)| k.clone()),
         macro_exp: eff_mac.as_ref().map(|(_, v)| v.clone()),
         tex: cv.tex.clone(),
+        expanded_tex: cv.expanded_tex.clone(),
         typst: cv.typst.clone(),
+        expanded_typst: cv.expanded_typst.clone(),
         origin: cv.origin.clone(),
     }
 }
@@ -491,7 +497,9 @@ fn build_ledger_items_and_sources(
             macro_cmd: eff_mac.as_ref().map(|(k, _)| k.clone()),
             macro_exp: eff_mac.as_ref().map(|(_, v)| v.clone()),
             tex: cv.tex.clone(),
+            expanded_tex: cv.expanded_tex.clone(),
             typst: cv.typst.clone(),
+            expanded_typst: cv.expanded_typst.clone(),
             origin: cv.origin.clone(),
             shadowed_shared: shadowed.map(|s| build_shadowed(&key, s, ws, &td.slug, is_static)),
             cards,
@@ -1028,6 +1036,7 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     <input type="hidden" name="key" id="conv-edit-key" value="" />
     <input type="hidden" name="tex" id="conv-edit-tex" value="" />
     <input type="hidden" name="typst" id="conv-edit-typst" value="" />
+    <input type="hidden" name="expanded_typst" id="conv-edit-expanded-typst" value="" />
     <input type="hidden" name="origin" id="conv-edit-origin" value="" />
     <div class="conv-form-head">
       <code id="conv-edit-key-label"></code>
@@ -1037,14 +1046,17 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     <label>Symbol (TeX)
       <textarea name="symbol" id="conv-edit-symbol" rows="2" placeholder="$G$"></textarea>
     </label>
-    <label>Definition (KaTeX supported)
-      <textarea name="definition" id="conv-edit-def" rows="3" required></textarea>
+    <label>Definition (KaTeX supported; optional for macro shorthands)
+      <textarea name="definition" id="conv-edit-def" rows="3"></textarea>
     </label>
     <label>Source notation (optional)
       <input type="text" name="source_notation" id="conv-edit-src" placeholder="e.g. $I - T_G$ in Bourgain-Gamburd 2008 §2" />
     </label>
     <label>KaTeX macro (optional)
       <input type="text" name="katex_macro" id="conv-edit-macro" placeholder="\cL=\mathcal{{L}}" />
+    </label>
+    <label>Expanded TeX (optional, shown on hover and in Expanded mode)
+      <input type="text" name="expanded_tex" id="conv-edit-expanded-tex" class="mono" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})" />
     </label>
     <div class="conv-live-preview">
       <div class="conv-live-label">Live preview</div>
@@ -1077,14 +1089,17 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     <label>Symbol (TeX)
       <textarea name="symbol" id="conv-new-symbol" rows="2" placeholder="$g(G_p)$"></textarea>
     </label>
-    <label>Definition (KaTeX supported)
-      <textarea name="definition" id="conv-new-def" rows="3" placeholder="Self-contained mathematical definition" required></textarea>
+    <label>Definition (KaTeX supported; optional for macro shorthands)
+      <textarea name="definition" id="conv-new-def" rows="3" placeholder="Self-contained mathematical definition"></textarea>
     </label>
     <label>Source notation (optional)
       <input type="text" name="source_notation" id="conv-new-src" placeholder="e.g. girth(G) in Bourgain-Gamburd 2008 §2" />
     </label>
     <label>KaTeX macro (optional)
       <input type="text" name="katex_macro" id="conv-new-macro" placeholder="\cG=\mathcal{{G}}" />
+    </label>
+    <label>Expanded TeX (optional, shown on hover and in Expanded mode)
+      <input type="text" name="expanded_tex" id="conv-new-expanded-tex" class="mono" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})" />
     </label>
     <div class="conv-live-preview">
       <div class="conv-live-label">Live preview</div>

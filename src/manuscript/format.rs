@@ -128,33 +128,59 @@ pub fn is_valid_tex_macro_name(cmd: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-/// Detect the highest `#1`..`#9` parameter slot referenced in a TeX macro body (ignoring `##`).
-pub fn detect_tex_macro_arity(expansion: &str) -> u8 {
-    let bytes = expansion.as_bytes();
-    let mut i = 0usize;
-    let mut max_arg = 0u8;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'#' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'#' {
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
-                let n = bytes[i + 1] - b'0';
-                if n > max_arg {
-                    max_arg = n;
-                }
-                i += 2;
-                continue;
-            }
-        }
-        i += 1;
+/// Detect the highest `#1`..`#9` parameter slot referenced in a TeX macro body (ignoring `\#` and `##`).
+pub use crate::tex_scan::detect_tex_macro_arity;
+
+fn pick_manuscript_tex_macro(
+    key: &str,
+    cv: &crate::model::Convention,
+    notation: super::model::NotationStyle,
+) -> Option<(String, String, Option<String>)> {
+    let (cmd, compact) = cv.effective_tex_macro(key)?;
+    let expanded = cv.effective_expanded_tex_macro(key).map(|(_, e)| e);
+    let emitted = match notation {
+        super::model::NotationStyle::Expanded => expanded.clone().unwrap_or(compact),
+        super::model::NotationStyle::Compact => compact,
+    };
+    Some((cmd, emitted, expanded))
+}
+
+fn pick_manuscript_typst_macro(
+    key: &str,
+    cv: &crate::model::Convention,
+    notation: super::model::NotationStyle,
+) -> Option<(String, String)> {
+    let (name, compact) = cv.effective_typst_macro(key)?;
+    let emitted = match notation {
+        super::model::NotationStyle::Expanded => cv
+            .effective_expanded_typst_macro(key)
+            .map(|(_, e)| e)
+            .unwrap_or(compact),
+        super::model::NotationStyle::Compact => compact,
+    };
+    Some((name, emitted))
+}
+
+fn expand_thread_cited_keys(
+    ws: &Workspace,
+    th: &str,
+    cited: Option<&BTreeSet<String>>,
+) -> Option<BTreeSet<String>> {
+    let base = cited?;
+    if base.is_empty() {
+        return Some(BTreeSet::new());
     }
-    max_arg
+    let eff: BTreeMap<String, &crate::model::Convention> = ws
+        .effective_conventions(th)
+        .into_iter()
+        .map(|(k, (cv, _, _))| (k, cv))
+        .collect();
+    let seed: Vec<String> = base.iter().cloned().collect();
+    let mut closed = base.clone();
+    closed.extend(crate::conventions::resolve_expanded_transitive_keys(
+        &seed, &eff, true,
+    ));
+    Some(closed)
 }
 
 /// Collect `katex_macro` definitions referenced by cards placed in `manifest` (plus workspace-root
@@ -169,7 +195,8 @@ pub fn collect_manuscript_macros_with_backing(
     manifest: &PaperManifest,
     include_backing: bool,
 ) -> CollectedMacros {
-    let mut by_cmd: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let notation = manifest.effective_notation();
+    let mut by_cmd: BTreeMap<String, Vec<(String, String, Option<String>)>> = BTreeMap::new();
     let mut threads_touched: BTreeSet<String> = BTreeSet::new();
     let mut conv_keys_by_thread: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -200,13 +227,13 @@ pub fn collect_manuscript_macros_with_backing(
 
     // Always include workspace-root shared conventions if any card references them or for baseline notation.
     for (key, cv) in &ws.conventions.symbols {
-        if let Some((cmd, exp)) = cv.effective_tex_macro(key) {
+        if let Some((cmd, exp, sem_exp)) = pick_manuscript_tex_macro(key, cv, notation) {
             by_cmd
                 .entry(cmd)
                 .or_default()
-                .push(("shared".to_string(), exp));
+                .push(("shared".to_string(), exp, sem_exp));
         }
-        if let Some((tname, texp)) = cv.effective_typst_macro(key) {
+        if let Some((tname, texp)) = pick_manuscript_typst_macro(key, cv, notation) {
             typst_by_name
                 .entry(tname)
                 .or_default()
@@ -218,19 +245,24 @@ pub fn collect_manuscript_macros_with_backing(
         let Some(td) = ws.threads.get(th) else {
             continue;
         };
-        let cited = conv_keys_by_thread.get(th);
+        let cited_closed = expand_thread_cited_keys(ws, th, conv_keys_by_thread.get(th));
         for (key, cv) in &td.conventions.symbols {
-            let include =
-                cv.is_cosmetic_only() || cited.is_none_or(|s| s.is_empty() || s.contains(key));
-            if include && let Some((cmd_trim, exp_trim)) = cv.effective_tex_macro(key) {
+            let include = cv.is_cosmetic_only()
+                || cited_closed
+                    .as_ref()
+                    .is_none_or(|s| s.is_empty() || s.contains(key));
+            if include
+                && let Some((cmd_trim, exp_trim, sem_exp)) =
+                    pick_manuscript_tex_macro(key, cv, notation)
+            {
                 let entries = by_cmd.entry(cmd_trim).or_default();
                 // Thread override replaces workspace-root entry when this thread overrides root.
                 if ws.conventions.symbols.contains_key(key) {
-                    entries.retain(|(src, _)| src != "shared");
+                    entries.retain(|(src, _, _)| src != "shared");
                 }
-                entries.push((th.clone(), exp_trim));
+                entries.push((th.clone(), exp_trim, sem_exp));
             }
-            if include && let Some((tname, texp)) = cv.effective_typst_macro(key) {
+            if include && let Some((tname, texp)) = pick_manuscript_typst_macro(key, cv, notation) {
                 let entries = typst_by_name.entry(tname).or_default();
                 if ws.conventions.symbols.contains_key(key) {
                     entries.retain(|(src, _)| src != "shared");
@@ -247,9 +279,17 @@ pub fn collect_manuscript_macros_with_backing(
             continue;
         }
         let mut distinct: Vec<(String, String)> = Vec::new();
-        for (src, exp) in entries {
+        let mut distinct_sem: Vec<(String, String)> = Vec::new();
+        for (src, exp, sem_exp) in entries {
             if !distinct.iter().any(|(_, e)| e == &exp) {
-                distinct.push((src, exp));
+                distinct.push((src.clone(), exp.clone()));
+            }
+            let sem_label = match sem_exp {
+                Some(ref se) if se != &exp => format!("{exp} [expanded: {se}]"),
+                _ => exp,
+            };
+            if !distinct_sem.iter().any(|(_, e)| e == &sem_label) {
+                distinct_sem.push((src, sem_label));
             }
         }
         if distinct.len() > 1 {
@@ -257,13 +297,30 @@ pub fn collect_manuscript_macros_with_backing(
                 command: cmd.clone(),
                 expansions: distinct.clone(),
             });
+        } else if distinct_sem.len() > 1 {
+            out.conflicts.push(MacroConflict {
+                command: cmd.clone(),
+                expansions: distinct_sem,
+            });
         }
         if let Some((_, first_exp)) = distinct.into_iter().next() {
             out.macros.insert(cmd, first_exp);
         }
     }
     for (tname, entries) in typst_by_name {
-        if let Some((_, first_exp)) = entries.into_iter().next() {
+        let mut distinct: Vec<(String, String)> = Vec::new();
+        for (src, exp) in entries {
+            if !distinct.iter().any(|(_, e)| e == &exp) {
+                distinct.push((src, exp));
+            }
+        }
+        if distinct.len() > 1 && manifest.engine == ManuscriptEngine::Typst {
+            out.conflicts.push(MacroConflict {
+                command: format!("#let {tname}"),
+                expansions: distinct.clone(),
+            });
+        }
+        if let Some((_, first_exp)) = distinct.into_iter().next() {
             out.typst_macros.insert(tname, first_exp);
         }
     }
@@ -462,6 +519,57 @@ pub fn uses_ams_document_class(fmt: &ResolvedManuscriptFormat) -> bool {
     }
 }
 
+fn order_typst_macros_topologically(macros: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, exp) in macros {
+        let mut refs = BTreeSet::new();
+        let bytes = exp.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                let tok = &exp[start..i];
+                if tok != name && macros.contains_key(tok) {
+                    refs.insert(tok.to_string());
+                }
+            } else {
+                i += 1;
+            }
+        }
+        deps.insert(name.clone(), refs);
+    }
+    let mut remaining: BTreeSet<String> = macros.keys().cloned().collect();
+    let mut ordered = Vec::with_capacity(macros.len());
+    while !remaining.is_empty() {
+        let ready: Vec<String> = remaining
+            .iter()
+            .filter(|k| {
+                deps.get(*k)
+                    .is_none_or(|d| d.iter().all(|dep| !remaining.contains(dep)))
+            })
+            .cloned()
+            .collect();
+        if ready.is_empty() {
+            // Cycle fallback: emit remaining deterministically in lexical order.
+            for k in &remaining {
+                ordered.push((k.clone(), macros[k].clone()));
+            }
+            break;
+        }
+        for k in ready {
+            remaining.remove(&k);
+            ordered.push((k.clone(), macros[&k].clone()));
+        }
+    }
+    ordered
+}
+
 fn render_typst_preamble(
     manifest: &PaperManifest,
     fmt: &ResolvedManuscriptFormat,
@@ -491,7 +599,7 @@ fn render_typst_preamble(
             "// Shared macros from conventions.toml ({} symbol(s))",
             macros.typst_macros.len()
         ));
-        for (name, exp) in &macros.typst_macros {
+        for (name, exp) in order_typst_macros_topologically(&macros.typst_macros) {
             lines.push(format!("#let {name} = {exp}"));
         }
     }

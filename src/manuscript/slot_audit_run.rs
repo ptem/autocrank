@@ -174,10 +174,15 @@ fn collect_card_and_def_conventions(
             seen_bare.insert(key.to_string());
             key.to_string()
         };
+        let def_str = match c.normalized_expanded_tex() {
+            Some(exp) if c.definition.trim().is_empty() => format!("expanded: `{exp}`"),
+            Some(exp) => format!("{} [expanded: `{exp}`]", c.definition),
+            None => c.definition.clone(),
+        };
         convs.push((
             label,
-            c.symbol.clone(),
-            c.definition.clone(),
+            c.display_symbol(key),
+            def_str,
             c.source_notation.clone(),
         ));
     };

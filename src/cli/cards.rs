@@ -87,9 +87,15 @@ pub(crate) enum ConventionAction {
         /// Optional TeX macro expansion for `\<key>` (e.g. `\\mathcal{O}` for key `cO`)
         #[arg(long)]
         tex: Option<String>,
+        /// Optional expanded TeX meaning for a compact shorthand (Merkle-hashed when set)
+        #[arg(long = "expanded-tex")]
+        expanded_tex: Option<String>,
         /// Optional Typst macro expansion for `<key>`
         #[arg(long)]
         typst: Option<String>,
+        /// Optional expanded Typst meaning for a compact shorthand
+        #[arg(long = "expanded-typst")]
+        expanded_typst: Option<String>,
         /// Optional unhashed provenance ref (e.g. `@stacks/01MB`)
         #[arg(long)]
         origin: Option<String>,
@@ -820,6 +826,10 @@ fn print_convention_rows<'a>(
             .effective_tex_macro(k)
             .map(|(a, b)| format!(" [macro {a} -> {b}]"))
             .unwrap_or_default();
+        let exp = cv
+            .normalized_expanded_tex()
+            .map(|e| format!(" [expanded: {e}]"))
+            .unwrap_or_default();
         let s = cv
             .source_notation
             .as_deref()
@@ -827,7 +837,7 @@ fn print_convention_rows<'a>(
             .map(|x| format!(" [source: {}]", x.trim()))
             .unwrap_or_default();
         println!(
-            "  {k:<18} {}: {}{scope_lbl}{s}{m}",
+            "  {k:<18} {}: {}{scope_lbl}{s}{m}{exp}",
             cv.display_symbol(k),
             cv.definition
         );
@@ -1040,7 +1050,9 @@ pub(crate) fn run_convention_command(
             def,
             katex_macro,
             tex,
+            expanded_tex,
             typst,
+            expanded_typst,
             origin,
             source_notation,
         } => {
@@ -1060,7 +1072,9 @@ pub(crate) fn run_convention_command(
                 katex_macro: parsed_macro,
                 source_notation,
                 tex,
+                expanded_tex,
                 typst,
+                expanded_typst,
                 origin,
             };
             if shared {

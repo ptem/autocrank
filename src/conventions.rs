@@ -6,9 +6,10 @@
 //! for blind referees, fidelity audits, proving prompts, and context views.
 
 use crate::fsutil::{canonicalize_text, is_valid_default_key};
-use crate::model::{ConventionsFile, ExcerptFrontmatter, LibrarySource};
+use crate::model::{Convention, ConventionsFile, ExcerptFrontmatter, LibrarySource};
+use crate::tex_scan::{collect_tex_control_sequences, detect_tex_macro_arity};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// One curated cross-field `[defaults]` axis.
 #[derive(Debug, Clone, Copy)]
@@ -411,6 +412,183 @@ pub fn lint_defaults_map(scope_label: &str, defaults: &BTreeMap<String, String>)
     warnings
 }
 
+/// Validate `expanded_tex` / `expanded_typst` invariants on a single convention entry:
+/// - `expanded_tex` requires a base TeX macro (`tex` or `katex_macro`) and identical `#1..#9` arity.
+/// - `expanded_typst` requires a base `typst` binding.
+pub fn validate_expanded_fields(key: &str, cv: &Convention) -> Result<(), String> {
+    if let Some(exp_tex) = cv.normalized_expanded_tex() {
+        let Some((cmd, base_tex)) = cv.effective_tex_macro(key) else {
+            return Err(format!(
+                "convention `{key}` sets `expanded_tex` without a base TeX macro (`tex` or `katex_macro`)"
+            ));
+        };
+        let base_arity = detect_tex_macro_arity(&base_tex);
+        let exp_arity = detect_tex_macro_arity(exp_tex);
+        if base_arity != exp_arity {
+            return Err(format!(
+                "convention `{key}` (`{cmd}`) has arity mismatch: `tex` takes {base_arity} arg(s) but `expanded_tex` takes {exp_arity} arg(s)"
+            ));
+        }
+    }
+    if cv
+        .expanded_typst
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        && cv.effective_typst_macro(key).is_none()
+    {
+        return Err(format!(
+            "convention `{key}` sets `expanded_typst` without a base `typst` binding"
+        ));
+    }
+    Ok(())
+}
+
+/// Index effective conventions by their TeX control sequence (`"\\cmd" -> "key"`).
+pub fn build_tex_cmd_index<'a>(
+    effective: impl IntoIterator<Item = (&'a str, &'a Convention)>,
+) -> BTreeMap<String, String> {
+    let mut index = BTreeMap::new();
+    for (key, cv) in effective {
+        if let Some((cmd, _)) = cv.effective_tex_macro(key) {
+            index.insert(cmd, key.to_string());
+        }
+    }
+    index
+}
+
+fn direct_referenced_keys(
+    cv: &Convention,
+    key: &str,
+    prefer_expanded: bool,
+    cmd_index: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let body = if prefer_expanded {
+        cv.normalized_expanded_tex()
+            .map(str::to_string)
+            .or_else(|| cv.effective_tex_macro(key).map(|(_, exp)| exp))
+    } else {
+        cv.effective_tex_macro(key).map(|(_, exp)| exp)
+    };
+    let mut out = BTreeSet::new();
+    let Some(text) = body else {
+        return out;
+    };
+    let mut cmds = BTreeSet::new();
+    collect_tex_control_sequences(&text, &mut cmds);
+    for cmd in cmds {
+        if let Some(target_key) = cmd_index.get(&cmd) {
+            out.insert(target_key.clone());
+        }
+    }
+    out
+}
+
+/// Resolve the sorted transitive closure of convention keys referenced by `expanded_tex` chains
+/// starting from `seed_keys` (excluding `seed_keys` themselves). Cycle-safe via visited set.
+/// Only traverses out of a seed when that seed has non-empty `expanded_tex` (or when `traverse_tex`
+/// is true for manuscript macro collection).
+pub fn resolve_expanded_transitive_keys(
+    seed_keys: &[String],
+    effective: &BTreeMap<String, &Convention>,
+    traverse_tex: bool,
+) -> Vec<String> {
+    let cmd_index = build_tex_cmd_index(effective.iter().map(|(k, v)| (k.as_str(), *v)));
+    let seed_set: BTreeSet<&str> = seed_keys.iter().map(String::as_str).collect();
+    let mut visited: BTreeSet<String> = seed_keys.iter().cloned().collect();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for sk in seed_keys {
+        if let Some(cv) = effective.get(sk)
+            && (traverse_tex || cv.normalized_expanded_tex().is_some())
+        {
+            queue.push_back(sk.clone());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let Some(cv) = effective.get(&cur) else {
+            continue;
+        };
+        let mut deps = direct_referenced_keys(cv, &cur, true, &cmd_index);
+        if traverse_tex {
+            deps.extend(direct_referenced_keys(cv, &cur, false, &cmd_index));
+        }
+        for dep in deps {
+            if visited.insert(dep.clone()) {
+                queue.push_back(dep);
+            }
+        }
+    }
+    visited
+        .into_iter()
+        .filter(|k| !seed_set.contains(k.as_str()))
+        .collect()
+}
+
+/// Detect cycles in the effective macro expansion graph (preferring `expanded_tex`, falling back
+/// to `tex`). Returns deterministic cycle paths like `["a", "b", "a"]`.
+pub fn detect_macro_cycles(effective: &BTreeMap<String, &Convention>) -> Vec<Vec<String>> {
+    let cmd_index = build_tex_cmd_index(effective.iter().map(|(k, v)| (k.as_str(), *v)));
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, cv) in effective {
+        let deps = direct_referenced_keys(cv, key, true, &cmd_index);
+        if !deps.is_empty() {
+            adj.insert(key.clone(), deps.into_iter().collect());
+        }
+    }
+
+    let mut color: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+    let mut seen_cycles: BTreeSet<String> = BTreeSet::new();
+
+    for start in adj.keys() {
+        if color.get(start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        dfs_macro_cycles(
+            start,
+            &adj,
+            &mut color,
+            &mut stack,
+            &mut seen_cycles,
+            &mut cycles,
+        );
+    }
+    cycles
+}
+
+fn dfs_macro_cycles(
+    node: &str,
+    adj: &BTreeMap<String, Vec<String>>,
+    color: &mut BTreeMap<String, u8>,
+    stack: &mut Vec<String>,
+    seen_cycles: &mut BTreeSet<String>,
+    cycles: &mut Vec<Vec<String>>,
+) {
+    color.insert(node.to_string(), 1);
+    stack.push(node.to_string());
+    if let Some(neighbors) = adj.get(node) {
+        for next in neighbors {
+            match color.get(next).copied().unwrap_or(0) {
+                0 => dfs_macro_cycles(next, adj, color, stack, seen_cycles, cycles),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|s| s == next) {
+                        let mut cyc: Vec<String> = stack[pos..].to_vec();
+                        cyc.push(next.clone());
+                        let sig = cyc.join("->");
+                        if seen_cycles.insert(sig) {
+                            cycles.push(cyc);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    color.insert(node.to_string(), 2);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +676,67 @@ mod tests {
         let err_val = validate_default_assignment("frobenius", "geom", false).unwrap_err();
         assert!(err_val.contains("geometric"), "{err_val}");
         assert!(validate_default_assignment("custom_axis", "foo", true).is_ok());
+    }
+
+    #[test]
+    fn expanded_fields_validation_transitive_closure_and_cycle_detection() {
+        let orphan = Convention {
+            expanded_tex: Some("\\mathrm{IndCoh}".into()),
+            ..Default::default()
+        };
+        assert!(validate_expanded_fields("cI", &orphan).is_err());
+
+        let arity_bad = Convention {
+            tex: Some("\\mathcal{I}".into()),
+            expanded_tex: Some("\\mathrm{IndCoh}(#1)".into()),
+            ..Default::default()
+        };
+        assert!(validate_expanded_fields("cI", &arity_bad).is_err());
+
+        let arity_ok = Convention {
+            tex: Some("\\mathcal{I}(#1)".into()),
+            expanded_tex: Some("\\mathrm{IndCoh}_{\\mathrm{Nilp}}(#1)".into()),
+            ..Default::default()
+        };
+        assert!(validate_expanded_fields("IndCoh", &arity_ok).is_ok());
+
+        let c_l = Convention {
+            tex: Some("\\mathcal{L}".into()),
+            expanded_tex: Some("\\mathrm{LocSys}_{\\check{G}}(X)".into()),
+            ..Default::default()
+        };
+        let c_i = Convention {
+            tex: Some("\\mathcal{I}".into()),
+            expanded_tex: Some("\\mathrm{IndCoh}(\\cL)".into()),
+            ..Default::default()
+        };
+        let c_f = Convention {
+            tex: Some("\\mathcal{F}".into()),
+            expanded_tex: Some("\\mathrm{Fun}(\\cI, \\mathrm{Vect})".into()),
+            ..Default::default()
+        };
+        let eff = BTreeMap::from([
+            ("cL".to_string(), &c_l),
+            ("cI".to_string(), &c_i),
+            ("cF".to_string(), &c_f),
+        ]);
+        assert_eq!(
+            resolve_expanded_transitive_keys(&["cF".to_string()], &eff, false),
+            vec!["cI".to_string(), "cL".to_string()]
+        );
+        assert!(detect_macro_cycles(&eff).is_empty());
+
+        let cyc_a = Convention {
+            tex: Some("\\mathcal{A}".into()),
+            expanded_tex: Some("\\cB".into()),
+            ..Default::default()
+        };
+        let cyc_b = Convention {
+            tex: Some("\\cA".into()),
+            ..Default::default()
+        };
+        let cyc_eff = BTreeMap::from([("cA".to_string(), &cyc_a), ("cB".to_string(), &cyc_b)]);
+        let cycles = detect_macro_cycles(&cyc_eff);
+        assert_eq!(cycles.len(), 1, "{cycles:?}");
     }
 }

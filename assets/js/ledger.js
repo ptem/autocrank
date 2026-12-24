@@ -128,7 +128,7 @@
       if (!q) return true;
       var parts = [
         it.key, it.symbol_tex, it.definition_tex, it.source_notation_tex || "",
-        it.macro_cmd || "", it.macro_exp || "", it.origin || ""
+        it.macro_cmd || "", it.macro_exp || "", it.expanded_tex || "", it.origin || ""
       ];
       (it.excerpts || []).forEach(function (e) { parts.push(e.source_id, e.source_title, e.title); });
       (it.cards || []).forEach(function (c) { parts.push(c.thread, c.id, c.title); });
@@ -568,6 +568,11 @@
       ? '<div class="conv-det-sec"><div class="conv-det-label">TeX expansion</div><div class="small mono"><code>' +
         esc((cur.macro_cmd ? cur.macro_cmd + " -> " : "") + texExp) + '</code></div></div>'
       : "";
+    var expandedLineHtml = cur.expanded_tex
+      ? '<div class="conv-det-sec"><div class="conv-det-label">Expanded notation</div><div class="conv-det-exp">$' +
+        esc(cur.expanded_tex.replace(/(\\[#\\]|##)|#[1-9]/g, function (m, keep) { return keep || "{\\bullet}"; })) + '$</div><div class="xs mono muted"><code>' +
+        esc(cur.expanded_tex) + '</code></div></div>'
+      : "";
 
     var copyTexPayload = (cur.raw_symbol_tex && cur.raw_symbol_tex.trim()) ? cur.raw_symbol_tex : (texExp || cur.symbol_tex);
     var actionBtns =
@@ -628,7 +633,7 @@
       '</div>' +
       originHtml +
       '<div class="conv-det-def">' + cur.definition_html + '</div>' +
-      texLineHtml + shadowHtml + srcHtml +
+      texLineHtml + expandedLineHtml + shadowHtml + srcHtml +
       '<div class="conv-det-actions">' + actionBtns + '</div>' +
       '<div class="conv-det-sec conv-det-impact">' + impactHtml + '</div>';
 
@@ -739,10 +744,12 @@
     document.getElementById("conv-edit-file-label").textContent = fileLbl;
     var texHidden = document.getElementById("conv-edit-tex");
     var typstHidden = document.getElementById("conv-edit-typst");
+    var expTypstHidden = document.getElementById("conv-edit-expanded-typst");
     var originHidden = document.getElementById("conv-edit-origin");
     var originRow = document.getElementById("conv-edit-origin-row");
     if (texHidden) texHidden.value = src.tex || "";
     if (typstHidden) typstHidden.value = src.typst || "";
+    if (expTypstHidden) expTypstHidden.value = src.expanded_typst || "";
     if (originHidden) originHidden.value = src.origin || "";
     if (originRow) {
       if (src.origin) {
@@ -757,11 +764,13 @@
     var defEl = document.getElementById("conv-edit-def");
     var srcEl = document.getElementById("conv-edit-src");
     var macEl = document.getElementById("conv-edit-macro");
+    var expEl = document.getElementById("conv-edit-expanded-tex");
     symEl.value = (src.raw_symbol_tex !== undefined && src.raw_symbol_tex !== null) ? src.raw_symbol_tex : (src.symbol_tex || "");
     symEl.setAttribute("placeholder", (!symEl.value && src.macro_cmd) ? ("Auto-rendered from " + src.macro_cmd + " (optional override)") : "$G$");
     defEl.value = src.definition_tex || "";
     srcEl.value = src.source_notation_tex || "";
     macEl.value = (src.macro_cmd && src.macro_exp) ? (src.macro_cmd + "=" + src.macro_exp) : "";
+    if (expEl) expEl.value = src.expanded_tex || "";
 
     var subBtn = document.getElementById("conv-edit-submit");
     if (subBtn) subBtn.textContent = isNewOvr ? "Save override" : "Save";
@@ -1416,6 +1425,11 @@
   function resyncGutter() { syncGutterWidth(document.getElementById("conv-index-root")); }
   function scheduleGutterSync() { if (!gutterRaf) gutterRaf = requestAnimationFrame(function () { gutterRaf = 0; resyncGutter(); }); }
   window.addEventListener("resize", function () { var r = document.getElementById("conv-index-root"); if (r) r.dataset.gutterW = "0"; clearTimeout(gutterTimer); gutterTimer = setTimeout(resyncGutter, 100); });
+  document.addEventListener("autocrank:notation-mode-changed", function () {
+    var r = document.getElementById("conv-index-root");
+    if (r) r.dataset.gutterW = "0";
+    scheduleGutterSync();
+  });
   if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") document.fonts.ready.then(resyncGutter);
   function boot() {
     initSelection(); syncToolbar(); renderIndex();

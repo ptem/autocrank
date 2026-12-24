@@ -1293,21 +1293,13 @@ pub struct ConventionEntryInput<'a> {
     pub katex_macro: Option<(String, String)>,
     pub source_notation: Option<String>,
     pub tex: Option<String>,
+    pub expanded_tex: Option<String>,
     pub typst: Option<String>,
+    pub expanded_typst: Option<String>,
     pub origin: Option<String>,
 }
 
-pub(crate) fn upsert_convention_file_entry(
-    cpath: &Path,
-    key: &str,
-    input: ConventionEntryInput<'_>,
-) -> Result<()> {
-    let mut cf: ConventionsFile = if cpath.is_file() {
-        toml::from_str(&fs::read_to_string(cpath)?)
-            .with_context(|| format!("parse {}", cpath.display()))?
-    } else {
-        ConventionsFile::default()
-    };
+fn build_validated_convention(key: &str, input: ConventionEntryInput<'_>) -> Result<Convention> {
     let clean_macro = match input.katex_macro {
         Some((k, v)) => {
             let kt = k.trim();
@@ -1322,7 +1314,9 @@ pub(crate) fn upsert_convention_file_entry(
     let clean_opt =
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let clean_tex = clean_opt(input.tex);
+    let clean_expanded_tex = clean_opt(input.expanded_tex);
     let clean_typst = clean_opt(input.typst);
+    let clean_expanded_typst = clean_opt(input.expanded_typst);
     let clean_origin = clean_opt(input.origin);
     let clean_source = clean_opt(input.source_notation);
     let sym = input.symbol.trim();
@@ -1335,22 +1329,212 @@ pub(crate) fn upsert_convention_file_entry(
     if !def.is_empty() && sym.is_empty() && clean_tex.is_none() && clean_macro.is_none() {
         bail!("convention `{key}` with `--def` also requires `--symbol` or `--tex`");
     }
-    cf.symbols.insert(
-        key.to_string(),
-        Convention {
-            symbol: sym.to_string(),
-            definition: def.to_string(),
-            katex_macro: clean_macro,
-            source_notation: clean_source,
-            tex: clean_tex,
-            typst: clean_typst,
-            origin: clean_origin,
-            ..Default::default()
-        },
-    );
+    let cv = Convention {
+        symbol: sym.to_string(),
+        definition: def.to_string(),
+        katex_macro: clean_macro,
+        source_notation: clean_source,
+        tex: clean_tex,
+        expanded_tex: clean_expanded_tex,
+        typst: clean_typst,
+        expanded_typst: clean_expanded_typst,
+        origin: clean_origin,
+        ..Default::default()
+    };
+    crate::conventions::validate_expanded_fields(key, &cv).map_err(|e| anyhow!("{e}"))?;
+    Ok(cv)
+}
+
+pub(crate) fn upsert_convention_file_entry(
+    cpath: &Path,
+    key: &str,
+    input: ConventionEntryInput<'_>,
+) -> Result<()> {
+    let cv = build_validated_convention(key, input)?;
+    let mut cf: ConventionsFile = if cpath.is_file() {
+        toml::from_str(&fs::read_to_string(cpath)?)
+            .with_context(|| format!("parse {}", cpath.display()))?
+    } else {
+        ConventionsFile::default()
+    };
+    cf.symbols.insert(key.to_string(), cv);
     let body = toml::to_string_pretty(&cf)?;
     atomic_write_bytes(cpath, body.as_bytes())?;
     Ok(())
+}
+
+fn check_scope_macro_cycles<'a>(
+    scope_label: &str,
+    mut eff: BTreeMap<String, &'a Convention>,
+    key: &str,
+    candidate: &'a Convention,
+) -> Result<()> {
+    eff.insert(key.to_string(), candidate);
+    let cycles = crate::conventions::detect_macro_cycles(&eff);
+    if let Some(cyc) = cycles.first() {
+        bail!(
+            "circular macro expansion in {scope_label}: {}",
+            cyc.join(" -> ")
+        );
+    }
+    Ok(())
+}
+
+fn check_candidate_macro_cycles(
+    ws: &Workspace,
+    thread: Option<&str>,
+    key: &str,
+    candidate: &Convention,
+) -> Result<()> {
+    match thread {
+        Some(t) => {
+            let eff = ws
+                .effective_conventions(t)
+                .into_iter()
+                .map(|(k, (cv, _, _))| (k, cv))
+                .collect();
+            check_scope_macro_cycles(&format!("thread `{t}`"), eff, key, candidate)?;
+        }
+        None => {
+            let root_eff: BTreeMap<String, &Convention> = ws
+                .conventions
+                .symbols
+                .iter()
+                .map(|(k, cv)| (k.clone(), cv))
+                .collect();
+            check_scope_macro_cycles("shared conventions", root_eff, key, candidate)?;
+            for (th, td) in &ws.threads {
+                if td.conventions.symbols.contains_key(key) {
+                    continue;
+                }
+                let eff = ws
+                    .effective_conventions(th)
+                    .into_iter()
+                    .map(|(k, (cv, _, _))| (k, cv))
+                    .collect();
+                check_scope_macro_cycles(&format!("thread `{th}`"), eff, key, candidate)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn conv_closure_contains_key(
+    seed: &[String],
+    base_eff: &BTreeMap<String, &Convention>,
+    key: &str,
+    candidate_in_scope: Option<&Convention>,
+) -> bool {
+    if seed.iter().any(|c| c == key) {
+        return true;
+    }
+    if crate::conventions::resolve_expanded_transitive_keys(seed, base_eff, false)
+        .iter()
+        .any(|c| c == key)
+    {
+        return true;
+    }
+    if let Some(cand) = candidate_in_scope {
+        let mut next_eff = base_eff.clone();
+        next_eff.insert(key.to_string(), cand);
+        if crate::conventions::resolve_expanded_transitive_keys(seed, &next_eff, false)
+            .iter()
+            .any(|c| c == key)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_locked_cards_using_convention(
+    ws: &Workspace,
+    edit_thread: Option<&str>,
+    key: &str,
+    candidate: &Convention,
+) -> Vec<String> {
+    let root_map: BTreeMap<String, &Convention> = ws
+        .conventions
+        .symbols
+        .iter()
+        .map(|(k, cv)| (k.clone(), cv))
+        .collect();
+    let cand_for_thread = |th: &str| -> Option<&Convention> {
+        match edit_thread {
+            Some(et) if et == th => Some(candidate),
+            None if !ws
+                .threads
+                .get(th)
+                .is_some_and(|td| td.conventions.symbols.contains_key(key)) =>
+            {
+                Some(candidate)
+            }
+            _ => None,
+        }
+    };
+    let mut blocked = Vec::new();
+    for (th_slug, td) in &ws.threads {
+        let eff_map: BTreeMap<String, &Convention> = ws
+            .effective_conventions(th_slug)
+            .into_iter()
+            .map(|(k, (cv, _, _))| (k, cv))
+            .collect();
+        let cand_th = cand_for_thread(th_slug);
+        for (cid, ev) in &td.evidence {
+            if ev.locked_interface_hash.is_none() {
+                continue;
+            }
+            let Some(doc) = td.claims.get(cid) else {
+                continue;
+            };
+            let direct_or_exp =
+                conv_closure_contains_key(&doc.frontmatter.conventions, &eff_map, key, cand_th);
+            let via_def = !direct_or_exp
+                && doc.frontmatter.deps.iter().any(|d| {
+                    let (dt, dc) = crate::identifiers::parse_card_ref(th_slug, d);
+                    ws.card(dt, dc).is_some_and(|dep_doc| {
+                        if dep_doc.frontmatter.kind != CardKind::Definition {
+                            return false;
+                        }
+                        let dep_eff: BTreeMap<String, &Convention> = ws
+                            .effective_conventions(dt)
+                            .into_iter()
+                            .map(|(k, (cv, _, _))| (k, cv))
+                            .collect();
+                        conv_closure_contains_key(
+                            &dep_doc.frontmatter.conventions,
+                            &dep_eff,
+                            key,
+                            cand_for_thread(dt),
+                        )
+                    })
+                });
+            let via_excerpt = !direct_or_exp
+                && !via_def
+                && edit_thread.is_none()
+                && matches!(
+                    doc.frontmatter.kind,
+                    CardKind::Definition | CardKind::Example
+                )
+                && doc.frontmatter.sources.iter().any(|raw_src| {
+                    let (sid, ex_opt) = crate::library::parse_source_ref(raw_src);
+                    ex_opt
+                        .and_then(|ex_slug| ws.library.excerpts.get(sid)?.get(ex_slug))
+                        .is_some_and(|ex_doc| {
+                            conv_closure_contains_key(
+                                &ex_doc.frontmatter.conventions,
+                                &root_map,
+                                key,
+                                Some(candidate),
+                            )
+                        })
+                });
+            if direct_or_exp || via_def || via_excerpt {
+                blocked.push(format!("{th_slug}/{cid}"));
+            }
+        }
+    }
+    blocked
 }
 
 /// Add or update a symbol entry in `threads/<thread>/conventions.toml` (or root when `thread` is `None`).
@@ -1378,56 +1562,23 @@ pub fn upsert_convention_entry(
         }
         None => root.join("conventions.toml"),
     };
+    let candidate = build_validated_convention(key, input.clone())?;
     if let Ok(ws) = Workspace::load(root) {
+        check_candidate_macro_cycles(&ws, thread, key, &candidate)?;
         let prev_eff = match thread {
             Some(t) => ws.resolve_convention(t, key).map(|(c, _)| c),
             None => ws.conventions.symbols.get(key),
         };
-        let next_symbol = if !input.symbol.trim().is_empty() {
-            input.symbol.trim()
-        } else {
-            prev_eff.map(|c| c.symbol.as_str()).unwrap_or("")
+        let cmd_changed = prev_eff
+            .and_then(|p| p.effective_tex_macro(key))
+            .map(|(c, _)| c)
+            != candidate.effective_tex_macro(key).map(|(c, _)| c);
+        let may_affect_interface = match prev_eff {
+            Some(prev) => !prev.hashed_fields_match(&candidate) || cmd_changed,
+            None => candidate.effective_tex_macro(key).is_some(),
         };
-        let next_def = if !input.definition.trim().is_empty() {
-            input.definition.trim()
-        } else {
-            prev_eff.map(|c| c.definition.as_str()).unwrap_or("")
-        };
-        let next_sn = input
-            .source_notation
-            .as_deref()
-            .or_else(|| prev_eff.and_then(|c| c.source_notation.as_deref()));
-        let hashed_changed = match prev_eff {
-            Some(prev) => {
-                prev.symbol.trim() != next_symbol.trim()
-                    || prev.definition.trim() != next_def.trim()
-                    || prev.source_notation.as_deref().map(str::trim) != next_sn.map(str::trim)
-            }
-            None => false,
-        };
-        if hashed_changed {
-            let mut blocked = Vec::new();
-            for (th_slug, td) in &ws.threads {
-                for (cid, ev) in &td.evidence {
-                    if ev.locked_interface_hash.is_none() {
-                        continue;
-                    }
-                    let Some(doc) = td.claims.get(cid) else {
-                        continue;
-                    };
-                    let direct = doc.frontmatter.conventions.iter().any(|c| c == key);
-                    let via_def = doc.frontmatter.deps.iter().any(|d| {
-                        let (dt, dc) = crate::identifiers::parse_card_ref(th_slug, d);
-                        ws.card(dt, dc).is_some_and(|dep_doc| {
-                            dep_doc.frontmatter.kind == CardKind::Definition
-                                && dep_doc.frontmatter.conventions.iter().any(|c| c == key)
-                        })
-                    });
-                    if direct || via_def {
-                        blocked.push(format!("{th_slug}/{cid}"));
-                    }
-                }
-            }
+        if may_affect_interface {
+            let blocked = collect_locked_cards_using_convention(&ws, thread, key, &candidate);
             if !blocked.is_empty() {
                 bail!(
                     "cannot modify convention `{key}` while statement-locked card(s) depend on it ({}); unlock statement first",
@@ -1538,9 +1689,63 @@ fn check_convention_unused(ws: &Workspace, scope_thread: Option<&str>, key: &str
             }
         }
     }
-    if card_refs > 0 || excerpt_refs > 0 {
+    let mut expanded_refs: Vec<String> = Vec::new();
+    let check_scope_refs = |eff: BTreeMap<String, &Convention>, out: &mut Vec<String>| {
+        for (other_k, other_cv) in &eff {
+            if other_k == key || other_cv.normalized_expanded_tex().is_none() {
+                continue;
+            }
+            if crate::conventions::resolve_expanded_transitive_keys(
+                std::slice::from_ref(other_k),
+                &eff,
+                false,
+            )
+            .iter()
+            .any(|k| k == key)
+                && !out.contains(other_k)
+            {
+                out.push(other_k.clone());
+            }
+        }
+    };
+    if is_shared {
+        let root_map: BTreeMap<String, &Convention> = ws
+            .conventions
+            .symbols
+            .iter()
+            .map(|(k, cv)| (k.clone(), cv))
+            .collect();
+        check_scope_refs(root_map, &mut expanded_refs);
+        for (th, td) in &ws.threads {
+            if td.conventions.symbols.contains_key(key) {
+                continue;
+            }
+            let eff = ws
+                .effective_conventions(th)
+                .into_iter()
+                .map(|(k, (cv, _, _))| (k, cv))
+                .collect();
+            check_scope_refs(eff, &mut expanded_refs);
+        }
+    } else if let Some(thread) = scope_thread {
+        let eff = ws
+            .effective_conventions(thread)
+            .into_iter()
+            .map(|(k, (cv, _, _))| (k, cv))
+            .collect();
+        check_scope_refs(eff, &mut expanded_refs);
+    }
+    if card_refs > 0 || excerpt_refs > 0 || !expanded_refs.is_empty() {
+        let exp_suffix = if expanded_refs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " and referenced in `expanded_tex` of {}",
+                expanded_refs.join(", ")
+            )
+        };
         bail!(
-            "Cannot delete convention `{key}`: still referenced by {card_refs} card(s) and {excerpt_refs} excerpt(s)"
+            "Cannot delete convention `{key}`: still referenced by {card_refs} card(s) and {excerpt_refs} excerpt(s){exp_suffix}"
         );
     }
     Ok(false)

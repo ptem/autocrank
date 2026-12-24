@@ -21,27 +21,81 @@ fn katex_macros_map(ws: &Workspace, td: &ThreadData, active_tab: &str) -> BTreeM
     thread_katex_macros(ws, &td.slug)
 }
 
-fn symbol_origins_map(ws: &Workspace, td: &ThreadData) -> BTreeMap<String, serde_json::Value> {
+fn build_symbol_origin_entry(
+    ws: &Workspace,
+    thread_slug: &str,
+    key: &str,
+    cv: &crate::model::Convention,
+    is_shared: bool,
+) -> Option<(String, serde_json::Value)> {
+    let (cmd, tex) = cv.effective_tex_macro(key)?;
+    let origin = cv.origin.as_deref().unwrap_or("").trim();
+    let expanded_tex = cv.normalized_expanded_tex().unwrap_or("");
+    let def_trim = cv.definition.trim();
+    if origin.is_empty() && def_trim.is_empty() && expanded_tex.is_empty() {
+        return None;
+    }
+    let def_html = if def_trim.is_empty() {
+        String::new()
+    } else {
+        crate::markdown::render_markdown_in_workspace(def_trim, ws, thread_slug)
+    };
+    Some((
+        cmd,
+        serde_json::json!({
+            "key": key,
+            "tex": tex,
+            "expanded_tex": expanded_tex,
+            "definition": def_trim,
+            "definition_html": def_html,
+            "origin": origin,
+            "scope": if is_shared { "shared" } else { "thread" },
+            "thread": thread_slug,
+        }),
+    ))
+}
+
+pub(super) fn thread_symbol_origins_map(
+    ws: &Workspace,
+    thread_slug: &str,
+) -> BTreeMap<String, serde_json::Value> {
     let mut map = BTreeMap::new();
-    for (key, (cv, _, _)) in ws.effective_conventions(&td.slug) {
-        let Some((cmd, tex)) = cv.effective_tex_macro(&key) else {
-            continue;
-        };
-        let origin = cv.origin.as_deref().unwrap_or("").trim();
-        if origin.is_empty() && cv.definition.trim().is_empty() {
-            continue;
+    for (key, (cv, is_shared, _)) in ws.effective_conventions(thread_slug) {
+        if let Some((cmd, val)) = build_symbol_origin_entry(ws, thread_slug, &key, cv, is_shared) {
+            map.insert(cmd, val);
         }
-        map.insert(
-            cmd,
-            serde_json::json!({
-                "key": key,
-                "tex": tex,
-                "definition": cv.definition,
-                "origin": origin,
-            }),
-        );
     }
     map
+}
+
+fn symbol_origins_map(
+    ws: &Workspace,
+    td: &ThreadData,
+    active_tab: &str,
+) -> BTreeMap<String, serde_json::Value> {
+    if active_tab == "manuscript" {
+        let mut map = BTreeMap::new();
+        let mut shared_cmds = std::collections::BTreeSet::new();
+        for (key, cv) in &ws.conventions.symbols {
+            if let Some((cmd, _)) = cv.effective_tex_macro(key) {
+                shared_cmds.insert(cmd);
+            }
+            if let Some((cmd, val)) = build_symbol_origin_entry(ws, &td.slug, key, cv, true) {
+                map.insert(cmd, val);
+            }
+        }
+        for (th, otd) in &ws.threads {
+            for (key, cv) in &otd.conventions.symbols {
+                if let Some((cmd, val)) = build_symbol_origin_entry(ws, th, key, cv, false)
+                    && !shared_cmds.contains(&cmd)
+                {
+                    map.entry(cmd).or_insert(val);
+                }
+            }
+        }
+        return map;
+    }
+    thread_symbol_origins_map(ws, &td.slug)
 }
 
 pub(super) fn inline_wordmark_svg() -> String {
@@ -276,9 +330,21 @@ pub fn page_shell(
         !mode.is_static_export() && active_tab != "sync" && active_tab != "settings";
     let settings_js_url =
         (!mode.is_read_only()).then(|| crate::web::assets::app_js_url("settings.js", mode));
+    let sym_origins = symbol_origins_map(ws, active_thread, active_tab);
+    let has_expandable = !matches!(active_tab, "stats" | "settings")
+        && sym_origins.values().any(|v| {
+            v.get("expanded_tex")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !s.is_empty())
+        });
+    let notation_toggle_html = if has_expandable {
+        r#"<button type="button" id="ac-notation-toggle" class="btn-topbar-notation" aria-pressed="false" title="Toggle compact or expanded math notation (Shift+E)"><span class="notation-glyph" aria-hidden="true">&harr;</span><span class="notation-label">Compact</span></button><span class="vsep"></span>"#
+    } else {
+        ""
+    };
     let shell_cfg_json = crate::web::types::json_for_script(&serde_json::json!({
         "macros": katex_macros_map(ws, active_thread, active_tab),
-        "symbolOrigins": symbol_origins_map(ws, active_thread),
+        "symbolOrigins": sym_origins,
         "activeThread": active_thread.slug,
         "csrf": csrf_token,
         "liveSync": live_sync_enabled,
@@ -391,6 +457,7 @@ pub fn page_shell(
         </nav>
       </div>
       <div class="topbar-right small muted tabular">
+        {notation_toggle_html}
         <span class="topbar-meta"><span>{tmode}</span><span>&middot;</span><span>{mode_label}</span></span>
         {stats_nav}
         {settings_nav}

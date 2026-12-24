@@ -253,34 +253,51 @@ fn compute_convention_diffs(
             (false, true) => {
                 let desc = cur_convs
                     .get(id)
-                    .map(|c| format!("{} := {}", c.symbol, c.definition))
+                    .map(|c| {
+                        format!(
+                            "{} := {}",
+                            c.display_symbol(id),
+                            super::defs::format_convention_def_with_expanded(c)
+                        )
+                    })
                     .unwrap_or_else(|| "(undefined)".into());
                 diffs.push(format!("convention `{id}` added to card: {desc}"));
             }
             (true, false) => {
                 let desc = old_convs
                     .get(id)
-                    .map(|c| format!("{} := {}", c.symbol, c.definition))
+                    .map(|c| {
+                        format!(
+                            "{} := {}",
+                            c.display_symbol(id),
+                            super::defs::format_convention_def_with_expanded(c)
+                        )
+                    })
                     .unwrap_or_else(|| "(undefined)".into());
                 diffs.push(format!("convention `{id}` removed from card: {desc}"));
             }
             (true, true) => match (old_convs.get(id), cur_convs.get(id)) {
-                (Some(a), Some(b)) if a.symbol != b.symbol || a.definition != b.definition => {
+                (Some(a), Some(b)) if !a.hashed_fields_match(b) => {
                     diffs.push(format!(
                         "convention `{id}` changed: BEFORE `{}` := {} -> AFTER `{}` := {}",
-                        a.symbol, a.definition, b.symbol, b.definition
+                        a.display_symbol(id),
+                        super::defs::format_convention_def_with_expanded(a),
+                        b.display_symbol(id),
+                        super::defs::format_convention_def_with_expanded(b)
                     ));
                 }
                 (None, Some(b)) => {
                     diffs.push(format!(
                         "convention `{id}` newly defined: `{}` := {}",
-                        b.symbol, b.definition
+                        b.display_symbol(id),
+                        super::defs::format_convention_def_with_expanded(b)
                     ));
                 }
                 (Some(a), None) => {
                     diffs.push(format!(
                         "convention `{id}` removed from conventions.toml (was `{}` := {})",
-                        a.symbol, a.definition
+                        a.display_symbol(id),
+                        super::defs::format_convention_def_with_expanded(a)
                     ));
                 }
                 _ => {}
@@ -299,11 +316,21 @@ fn push_conv_macros(
     scope_label: &str,
     out: &mut Vec<(String, String, String)>,
 ) {
-    for id in ids {
+    let eff: BTreeMap<String, &Convention> = convs.iter().map(|(k, v)| (k.clone(), v)).collect();
+    let seed: Vec<String> = ids.iter().cloned().collect();
+    let mut all_ids = ids.clone();
+    all_ids.extend(crate::conventions::resolve_expanded_transitive_keys(
+        &seed, &eff, false,
+    ));
+    for id in &all_ids {
         if let Some(cv) = convs.get(id)
             && let Some((cmd, exp)) = cv.effective_tex_macro(id)
         {
-            out.push((scope_label.to_string(), cmd, exp));
+            out.push((
+                scope_label.to_string(),
+                cmd,
+                super::defs::format_macro_with_expanded(&exp, cv.normalized_expanded_tex()),
+            ));
         }
     }
 }
@@ -330,13 +357,20 @@ fn collect_fidelity_used_macros(
         collect_tex_control_sequences(body, &mut used);
     }
     let mut by_cmd: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (scope, cmd, exp) in macro_defs {
-        if !used.contains(cmd.as_str()) {
-            continue;
+    for _ in 0..8 {
+        let before = used.len();
+        for (scope, cmd, exp) in macro_defs {
+            if !used.contains(cmd.as_str()) {
+                continue;
+            }
+            let entries = by_cmd.entry(cmd.clone()).or_default();
+            if !entries.iter().any(|(s, e)| s == scope && e == exp) {
+                entries.push((scope.clone(), exp.clone()));
+                collect_tex_control_sequences(exp, &mut used);
+            }
         }
-        let entries = by_cmd.entry(cmd.clone()).or_default();
-        if !entries.iter().any(|(s, e)| s == scope && e == exp) {
-            entries.push((scope.clone(), exp.clone()));
+        if used.len() == before {
+            break;
         }
     }
     by_cmd
@@ -639,8 +673,8 @@ fn build_git_ref_baseline(
             cur_convs.get(id).or_else(|| old_convs.get(id)).map(|c| {
                 (
                     id.clone(),
-                    c.symbol.clone(),
-                    c.definition.clone(),
+                    c.display_symbol(id),
+                    super::defs::format_convention_def_with_expanded(c),
                     c.source_notation.clone(),
                 )
             })
@@ -775,18 +809,21 @@ fn build_excerpt_baseline(
     for id in conv_ids {
         // Flag if the thread shadows a root convention used by the excerpt
         if let (Some(sh), Some(th)) = (shared_convs.get(&id), cur_convs.get(&id))
-            && (sh.symbol != th.symbol || sh.definition != th.definition)
+            && !sh.hashed_fields_match(th)
         {
             convention_diffs.push(format!(
                 "convention `{id}` is shadowed in `threads/{thread}/conventions.toml`: shared `{}` := {} vs thread `{}` := {}",
-                sh.symbol, sh.definition, th.symbol, th.definition
+                sh.display_symbol(&id),
+                super::defs::format_convention_def_with_expanded(sh),
+                th.display_symbol(&id),
+                super::defs::format_convention_def_with_expanded(th)
             ));
         }
         if let Some(c) = cur_convs.get(&id).or_else(|| shared_convs.get(&id)) {
             linked_conventions.push((
-                id,
-                c.symbol.clone(),
-                c.definition.clone(),
+                id.clone(),
+                c.display_symbol(&id),
+                super::defs::format_convention_def_with_expanded(c),
                 c.source_notation.clone(),
             ));
         }
@@ -903,8 +940,8 @@ pub(super) fn build_git_pair_baseline(
             new_convs.get(id).or_else(|| old_convs.get(id)).map(|c| {
                 (
                     id.clone(),
-                    c.symbol.clone(),
-                    c.definition.clone(),
+                    c.display_symbol(id),
+                    super::defs::format_convention_def_with_expanded(c),
                     c.source_notation.clone(),
                 )
             })

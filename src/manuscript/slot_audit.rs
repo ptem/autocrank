@@ -576,10 +576,22 @@ pub fn extract_preamble_macro_lines(
         }
     }
 
-    for (cmd, expansion) in &insp.macros.macros {
-        let canonical = format!("{cmd} := {}", expansion.trim());
-        if seen.insert(canonical.clone()) {
-            lines.push(canonical);
+    match engine {
+        ManuscriptEngine::Tex => {
+            for (cmd, expansion) in &insp.macros.macros {
+                let canonical = format!("{cmd} := {}", expansion.trim());
+                if seen.insert(canonical.clone()) {
+                    lines.push(canonical);
+                }
+            }
+        }
+        ManuscriptEngine::Typst => {
+            for (name, expansion) in &insp.macros.typst_macros {
+                let canonical = format!("#let {name} = {}", expansion.trim());
+                if seen.insert(canonical.clone()) {
+                    lines.push(canonical);
+                }
+            }
         }
     }
     lines

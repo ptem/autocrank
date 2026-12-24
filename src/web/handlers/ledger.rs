@@ -61,7 +61,11 @@ pub struct SaveConventionForm {
     #[serde(default)]
     tex: String,
     #[serde(default)]
+    expanded_tex: String,
+    #[serde(default)]
     typst: String,
+    #[serde(default)]
+    expanded_typst: String,
     #[serde(default)]
     origin: String,
 }
@@ -156,6 +160,14 @@ pub async fn save_convention_handler(
     } else {
         Some(form.source_notation.trim().to_string())
     };
+    let expanded_tex_opt = {
+        let t = form.expanded_tex.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    let expanded_typst_opt = {
+        let t = form.expanded_typst.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
     let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
     let input = ConventionEntryInput {
         symbol: sym,
@@ -163,7 +175,9 @@ pub async fn save_convention_handler(
         katex_macro,
         source_notation: src_note,
         tex: tex_opt,
+        expanded_tex: expanded_tex_opt,
         typst: typst_opt,
+        expanded_typst: expanded_typst_opt,
         origin: origin_opt,
     };
     let res = upsert_convention_entry(

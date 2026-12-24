@@ -494,6 +494,8 @@ pub struct SaveFormatForm {
     #[serde(default)]
     bib_style: String,
     #[serde(default)]
+    notation: String,
+    #[serde(default)]
     extra_preamble: String,
 }
 
@@ -547,6 +549,20 @@ pub async fn save_paper_format_handler(
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
     manifest.format = (!parsed_fmt.is_empty()).then_some(parsed_fmt);
+    if !form.notation.trim().is_empty() {
+        manifest.notation = match crate::manuscript::NotationStyle::parse(&form.notation) {
+            Some(crate::manuscript::NotationStyle::Compact) => None,
+            Some(n) => Some(n),
+            None => {
+                return form_error_response(
+                    &headers,
+                    &format!("/manuscript/{slug}"),
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown notation style `{}`", form.notation.trim()),
+                );
+            }
+        };
+    }
     if let Err(e) = save_paper_manifest(&ws.root, &slug, &manifest) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }

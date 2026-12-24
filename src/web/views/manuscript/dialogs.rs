@@ -1,4 +1,4 @@
-use crate::manuscript::{ManuscriptFormatConfig, ResolvedManuscriptFormat};
+use crate::manuscript::{ManuscriptFormatConfig, NotationStyle, ResolvedManuscriptFormat};
 use crate::markdown::escape_html;
 use crate::web::types::AccessMode;
 use crate::web::views::ui::render_manuscript_format_selects;
@@ -78,6 +78,7 @@ pub(super) fn render_manuscript_dialogs(
     slug: Option<&str>,
     paper_fmt: Option<&ManuscriptFormatConfig>,
     inherited_fmt: Option<&ResolvedManuscriptFormat>,
+    paper_notation: NotationStyle,
 ) -> String {
     if mode.is_read_only() {
         return String::new();
@@ -133,6 +134,16 @@ pub(super) fn render_manuscript_dialogs(
         let cur = paper_fmt.cloned().unwrap_or_default();
         let slug_esc = escape_html(slug);
         let opts = render_manuscript_format_selects(&cur, inh);
+        let not_compact_sel = if paper_notation == NotationStyle::Compact {
+            " selected"
+        } else {
+            ""
+        };
+        let not_expanded_sel = if paper_notation == NotationStyle::Expanded {
+            " selected"
+        } else {
+            ""
+        };
 
         out.push_str(&format!(
             r##"<dialog id="ms-format-dialog" class="confirm-dialog ms-modal-wide" aria-labelledby="ms-format-title">
@@ -158,6 +169,12 @@ pub(super) fn render_manuscript_dialogs(
       </label>
       <label>Bibliography style
         <select name="bib_style">{bib_opts}</select>
+      </label>
+      <label>Preamble notation
+        <select name="notation">
+          <option value="compact"{not_compact_sel}>Compact (short macro symbols)</option>
+          <option value="expanded"{not_expanded_sel}>Expanded (full expanded_tex macros)</option>
+        </select>
       </label>
     </div>
     <label>Extra preamble lines (optional)

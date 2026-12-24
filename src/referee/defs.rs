@@ -430,22 +430,20 @@ pub(super) fn format_inherited_def_lines(
 }
 
 /// Extract all LaTeX control sequences (`\foo` with 1+ ASCII letters) present in `text`.
-pub(super) fn collect_tex_control_sequences(text: &str, out: &mut BTreeSet<String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-            if i > start + 1 {
-                out.insert(text[start..i].to_string());
-            }
-        } else {
-            i += 1;
-        }
+pub(super) use crate::tex_scan::collect_tex_control_sequences;
+
+pub(super) fn format_convention_def_with_expanded(cv: &crate::model::Convention) -> String {
+    match cv.normalized_expanded_tex() {
+        Some(exp) if cv.definition.trim().is_empty() => format!("expanded: `{exp}`"),
+        Some(exp) => format!("{} [expanded: `{exp}`]", cv.definition),
+        None => cv.definition.clone(),
+    }
+}
+
+pub(super) fn format_macro_with_expanded(tex: &str, expanded: Option<&str>) -> String {
+    match expanded.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(exp) => format!("{tex}` (expanded: `{exp}"),
+        None => tex.to_string(),
     }
 }
 
@@ -672,7 +670,11 @@ pub(super) fn extend_fidelity_conventions_from_closure(
                 format!("thread `{}`", def.thread)
             };
             if let Some((cmd, exp)) = cv.effective_tex_macro(ck) {
-                macro_defs.push((scope_label, cmd, exp));
+                macro_defs.push((
+                    scope_label,
+                    cmd,
+                    format_macro_with_expanded(&exp, cv.normalized_expanded_tex()),
+                ));
             }
             let label = if is_shared || def.thread == q.thread {
                 ck.clone()
@@ -682,7 +684,9 @@ pub(super) fn extend_fidelity_conventions_from_closure(
             if !seen_ids.insert(label.clone()) {
                 continue;
             }
-            out.push((label, cv.symbol, cv.definition, cv.source_notation));
+            let disp = cv.display_symbol(ck);
+            let def_str = format_convention_def_with_expanded(&cv);
+            out.push((label, disp, def_str, cv.source_notation));
         }
     }
 }
@@ -710,7 +714,11 @@ pub(super) fn extend_fidelity_conventions_from_defs(
                 format!("thread `{}`", def.thread)
             };
             if let Some((cmd, exp)) = cv.effective_tex_macro(ck) {
-                macro_defs.push((scope_label, cmd, exp));
+                macro_defs.push((
+                    scope_label,
+                    cmd,
+                    format_macro_with_expanded(&exp, cv.normalized_expanded_tex()),
+                ));
             }
             let label = if is_shared || def.thread == thread {
                 ck.clone()
@@ -722,8 +730,8 @@ pub(super) fn extend_fidelity_conventions_from_defs(
             }
             out.push((
                 label,
-                cv.symbol.clone(),
-                cv.definition.clone(),
+                cv.display_symbol(ck),
+                format_convention_def_with_expanded(cv),
                 cv.source_notation.clone(),
             ));
         }
