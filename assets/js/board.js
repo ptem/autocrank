@@ -2749,6 +2749,9 @@
       if (!showSources) vp.setAttribute("data-peek-sources", "1");
       return;
     }
+    if (ev.shiftKey && ev.key !== "Shift") {
+      vp.setAttribute("data-peek-sources", "0");
+    }
     if (ev.key === "Control" && !ev.shiftKey && !ev.metaKey && !ev.altKey) {
       if (!ev.repeat && !frontierPeek) {
         frontierPeek = true;

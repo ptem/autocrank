@@ -701,6 +701,9 @@ html[data-theme="balmer"] .badge.muted   { border: 1px solid var(--border); }
   font-size: 12px;
   line-height: 1;
 }
+.notation-prefix {
+  color: var(--subtle);
+}
 
 .settings-nav-link {
   display: inline-flex;
@@ -726,6 +729,7 @@ html[data-theme="balmer"] .settings-nav-link.active { border-bottom-color: var(-
 @media (max-width: 1380px) {
   .nav a { padding: 0 8px; font-size: 13.5px; }
   .topbar-meta { display: none; }
+  .notation-prefix { display: none; }
 }
 @media (max-width: 1080px) {
   .topbar { padding: 0 12px; gap: 10px; }
@@ -13468,6 +13472,8 @@ textarea.ac-hl-ta::selection {
   position: fixed;
   z-index: 2600;
   max-width: min(480px, calc(100vw - 24px));
+  max-height: min(360px, calc(100vh - 24px));
+  overflow-y: auto;
   padding: 8px 11px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
@@ -13476,6 +13482,9 @@ textarea.ac-hl-ta::selection {
   font-size: 12.5px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
 }
+.ac-sym-pop.is-pinned {
+  border-color: var(--primary);
+}
 .ac-sym-pop-head {
   display: flex;
   align-items: center;
@@ -13483,24 +13492,50 @@ textarea.ac-hl-ta::selection {
   gap: 6px;
   margin-bottom: 4px;
 }
-.ac-sym-pop-cmd {
-  font-weight: 600;
-  color: var(--fg);
+.ac-sym-pop-glyph {
+  font-size: 13.5px;
 }
-.ac-sym-pop-toggle {
-  margin-left: auto;
-  height: 22px;
-  padding: 0 7px;
-  font-size: 11px;
+.ac-sym-pop-cmd {
+  font-weight: 500;
   color: var(--muted);
-  background: var(--surface);
+}
+.ac-sym-pop-seg {
+  margin-left: auto;
+  display: inline-flex;
   border: 1px solid var(--border);
   border-radius: var(--radius);
+  overflow: hidden;
+}
+.ac-sym-pop-seg-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
   cursor: pointer;
 }
-.ac-sym-pop-toggle:hover {
+.ac-sym-pop-seg-btn + .ac-sym-pop-seg-btn {
+  border-left: 1px solid var(--border);
+}
+.ac-sym-pop-seg-btn.is-on {
+  background: color-mix(in srgb, var(--primary) 16%, var(--surface));
   color: var(--fg);
-  border-color: var(--border-strong);
+  font-weight: 600;
+}
+.ac-sym-pop-close {
+  height: 22px;
+  width: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ac-sym-pop-close:hover {
+  color: var(--fg);
 }
 .ac-sym-pop-crumbs {
   font-size: 11px;
@@ -13511,7 +13546,7 @@ textarea.ac-hl-ta::selection {
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--primary);
+  color: var(--link);
   font-size: 11px;
   cursor: pointer;
 }
@@ -13519,9 +13554,11 @@ textarea.ac-hl-ta::selection {
   text-decoration: underline;
 }
 .ac-sym-pop-exp {
-  padding: 4px 0 6px;
+  padding: 6px 0 10px;
+  line-height: 1.5;
   overflow-x: auto;
   max-width: 100%;
+  scrollbar-width: thin;
 }
 .ac-sym-pop-def {
   font-size: 12px;
@@ -13536,21 +13573,75 @@ textarea.ac-hl-ta::selection {
   border-top: 1px solid var(--border);
 }
 html:not([data-notation-mode="expanded"]) .katex [data-ac-sym^="e"] {
-  border-bottom: 1px dotted color-mix(in srgb, var(--primary) 55%, transparent);
+  border-bottom: 1px dotted color-mix(in srgb, var(--live) 65%, transparent);
+  padding-bottom: 1px;
   cursor: help;
 }
-.katex [data-ac-sym^="e"]:hover {
-  background: color-mix(in srgb, var(--primary) 12%, transparent);
+.katex [data-ac-sym^="e"]:hover:not(:has([data-ac-sym^="e"]:hover)) {
+  background: color-mix(in srgb, var(--live) 14%, transparent);
   border-radius: 2px;
   cursor: help;
 }
 .ac-sym-pop .katex [data-ac-sym^="e"] {
-  border-bottom: 1px dotted color-mix(in srgb, var(--primary) 55%, transparent);
+  border-bottom: 1px dotted color-mix(in srgb, var(--live) 65%, transparent);
+  padding-bottom: 1px;
   cursor: pointer;
+}
+.cm-conv-key {
+  display: block;
+  font-size: 10.5px;
+  color: var(--subtle);
+  margin-top: 1px;
+}
+.cm-conv-exp {
+  display: block;
+  margin-top: 3px;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  line-height: 1.55;
+  scrollbar-width: thin;
+}
+.cm-conv-trans {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.conv-entry-exp {
+  display: none;
+  margin-top: 3px;
+  padding: 2px 0;
+  font-size: 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  line-height: 1.5;
+  scrollbar-width: thin;
+}
+html[data-notation-mode="expanded"] .conv-entry-exp {
+  display: block;
 }
 .conv-det-exp {
   padding: 4px 0;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.conv-live-exp {
+  margin-top: 6px;
+  padding: 6px 0 2px;
+  border-top: 1px solid var(--border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  line-height: 1.5;
+  scrollbar-width: thin;
+}
+.conv-jump-macro {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  cursor: pointer;
 }
 .ac-sym-pop-row {
   padding: 2px 0;
@@ -13641,7 +13732,7 @@ html:not([data-notation-mode="expanded"]) .katex [data-ac-sym^="e"] {
 }
 .ac-cd-stage {
   overflow-x: auto;
-  overflow-y: hidden;
+  overflow-y: visible;
   display: block;
   text-align: center;
   padding: 6px 4px;
@@ -13688,6 +13779,7 @@ html:not([data-notation-mode="expanded"]) .katex [data-ac-sym^="e"] {
   line-height: 1.1;
   white-space: nowrap;
   color: var(--fg);
+  pointer-events: auto;
 }
 .ac-cd-label-mid {
   padding: 1px 4px;

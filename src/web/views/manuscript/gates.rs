@@ -468,6 +468,10 @@ fn render_export_pane(
     } else {
         String::new()
     };
+    let notation_lbl = match insp.manifest.effective_notation() {
+        crate::manuscript::NotationStyle::Compact => "Compact",
+        crate::manuscript::NotationStyle::Expanded => "Expanded",
+    };
     let build_btns = if ro {
         open_pdf_link
     } else {
@@ -475,7 +479,7 @@ fn render_export_pane(
             r#"<button type="button" class="btn primary" data-ms-compile="1">Compile PDF</button>
 {open_pdf_link}
 <button type="button" class="btn" data-ms-accept-clean="1">Sync clean card updates</button>
-<button type="button" class="btn" data-ms-open-format="1">Paper formatting...</button>"#
+<button type="button" class="btn" data-ms-open-format="1">Paper formatting ({notation_lbl})...</button>"#
         )
     };
     let gerby_sec = if ro {

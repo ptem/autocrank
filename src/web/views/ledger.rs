@@ -68,6 +68,7 @@ struct ConvItemPayload {
     shadowed_shared: Option<ConvShadowedShared>,
     cards: Vec<ConvCardRef>,
     excerpts: Vec<ConvExcerptRef>,
+    used_by_conventions: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -137,19 +138,10 @@ struct LedgerPayload {
     items: Vec<ConvItemPayload>,
 }
 
-use super::ledger_sym::render_convention_symbol_html;
+use super::ledger_sym::{render_convention_entry_symbol_html, substitute_tex_arg_placeholders};
 
 fn render_conv_symbol(cv: &Convention, key: &str) -> String {
-    if cv.symbol.trim().is_empty()
-        && let Some((cmd, exp)) = cv.effective_tex_macro(key)
-    {
-        let has_args = (1..=9).any(|d| exp.contains(&format!("#{d}")));
-        if has_args {
-            return format!("<code>{}</code>", escape_html(&cmd));
-        }
-        return render_convention_symbol_html(&format!("${exp}$"));
-    }
-    render_convention_symbol_html(&cv.display_symbol(key))
+    render_convention_entry_symbol_html(cv, key)
 }
 
 fn origin_mount_name(origin: Option<&str>) -> Option<&str> {
@@ -275,7 +267,7 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
         })
         .unwrap_or_default();
 
-    let total = it.cards.len() + it.excerpts.len();
+    let total = it.cards.len() + it.excerpts.len() + it.used_by_conventions.len();
     let ex_word = if it.excerpts.len() == 1 {
         "excerpt"
     } else {
@@ -283,6 +275,12 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
     };
     let usage_label = if total == 0 {
         "unused".to_string()
+    } else if it.cards.is_empty() && it.excerpts.is_empty() {
+        if it.used_by_conventions.len() == 1 {
+            format!("via {}", it.used_by_conventions[0])
+        } else {
+            format!("in {} macros", it.used_by_conventions.len())
+        }
     } else if it.excerpts.is_empty() {
         format!(
             "{} {}",
@@ -314,10 +312,23 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
         )
     };
 
+    let exp_line = it
+        .expanded_tex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|e| {
+            format!(
+                r#"<div class="conv-entry-exp subtle">${}$</div>"#,
+                escape_html(&substitute_tex_arg_placeholders(e))
+            )
+        })
+        .unwrap_or_default();
+
     format!(
         r#"<div id="{anchor_esc}" class="{cls}" data-conv-key="{k_esc}" role="button" tabindex="0">
   <div class="conv-entry-gutter">
-    <div class="conv-entry-sym">{sym}</div>
+    <div class="conv-entry-sym" data-ac-notation-fixed="compact">{sym}</div>
     <div class="conv-entry-meta">
       <span class="conv-entry-key">{k_esc}</span>{macro_html}{scope_cue}{origin_cue}
     </div>
@@ -327,7 +338,7 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
       <div class="conv-entry-def">{def}</div>
       <div class="{usage_cls}">{flag_html}<span>{usage_label}</span></div>
     </div>
-    {src_line}
+    {exp_line}{src_line}
   </div>
 </div>"#,
         sym = it.symbol_html,
@@ -411,6 +422,26 @@ fn build_ledger_items_and_sources(
         merged.insert(k.clone(), (cv, scope, shadowed));
     }
 
+    let eff_map_for_rev: BTreeMap<String, &Convention> = merged
+        .iter()
+        .map(|(k, (cv, _, _))| (k.clone(), *cv))
+        .collect();
+    let mut rev_expanded_refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (parent_k, parent_cv) in &eff_map_for_rev {
+        if parent_cv.normalized_expanded_tex().is_none() {
+            continue;
+        }
+        for dep_k in crate::conventions::resolve_expanded_transitive_keys(
+            std::slice::from_ref(parent_k),
+            &eff_map_for_rev,
+            false,
+        ) {
+            rev_expanded_refs
+                .entry(dep_k)
+                .or_default()
+                .push(parent_k.clone());
+        }
+    }
     let mut items: Vec<ConvItemPayload> = Vec::with_capacity(merged.len());
     for (key, (cv, scope, shadowed)) in merged {
         let mut cards = Vec::new();
@@ -504,6 +535,7 @@ fn build_ledger_items_and_sources(
             shadowed_shared: shadowed.map(|s| build_shadowed(&key, s, ws, &td.slug, is_static)),
             cards,
             excerpts,
+            used_by_conventions: rev_expanded_refs.remove(&key).unwrap_or_default(),
         });
     }
 
@@ -1043,20 +1075,20 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
       <span class="small muted" id="conv-edit-file-label"></span>
     </div>
     <div class="small muted" id="conv-edit-origin-row" hidden></div>
-    <label>Symbol (TeX)
-      <textarea name="symbol" id="conv-edit-symbol" rows="2" placeholder="$G$"></textarea>
+    <label>KaTeX macro (optional, bare TeX without $...$)
+      <input type="text" name="katex_macro" id="conv-edit-macro" class="mono" placeholder="\cL=\mathcal{{L}}" />
+    </label>
+    <label>Expanded TeX (optional, bare TeX without $...$; requires KaTeX macro)
+      <input type="text" name="expanded_tex" id="conv-edit-expanded-tex" class="mono" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})" />
     </label>
     <label>Definition (KaTeX supported; optional for macro shorthands)
       <textarea name="definition" id="conv-edit-def" rows="3"></textarea>
     </label>
+    <label>Symbol override (optional, TeX with $...$)
+      <textarea name="symbol" id="conv-edit-symbol" rows="2" placeholder="$G$"></textarea>
+    </label>
     <label>Source notation (optional)
       <input type="text" name="source_notation" id="conv-edit-src" placeholder="e.g. $I - T_G$ in Bourgain-Gamburd 2008 §2" />
-    </label>
-    <label>KaTeX macro (optional)
-      <input type="text" name="katex_macro" id="conv-edit-macro" placeholder="\cL=\mathcal{{L}}" />
-    </label>
-    <label>Expanded TeX (optional, shown on hover and in Expanded mode)
-      <input type="text" name="expanded_tex" id="conv-edit-expanded-tex" class="mono" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})" />
     </label>
     <div class="conv-live-preview">
       <div class="conv-live-label">Live preview</div>
@@ -1086,20 +1118,20 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
         <input type="text" name="key" id="conv-new-key" placeholder="girth_bound" required />
       </label>
     </div>
-    <label>Symbol (TeX)
-      <textarea name="symbol" id="conv-new-symbol" rows="2" placeholder="$g(G_p)$"></textarea>
+    <label>KaTeX macro (optional, bare TeX without $...$)
+      <input type="text" name="katex_macro" id="conv-new-macro" class="mono" placeholder="\cG=\mathcal{{G}}" />
+    </label>
+    <label>Expanded TeX (optional, bare TeX without $...$; requires KaTeX macro)
+      <input type="text" name="expanded_tex" id="conv-new-expanded-tex" class="mono" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})" />
     </label>
     <label>Definition (KaTeX supported; optional for macro shorthands)
       <textarea name="definition" id="conv-new-def" rows="3" placeholder="Self-contained mathematical definition"></textarea>
     </label>
+    <label>Symbol override (optional, TeX with $...$)
+      <textarea name="symbol" id="conv-new-symbol" rows="2" placeholder="$g(G_p)$"></textarea>
+    </label>
     <label>Source notation (optional)
       <input type="text" name="source_notation" id="conv-new-src" placeholder="e.g. girth(G) in Bourgain-Gamburd 2008 §2" />
-    </label>
-    <label>KaTeX macro (optional)
-      <input type="text" name="katex_macro" id="conv-new-macro" placeholder="\cG=\mathcal{{G}}" />
-    </label>
-    <label>Expanded TeX (optional, shown on hover and in Expanded mode)
-      <input type="text" name="expanded_tex" id="conv-new-expanded-tex" class="mono" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})" />
     </label>
     <div class="conv-live-preview">
       <div class="conv-live-label">Live preview</div>

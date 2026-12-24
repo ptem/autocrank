@@ -260,6 +260,46 @@ pub(crate) fn render_convention_symbol_html(raw: &str) -> String {
     out
 }
 
+/// Replace unescaped `#1`..`#9` macro parameter slots with `{\bullet}` for standalone KaTeX preview.
+pub(super) fn substitute_tex_arg_placeholders(e: &str) -> String {
+    let mut preview = String::with_capacity(e.len());
+    let bytes = e.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            preview.push(bytes[i] as char);
+            preview.push(bytes[i + 1] as char);
+            i += 2;
+        } else if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+            preview.push_str("##");
+            i += 2;
+        } else if bytes[i] == b'#' && i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
+            preview.push_str("{\\bullet}");
+            i += 2;
+        } else {
+            let ch = e[i..].chars().next().unwrap_or(' ');
+            preview.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    preview
+}
+
+/// Render a convention's compact symbol glyph, falling back to `$exp$` (with `{\bullet}` for `#1..#9`)
+/// whenever `symbol` is omitted on a macro-backed entry.
+pub(super) fn render_convention_entry_symbol_html(
+    cv: &crate::model::Convention,
+    key: &str,
+) -> String {
+    if cv.symbol.trim().is_empty()
+        && let Some((_cmd, exp)) = cv.effective_tex_macro(key)
+    {
+        let preview = substitute_tex_arg_placeholders(&exp);
+        return render_convention_symbol_html(&format!("${preview}$"));
+    }
+    render_convention_symbol_html(&cv.display_symbol(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

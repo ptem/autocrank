@@ -651,25 +651,42 @@ fn render_spool_chip(
     )
 }
 
-fn substitute_tex_arg_placeholders(e: &str) -> String {
-    let mut preview = String::with_capacity(e.len());
-    let bytes = e.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            preview.push(bytes[i] as char);
-            preview.push(bytes[i + 1] as char);
-            i += 2;
-        } else if bytes[i] == b'#' && i + 1 < bytes.len() && (b'1'..=b'9').contains(&bytes[i + 1]) {
-            preview.push_str("{\\bullet}");
-            i += 2;
-        } else {
-            let ch = e[i..].chars().next().unwrap_or(' ');
-            preview.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    preview
+fn render_audit_conv_row(key: &str, cv: &crate::model::Convention) -> String {
+    let sym = crate::web::views::ledger_sym::render_convention_entry_symbol_html(cv, key);
+    let macro_sub = cv
+        .effective_tex_macro(key)
+        .map(|(cmd, _)| {
+            format!(
+                r#"<span class="cm-conv-key mono">{}</span>"#,
+                escape_html(&cmd)
+            )
+        })
+        .unwrap_or_default();
+    let def = render_markdown_with_math(&cv.definition);
+    let exp_html = cv
+        .normalized_expanded_tex()
+        .map(|e| {
+            let preview = crate::web::views::ledger_sym::substitute_tex_arg_placeholders(e);
+            format!(
+                r#"<div class="cm-conv-exp subtle" data-ac-notation-fixed="compact">${}$</div>"#,
+                escape_html(&preview)
+            )
+        })
+        .unwrap_or_default();
+    let sn = cv
+        .source_notation
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            format!(
+                r#" <span class="subtle">(src: {})</span>"#,
+                escape_html(s.trim())
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<div class="cm-conv-row"><span class="cm-conv-sym" data-ac-notation-fixed="compact">{sym}{macro_sub}</span><span class="cm-conv-def">{def}{exp_html}{sn}</span></div>"#
+    )
 }
 
 fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
@@ -884,33 +901,7 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
         let mut conv_rows = String::new();
         for key in &ctx.doc.frontmatter.conventions {
             if let Some((cv, _, _)) = eff_convs.get(key) {
-                let sym = crate::web::views::ledger_sym::render_convention_symbol_html(
-                    &cv.display_symbol(key),
-                );
-                let def = render_markdown_with_math(&cv.definition);
-                let exp_html = cv
-                    .normalized_expanded_tex()
-                    .map(|e| {
-                        format!(
-                            r#" <span class="subtle">(${}$)</span>"#,
-                            escape_html(&substitute_tex_arg_placeholders(e))
-                        )
-                    })
-                    .unwrap_or_default();
-                let sn = cv
-                    .source_notation
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| {
-                        format!(
-                            r#" <span class="subtle">(src: {})</span>"#,
-                            escape_html(s.trim())
-                        )
-                    })
-                    .unwrap_or_default();
-                conv_rows.push_str(&format!(
-                    r#"<div class="cm-conv-row"><span class="cm-conv-sym">{sym}</span><span class="cm-conv-def">{def}{exp_html}{sn}</span></div>"#
-                ));
+                conv_rows.push_str(&render_audit_conv_row(key, cv));
             } else {
                 conv_rows.push_str(&format!(
                     r#"<div class="cm-conv-row"><span class="mono t-err">{}</span><span class="xs t-err">missing convention</span></div>"#,
@@ -918,8 +909,38 @@ fn render_graph_and_sources(ctx: &CardModalCtx<'_>) -> String {
                 ));
             }
         }
+        let eff_map: std::collections::BTreeMap<String, &crate::model::Convention> = eff_convs
+            .iter()
+            .map(|(k, (cv, _, _))| (k.clone(), *cv))
+            .collect();
+        let transitive = crate::conventions::resolve_expanded_transitive_keys(
+            &ctx.doc.frontmatter.conventions,
+            &eff_map,
+            false,
+        );
+        let trans_html = if transitive.is_empty() {
+            String::new()
+        } else {
+            let mut trows = String::new();
+            for tk in &transitive {
+                if let Some(cv) = eff_map.get(tk) {
+                    trows.push_str(&render_audit_conv_row(tk, cv));
+                }
+            }
+            if transitive.len() > 4 {
+                format!(
+                    r#"<details class="cm-conv-trans"><summary class="xs muted">Transitive via expanded notation ({})</summary><div class="cm-conv-list">{trows}</div></details>"#,
+                    transitive.len()
+                )
+            } else {
+                format!(
+                    r#"<div class="cm-conv-trans"><div class="xs muted">Transitive via expanded notation ({})</div><div class="cm-conv-list">{trows}</div></div>"#,
+                    transitive.len()
+                )
+            }
+        };
         groups.push_str(&format!(
-            r#"<div class="cm-chip-group"><div class="xs muted">Conventions ({})</div><div class="cm-conv-list">{conv_rows}</div></div>"#,
+            r#"<div class="cm-chip-group"><div class="xs muted">Conventions ({})</div><div class="cm-conv-list">{conv_rows}</div>{trans_html}</div>"#,
             ctx.doc.frontmatter.conventions.len()
         ));
     }

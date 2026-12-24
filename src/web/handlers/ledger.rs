@@ -196,7 +196,20 @@ pub async fn save_convention_handler(
             &headers,
             &format!("/t/{thread}/ledger?msg=Saved%20convention#{anchor}"),
         ),
-        Err(e) => conv_err(&e.to_string()),
+        Err(e) => {
+            let raw = e.to_string();
+            let friendly = if raw.contains("sets `expanded_tex` without a base TeX macro") {
+                "Expanded TeX requires a KaTeX macro (for example \\cI=\\mathcal{I}).".to_string()
+            } else if raw.contains("has arity mismatch:") {
+                raw.replace("`tex`", "KaTeX macro")
+                    .replace("`expanded_tex`", "Expanded TeX")
+            } else if raw.contains("with `--def` also requires `--symbol` or `--tex`") {
+                "Add a Symbol override or a KaTeX macro alongside the definition.".to_string()
+            } else {
+                raw
+            };
+            conv_err(&friendly)
+        }
     }
 }
 

@@ -22,7 +22,29 @@
 
   var esc = window.Autocrank.dom.esc;
 
-  function totalUses(it) { return (it.cards ? it.cards.length : 0) + (it.excerpts ? it.excerpts.length : 0); }
+  function totalUses(it) {
+    return (it.cards ? it.cards.length : 0)
+      + (it.excerpts ? it.excerpts.length : 0)
+      + (it.used_by_conventions ? it.used_by_conventions.length : 0);
+  }
+  function substituteArgBullets(tex) {
+    return String(tex || "").replace(/(\\[#\\]|##)|#[1-9]/g, function (m, keep) { return keep || "{\\bullet}"; });
+  }
+  function countMacroArity(exp) {
+    var s = String(exp || ""), maxArg = 0;
+    for (var i = 0; i < s.length; i++) {
+      if (s.charAt(i) === "\\" && i + 1 < s.length) { i++; continue; }
+      if (s.charAt(i) === "#" && i + 1 < s.length) {
+        if (s.charAt(i + 1) === "#") { i++; continue; }
+        if (/[1-9]/.test(s.charAt(i + 1))) {
+          var n = parseInt(s.charAt(i + 1), 10);
+          if (n > maxArg) maxArg = n;
+          i++;
+        }
+      }
+    }
+    return maxArg;
+  }
   function hasFlagged(it) {
     return (it.excerpts || []).some(function (e) { return e.status_tone === "err" || e.status_tone === "warn"; });
   }
@@ -250,9 +272,10 @@
     var isSel = cur && it.key === cur.key && state.tab !== "new";
     var cls = "conv-entry" + (isSel ? " is-selected" : "") + (it.scope === "override" ? " is-override" : "");
     var macroHtml = it.macro_cmd ? '<span class="conv-entry-macro">' + esc(it.macro_cmd) + '</span>' : "";
+    var showLocalPill = !(state.groupBy === "scope" && state.facet.kind === "all" && !state.query);
     var scopeCue = it.scope === "override"
       ? '<span class="conv-entry-ovr">override</span>'
-      : it.scope === "thread"
+      : (it.scope === "thread" && showLocalPill)
         ? '<span class="conv-entry-local">local</span>'
         : "";
     var oMount = originMount(it);
@@ -266,12 +289,15 @@
     var flagHtml = flagCode ? '<span class="conv-flag ' + flagTone + '">' + esc(flagCode) + '</span>' : "";
 
     var uses = totalUses(it);
+    var macroRefs = it.used_by_conventions || [];
     var usageTxt;
     if (state.facet.kind === "thread") {
       var tn = (it.cards || []).filter(function (c) { return c.thread === state.facet.value; }).length;
       usageTxt = tn + " in " + state.facet.value;
     } else if (uses === 0) {
       usageTxt = "unused";
+    } else if ((!it.cards || !it.cards.length) && (!it.excerpts || !it.excerpts.length)) {
+      usageTxt = macroRefs.length === 1 ? ("via " + macroRefs[0]) : ("in " + macroRefs.length + " macros");
     } else if (!it.excerpts || !it.excerpts.length) {
       usageTxt = it.cards.length + (it.cards.length === 1 ? " card" : " cards");
     } else if (!it.cards || !it.cards.length) {
@@ -281,6 +307,9 @@
     }
     var usageHtml = '<div class="conv-entry-usage' + (uses === 0 ? " is-unused" : "") + '">' + flagHtml + '<span>' + esc(usageTxt) + '</span></div>';
 
+    var expRowHtml = it.expanded_tex
+      ? '<div class="conv-entry-exp subtle">$' + esc(substituteArgBullets(it.expanded_tex)) + '$</div>'
+      : "";
     var bodyHtml;
     if (rosettaPromoted && it.source_notation_html) {
       bodyHtml =
@@ -288,13 +317,13 @@
           '<div class="conv-rosetta-line is-promoted">' + it.source_notation_html + '</div>' +
           usageHtml +
         '</div>' +
-        '<div class="conv-entry-def is-secondary">' + it.definition_html + '</div>';
+        '<div class="conv-entry-def is-secondary">' + it.definition_html + '</div>' + expRowHtml;
     } else {
       bodyHtml =
         '<div class="conv-entry-top">' +
           '<div class="conv-entry-def">' + it.definition_html + '</div>' +
           usageHtml +
-        '</div>' +
+        '</div>' + expRowHtml +
         (it.source_notation_html ? '<div class="conv-rosetta-line">' + it.source_notation_html + '</div>' : "");
     }
 
@@ -605,6 +634,7 @@
         '<span class="conv-ref-title">' + esc(e.title) + '</span></a>';
     }
 
+    var macroUsers = cur.used_by_conventions || [];
     var impactHtml = "";
     if (totalUses(cur) === 0) {
       var delArmed = state.armedAction === "delete:" + cur.key;
@@ -612,6 +642,12 @@
         (readOnly ? "" : '<button type="button" class="btn btn-danger ctrl-sm' + (delArmed ? " is-on" : "") + '" id="conv-del-btn">' + (delArmed ? "Confirm delete" : "Delete") + '</button>') +
         '</div>';
     } else {
+      if (macroUsers.length) {
+        impactHtml += '<div class="conv-ref-group"><div class="conv-det-label">Referenced in expanded notation (' + macroUsers.length + ')</div>' +
+          macroUsers.map(function (mk) {
+            return '<button type="button" class="conv-ref-row conv-jump-macro" data-jump-key="' + esc(mk) + '"><span class="conv-ref-top"><span class="conv-ref-kind">MACRO</span><span class="conv-ref-slug">' + esc(mk) + '</span></span></button>';
+          }).join("") + '</div>';
+      }
       if (localCards.length) {
         impactHtml += '<div class="conv-ref-group"><div class="conv-det-label">' + esc(threadSlug) + ' cards (' + localCards.length + ')</div>' +
           localCards.map(function (c) { return cardLink(c, false); }).join("") + '</div>';
@@ -628,7 +664,7 @@
 
     panel.innerHTML =
       '<div class="conv-det-head">' +
-        '<div class="conv-det-sym">' + cur.symbol_html + '</div>' +
+        '<div class="conv-det-sym" data-ac-notation-fixed="compact">' + cur.symbol_html + '</div>' +
         '<div class="conv-det-meta"><code>' + esc(cur.key) + '</code> &middot; <span>' + esc(scopeText) + '</span></div>' +
       '</div>' +
       originHtml +
@@ -638,6 +674,9 @@
       '<div class="conv-det-sec conv-det-impact">' + impactHtml + '</div>';
 
     renderMath(panel);
+    panel.querySelectorAll(".conv-jump-macro[data-jump-key]").forEach(function (b) {
+      b.addEventListener("click", function () { selectConv(b.getAttribute("data-jump-key"), true); });
+    });
 
     var cpTex = document.getElementById("conv-copy-tex");
     if (cpTex) cpTex.addEventListener("click", function () { copyAutocrankRef(cpTex, copyTexPayload); });
@@ -690,26 +729,28 @@
   }
 
   var pvSeq = 0;
-  function updateFormPreview(symEl, defEl, macEl, outEl) {
+  function updateFormPreview(symEl, defEl, macEl, expEl, outEl) {
     if (!outEl) return;
     var sym = (symEl && symEl.value || "").trim(), def = (defEl && defEl.value || "").trim();
+    var expTex = (expEl && expEl.value || "").trim();
     var extra = parseMacroInput(macEl && macEl.value);
     var dispSym = sym;
     if (!dispSym && extra) {
       var mCmd = Object.keys(extra)[0];
       var mExp = extra[mCmd] || "";
-      dispSym = /#[1-9]/.test(mExp) ? mCmd : ("$" + mExp + "$");
+      dispSym = "$" + substituteArgBullets(mExp) + "$";
     }
-    if (!dispSym && !def) { outEl.innerHTML = '<span class="muted">Type symbol and definition...</span>'; return; }
-    var symHtml = dispSym ? ('<span class="conv-live-sym">' + esc(dispSym).replace(/\r?\n/g, "<br>") + '</span> ') : "";
-    var fallback = function () { outEl.innerHTML = symHtml + esc(def); renderMath(outEl, extra); };
+    if (!dispSym && !def && !expTex) { outEl.innerHTML = '<span class="muted">Type a macro, expanded TeX, or definition...</span>'; return; }
+    var symHtml = dispSym ? ('<span class="conv-live-sym" data-ac-notation-fixed="compact">' + esc(dispSym).replace(/\r?\n/g, "<br>") + '</span> ') : "";
+    var expPreviewHtml = expTex ? ('<div class="conv-live-exp small"><span class="muted">Expanded: </span>$' + esc(substituteArgBullets(expTex)) + '$</div>') : "";
+    var fallback = function () { outEl.innerHTML = symHtml + esc(def) + expPreviewHtml; renderMath(outEl, extra); };
     if (readOnly || !def || typeof fetch !== "function" || !window.Autocrank.csrf) { fallback(); return; }
     var seq = ++pvSeq;
     window.Autocrank.dom.postForm("/t/" + encodeURIComponent(threadSlug) + "/api/preview-md", { raw_text: def })
       .then(function (res) {
         if (seq !== pvSeq) return;
         if (!res.ok) { fallback(); return; }
-        outEl.innerHTML = symHtml + '<div class="conv-live-def">' + res.text + "</div>";
+        outEl.innerHTML = symHtml + '<div class="conv-live-def">' + res.text + "</div>" + expPreviewHtml;
         renderMath(outEl, extra);
       }).catch(function () { if (seq === pvSeq) fallback(); });
   }
@@ -800,7 +841,7 @@
     }
 
     if (formEditorScope) formEditorScope.syncAll();
-    updateFormPreview(symEl, defEl, macEl, document.getElementById("conv-edit-preview"));
+    updateFormPreview(symEl, defEl, macEl, expEl, document.getElementById("conv-edit-preview"));
   }
 
   var sandboxEditorScope = null;
@@ -814,34 +855,38 @@
       sandboxEditorScope = null;
     }
     var withMac = items.filter(function (x) { return x.macro_cmd && x.macro_exp; });
+    var isExpMode = document.documentElement.getAttribute("data-notation-mode") === "expanded";
     var preamble = withMac.map(function (x) {
-      var maxArg = 0;
-      var argRe = /#([1-9])/g;
-      var am;
-      while ((am = argRe.exec(x.macro_exp)) !== null) {
-        var n = parseInt(am[1], 10);
-        if (n > maxArg) maxArg = n;
-      }
+      var body = (isExpMode && x.expanded_tex) ? x.expanded_tex : x.macro_exp;
+      var maxArg = countMacroArity(body);
       var arity = maxArg > 0 ? ("[" + maxArg + "]") : "";
-      return "\\newcommand{" + x.macro_cmd + "}" + arity + "{" + x.macro_exp + "} % " + x.key;
+      return "\\newcommand{" + x.macro_cmd + "}" + arity + "{" + body + "} % " + x.key;
     }).join("\n");
 
     if (!state.formula && withMac.length) {
-      state.formula = "$" + withMac.map(function (x) { return x.macro_cmd; }).join(",\\; ") + "$";
+      state.formula = "$" + withMac.map(function (x) {
+        var ar = countMacroArity(x.macro_exp);
+        if (ar <= 0) return x.macro_cmd;
+        var args = "";
+        for (var ai = 0; ai < ar; ai++) args += "{\\bullet}";
+        return x.macro_cmd + args;
+      }).join(",\\; ") + "$";
     }
 
     var listHtml = withMac.length
       ? '<div class="conv-macro-list">' + withMac.map(function (it) {
-          var tip = it.macro_cmd + ' -> ' + it.macro_exp;
+          var activeBody = (isExpMode && it.expanded_tex) ? it.expanded_tex : it.macro_exp;
+          var tip = it.macro_cmd + ' -> ' + activeBody;
+          var expTag = it.expanded_tex ? ('<span class="xs muted"> · expanded</span>') : "";
           return '<button type="button" class="conv-macro-row" data-jump-key="' + esc(it.key) + '" title="' + esc(tip) + '">' +
-            '<span class="conv-macro-left"><span class="conv-macro-sym">' + it.symbol_html + '</span><code>' + esc(it.macro_cmd) + ' &rarr; ' + esc(it.macro_exp) + '</code></span>' +
+            '<span class="conv-macro-left"><span class="conv-macro-sym" data-ac-notation-fixed="compact">' + it.symbol_html + '</span><code>' + esc(it.macro_cmd) + ' &rarr; ' + esc(activeBody) + '</code>' + expTag + '</span>' +
             '<span class="conv-macro-key">' + esc(it.key) + '</span></button>';
         }).join("") + '</div>'
       : '<div class="small muted">No KaTeX macros defined yet.</div>';
 
     panel.innerHTML =
       '<div class="conv-det-sec" style="border-top:0;padding-top:0">' +
-        '<div class="conv-macro-head"><span class="conv-det-label" style="margin:0">Workspace KaTeX macros (' + withMac.length + ')</span>' +
+        '<div class="conv-macro-head"><span class="conv-det-label" style="margin:0">Workspace KaTeX macros (' + withMac.length + (isExpMode ? " · expanded" : "") + ')</span>' +
         (withMac.length ? '<button type="button" class="btn ctrl-sm" id="conv-copy-preamble">Copy preamble</button>' : "") + '</div>' +
         listHtml +
         (preamble ? '<pre class="conv-preamble">' + esc(preamble) + '</pre>' : "") +
@@ -1335,15 +1380,17 @@
     var s = document.getElementById(prefix + "-symbol");
     var d = document.getElementById(prefix + "-def");
     var m = document.getElementById(prefix + "-macro");
+    var x = document.getElementById(prefix + "-expanded-tex");
     var o = document.getElementById(prefix + "-preview");
     if (!s || !d || !o) return;
     function schedule() {
       clearTimeout(pvTimer);
-      pvTimer = setTimeout(function () { updateFormPreview(s, d, m, o); }, 100);
+      pvTimer = setTimeout(function () { updateFormPreview(s, d, m, x, o); }, 100);
     }
     s.addEventListener("input", schedule);
     d.addEventListener("input", schedule);
     if (m) m.addEventListener("input", schedule);
+    if (x) x.addEventListener("input", schedule);
   }
   bindLivePreview("conv-edit");
   bindLivePreview("conv-new");
@@ -1428,6 +1475,7 @@
   document.addEventListener("autocrank:notation-mode-changed", function () {
     var r = document.getElementById("conv-index-root");
     if (r) r.dataset.gutterW = "0";
+    if (state.tab === "macros") renderMacrosPanel();
     scheduleGutterSync();
   });
   if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") document.fonts.ready.then(resyncGutter);
