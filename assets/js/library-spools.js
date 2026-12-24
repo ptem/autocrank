@@ -79,7 +79,8 @@
         query: "",
         kindFilter: "",
         chapterFilter: "",
-        facets: { cacheKey: "__init__", kinds: [], chapters: [] },
+        facets: { cacheKey: "__init__", kinds: [], chapters: [], chaptersByMount: {} },
+        focusReader: false,
         hits: [],
         total: 0,
         cappedTotal: null,
@@ -141,7 +142,7 @@
     var spools = (st.snap && st.snap.spools) || [];
     var key = facetsCacheKey(ui);
     if (!spools.length || ui.activeMount === "__cited__") {
-      ui.facets = { cacheKey: key, kinds: [], chapters: [] };
+      ui.facets = { cacheKey: key, kinds: [], chapters: [], chaptersByMount: {} };
       patchFiltersBar(st);
       return;
     }
@@ -162,7 +163,8 @@
       ui.facets = {
         cacheKey: key,
         kinds: (data && Array.isArray(data.kinds)) ? data.kinds : [],
-        chapters: (data && Array.isArray(data.chapters)) ? data.chapters : []
+        chapters: (data && Array.isArray(data.chapters)) ? data.chapters : [],
+        chaptersByMount: (data && data.chapters_by_mount && typeof data.chapters_by_mount === "object") ? data.chapters_by_mount : {}
       };
       var pruned = false;
       if (ui.kindFilter && !ui.facets.kinds.some(function (k) { return k[0] === ui.kindFilter; })) {
@@ -304,8 +306,12 @@
       .replace(/\[\[@[^|\]]+\|([^\]]+)\]\]/g, "$1")
       .replace(/\[\[@([^\]]+)\]\]/g, "$1")
       .replace(/\[\[@[^\]]*$/g, "…")
+      .replace(/\[([^\]\n]+)\]\([^)\n]*\)/g, "$1")
       .replace(/```[\s\S]*?(?:```|$)/g, "[diagram]")
-      .replace(/\[\^\d+\]/g, "");
+      .replace(/\[\^\d+\]/g, "")
+      .replace(/(^|\n)\s*#{1,6}\s+/g, "$1")
+      .replace(/(^|\n)\s*>\s*/g, "$1")
+      .replace(/(^|[\s(\[{])_([^_\n]{1,120})_(?=[\s.,;:!?)\]}]|$)/g, "$1$2");
     // Strip unbalanced trailing math span or incomplete command caused by snippet truncation
     s = s.replace(/\$[^$]*$/, function (m) { return m.length < 48 ? m : ""; });
     if (typeof L.texToPlain === "function") {
@@ -316,6 +322,7 @@
       .replace(/\\([A-Za-z]+)/g, "$1")
       .replace(/\\[\s,;!:]/g, " ")
       .replace(/[*`]+/g, "")
+      .replace(/\s*\[[^\]]*$/, "…")
       .replace(/\s+/g, " ")
       .trim();
   }
@@ -372,7 +379,7 @@
       if (!m.hydrated && m.has_remote_url) {
         btns += '<button type="button" class="ctrl-xs primary" data-spool-fetch-all="1">Download</button>';
       }
-      if (m.kind === "cards") {
+      if (m.kind === "cards" || m.kind === "corpus") {
         btns += '<button type="button" class="ctrl-xs" data-spool-trust="' + (m.trust === "trusted" ? "adopted" : "trusted") + '" data-mount="' + esc(m.mount) + '">'
           + (m.trust === "trusted" ? "Revert trust" : "Mark trusted") + "</button>";
       }
@@ -404,12 +411,29 @@
         + "</select>";
     }
     if (chapters.length > 0 || ui.chapterFilter) {
-      out += '<select class="ctrl-xs" id="lib-spool-chapter-filter" aria-label="Filter by chapter">'
-        + '<option value="">All chapters</option>'
-        + chapters.map(function (ch) {
+      var byMount = ui.facets.chaptersByMount || {};
+      var mountKeys = !ui.activeMount ? Object.keys(byMount).sort() : [];
+      var chapOptionsHtml = "";
+      if (mountKeys.length >= 2) {
+        chapOptionsHtml = mountKeys.map(function (mk) {
+          var list = Array.isArray(byMount[mk]) ? byMount[mk] : [];
+          if (!list.length) return "";
+          return '<optgroup label="@' + esc(mk) + '">'
+            + list.map(function (ch) {
+              var sel = ui.chapterFilter === ch[0] ? " selected" : "";
+              return '<option value="' + esc(ch[0]) + '"' + sel + ">" + esc(ch[0]) + " (" + ch[1] + ")</option>";
+            }).join("")
+            + "</optgroup>";
+        }).join("");
+      } else {
+        chapOptionsHtml = chapters.map(function (ch) {
           var sel = ui.chapterFilter === ch[0] ? " selected" : "";
           return '<option value="' + esc(ch[0]) + '"' + sel + ">" + esc(ch[0]) + " (" + ch[1] + ")</option>";
-        }).join("")
+        }).join("");
+      }
+      out += '<select class="ctrl-xs" id="lib-spool-chapter-filter" aria-label="Filter by chapter">'
+        + '<option value="">All chapters</option>'
+        + chapOptionsHtml
         + "</select>";
     }
     out += "</div>";
@@ -545,7 +569,9 @@
       return (idx > 0 ? '<span class="small muted">&rsaquo;</span>' : "")
         + '<button type="button" class="lib-spool-crumb mono' + cur + '" data-spool-trail-idx="' + idx + '" title="' + esc(refStr) + '">' + esc(shortId) + "</button>";
     }).join("");
+    var focusLbl = ui.focusReader ? "Show list" : "Focus";
     return '<div class="lib-spool-trail">'
+      + '<button type="button" class="ctrl-xs" data-spool-focus-toggle="1" aria-pressed="' + (ui.focusReader ? "true" : "false") + '" title="Toggle full-width reading pane">' + focusLbl + "</button>"
       + '<button type="button" class="ctrl-xs" data-spool-nav="back"' + (canBack ? "" : " disabled") + ' title="Previous item (Alt+Left)">&larr;</button>'
       + '<button type="button" class="ctrl-xs" data-spool-nav="fwd"' + (canFwd ? "" : " disabled") + ' title="Next item (Alt+Right)">&rarr;</button>'
       + '<div class="lib-spool-trail-crumbs">' + crumbs + "</div>"
@@ -553,7 +579,7 @@
       + "</div>";
   }
 
-  function renderEdgeListSection(heading, edges, extraHint) {
+  function renderEdgeListSection(heading, edges, extraHint, folded) {
     if (!edges || !edges.length) return "";
     var rows = edges.map(function (e) {
       var r = typeof e === "string" ? e : e.ref;
@@ -568,6 +594,12 @@
         + "</a>"
         + "</div>";
     }).join("");
+    if (folded) {
+      return '<div class="lib-spool-sec"><details class="lib-spool-setup-fold">'
+        + '<summary class="lib-spool-sec-h">' + esc(heading) + (extraHint ? (' <span class="muted">(' + esc(extraHint) + ")</span>") : "") + "</summary>"
+        + '<div class="lib-spool-links">' + rows + "</div>"
+        + "</details></div>";
+    }
     return '<div class="lib-spool-sec">'
       + '<div class="lib-spool-sec-h">' + esc(heading) + (extraHint ? (' <span class="muted">(' + esc(extraHint) + ")</span>") : "") + "</div>"
       + '<div class="lib-spool-links">' + rows + "</div>"
@@ -704,12 +736,16 @@
     }
 
     var isWikiKind = /^(entry|wiki|article|concept|page)$/i.test(String(d.kind || ""));
-    var prereqHtml = renderEdgeListSection("Prerequisites", d.deps, d.deps && d.deps.length ? String(d.deps.length) : "");
-    var linksHtml = renderEdgeListSection(isWikiKind ? "Links in entry" : "Cited in proof", d.links, d.links && d.links.length ? String(d.links.length) : "");
+    var prereqHtml = renderEdgeListSection("Prerequisites", d.deps, d.deps && d.deps.length ? String(d.deps.length) : "", false);
+    var linksTotal = typeof d.links_total === "number" ? d.links_total : ((d.links && d.links.length) || 0);
+    var linksHint = linksTotal > (d.links || []).length
+      ? ("showing " + (d.links || []).length + " of " + linksTotal)
+      : (linksTotal ? String(linksTotal) : "");
+    var linksHtml = renderEdgeListSection(isWikiKind ? "Links in entry" : "Cited in proof", d.links, linksHint, isWikiKind);
     var revHint = d.reverse_total > (d.reverse_edges || []).length
       ? ("showing " + (d.reverse_edges || []).length + " of " + d.reverse_total)
       : (d.reverse_total ? String(d.reverse_total) : "");
-    var revHtml = renderEdgeListSection("Used by in @" + d.mount, d.reverse_edges, revHint);
+    var revHtml = renderEdgeListSection("Used by in @" + d.mount, d.reverse_edges, revHint, false);
 
     var usedHtml = "";
     if (d.used_by && d.used_by.length) {
@@ -735,12 +771,14 @@
       ? '<div class="lib-spool-stmt prose-body">' + (d.statement_html || esc(d.statement || "")) + "</div>"
       : '<div class="lib-spool-missing-box"><div class="small">Pack file is not downloaded on this machine yet.</div>' + missingAction + "</div>";
 
-    var proofLbl = isWikiKind ? "Full entry" : "Proof / prose";
-    var proofHtml = d.proof_html
-      ? '<details class="lib-spool-proof"><summary>' + proofLbl + '</summary><div class="prose-body">' + d.proof_html + "</div></details>"
-      : "";
+    var proofHtml = "";
+    if (d.proof_html) {
+      proofHtml = isWikiKind
+        ? '<div class="lib-spool-wiki-prose prose-body">' + d.proof_html + "</div>"
+        : '<details class="lib-spool-proof"><summary>Proof / prose</summary><div class="prose-body">' + d.proof_html + "</div></details>";
+    }
     var notesHtml = d.notes_html
-      ? '<details class="lib-spool-proof"><summary>' + (isWikiKind ? "References &amp; notes" : "Notes &amp; references") + '</summary><div class="prose-body">' + d.notes_html + "</div></details>"
+      ? '<details class="lib-spool-proof"><summary>' + (isWikiKind ? "Upstream references" : "Notes &amp; references") + '</summary><div class="prose-body">' + d.notes_html + "</div></details>"
       : "";
 
     var extLink = d.url
@@ -749,23 +787,22 @@
 
     var showLoc = d.locator && d.locator !== d.title;
     var stateMeta = (d.state && d.state !== "corpus") ? (" &middot; " + esc(d.state)) : "";
+    var footerSections = isWikiKind
+      ? (notesHtml + '<div id="lib-spool-links-anchor"></div>' + prereqHtml + scopeHtml + revHtml + linksHtml + usedHtml)
+      : (notesHtml + '<div id="lib-spool-links-anchor"></div>' + prereqHtml + linksHtml + scopeHtml + revHtml + usedHtml);
     return trailBar
       + '<div class="lib-spools-detail-body">'
       + '<div class="lib-spool-detail-head">'
-      + '<div class="lib-spool-detail-meta mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind) + stateMeta + " &middot; trust: " + esc(d.trust) + " &middot; sha256:" + esc(String(d.file_sha256 || "").slice(0, 12)) + "</div>"
+      + '<div class="lib-spool-detail-meta mono small muted">' + esc(d.ref) + " &middot; " + esc(d.kind) + stateMeta + " &middot; trust: " + esc(d.trust) + " &middot; pack sha256:" + esc(String(d.file_sha256 || "").slice(0, 12)) + "</div>"
       + '<h2 class="lib-spool-detail-title">' + esc(d.title) + "</h2>"
       + (showLoc ? ('<div class="small muted">' + esc(d.locator) + (extLink ? (" &middot; " + extLink) : "") + "</div>") : extLink)
       + actions
       + "</div>"
       + (suspBanner || topConflicts ? ('<div class="lib-spool-alerts">' + suspBanner + topConflicts + "</div>") : "")
+      + '<div id="lib-spool-toc-host"></div>'
       + stmtBody
       + proofHtml
-      + notesHtml
-      + prereqHtml
-      + linksHtml
-      + scopeHtml
-      + revHtml
-      + usedHtml
+      + footerSections
       + "</div>";
   }
 
@@ -827,28 +864,21 @@
     btn.innerHTML = isOpen ? "&#9662;" : "&#9656;";
   }
 
-  function toggleInlinePeek(st, anchor, refStr) {
-    var block = anchor.closest("p, li, .lib-spool-edge-row, .lib-spool-stmt") || anchor;
-    var existing = block.nextElementSibling;
-    if (existing && existing.classList.contains("lib-spool-peek")) {
-      var sameRef = existing.getAttribute("data-peek-ref") === refStr;
-      existing.remove();
-      if (sameRef) {
-        setEdgeToggleOpen(block, false);
-        return;
-      }
-    }
-    setEdgeToggleOpen(block, true);
-    var box = document.createElement("div");
-    box.className = "lib-spool-peek";
+  function loadPeekIntoBox(st, box, refStr, hist) {
     box.setAttribute("data-peek-ref", refStr);
-    box.innerHTML = '<div class="lib-spool-peek-head"><span class="mono small muted">Loading ' + esc(refStr) + '…</span><button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button></div>';
-    block.parentNode.insertBefore(box, block.nextSibling);
-    var params = new URLSearchParams({ ref: refStr, t: st.activeThread || "" });
+    box._peekHistory = hist;
+    var backHtml = hist.length
+      ? '<button type="button" class="ctrl-xs" data-spool-peek-back="1" title="Back in peek">&larr;</button>'
+      : "";
+    box.innerHTML = '<div class="lib-spool-peek-head">' + backHtml + '<span class="mono small muted">Loading ' + esc(refStr) + '…</span><button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button></div>';
+    var params = new URLSearchParams({ ref: refStr, t: st.activeThread || "", peek: "1" });
     fetch("/api/spools/item?" + params.toString())
       .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error((d && d.error) || "Failed"); return d; }); })
       .then(function (d) {
+        var isWiki = /^(entry|wiki|article|concept|page)$/i.test(String(d.kind || ""));
+        box.classList.toggle("is-wiki", isWiki);
         box.innerHTML = '<div class="lib-spool-peek-head">'
+          + backHtml
           + '<span class="mono small">' + esc(d.ref) + "</span>"
           + '<strong class="small truncate">' + esc(d.title || "") + "</strong>"
           + '<button type="button" class="ctrl-xs" data-spool-select="' + esc(d.ref) + '">Open</button>'
@@ -862,8 +892,56 @@
         }
       })
       .catch(function (err) {
-        box.innerHTML = '<div class="lib-spool-peek-head"><span class="small t-err">' + esc((err && err.message) || "Could not load peek") + '</span><button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button></div>';
+        box.innerHTML = '<div class="lib-spool-peek-head">' + backHtml + '<span class="small t-err">' + esc((err && err.message) || "Could not load peek") + '</span><button type="button" class="ctrl-xs" data-spool-peek-close="1">&times;</button></div>';
       });
+  }
+
+  function toggleInlinePeek(st, anchor, refStr) {
+    var parentPeek = anchor.closest && anchor.closest(".lib-spool-peek");
+    if (parentPeek) {
+      var prevRef = parentPeek.getAttribute("data-peek-ref") || "";
+      if (prevRef === refStr) return;
+      var hist = Array.isArray(parentPeek._peekHistory) ? parentPeek._peekHistory.slice() : [];
+      if (prevRef) hist.push(prevRef);
+      loadPeekIntoBox(st, parentPeek, refStr, hist);
+      return;
+    }
+    var block = anchor.closest("p, li, .lib-spool-edge-row, .lib-spool-stmt") || anchor;
+    var existing = block.nextElementSibling;
+    if (existing && existing.classList.contains("lib-spool-peek")) {
+      var sameRef = existing.getAttribute("data-peek-ref") === refStr;
+      existing.remove();
+      if (sameRef) {
+        setEdgeToggleOpen(block, false);
+        return;
+      }
+    }
+    setEdgeToggleOpen(block, true);
+    var box = document.createElement("div");
+    box.className = "lib-spool-peek";
+    block.parentNode.insertBefore(box, block.nextSibling);
+    loadPeekIntoBox(st, box, refStr, []);
+  }
+
+  function buildDetailToc(det, bodyEl) {
+    var host = det.querySelector("#lib-spool-toc-host");
+    if (!host || !bodyEl) return;
+    var headings = Array.prototype.slice.call(det.querySelectorAll(".lib-spool-stmt h2, .lib-spool-stmt h3, .lib-spool-wiki-prose h2, .lib-spool-wiki-prose h3"));
+    if (headings.length < 2) return;
+    var btns = [];
+    headings.slice(0, 12).forEach(function (h, idx) {
+      var txt = (h.textContent || "").trim();
+      if (!txt) return;
+      var tid = "lib-spool-sec-" + idx;
+      h.setAttribute("data-spool-toc-target", tid);
+      btns.push('<button type="button" class="lib-spool-toc-btn" data-spool-toc-jump="' + tid + '">' + esc(txt.length > 28 ? (txt.slice(0, 27) + "…") : txt) + "</button>");
+    });
+    var linksAnchor = det.querySelector("#lib-spool-links-anchor");
+    if (linksAnchor) {
+      btns.push('<button type="button" class="lib-spool-toc-btn" data-spool-toc-jump="lib-spool-links-anchor">Setup &amp; links</button>');
+    }
+    if (btns.length < 2) return;
+    host.innerHTML = '<div class="lib-spool-toc" role="navigation" aria-label="Jump to section">' + btns.join("") + "</div>";
   }
 
   function patchDetailColumn(st, opts) {
@@ -890,6 +968,7 @@
       });
     }
     var bodyEl = det.querySelector(".lib-spools-detail-body");
+    buildDetailToc(det, bodyEl);
     if (bodyEl) bodyEl.scrollTop = preserve ? savedScroll : 0;
     else det.scrollTop = preserve ? savedScroll : 0;
     if (typeof window.Autocrank.renderMath === "function") window.Autocrank.renderMath(det, extra);
@@ -1089,10 +1168,9 @@
     if (ev.key === "Escape") {
       var peeks = document.querySelectorAll("#lib-spools-detail .lib-spool-peek");
       if (peeks.length) {
-        peeks.forEach(function (p) {
-          setEdgeToggleOpen(p.previousElementSibling, false);
-          p.remove();
-        });
+        var newest = peeks[peeks.length - 1];
+        setEdgeToggleOpen(newest.previousElementSibling, false);
+        newest.remove();
         ev.preventDefault();
         return true;
       }
@@ -1163,7 +1241,7 @@
 
     var bodyHtml = !spools.length
       ? renderEmptySpoolsHtml(st)
-      : '<div class="lib-spools-grid">'
+      : '<div class="lib-spools-grid' + (ui.focusReader ? " is-focus-reader" : "") + '" id="lib-spools-grid">'
         + '<aside class="lib-spools-rail" id="lib-spools-rail">' + railRows + "</aside>"
         + '<section class="lib-spools-center">'
         + '<div id="lib-spool-mount-bar-host">' + renderMountBarHtml(st) + "</div>"
@@ -1233,6 +1311,38 @@
           if (pk) {
             setEdgeToggleOpen(pk.previousElementSibling, false);
             pk.remove();
+          }
+          return;
+        }
+        var peekBack = t.closest && t.closest("[data-spool-peek-back]");
+        if (peekBack) {
+          var pk2 = peekBack.closest(".lib-spool-peek");
+          if (pk2 && Array.isArray(pk2._peekHistory) && pk2._peekHistory.length) {
+            var prevH = pk2._peekHistory.slice();
+            var prevR = prevH.pop();
+            if (prevR) loadPeekIntoBox(st, pk2, prevR, prevH);
+          }
+          return;
+        }
+        var focusBtn = t.closest && t.closest("[data-spool-focus-toggle]");
+        if (focusBtn) {
+          ui.focusReader = !ui.focusReader;
+          var grid = document.getElementById("lib-spools-grid");
+          if (grid) grid.classList.toggle("is-focus-reader", ui.focusReader);
+          focusBtn.setAttribute("aria-pressed", ui.focusReader ? "true" : "false");
+          focusBtn.textContent = ui.focusReader ? "Show list" : "Focus";
+          return;
+        }
+        var tocBtn = t.closest && t.closest("[data-spool-toc-jump]");
+        if (tocBtn) {
+          var tid = tocBtn.getAttribute("data-spool-toc-jump") || "";
+          var bodyEl = document.querySelector("#lib-spools-detail .lib-spools-detail-body");
+          var targetEl = tid === "lib-spool-links-anchor"
+            ? document.getElementById("lib-spool-links-anchor")
+            : document.querySelector('#lib-spools-detail [data-spool-toc-target="' + tid + '"]');
+          if (bodyEl && targetEl) {
+            var topOff = targetEl.getBoundingClientRect().top - bodyEl.getBoundingClientRect().top + bodyEl.scrollTop - 44;
+            bodyEl.scrollTo({ top: Math.max(0, topOff), behavior: "smooth" });
           }
           return;
         }

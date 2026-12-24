@@ -265,13 +265,15 @@
     var orig = st[field] || [];
     var cur = (draft && draft[field]) || [];
     var suspectMap = st.suspectSources || {};
+    var spoolTitles = st.spoolTitles || {};
     var pills = [];
 
     orig.forEach(function (v) {
       var kept = cur.indexOf(v) !== -1;
       var isSusp = field === "sources" && !!suspectMap[v];
+      var tip = spoolTitles[v] ? (' title="' + esc(spoolTitles[v]) + '"') : "";
       if (kept) {
-        pills.push('<span class="cm-chip-pill' + (isSusp ? " is-suspect" : "") + '">'
+        pills.push('<span class="cm-chip-pill' + (isSusp ? " is-suspect" : "") + '"' + tip + '>'
           + (isSusp ? '<span class="st-dot warn" title="Suspect excerpt"></span>' : "")
           + '<span class="cm-chip-txt">' + esc(v) + "</span>"
           + '<button type="button" class="cm-chip-rm" data-cm-rm-chip="1" data-chip-field="' + field + '" data-chip-val="' + esc(v) + '" aria-label="Remove ' + esc(v) + '">&times;</button></span>');

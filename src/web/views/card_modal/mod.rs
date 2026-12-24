@@ -128,6 +128,27 @@ fn build_modal_state_json(ctx: &CardModalCtx<'_>) -> String {
         collect_link_catalogs(ctx.ws, ctx.td, ctx.card_id)
     };
 
+    let mut spool_titles: BTreeMap<String, String> = BTreeMap::new();
+    for raw in ctx
+        .doc
+        .frontmatter
+        .deps
+        .iter()
+        .chain(ctx.doc.frontmatter.sources.iter())
+    {
+        if let Some((mount, item_id)) = crate::identifiers::parse_spool_ref(raw)
+            && let Some(pin) = ctx.ws.spools.get_pin(mount, item_id)
+        {
+            let lbl = if !pin.locator.trim().is_empty() && pin.locator.trim() != pin.title.trim() {
+                format!("{} ({})", pin.title.trim(), pin.locator.trim())
+            } else {
+                pin.title.trim().to_string()
+            };
+            if !lbl.is_empty() {
+                spool_titles.insert(raw.clone(), lbl);
+            }
+        }
+    }
     let state = serde_json::json!({
         "thread": ctx.td.slug,
         "card": ctx.card_id,
@@ -163,6 +184,7 @@ fn build_modal_state_json(ctx: &CardModalCtx<'_>) -> String {
             "conventions": cat_convs,
         },
         "suspectSources": suspect_sources,
+        "spoolTitles": spool_titles,
         "activeJobs": ctx.active_jobs,
     });
     json_for_script(&state)

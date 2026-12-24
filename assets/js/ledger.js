@@ -1010,32 +1010,67 @@
       panel.innerHTML = '<div class="conv-empty-slice">No convention conflicts with cited sources.</div>';
       return;
     }
-    var hasDefaults = list.some(function (c) { return c.kind !== "symbol"; });
+    var defaultItems = list.filter(function (c) { return c.kind !== "symbol"; });
+    var symbolItems = list.filter(function (c) { return c.kind === "symbol"; });
+    var symGroups = [];
+    var symGroupMap = Object.create(null);
+    symbolItems.forEach(function (c) {
+      var k = c.key || "";
+      if (!symGroupMap[k]) {
+        symGroupMap[k] = {
+          key: k,
+          left_label: c.left_label,
+          left_value: c.left_value,
+          left_anchor: c.left_anchor,
+          entries: []
+        };
+        symGroups.push(symGroupMap[k]);
+      }
+      symGroupMap[k].entries.push(c);
+    });
+    var hasDefaults = defaultItems.length > 0;
     var headAction = (!readOnly && hasDefaults)
       ? '<button type="button" class="btn ctrl-sm" id="conv-conflicts-edit-setup">Edit setup</button>'
       : "";
-    panel.innerHTML =
-      '<div class="conv-macro-head" style="margin-bottom:8px">' +
-        '<span class="conv-det-label" style="margin:0">Convention conflicts (' + list.length + ')</span>' +
-        headAction +
-      '</div>' +
-      list.map(function (c) {
+    var defaultHtml = defaultItems.map(function (c) {
+      var rLbl = c.right_href
+        ? '<a href="' + esc(c.right_href) + '">' + esc(c.right_label) + '</a>'
+        : esc(c.right_label);
+      var refs = Array.isArray(c.cited_refs) ? c.cited_refs : [];
+      var refsHtml = refs.length
+        ? '<div class="small muted" style="margin-top:4px">Cited: ' + refs.slice(0, 6).map(function (r) {
+          return '<a class="mono" href="' + esc(r.href) + '">' + esc(r.label) + '</a>';
+        }).join(", ") + (refs.length > 6 ? (" (+" + (refs.length - 6) + " more)") : "") + '</div>'
+        : "";
+      return '<div class="conv-warn-strip">' +
+        '<div class="conv-warn-title"><code>' + esc(c.key) + '</code><span class="small muted"> · default</span></div>' +
+        '<div class="conv-warn-body">' + esc(c.left_label) + ': <code>' + esc(c.left_value) + '</code><br>' +
+        rLbl + ': <code>' + esc(c.right_value) + '</code>' + refsHtml + '</div></div>';
+    }).join("");
+    var symbolHtml = symGroups.map(function (g) {
+      var lLbl = g.left_anchor
+        ? '<a href="#' + esc(g.left_anchor) + '" data-jump-anchor="' + esc(g.left_anchor) + '">' + esc(g.left_label) + '</a>'
+        : esc(g.left_label);
+      var rowsHtml = g.entries.map(function (c) {
         var rLbl = c.right_href
           ? '<a href="' + esc(c.right_href) + '">' + esc(c.right_label) + '</a>'
           : esc(c.right_label);
-        var lLbl = c.left_anchor
-          ? '<a href="#' + esc(c.left_anchor) + '" data-jump-anchor="' + esc(c.left_anchor) + '">' + esc(c.left_label) + '</a>'
-          : esc(c.left_label);
-        var kindTag = c.kind === "symbol" ? '<span class="small muted"> · symbol</span>' : '<span class="small muted"> · default</span>';
-        var actHtml = "";
-        if (!readOnly && c.kind === "symbol" && c.mount && c.stem && c.suggested_alias) {
-          actHtml = '<div class="conv-warn-actions"><button type="button" class="btn ctrl-sm" data-conflict-adopt="1" data-mount="' + esc(c.mount) + '" data-stem="' + esc(c.stem) + '" data-alias="' + esc(c.suggested_alias) + '">Adopt as \\' + esc(c.suggested_alias) + '</button></div>';
-        }
-        return '<div class="conv-warn-strip">' +
-          '<div class="conv-warn-title"><code>' + esc(c.key) + '</code>' + kindTag + '</div>' +
-          '<div class="conv-warn-body">' + lLbl + ': <code>' + esc(c.left_value) + '</code><br>' +
-          rLbl + ': <code>' + esc(c.right_value) + '</code></div>' + actHtml + '</div>';
+        return '<div>' + rLbl + ': <code>' + esc(c.right_value) + '</code></div>';
       }).join("");
+      var actBtns = g.entries.map(function (c) {
+        if (readOnly || !c.mount || !c.stem || !c.suggested_alias) return "";
+        return '<button type="button" class="btn ctrl-sm" data-conflict-adopt="1" data-mount="' + esc(c.mount) + '" data-stem="' + esc(c.stem) + '" data-alias="' + esc(c.suggested_alias) + '">Adopt @' + esc(c.mount) + ' as \\' + esc(c.suggested_alias) + '</button>';
+      }).filter(Boolean).join("");
+      return '<div class="conv-warn-strip">' +
+        '<div class="conv-warn-title"><code>' + esc(g.key) + '</code><span class="small muted"> · symbol</span></div>' +
+        '<div class="conv-warn-body"><div>' + lLbl + ': <code>' + esc(g.left_value) + '</code></div>' + rowsHtml + '</div>' +
+        (actBtns ? ('<div class="conv-warn-actions">' + actBtns + '</div>') : "") + '</div>';
+    }).join("");
+    panel.innerHTML =
+      '<div class="conv-macro-head" style="margin-bottom:8px">' +
+        '<span class="conv-det-label" style="margin:0">Convention conflicts (' + (defaultItems.length + symGroups.length) + ')</span>' +
+        headAction +
+      '</div>' + defaultHtml + symbolHtml;
     var esBtn = document.getElementById("conv-conflicts-edit-setup");
     if (esBtn) esBtn.addEventListener("click", openSetup);
     panel.querySelectorAll("button[data-conflict-adopt]").forEach(function (btn) {
