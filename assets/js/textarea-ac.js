@@ -193,40 +193,165 @@
     { cmd: "\\begin{cases}", insert: "\\begin{cases}\n  \n\\end{cases}", cursorBack: 12, sub: "Piecewise cases" }
   ];
 
-  function buildMacroAcItems(query, extraMacros) {
+  function detectTexArity(def) {
+    var s = String(def || "");
+    var maxArg = 0;
+    for (var i = 0; i < s.length - 1; i++) {
+      var ch = s.charAt(i);
+      if (ch === "\\") { i++; continue; }
+      if (ch === "#") {
+        var next = s.charAt(i + 1);
+        if (next === "#") { i++; continue; }
+        if (next >= "1" && next <= "9") {
+          var n = parseInt(next, 10);
+          if (n > maxArg) maxArg = n;
+        }
+      }
+    }
+    return maxArg;
+  }
+
+  function readAcConventionsFor(ta) {
+    var dlg = ta && ta.closest && ta.closest("#card-modal");
+    if (dlg) {
+      var sc = dlg.querySelector('script[data-cm-ac-conventions="1"]');
+      if (sc && sc.textContent) {
+        try {
+          var parsed = JSON.parse(sc.textContent);
+          if (Array.isArray(parsed)) return parsed;
+        } catch (_) {}
+      }
+    }
+    var cfg = window.Autocrank.shellConfig || {};
+    return Array.isArray(cfg.acConventions) ? cfg.acConventions : [];
+  }
+
+  function formatMacroInsert(cmd, arity, wrapMath) {
+    var n = Math.max(0, Math.min(9, arity || 0));
+    var braces = "";
+    for (var i = 0; i < n; i++) braces += "{}";
+    var raw = cmd + braces;
+    if (wrapMath) {
+      return {
+        insert: "$" + raw + "$",
+        cursorBack: n > 0 ? (2 * n) : 0
+      };
+    }
+    return {
+      insert: raw,
+      cursorBack: n > 0 ? (2 * n - 1) : 0
+    };
+  }
+
+  function buildMacroAcItems(query, extraOrOpts) {
     var q = String(query || "").toLowerCase();
-    var macros = Object.assign({}, window.Autocrank.macros || {}, extraMacros || {});
-    var seen = Object.create(null);
+    var opts = (extraOrOpts && typeof extraOrOpts === "object"
+      && ("mode" in extraOrOpts || "inMath" in extraOrOpts || "ta" in extraOrOpts || "macros" in extraOrOpts || "acConventions" in extraOrOpts))
+      ? extraOrOpts
+      : { macros: extraOrOpts || null };
+    var mode = opts.mode || "tex";
+    var inMath = opts.inMath !== undefined ? !!opts.inMath : true;
+    var ta = opts.ta || null;
+    var acConvs = Array.isArray(opts.acConventions) ? opts.acConventions : readAcConventionsFor(ta);
     var out = [];
+
+    if (mode === "typst") {
+      var seenTyp = Object.create(null);
+      acConvs.forEach(function (c) {
+        var name = String((c && c.typst_name) || "").trim();
+        if (!name || seenTyp[name]) return;
+        var nameLow = name.toLowerCase();
+        var keyLow = String((c && c.key) || "").toLowerCase();
+        var expLow = String((c && c.expanded_tex) || "").toLowerCase();
+        var defLow = String((c && c.definition) || "").toLowerCase();
+        var rank = 99;
+        if (!q || nameLow.indexOf(q) === 0 || keyLow.indexOf(q) === 0) rank = 0;
+        else if (nameLow.indexOf(q) !== -1 || keyLow.indexOf(q) !== -1) rank = 1;
+        else if (expLow.indexOf(q) !== -1 || defLow.indexOf(q) !== -1) rank = 2;
+        else return;
+        seenTyp[name] = true;
+        var subRaw = (c.definition || c.typst || "").trim();
+        var ins = inMath ? name : ("#" + name);
+        out.push({
+          lead: ins,
+          sub: subRaw.length > 48 ? (subRaw.slice(0, 47) + "…") : subRaw,
+          key: "CONV",
+          insert: ins,
+          cursorBack: 0,
+          _rank: rank
+        });
+      });
+      out.sort(function (a, b) {
+        if (a._rank !== b._rank) return a._rank - b._rank;
+        return a.lead.localeCompare(b.lead);
+      });
+      return out.slice(0, 12);
+    }
+
+    var seen = Object.create(null);
+    var wrapMath = !inMath;
+    acConvs.forEach(function (c) {
+      var cmd = String((c && c.tex_cmd) || "").trim();
+      if (!cmd || cmd.charAt(0) !== "\\" || seen[cmd]) return;
+      var bare = cmd.slice(1).toLowerCase();
+      var keyLow = String((c && c.key) || "").toLowerCase();
+      var expTex = String((c && c.expanded_tex) || "").trim();
+      var defTxt = String((c && c.definition) || "").trim();
+      var expLow = expTex.toLowerCase();
+      var defLow = defTxt.toLowerCase();
+      var rank = 99;
+      if (!q || bare.indexOf(q) === 0 || keyLow.indexOf(q) === 0) rank = 0;
+      else if (bare.indexOf(q) !== -1 || keyLow.indexOf(q) !== -1) rank = 1;
+      else if (expLow.indexOf(q) !== -1 || defLow.indexOf(q) !== -1) rank = 2;
+      else return;
+      seen[cmd] = true;
+      var arity = typeof c.arity === "number" ? c.arity : detectTexArity(c.tex || "");
+      var insObj = formatMacroInsert(cmd, arity, wrapMath);
+      var subRaw = expTex ? (defTxt ? (expTex + " · " + defTxt) : expTex) : (defTxt || String(c.tex || ""));
+      out.push({
+        lead: cmd,
+        sub: subRaw.length > 52 ? (subRaw.slice(0, 51) + "…") : subRaw,
+        key: "CONV",
+        insert: insObj.insert,
+        cursorBack: insObj.cursorBack,
+        _rank: rank
+      });
+    });
+
+    var macros = Object.assign({}, window.Autocrank.macros || {}, opts.macros || {});
     Object.keys(macros).sort().forEach(function (k) {
-      if (!k || k.charAt(0) !== "\\") return;
+      if (!k || k.charAt(0) !== "\\" || seen[k]) return;
       var bare = k.slice(1).toLowerCase();
-      if (q && bare.indexOf(q) !== 0 && bare.indexOf(q) === -1) return;
+      if (q && bare.indexOf(q) === -1) return;
       seen[k] = true;
       var def = String(macros[k] || "");
-      var needsBraces = /#1/.test(def);
+      var arity = detectTexArity(def);
+      var insObj = formatMacroInsert(k, arity, wrapMath);
       out.push({
         lead: k,
         sub: def.length > 42 ? def.slice(0, 41) + "…" : def,
         key: "CONV",
-        insert: needsBraces ? (k + "{}") : k,
-        cursorBack: needsBraces ? 1 : 0,
+        insert: insObj.insert,
+        cursorBack: insObj.cursorBack,
         _rank: bare.indexOf(q) === 0 ? 0 : 1
       });
     });
-    COMMON_LATEX_CMDS.forEach(function (c) {
-      if (seen[c.cmd]) return;
-      var bare = c.cmd.slice(1).toLowerCase();
-      if (q && bare.indexOf(q) === -1) return;
-      out.push({
-        lead: c.cmd,
-        sub: c.sub,
-        key: "TEX",
-        insert: c.insert,
-        cursorBack: c.cursorBack || 0,
-        _rank: bare.indexOf(q) === 0 ? 2 : 3
+
+    if (inMath) {
+      COMMON_LATEX_CMDS.forEach(function (c) {
+        if (seen[c.cmd]) return;
+        var bare = c.cmd.slice(1).toLowerCase();
+        if (q && bare.indexOf(q) === -1) return;
+        out.push({
+          lead: c.cmd,
+          sub: c.sub,
+          key: "TEX",
+          insert: c.insert,
+          cursorBack: c.cursorBack || 0,
+          _rank: bare.indexOf(q) === 0 ? 3 : 4
+        });
       });
-    });
+    }
     out.sort(function (a, b) {
       if (a._rank !== b._rank) return a._rank - b._rank;
       return a.lead.localeCompare(b.lead);
@@ -319,7 +444,9 @@
     var atAbort = null;
 
     function detectEditorMode(ta) {
-      var explicit = (ta && ta.getAttribute && ta.getAttribute("data-ac-mode")) || opts.mode || "";
+      var explicit = (ta && ta.getAttribute && (ta.getAttribute("data-ac-mode") || ta.getAttribute("data-editor-mode")))
+        || opts.mode
+        || "";
       if (explicit) return explicit;
       var msShell = ta && ta.closest && ta.closest("#ms-shell");
       if (msShell) {
@@ -327,6 +454,17 @@
         return eng === "typst" ? "typst" : "tex";
       }
       return "md";
+    }
+
+    function activeThreadFor(ta) {
+      var cmShell = ta && ta.closest && ta.closest("[data-cm-card]");
+      if (cmShell) {
+        var ref = cmShell.getAttribute("data-cm-card") || "";
+        var slash = ref.indexOf("/");
+        if (slash > 0) return ref.slice(0, slash);
+      }
+      var cfg = window.Autocrank.shellConfig || {};
+      return cfg.activeThread || "";
     }
 
     function showAcToast(ta, msg, actionFn, actionLabel) {
@@ -353,7 +491,7 @@
 
     function adoptSymbolInBackground(ta, it, startPos, insertedText, aliasOverride) {
       var cfg = window.Autocrank.shellConfig || {};
-      var th = cfg.activeThread || "";
+      var th = activeThreadFor(ta);
       if (!th || !it.mount || !it.stem || !window.Autocrank.csrf) return;
       var payload = { mount: it.mount, stem: it.stem };
       if (aliasOverride) payload.alias = aliasOverride;
@@ -447,19 +585,28 @@
       if (inMath) {
         ((data && data.symbols) || []).forEach(function (s) {
           var effectiveKey = (s.adoption_status === "aliased" && s.adopted_key) ? s.adopted_key : s.stem;
-          var ins = mode === "typst" ? effectiveKey : ("\\" + effectiveKey);
-          var subTxt = s.definition
-            ? (s.tex ? (s.definition + " (" + s.tex + ")") : s.definition)
-            : (s.tex || "");
+          var typName = (s.typst_name || effectiveKey);
+          var leadTxt = mode === "typst" ? typName : ("\\" + effectiveKey);
+          var arity = typeof s.arity === "number" ? s.arity : detectTexArity(s.tex || "");
+          var insObj = mode === "typst"
+            ? { insert: typName, cursorBack: 0 }
+            : formatMacroInsert("\\" + effectiveKey, arity, false);
+          var expTex = String(s.expanded_tex || "").trim();
+          var subTxt = expTex
+            ? (s.definition ? (expTex + " · " + s.definition) : expTex)
+            : (s.definition
+              ? (s.tex ? (s.definition + " (" + s.tex + ")") : s.definition)
+              : (s.tex || s.typst || ""));
           var keyTxt = s.source === "spool"
             ? ("@" + s.mount + (s.adoption_status === "conflict" ? " · conflict" : (s.adoption_status === "aliased" ? (" · as \\" + effectiveKey) : (s.already_adopted ? " · local" : ""))))
             : "CONV";
+          var shiftIns = mode === "typst" ? (s.typst || typName) : (s.tex || leadTxt);
           out.push({
-            lead: ins,
-            sub: subTxt,
+            lead: leadTxt,
+            sub: subTxt.length > 56 ? (subTxt.slice(0, 55) + "…") : subTxt,
             key: keyTxt,
-            insert: ins,
-            shiftInsert: s.tex || ins,
+            insert: insObj.insert,
+            shiftInsert: shiftIns,
             kind: "at-symbol",
             source: s.source,
             mount: s.mount || "",
@@ -471,7 +618,7 @@
             localTex: s.local_tex || "",
             localDef: s.local_definition || "",
             suggestedAlias: s.suggested_alias || suggestCamelAlias(s.mount || "spool", s.stem),
-            cursorBack: 0
+            cursorBack: insObj.cursorBack
           });
         });
         return out;
@@ -542,11 +689,10 @@
       atTimer = setTimeout(function () {
         atTimer = null;
         atAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
-        var cfg = window.Autocrank.shellConfig || {};
         var params = new URLSearchParams({
           q: trig.q,
           limit: "12",
-          thread: cfg.activeThread || "",
+          thread: activeThreadFor(ta),
           in_math: trig.inMath ? "1" : "0"
         });
         fetch("/api/spools/suggest?" + params.toString(), {
@@ -562,21 +708,25 @@
             if (!trig.q) { close(); return; }
             state.ta = ta;
             state.kind = trig.inMath ? "at-symbol" : "at-item";
-            state.header = trig.inMath ? "SPOOL SYMBOLS (@)" : "SPOOL REFS (@)";
+            state.header = trig.inMath ? "SYMBOLS (@)" : "SPOOL REFS (@)";
             state.start = trig.start;
             state.end = trig.end;
             state.triggerText = triggerSnap;
             state.items = [];
             state.idx = 0;
             ensureMounted(ta);
-            pop.innerHTML = '<div class="ms-pop-head mono">' + escHtml(state.header) + '</div><div class="small muted" style="padding:8px 10px">No spool matches for "' + escHtml(trig.q) + '".</div>';
+            pop.innerHTML = '<div class="ms-pop-head mono">' + escHtml(state.header) + '</div><div class="small muted" style="padding:8px 10px">No ' + (trig.inMath ? "symbol" : "spool") + ' matches for "' + escHtml(trig.q) + '".</div>';
             pop.hidden = false;
             position(ta);
             return;
           }
+          var hasSpoolSym = items.some(function (x) { return x.source === "spool"; });
+          var rawKind = mode === "typst" ? "raw Typst" : "raw TeX";
           state.ta = ta;
           state.kind = trig.inMath ? "at-symbol" : "at-item";
-          state.header = trig.inMath ? "SPOOL SYMBOLS (@ · Shift+Enter raw TeX)" : "SPOOL REFS (@ · Shift+Enter full title)";
+          state.header = trig.inMath
+            ? ((hasSpoolSym ? "SYMBOLS" : "CONVENTIONS") + " (@ · Shift+Enter " + rawKind + ")")
+            : "SPOOL REFS (@ · Shift+Enter full title)";
           state.start = trig.start;
           state.end = trig.end;
           state.triggerText = triggerSnap;
@@ -624,7 +774,7 @@
       state.conflictMode = true;
       var mode = detectEditorMode(ta);
       var cfg = window.Autocrank.shellConfig || {};
-      var th = cfg.activeThread || "";
+      var th = activeThreadFor(ta);
       var defAlias = it.suggestedAlias || suggestCamelAlias(it.mount, it.stem);
       var localDesc = it.localTex || it.localDef || "(custom local definition)";
       var spoolDesc = it.tex || it.spoolDef || ("\\" + it.stem);
@@ -800,7 +950,8 @@
         return;
       }
       var startPos = state.start;
-      insertTextareaText(ta, state.start, state.end, text, it.cursorBack || 0);
+      var back = (shiftKey && it.shiftInsert) ? 0 : (it.cursorBack || 0);
+      insertTextareaText(ta, state.start, state.end, text, back);
       if (it.kind === "at-symbol" && it.source === "spool" && !shiftKey && !it.alreadyAdopted) {
         adoptSymbolInBackground(ta, it, startPos, text);
       }

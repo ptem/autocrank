@@ -527,95 +527,17 @@ pub async fn api_spools_suggest_handler(
         .filter(|s| !s.is_empty() && cw.ws.threads.contains_key(*s))
         .map(str::to_string);
 
-    if cw.ws.spools.config.spools.is_empty() {
-        cancel_guard.disarm();
-        return Ok(Json(serde_json::json!({ "items": [], "symbols": [] })).into_response());
-    }
-
     let cw_bg = Arc::clone(&cw);
     let state_bg = Arc::clone(&state);
     let tok_bg = cancel_tok.clone();
     let payload = tokio::task::spawn_blocking(move || {
         let ws = &cw_bg.ws;
-        let with_cached =
-            |mount: &str,
-             _m: &crate::model::SpoolMount,
-             f: &mut dyn FnMut(&crate::spool::SpoolReader)| {
-                if tok_bg.is_cancelled() {
-                    return;
-                }
-                if let Ok(Some(reader)) = state_bg.spool_readers.open_mounted(&ws.spools, mount)
-                    && let Some(_sql_guard) = tok_bg.register(reader.interrupt_handle())
-                {
-                    f(&reader);
-                }
-            };
-        let (mount_filter, inner_q) = if let Some((m, rest)) = raw_q.split_once('/') {
-            let m_clean = m.trim_start_matches('@');
-            if is_valid_spool_mount(m_clean) && ws.spools.get_mount(m_clean).is_some() {
-                (Some(m_clean), rest.trim())
-            } else {
-                (None, raw_q.trim_start_matches('@'))
-            }
-        } else {
-            let clean = raw_q.trim_start_matches('@');
-            if !clean.is_empty() && ws.spools.get_mount(clean).is_some() {
-                (Some(clean), "")
-            } else {
-                (None, clean)
-            }
-        };
-
         let eff_convs = active_thread
             .as_deref()
             .map(|th| ws.effective_conventions(th))
             .unwrap_or_default();
-        let mut spool_syms = suggest_spool_symbols_with(&ws.spools, inner_q, lim * 2, with_cached);
-        let mut eff_mount_filter = mount_filter;
-        if spool_syms.is_empty() && eff_mount_filter.is_none() && inner_q.len() >= 2 {
-            let lower = inner_q.to_ascii_lowercase();
-            let mut prefix_matches = ws
-                .spools
-                .config
-                .spools
-                .keys()
-                .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
-            if let Some(first) = prefix_matches.next()
-                && prefix_matches.next().is_none()
-            {
-                eff_mount_filter = Some(first.as_str());
-                spool_syms = suggest_spool_symbols_with(&ws.spools, "", lim * 2, with_cached);
-            }
-        }
-        let mut symbols = Vec::new();
-        for s in spool_syms {
-            if let Some(mf) = eff_mount_filter
-                && s.mount != mf
-            {
-                continue;
-            }
-            let cls =
-                classify_symbol_adoption(&eff_convs, &s.mount, &s.stem, &s.tex, &s.definition);
-            symbols.push(serde_json::json!({
-                "source": "spool",
-                "mount": s.mount,
-                "stem": s.stem,
-                "tex": s.tex,
-                "typst": s.typst,
-                "definition": s.definition,
-                "origin": format!("@{}/{}", s.mount, s.stem),
-                "already_adopted": matches!(cls.status, "matched" | "aliased"),
-                "adoption_status": cls.status,
-                "adopted_key": cls.adopted_key,
-                "adopted_shared": cls.adopted_shared,
-                "local_tex": cls.local_tex,
-                "local_definition": cls.local_def,
-                "suggested_alias": suggest_spool_symbol_alias(&s.mount, &s.stem),
-            }));
-            if symbols.len() >= lim {
-                break;
-            }
-        }
+        let symbols =
+            resolve_spool_math_suggest_symbols(ws, &state_bg, &tok_bg, &eff_convs, &raw_q, lim);
         serde_json::json!({ "items": [], "symbols": symbols })
     })
     .await
@@ -628,6 +550,180 @@ pub async fn api_spools_suggest_handler(
     cancel_guard.disarm();
 
     Ok(Json(payload).into_response())
+}
+
+fn collect_local_convention_suggest_symbols(
+    eff_convs: &std::collections::BTreeMap<String, (&crate::model::Convention, bool, bool)>,
+    inner_q: &str,
+    lim: usize,
+) -> (Vec<serde_json::Value>, std::collections::BTreeSet<String>) {
+    let ql = inner_q.to_ascii_lowercase();
+    let mut local_hits: Vec<(u8, String, serde_json::Value)> = Vec::new();
+    for (key, (cv, _is_shared, _)) in eff_convs {
+        let tex_pair = cv.effective_tex_macro(key);
+        let typst_pair = cv.effective_typst_macro(key);
+        if tex_pair.is_none() && typst_pair.is_none() {
+            continue;
+        }
+        let (tex_cmd, tex_exp) = tex_pair.unwrap_or_default();
+        let (typst_name, typst_exp) = typst_pair.unwrap_or_default();
+        let stem = if !tex_cmd.is_empty() {
+            tex_cmd.trim_start_matches('\\').to_string()
+        } else {
+            typst_name.clone()
+        };
+        let exp_tex = cv.normalized_expanded_tex().unwrap_or("");
+        let def_trim = cv.definition.trim();
+        let rank = if ql.is_empty()
+            || stem.to_ascii_lowercase().starts_with(&ql)
+            || key.to_ascii_lowercase().starts_with(&ql)
+        {
+            0
+        } else if stem.to_ascii_lowercase().contains(&ql) || key.to_ascii_lowercase().contains(&ql)
+        {
+            1
+        } else if exp_tex.to_ascii_lowercase().contains(&ql)
+            || def_trim.to_ascii_lowercase().contains(&ql)
+        {
+            2
+        } else {
+            continue;
+        };
+        let arity = if tex_exp.is_empty() {
+            0
+        } else {
+            crate::tex_scan::detect_tex_macro_arity(&tex_exp)
+        };
+        local_hits.push((
+            rank,
+            stem.clone(),
+            serde_json::json!({
+                "source": "local",
+                "mount": "",
+                "stem": stem,
+                "key": key,
+                "tex": tex_exp,
+                "typst": typst_exp,
+                "typst_name": typst_name,
+                "expanded_tex": exp_tex,
+                "definition": def_trim,
+                "arity": arity,
+                "origin": cv.origin.as_deref().unwrap_or(""),
+                "already_adopted": true,
+                "adoption_status": "matched",
+            }),
+        ));
+    }
+    local_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut symbols = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (_, stem, val) in local_hits.into_iter().take(lim) {
+        seen.insert(stem);
+        symbols.push(val);
+    }
+    (symbols, seen)
+}
+
+fn resolve_spool_math_suggest_symbols(
+    ws: &crate::workspace::Workspace,
+    state_bg: &AppState,
+    tok_bg: &RequestCancelToken,
+    eff_convs: &std::collections::BTreeMap<String, (&crate::model::Convention, bool, bool)>,
+    raw_q: &str,
+    lim: usize,
+) -> Vec<serde_json::Value> {
+    let (mount_filter, inner_q) = if let Some((m, rest)) = raw_q.split_once('/') {
+        let m_clean = m.trim_start_matches('@');
+        if is_valid_spool_mount(m_clean) && ws.spools.get_mount(m_clean).is_some() {
+            (Some(m_clean), rest.trim())
+        } else {
+            (None, raw_q.trim_start_matches('@'))
+        }
+    } else {
+        let clean = raw_q.trim_start_matches('@');
+        if !clean.is_empty() && ws.spools.get_mount(clean).is_some() {
+            (Some(clean), "")
+        } else {
+            (None, clean)
+        }
+    };
+
+    let (mut symbols, seen_local_stems) = if mount_filter.is_none() {
+        collect_local_convention_suggest_symbols(eff_convs, inner_q, lim)
+    } else {
+        (Vec::new(), std::collections::BTreeSet::new())
+    };
+
+    if ws.spools.config.spools.is_empty() || symbols.len() >= lim {
+        return symbols;
+    }
+
+    let with_cached = |mount: &str,
+                       _m: &crate::model::SpoolMount,
+                       f: &mut dyn FnMut(&crate::spool::SpoolReader)| {
+        if tok_bg.is_cancelled() {
+            return;
+        }
+        if let Ok(Some(reader)) = state_bg.spool_readers.open_mounted(&ws.spools, mount)
+            && let Some(_sql_guard) = tok_bg.register(reader.interrupt_handle())
+        {
+            f(&reader);
+        }
+    };
+    let mut spool_syms = suggest_spool_symbols_with(&ws.spools, inner_q, lim * 2, with_cached);
+    let mut eff_mount_filter = mount_filter;
+    if spool_syms.is_empty() && eff_mount_filter.is_none() && inner_q.len() >= 2 {
+        let lower = inner_q.to_ascii_lowercase();
+        let mut prefix_matches = ws
+            .spools
+            .config
+            .spools
+            .keys()
+            .filter(|k| k.to_ascii_lowercase().starts_with(&lower));
+        if let Some(first) = prefix_matches.next()
+            && prefix_matches.next().is_none()
+        {
+            eff_mount_filter = Some(first.as_str());
+            spool_syms = suggest_spool_symbols_with(&ws.spools, "", lim * 2, with_cached);
+        }
+    }
+    for s in spool_syms {
+        if let Some(mf) = eff_mount_filter
+            && s.mount != mf
+        {
+            continue;
+        }
+        let cls = classify_symbol_adoption(eff_convs, &s.mount, &s.stem, &s.tex, &s.definition);
+        if matches!(cls.status, "matched") && seen_local_stems.contains(&s.stem) {
+            continue;
+        }
+        let arity = if s.tex.is_empty() {
+            0
+        } else {
+            crate::tex_scan::detect_tex_macro_arity(&s.tex)
+        };
+        symbols.push(serde_json::json!({
+            "source": "spool",
+            "mount": s.mount,
+            "stem": s.stem,
+            "tex": s.tex,
+            "typst": s.typst,
+            "definition": s.definition,
+            "arity": arity,
+            "origin": format!("@{}/{}", s.mount, s.stem),
+            "already_adopted": matches!(cls.status, "matched" | "aliased"),
+            "adoption_status": cls.status,
+            "adopted_key": cls.adopted_key,
+            "adopted_shared": cls.adopted_shared,
+            "local_tex": cls.local_tex,
+            "local_definition": cls.local_def,
+            "suggested_alias": suggest_spool_symbol_alias(&s.mount, &s.stem),
+        }));
+        if symbols.len() >= lim {
+            break;
+        }
+    }
+    symbols
 }
 
 #[derive(Deserialize, Default)]

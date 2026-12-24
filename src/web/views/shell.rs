@@ -98,6 +98,72 @@ fn symbol_origins_map(
     thread_symbol_origins_map(ws, &td.slug)
 }
 
+fn build_ac_convention_entry(
+    key: &str,
+    cv: &crate::model::Convention,
+    is_shared: bool,
+) -> Option<serde_json::Value> {
+    let tex_pair = cv.effective_tex_macro(key);
+    let typst_pair = cv.effective_typst_macro(key);
+    if tex_pair.is_none() && typst_pair.is_none() {
+        return None;
+    }
+    let (tex_cmd, tex_exp) = tex_pair.unwrap_or_default();
+    let (typst_name, typst_exp) = typst_pair.unwrap_or_default();
+    let arity = if tex_exp.is_empty() {
+        0
+    } else {
+        crate::tex_scan::detect_tex_macro_arity(&tex_exp)
+    };
+    Some(serde_json::json!({
+        "key": key,
+        "tex_cmd": tex_cmd,
+        "tex": tex_exp,
+        "typst_name": typst_name,
+        "typst": typst_exp,
+        "expanded_tex": cv.normalized_expanded_tex().unwrap_or(""),
+        "definition": cv.definition.trim(),
+        "arity": arity,
+        "scope": if is_shared { "shared" } else { "thread" },
+    }))
+}
+
+pub(super) fn thread_ac_conventions(ws: &Workspace, thread_slug: &str) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for (key, (cv, is_shared, _)) in ws.effective_conventions(thread_slug) {
+        if let Some(entry) = build_ac_convention_entry(&key, cv, is_shared) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn ac_conventions_list(
+    ws: &Workspace,
+    td: &ThreadData,
+    active_tab: &str,
+) -> Vec<serde_json::Value> {
+    if active_tab == "manuscript" {
+        let mut by_key: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for (key, cv) in &ws.conventions.symbols {
+            if let Some(val) = build_ac_convention_entry(key, cv, true) {
+                by_key.insert(key.clone(), val);
+            }
+        }
+        for otd in ws.threads.values() {
+            for (key, cv) in &otd.conventions.symbols {
+                if !by_key.contains_key(key)
+                    && let Some(val) = build_ac_convention_entry(key, cv, false)
+                {
+                    by_key.insert(key.clone(), val);
+                }
+            }
+        }
+        return by_key.into_values().collect();
+    }
+    thread_ac_conventions(ws, &td.slug)
+}
+
 pub(super) fn inline_wordmark_svg() -> String {
     let raw = crate::web::assets::WORDMARK_SVG_STR;
     let without_defs = if let (Some(a), Some(b)) = (raw.find("<defs>"), raw.find("</defs>")) {
@@ -345,6 +411,7 @@ pub fn page_shell(
     let shell_cfg_json = crate::web::types::json_for_script(&serde_json::json!({
         "macros": katex_macros_map(ws, active_thread, active_tab),
         "symbolOrigins": sym_origins,
+        "acConventions": ac_conventions_list(ws, active_thread, active_tab),
         "activeThread": active_thread.slug,
         "csrf": csrf_token,
         "liveSync": live_sync_enabled,

@@ -133,19 +133,47 @@
               return { kind: "cite", header: "CITATIONS (\\cite)", start: pos - trimmedTok.length, end: pos, items: cites };
             }
 
-            if (ctx.inMath && typeof window.Autocrank.buildMacroAcItems === "function") {
-              var macM = /(?:^|[^\\])\\([A-Za-z][A-Za-z0-9]*)$/.exec(before);
-              if (macM && !/^(ref|eqref|autoref|cref|Cref|cite)$/.test(macM[1])) {
-                var mItems = window.Autocrank.buildMacroAcItems(macM[1]);
-                if (mItems.length) {
-                  return {
-                    kind: "macro",
-                    header: "MACROS (\\)",
-                    start: pos - macM[1].length - 1,
-                    end: pos,
-                    items: mItems,
-                    enterAccepts: false
-                  };
+            if (typeof window.Autocrank.buildMacroAcItems === "function") {
+              var msEng = (shell && shell.getAttribute("data-ms-engine")) || "tex";
+              if (msEng === "typst") {
+                var typM = ctx.inMath
+                  ? /(?:^|[\s(\[{,;:="'$^_+\-*/&|])([A-Za-z][A-Za-z0-9_-]*)$/.exec(before)
+                  : /#([A-Za-z][A-Za-z0-9_-]*)$/.exec(before);
+                if (typM) {
+                  var tItems = window.Autocrank.buildMacroAcItems(typM[1], {
+                    mode: "typst",
+                    inMath: ctx.inMath,
+                    ta: ta
+                  });
+                  if (tItems.length) {
+                    return {
+                      kind: "macro",
+                      header: "CONVENTIONS (Typst)",
+                      start: pos - typM[1].length - (ctx.inMath ? 0 : 1),
+                      end: pos,
+                      items: tItems,
+                      enterAccepts: false
+                    };
+                  }
+                }
+              } else {
+                var macM = /(?:^|[^\\])\\([A-Za-z][A-Za-z0-9]*)$/.exec(before);
+                if (macM && !/^(ref|eqref|autoref|cref|Cref|cite)$/.test(macM[1])) {
+                  var mItems = window.Autocrank.buildMacroAcItems(macM[1], {
+                    mode: "tex",
+                    inMath: ctx.inMath,
+                    ta: ta
+                  });
+                  if (mItems.length) {
+                    return {
+                      kind: "macro",
+                      header: ctx.inMath ? "MACROS (\\)" : "CONVENTIONS (\\ · wraps $…$)",
+                      start: pos - macM[1].length - 1,
+                      end: pos,
+                      items: mItems,
+                      enterAccepts: false
+                    };
+                  }
                 }
               }
             }

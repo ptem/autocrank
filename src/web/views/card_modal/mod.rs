@@ -399,6 +399,7 @@ pub(super) fn render_card_studio_inner(ctx: &CardModalCtx<'_>, is_static_page: b
         ctx.ws,
         &ctx.td.slug,
     ));
+    let ac_convs_json = json_for_script(&super::shell::thread_ac_conventions(ctx.ws, &ctx.td.slug));
     let state_script = if is_static_page {
         String::new()
     } else {
@@ -435,6 +436,7 @@ pub(super) fn render_card_studio_inner(ctx: &CardModalCtx<'_>, is_static_page: b
   <div id="cm-edit-foot-slot" style="display:contents"></div>
   <script type="application/json" data-cm-macros="1">{macros_json}</script>
   <script type="application/json" data-cm-origins="1">{origins_json}</script>
+  <script type="application/json" data-cm-ac-conventions="1">{ac_convs_json}</script>
   {state_script}
 </div>"##
     )

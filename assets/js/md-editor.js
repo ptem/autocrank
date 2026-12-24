@@ -79,20 +79,48 @@
         }
       }
 
-      // 2. \ LaTeX & convention macros (works inside or outside $...$, outside code/frontmatter)
+      // 2. \ LaTeX & convention macros (and Typst stems in math or #stem in prose)
       if (allowMacros && typeof window.Autocrank.buildMacroAcItems === "function") {
-        var macM = /(?:^|[^\\])\\([A-Za-z][A-Za-z0-9]*)$/.exec(before);
-        if (macM) {
-          var mItems = window.Autocrank.buildMacroAcItems(macM[1]);
-          if (mItems.length) {
-            return {
-              kind: "macro",
-              header: "MACROS (\\)",
-              start: pos - macM[1].length - 1,
-              end: pos,
-              items: mItems,
-              enterAccepts: false
-            };
+        var edMode = cfg.mode || "md";
+        if (edMode === "typst") {
+          var typM = ctx.inMath
+            ? /(?:^|[\s(\[{,;:="'$^_+\-*/&|])([A-Za-z][A-Za-z0-9_-]*)$/.exec(before)
+            : /#([A-Za-z][A-Za-z0-9_-]*)$/.exec(before);
+          if (typM) {
+            var tItems = window.Autocrank.buildMacroAcItems(typM[1], {
+              mode: "typst",
+              inMath: ctx.inMath,
+              ta: ta
+            });
+            if (tItems.length) {
+              return {
+                kind: "macro",
+                header: "CONVENTIONS (Typst)",
+                start: pos - typM[1].length - (ctx.inMath ? 0 : 1),
+                end: pos,
+                items: tItems,
+                enterAccepts: false
+              };
+            }
+          }
+        } else {
+          var macM = /(?:^|[^\\])\\([A-Za-z][A-Za-z0-9]*)$/.exec(before);
+          if (macM) {
+            var mItems = window.Autocrank.buildMacroAcItems(macM[1], {
+              mode: edMode,
+              inMath: ctx.inMath,
+              ta: ta
+            });
+            if (mItems.length) {
+              return {
+                kind: "macro",
+                header: ctx.inMath ? "MACROS (\\)" : "CONVENTIONS (\\ · wraps $…$)",
+                start: pos - macM[1].length - 1,
+                end: pos,
+                items: mItems,
+                enterAccepts: false
+              };
+            }
           }
         }
       }
@@ -330,15 +358,17 @@
     var matchFn = cfg.match || null;
     if (!matchFn && cfg.ac !== false) {
       var acOpts = typeof cfg.ac === "object" && cfg.ac ? Object.assign({}, cfg.ac) : {};
+      acOpts.mode = mode;
       if (acOpts.slash === undefined && mode !== "md") acOpts.slash = false;
-      if (acOpts.macros === undefined && mode === "typst") acOpts.macros = false;
       acOpts.onIndexReady = function (ta) {
         if (acCtrl && ta === document.activeElement) acCtrl.refresh(ta);
       };
       matchFn = createMatcher(acOpts);
     }
     if (matchFn && typeof window.Autocrank.attachAc === "function") {
-      var acAttachOpts = isSingleTa ? { match: matchFn } : { selector: selector, match: matchFn };
+      var acAttachOpts = isSingleTa
+        ? { match: matchFn, mode: mode }
+        : { selector: selector, match: matchFn, mode: mode };
       if (typeof cfg.onAccept === "function") acAttachOpts.onAccept = cfg.onAccept;
       else if (cfg.ac && typeof cfg.ac.onAccept === "function") acAttachOpts.onAccept = cfg.ac.onAccept;
       acCtrl = window.Autocrank.attachAc(root, acAttachOpts);
