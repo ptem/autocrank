@@ -91,7 +91,8 @@
             # Tests that spawn git or bind localhost sockets (e.g. `autocrank serve --port 0`)
             # require Darwin local loopback access in the Nix macOS sandbox.
             __darwinAllowLocalNetworking = true;
-            nativeBuildInputs = [ pkgs.git ];
+            nativeBuildInputs = [ pkgs.git pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
             meta = {
               description = "Local-first, Merkle-verified iterative mathematics workbench";
               homepage = "https://ptem.github.io/autocrank/";
