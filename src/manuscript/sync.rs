@@ -194,6 +194,7 @@ pub fn inspect_manuscript(
                 slot,
                 display_title,
                 backing,
+                ..
             } = item
             else {
                 continue;
@@ -654,6 +655,7 @@ pub fn render_manuscript_source(
             slot,
             display_title,
             backing,
+            ..
         } => {
             let slot_id = PaperItem::card_slot_id(card, *mode, slot.as_deref());
             let resolved = card.split_once('/').and_then(|(th, cid)| {

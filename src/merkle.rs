@@ -381,6 +381,11 @@ fn sorted_spool_refs(refs: &[String]) -> Vec<(&str, &str)> {
     out
 }
 
+fn hash_lp(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 fn hash_spool_refs_into(
     ws: &Workspace,
     tag_prefix: &str,
@@ -409,16 +414,11 @@ fn hash_spool_refs_into(
     }
     entries.sort();
     for (pack_name, id, kind, ih) in &entries {
-        hasher.update(b"\n");
-        hasher.update(tag_prefix.as_bytes());
-        hasher.update(b":");
-        hasher.update(kind.as_bytes());
-        hasher.update(b":");
-        hasher.update(pack_name.as_bytes());
-        hasher.update(b"/");
-        hasher.update(id.as_bytes());
-        hasher.update(b"=");
-        hasher.update(ih.as_bytes());
+        hash_lp(hasher, tag_prefix.as_bytes());
+        hash_lp(hasher, kind.as_bytes());
+        hash_lp(hasher, pack_name.as_bytes());
+        hash_lp(hasher, id.as_bytes());
+        hash_lp(hasher, ih.as_bytes());
     }
 }
 
@@ -427,6 +427,7 @@ fn hash_card_conventions(
     thread_slug: &str,
     conventions: &[String],
     include_source_notation: bool,
+    framed: bool,
     hasher: &mut Sha256,
 ) {
     let mut conv_ids = conventions.to_vec();
@@ -434,28 +435,16 @@ fn hash_card_conventions(
     conv_ids.dedup();
     let mut any_expanded = false;
     for cid in &conv_ids {
-        hasher.update(b"\nCONV:");
-        hasher.update(cid.as_bytes());
-        hasher.update(b"=");
-        if let Some((cv, _is_shared)) = ws.resolve_convention(thread_slug, cid) {
-            hasher.update(canonicalize_text(&cv.symbol).as_bytes());
-            hasher.update(b"|");
-            hasher.update(canonicalize_text(&cv.definition).as_bytes());
-            if include_source_notation
-                && let Some(ref sn) = cv.source_notation
-                && !sn.trim().is_empty()
-            {
-                hasher.update(b"|SRC:");
-                hasher.update(canonicalize_text(sn).as_bytes());
-            }
-            if let Some(exp) = cv.normalized_expanded_tex() {
-                any_expanded = true;
-                hasher.update(b"|EXP:");
-                hasher.update(canonicalize_text(exp).as_bytes());
-            }
-        } else {
-            hasher.update(b"MISSING_CONV");
-        }
+        let cv = ws.resolve_convention(thread_slug, cid).map(|(c, _)| c);
+        any_expanded |= hash_single_convention_entry(
+            cid,
+            cv,
+            "CONV",
+            b"MISSING_CONV",
+            include_source_notation,
+            framed,
+            hasher,
+        );
     }
     if any_expanded {
         let eff_raw = ws.effective_conventions(thread_slug);
@@ -465,27 +454,24 @@ fn hash_card_conventions(
             crate::conventions::resolve_expanded_transitive_keys(&conv_ids, &eff_map, false)
         {
             if let Some(cv) = eff_map.get(&dep_key) {
-                hasher.update(b"\nCONV_EXP_DEP:");
-                hasher.update(dep_key.as_bytes());
-                hasher.update(b"=");
-                hasher.update(canonicalize_text(&cv.symbol).as_bytes());
-                hasher.update(b"|");
-                hasher.update(canonicalize_text(&cv.definition).as_bytes());
-                if let Some(exp) = cv.normalized_expanded_tex() {
-                    hasher.update(b"|EXP:");
-                    hasher.update(canonicalize_text(exp).as_bytes());
-                }
+                hash_expanded_dep_entry(&dep_key, cv, "CONV_EXP_DEP", framed, hasher);
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct SourceHashOpts {
+    include_excerpt_status: bool,
+    include_source_notation: bool,
+    framed: bool,
 }
 
 fn hash_card_sources(
     ws: &Workspace,
     thread_slug: &str,
     claim: &ClaimDoc,
-    include_excerpt_status: bool,
-    include_source_notation: bool,
+    opts: SourceHashOpts,
     hasher: &mut Sha256,
 ) {
     let mut src_ids = claim.frontmatter.sources.clone();
@@ -496,19 +482,30 @@ fn hash_card_sources(
             continue;
         }
         let (sid, ex_opt) = parse_source_ref(raw_ref);
-        hasher.update(b"\nSRC:");
-        hasher.update(raw_ref.as_bytes());
-        hasher.update(b"=");
+        if opts.framed {
+            hash_lp(hasher, b"SRC");
+            hash_lp(hasher, raw_ref.as_bytes());
+        } else {
+            hasher.update(b"\nSRC:");
+            hasher.update(raw_ref.as_bytes());
+            hasher.update(b"=");
+        }
         match ws.resolve_source(thread_slug, sid) {
             Some(crate::workspace::ResolvedSource::ThreadLocal(src)) => {
-                hasher.update(src.provenance.label().as_bytes());
-                hasher.update(b"|");
-                hasher.update(canonicalize_text(&src.citation).as_bytes());
+                if opts.framed {
+                    hash_lp(hasher, b"LOCAL_SRC");
+                    hash_lp(hasher, src.provenance.label().as_bytes());
+                    hash_lp(hasher, canonicalize_text(&src.citation).as_bytes());
+                } else {
+                    hasher.update(src.provenance.label().as_bytes());
+                    hasher.update(b"|");
+                    hasher.update(canonicalize_text(&src.citation).as_bytes());
+                }
             }
             Some(crate::workspace::ResolvedSource::Library(lsrc)) => {
                 // Normalize ExternalRef to local_pdf on canonical excerpt-pinned citations so
                 // later attaching a local PDF copy never stales existing passing checks or referee PASSes.
-                let prov_lbl = if !include_excerpt_status
+                let prov_lbl = if !opts.include_excerpt_status
                     && ex_opt.is_some()
                     && lsrc.provenance == SourceProvenance::ExternalRef
                 {
@@ -516,29 +513,55 @@ fn hash_card_sources(
                 } else {
                     lsrc.provenance.label()
                 };
-                hasher.update(prov_lbl.as_bytes());
-                hasher.update(b"|");
-                hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
-                if ex_opt.is_none() {
-                    let src_scope = crate::conventions::resolve_source_ambient_scope(lsrc);
-                    crate::conventions::hash_ambient_scope_into(&src_scope, "SRC_", hasher);
+                if opts.framed {
+                    hash_lp(hasher, b"LIB_SRC");
+                    hash_lp(hasher, prov_lbl.as_bytes());
+                    hash_lp(hasher, canonicalize_text(&lsrc.citation).as_bytes());
+                    if ex_opt.is_none() {
+                        let src_scope = crate::conventions::resolve_source_ambient_scope(lsrc);
+                        crate::conventions::hash_ambient_scope_framed_into(
+                            &src_scope, "SRC_", hasher,
+                        );
+                    }
+                } else {
+                    hasher.update(prov_lbl.as_bytes());
+                    hasher.update(b"|");
+                    hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
+                    if ex_opt.is_none() {
+                        let src_scope = crate::conventions::resolve_source_ambient_scope(lsrc);
+                        crate::conventions::hash_ambient_scope_into(&src_scope, "SRC_", hasher);
+                    }
                 }
             }
             None => {
-                hasher.update(b"MISSING_SRC");
+                if opts.framed {
+                    hash_lp(hasher, b"MISSING_SRC");
+                } else {
+                    hasher.update(b"MISSING_SRC");
+                }
             }
         }
         if let Some(ex_slug) = ex_opt {
-            hasher.update(b"|EX:");
+            if opts.framed {
+                hash_lp(hasher, b"EX");
+            } else {
+                hasher.update(b"|EX:");
+            }
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) {
-                let status_lbl = if include_excerpt_status {
+                let status_lbl = if opts.include_excerpt_status {
                     ex_doc.frontmatter.status.label()
                 } else {
                     "verified"
                 };
-                hasher.update(status_lbl.as_bytes());
-                hasher.update(b":");
-                hasher.update(canonicalize_text(&ex_doc.verbatim_body).as_bytes());
+                if opts.framed {
+                    hash_lp(hasher, b"PRESENT");
+                    hash_lp(hasher, status_lbl.as_bytes());
+                    hash_lp(hasher, canonicalize_text(&ex_doc.verbatim_body).as_bytes());
+                } else {
+                    hasher.update(status_lbl.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(canonicalize_text(&ex_doc.verbatim_body).as_bytes());
+                }
                 let mut seen_ctx = BTreeSet::new();
                 if let Some(ref ae) = claim.frontmatter.audited_excerpt {
                     let (ae_sid, ae_ex) = parse_source_ref(ae);
@@ -547,15 +570,9 @@ fn hash_card_sources(
                     }
                 }
                 seen_ctx.insert((sid.to_string(), ex_slug.to_string()));
-                hash_excerpt_extras(
-                    ws,
-                    sid,
-                    ex_doc,
-                    include_excerpt_status,
-                    include_source_notation,
-                    &mut seen_ctx,
-                    hasher,
-                );
+                hash_excerpt_extras(ws, sid, ex_doc, opts, &mut seen_ctx, hasher);
+            } else if opts.framed {
+                hash_lp(hasher, b"MISSING_EXCERPT");
             } else {
                 hasher.update(b"MISSING_EXCERPT");
             }
@@ -563,7 +580,7 @@ fn hash_card_sources(
     }
 }
 
-/// Strictly-tagged, relocation-invariant interface hash (`autocrank-interface-v1`).
+/// Strictly-tagged, length-prefixed, relocation-invariant interface hash (`autocrank-interface-v1`).
 /// Absent/empty sections contribute zero bytes so future optional scope fields remain backward-compatible.
 /// - Always hashes: `kind` (when != Claim), `statement_section`, and own `conventions` (excluding `source_notation`).
 /// - For `Definition` and `Example`: also hashes direct `deps`' `interface_hash`es and `sources`.
@@ -590,21 +607,23 @@ fn compute_interface_hash(
     };
 
     let mut hasher = Sha256::new();
-    hasher.update(b"autocrank-interface-v1\n");
+    hasher.update(b"autocrank-interface-v1\0");
     let kind = claim.frontmatter.kind;
     if kind != CardKind::Claim {
-        hasher.update(b"KIND:");
-        hasher.update(kind.label().as_bytes());
-        hasher.update(b"\n");
+        hash_lp(&mut hasher, b"KIND");
+        hash_lp(&mut hasher, kind.label().as_bytes());
     }
-    hasher.update(b"STATEMENT:\n");
-    hasher.update(canonicalize_text(&claim.statement_section).as_bytes());
+    hash_lp(&mut hasher, b"STATEMENT");
+    hash_lp(
+        &mut hasher,
+        canonicalize_text(&claim.statement_section).as_bytes(),
+    );
 
     let ambient = crate::conventions::resolve_thread_ambient_scope(
         &ws.conventions,
         Some(&thread.conventions),
     );
-    crate::conventions::hash_ambient_scope_into(&ambient, "", &mut hasher);
+    crate::conventions::hash_ambient_scope_framed_into(&ambient, "", &mut hasher);
 
     if !claim.frontmatter.conventions.is_empty() {
         hash_card_conventions(
@@ -612,6 +631,7 @@ fn compute_interface_hash(
             &key.thread,
             &claim.frontmatter.conventions,
             false,
+            true,
             &mut hasher,
         );
     }
@@ -633,10 +653,9 @@ fn compute_interface_hash(
             .collect();
         dep_entries.sort();
         for (slug, ih) in &dep_entries {
-            hasher.update(b"\nDEP:");
-            hasher.update(slug.as_bytes());
-            hasher.update(b"=");
-            hasher.update(ih.as_bytes());
+            hash_lp(&mut hasher, b"DEP");
+            hash_lp(&mut hasher, slug.as_bytes());
+            hash_lp(&mut hasher, ih.as_bytes());
         }
         let spool_deps = sorted_spool_refs(&claim.frontmatter.deps);
         let only_defs = !matches!(kind, CardKind::Definition | CardKind::Example);
@@ -646,7 +665,17 @@ fn compute_interface_hash(
     if matches!(kind, CardKind::Definition | CardKind::Example)
         && !claim.frontmatter.sources.is_empty()
     {
-        hash_card_sources(ws, &thread.slug, claim, false, false, &mut hasher);
+        hash_card_sources(
+            ws,
+            &thread.slug,
+            claim,
+            SourceHashOpts {
+                include_excerpt_status: false,
+                include_source_notation: false,
+                framed: true,
+            },
+            &mut hasher,
+        );
         let spool_srcs = sorted_spool_refs(&claim.frontmatter.sources);
         hash_spool_refs_into(ws, "SPOOL_SRC", &spool_srcs, false, &mut hasher);
     }
@@ -656,9 +685,9 @@ fn compute_interface_hash(
     digest
 }
 
-/// Canonical `autocrank-merkle-v2` card hash: binds `interface_hash`, `## Proof`, `proof_file`,
-/// direct `deps`' `interface_hash`es (never upstream proof text), and `Claim`/`DeadEnd` `sources`
-/// (with `source_notation` excluded from shared convention hashes).
+/// Canonical length-prefixed `autocrank-merkle-v2` card hash: binds `interface_hash`, `## Proof`,
+/// `proof_file`, direct `deps`' `interface_hash`es (never upstream proof text), and
+/// `Claim`/`DeadEnd` `sources` (with `source_notation` excluded from shared convention hashes).
 fn compute_hash_v2(
     ws: &Workspace,
     key: &CardKey,
@@ -681,23 +710,25 @@ fn compute_hash_v2(
     };
 
     let mut hasher = Sha256::new();
-    hasher.update(b"autocrank-merkle-v2\n");
+    hasher.update(b"autocrank-merkle-v2\0");
     let own_ih = interface_hashes
         .get(key)
         .map(String::as_str)
         .unwrap_or("MISSING_IFACE");
-    hasher.update(b"IFACE:");
-    hasher.update(own_ih.as_bytes());
+    hash_lp(&mut hasher, b"IFACE");
+    hash_lp(&mut hasher, own_ih.as_bytes());
 
-    hasher.update(b"\nPROOF:\n");
-    hasher.update(canonicalize_text(&claim.proof_section).as_bytes());
+    hash_lp(&mut hasher, b"PROOF");
+    hash_lp(
+        &mut hasher,
+        canonicalize_text(&claim.proof_section).as_bytes(),
+    );
 
     if let Some(ref pf) = claim.frontmatter.proof_file {
-        hasher.update(b"\nPROOF_FILE:");
-        hasher.update(pf.as_bytes());
-        hasher.update(b":");
+        hash_lp(&mut hasher, b"PROOF_FILE");
+        hash_lp(&mut hasher, pf.as_bytes());
         let cached = resolve_proof_file_cached(proof_cache, &key.thread, &thread.dir, pf);
-        hasher.update(cached.merkle_token.as_bytes());
+        hash_lp(&mut hasher, cached.merkle_token.as_bytes());
     }
 
     let dep_keys = sorted_dep_keys(&key.thread, &claim.frontmatter.deps);
@@ -705,8 +736,8 @@ fn compute_hash_v2(
         let mut slugs: Vec<&str> = dep_keys.iter().map(|dk| dk.card.as_str()).collect();
         slugs.sort();
         for slug in slugs {
-            hasher.update(b"\nDEAD_DEP:");
-            hasher.update(slug.as_bytes());
+            hash_lp(&mut hasher, b"DEAD_DEP");
+            hash_lp(&mut hasher, slug.as_bytes());
         }
     } else {
         let mut dep_entries: Vec<(String, String)> = dep_keys
@@ -724,21 +755,30 @@ fn compute_hash_v2(
             .collect();
         dep_entries.sort();
         for (slug, ih) in &dep_entries {
-            hasher.update(b"\nDEP:");
-            hasher.update(slug.as_bytes());
-            hasher.update(b"=");
-            hasher.update(ih.as_bytes());
+            hash_lp(&mut hasher, b"DEP");
+            hash_lp(&mut hasher, slug.as_bytes());
+            hash_lp(&mut hasher, ih.as_bytes());
         }
         let spool_deps = sorted_spool_refs(&claim.frontmatter.deps);
         hash_spool_refs_into(ws, "SPOOL_DEP", &spool_deps, false, &mut hasher);
     }
 
-    // Definition/Example sources are already bound inside `IFACE:`.
+    // Definition/Example sources are already bound inside `IFACE`.
     if !matches!(
         claim.frontmatter.kind,
         CardKind::Definition | CardKind::Example
     ) {
-        hash_card_sources(ws, &thread.slug, claim, false, false, &mut hasher);
+        hash_card_sources(
+            ws,
+            &thread.slug,
+            claim,
+            SourceHashOpts {
+                include_excerpt_status: false,
+                include_source_notation: false,
+                framed: true,
+            },
+            &mut hasher,
+        );
         let spool_srcs = sorted_spool_refs(&claim.frontmatter.sources);
         hash_spool_refs_into(ws, "SPOOL_SRC", &spool_srcs, false, &mut hasher);
     }
@@ -843,14 +883,18 @@ fn compute_hash_v1(
         &key.thread,
         &claim.frontmatter.conventions,
         true,
+        false,
         &mut hasher,
     );
     hash_card_sources(
         ws,
         &thread.slug,
         claim,
-        opts.include_excerpt_status,
-        true,
+        SourceHashOpts {
+            include_excerpt_status: opts.include_excerpt_status,
+            include_source_notation: true,
+            framed: false,
+        },
         &mut hasher,
     );
 
@@ -859,12 +903,144 @@ fn compute_hash_v1(
     digest
 }
 
+fn hash_single_convention_entry(
+    cid: &str,
+    cv: Option<&crate::model::Convention>,
+    tag_prefix: &str,
+    missing_tag: &[u8],
+    include_source_notation: bool,
+    framed: bool,
+    hasher: &mut Sha256,
+) -> bool {
+    let mut has_expanded = false;
+    if framed {
+        hash_lp(hasher, tag_prefix.as_bytes());
+        hash_lp(hasher, cid.as_bytes());
+        if let Some(cv) = cv {
+            hash_lp(hasher, b"PRESENT");
+            hash_lp(hasher, canonicalize_text(&cv.symbol).as_bytes());
+            hash_lp(hasher, canonicalize_text(&cv.definition).as_bytes());
+            if include_source_notation
+                && let Some(ref sn) = cv.source_notation
+                && !sn.trim().is_empty()
+            {
+                hash_lp(hasher, b"CONV_SRC");
+                hash_lp(hasher, canonicalize_text(sn).as_bytes());
+            }
+            if let Some(exp) = cv.normalized_expanded_tex() {
+                has_expanded = true;
+                hash_lp(hasher, b"CONV_EXP");
+                hash_lp(hasher, canonicalize_text(exp).as_bytes());
+            }
+        } else {
+            hash_lp(hasher, missing_tag);
+        }
+    } else {
+        hasher.update(b"\n");
+        hasher.update(tag_prefix.as_bytes());
+        hasher.update(b":");
+        hasher.update(cid.as_bytes());
+        hasher.update(b"=");
+        if let Some(cv) = cv {
+            hasher.update(canonicalize_text(&cv.symbol).as_bytes());
+            hasher.update(b"|");
+            hasher.update(canonicalize_text(&cv.definition).as_bytes());
+            if include_source_notation
+                && let Some(ref sn) = cv.source_notation
+                && !sn.trim().is_empty()
+            {
+                hasher.update(b"|SRC:");
+                hasher.update(canonicalize_text(sn).as_bytes());
+            }
+            if let Some(exp) = cv.normalized_expanded_tex() {
+                has_expanded = true;
+                hasher.update(b"|EXP:");
+                hasher.update(canonicalize_text(exp).as_bytes());
+            }
+        } else {
+            hasher.update(missing_tag);
+        }
+    }
+    has_expanded
+}
+
+fn hash_expanded_dep_entry(
+    dep_key: &str,
+    cv: &crate::model::Convention,
+    tag_prefix: &str,
+    framed: bool,
+    hasher: &mut Sha256,
+) {
+    if framed {
+        hash_lp(hasher, tag_prefix.as_bytes());
+        hash_lp(hasher, dep_key.as_bytes());
+        hash_lp(hasher, canonicalize_text(&cv.symbol).as_bytes());
+        hash_lp(hasher, canonicalize_text(&cv.definition).as_bytes());
+        if let Some(exp) = cv.normalized_expanded_tex() {
+            hash_lp(hasher, b"CONV_EXP");
+            hash_lp(hasher, canonicalize_text(exp).as_bytes());
+        }
+    } else {
+        hasher.update(b"\n");
+        hasher.update(tag_prefix.as_bytes());
+        hasher.update(b":");
+        hasher.update(dep_key.as_bytes());
+        hasher.update(b"=");
+        hasher.update(canonicalize_text(&cv.symbol).as_bytes());
+        hasher.update(b"|");
+        hasher.update(canonicalize_text(&cv.definition).as_bytes());
+        if let Some(exp) = cv.normalized_expanded_tex() {
+            hasher.update(b"|EXP:");
+            hasher.update(canonicalize_text(exp).as_bytes());
+        }
+    }
+}
+
+fn hash_excerpt_shared_conventions(
+    ws: &Workspace,
+    conventions: &[String],
+    opts: SourceHashOpts,
+    hasher: &mut Sha256,
+) {
+    if conventions.is_empty() {
+        return;
+    }
+    let mut cids = conventions.to_vec();
+    cids.sort();
+    cids.dedup();
+    let mut any_expanded = false;
+    for cid in &cids {
+        any_expanded |= hash_single_convention_entry(
+            cid,
+            ws.conventions.symbols.get(cid),
+            "EX_CONV",
+            b"MISSING_SHARED_CONV",
+            opts.include_source_notation,
+            opts.framed,
+            hasher,
+        );
+    }
+    if any_expanded {
+        let root_map: BTreeMap<String, &crate::model::Convention> = ws
+            .conventions
+            .symbols
+            .iter()
+            .map(|(k, cv)| (k.clone(), cv))
+            .collect();
+        for dep_key in crate::conventions::resolve_expanded_transitive_keys(&cids, &root_map, false)
+        {
+            if let Some(cv) = root_map.get(&dep_key) {
+                hash_expanded_dep_entry(&dep_key, cv, "EX_CONV_EXP_DEP", opts.framed, hasher);
+            }
+        }
+    }
+}
+
 fn hash_excerpt_extras(
     ws: &Workspace,
     sid: &str,
     ex_doc: &ExcerptDoc,
-    include_excerpt_status: bool,
-    include_source_notation: bool,
+    opts: SourceHashOpts,
     seen_ctx: &mut BTreeSet<(String, String)>,
     hasher: &mut Sha256,
 ) {
@@ -873,89 +1049,73 @@ fn hash_excerpt_extras(
         ws.library.index.sources.get(sid),
         &ex_doc.frontmatter,
     );
-    crate::conventions::hash_ambient_scope_into(&ex_scope, "EX_", hasher);
-
-    // Excerpt-scoped workspace-root shared conventions (excluding `suspect` and `## Notes`).
-    if !ex_doc.frontmatter.conventions.is_empty() {
-        let mut cids = ex_doc.frontmatter.conventions.clone();
-        cids.sort();
-        cids.dedup();
-        let mut any_expanded = false;
-        for cid in &cids {
-            hasher.update(b"\nEX_CONV:");
-            hasher.update(cid.as_bytes());
-            hasher.update(b"=");
-            if let Some(cv) = ws.conventions.symbols.get(cid) {
-                hasher.update(canonicalize_text(&cv.symbol).as_bytes());
-                hasher.update(b"|");
-                hasher.update(canonicalize_text(&cv.definition).as_bytes());
-                if include_source_notation
-                    && let Some(ref sn) = cv.source_notation
-                    && !sn.trim().is_empty()
-                {
-                    hasher.update(b"|SRC:");
-                    hasher.update(canonicalize_text(sn).as_bytes());
-                }
-                if let Some(exp) = cv.normalized_expanded_tex() {
-                    any_expanded = true;
-                    hasher.update(b"|EXP:");
-                    hasher.update(canonicalize_text(exp).as_bytes());
-                }
-            } else {
-                hasher.update(b"MISSING_SHARED_CONV");
-            }
-        }
-        if any_expanded {
-            let root_map: BTreeMap<String, &crate::model::Convention> = ws
-                .conventions
-                .symbols
-                .iter()
-                .map(|(k, cv)| (k.clone(), cv))
-                .collect();
-            for dep_key in
-                crate::conventions::resolve_expanded_transitive_keys(&cids, &root_map, false)
-            {
-                if let Some(cv) = root_map.get(&dep_key) {
-                    hasher.update(b"\nEX_CONV_EXP_DEP:");
-                    hasher.update(dep_key.as_bytes());
-                    hasher.update(b"=");
-                    hasher.update(canonicalize_text(&cv.symbol).as_bytes());
-                    hasher.update(b"|");
-                    hasher.update(canonicalize_text(&cv.definition).as_bytes());
-                    if let Some(exp) = cv.normalized_expanded_tex() {
-                        hasher.update(b"|EXP:");
-                        hasher.update(canonicalize_text(exp).as_bytes());
-                    }
-                }
-            }
-        }
+    if opts.framed {
+        crate::conventions::hash_ambient_scope_framed_into(&ex_scope, "EX_", hasher);
+    } else {
+        crate::conventions::hash_ambient_scope_into(&ex_scope, "EX_", hasher);
     }
 
+    // Excerpt-scoped workspace-root shared conventions (excluding `suspect` and `## Notes`).
+    hash_excerpt_shared_conventions(ws, &ex_doc.frontmatter.conventions, opts, hasher);
+
     // Transitive cycle-guarded excerpt-to-excerpt context links inside `library/`.
-    if !ex_doc.frontmatter.context.is_empty() {
-        let mut ctx_refs: Vec<(String, String)> = ex_doc
-            .frontmatter
-            .context
-            .iter()
-            .map(|r| {
-                let (csid, cex) = resolve_excerpt_context_ref(sid, r);
-                (csid.to_string(), cex.to_string())
-            })
-            .collect();
-        ctx_refs.sort();
-        ctx_refs.dedup();
-        for (csid, cex) in ctx_refs {
+    if ex_doc.frontmatter.context.is_empty() {
+        return;
+    }
+    let mut ctx_refs: Vec<(String, String)> = ex_doc
+        .frontmatter
+        .context
+        .iter()
+        .map(|r| {
+            let (csid, cex) = resolve_excerpt_context_ref(sid, r);
+            (csid.to_string(), cex.to_string())
+        })
+        .collect();
+    ctx_refs.sort();
+    ctx_refs.dedup();
+    if opts.framed {
+        hash_lp(hasher, b"EX_CTX_LIST");
+        hasher.update((ctx_refs.len() as u64).to_le_bytes());
+    }
+    for (csid, cex) in ctx_refs {
+        let is_cycle = !seen_ctx.insert((csid.clone(), cex.clone()));
+        let c_doc = (!is_cycle)
+            .then(|| ws.library.excerpts.get(&csid).and_then(|m| m.get(&cex)))
+            .flatten();
+        if opts.framed {
+            hash_lp(hasher, b"EX_CTX");
+            hash_lp(hasher, csid.as_bytes());
+            hash_lp(hasher, cex.as_bytes());
+            if is_cycle {
+                hash_lp(hasher, b"CYCLE");
+                continue;
+            }
+            if let Some(c_doc) = c_doc {
+                let status_lbl = if opts.include_excerpt_status {
+                    c_doc.frontmatter.status.label()
+                } else {
+                    "verified"
+                };
+                hash_lp(hasher, b"PRESENT");
+                hash_lp(hasher, status_lbl.as_bytes());
+                hash_lp(hasher, canonicalize_text(&c_doc.verbatim_body).as_bytes());
+                hash_excerpt_extras(ws, &csid, c_doc, opts, seen_ctx, hasher);
+                hash_lp(hasher, b"EX_CTX_END");
+            } else {
+                hash_lp(hasher, b"MISSING_EXCERPT");
+            }
+        } else {
             hasher.update(b"\nEX_CTX:");
             hasher.update(csid.as_bytes());
             hasher.update(b"#");
             hasher.update(cex.as_bytes());
             hasher.update(b"=");
-            if !seen_ctx.insert((csid.clone(), cex.clone())) {
+            if is_cycle {
                 hasher.update(b"CYCLE");
                 continue;
             }
-            if let Some(c_doc) = ws.library.excerpts.get(&csid).and_then(|m| m.get(&cex)) {
-                let status_lbl = if include_excerpt_status {
+            if let Some(c_doc) = c_doc {
+                let status_lbl = if opts.include_excerpt_status {
                     c_doc.frontmatter.status.label()
                 } else {
                     "verified"
@@ -963,15 +1123,7 @@ fn hash_excerpt_extras(
                 hasher.update(status_lbl.as_bytes());
                 hasher.update(b":");
                 hasher.update(canonicalize_text(&c_doc.verbatim_body).as_bytes());
-                hash_excerpt_extras(
-                    ws,
-                    &csid,
-                    c_doc,
-                    include_excerpt_status,
-                    include_source_notation,
-                    seen_ctx,
-                    hasher,
-                );
+                hash_excerpt_extras(ws, &csid, c_doc, opts, seen_ctx, hasher);
             } else {
                 hasher.update(b"MISSING_EXCERPT");
             }
@@ -5544,5 +5696,142 @@ Formal.
             "expected specific interface-lock diagnostic, got: {:?}",
             st_flip.diagnostics
         );
+    }
+
+    #[test]
+    fn framed_merkle_v2_blocks_delimiter_injection_and_distinguishes_ex_ctx_dags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "framed-test", "t1", VerificationMode::Informal).unwrap();
+
+        // 1. Statement delimiter injection cannot collide with a real convention binding.
+        add_shared_convention(root, "alpha", "X", "Y", None, None).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/real.md"),
+            "+++\ntitle = \"Real\"\nkind = \"claim\"\nconventions = [\"alpha\"]\n+++\n\n## Statement\n\nBody\n\n## Proof\n\nOk.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/injected.md"),
+            "+++\ntitle = \"Injected\"\nkind = \"claim\"\n+++\n\n## Statement\n\nBody\nCONV:alpha=X|Y\n\n## Proof\n\nOk.\n",
+        )
+        .unwrap();
+        // 2. Symbol vs definition pipe-delimiter collision is blocked.
+        add_shared_convention(root, "c1", "A|B", "C", None, None).unwrap();
+        add_shared_convention(root, "c2", "A", "B|C", None, None).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/conv-a.md"),
+            "+++\ntitle = \"A\"\nkind = \"claim\"\nconventions = [\"c1\"]\n+++\n\n## Statement\n\nSame\n\n## Proof\n\nOk.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/conv-b.md"),
+            "+++\ntitle = \"B\"\nkind = \"claim\"\nconventions = [\"c2\"]\n+++\n\n## Statement\n\nSame\n\n## Proof\n\nOk.\n",
+        )
+        .unwrap();
+
+        // 3. Recursive EX_CTX DAG shape: A -> [B, C] vs A' -> [B -> [C]] must hash distinctly.
+        std::fs::create_dir_all(root.join("library/excerpts/src1")).unwrap();
+        std::fs::write(
+            root.join("library/index.toml"),
+            "[sources.src1]\ncitation = \"Ref 1\"\nkind = \"paper\"\nprovenance = \"external_ref\"\n",
+        )
+        .unwrap();
+        let ex_dir = root.join("library/excerpts/src1");
+        std::fs::write(
+            ex_dir.join("ex-c.md"),
+            "+++\ntitle = \"C\"\nlocator = \"1\"\nstatus = \"verified\"\n+++\n\nBody C\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ex_dir.join("ex-b-flat.md"),
+            "+++\ntitle = \"B\"\nlocator = \"2\"\nstatus = \"verified\"\n+++\n\nBody B\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ex_dir.join("ex-a-flat.md"),
+            "+++\ntitle = \"A\"\nlocator = \"3\"\nstatus = \"verified\"\ncontext = [\"ex-b-flat\", \"ex-c\"]\n+++\n\nBody A\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ex_dir.join("ex-b-nest.md"),
+            "+++\ntitle = \"B\"\nlocator = \"2\"\nstatus = \"verified\"\ncontext = [\"ex-c\"]\n+++\n\nBody B\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ex_dir.join("ex-a-nest.md"),
+            "+++\ntitle = \"A\"\nlocator = \"3\"\nstatus = \"verified\"\ncontext = [\"ex-b-nest\"]\n+++\n\nBody A\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/dag-flat.md"),
+            "+++\ntitle = \"Flat\"\nkind = \"claim\"\nsources = [\"src1#ex-a-flat\"]\n+++\n\n## Statement\n\nS\n\n## Proof\n\nP\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/dag-nest.md"),
+            "+++\ntitle = \"Nest\"\nkind = \"claim\"\nsources = [\"src1#ex-a-nest\"]\n+++\n\n## Statement\n\nS\n\n## Proof\n\nP\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ev = evaluate_workspace(&ws);
+        assert_ne!(
+            ev.card("t1", "real").unwrap().interface_hash,
+            ev.card("t1", "injected").unwrap().interface_hash
+        );
+        assert_ne!(
+            ev.card("t1", "conv-a").unwrap().interface_hash,
+            ev.card("t1", "conv-b").unwrap().interface_hash
+        );
+        assert_ne!(
+            ev.card("t1", "dag-flat").unwrap().merkle_hash,
+            ev.card("t1", "dag-nest").unwrap().merkle_hash
+        );
+
+        // 4. Lossless TOML `extra` round-tripping on SpoolsConfig (including empty spools map)
+        // and PaperManifest / PaperSection / PaperSubsection / PaperItem.
+        let spools_raw = "future_flag = true\n";
+        let spools_cfg: crate::model::SpoolsConfig = toml::from_str(spools_raw).unwrap();
+        assert_eq!(
+            spools_cfg.extra.get("future_flag"),
+            Some(&toml::Value::Boolean(true))
+        );
+        crate::spool::save_spools_config(root, &spools_cfg).unwrap();
+        assert!(root.join("spools.toml").is_file());
+        let spools_reloaded: crate::model::SpoolsConfig =
+            toml::from_str(&std::fs::read_to_string(root.join("spools.toml")).unwrap()).unwrap();
+        assert_eq!(spools_reloaded, spools_cfg);
+
+        let paper_raw = r#"
+title = "Future Paper"
+future_top = "keep-me"
+
+[[sections]]
+id = "s1"
+title = "Intro"
+future_sec = 42
+
+[[sections.items]]
+prose = "p1"
+future_prose = "p-extra"
+
+[[sections.subsections]]
+id = "sub1"
+title = "Sub"
+future_sub = "sub-extra"
+
+[[sections.subsections.items]]
+card = "t1/real"
+future_card = "c-extra"
+"#;
+        let mut manifest: crate::manuscript::PaperManifest = toml::from_str(paper_raw).unwrap();
+        manifest.normalize_headings();
+        let saved = toml::to_string_pretty(&manifest).unwrap();
+        assert!(saved.contains("future_top = \"keep-me\""));
+        assert!(saved.contains("future_sec = 42"));
+        assert!(saved.contains("future_prose = \"p-extra\""));
+        assert!(saved.contains("future_sub = \"sub-extra\""));
+        assert!(saved.contains("future_card = \"c-extra\""));
     }
 }

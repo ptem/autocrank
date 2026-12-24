@@ -227,6 +227,7 @@ pub fn resolve_excerpt_ambient_scope(
 /// Hash a non-empty `EffectiveAmbientScope` into `hasher` using strictly-tagged sections
 /// (`SCOPE_ASSUMPTIONS:` and sorted `SCOPE_DEFAULT:<k>=<v>`). Emits zero bytes when empty
 /// so existing workspaces without ambient conventions retain identical hashes.
+/// Retained unframed for `compute_hash_v1` and `library::excerpt_verify_hash_parts` compatibility.
 pub fn hash_ambient_scope_into(
     scope: &EffectiveAmbientScope,
     tag_prefix: &str,
@@ -248,6 +249,33 @@ pub fn hash_ambient_scope_into(
         hasher.update(k.as_bytes());
         hasher.update(b"=");
         hasher.update(v.as_bytes());
+    }
+}
+
+/// Length-prefixed (`u64`-LE) ambient scope hash for `autocrank-interface-v1` and
+/// `autocrank-merkle-v2`. Emits zero bytes when `scope` is empty.
+pub fn hash_ambient_scope_framed_into(
+    scope: &EffectiveAmbientScope,
+    tag_prefix: &str,
+    hasher: &mut Sha256,
+) {
+    let feed_lp = |h: &mut Sha256, bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    if let Some(ref assump) = scope.standing_assumptions {
+        let canon = canonicalize_text(assump);
+        if !canon.is_empty() {
+            let tag = format!("{tag_prefix}SCOPE_ASSUMPTIONS");
+            feed_lp(hasher, tag.as_bytes());
+            feed_lp(hasher, canon.as_bytes());
+        }
+    }
+    for (k, v) in &scope.defaults {
+        let tag = format!("{tag_prefix}SCOPE_DEFAULT");
+        feed_lp(hasher, tag.as_bytes());
+        feed_lp(hasher, k.as_bytes());
+        feed_lp(hasher, v.as_bytes());
     }
 }
 

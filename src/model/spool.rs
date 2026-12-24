@@ -55,6 +55,9 @@ pub struct SpoolMount {
 pub struct SpoolsConfig {
     #[serde(default)]
     pub spools: BTreeMap<String, SpoolMount>,
+    /// Forward-compatible unknown top-level TOML fields preserved across saves.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
 }
 
 /// Serialized upstream taint flag carried on a spool item pin.

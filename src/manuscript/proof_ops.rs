@@ -228,6 +228,7 @@ pub fn set_proof_placement_op(
                         slot: None,
                         display_title: None,
                         backing: Vec::new(),
+                        extra: BTreeMap::new(),
                     });
                 }
                 new_proof_slot_id = Some(PaperItem::card_slot_id(

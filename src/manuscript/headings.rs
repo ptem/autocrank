@@ -51,6 +51,7 @@ impl PaperManifest {
                     appendix: parent_app,
                     items: sub.items,
                     subsections: Vec::new(),
+                    extra: sub.extra,
                 });
             }
         }

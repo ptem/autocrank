@@ -129,9 +129,12 @@ pub fn create_manuscript_with_options(
                 prose: "prose-intro".to_string(),
                 label: Some("Introduction".to_string()),
                 setup: false,
+                extra: BTreeMap::new(),
             }],
             subsections: Vec::new(),
+            extra: BTreeMap::new(),
         }],
+        extra: BTreeMap::new(),
     };
     if let Some(ref seed_target) = opts.seed {
         validate_seed_target(ws, seed_target)?;
@@ -299,6 +302,7 @@ pub fn seed_manuscript(
         slot: None,
         display_title: None,
         backing: Vec::new(),
+        extra: BTreeMap::new(),
     };
 
     let next_sec_id = |secs: &[PaperSection]| -> String {
@@ -323,6 +327,7 @@ pub fn seed_manuscript(
             appendix: false,
             items,
             subsections: Vec::new(),
+            extra: BTreeMap::new(),
         });
     }
     if !main_to_add.is_empty() {
@@ -341,6 +346,7 @@ pub fn seed_manuscript(
             appendix: false,
             items,
             subsections: Vec::new(),
+            extra: BTreeMap::new(),
         });
     }
 

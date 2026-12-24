@@ -7,6 +7,7 @@ use crate::workspace::{atomic_write_bytes, is_valid_slug, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -246,7 +247,7 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PaperItem {
     Card {
@@ -263,6 +264,9 @@ pub enum PaperItem {
         /// Unplaced helper cards folded into this theorem's argument (reference-only by default).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         backing: Vec<String>,
+        /// Forward-compatible unknown TOML fields preserved across saves.
+        #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+        extra: BTreeMap<String, toml::Value>,
     },
     Prose {
         prose: String,
@@ -272,6 +276,9 @@ pub enum PaperItem {
         /// Statement Fidelity and Proof Audit context hashes.
         #[serde(default, skip_serializing_if = "is_false")]
         setup: bool,
+        /// Forward-compatible unknown TOML fields preserved across saves.
+        #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+        extra: BTreeMap<String, toml::Value>,
     },
 }
 
@@ -301,15 +308,17 @@ fn is_default_heading_level(level: &u8) -> bool {
     *level <= 1
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaperSubsection {
     pub id: String,
     pub title: String,
     #[serde(default)]
     pub items: Vec<PaperItem>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaperSection {
     pub id: String,
     pub title: String,
@@ -327,9 +336,12 @@ pub struct PaperSection {
     /// Legacy nested subsections (auto-flattened into `level = 2` headings on load).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subsections: Vec<PaperSubsection>,
+    /// Forward-compatible unknown TOML fields preserved across saves.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaperManifest {
     pub title: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -347,6 +359,9 @@ pub struct PaperManifest {
     pub abstract_prose: Option<String>,
     #[serde(default)]
     pub sections: Vec<PaperSection>,
+    /// Forward-compatible unknown TOML fields preserved across saves.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
 }
 
 impl PaperManifest {
