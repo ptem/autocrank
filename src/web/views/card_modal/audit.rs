@@ -142,13 +142,18 @@ fn check_row_status(
             if ctx.doc.frontmatter.kind == CardKind::DeadEnd
                 && ch.kind == CheckKind::Falsification =>
         {
-            if !r.passed {
+            if crate::model::is_dead_end_cx_witness_receipt(CardKind::DeadEnd, r) {
                 ("mute", "CX WITNESS".to_string(), true)
-            } else {
+            } else if r.passed {
                 ("warn", "NO CX".to_string(), false)
+            } else if r.is_runner_error() {
+                ("err", "ERROR".to_string(), true)
+            } else {
+                ("err", "FAIL".to_string(), true)
             }
         }
         Some(r) if r.passed => ("ok", format!("{}ms", r.duration_ms), false),
+        Some(r) if r.is_runner_error() => ("err", "ERROR".to_string(), true),
         Some(_) => ("err", "FAIL".to_string(), true),
     }
 }
@@ -247,7 +252,9 @@ fn render_checks_section(ctx: &CardModalCtx<'_>) -> String {
                     } else {
                         ""
                     };
-                    let cx_cls = if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
+                    let cx_cls = if rec.is_some_and(|r| {
+                        crate::model::is_dead_end_cx_witness_receipt(ctx.doc.frontmatter.kind, r)
+                    }) {
                         " cx"
                     } else {
                         ""

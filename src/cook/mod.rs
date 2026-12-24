@@ -931,7 +931,10 @@ impl CookRunCtx<'_> {
                     ch.id, rec.passed, rec.exit_code
                 ),
             );
-            if ch.kind == CheckKind::Falsification && !rec.passed {
+            if ch.kind == CheckKind::Falsification
+                && !rec.passed
+                && rec.effective_failure_kind() == Some(CheckFailureKind::Counterexample)
+            {
                 if is_falsify_stage {
                     commit_card_evidence(
                         self.wt_dir,

@@ -1,6 +1,6 @@
 use super::validate::contains_forbidden_hashed_token;
 use crate::merkle::sha256_bytes;
-use crate::model::strip_frontmatter_block;
+use crate::model::strip_plus_frontmatter_block;
 use crate::workspace::{
     FenceState, atomic_write_bytes, demote_h2_outside_fences, is_valid_slug,
     sanitize_flat_note_name, serialize_toml_frontmatter, slugify, unique_slug_in,
@@ -66,7 +66,7 @@ pub fn parse_trail_meta(filename: &str, raw_text: &str) -> TrailMeta {
         .strip_prefix('\u{feff}')
         .unwrap_or(raw_text)
         .replace("\r\n", "\n");
-    if let Ok(Some((fm_str, body, _))) = strip_frontmatter_block(&norm)
+    if let Ok(Some((fm_str, body, _))) = strip_plus_frontmatter_block(&norm)
         && let Ok(parsed) = toml::from_str::<TrailFrontmatterRaw>(fm_str)
     {
         let title = parsed
@@ -132,7 +132,7 @@ pub fn update_trail_meta_in_raw(
         .strip_prefix('\u{feff}')
         .unwrap_or(raw_text)
         .replace("\r\n", "\n");
-    let (mut tbl, body) = match strip_frontmatter_block(&norm) {
+    let (mut tbl, body) = match strip_plus_frontmatter_block(&norm) {
         Ok(Some((fm_str, b, _))) => {
             let parsed: toml::Table = toml::from_str(fm_str)
                 .context("cannot update frontmatter: invalid TOML syntax in existing header")?;

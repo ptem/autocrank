@@ -1575,6 +1575,7 @@ mod tests {
                 claim_hash: fail_hash,
                 file_hash: fail_fh,
                 spec_hash: Some(fail_spec.spec_hash()),
+                failure_kind: None,
                 passed: false,
                 exit_code: 1,
                 duration_ms: 5,

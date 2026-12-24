@@ -1379,7 +1379,7 @@ async fn workbench_check_failure_memory_empty_output_readonly_export_and_dead_en
         dead_doc.proof_section.contains("## Notes") && dead_doc.raw_text.ends_with("## Notes\n\n"),
         "embedded `## Notes` inside fenced obstruction must stay inside fenced Obstruction, not hijack trailing Notes"
     );
-    let lint_issues = crate::markdown::lint_katex_markdown(&dead_doc.proof_section);
+    let lint_issues = crate::katex_lint::lint_katex_markdown(&dead_doc.proof_section);
     assert!(
         lint_issues.is_empty(),
         "fenced obstruction with unclosed `$` must not trigger KaTeX lint errors: {lint_issues:?}"
@@ -1629,6 +1629,7 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
             lean_signature: Some("@Demo.main_thm : True".into()),
             lean_import_hashes: imps0,
             spec_hash: None,
+            failure_kind: None,
         },
     );
     ws0.save_evidence("t1", "c1", &ev).unwrap();

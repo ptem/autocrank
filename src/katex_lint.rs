@@ -1238,6 +1238,21 @@ pub fn lint_card_markdown_file(raw: &str) -> Vec<KatexLintWarning> {
     warns
 }
 
+/// Lint a Lab note/trail `.md` file that may begin with optional `+++...+++` TOML frontmatter
+/// (never treating Markdown `---` horizontal rules as frontmatter).
+pub fn lint_note_markdown_file(raw: &str) -> Vec<KatexLintWarning> {
+    let norm = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let (body, line_offset) = match crate::model::strip_plus_frontmatter_block(&norm) {
+        Ok(Some((_, body_str, offset))) => (body_str, offset),
+        _ => (norm.as_str(), 0),
+    };
+    let mut warns = lint_katex_markdown(body);
+    for w in &mut warns {
+        w.line += line_offset;
+    }
+    warns
+}
+
 /// Lint a `ConventionsFile` (`conventions.toml` or `threads/<t>/conventions.toml`), checking
 /// standing assumptions, each symbol, definition, and optional `katex_macro`/`tex` expansion.
 pub fn lint_katex_conventions(conv: &crate::model::ConventionsFile) -> Vec<String> {

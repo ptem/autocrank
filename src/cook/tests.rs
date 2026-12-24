@@ -1059,6 +1059,7 @@ fn detect_unauthorized_evidence_tampering_blocks_check_failure_erasure_and_legac
         lean_signature: None,
         lean_import_hashes: BTreeMap::new(),
         spec_hash: None,
+        failure_kind: None,
     };
 
     // Base commit has a legacy failing receipt (checks["cx"].passed = false, empty history).
@@ -1449,6 +1450,7 @@ fn cook_for_walks_cross_thread_prereqs_and_rejects_dead_or_blocked_targets() {
                 lean_signature: None,
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: None,
+                failure_kind: None,
             },
         );
         ws0.save_evidence(

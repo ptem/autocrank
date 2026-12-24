@@ -719,6 +719,7 @@ fn context_shows_transitive_prereqs_and_bound_check_tails() {
             lean_signature: Some("theorem top : True".into()),
             lean_import_hashes: BTreeMap::new(),
             spec_hash: None,
+            failure_kind: None,
         },
     );
     ws0.save_evidence("t1", "top-thm", &ev).unwrap();
@@ -1857,4 +1858,43 @@ fn update_claim_link_enforces_statement_lock_and_settled_thread() {
     assert!(
         update_claim_link(root, "t1", "claim-a", CardLinkField::Conventions, "G", true).is_err()
     );
+}
+
+#[test]
+fn notes_subheading_warning_and_plus_only_note_frontmatter() {
+    let clean = "## Statement\n\nS.\n\n## Proof\n\nP.\n\n## Notes\n\n### Open questions\n\n```md\n## Fenced\n```\n";
+    assert!(notes_subheading_warning(clean).is_none());
+
+    let explicit_proof = "## Statement\n\nS.\n\n## Notes\n\nScratch.\n\n## Proof\n\nReal proof.\n";
+    assert!(notes_subheading_warning(explicit_proof).is_none());
+
+    let trap = "## Statement\n\nS.\n\n## Proof\n\nP.\n\n## Notes\n\nInitial note.\n\n## Open questions\n\nLeaks into proof.\n";
+    let (line_no, msg) = notes_subheading_warning(trap).unwrap();
+    assert_eq!(line_no, 13);
+    assert!(msg.contains("## Open questions"));
+    assert!(msg.contains("###"));
+
+    // Markdown horizontal rules (`---`) must NEVER be eaten by `strip_plus_frontmatter_block`
+    // or `lint_note_markdown_file`.
+    let hr_note = "---\n\n# Real Heading\n\nBody text $x + 1$.\n\n---\n\nSecond section.\n";
+    assert!(
+        crate::model::strip_plus_frontmatter_block(hr_note)
+            .unwrap()
+            .is_none()
+    );
+    let meta = crate::crystallize::parse_trail_meta("scratch.md", hr_note);
+    assert_eq!(meta.title, "Real Heading");
+    assert!(!meta.has_frontmatter);
+
+    let plus_note =
+        "+++\ntitle = \"Trail Title\"\nstatus = \"active\"\n+++\n\nBody $x$ and $$y + 1\n";
+    let (fm, body, offset) = crate::model::strip_plus_frontmatter_block(plus_note)
+        .unwrap()
+        .unwrap();
+    assert!(fm.contains("Trail Title"));
+    assert!(body.contains("Body $x$"));
+    assert_eq!(offset, 4);
+    let warns = crate::markdown::lint_note_markdown_file(plus_note);
+    assert_eq!(warns.len(), 1);
+    assert_eq!(warns[0].line, 6);
 }

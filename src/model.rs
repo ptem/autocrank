@@ -812,6 +812,15 @@ impl std::fmt::Display for RefereeVerdict {
     }
 }
 
+/// Structured classification for non-zero bound check exits so environment, syntax,
+/// import, or sandbox crashes never masquerade as mathematical counterexamples (`Falsified` / `CX WITNESS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckFailureKind {
+    Counterexample,
+    RunnerError,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReceipt {
     pub check_id: String,
@@ -836,6 +845,110 @@ pub struct CheckReceipt {
     /// `target`, `module`, `fresh_checker`) at execution time so metadata edits stale receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_hash: Option<String>,
+    /// Failure classification on non-zero runs (`counterexample` vs `runner_error`).
+    /// `None` for passing runs or non-falsification failures that are not runner crashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<CheckFailureKind>,
+}
+
+impl CheckReceipt {
+    /// Effective failure kind for a check receipt, falling back deterministically to
+    /// `classify_check_failure` for legacy receipts written before `failure_kind` existed.
+    pub fn effective_failure_kind(&self) -> Option<CheckFailureKind> {
+        if self.passed {
+            return None;
+        }
+        if let Some(fk) = self.failure_kind {
+            return Some(fk);
+        }
+        classify_check_failure(
+            self.kind,
+            self.exit_code,
+            &self.stdout_tail,
+            &self.stderr_tail,
+        )
+    }
+
+    /// True when a failed check was classified as an environment, syntax, import, or sandbox error
+    /// rather than a mathematical counterexample or ordinary check failure.
+    pub fn is_runner_error(&self) -> bool {
+        !self.passed && self.effective_failure_kind() == Some(CheckFailureKind::RunnerError)
+    }
+}
+
+/// Conservatively classify a non-zero check exit as `RunnerError` vs `Counterexample`.
+///
+/// Only marks `RunnerError` when exit status or unindented stderr lines unambiguously indicate
+/// a missing binary, signal kill, sandbox failure, CLI/file error, or Python/Sage syntax/import
+/// error, preserving full compatibility with existing `assert` / `sys.exit(1)` falsification scripts.
+pub fn classify_check_failure(
+    kind: CheckKind,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> Option<CheckFailureKind> {
+    if exit_code == 0 {
+        return None;
+    }
+    // Explicit line-start witness opt-in: allow leading whitespace on stdout, but require
+    // column-0 on stderr so indented Python SyntaxError source-line quotes never false-positive.
+    let has_explicit_witness = stdout
+        .lines()
+        .any(|l| l.trim_start().starts_with("AUTOCRANK_WITNESS:"))
+        || stderr.lines().any(|l| l.starts_with("AUTOCRANK_WITNESS:"));
+    if has_explicit_witness && kind == CheckKind::Falsification {
+        return Some(CheckFailureKind::Counterexample);
+    }
+
+    let is_signal_or_exec_err =
+        exit_code < 0 || exit_code == 126 || exit_code == 127 || exit_code >= 128;
+    let has_sandbox_err = stderr.lines().any(|l| {
+        let s = l.trim_start();
+        s.starts_with("bwrap:") || s.starts_with("sandbox-exec:")
+    });
+    if is_signal_or_exec_err || has_sandbox_err {
+        return Some(CheckFailureKind::RunnerError);
+    }
+
+    // Lean formal_proof checks use dedicated exit codes (3..7); do not reclassify them via Python heuristics.
+    if kind == CheckKind::FormalProof {
+        return None;
+    }
+
+    let is_script_crash = stderr.lines().any(|line| {
+        // Exception/diagnostic lines in Python, Sage, bash, and env start at column 0.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return false;
+        }
+        const CRASH_PREFIXES: &[&str] = &[
+            "SyntaxError:",
+            "IndentationError:",
+            "TabError:",
+            "ModuleNotFoundError:",
+            "ImportError:",
+            "PermissionError:",
+        ];
+        if CRASH_PREFIXES.iter().any(|p| line.starts_with(p)) {
+            return true;
+        }
+        if exit_code == 2
+            && (line.contains("can't open file")
+                || line.contains("No such file or directory")
+                || line.starts_with("usage:"))
+        {
+            return true;
+        }
+        false
+    });
+    if is_script_crash {
+        return Some(CheckFailureKind::RunnerError);
+    }
+
+    if kind == CheckKind::Falsification {
+        Some(CheckFailureKind::Counterexample)
+    } else {
+        None
+    }
 }
 
 /// Structured status of one blind-referee sub-check (`PROOF_AUDIT`, `CHECK_AUDIT`,
@@ -1355,10 +1468,17 @@ impl StatementHistoryEntry {
 
 pub const CHECK_FAILURE_TAIL_BYTES: usize = 1200;
 
-/// True when a check on `card_kind` is an expected counterexample witness (`CX WITNESS`)
-/// rather than a failing claim/definition/example check.
+/// True when a check spec on `card_kind` is configured as a dead-end counterexample witness (`CX WITNESS`).
 pub fn is_dead_end_cx_witness(card_kind: CardKind, check_kind: CheckKind) -> bool {
     card_kind == CardKind::DeadEnd && check_kind == CheckKind::Falsification
+}
+
+/// Receipt-aware check: true only when a dead-end falsification receipt actually failed with a
+/// mathematical `Counterexample` rather than crashing with a `RunnerError`.
+pub fn is_dead_end_cx_witness_receipt(card_kind: CardKind, rec: &CheckReceipt) -> bool {
+    is_dead_end_cx_witness(card_kind, rec.kind)
+        && !rec.passed
+        && rec.effective_failure_kind() == Some(CheckFailureKind::Counterexample)
 }
 
 /// Trim whitespace and keep at most the trailing `max_bytes` bytes on a UTF-8 char boundary.
@@ -1729,7 +1849,7 @@ impl EvidenceFile {
         let mut overwrote_prior_failure = false;
         if let Some(prev) = self.checks.get(&receipt.check_id)
             && !prev.passed
-            && !is_dead_end_cx_witness(card_kind, prev.kind)
+            && !is_dead_end_cx_witness_receipt(card_kind, prev)
         {
             let prev_entry = CheckFailureEntry::from_receipt(prev, None, None);
             let new_entry = CheckFailureEntry::from_receipt(&receipt, None, None);
@@ -1743,7 +1863,7 @@ impl EvidenceFile {
                 self.check_failure_history.push(prev_entry);
             }
         }
-        if !receipt.passed && !is_dead_end_cx_witness(card_kind, receipt.kind) {
+        if !receipt.passed && !is_dead_end_cx_witness_receipt(card_kind, &receipt) {
             self.check_failure_history
                 .push(CheckFailureEntry::from_receipt(
                     &receipt,
@@ -2258,7 +2378,7 @@ impl DerivedClaimState {
 /// `(frontmatter_str, body_str, body_line_offset)` where `body_line_offset` is the exact count of
 /// preceding newlines so 1-based line numbers inside `body_str` map to 1-based file line numbers.
 /// Returns `Ok(None)` when no valid opening delimiter is present, or `Err(delim)` when unterminated.
-pub(crate) use crate::fsutil::strip_frontmatter_block;
+pub(crate) use crate::fsutil::{strip_frontmatter_block, strip_plus_frontmatter_block};
 
 /// Kind-bound statement hash for `lock-statement`.
 /// Keeps `CardKind::Claim` byte-for-byte identical to the v1 statement hash for backward
@@ -2737,6 +2857,7 @@ mod tests {
             lean_signature: None,
             lean_import_hashes: BTreeMap::new(),
             spec_hash: None,
+            failure_kind: None,
         };
 
         // 1. Legacy failing receipt (no check_failure_history yet) is backfilled when overwritten by PASS.
@@ -3052,6 +3173,86 @@ mod tests {
         assert!(
             !round.contains("eval_runs"),
             "empty eval_runs must be skipped on serialization: {round}"
+        );
+    }
+
+    #[test]
+    fn classify_check_failure_separates_runner_errors_from_counterexamples() {
+        // Passing exit -> None.
+        assert_eq!(
+            classify_check_failure(CheckKind::Falsification, 0, "", ""),
+            None
+        );
+        // Normal assertion / exit(1) falsification -> Counterexample.
+        assert_eq!(
+            classify_check_failure(
+                CheckKind::Falsification,
+                1,
+                "",
+                "Traceback (most recent call last):\n  File \"f.py\", line 3\nAssertionError: x=3\n"
+            ),
+            Some(CheckFailureKind::Counterexample)
+        );
+        // Python SyntaxError, ModuleNotFoundError, exit 127, OOM 137, sandbox failure -> RunnerError.
+        assert_eq!(
+            classify_check_failure(
+                CheckKind::Falsification,
+                1,
+                "",
+                "  File \"f.py\", line 1\n    print(\"AUTOCRANK_WITNESS: x=3\"\n          ^\nSyntaxError: '(' was never closed\n"
+            ),
+            Some(CheckFailureKind::RunnerError),
+            "indented Python SyntaxError source line quoting AUTOCRANK_WITNESS must stay RunnerError"
+        );
+        assert_eq!(
+            classify_check_failure(
+                CheckKind::Falsification,
+                1,
+                "",
+                "Traceback (most recent call last):\n  File \"f.py\", line 1\nModuleNotFoundError: No module named 'sympy'\n"
+            ),
+            Some(CheckFailureKind::RunnerError)
+        );
+        assert_eq!(
+            classify_check_failure(CheckKind::Falsification, 127, "", "sage: not found\n"),
+            Some(CheckFailureKind::RunnerError)
+        );
+        assert_eq!(
+            classify_check_failure(CheckKind::Falsification, 137, "", ""),
+            Some(CheckFailureKind::RunnerError)
+        );
+        assert_eq!(
+            classify_check_failure(
+                CheckKind::Falsification,
+                1,
+                "",
+                "bwrap: Creating new namespace failed\n"
+            ),
+            Some(CheckFailureKind::RunnerError)
+        );
+        // Explicit line-start witness on stdout overrides generic exit=2.
+        assert_eq!(
+            classify_check_failure(CheckKind::Falsification, 2, "AUTOCRANK_WITNESS: n=7\n", ""),
+            Some(CheckFailureKind::Counterexample)
+        );
+        // Non-falsification checks never receive Counterexample; Lean exit codes stay None.
+        assert_eq!(classify_check_failure(CheckKind::Sanity, 1, "", ""), None);
+        assert_eq!(
+            classify_check_failure(
+                CheckKind::Sanity,
+                1,
+                "",
+                "ModuleNotFoundError: No module named 'flint'\n"
+            ),
+            Some(CheckFailureKind::RunnerError)
+        );
+        assert_eq!(
+            classify_check_failure(CheckKind::FormalProof, 4, "", "missing module\n"),
+            None
+        );
+        assert_eq!(
+            classify_check_failure(CheckKind::FormalProof, 127, "", "lake: not found\n"),
+            Some(CheckFailureKind::RunnerError)
         );
     }
 }

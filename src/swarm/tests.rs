@@ -1021,6 +1021,7 @@ async fn land_branch_runs_semantic_evidence_merge_even_when_git_text_merges_clea
         lean_signature: None,
         lean_import_hashes: BTreeMap::new(),
         spec_hash: None,
+        failure_kind: None,
     };
     let mut base_ev = EvidenceFile::default();
     base_ev.checks.insert("a_chk".into(), mk_chk("a_chk"));

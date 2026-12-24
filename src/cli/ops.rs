@@ -5,8 +5,8 @@ use crate::frontier::{compute_next_frontier_for, compute_signoff_queue_for};
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::merkle::{CardKey, evaluate_workspace};
 use crate::model::{
-    CardKind, CardPriority, CheckFailureEntry, CheckKind, EpistemicState, Lifecycle,
-    is_dead_end_cx_witness,
+    CardKind, CardPriority, CheckFailureEntry, CheckFailureKind, CheckKind, EpistemicState,
+    Lifecycle, is_dead_end_cx_witness_receipt,
 };
 use crate::referee::{FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt};
 use crate::runners::{
@@ -142,6 +142,75 @@ pub(crate) fn run_next_command(
     Ok(())
 }
 
+fn collect_thread_lint_warnings(
+    slug: &str,
+    td: &crate::workspace::ThreadData,
+    eval: &crate::merkle::ThreadEvaluation,
+    katex_warnings: &mut Vec<String>,
+    stale_warnings: &mut Vec<String>,
+    heading_warnings: &mut Vec<String>,
+) {
+    for (cid, st) in &eval.states {
+        let is_active = td
+            .claims
+            .get(cid)
+            .is_some_and(|c| c.frontmatter.lifecycle == Lifecycle::Active);
+        if is_active {
+            if st.check_modified_since_referee {
+                stale_warnings.push(format!(
+                    "{slug}/{cid}: bound check script modified since last blind referee pass (re-run referee)"
+                ));
+            }
+            if st.state == EpistemicState::Stale {
+                stale_warnings.push(format!(
+                    "{slug}/{cid}: stale ({}; receipts exist on an older revision)",
+                    st.label
+                ));
+            }
+        }
+    }
+    for w in crate::markdown::lint_katex_conventions(&td.conventions) {
+        katex_warnings.push(format!("threads/{slug}/conventions.toml: {w}"));
+    }
+    for (cid, doc) in &td.claims {
+        let fm_offset = crate::workspace::card_frontmatter_line_offset(&doc.raw_text);
+        if let Some((line_no, msg)) =
+            crate::workspace::statement_heading_qualifier_warning(&doc.body)
+        {
+            heading_warnings.push(format!(
+                "threads/{slug}/cards/{cid}.md:L{}: [statement_heading_qualifier] {msg}",
+                line_no + fm_offset
+            ));
+        }
+        if let Some((line_no, msg)) = crate::workspace::notes_subheading_warning(&doc.body) {
+            heading_warnings.push(format!(
+                "threads/{slug}/cards/{cid}.md:L{}: [notes_subheading_hashed] {msg}",
+                line_no + fm_offset
+            ));
+        }
+        for w in crate::markdown::lint_card_markdown_file(&doc.raw_text) {
+            katex_warnings.push(format!(
+                "threads/{slug}/cards/{cid}.md:L{}: [{}] {}",
+                w.line, w.code, w.message
+            ));
+        }
+    }
+    for note in &td.notes {
+        if !note.is_manuscript()
+            && std::path::Path::new(&note.slug)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            for w in crate::markdown::lint_note_markdown_file(&note.raw_text) {
+                katex_warnings.push(format!(
+                    "threads/{slug}/notes/{}:L{}: [{}] {}",
+                    note.slug, w.line, w.code, w.message
+                ));
+            }
+        }
+    }
+}
+
 pub(crate) fn run_check_command(
     cli_root: Option<PathBuf>,
     thread: Option<String>,
@@ -196,58 +265,14 @@ pub(crate) fn run_check_command(
         {
             continue;
         }
-        let eval = &ws_eval.threads[slug];
-        for (cid, st) in &eval.states {
-            let is_active = td
-                .claims
-                .get(cid)
-                .is_some_and(|c| c.frontmatter.lifecycle == Lifecycle::Active);
-            if is_active {
-                if st.check_modified_since_referee {
-                    stale_warnings.push(format!(
-                        "{slug}/{cid}: bound check script modified since last blind referee pass (re-run referee)"
-                    ));
-                }
-                if st.state == EpistemicState::Stale {
-                    stale_warnings.push(format!(
-                        "{slug}/{cid}: stale ({}; receipts exist on an older revision)",
-                        st.label
-                    ));
-                }
-            }
-        }
-        for w in crate::markdown::lint_katex_conventions(&td.conventions) {
-            katex_warnings.push(format!("threads/{slug}/conventions.toml: {w}"));
-        }
-        for (cid, doc) in &td.claims {
-            if let Some((line_no, msg)) =
-                crate::workspace::statement_heading_qualifier_warning(&doc.body)
-            {
-                heading_warnings.push(format!(
-                    "threads/{slug}/cards/{cid}.md:L{line_no}: [statement_heading_qualifier] {msg}"
-                ));
-            }
-            for w in crate::markdown::lint_card_markdown_file(&doc.raw_text) {
-                katex_warnings.push(format!(
-                    "threads/{slug}/cards/{cid}.md:L{}: [{}] {}",
-                    w.line, w.code, w.message
-                ));
-            }
-        }
-        for note in &td.notes {
-            if !note.is_manuscript()
-                && std::path::Path::new(&note.slug)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-            {
-                for w in crate::markdown::lint_katex_markdown(&note.raw_text) {
-                    katex_warnings.push(format!(
-                        "threads/{slug}/notes/{}:L{}: [{}] {}",
-                        note.slug, w.line, w.code, w.message
-                    ));
-                }
-            }
-        }
+        collect_thread_lint_warnings(
+            slug,
+            td,
+            &ws_eval.threads[slug],
+            &mut katex_warnings,
+            &mut stale_warnings,
+            &mut heading_warnings,
+        );
     }
 
     let lean_advisories: Vec<_> = crate::lean::collect_workspace_lean_advisories(&ws)
@@ -416,6 +441,20 @@ fn parse_sandbox_flag(raw: Option<&str>) -> Result<SandboxOverride> {
     }
 }
 
+fn check_status_tag(card_kind: CardKind, rec: &crate::model::CheckReceipt) -> &'static str {
+    if is_dead_end_cx_witness_receipt(card_kind, rec) {
+        "CX WITNESS"
+    } else if card_kind == CardKind::DeadEnd && rec.kind == CheckKind::Falsification && rec.passed {
+        "NO CX"
+    } else if rec.passed {
+        "PASS"
+    } else if rec.is_runner_error() {
+        "ERROR"
+    } else {
+        "FAIL"
+    }
+}
+
 pub(crate) async fn run_check_script_command(
     cli_root: Option<PathBuf>,
     thread: String,
@@ -446,7 +485,6 @@ pub(crate) async fn run_check_script_command(
     if ids.is_empty() {
         bail!("no checks declared on `{thread}/{claim}`");
     }
-    let is_dead_end = doc.frontmatter.kind == CardKind::DeadEnd;
     let cook_worker = is_cook_worker_env();
     let mut any_failed = false;
     for cid in ids {
@@ -456,7 +494,9 @@ pub(crate) async fn run_check_script_command(
             ws.load_evidence_strict(&thread, &claim)?.and_then(|ev| {
                 ev.checks
                     .get(&cid)
-                    .filter(|p| !p.passed && !is_dead_end_cx_witness(doc.frontmatter.kind, p.kind))
+                    .filter(|p| {
+                        !p.passed && !is_dead_end_cx_witness_receipt(doc.frontmatter.kind, p)
+                    })
                     .cloned()
             })
         };
@@ -477,14 +517,9 @@ pub(crate) async fn run_check_script_command(
                 bail!("bound check `{cid}` timed out after {}s", dur.as_secs())
             }
         };
-        let is_dead_cx = is_dead_end && rec.kind == CheckKind::Falsification;
-        let tag = if is_dead_cx {
-            if !rec.passed { "CX WITNESS" } else { "NO CX" }
-        } else if rec.passed {
-            "PASS"
-        } else {
-            "FAIL"
-        };
+        let is_dead_cx = is_dead_end_cx_witness_receipt(doc.frontmatter.kind, &rec);
+        let is_runner_err = rec.is_runner_error();
+        let tag = check_status_tag(doc.frontmatter.kind, &rec);
         println!(
             "[{tag}] {} ({}) exit={} {}ms hash={}{}",
             rec.check_id,
@@ -519,9 +554,16 @@ pub(crate) async fn run_check_script_command(
             if !rec.stderr_tail.trim().is_empty() {
                 eprintln!("{}", rec.stderr_tail.trim());
             }
-            if !cook_worker && rec.kind == CheckKind::Falsification {
+            if !cook_worker
+                && rec.kind == CheckKind::Falsification
+                && rec.effective_failure_kind() == Some(CheckFailureKind::Counterexample)
+            {
                 println!(
                     "  Hint: counterexample saved in .evidence/ check_failure_history; to prune this approach, run: autocrank new-card {thread} \"<title>\" --kind dead_end --target {claim}"
+                );
+            } else if is_runner_err {
+                println!(
+                    "  Hint: check exited with a script/runner error (not counted as a counterexample or Falsified state)."
                 );
             }
         }

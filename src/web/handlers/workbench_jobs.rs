@@ -607,10 +607,16 @@ pub async fn run_check_handler(
             .await
             {
                 Ok(BoundCheckOutcome::Completed(rec)) => {
-                    let status_lbl = if is_dead_end && rec.kind == CheckKind::Falsification {
-                        if !rec.passed { "CX WITNESS" } else { "NO CX" }
+                    let status_lbl = if is_dead_end
+                        && crate::model::is_dead_end_cx_witness_receipt(CardKind::DeadEnd, &rec)
+                    {
+                        "CX WITNESS"
+                    } else if is_dead_end && rec.kind == CheckKind::Falsification && rec.passed {
+                        "NO CX"
                     } else if rec.passed {
                         "PASS"
+                    } else if rec.is_runner_error() {
+                        "ERROR"
                     } else {
                         "FAIL"
                     };
@@ -958,7 +964,7 @@ pub async fn preview_md_handler(
         Err(_) => render_markdown_with_math(&form.raw_text),
     };
     let lint_issues: Vec<serde_json::Value> =
-        crate::markdown::lint_card_markdown_file(&form.raw_text)
+        crate::markdown::lint_note_markdown_file(&form.raw_text)
             .into_iter()
             .filter(|w| w.code == "unclosed_math_delimiter")
             .take(5)

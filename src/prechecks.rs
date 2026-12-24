@@ -326,6 +326,12 @@ pub fn run_referee_prechecks(
             message: msg,
         });
     }
+    if let Some((_, msg)) = crate::workspace::notes_subheading_warning(&doc.body) {
+        report.warnings.push(PrecheckFinding {
+            code: "notes_subheading_hashed",
+            message: msg,
+        });
+    }
     let stmt_clean = strip_markdown_noise(&doc.statement_section);
     let stmt_low = stmt_clean.to_ascii_lowercase();
     if PLACEHOLDER_STATEMENTS.iter().any(|p| stmt_low.contains(p)) {
@@ -1026,6 +1032,7 @@ mod tests {
                 claim_hash: mh.clone(),
                 file_hash: fh.clone(),
                 spec_hash: Some(spec.spec_hash()),
+                failure_kind: None,
                 passed: true,
                 exit_code: 0,
                 duration_ms: 10,

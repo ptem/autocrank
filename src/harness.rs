@@ -1482,6 +1482,14 @@ fn collect_katex_post_warnings(ws_root: &Path, edited_rel: &Path, rel_str: &str)
     } else if is_card_path(edited_rel)
         && let Ok(raw) = fs::read_to_string(&abs_path)
     {
+        if let Ok((_, body)) = crate::workspace::split_frontmatter(&raw)
+            && let Some((line_no, msg)) = crate::workspace::notes_subheading_warning(&body)
+        {
+            let file_line = line_no + crate::workspace::card_frontmatter_line_offset(&raw);
+            warnings.push(format!(
+                "{rel_str}:L{file_line}: [notes_subheading_hashed] {msg}"
+            ));
+        }
         for w in crate::katex_lint::lint_card_markdown_file(&raw) {
             warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
         }
@@ -1665,7 +1673,7 @@ fn collect_post_edit_feedback(ws_root: &Path, edited_rel: &Path) -> (Vec<String>
                     "{rel_str}: unresolved Git conflict markers (`<<<<<<<`)"
                 ));
             }
-            for w in crate::katex_lint::lint_katex_markdown(&raw) {
+            for w in crate::katex_lint::lint_note_markdown_file(&raw) {
                 warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
             }
         }

@@ -311,6 +311,7 @@ fn context_prompt_includes_notes_used_by_check_stderr_scoped_routes_and_caps_pro
                     lean_signature: None,
                     lean_import_hashes: BTreeMap::new(),
                     spec_hash: None,
+                    failure_kind: None,
                 },
             )]),
             ..Default::default()
@@ -1675,6 +1676,7 @@ fn check_failure_history_is_visible_to_dev_context_and_strictly_hidden_from_blin
         lean_signature: None,
         lean_import_hashes: BTreeMap::new(),
         spec_hash: None,
+        failure_kind: None,
     };
     ev.record_check_receipt(
         rec,
@@ -1787,6 +1789,7 @@ fn multifile_lean_import_edit_stales_derive_card_and_surfaces_in_referee_check_m
             lean_signature: Some("@Demo.main_thm : Demo.RealCond 6".into()),
             lean_import_hashes: imps0,
             spec_hash: None,
+            failure_kind: None,
         },
     );
     let head_sha = crate::workspace_ops::git_head_if_card_prereqs_clean(&ws0, "t1", "c1");
@@ -2679,6 +2682,7 @@ fn referee_packet_exposes_check_stdout_tail_and_context_budget_report() {
             lean_signature: None,
             lean_import_hashes: BTreeMap::new(),
             spec_hash: None,
+            failure_kind: None,
         },
     );
     ws0.save_evidence("t1", "c1", &ev).unwrap();

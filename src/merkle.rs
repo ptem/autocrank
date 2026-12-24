@@ -1613,6 +1613,7 @@ struct CardEvidenceSummary {
     has_passed_sanity: bool,
     has_any_passed_check: bool,
     has_failed_check: bool,
+    has_check_error: bool,
     referee_current: bool,
     referee_stale: bool,
     referee_verdict: Option<RefereeVerdict>,
@@ -2041,6 +2042,7 @@ fn evaluate_card_evidence(
     let mut has_passed_sanity = false;
     let mut has_any_passed_check = false;
     let mut has_failed_check = false;
+    let mut has_check_error = false;
 
     let cur_check_hashes = current_check_file_hashes_cached(thread, claim, lean_cache);
     let mut seen_check_ids: BTreeSet<&str> = BTreeSet::new();
@@ -2077,10 +2079,16 @@ fn evaluate_card_evidence(
                     == Some(rec.file_hash.as_str())
             {
                 if !rec.passed {
-                    if !(kind == CardKind::DeadEnd && ch.kind == CheckKind::Falsification) {
+                    let is_cx = is_dead_end_cx_witness_receipt(kind, rec);
+                    if !is_cx {
                         has_failed_check = true;
                     }
-                    if ch.kind == CheckKind::Falsification {
+                    if rec.is_runner_error() {
+                        has_check_error = true;
+                    }
+                    if ch.kind == CheckKind::Falsification
+                        && rec.effective_failure_kind() == Some(CheckFailureKind::Counterexample)
+                    {
                         has_failed_falsify = true;
                     }
                 } else {
@@ -2191,6 +2199,7 @@ fn evaluate_card_evidence(
         has_passed_sanity,
         has_any_passed_check,
         has_failed_check,
+        has_check_error,
         referee_current,
         referee_stale,
         referee_verdict,
@@ -2200,6 +2209,24 @@ fn evaluate_card_evidence(
         check_modified_since_referee,
         current_check_file_hashes: cur_check_hashes,
     }
+}
+
+fn failed_check_label(prefix: &str, has_check_error: bool) -> (String, BadgeTone, bool) {
+    let suffix = if has_check_error {
+        "check error"
+    } else {
+        "check failed"
+    };
+    let lbl = if prefix.is_empty() {
+        if has_check_error {
+            "Check error".to_string()
+        } else {
+            "Check failed".to_string()
+        }
+    } else {
+        format!("{prefix} ({suffix})")
+    };
+    (lbl, BadgeTone::Error, false)
 }
 
 /// Phase 4 of `derive_card`: classify `(EpistemicState, label, tone, is_clean_green)`.
@@ -2281,7 +2308,9 @@ fn classify_epistemic_state(
             }
         }
         EpistemicState::DeadEnd => {
-            if ev.has_failed_falsify || ev.has_passed_sanity {
+            if ev.has_failed_check {
+                failed_check_label("Dead end", ev.has_check_error)
+            } else if ev.has_failed_falsify || ev.has_passed_sanity {
                 ("Dead end (cx witness)".into(), BadgeTone::Muted, false)
             } else {
                 ("Dead end".into(), BadgeTone::Muted, false)
@@ -2294,10 +2323,25 @@ fn classify_epistemic_state(
             };
             (lbl, BadgeTone::Error, false)
         }
+        EpistemicState::Stale if ev.has_failed_check => {
+            failed_check_label("Stale", ev.has_check_error)
+        }
         EpistemicState::Stale => ("Stale (edited)".into(), BadgeTone::Warning, false),
+        EpistemicState::RefereeGap if ev.has_failed_check => {
+            failed_check_label("Referee gap", ev.has_check_error)
+        }
         EpistemicState::RefereeGap => ("Referee gap".into(), BadgeTone::Warning, false),
+        EpistemicState::RefereeAbstain if ev.has_failed_check => {
+            failed_check_label("Referee abstained", ev.has_check_error)
+        }
         EpistemicState::RefereeAbstain => ("Referee abstained".into(), BadgeTone::Warning, false),
+        EpistemicState::NeedsReferee if ev.has_failed_check => {
+            failed_check_label("Needs referee", ev.has_check_error)
+        }
         EpistemicState::NeedsReferee => ("Needs referee".into(), BadgeTone::Warning, false),
+        EpistemicState::Untested if ev.has_failed_check => {
+            failed_check_label("", ev.has_check_error)
+        }
         EpistemicState::Untested => ("Untested".into(), BadgeTone::Muted, false),
         EpistemicState::Cycle => ("Dependency cycle".into(), BadgeTone::Error, false),
         EpistemicState::RefereedPass => {
@@ -2515,6 +2559,7 @@ fn derive_card(
         has_passed_formal: ev_summary.has_passed_formal,
         has_any_passed_check: ev_summary.has_any_passed_check,
         has_cx_witness: kind == CardKind::DeadEnd
+            && !ev_summary.has_failed_check
             && (ev_summary.has_failed_falsify || ev_summary.has_passed_sanity),
         has_failed_check: ev_summary.has_failed_check,
         statement_locked,
@@ -2708,6 +2753,7 @@ mod tests {
                         lean_signature: None,
                         lean_import_hashes: BTreeMap::new(),
                         spec_hash: None,
+                        failure_kind: None,
                     },
                 )]),
                 referee: Some(RefereeRecord {
@@ -3134,6 +3180,7 @@ mod tests {
                 lean_signature: Some("fake : True".into()),
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: None,
+                failure_kind: None,
             },
         );
         ws1.save_evidence(
@@ -3771,6 +3818,7 @@ mod tests {
                 lean_signature: None,
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: None,
+                failure_kind: None,
             },
         );
         ws0.save_evidence("t1", "standalone", &st_ev).unwrap();
@@ -4185,6 +4233,7 @@ mod tests {
                 ran_at: Utc::now(),
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: None,
+                failure_kind: None,
             },
         );
         ws0.save_evidence(
@@ -4262,6 +4311,7 @@ Formal.
                 ran_at: Utc::now(),
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: None,
+                failure_kind: None,
             },
         );
         ws0.save_evidence(
@@ -4314,6 +4364,7 @@ Formal.
                 ran_at: Utc::now(),
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: Some(spec0.spec_hash()),
+                failure_kind: None,
             },
         );
         ws0.save_evidence(
@@ -4480,6 +4531,7 @@ Formal.
                 ran_at: Utc::now(),
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: Some(down_spec.spec_hash()),
+                failure_kind: None,
             },
         );
         ws0.save_evidence(
@@ -4547,6 +4599,7 @@ Formal.
                     ran_at: Utc::now(),
                     lean_import_hashes: BTreeMap::new(),
                     spec_hash: Some(up_spec.spec_hash()),
+                    failure_kind: None,
                 },
             );
             Ok(())
@@ -4628,6 +4681,7 @@ Formal.
                             ran_at: Utc::now(),
                             lean_import_hashes: BTreeMap::new(),
                             spec_hash: Some(sc_spec.spec_hash()),
+                            failure_kind: None,
                         },
                     )]),
                     ..Default::default()
@@ -4672,6 +4726,7 @@ Formal.
                             ran_at: Utc::now(),
                             lean_import_hashes: BTreeMap::new(),
                             spec_hash: Some(ex_spec.spec_hash()),
+                            failure_kind: None,
                         },
                     )]),
                     ..Default::default()
@@ -5009,6 +5064,7 @@ Formal.
                         ran_at: Utc::now(),
                         lean_import_hashes: BTreeMap::new(),
                         spec_hash: None,
+                        failure_kind: None,
                     },
                 )]),
                 referee: Some(RefereeRecord {
@@ -5833,5 +5889,98 @@ future_card = "c-extra"
         assert!(saved.contains("future_prose = \"p-extra\""));
         assert!(saved.contains("future_sub = \"sub-extra\""));
         assert!(saved.contains("future_card = \"c-extra\""));
+    }
+
+    #[test]
+    fn falsification_runner_error_does_not_mark_claim_falsified_or_dead_end_cx_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "claim-a", "Claim A", CardKind::Claim).unwrap();
+        create_card(root, "t1", "dead-a", "Dead A", CardKind::DeadEnd).unwrap();
+
+        let chk_dir = root.join("threads/t1/checks");
+        fs::create_dir_all(&chk_dir).unwrap();
+        fs::write(chk_dir.join("crash.py"), "import missing_pkg\n").unwrap();
+        let crash_hash = sha256_bytes(b"import missing_pkg\n");
+        let spec = CheckSpec {
+            id: "f1".into(),
+            kind: CheckKind::Falsification,
+            path: "checks/crash.py".into(),
+            runner: Some("python".into()),
+            description: String::new(),
+            target: None,
+            module: None,
+            fresh_checker: false,
+        };
+        for slug in ["claim-a", "dead-a"] {
+            let p = root.join(format!("threads/t1/cards/{slug}.md"));
+            let raw = fs::read_to_string(&p).unwrap();
+            let (mut fm, body) = crate::workspace::split_frontmatter(&raw).unwrap();
+            fm.checks.push(spec.clone());
+            fs::write(
+                &p,
+                crate::workspace::serialize_toml_frontmatter(&fm, &body).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let ws0 = Workspace::load(root).unwrap();
+        let ev0 = evaluate_workspace(&ws0);
+        for (slug, kind) in [("claim-a", CardKind::Claim), ("dead-a", CardKind::DeadEnd)] {
+            let mh = ev0.card("t1", slug).unwrap().merkle_hash.clone();
+            let mut ev = EvidenceFile::default();
+            ev.record_check_receipt(
+                CheckReceipt {
+                    check_id: "f1".into(),
+                    kind: CheckKind::Falsification,
+                    claim_hash: mh,
+                    file_hash: crash_hash.clone(),
+                    passed: false,
+                    exit_code: 1,
+                    duration_ms: 5,
+                    ran_at: Utc::now(),
+                    stdout_tail: String::new(),
+                    stderr_tail: "ModuleNotFoundError: No module named 'missing_pkg'\n".into(),
+                    lean_axioms: None,
+                    lean_signature: None,
+                    lean_import_hashes: BTreeMap::new(),
+                    spec_hash: Some(spec.spec_hash()),
+                    failure_kind: Some(CheckFailureKind::RunnerError),
+                },
+                kind,
+                None,
+                None,
+            );
+            let ev_dir = root.join(".evidence/t1");
+            fs::create_dir_all(&ev_dir).unwrap();
+            fs::write(
+                ev_dir.join(format!("{slug}.json")),
+                serde_json::to_string_pretty(&ev).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let ws1 = Workspace::load(root).unwrap();
+        let ev1 = evaluate_workspace(&ws1);
+        let st_claim = ev1.card("t1", "claim-a").unwrap();
+        assert_ne!(
+            st_claim.state,
+            EpistemicState::Falsified,
+            "RunnerError must never mark a claim Falsified"
+        );
+        assert!(st_claim.has_failed_check);
+        assert_eq!(st_claim.label, "Check error");
+        assert_eq!(st_claim.tone, BadgeTone::Error);
+
+        let st_dead = ev1.card("t1", "dead-a").unwrap();
+        assert_eq!(st_dead.state, EpistemicState::DeadEnd);
+        assert!(!st_dead.has_cx_witness);
+        assert!(st_dead.has_failed_check);
+        assert_eq!(st_dead.label, "Dead end (check error)");
+        assert_eq!(st_dead.tone, BadgeTone::Error);
+        let glyph = crate::graph::card_status_glyph(st_dead);
+        assert_eq!(glyph.tone, "err");
+        assert_eq!(glyph.header_code, "ERR");
     }
 }

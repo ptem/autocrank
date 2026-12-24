@@ -1215,7 +1215,12 @@ fn record_card_checks_and_failures(
     // Counterexample witness scripts on `DeadEnd` cards intentionally fail (non-zero exit),
     // so exclude them from active falsification failure counts (matching `merkle.rs`).
     for spec in &doc.frontmatter.checks {
-        if crate::model::is_dead_end_cx_witness(doc.frontmatter.kind, spec.kind) {
+        let cur_rec = ev_opt
+            .and_then(|e| e.checks.get(&spec.id))
+            .filter(|rec| is_check_receipt_current_for_state(td, spec, rec, st));
+        if crate::model::is_dead_end_cx_witness(doc.frontmatter.kind, spec.kind)
+            && !cur_rec.is_some_and(|r| r.is_runner_error())
+        {
             continue;
         }
         let bucket = match spec.kind {
@@ -1224,8 +1229,8 @@ fn record_card_checks_and_failures(
             CheckKind::Sanity => &mut checks_summary.sanity,
         };
         bucket.bound += 1;
-        match ev_opt.and_then(|e| e.checks.get(&spec.id)) {
-            Some(rec) if is_check_receipt_current_for_state(td, spec, rec, st) => {
+        match cur_rec {
+            Some(rec) => {
                 if rec.passed {
                     bucket.passing_current += 1;
                 } else {
@@ -2567,6 +2572,7 @@ mod tests {
                 lean_signature: None,
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: None,
+                failure_kind: None,
             },
             CardKind::Example,
             Some("OLD_STMT".into()),
@@ -2799,6 +2805,7 @@ mod tests {
                         ran_at: Utc::now(),
                         lean_import_hashes: BTreeMap::new(),
                         spec_hash: Some(down_spec.spec_hash()),
+                        failure_kind: None,
                     },
                 )]),
                 referee: Some(RefereeRecord {
@@ -3093,6 +3100,7 @@ mod tests {
                         ran_at: t0,
                         lean_import_hashes: BTreeMap::new(),
                         spec_hash: None,
+                        failure_kind: None,
                     },
                 )]),
                 ..Default::default()
@@ -3149,6 +3157,7 @@ mod tests {
                         ran_at: t0,
                         lean_import_hashes: BTreeMap::new(),
                         spec_hash: Some(lean_spec.spec_hash()),
+                        failure_kind: None,
                     },
                 )]),
                 referee: Some(p_oai.clone()),

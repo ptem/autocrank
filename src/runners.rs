@@ -798,17 +798,24 @@ pub async fn execute_bound_check_with_options(
                     stderr,
                 } => {
                     let code = status.code().unwrap_or(-1);
-                    if code != 0
-                        && sandboxed
-                        && !is_dead_end_cx_witness(claim.frontmatter.kind, spec.kind)
-                    {
+                    let stdout_s = String::from_utf8_lossy(&stdout).to_string();
+                    let stderr_s = String::from_utf8_lossy(&stderr).to_string();
+                    let fk = if code == 0 {
+                        None
+                    } else {
+                        classify_check_failure(spec.kind, code, &stdout_s, &stderr_s)
+                    };
+                    let is_cx = claim.frontmatter.kind == CardKind::DeadEnd
+                        && spec.kind == CheckKind::Falsification
+                        && fk == Some(CheckFailureKind::Counterexample);
+                    if code != 0 && sandboxed && !is_cx {
                         eprintln!("[autocrank] {}", sandbox_nonzero_exit_hint(allow_net));
                     }
                     LeanCheckResult {
                         passed: code == 0,
                         exit_code: code,
-                        stdout: String::from_utf8_lossy(&stdout).to_string(),
-                        stderr: String::from_utf8_lossy(&stderr).to_string(),
+                        stdout: stdout_s,
+                        stderr: stderr_s,
                         lean_axioms: None,
                         lean_signature: None,
                     }
@@ -819,6 +826,11 @@ pub async fn execute_bound_check_with_options(
         }
     };
     let duration_ms = t0.elapsed().as_millis() as u64;
+    let failure_kind = if res.passed {
+        None
+    } else {
+        classify_check_failure(spec.kind, res.exit_code, &res.stdout, &res.stderr)
+    };
 
     Ok(BoundCheckOutcome::Completed(Box::new(CheckReceipt {
         check_id: spec.id.clone(),
@@ -835,6 +847,7 @@ pub async fn execute_bound_check_with_options(
         lean_signature: res.lean_signature,
         lean_import_hashes,
         spec_hash: Some(spec.spec_hash()),
+        failure_kind,
     })))
 }
 
@@ -891,7 +904,7 @@ pub async fn persist_check_receipt_with_lock(
         })
         .unwrap_or((CardKind::Claim, None));
 
-    let git_sha = if !receipt.passed && !is_dead_end_cx_witness(card_kind, receipt.kind) {
+    let git_sha = if !receipt.passed && !is_dead_end_cx_witness_receipt(card_kind, receipt) {
         git_head_if_card_prereqs_clean(ws, thread_slug, claim_id)
     } else {
         None

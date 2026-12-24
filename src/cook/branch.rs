@@ -460,7 +460,7 @@ async fn check_card_evidence_tampering(
         for (cid, base_rec) in &base_ev.checks {
             if base_rec.passed
                 || resolved_base_kind
-                    .is_some_and(|k| crate::model::is_dead_end_cx_witness(k, base_rec.kind))
+                    .is_some_and(|k| crate::model::is_dead_end_cx_witness_receipt(k, base_rec))
             {
                 continue;
             }

@@ -5,9 +5,9 @@ pub use thread_toml::merge_structured_toml_3way;
 
 use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
 use crate::model::{
-    CardKind, CheckFailureEntry, CheckReceipt, EvidenceFile, HumanSignoff, RefereeRecord,
-    is_dead_end_cx_witness, sort_and_dedup_check_failure_history, sort_and_dedup_referee_history,
-    sort_and_dedup_statement_history,
+    CardKind, CheckFailureEntry, CheckFailureKind, CheckReceipt, EvidenceFile, HumanSignoff,
+    RefereeRecord, is_dead_end_cx_witness_receipt, sort_and_dedup_check_failure_history,
+    sort_and_dedup_referee_history, sort_and_dedup_statement_history,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -660,6 +660,7 @@ fn cmp_check_tie(a: &CheckReceipt, b: &CheckReceipt) -> std::cmp::Ordering {
         .then_with(|| a.lean_signature.cmp(&b.lean_signature))
         .then_with(|| a.lean_import_hashes.cmp(&b.lean_import_hashes))
         .then_with(|| a.spec_hash.cmp(&b.spec_hash))
+        .then_with(|| a.failure_kind.cmp(&b.failure_kind))
 }
 
 fn manuscript_severity(v: ManuscriptVerdict) -> u8 {
@@ -698,10 +699,20 @@ fn pick_check_receipt(
         return t.clone();
     }
     // On equal currency (especially both matching post-merge (merkle_hash/legacy, file_hash)),
-    // conservative merge: a failing check NEVER gets overwritten by a passing check.
+    // conservative merge: a failing check NEVER gets overwritten by a passing check, and a
+    // mathematical counterexample NEVER gets overwritten by a runner crash.
     let same_rev = o.claim_hash == t.claim_hash || (oc && tc);
-    if same_rev && o.file_hash == t.file_hash && o.passed != t.passed {
-        return if !o.passed { o.clone() } else { t.clone() };
+    if same_rev && o.file_hash == t.file_hash {
+        if o.passed != t.passed {
+            return if !o.passed { o.clone() } else { t.clone() };
+        }
+        if !o.passed && !t.passed {
+            let o_cx = o.effective_failure_kind() == Some(CheckFailureKind::Counterexample);
+            let t_cx = t.effective_failure_kind() == Some(CheckFailureKind::Counterexample);
+            if o_cx != t_cx {
+                return if o_cx { o.clone() } else { t.clone() };
+            }
+        }
     }
     if cmp_check_tie(t, o) == std::cmp::Ordering::Greater {
         t.clone()
@@ -1037,7 +1048,7 @@ pub fn merge_evidence_3way(
     merged_check_failure_history.extend(t.check_failure_history.iter().cloned());
     let pre_backfill_len = merged_check_failure_history.len();
     let is_cx_witness =
-        |r: &CheckReceipt| card_kind.is_some_and(|k| is_dead_end_cx_witness(k, r.kind));
+        |r: &CheckReceipt| card_kind.is_some_and(|k| is_dead_end_cx_witness_receipt(k, r));
     let mut maybe_backfill = |r: &CheckReceipt| {
         if r.passed || is_cx_witness(r) {
             return;
@@ -1224,6 +1235,7 @@ mod tests {
             lean_signature: None,
             lean_import_hashes: BTreeMap::new(),
             spec_hash: None,
+            failure_kind: None,
         }
     }
 
@@ -2517,6 +2529,15 @@ mod tests {
             lean_signature: (*rng.pick(&[None, Some("thm")])).map(str::to_string),
             lean_import_hashes,
             spec_hash: (*rng.pick(&spec_hashes)).map(str::to_string),
+            failure_kind: if passed {
+                None
+            } else {
+                *rng.pick(&[
+                    None,
+                    Some(CheckFailureKind::Counterexample),
+                    Some(CheckFailureKind::RunnerError),
+                ])
+            },
         }
     }
 
@@ -3087,7 +3108,7 @@ mod tests {
     fn regression_merge_tie_breakers_canonical_passes_backfill_and_fail_closed_inputs() {
         let t0 = Utc::now();
 
-        // 1. Check tie-break on check_id, kind, and spec_hash only.
+        // 1. Check tie-break on check_id, kind, spec_hash, and failure_kind + conservative Counterexample > RunnerError.
         let c_base = mk_check("c1", "H1", "F1", true, 0);
         for mut c_other in [c_base.clone(), c_base.clone(), c_base.clone()]
             .into_iter()
@@ -3108,6 +3129,20 @@ mod tests {
                 "pick_check_receipt must be commutative on all CheckReceipt fields"
             );
         }
+        let mut c_cx = mk_check("c1", "H1", "F1", false, 0);
+        c_cx.failure_kind = Some(CheckFailureKind::Counterexample);
+        let mut c_err = mk_check("c1", "H1", "F1", false, 60);
+        c_err.failure_kind = Some(CheckFailureKind::RunnerError);
+        let p_ab = pick_check_receipt(&c_cx, &c_err, Some("H1"), &[], Some("F1"));
+        let p_ba = pick_check_receipt(&c_err, &c_cx, Some("H1"), &[], Some("F1"));
+        assert_eq!(
+            p_ab, c_cx,
+            "earlier Counterexample must beat later RunnerError"
+        );
+        assert_eq!(
+            p_ab, p_ba,
+            "Counterexample vs RunnerError must be commutative"
+        );
 
         // 2. Referee pass tie-break on model_family, effort, unanchored_quote, and subcheck fields.
         let r_base = RefereeRecord {

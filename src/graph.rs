@@ -95,6 +95,14 @@ fn flagged_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
 
 pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
     if st.state == EpistemicState::DeadEnd {
+        if st.has_failed_check {
+            return CardStatusGlyph {
+                tone: "err",
+                quiet_code: "ERR",
+                header_code: "ERR",
+                human_verified: false,
+            };
+        }
         return CardStatusGlyph {
             tone: "mute",
             quiet_code: if st.has_cx_witness { "cx" } else { "" },
@@ -2136,6 +2144,7 @@ mod tests {
                 lean_signature: None,
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: None,
+                failure_kind: None,
             },
         );
         let (foot_left, _, left_err, _) = card_slot_telemetry(td, doc, st, Some(&ev), 0, 0);
@@ -2615,6 +2624,7 @@ mod tests {
                         ran_at: chrono::Utc::now(),
                         lean_import_hashes: BTreeMap::new(),
                         spec_hash: None,
+                        failure_kind: None,
                     },
                 )]),
                 referee: Some(RefereeRecord {

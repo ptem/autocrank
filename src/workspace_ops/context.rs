@@ -836,14 +836,24 @@ fn render_thread_overview_context(
     }
 }
 
-fn strip_optional_frontmatter(raw: &str) -> &str {
-    match crate::model::strip_frontmatter_block(raw) {
-        Ok(Some((_, body, _))) => body,
-        _ => raw,
+fn strip_optional_frontmatter(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if trimmed.contains('\r') {
+        let norm = trimmed.replace("\r\n", "\n");
+        let body = match crate::model::strip_plus_frontmatter_block(&norm) {
+            Ok(Some((_, b, _))) => b.to_string(),
+            _ => norm,
+        };
+        std::borrow::Cow::Owned(body)
+    } else {
+        match crate::model::strip_plus_frontmatter_block(trimmed) {
+            Ok(Some((_, b, _))) => std::borrow::Cow::Borrowed(b),
+            _ => std::borrow::Cow::Borrowed(trimmed),
+        }
     }
 }
 
-fn extract_note_headings(raw: &str) -> Vec<&str> {
+fn extract_note_headings(raw: &str) -> Vec<String> {
     let body = strip_optional_frontmatter(raw);
     let mut fence = FenceState::default();
     let mut out = Vec::new();
@@ -853,7 +863,7 @@ fn extract_note_headings(raw: &str) -> Vec<&str> {
         }
         let trimmed = line.trim();
         if trimmed.starts_with("## ") || trimmed.starts_with("# ") {
-            out.push(trimmed);
+            out.push(trimmed.to_string());
         }
     }
     out
@@ -871,7 +881,11 @@ fn render_notes_overview_lines(notes: &[NoteDoc], out: &mut String) {
             out.push_str(&format!("- `notes/{}`\n", n.slug));
             continue;
         }
-        let shown: Vec<&str> = all_headings.iter().copied().take(MAX_HEADINGS).collect();
+        let shown: Vec<&str> = all_headings
+            .iter()
+            .map(String::as_str)
+            .take(MAX_HEADINGS)
+            .collect();
         let more = if all_headings.len() > MAX_HEADINGS {
             format!(" / ... (+{} more)", all_headings.len() - MAX_HEADINGS)
         } else {

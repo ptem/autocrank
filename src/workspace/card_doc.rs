@@ -152,6 +152,46 @@ pub fn statement_heading_qualifier_warning(body: &str) -> Option<(usize, String)
     None
 }
 
+/// 1-based line offset of the Markdown body inside a raw card `.md` file (0 if no frontmatter).
+pub fn card_frontmatter_line_offset(raw: &str) -> usize {
+    let norm = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    match crate::fsutil::strip_frontmatter_block(&norm) {
+        Ok(Some((_, _, offset))) => offset,
+        _ => 0,
+    }
+}
+
+/// Warn when a non-Proof/non-Obstruction `## ` heading appears after `## Notes`, because
+/// `split_body_sections_for_kind` intentionally switches back into hashed `Proof` at any
+/// subsequent top-level `## ` heading (use `###` for unhashed subheadings inside `## Notes`).
+pub fn notes_subheading_warning(body: &str) -> Option<(usize, String)> {
+    let mut fence = FenceState::default();
+    let mut in_notes = false;
+    for (idx, line) in body.lines().enumerate() {
+        if fence.step(line) {
+            continue;
+        }
+        if match_h2_keyword(line, &["notes"]).is_some() {
+            in_notes = true;
+            continue;
+        }
+        if in_notes && is_h2_heading(line) {
+            if match_h2_keyword(line, &["proof", "obstruction"]).is_some() {
+                in_notes = false;
+                continue;
+            }
+            let heading = line.trim();
+            return Some((
+                idx + 1,
+                format!(
+                    "`{heading}` appears after `## Notes` and switches back into hashed `## Proof` (and blind referee prompts); use `###` for unhashed subheadings inside `## Notes`"
+                ),
+            ));
+        }
+    }
+    None
+}
+
 pub fn parse_claim_file(raw: &str) -> Result<ClaimDoc> {
     let (frontmatter, body) = split_frontmatter(raw)?;
     let (statement_section, proof_section, _notes_section) =

@@ -642,6 +642,7 @@ fn sync_conflict_resume_merges_both_changed_evidence_history() {
                 lean_signature: None,
                 lean_import_hashes: BTreeMap::new(),
                 spec_hash: None,
+                failure_kind: None,
             },
         );
         ws_a0.save_evidence("main", "c1", &base_ev).unwrap();

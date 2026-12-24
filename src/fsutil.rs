@@ -976,13 +976,28 @@ pub fn unique_slug_in(dir: &Path, base: &str, suffix: &str) -> String {
 pub fn strip_frontmatter_block(
     norm: &str,
 ) -> std::result::Result<Option<(&str, &str, usize)>, &'static str> {
+    strip_frontmatter_block_inner(norm, true)
+}
+
+/// Strip a leading `+++` TOML frontmatter block ONLY (never treating Markdown `---` horizontal
+/// rules as frontmatter). Used for Lab trails and freeform notes.
+pub fn strip_plus_frontmatter_block(
+    norm: &str,
+) -> std::result::Result<Option<(&str, &str, usize)>, &'static str> {
+    strip_frontmatter_block_inner(norm, false)
+}
+
+fn strip_frontmatter_block_inner(
+    norm: &str,
+    allow_dashes: bool,
+) -> std::result::Result<Option<(&str, &str, usize)>, &'static str> {
     let mut lines = norm.split_inclusive('\n');
     let Some(first) = lines.next() else {
         return Ok(None);
     };
     let delim = match first.trim() {
         "+++" => "+++",
-        "---" => "---",
+        "---" if allow_dashes => "---",
         _ => return Ok(None),
     };
 

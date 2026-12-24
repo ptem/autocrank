@@ -1,7 +1,9 @@
 use crate::katex_lint::{
     advance_code_or_fence, is_escaped_backslash_parity, scan_markdown_math_spans,
 };
-pub use crate::katex_lint::{lint_card_markdown_file, lint_katex_conventions, lint_katex_markdown};
+pub use crate::katex_lint::{
+    lint_card_markdown_file, lint_katex_conventions, lint_note_markdown_file,
+};
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::{CardKind, TaintCategory};
 use crate::workspace::Workspace;
@@ -127,7 +129,7 @@ pub fn render_note_markdown_with_opts(
         .unwrap_or(input)
         .replace("\r\n", "\n");
     let total_lines = norm.lines().count().max(1);
-    let (body, line_offset) = match crate::model::strip_frontmatter_block(&norm) {
+    let (body, line_offset) = match crate::model::strip_plus_frontmatter_block(&norm) {
         Ok(Some((_, b, lo))) => (b, lo),
         _ => (norm.as_str(), 0),
     };
@@ -1324,7 +1326,7 @@ pub fn extract_trail_refs(raw: &str) -> Vec<String> {
         .strip_prefix('\u{feff}')
         .unwrap_or(raw)
         .replace("\r\n", "\n");
-    let body = match crate::model::strip_frontmatter_block(&norm) {
+    let body = match crate::model::strip_plus_frontmatter_block(&norm) {
         Ok(Some((_, b, _))) => b,
         _ => norm.as_str(),
     };
