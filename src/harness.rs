@@ -1254,10 +1254,65 @@ pub(crate) const HUMAN_ONLY_GATES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "spool store prune --apply",
+        &[
+            "autocrank",
+            "spool",
+            "store",
+            "prune",
+            "--unused-in-workspace",
+            "--apply",
+        ],
+    ),
+    (
         "suspect --clear",
         &["autocrank", "suspect", "@stacks/01MB", "--clear"],
     ),
 ];
+
+fn autocrank_subcommand_block_reason(seg_tokens: &[&str]) -> Option<&'static str> {
+    let ac_idx = seg_tokens.iter().position(|t| {
+        *t == "autocrank" || t.ends_with("/autocrank") || t.ends_with("=autocrank")
+    })?;
+    let mut j = ac_idx + 1;
+    while j < seg_tokens.len() {
+        if seg_tokens[j] == "--root" {
+            j += 2;
+        } else if seg_tokens[j].starts_with("--root=") {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    match (
+        seg_tokens.get(j).copied(),
+        seg_tokens.get(j + 1).copied(),
+        seg_tokens.get(j + 2).copied(),
+    ) {
+        (Some("verify"), _, _) => Some(
+            "Blocked by autocrank hook: `autocrank verify` (human sign-off) is human-only. Run `autocrank referee run` for blind auditing and leave human sign-off to the repository owner.\n",
+        ),
+        (Some("migrate-hashes"), _, _) => Some(
+            "Blocked by autocrank hook: `autocrank migrate-hashes` can backfill human-only excerpt verification receipts. Run it in an interactive terminal as the repository owner.\n",
+        ),
+        (Some("thread"), Some("reopen"), _) => Some(
+            "Blocked by autocrank hook: `autocrank thread reopen` is human-only. Ask the repository owner to reopen a settled thread in an interactive terminal.\n",
+        ),
+        (Some("spool"), Some("trust"), _) => Some(
+            "Blocked by autocrank hook: `autocrank spool trust` is human-only. Ask the repository owner to review the spool SHA-256 and promote trust in an interactive terminal or `autocrank serve`.\n",
+        ),
+        (Some("spool"), Some("update"), _) if !seg_tokens.contains(&"--dry-run") => Some(
+            "Blocked by autocrank hook: `autocrank spool update` (without `--dry-run`) is human-only. Preview with `--dry-run` and ask the repository owner to apply spool updates.\n",
+        ),
+        (Some("spool"), Some("store"), Some("prune")) if seg_tokens.contains(&"--apply") => Some(
+            "Blocked by autocrank hook: `autocrank spool store prune --apply` is human-only. Preview without `--apply` and ask the repository owner to delete blobs from the shared machine spool store.\n",
+        ),
+        (Some("suspect"), _, _) if seg_tokens.contains(&"--clear") => Some(
+            "Blocked by autocrank hook: `autocrank suspect --clear` is human-only. Leave suspect flags for the repository owner to clear.\n",
+        ),
+        _ => None,
+    }
+}
 
 pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
     let mut non_exempt = Vec::new();
@@ -1323,56 +1378,8 @@ pub(crate) fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             })
             .collect();
         let seg_tokens: Vec<&str> = norm_seg.split_whitespace().collect();
-        if let Some(ac_idx) = seg_tokens.iter().position(|t| {
-            *t == "autocrank" || t.ends_with("/autocrank") || t.ends_with("=autocrank")
-        }) {
-            let mut j = ac_idx + 1;
-            while j < seg_tokens.len() {
-                if seg_tokens[j] == "--root" {
-                    j += 2;
-                } else if seg_tokens[j].starts_with("--root=") {
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if seg_tokens.get(j).copied() == Some("verify") {
-                return Some(
-                    "Blocked by autocrank hook: `autocrank verify` (human sign-off) is human-only. Run `autocrank referee run` for blind auditing and leave human sign-off to the repository owner.\n",
-                );
-            }
-            if seg_tokens.get(j).copied() == Some("migrate-hashes") {
-                return Some(
-                    "Blocked by autocrank hook: `autocrank migrate-hashes` can backfill human-only excerpt verification receipts. Run it in an interactive terminal as the repository owner.\n",
-                );
-            }
-            if seg_tokens.get(j).copied() == Some("thread")
-                && seg_tokens.get(j + 1).copied() == Some("reopen")
-            {
-                return Some(
-                    "Blocked by autocrank hook: `autocrank thread reopen` is human-only. Ask the repository owner to reopen a settled thread in an interactive terminal.\n",
-                );
-            }
-            if seg_tokens.get(j).copied() == Some("spool")
-                && seg_tokens.get(j + 1).copied() == Some("trust")
-            {
-                return Some(
-                    "Blocked by autocrank hook: `autocrank spool trust` is human-only. Ask the repository owner to review the spool SHA-256 and promote trust in an interactive terminal or `autocrank serve`.\n",
-                );
-            }
-            if seg_tokens.get(j).copied() == Some("spool")
-                && seg_tokens.get(j + 1).copied() == Some("update")
-                && !seg_tokens.contains(&"--dry-run")
-            {
-                return Some(
-                    "Blocked by autocrank hook: `autocrank spool update` (without `--dry-run`) is human-only. Preview with `--dry-run` and ask the repository owner to apply spool updates.\n",
-                );
-            }
-            if seg_tokens.get(j).copied() == Some("suspect") && seg_tokens.contains(&"--clear") {
-                return Some(
-                    "Blocked by autocrank hook: `autocrank suspect --clear` is human-only. Leave suspect flags for the repository owner to clear.\n",
-                );
-            }
+        if let Some(reason) = autocrank_subcommand_block_reason(&seg_tokens) {
+            return Some(reason);
         }
     }
     let non_exempt_low = non_exempt.join("\n").to_ascii_lowercase();
