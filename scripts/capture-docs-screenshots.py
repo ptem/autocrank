@@ -114,7 +114,7 @@ def main() -> int:
     failures: list[str] = []
 
     try:
-        chrome_proc, cdp = launch_chromium(chromium_bin, tmp_dir / "chrome-profile", timeout=20.0)
+        chrome_proc, cdp = launch_chromium(chromium_bin, tmp_dir / "chrome-profile")
 
         # 1. Core showcase screenshots (18 images)
         # Note: Loaded card/dead-end/excerpt previews carry `.cb-preview-math-col.prose`;

@@ -261,10 +261,18 @@ def find_chromium() -> str:
     )
 
 
-def wait_cdp_target(debug_port: int, timeout: float = 15.0) -> str:
+def wait_cdp_target(
+    debug_port: int,
+    timeout: float = 30.0,
+    proc: subprocess.Popen[bytes] | None = None,
+) -> str:
     deadline = time.monotonic() + timeout
     url = f"http://127.0.0.1:{debug_port}/json/list"
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"Chromium exited early (code {proc.returncode}) before CDP became ready on port {debug_port}"
+            )
         try:
             with urllib.request.urlopen(url, timeout=1.0) as resp:
                 pages = json.loads(resp.read().decode("utf-8"))
@@ -273,7 +281,7 @@ def wait_cdp_target(debug_port: int, timeout: float = 15.0) -> str:
                         return str(p["webSocketDebuggerUrl"])
         except Exception:
             time.sleep(0.1)
-    raise RuntimeError(f"Chromium CDP endpoint did not become ready on port {debug_port}")
+    raise RuntimeError(f"Chromium CDP endpoint did not become ready on port {debug_port} after {timeout:.0f}s")
 
 
 def find_free_port() -> int:
@@ -286,33 +294,48 @@ def launch_chromium(
     chromium_bin: str,
     profile_dir: Path,
     *,
-    timeout: float = 15.0,
+    timeout: float = 30.0,
 ) -> tuple[subprocess.Popen[bytes], SimpleCDPClient]:
     cdp_port = find_free_port()
-    chrome_proc = subprocess.Popen(
-        [
-            chromium_bin,
-            "--headless=new",
-            "--disable-gpu",
-            "--disable-lcd-text",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            f"--user-data-dir={profile_dir}",
-            f"--remote-debugging-port={cdp_port}",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    profile_dir.parent.mkdir(parents=True, exist_ok=True)
+    stderr_path = profile_dir.parent / "chrome-stderr.log"
+    stderr_fh = stderr_path.open("wb")
     try:
-        ws_url = wait_cdp_target(cdp_port, timeout=timeout)
+        chrome_proc = subprocess.Popen(
+            [
+                chromium_bin,
+                "--headless=new",
+                "--disable-gpu",
+                "--disable-lcd-text",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                f"--user-data-dir={profile_dir}",
+                f"--remote-debugging-port={cdp_port}",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_fh,
+        )
+    finally:
+        stderr_fh.close()
+    try:
+        ws_url = wait_cdp_target(cdp_port, timeout=timeout, proc=chrome_proc)
         cdp = SimpleCDPClient(ws_url, timeout=timeout)
         cdp.call("Page.enable")
         cdp.call("Runtime.enable")
         cdp.call("Network.enable")
         return chrome_proc, cdp
-    except Exception:
+    except Exception as exc:
         stop_proc(chrome_proc)
+        tail = ""
+        try:
+            lines = stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines:
+                tail = "\nChromium stderr tail:\n" + "\n".join(lines[-20:])
+        except OSError:
+            pass
+        if tail:
+            raise RuntimeError(f"{exc}{tail}") from exc
         raise
 
 
