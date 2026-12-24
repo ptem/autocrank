@@ -115,12 +115,19 @@ fn render_ssr_dialogs(mode: AccessMode, csrf_esc: &str, t_slug_esc: &str) -> Str
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
       <div class="small muted">Read-only reference packs (settled threads or corpora like the Stacks Project). Unlike individual Library sources, packs stay outside Git in your local cache while <code>spools.toml</code> tracks the mount for collaborators.</div>
+      <div class="lib-spool-store" id="lib-add-spool-store" hidden>
+        <div class="lib-spool-store-head">
+          <span class="small muted">Cached on this machine</span>
+          <span class="small subtle" id="lib-add-spool-store-cnt"></span>
+        </div>
+        <div class="lib-spool-store-list" id="lib-add-spool-store-list"></div>
+      </div>
       <div class="lib-spool-dropzone" id="lib-add-spool-drop" role="button" tabindex="0">
         <input type="file" id="lib-add-spool-file" accept=".spool" hidden />
         <span class="small" id="lib-add-spool-drop-lbl">Drop a local <code>.spool</code> file here, or click to choose</span>
       </div>
-      <label>Or paste a local .spool path or HTTPS URL
-        <input type="text" name="target" id="lib-add-spool-target" placeholder="/path/to/pack.spool or https://.../pack.spool" />
+      <label>Or paste a local .spool path, HTTPS URL, or sha256 digest
+        <input type="text" name="target" id="lib-add-spool-target" placeholder="/path/to/pack.spool, https://.../pack.spool, or sha256:..." />
       </label>
       <div class="lib-dlg-grid-2">
         <label>Short name (optional, e.g. stacks)

@@ -117,7 +117,7 @@ fn insert_scopes_and_items<'a>(
         let mut d_stmt =
             conn.prepare("INSERT INTO scope_defaults (scope_id, key, value) VALUES (?1, ?2, ?3)")?;
         let mut sym_stmt = conn.prepare(
-            "INSERT INTO scope_symbols (scope_id, stem, tex, typst, definition) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO scope_symbols (scope_id, stem, tex, typst, definition, expanded_tex) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for (sid, sc) in &spec.scopes {
             s_stmt.execute(params![sid, sc.standing_assumptions])?;
@@ -125,7 +125,14 @@ fn insert_scopes_and_items<'a>(
                 d_stmt.execute(params![sid, k, v])?;
             }
             for (stem, sym) in &sc.symbols {
-                sym_stmt.execute(params![sid, stem, sym.tex, sym.typst, sym.definition])?;
+                sym_stmt.execute(params![
+                    sid,
+                    stem,
+                    sym.tex,
+                    sym.typst,
+                    sym.definition,
+                    sym.expanded_tex
+                ])?;
             }
         }
     }

@@ -106,33 +106,67 @@ pub struct PreparedSpoolAdd {
 }
 
 /// Download or install a `.spool` file into the content-addressed store and verify its
-/// logical content hash and scan flags without holding any workspace lock.
+/// logical content hash and scan flags without holding any workspace lock. Accepts HTTPS URLs,
+/// local `.spool` file paths, or `sha256:<64-hex>` references already present in the machine store.
 pub async fn prepare_spool_add(target: &str) -> Result<PreparedSpoolAdd> {
-    let trimmed = target.trim();
+    let trimmed = target.trim().to_string();
     if trimmed.is_empty() {
         bail!("spool target cannot be empty");
     }
     let mut source_urls: Vec<String> = Vec::new();
-    let (file_sha256, blob_path) =
-        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-            source_urls.push(trimmed.to_string());
-            download_spool_url_into_store(trimmed, None).await?
-        } else {
-            let local_path = PathBuf::from(trimmed);
-            install_spool_file_into_store(&local_path)?
+    let (file_sha256, blob_path) = if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+    {
+        source_urls.push(trimmed.clone());
+        download_spool_url_into_store(&trimmed, None).await?
+    } else if let Some(raw_sha) = trimmed.strip_prefix("sha256:") {
+        let norm = raw_sha.trim().to_ascii_lowercase();
+        if !crate::spool::store::is_valid_sha256_hex(&norm) {
+            bail!("invalid cached spool sha256 `{raw_sha}` (expected 64 lowercase hex characters)");
+        }
+        let Some(p) = find_hydrated_spool_blob(&norm) else {
+            bail!("cached spool `sha256:{norm}` was not found in the local machine spool store");
         };
-    let reader = SpoolReader::open(&blob_path)?;
-    let mf = reader.manifest().clone();
-    let computed_ch = reader.compute_logical_content_hash()?;
-    if computed_ch != mf.content_hash {
-        bail!(
-            "spool `{}` failed logical content_hash verification (manifest `{}`, computed `{computed_ch}`)",
-            mf.name,
-            mf.content_hash
-        );
-    }
-    let scan_flags = reader.scan_for_flags()?;
-    let item_count = reader.item_count()?;
+        let p_verify = p.clone();
+        let expected = norm.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+                let actual = crate::spool::store::hash_file_sha256_cached(&p_verify)?;
+                if actual != expected {
+                    bail!(
+                        "cached spool blob `{}` is corrupted on disk (expected `{expected}`, got `{actual}`)",
+                        p_verify.display()
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| anyhow!("spool verify task failed: {e}"))??;
+        (norm, p)
+    } else {
+        let local_path = PathBuf::from(&trimmed);
+        tokio::task::spawn_blocking(move || install_spool_file_into_store(&local_path))
+            .await
+            .map_err(|e| anyhow!("spool install task failed: {e}"))??
+    };
+
+    let (mf, scan_flags, item_count) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let reader = SpoolReader::open(&blob_path)?;
+        let mf = reader.manifest().clone();
+        let computed_ch = reader.compute_logical_content_hash()?;
+        if computed_ch != mf.content_hash {
+            bail!(
+                "spool `{}` failed logical content_hash verification (manifest `{}`, computed `{computed_ch}`)",
+                mf.name,
+                mf.content_hash
+            );
+        }
+        let scan_flags = reader.scan_for_flags()?;
+        let item_count = reader.item_count()?;
+        Ok((mf, scan_flags, item_count))
+    })
+    .await
+    .map_err(|e| anyhow!("spool open/verify task failed: {e}"))??;
+
     Ok(PreparedSpoolAdd {
         file_sha256,
         source_urls,
@@ -828,11 +862,7 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                 .effective_typst_macro(&k)
                 .map(|(_, e)| e)
                 .unwrap_or_default();
-            let def_str = if cv.definition.trim().is_empty() {
-                cv.normalized_expanded_tex().unwrap_or("").to_string()
-            } else {
-                cv.definition.clone()
-            };
+            let expanded_tex = cv.normalized_expanded_tex().unwrap_or("").to_string();
             symbols.insert(
                 k.clone(),
                 SpoolSymbol {
@@ -840,7 +870,8 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                     stem: k,
                     tex: tex_exp,
                     typst: typst_exp,
-                    definition: def_str,
+                    definition: cv.definition.clone(),
+                    expanded_tex,
                 },
             );
         }
@@ -1227,6 +1258,7 @@ pub fn adopt_spool_symbol(
         .to_string();
     let tex_str = sym.tex.trim().to_string();
     let typst_str = sym.typst.trim().to_string();
+    let exp_tex_str = sym.expanded_tex.trim().to_string();
     if !tex_str.is_empty() && !key.bytes().all(|b| b.is_ascii_alphabetic()) {
         bail!(
             "macro alias `{key}` must contain only ASCII letters (A-Z, a-z) so LaTeX and KaTeX can parse \\{key}"
@@ -1243,8 +1275,8 @@ pub fn adopt_spool_symbol(
             .unwrap_or_else(|| existing.tex.clone().unwrap_or_default());
         let same_def = existing.definition.trim() == sym.definition.trim();
         let same_tex = existing_tex.trim() == tex_str;
-        let has_expanded = existing.normalized_expanded_tex().is_some();
-        if !same_def || !same_tex || has_expanded {
+        let same_exp = existing.normalized_expanded_tex().unwrap_or("") == exp_tex_str;
+        if !same_def || !same_tex || !same_exp {
             bail!(
                 "convention `{key}` already exists with a different definition; pass an explicit alias instead of overwriting it"
             );
@@ -1260,7 +1292,7 @@ pub fn adopt_spool_symbol(
             katex_macro: None,
             source_notation: None,
             tex: (!tex_str.is_empty()).then_some(tex_str.clone()),
-            expanded_tex: None,
+            expanded_tex: (!exp_tex_str.is_empty()).then_some(exp_tex_str),
             typst: (!typst_str.is_empty()).then_some(typst_str.clone()),
             expanded_typst: None,
             origin: Some(format!("@{mount}/{stem}")),

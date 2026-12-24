@@ -30,11 +30,12 @@ CREATE TABLE scope_defaults (
 ) WITHOUT ROWID;
 
 CREATE TABLE scope_symbols (
-    scope_id   TEXT NOT NULL,
-    stem       TEXT NOT NULL,
-    tex        TEXT NOT NULL DEFAULT '',
-    typst      TEXT NOT NULL DEFAULT '',
-    definition TEXT NOT NULL DEFAULT '',
+    scope_id     TEXT NOT NULL,
+    stem         TEXT NOT NULL,
+    tex          TEXT NOT NULL DEFAULT '',
+    typst        TEXT NOT NULL DEFAULT '',
+    definition   TEXT NOT NULL DEFAULT '',
+    expanded_tex TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (scope_id, stem)
 ) WITHOUT ROWID;
 
@@ -267,6 +268,8 @@ pub struct SpoolSymbol {
     pub tex: String,
     pub typst: String,
     pub definition: String,
+    #[serde(default)]
+    pub expanded_tex: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,4 +431,6 @@ pub struct SpoolSymbolHit {
     pub tex: String,
     pub typst: String,
     pub definition: String,
+    #[serde(default)]
+    pub expanded_tex: String,
 }

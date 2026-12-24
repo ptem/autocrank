@@ -61,10 +61,34 @@ fn open_mounted_spool_or_err(
 }
 
 #[derive(Subcommand)]
+pub(crate) enum StoreAction {
+    /// List all `.spool` blobs cached in the machine-local spool store
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview (dry-run by default) or delete cached `.spool` blobs from the machine-local store
+    Prune {
+        /// Explicit blob SHA-256 hex digest(s) or unique prefixes (>= 8 chars) to prune
+        targets: Vec<String>,
+        /// Target cached blobs not referenced by the current workspace's `spools.toml`
+        #[arg(long = "unused-in-workspace")]
+        unused_in_workspace: bool,
+        /// Human-only: actually delete matched blobs (without `--apply`, only previews)
+        #[arg(long)]
+        apply: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum SpoolAction {
-    /// Add a `.spool` pack (HTTPS URL or local `.spool` file)
+    /// Add a `.spool` pack (HTTPS URL, local `.spool` file, or `sha256:<hex>` from the local store)
     Add {
-        /// HTTPS URL or local `.spool` path
+        /// HTTPS URL, local `.spool` path, or `sha256:<hex>` cached blob digest
         target: String,
         /// Optional mount alias in `spools.toml` (defaults to canonical `pack_name`)
         #[arg(long = "as")]
@@ -223,6 +247,11 @@ pub(crate) enum SpoolAction {
         /// Destination directory
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Inspect or prune the shared machine-local `.spool` blob cache (works outside a workspace)
+    Store {
+        #[command(subcommand)]
+        action: StoreAction,
     },
 }
 
@@ -421,6 +450,7 @@ pub(crate) async fn run_spool_command(
             }
             Ok(())
         }
+        SpoolAction::Store { action } => run_spool_store_action(cli_root, action),
         other => {
             let root = resolve_root(cli_root)?;
             run_workspace_spool_action(&root, other).await
@@ -428,9 +458,203 @@ pub(crate) async fn run_spool_command(
     }
 }
 
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn run_spool_store_action(cli_root: Option<PathBuf>, action: StoreAction) -> Result<()> {
+    match action {
+        StoreAction::List { json } => {
+            let entries = crate::spool::list_cached_spools()?;
+            let mounted_by_sha: std::collections::BTreeMap<String, Vec<String>> =
+                resolve_root(cli_root)
+                    .ok()
+                    .and_then(|root| Workspace::load(&root).ok())
+                    .map(|ws| {
+                        let mut m: std::collections::BTreeMap<String, Vec<String>> =
+                            std::collections::BTreeMap::new();
+                        for (mount, sp) in &ws.spools.config.spools {
+                            m.entry(sp.file_sha256.to_ascii_lowercase())
+                                .or_default()
+                                .push(mount.clone());
+                        }
+                        m
+                    })
+                    .unwrap_or_default();
+            if json {
+                let rows: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|e| {
+                        let mounted = mounted_by_sha
+                            .get(&e.file_sha256)
+                            .cloned()
+                            .unwrap_or_default();
+                        serde_json::json!({
+                            "file_sha256": e.file_sha256,
+                            "path": e.path.display().to_string(),
+                            "file_size": e.file_size,
+                            "pack_name": e.pack_name,
+                            "kind": e.kind,
+                            "version": e.version,
+                            "citation": e.citation,
+                            "item_count": e.item_count,
+                            "compatible": e.compatible,
+                            "error": e.error,
+                            "mounted_as": mounted,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "entries": rows }))?
+                );
+                return Ok(());
+            }
+            if entries.is_empty() {
+                let store = crate::spool::store::spool_store_root()?;
+                println!("No cached .spool files in {}.", store.display());
+                return Ok(());
+            }
+            let total_bytes: u64 = entries.iter().map(|e| e.file_size).sum();
+            println!(
+                "{} cached spool(s) ({}):",
+                entries.len(),
+                format_byte_size(total_bytes)
+            );
+            for e in &entries {
+                let short_sha = &e.file_sha256[..12.min(e.file_sha256.len())];
+                let mounted_tag = mounted_by_sha
+                    .get(&e.file_sha256)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        let names: Vec<String> = v.iter().map(|m| format!("@{m}")).collect();
+                        format!(" [mounted: {}]", names.join(", "))
+                    })
+                    .unwrap_or_default();
+                if let Some(ref err) = e.error {
+                    let label = if e.pack_name.is_empty() {
+                        "<unreadable>"
+                    } else {
+                        e.pack_name.as_str()
+                    };
+                    println!(
+                        "  {short_sha}  {label}  ({})  ERROR: {err}{mounted_tag}",
+                        format_byte_size(e.file_size)
+                    );
+                } else {
+                    let count_str = e
+                        .item_count
+                        .map(|n| format!(", {n} items"))
+                        .unwrap_or_default();
+                    println!(
+                        "  {short_sha}  {}  ({}, v{}{count_str}, {}){mounted_tag}",
+                        e.pack_name,
+                        e.kind,
+                        e.version,
+                        format_byte_size(e.file_size)
+                    );
+                }
+            }
+            Ok(())
+        }
+        StoreAction::Prune {
+            targets,
+            unused_in_workspace,
+            apply,
+            json,
+        } => {
+            if unused_in_workspace && !targets.is_empty() {
+                bail!("pass either explicit sha256 targets or `--unused-in-workspace`, not both");
+            }
+            if !unused_in_workspace && targets.is_empty() {
+                bail!(
+                    "pass one or more sha256 digests/prefixes or `--unused-in-workspace` (dry-run by default; pass `--apply` to delete)"
+                );
+            }
+            let prune_target = if unused_in_workspace {
+                let root = resolve_root(cli_root)?;
+                let ws = Workspace::load(&root)?;
+                if let Some(ref err) = ws.spools.config_error {
+                    bail!(
+                        "refusing to prune with `--unused-in-workspace` while `spools.toml` has an error: {err}"
+                    );
+                }
+                let keep: std::collections::BTreeSet<String> = ws
+                    .spools
+                    .config
+                    .spools
+                    .values()
+                    .map(|m| m.file_sha256.to_ascii_lowercase())
+                    .collect();
+                crate::spool::SpoolPruneTarget::NotIn(keep)
+            } else {
+                crate::spool::SpoolPruneTarget::Explicit(targets)
+            };
+            if apply {
+                require_human_tty("spool store prune --apply")?;
+            }
+            let outcome = crate::spool::prune_cached_spools(&prune_target, apply)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                return Ok(());
+            }
+            if !outcome.missing_targets.is_empty() {
+                eprintln!(
+                    "[WARN] No cached spool matched: {}",
+                    outcome.missing_targets.join(", ")
+                );
+            }
+            if outcome.matched.is_empty() {
+                println!("No cached spools to prune.");
+                return Ok(());
+            }
+            let verb = if outcome.applied {
+                "Pruned"
+            } else {
+                "Would prune (dry-run)"
+            };
+            println!(
+                "{verb} {} cached spool(s) ({}):",
+                outcome.matched.len(),
+                format_byte_size(outcome.freed_bytes)
+            );
+            for e in &outcome.matched {
+                let short_sha = &e.file_sha256[..12.min(e.file_sha256.len())];
+                let name = if e.pack_name.is_empty() {
+                    "<unreadable>"
+                } else {
+                    e.pack_name.as_str()
+                };
+                println!("  {short_sha}  {name}  ({})", format_byte_size(e.file_size));
+            }
+            if !outcome.applied {
+                if unused_in_workspace {
+                    eprintln!(
+                        "Note: the local spool store is shared across workspaces on this machine. Re-run with `--apply` to delete."
+                    );
+                } else {
+                    eprintln!("Re-run with `--apply` to delete.");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn run_workspace_spool_action(root: &std::path::Path, action: SpoolAction) -> Result<()> {
     match action {
-        SpoolAction::Import { .. } | SpoolAction::Lint { .. } | SpoolAction::Inspect { .. } => {
+        SpoolAction::Import { .. }
+        | SpoolAction::Lint { .. }
+        | SpoolAction::Inspect { .. }
+        | SpoolAction::Store { .. } => {
             unreachable!()
         }
         SpoolAction::Add {

@@ -281,3 +281,209 @@ pub fn find_local_spool_by_sha256(dir: &Path, expected_sha256: &str) -> Option<P
     }
     None
 }
+
+/// Summary of one `.spool` blob sitting in the machine-local content-addressed store.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CachedSpoolEntry {
+    pub file_sha256: String,
+    pub path: PathBuf,
+    pub file_size: u64,
+    pub pack_name: String,
+    pub kind: String,
+    pub version: String,
+    pub citation: Option<String>,
+    pub item_count: Option<usize>,
+    pub compatible: bool,
+    pub error: Option<String>,
+}
+
+/// Enumerate every `.spool` blob in `<store>/blobs/sha256/<ab>/<sha256>.spool` using lightweight
+/// manifest-only inspection (`mmap_size = 0`, zero table scans). Corrupt or incompatible blobs are
+/// still returned with `error = Some(...)` so users can see and prune them.
+pub fn list_cached_spools() -> Result<Vec<CachedSpoolEntry>> {
+    let root = spool_store_root()?;
+    list_cached_spools_in(&root)
+}
+
+/// Enumerate every `.spool` blob under `<root>/blobs/sha256/<ab>/<sha256>.spool` using
+/// lightweight manifest-only inspection (`mmap_size = 0`, zero table scans).
+pub fn list_cached_spools_in(root: &Path) -> Result<Vec<CachedSpoolEntry>> {
+    let blobs_dir = root.join("blobs").join("sha256");
+    if !blobs_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for bucket in fs::read_dir(&blobs_dir)
+        .with_context(|| format!("read spool blob store `{}`", blobs_dir.display()))?
+        .flatten()
+    {
+        let bp = bucket.path();
+        if !bp.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&bp) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let ext_ok = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("spool"));
+            let sha = stem.to_ascii_lowercase();
+            if !ext_ok || !is_valid_sha256_hex(&sha) {
+                continue;
+            }
+            let file_size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            match super::SpoolReader::inspect_blob_manifest_only(&p) {
+                Ok(info) => {
+                    out.push(CachedSpoolEntry {
+                        file_sha256: sha,
+                        path: p,
+                        file_size,
+                        pack_name: info.manifest.name,
+                        kind: info.manifest.kind,
+                        version: info.manifest.version,
+                        citation: info.manifest.citation,
+                        item_count: info.item_count,
+                        compatible: info.compatible,
+                        error: info.compat_error,
+                    });
+                }
+                Err(e) => {
+                    out.push(CachedSpoolEntry {
+                        file_sha256: sha,
+                        path: p,
+                        file_size,
+                        pack_name: String::new(),
+                        kind: String::new(),
+                        version: String::new(),
+                        citation: None,
+                        item_count: None,
+                        compatible: false,
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.pack_name
+            .cmp(&b.pack_name)
+            .then_with(|| b.version.cmp(&a.version))
+            .then_with(|| a.file_sha256.cmp(&b.file_sha256))
+    });
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub enum SpoolPruneTarget {
+    /// Remove only the explicit SHA-256 blobs (or unique hex prefixes >= 8 chars).
+    Explicit(Vec<String>),
+    /// Remove all cached blobs whose SHA-256 is not in `keep_sha256s`.
+    NotIn(std::collections::BTreeSet<String>),
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SpoolPruneOutcome {
+    pub applied: bool,
+    pub matched: Vec<CachedSpoolEntry>,
+    pub freed_bytes: u64,
+    pub missing_targets: Vec<String>,
+}
+
+fn remove_readonly_blob(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(md) = fs::metadata(path) {
+            let mut perms = md.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+    fs::remove_file(path).with_context(|| format!("remove cached spool `{}`", path.display()))
+}
+
+/// Preview or delete cached `.spool` blobs from the machine-local store without touching any
+/// workspace files. Purely operates on SHA-256 sets so `spool::store` stays independent of
+/// `crate::workspace`.
+pub fn prune_cached_spools(target: &SpoolPruneTarget, apply: bool) -> Result<SpoolPruneOutcome> {
+    let root = spool_store_root()?;
+    prune_cached_spools_in(&root, target, apply)
+}
+
+/// Preview or delete cached `.spool` blobs under a specific store root.
+pub fn prune_cached_spools_in(
+    root: &Path,
+    target: &SpoolPruneTarget,
+    apply: bool,
+) -> Result<SpoolPruneOutcome> {
+    let all = list_cached_spools_in(root)?;
+    let mut matched = Vec::new();
+    let mut missing_targets = Vec::new();
+    match target {
+        SpoolPruneTarget::Explicit(raw_list) => {
+            let mut seen = std::collections::BTreeSet::new();
+            for raw in raw_list {
+                let norm = raw
+                    .trim()
+                    .trim_start_matches("sha256:")
+                    .to_ascii_lowercase();
+                if norm.len() < 8 || !norm.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    bail!(
+                        "invalid spool sha256 selector `{raw}` (pass at least 8 lowercase hex chars)"
+                    );
+                }
+                let hits: Vec<&CachedSpoolEntry> = all
+                    .iter()
+                    .filter(|e| e.file_sha256.starts_with(&norm))
+                    .collect();
+                if hits.is_empty() {
+                    missing_targets.push(raw.clone());
+                } else if hits.len() > 1 {
+                    bail!(
+                        "ambiguous sha256 prefix `{raw}` matches {} cached spools; pass a longer prefix",
+                        hits.len()
+                    );
+                } else if seen.insert(hits[0].file_sha256.clone()) {
+                    matched.push(hits[0].clone());
+                }
+            }
+        }
+        SpoolPruneTarget::NotIn(keep) => {
+            for e in all {
+                if !keep.contains(&e.file_sha256) {
+                    matched.push(e);
+                }
+            }
+        }
+    }
+    let freed_bytes: u64 = matched.iter().map(|e| e.file_size).sum();
+    if apply {
+        for e in &matched {
+            remove_readonly_blob(&e.path)?;
+            if let Some(parent) = e.path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+    Ok(SpoolPruneOutcome {
+        applied: apply,
+        matched,
+        freed_bytes,
+        missing_targets,
+    })
+}
