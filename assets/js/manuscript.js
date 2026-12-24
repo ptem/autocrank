@@ -26,9 +26,16 @@
     }
   } catch (_) {}
 
+  function msLang() {
+    return shell.getAttribute("data-ms-engine") === "typst" ? "Typst" : "TeX";
+  }
+  function msSrcFile() {
+    return shell.getAttribute("data-ms-engine") === "typst" ? "paper.typ" : "paper.tex";
+  }
+
   var ui = {
     view: "paper", loomMode: "fisheye", focalSecId: "", allFolded: false,
-    foldedSecs: Object.create(null), focusedSlot: "", indentHierarchy: true, focusFade: true,
+    foldedSecs: Object.create(null), focusedSlot: "", indentHierarchy: true, focusFade: false,
     ghostStrand: "none", ghostSearch: "", ghostPopOpen: false, stashPopOpen: false,
     gatesOpen: false, rightTab: "checks", rawEditing: false,
     pins: [], pinCollapsed: Object.create(null), dockMinimized: false
@@ -989,7 +996,7 @@
       openConfirmModal({
         title: "Remove prose block?",
         body: hasText
-          ? "Stash this prose snippet in Stash so you can restore it later, or delete it permanently from paper.tex."
+          ? ("Stash this prose snippet in Stash so you can restore it later, or delete it permanently from " + msSrcFile() + ".")
           : "This prose block is empty. Delete it permanently?",
         allowStash: hasText,
         stashLabel: "Stash prose",
@@ -1029,7 +1036,7 @@
       openConfirmModal({
         title: "Remove card from manuscript?",
         body: 'Return "' + cTitle + '" to unplaced cards? The underlying card file under threads/ is untouched.'
-          + (localEd ? " Local TeX wording override inside this block will be discarded (Undo restores it)." : ""),
+          + (localEd ? (" Local " + msLang() + " wording override inside this block will be discarded (Undo restores it).") : ""),
         allowStash: false,
         deleteLabel: "Remove from manuscript",
         softDelete: !localEd,
@@ -1190,7 +1197,7 @@
           ui.rawEditing = false;
           applyPartial(partial, null, null);
           ackVersion();
-          showToast(ackCard ? "Saved TeX with local card wording override." : "Saved manuscript source.", false);
+          showToast(ackCard ? ("Saved " + msLang() + " with local card wording override.") : "Saved manuscript source.", false);
         },
         onCompiled: function (body) {
           msCfg.hasPdf = true;
@@ -1291,7 +1298,7 @@
       }
     }
     if (rawSaveBtn) rawSaveBtn.hidden = !ui.rawEditing;
-    if (rawEditBtn) rawEditBtn.textContent = ui.rawEditing ? "Cancel edit" : "Edit raw TeX";
+    if (rawEditBtn) rawEditBtn.textContent = ui.rawEditing ? "Cancel edit" : ("Edit raw " + msLang());
     if (ui.view === "tex" && texCtl) texCtl.ensureCodePane();
 
     // Mode segmented buttons: Fisheye | Full Stream

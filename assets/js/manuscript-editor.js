@@ -564,11 +564,15 @@
 
       var acts = document.createElement("div");
       acts.className = "ms-flash-acts";
+      var shLang = (function () {
+        var sh = document.getElementById("ms-shell");
+        return (sh && sh.getAttribute("data-ms-engine") === "typst") ? "Typst" : "TeX";
+      })();
       if (o.errorLine) {
         var jBtn = document.createElement("button");
         jBtn.type = "button";
         jBtn.className = "btn ms-xs ghost";
-        jBtn.textContent = "View L" + o.errorLine + " in TeX";
+        jBtn.textContent = "View L" + o.errorLine + " in " + shLang;
         jBtn.addEventListener("click", function () { jumpToSourceLine(o.errorLine, "Compile error"); });
         acts.appendChild(jBtn);
       }
@@ -632,8 +636,12 @@
       var list = document.getElementById("ms-raw-card-list");
       var note = document.getElementById("ms-raw-card-note");
       var hasRemoved = cards.some(function (c) { return c.kind === "fence_removed"; });
+      var shEl = document.getElementById("ms-shell");
+      var isTypst = !!(shEl && shEl.getAttribute("data-ms-engine") === "typst");
+      var lang = isTypst ? "Typst" : "TeX";
+      var pfx = isTypst ? "//" : "%";
       if (lead) {
-        lead.textContent = "Your raw TeX edit changes content inside " + cards.length
+        lead.textContent = "Your raw " + lang + " edit changes content inside " + cards.length
           + " synced card block" + (cards.length === 1 ? "" : "s") + ":";
       }
       if (list) {
@@ -652,7 +660,7 @@
       }
       if (note) {
         note.textContent = hasRemoved
-          ? "Removing % autocrank:begin/end fence comments detaches sync tracking for that card. Card files under threads/ and Merkle hashes stay untouched."
+          ? "Removing " + pfx + " autocrank:begin/end fence comments detaches sync tracking for that card. Card files under threads/ and Merkle hashes stay untouched."
           : "Card files under threads/ and downstream Merkle hashes stay untouched. Modified block(s) will be marked as local paper wording.";
       }
       if (dlg && typeof dlg.showModal === "function") dlg.showModal();
@@ -754,7 +762,9 @@
     function confirmDiscardRawEdit() {
       var ta = document.getElementById("ms-raw-source-ta");
       if (!ta || !ta.classList.contains("is-editing")) return true;
-      if (!window.confirm("Discard unsaved Raw TeX edits?")) return false;
+      var shEl = document.getElementById("ms-shell");
+      var lang = (shEl && shEl.getAttribute("data-ms-engine") === "typst") ? "Typst" : "TeX";
+      if (!window.confirm("Discard unsaved Raw " + lang + " edits?")) return false;
       ta.value = ta.defaultValue;
       ta.classList.remove("is-editing");
       var sh = document.getElementById("ms-shell");

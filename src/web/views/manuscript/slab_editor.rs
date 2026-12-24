@@ -207,9 +207,13 @@ pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> Stri
         String::new()
     };
 
+    let is_typst = spec.engine == ManuscriptEngine::Typst;
+    let lang = if is_typst { "Typst" } else { "TeX" };
+    let lang_full = if is_typst { "Typst" } else { "LaTeX" };
+    let lang_upper = if is_typst { "TYPST" } else { "LATEX" };
     let body_inputs = if spec.raw_wrapper_fallback {
         format!(
-            r#"<div class="small muted ms-edit-note">This slot uses a custom outer wrapper in <span class="mono">{src_name}</span>. Edit the raw fenced block below or switch to Raw TeX.</div>
+            r#"<div class="small muted ms-edit-note">This slot uses a custom outer wrapper in <span class="mono">{src_name}</span>. Edit the raw fenced block below or switch to Raw {lang}.</div>
 <div class="ms-edit-field">
   <div class="ms-edit-field-lbl mono subtle">RAW BLOCK BODY</div>
   <textarea class="ms-tex-ta mono" data-ms-slot-raw="{slot_esc}" rows="6" spellcheck="false">{}</textarea>
@@ -258,7 +262,7 @@ pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> Stri
         r##"<div class="ms-slab-editor" data-ms-slab-editor="{slot_esc}" data-ms-container="{ckey_esc}" data-ms-idx="{idx}">
   <div class="ms-edit-topbar">
     <div class="ms-edit-topbar-left">
-      <span class="mono subtle">EDIT LATEX</span>
+      <span class="mono subtle">EDIT {lang_upper}</span>
       <span class="mono ms-sym-status" data-ms-sym-status="{slot_esc}" role="status" aria-live="polite"></span>
     </div>
     <div class="ms-edit-topbar-right">
@@ -274,7 +278,7 @@ pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> Stri
     <div class="ms-inbeat-companion" data-ms-inbeat-companion="{slot_esc}" hidden>
       <div class="ms-inbeat-comp-head">
         <div class="ms-seg ms-seg-xs">
-          <button type="button" class="is-active" data-ms-split-tab="{slot_esc}|preview" title="Rendered KaTeX preview of your current local LaTeX edits">Live preview</button>
+          <button type="button" class="is-active" data-ms-split-tab="{slot_esc}|preview" title="Rendered KaTeX preview of your current local {lang_full} edits">Live preview</button>
           <button type="button" data-ms-split-tab="{slot_esc}|canonical" title="Rendered statement and proof from the untouched card under threads/">Canonical</button>
           <button type="button" data-ms-split-tab="{slot_esc}|diff" title="Line diff between the canonical card and your local wording edits">Diff</button>
         </div>
@@ -286,7 +290,7 @@ pub(super) fn render_card_slab_editor(spec: &SlotEditorFragmentSpec<'_>) -> Stri
   </div>
   <div class="ms-slab-meta-section">
     <div class="ms-slab-meta-grid">
-      <label class="small" title="LaTeX theorem environment emitted for this card"><span>Environment</span>
+      <label class="small" title="{lang_full} theorem environment emitted for this card"><span>Environment</span>
         <select class="ms-sel-xs" data-ms-slot-env="{slot_esc}">{env_opts}</select>
       </label>
       <label class="small" title="Optional custom title shown in the manuscript instead of the card title"><span>Display title</span>

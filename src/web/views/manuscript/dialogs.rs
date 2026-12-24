@@ -1,4 +1,4 @@
-use crate::manuscript::{ManuscriptFormatConfig, NotationStyle, ResolvedManuscriptFormat};
+use crate::manuscript::{NotationStyle, ResolvedManuscriptFormat};
 use crate::markdown::escape_html;
 use crate::web::types::AccessMode;
 use crate::web::views::ui::render_manuscript_format_selects;
@@ -75,14 +75,20 @@ pub(super) fn render_manuscript_dialogs(
     ws: &Workspace,
     mode: AccessMode,
     csrf_token: &str,
-    slug: Option<&str>,
-    paper_fmt: Option<&ManuscriptFormatConfig>,
-    inherited_fmt: Option<&ResolvedManuscriptFormat>,
-    paper_notation: NotationStyle,
+    insp: &crate::manuscript::ManuscriptInspection,
+    inherited_fmt: &ResolvedManuscriptFormat,
 ) -> String {
     if mode.is_read_only() {
         return String::new();
     }
+    let slug = insp.slug.as_str();
+    let paper_fmt = insp.manifest.format.as_ref();
+    let paper_notation = insp.manifest.effective_notation();
+    let lang = if insp.manifest.engine == crate::manuscript::ManuscriptEngine::Typst {
+        "Typst"
+    } else {
+        "TeX"
+    };
     let csrf = escape_html(csrf_token);
     let mut out = String::new();
 
@@ -99,19 +105,19 @@ pub(super) fn render_manuscript_dialogs(
 </dialog>"##,
     );
 
-    // 1b. Raw TeX card-block edit notice modal (warns without forcing rigid DAG invalidation).
-    out.push_str(
+    // 1b. Raw source card-block edit notice modal (warns without forcing rigid DAG invalidation).
+    out.push_str(&format!(
         r##"<dialog id="ms-raw-card-dialog" class="confirm-dialog ms-modal-wide" aria-labelledby="ms-raw-card-title">
   <h2 id="ms-raw-card-title">Save edits inside synced card block?</h2>
   <p id="ms-raw-card-lead" class="small muted"></p>
   <ul id="ms-raw-card-list" class="ms-raw-card-list"></ul>
   <p id="ms-raw-card-note" class="small muted">Card files under <code class="mono">threads/</code> and downstream Merkle hashes stay untouched. Modified block(s) will be marked as local paper wording so bulk card sync does not overwrite your wording, and you can diff or revert to the canonical card anytime.</p>
   <div class="confirm-dialog-actions">
-    <button type="button" id="ms-raw-card-cancel" class="btn">Back to TeX editor</button>
+    <button type="button" id="ms-raw-card-cancel" class="btn">Back to {lang} editor</button>
     <button type="button" id="ms-raw-card-confirm" class="btn primary">Save as local paper wording</button>
   </div>
-</dialog>"##,
-    );
+</dialog>"##
+    ));
 
     // 2. Create new manuscript modal (data-no-dirty="1" so cancelling never marks page dirty).
     let new_form = render_new_manuscript_form(
@@ -130,10 +136,10 @@ pub(super) fn render_manuscript_dialogs(
     ));
 
     // 3. Per-paper format override modal (inherits Global <- Project <- Paper).
-    if let (Some(slug), Some(inh)) = (slug, inherited_fmt) {
+    {
         let cur = paper_fmt.cloned().unwrap_or_default();
         let slug_esc = escape_html(slug);
-        let opts = render_manuscript_format_selects(&cur, inh);
+        let opts = render_manuscript_format_selects(&cur, inherited_fmt);
         let not_compact_sel = if paper_notation == NotationStyle::Compact {
             " selected"
         } else {

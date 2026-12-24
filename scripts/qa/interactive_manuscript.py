@@ -105,16 +105,19 @@ def run_manuscript_interactive_suite(
     if not brackets_ok:
         problems.append("orthogonal SVG loom brackets did not render")
 
-    # 2a. Focus dim: blue/green neighbor cues, prose & unrelated section dim, Esc unfocus.
+    # 2a. Focus dim defaults OFF; toggling it ON activates blue/green neighbor cues, prose & unrelated section dim, and Esc unfocuses.
     dim_diag = eval_js(cdp, """(() => {
+      const fadeBtn = document.getElementById('ms-fade-btn');
+      const prose = document.querySelector('.ms-prose-block[data-ms-prose-id="prose-intro"]');
+      const defaultOff = !!fadeBtn && fadeBtn.getAttribute('aria-pressed') === 'false' && !prose?.classList.contains('is-faded');
+      if (fadeBtn) fadeBtn.click();
       const upRel = !!document.querySelector('.ms-card-slab.is-rel-up');
       const secFaded = !!document.querySelector('#ms-sec-sec-2 > .ms-sec-head')?.classList.contains('is-faded');
-      const prose = document.querySelector('.ms-prose-block[data-ms-prose-id="prose-intro"]');
       const proseFaded = !!prose?.classList.contains('is-faded');
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       const okCleared = !document.querySelector('.ms-card-slab.is-focused') && !document.querySelector('.ms-card-slab.is-rel-up') && !prose?.classList.contains('is-faded');
       document.querySelector('.ms-card-slab[data-ms-slot="spectral-gap/mixing-time-corollary:full"]')?.click();
-      return { ok: upRel && secFaded && proseFaded && okCleared, upRel, secFaded, proseFaded, okCleared };
+      return { ok: defaultOff && upRel && secFaded && proseFaded && okCleared, defaultOff, upRel, secFaded, proseFaded, okCleared };
     })()""")
     if not isinstance(dim_diag, dict) or not dim_diag.get("ok"):
         problems.append(f"Focus dim consistency or Esc unfocus failed ({dim_diag})")

@@ -85,6 +85,11 @@ pub(super) fn render_prose_beat(
         String::new()
     } else {
         let setup_chk = if setup { " checked" } else { "" };
+        let lang = if insp.manifest.engine == crate::manuscript::ManuscriptEngine::Typst {
+            "Typst"
+        } else {
+            "TeX"
+        };
         format!(
             r#"<div class="ms-prose-edit-wrap" hidden>
   <textarea class="ms-prose-editor" data-ms-prose-ta="{pid_esc}" rows="4">{}</textarea>
@@ -96,7 +101,7 @@ pub(super) fn render_prose_beat(
       <button type="button" class="ms-txt-act mono" data-ms-prose-trig="{pid_esc}|cite" title="Insert \cite{{...}} with Library BibTeX autocomplete">+\cite</button>
       <button type="button" class="ms-txt-act" data-ms-prose-prev-toggle="{pid_esc}" aria-pressed="false" title="Toggle live KaTeX preview of this prose block">Preview</button>
       <label class="small ms-setup-chk" title="Include this prose as standing hypotheses in Statement Fidelity audits"><input type="checkbox" data-ms-prose-setup="{pid_esc}"{setup_chk} /> Standing setup</label>
-      <button type="button" class="btn ms-xs ghost" data-ms-jump-prose="{pid_esc}" data-ms-jump-label="Prose" title="Jump to this prose block in Raw TeX view">Raw TeX</button>
+      <button type="button" class="btn ms-xs ghost" data-ms-jump-prose="{pid_esc}" data-ms-jump-label="Prose" title="Jump to this prose block in Raw {lang} view">Raw {lang}</button>
       <button type="button" class="btn ms-xs primary" data-ms-prose-done="{pid_esc}" title="Close inline editor (changes are saved automatically)">Done</button>
     </div>
   </div>
@@ -200,6 +205,11 @@ pub(super) fn render_card_beat(
         String::new()
     };
 
+    let lang_full = if ctx.insp.manifest.engine == crate::manuscript::ManuscriptEngine::Typst {
+        "Typst"
+    } else {
+        "LaTeX"
+    };
     let hover_acts = if ro {
         format!(
             r#"<div class="ms-beat-acts">
@@ -212,7 +222,7 @@ pub(super) fn render_card_beat(
             r#"<div class="ms-beat-acts">
   <button type="button" class="ms-txt-act" data-ms-start-move="item|{ck_esc}|{idx}" data-ms-move-label="{env_esc} {num_esc}" title="Enter click-to-place move mode (or drag the left grip)">Move</button>
   <button type="button" class="ms-txt-act" data-ms-pin-slot="{slot_esc}" title="Pin card statement in floating reference dock">Pin</button>
-  <button type="button" class="ms-txt-act" data-ms-edit-slot="{slot_esc}" title="Edit local LaTeX wording, environment, title, and backing helpers">Edit LaTeX</button>
+  <button type="button" class="ms-txt-act" data-ms-edit-slot="{slot_esc}" title="Edit local {lang_full} wording, environment, title, and backing helpers">Edit {lang_full}</button>
   <button type="button" class="ms-txt-act" data-ms-ask-del-card="{ck_esc}|{idx}" data-ms-title="{title_esc}" data-ms-local-edit="{}" aria-label="Return card to pool" title="Return card to pool">&times;</button>
 </div>"#,
             if matches!(
@@ -240,7 +250,7 @@ pub(super) fn render_card_beat(
   <button type="button" class="ms-txt-act" data-ms-show-pdf="{slot_esc}" title="Jump Split PDF preview to this item" hidden>Show in PDF</button>
   <button type="button" class="ms-txt-act" data-ms-start-move="item|{ck_esc}|{idx}" data-ms-move-label="{env_esc} {num_esc}" title="Enter click-to-place move mode (or drag the left grip)">Move</button>
   <button type="button" class="ms-txt-act" data-ms-pin-slot="{slot_esc}" title="Pin card statement in floating reference dock">Pin</button>
-  <button type="button" class="ms-txt-act is-primary-act" data-ms-edit-slot="{slot_esc}" title="Edit local LaTeX wording, environment, title, and backing helpers">Edit LaTeX</button>
+  <button type="button" class="ms-txt-act is-primary-act" data-ms-edit-slot="{slot_esc}" title="Edit local {lang_full} wording, environment, title, and backing helpers">Edit {lang_full}</button>
   {card_link}
   <button type="button" class="ms-txt-act" data-ms-ask-del-card="{ck_esc}|{idx}" data-ms-title="{title_esc}" data-ms-local-edit="{}" aria-label="Return card to pool" title="Return card to pool">&times;</button>
 </div>"#,

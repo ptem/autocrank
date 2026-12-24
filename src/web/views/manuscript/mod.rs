@@ -54,9 +54,10 @@ pub fn render_manuscript_slot_editor_fragment(spec: &SlotEditorFragmentSpec<'_>)
 pub fn render_manuscript_diff_fragment(
     slot: &CardSlotInspection,
     hunks: &[DiffHunk],
+    engine: crate::manuscript::ManuscriptEngine,
     ro: bool,
 ) -> String {
-    tex::render_diff_fragment(slot, hunks, ro)
+    tex::render_diff_fragment(slot, hunks, engine, ro)
 }
 
 pub fn render_manuscript_prose_preview_for_slug(
@@ -253,17 +254,30 @@ pub fn render_manuscript_page(
         .or_else(|| summaries.first().map(|s| s.slug.as_str()))
     else {
         let err = opts.err.or(list_err.as_deref());
-        return render_empty_manuscript_page(ws, active_thread, opts.msg, err, chrome);
+        return render_empty_manuscript_page(ws, active_thread, &summaries, opts.msg, err, chrome);
     };
 
     let insp = match inspect_manuscript(ws, ws_eval, slug) {
         Ok(i) => i,
         Err(e) => {
+            let err_msg = if !summaries.iter().any(|s| s.slug == slug)
+                && !ws
+                    .root
+                    .join("manuscripts")
+                    .join(slug)
+                    .join("paper.toml")
+                    .exists()
+            {
+                format!("Manuscript `{slug}` not found.")
+            } else {
+                format!("Could not load manuscript `{slug}`: {e:#}")
+            };
             return render_empty_manuscript_page(
                 ws,
                 active_thread,
+                &summaries,
                 opts.msg,
-                Some(&format!("Could not load manuscript `{slug}`: {e:#}")),
+                Some(&err_msg),
                 chrome,
             );
         }
@@ -300,15 +314,8 @@ pub fn render_manuscript_page(
     let global_fmt = load_global_manuscript_format();
     let inherited_fmt =
         resolve_manuscript_format(&global_fmt, ws.config.manuscript_format.as_ref(), None);
-    let dialogs_html = dialogs::render_manuscript_dialogs(
-        ws,
-        mode,
-        csrf_token,
-        Some(slug),
-        insp.manifest.format.as_ref(),
-        Some(&inherited_fmt),
-        insp.manifest.effective_notation(),
-    );
+    let dialogs_html =
+        dialogs::render_manuscript_dialogs(ws, mode, csrf_token, &insp, &inherited_fmt);
     let report_modal_html = if mode.is_static_export() {
         String::new()
     } else {
@@ -360,6 +367,7 @@ pub fn render_manuscript_page(
 fn render_empty_manuscript_page(
     ws: &Workspace,
     active_thread: &ThreadData,
+    summaries: &[ManuscriptSummary],
     msg: Option<&str>,
     err: Option<&str>,
     chrome: PageChrome<'_>,
@@ -376,9 +384,39 @@ fn render_empty_manuscript_page(
         ),
         _ => String::new(),
     };
+    let existing_html = if summaries.is_empty() {
+        String::new()
+    } else {
+        let mut links = String::new();
+        let th_esc = escape_html(&active_thread.slug);
+        for s in summaries {
+            let slug_esc = escape_html(&s.slug);
+            let title_esc = escape_html(&s.title);
+            let href = if mode.is_static_export() {
+                format!("/manuscript/{slug_esc}")
+            } else {
+                format!("/manuscript/{slug_esc}?t={th_esc}")
+            };
+            links.push_str(&format!(
+                r#"<a class="btn ms-xs" href="{href}">{title_esc} <span class="mono subtle">({slug_esc})</span></a>"#
+            ));
+        }
+        format!(
+            r#"<div class="ms-empty-existing"><div class="small muted">Existing manuscripts</div><div class="ms-empty-links">{links}</div></div>"#
+        )
+    };
+    let submit_lbl = if summaries.is_empty() {
+        "Create first manuscript"
+    } else {
+        "Create manuscript"
+    };
     let form_html = if mode.is_read_only() {
-        r#"<p class="muted">No manuscripts have been created in this workspace yet.</p>"#
-            .to_string()
+        if summaries.is_empty() {
+            r#"<p class="muted">No manuscripts have been created in this workspace yet.</p>"#
+                .to_string()
+        } else {
+            r#"<p class="muted">Select an existing manuscript above.</p>"#.to_string()
+        }
     } else {
         dialogs::render_new_manuscript_form(
             ws,
@@ -386,7 +424,7 @@ fn render_empty_manuscript_page(
             "form-stack ms-empty-form",
             "auto-derived from title",
             None,
-            "Create first manuscript",
+            submit_lbl,
         )
     };
     let body = format!(
@@ -395,6 +433,7 @@ fn render_empty_manuscript_page(
   <div class="ms-empty-card">
     <h1>Manuscripts</h1>
     <p class="muted">Assemble verified cards across threads into a structured LaTeX or Typst paper with inline prose, hash-tracked card sync, offline prechecks, and blind seam audits.</p>
+    {existing_html}
     {form_html}
   </div>
 </main>"#

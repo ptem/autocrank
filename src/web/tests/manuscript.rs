@@ -1273,3 +1273,88 @@ async fn manuscript_preview_tex_renders_lists_inert_refs_escapes_html_and_preser
         "/preview-tex must not invalidate CachedWorkspace"
     );
 }
+
+#[tokio::test]
+async fn manuscript_missing_slug_typst_labels_and_aligned_split_diff() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "typst-ui", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Core Lemma", CardKind::Claim).unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let ws_eval = evaluate_workspace(&ws);
+    crate::manuscript::create_manuscript(
+        &ws,
+        &ws_eval,
+        "typ-paper",
+        "Typst Paper",
+        Vec::new(),
+        crate::manuscript::ManuscriptEngine::Typst,
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let place = app
+        .post_json(
+            "/manuscript/typ-paper/structure",
+            r#"{"op":"place_card","container":"sec:sec-1","card_ref":"t1/c1","mode":"full"}"#,
+        )
+        .await;
+    assert_eq!(place.status(), StatusCode::OK);
+
+    // 1. Missing slug renders friendly error + existing manuscript links (not raw os error 2 or "Create first").
+    let missing_html = app.get_ok("/manuscript/does-not-exist").await;
+    assert!(missing_html.contains("Manuscript `does-not-exist` not found."));
+    assert!(!missing_html.contains("os error 2"));
+    assert!(missing_html.contains("/manuscript/typ-paper"));
+    assert!(missing_html.contains("Create manuscript"));
+    assert!(!missing_html.contains("Create first manuscript"));
+
+    // 2. Typst manuscript renders Typst labels and defaults Focus dim OFF.
+    let typ_html = app.get_ok("/manuscript/typ-paper").await;
+    assert!(typ_html.contains("Raw Typst"));
+    assert!(typ_html.contains("Edit Typst"));
+    assert!(typ_html.contains("Section Typst"));
+    assert!(typ_html.contains("Edit raw Typst"));
+    assert!(typ_html.contains(r#"id="ms-fade-btn" data-ms-toggle-fade="1" aria-pressed="false""#));
+
+    // 3. Side-by-side diff pads unbalanced Del/Add runs with matching is-empty spacers.
+    let cw = app.state.cached_workspace().await.unwrap();
+    let eval = cw.eval().await;
+    let insp = crate::manuscript::inspect_manuscript(&cw.ws, &eval, "typ-paper").unwrap();
+    let mut slot = insp.slots.values().next().unwrap().clone();
+    slot.state = crate::manuscript::CardSyncState::LocalOverride;
+    let hunks = vec![crate::manuscript::DiffHunk {
+        section: "Statement".into(),
+        lines: vec![
+            crate::manuscript::render::DiffLine {
+                kind: crate::manuscript::DiffLineKind::Del,
+                line_no: 1,
+                text: "old 1".into(),
+            },
+            crate::manuscript::render::DiffLine {
+                kind: crate::manuscript::DiffLineKind::Del,
+                line_no: 2,
+                text: "old 2".into(),
+            },
+            crate::manuscript::render::DiffLine {
+                kind: crate::manuscript::DiffLineKind::Add,
+                line_no: 1,
+                text: "new 1".into(),
+            },
+            crate::manuscript::render::DiffLine {
+                kind: crate::manuscript::DiffLineKind::Context,
+                line_no: 2,
+                text: "shared".into(),
+            },
+        ],
+    }];
+    let diff_html = crate::web::views::manuscript::render_manuscript_diff_fragment(
+        &slot,
+        &hunks,
+        crate::manuscript::ManuscriptEngine::Typst,
+        false,
+    );
+    assert!(diff_html.contains("ms-dsline is-empty"));
+    assert!(diff_html.contains("View in Typst"));
+    assert!(diff_html.contains("paper.typ"));
+}

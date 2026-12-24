@@ -1,15 +1,47 @@
 use crate::manuscript::{
-    CardSlotInspection, CardSyncState, DiffHunk, DiffLineKind, ManuscriptInspection,
+    CardSlotInspection, CardSyncState, DiffHunk, DiffLineKind, ManuscriptEngine,
+    ManuscriptInspection,
 };
 use crate::markdown::escape_html;
 use crate::web::types::{AccessMode, json_for_script};
 use std::collections::BTreeMap;
 
+fn flush_split_run(
+    left_col: &mut String,
+    right_col: &mut String,
+    dels: &mut Vec<String>,
+    adds: &mut Vec<String>,
+) {
+    let n = dels.len().max(adds.len());
+    for i in 0..n {
+        if let Some(txt) = dels.get(i) {
+            left_col.push_str(&format!(r#"<div class="ms-dsline is-del">{txt}</div>"#));
+        } else {
+            left_col.push_str(r#"<div class="ms-dsline is-empty" aria-hidden="true">&nbsp;</div>"#);
+        }
+        if let Some(txt) = adds.get(i) {
+            right_col.push_str(&format!(r#"<div class="ms-dsline is-add">{txt}</div>"#));
+        } else {
+            right_col
+                .push_str(r#"<div class="ms-dsline is-empty" aria-hidden="true">&nbsp;</div>"#);
+        }
+    }
+    dels.clear();
+    adds.clear();
+}
+
 pub(super) fn render_diff_fragment(
     slot: &CardSlotInspection,
     hunks: &[DiffHunk],
+    engine: ManuscriptEngine,
     ro: bool,
 ) -> String {
+    let lang = if engine == ManuscriptEngine::Typst {
+        "Typst"
+    } else {
+        "TeX"
+    };
+    let src_file = engine.source_filename();
     let is_conflict = slot.state == CardSyncState::LocalConflict;
     let is_override = slot.state == CardSyncState::LocalOverride;
     let scope_cls = if is_conflict {
@@ -38,6 +70,8 @@ pub(super) fn render_diff_fragment(
         ));
         let mut left_col = String::new();
         let mut right_col = String::new();
+        let mut pending_dels: Vec<String> = Vec::new();
+        let mut pending_adds: Vec<String> = Vec::new();
         for ln in &h.lines {
             let (cls, sig) = match ln.kind {
                 DiffLineKind::Context => ("is-ctx", " "),
@@ -49,13 +83,27 @@ pub(super) fn render_diff_fragment(
                 r#"<div class="ms-dline {cls}"><span class="ms-dln tabular">{}</span><span class="ms-dsig">{sig}</span><span class="ms-dtxt">{txt}</span></div>"#,
                 ln.line_no
             ));
-            if ln.kind != DiffLineKind::Add {
-                left_col.push_str(&format!(r#"<div class="ms-dsline {cls}">{txt}</div>"#));
-            }
-            if ln.kind != DiffLineKind::Del {
-                right_col.push_str(&format!(r#"<div class="ms-dsline {cls}">{txt}</div>"#));
+            match ln.kind {
+                DiffLineKind::Context => {
+                    flush_split_run(
+                        &mut left_col,
+                        &mut right_col,
+                        &mut pending_dels,
+                        &mut pending_adds,
+                    );
+                    left_col.push_str(&format!(r#"<div class="ms-dsline is-ctx">{txt}</div>"#));
+                    right_col.push_str(&format!(r#"<div class="ms-dsline is-ctx">{txt}</div>"#));
+                }
+                DiffLineKind::Del => pending_dels.push(txt),
+                DiffLineKind::Add => pending_adds.push(txt),
             }
         }
+        flush_split_run(
+            &mut left_col,
+            &mut right_col,
+            &mut pending_dels,
+            &mut pending_adds,
+        );
         unified_html.push_str("</div>");
         let left_hd = if is_conflict {
             format!(
@@ -74,13 +122,16 @@ pub(super) fn render_diff_fragment(
     }
 
     let foot_note = if is_conflict {
-        "Local TeX edit detected inside this fenced block. Bulk sync skips conflicts."
+        format!("Local {lang} edit detected inside this fenced block. Bulk sync skips conflicts.")
     } else if is_override {
-        "Local wording override in paper.tex. Card files under threads/ and Merkle hashes stay unchanged."
+        format!(
+            "Local wording override in {src_file}. Card files under threads/ and Merkle hashes stay unchanged."
+        )
     } else if slot.diff_scope.contains("Statement") {
-        "Statement changed upstream. Review adjacent prose after accepting."
+        "Statement changed upstream. Review adjacent prose after accepting.".to_string()
     } else {
         "Clean fast-forward inside fenced card block. Surrounding prose stays untouched."
+            .to_string()
     };
 
     let slot_esc = escape_html(&slot.slot);
@@ -88,12 +139,12 @@ pub(super) fn render_diff_fragment(
         String::new()
     } else if is_override {
         format!(
-            r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}" title="Jump to this fenced card block in Raw TeX view">View in TeX</button><button type="button" class="btn ms-xs" data-ms-close-diff="{slot_esc}" title="Keep local paper wording and close diff">Keep local wording</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}" title="Discard local edits and restore canonical card wording">Revert to card</button>"#
+            r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}" title="Jump to this fenced card block in Raw {lang} view">View in {lang}</button><button type="button" class="btn ms-xs" data-ms-close-diff="{slot_esc}" title="Keep local paper wording and close diff">Keep local wording</button><button type="button" class="btn ms-xs primary" data-ms-accept-slot="{slot_esc}" title="Discard local edits and restore canonical card wording">Revert to card</button>"#
         )
     } else {
         let merge_btn = if is_conflict {
             format!(
-                r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}" title="Open this block in Raw TeX to merge manually">Merge in TeX</button>"#
+                r#"<button type="button" class="btn ms-xs ghost" data-ms-jump-slot-tex="{slot_esc}" title="Open this block in Raw {lang} to merge manually">Merge in {lang}</button>"#
             )
         } else {
             String::new()
@@ -159,11 +210,17 @@ pub(super) fn render_tex_view(insp: &ManuscriptInspection, mode: AccessMode) -> 
         }))
     };
 
+    let lang = if insp.manifest.engine == ManuscriptEngine::Typst {
+        "Typst"
+    } else {
+        "TeX"
+    };
     let edit_ctrl = if ro {
         String::new()
     } else {
-        r#"<button type="button" class="btn ms-xs" id="ms-raw-edit-toggle" title="Toggle editable raw TeX source">Edit raw TeX</button><button type="button" class="btn ms-xs primary" id="ms-raw-save-btn" title="Save whole-file raw TeX edits" hidden>Save TeX</button>"#
-            .to_string()
+        format!(
+            r#"<button type="button" class="btn ms-xs" id="ms-raw-edit-toggle" title="Toggle editable raw {lang} source">Edit raw {lang}</button><button type="button" class="btn ms-xs primary" id="ms-raw-save-btn" title="Save whole-file raw {lang} edits" hidden>Save {lang}</button>"#
+        )
     };
     let raw_ta = if ro {
         String::new()

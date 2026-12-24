@@ -686,22 +686,31 @@
       }
     }
 
+    function msLang() {
+      return shell.getAttribute("data-ms-engine") === "typst" ? "Typst" : "TeX";
+    }
+    function msLangFull() {
+      return shell.getAttribute("data-ms-engine") === "typst" ? "Typst" : "LaTeX";
+    }
+
     function renderSimpleLineDiff(beforeTxt, afterTxt) {
-      var a = String(beforeTxt || "").replace(/\r\n/g, "\n").split("\n");
-      var b = String(afterTxt || "").replace(/\r\n/g, "\n").split("\n");
-      var setA = Object.create(null);
-      var setB = Object.create(null);
-      a.forEach(function (l) { setA[l] = true; });
-      b.forEach(function (l) { setB[l] = true; });
+      var diffFn = window.Autocrank && window.Autocrank.dom && window.Autocrank.dom.diffLines;
+      var ops = typeof diffFn === "function" ? diffFn(beforeTxt, afterTxt) : [];
+      var hasDiff = false;
       var lines = [];
-      a.forEach(function (l) {
-        if (!setB[l]) lines.push('<div class="ms-dline is-del"><span class="ms-dsig">-</span><span class="ms-dtxt">' + esc(l) + "</span></div>");
-      });
-      b.forEach(function (l) {
-        if (!setA[l]) lines.push('<div class="ms-dline is-add"><span class="ms-dsig">+</span><span class="ms-dtxt">' + esc(l) + "</span></div>");
-        else lines.push('<div class="ms-dline is-ctx"><span class="ms-dsig"> </span><span class="ms-dtxt">' + esc(l) + "</span></div>");
-      });
-      return lines.join("") || '<div class="small muted">Identical to canonical card.</div>';
+      for (var i = 0; i < ops.length; i++) {
+        var op = ops[i];
+        if (op.kind === "del") {
+          hasDiff = true;
+          lines.push('<div class="ms-dline is-del"><span class="ms-dsig">-</span><span class="ms-dtxt">' + esc(op.text) + "</span></div>");
+        } else if (op.kind === "add") {
+          hasDiff = true;
+          lines.push('<div class="ms-dline is-add"><span class="ms-dsig">+</span><span class="ms-dtxt">' + esc(op.text) + "</span></div>");
+        } else {
+          lines.push('<div class="ms-dline is-ctx"><span class="ms-dsig"> </span><span class="ms-dtxt">' + esc(op.text) + "</span></div>");
+        }
+      }
+      return hasDiff ? lines.join("") : '<div class="small muted">Identical to canonical card.</div>';
     }
 
     function refreshEditorFeedback(drawer) {
@@ -917,9 +926,10 @@
         blocks: blocks,
         expected_source_sha256: getSourceSha()
       }).then(function (res) {
-        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save section TeX"; }
+        var lang = msLang();
+        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save section " + lang; }
         if (!res.ok || !res.body || !res.body.ok) {
-          notify((res.body && res.body.error) || "Failed to save section TeX.", true);
+          notify((res.body && res.body.error) || ("Failed to save section " + lang + "."), true);
           return;
         }
         wrap.hidden = true;
@@ -934,8 +944,9 @@
         }
         ackVersion();
       }).catch(function (err) {
-        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save section TeX"; }
-        notify("Section TeX save failed: " + ((err && err.message) || "error"), true);
+        var lang = msLang();
+        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Save section " + lang; }
+        notify("Section " + lang + " save failed: " + ((err && err.message) || "error"), true);
       });
     }
 
@@ -946,7 +957,7 @@
         : shell.querySelector(".is-editing textarea.ms-tex-ta, .ms-prose-block.is-editing textarea, .ms-sec-tex-wrap:not([hidden]) textarea");
       var snip = "\\ref{" + labelKey + "}";
       if (!ta) {
-        notify("Open Edit LaTeX on a card or prose block to insert " + snip, false);
+        notify("Open Edit " + msLangFull() + " on a card or prose block to insert " + snip, false);
         return;
       }
       var pos = ta.selectionStart != null ? ta.selectionStart : ta.value.length;
@@ -1186,7 +1197,8 @@
             var hdrBtn = sec.querySelector('.ms-sec-head [data-ms-sec-unfurl="' + CSS.escape(suId) + '"]');
             if (hdrBtn) {
               hdrBtn.classList.toggle("is-on", opening);
-              hdrBtn.textContent = opening ? "Done § TeX" : "Section TeX";
+              var lang = msLang();
+              hdrBtn.textContent = opening ? ("Done \u00a7 " + lang) : ("Section " + lang);
             }
             if (opening) wrap.querySelectorAll("textarea.ms-tex-ta").forEach(autoGrow);
             window.Autocrank.dirtyScope("manuscript", !!shell.querySelector(".is-editing"));

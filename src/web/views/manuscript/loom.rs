@@ -174,6 +174,14 @@ pub(super) fn build_loom_graph_json(
     })
 }
 
+fn engine_lang_labels(engine: crate::manuscript::ManuscriptEngine) -> (&'static str, &'static str) {
+    if engine == crate::manuscript::ManuscriptEngine::Typst {
+        ("Typst", "Typst")
+    } else {
+        ("TeX", "LaTeX")
+    }
+}
+
 pub(super) fn render_loom_workspace(
     insp: &ManuscriptInspection,
     stash: &ProseStashFile,
@@ -202,11 +210,13 @@ pub(super) fn render_loom_workspace(
             v = escape_html(&s.slug)
         ));
     }
+    let (lang, _) = engine_lang_labels(insp.manifest.engine);
     let header_edit_btns = if ro {
         String::new()
     } else {
-        r#"<button type="button" class="btn ms-xs ghost" data-ms-open-new="1" title="Create new manuscript">+ New</button><button type="button" class="btn ms-xs ghost" data-ms-open-format="1" title="Paper formatting and TeX header">Format</button>"#
-            .to_string()
+        format!(
+            r#"<button type="button" class="btn ms-xs ghost" data-ms-open-new="1" title="Create new manuscript">+ New</button><button type="button" class="btn ms-xs ghost" data-ms-open-format="1" title="Paper formatting and {lang} header">Format</button>"#
+        )
     };
 
     let undo_seg = if ro {
@@ -349,13 +359,13 @@ pub(super) fn render_loom_workspace(
       <div class="ms-ghost-pop" id="ms-ghost-pop" hidden></div>
     </div>
     <button type="button" class="btn ms-xs ghost is-toggled" id="ms-indent-btn" data-ms-toggle-indent="1" aria-pressed="true" title="Indent section bodies and nested subsections">Indent &sect;</button>
-    <button type="button" class="btn ms-xs ghost is-toggled" id="ms-fade-btn" data-ms-toggle-fade="1" aria-pressed="true" title="Dim unrelated sections and cards while a card is focused (Esc clears)">Focus dim</button>
+    <button type="button" class="btn ms-xs ghost" id="ms-fade-btn" data-ms-toggle-fade="1" aria-pressed="false" title="Dim unrelated sections and cards while a card is focused (Esc clears)">Focus dim</button>
     {stash_ctrl}
   </div>
   <div class="ms-ws-right">
     {page_measure_html}
     <button type="button" class="btn ms-xs ghost" id="ms-width-btn" data-ms-cycle-width="1" title="Cycle column width or drag the paper edges (double-click edge to reset)">Width: Page</button>
-    <button type="button" class="btn ms-xs ghost" id="ms-raw-toggle-btn" data-ms-toggle-raw="1" aria-pressed="false" title="Inspect or edit whole-file raw TeX source">Raw TeX</button>
+    <button type="button" class="btn ms-xs ghost" id="ms-raw-toggle-btn" data-ms-toggle-raw="1" aria-pressed="false" title="Inspect or edit whole-file raw {lang} source">Raw {lang}</button>
     <button type="button" class="btn ms-xs" id="ms-split-pdf-btn" data-ms-toggle-pdf="1" aria-pressed="false" title="Open compiled PDF side-by-side">Split PDF</button>
   </div>
 </div>
@@ -557,6 +567,8 @@ fn render_loom_document(
         refs: &ref_map,
     };
 
+    let (lang, lang_full) = engine_lang_labels(insp.manifest.engine);
+
     let mut out = render_paper_header_block(insp, mode, &ref_map);
     out.push_str(&render_sec_seam(ro, 0));
 
@@ -671,7 +683,7 @@ fn render_loom_document(
             format!(
                 r#"<div class="ms-sec-acts">
   <button type="button" class="ms-txt-act ms-full-only" data-ms-focus-rib="{sid_esc}" title="Switch to Focus section on this section">Focus &sect;{num_esc}</button>
-  <button type="button" class="ms-txt-act" data-ms-sec-unfurl="{sid_esc}" title="Edit all fenced prose and card blocks in this section as LaTeX">Section TeX</button>
+  <button type="button" class="ms-txt-act" data-ms-sec-unfurl="{sid_esc}" title="Edit all fenced prose and card blocks in this section as {lang_full}">Section {lang}</button>
   <button type="button" class="ms-txt-act" data-ms-insert-prose="{ckey}|{item_len}" title="Append a prose block at the end of this section">+ Prose</button>
   <button type="button" class="ms-txt-act" data-ms-add-child="{sid_esc}|{next_lvl}" title="Add a nested subsection inside this section">{sub_lbl}</button>
   <button type="button" class="ms-txt-act" data-ms-ask-del-sec="{sid_esc}" data-ms-title="{title_esc}" data-ms-level="{lvl}" data-ms-child-ct="{child_ct}" data-ms-prose-ct="{prose_ct}" data-ms-card-ct="{card_ct}" aria-label="Remove {kind_lbl}" title="Remove {kind_lbl}">&times;</button>
@@ -762,6 +774,10 @@ fn render_section_tex_host(
     sec: &crate::manuscript::PaperSection,
 ) -> String {
     let sid_esc = escape_html(&sec.id);
+    let is_typst = insp.manifest.engine == crate::manuscript::ManuscriptEngine::Typst;
+    let lang = if is_typst { "Typst" } else { "TeX" };
+    let pfx = insp.manifest.engine.comment_prefix();
+    let proof_sep = if is_typst { "proof" } else { "\\begin{proof}" };
     let mut blocks = String::new();
     for it in &sec.items {
         match it {
@@ -775,7 +791,7 @@ fn render_section_tex_host(
                 let pid_esc = escape_html(prose);
                 blocks.push_str(&format!(
                     r#"<div class="ms-sec-tex-blk" data-ms-stex-kind="prose" data-ms-stex-id="{pid_esc}">
-  <div class="ms-fence-sep mono"><span class="subtle">% autocrank:prose {pid_esc}</span><span class="subtle">prose</span></div>
+  <div class="ms-fence-sep mono"><span class="subtle">{pfx} autocrank:prose {pid_esc}</span><span class="subtle">prose</span></div>
   <textarea class="ms-tex-ta mono" data-ms-stex-field="text" rows="3" spellcheck="false">{}</textarea>
 </div>"#,
                     escape_html(raw)
@@ -787,7 +803,7 @@ fn render_section_tex_host(
                 {
                     let slot_esc = escape_html(&slot.slot);
                     let hdr = format!(
-                        "% autocrank:begin {} ({} {})",
+                        "{pfx} autocrank:begin {} ({} {})",
                         escape_html(&slot.slot),
                         escape_html(&slot.env_label),
                         escape_html(&slot.display_number)
@@ -817,7 +833,7 @@ fn render_section_tex_host(
                         };
                         let proof_ta = if slot.mode != CardRenderMode::Statement {
                             format!(
-                                r#"<div class="ms-fence-sep mono is-sub"><span class="subtle">\begin{{proof}}</span></div>
+                                r#"<div class="ms-fence-sep mono is-sub"><span class="subtle">{proof_sep}</span></div>
   <textarea class="ms-tex-ta mono" data-ms-stex-field="proof" rows="4" spellcheck="false">{}</textarea>"#,
                                 escape_html(&slot.current_proof_tex)
                             )
@@ -845,8 +861,8 @@ fn render_section_tex_host(
   <div class="ms-prose-edit-bar ms-sec-tex-foot">
     <span class="small subtle">Structured fenced blocks &middot; saves atomically to {}</span>
     <div class="ms-prose-edit-acts">
-      <button type="button" class="btn ms-xs ghost" data-ms-sec-unfurl="{sid_esc}" title="Close Section TeX without saving">Cancel</button>
-      <button type="button" class="btn ms-xs primary" data-ms-sec-tex-save="{sid_esc}" title="Save all prose and card edits in this section">Save section TeX</button>
+      <button type="button" class="btn ms-xs ghost" data-ms-sec-unfurl="{sid_esc}" title="Close Section {lang} without saving">Cancel</button>
+      <button type="button" class="btn ms-xs primary" data-ms-sec-tex-save="{sid_esc}" title="Save all prose and card edits in this section">Save section {lang}</button>
     </div>
   </div>
 </div>"##,

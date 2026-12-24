@@ -245,6 +245,7 @@ pub async fn manuscript_diff_handler(
     Ok(Html(render_manuscript_diff_fragment(
         slot,
         &hunks,
+        insp.manifest.engine,
         state.mode.is_read_only(),
     ))
     .into_response())
