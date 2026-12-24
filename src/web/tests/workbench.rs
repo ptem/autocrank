@@ -2888,4 +2888,43 @@ async fn expanded_notation_merkle_locks_referee_manuscript_and_web_invariants() 
     let ws_saved = Workspace::load(root).unwrap();
     let cd = &ws_saved.threads["t1"].conventions.symbols["cD"];
     assert_eq!(cd.normalized_expanded_tex(), Some("\\mathrm{DMod}"));
+
+    // 11. `acConventions` includes cosmetic-only TeX and Typst-only macros (without polluting
+    // `symbolOrigins`), and `/api/spools/suggest?in_math=1` returns local conventions with 0 spools.
+    std::fs::write(
+        root.join("threads/t1/conventions.toml"),
+        format!(
+            "{}\n\n[symbols.cO]\ntex = \"\\\\mathcal{{O}}\"\n\n[symbols.my-op]\ntypst = \"op(\\\"MyOp\\\")\"\ndefinition = \"Typst-only operator\"\n\n[symbols.pair]\nkatex_macro = [\"\\\\pair\", \"\\\\langle #1, #2 \\\\rangle\"]\nexpanded_tex = \"\\\\mathrm{{Pair}}(#1, #2)\"\ndefinition = \"Bilinear pairing\"\n",
+            std::fs::read_to_string(root.join("threads/t1/conventions.toml")).unwrap()
+        ),
+    )
+    .unwrap();
+    let board2 = app.get_ok("/t/t1/graph").await;
+    assert!(board2.contains("\"acConventions\""));
+    assert!(board2.contains("\"tex_cmd\":\"\\\\cO\""));
+    assert!(board2.contains("\"typst_name\":\"my-op\""));
+    assert!(board2.contains("\"arity\":2"));
+    assert!(
+        !board2.contains("\"\\\\cO\":{\"definition\""),
+        "cosmetic-only shorthand must not pollute symbolOrigins"
+    );
+    let modal2 = app.get_ok("/t/t1/c/c1/modal").await;
+    assert!(modal2.contains("data-cm-ac-conventions=\"1\""));
+
+    let suggest_math = app
+        .get_ok("/api/spools/suggest?q=pair&thread=t1&in_math=1")
+        .await;
+    let sm_val: serde_json::Value = serde_json::from_str(&suggest_math).unwrap();
+    let syms = sm_val["symbols"].as_array().unwrap();
+    assert!(syms.iter().any(|s| {
+        s["source"] == "local"
+            && s["stem"] == "pair"
+            && s["arity"] == 2
+            && s["expanded_tex"] == "\\mathrm{Pair}(#1, #2)"
+    }));
+    let suggest_prose = app
+        .get_ok("/api/spools/suggest?q=pair&thread=t1&in_math=0")
+        .await;
+    let sp_val: serde_json::Value = serde_json::from_str(&suggest_prose).unwrap();
+    assert!(sp_val["items"].as_array().unwrap().is_empty());
 }

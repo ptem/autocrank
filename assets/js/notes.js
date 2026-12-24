@@ -894,7 +894,7 @@
       labEditorScope = window.Autocrank.mdEditor.mount(editor, {
         mode: editorMode,
         autoHeight: false,
-        ac: editorMode === "md" ? labMdAcOpts : { slash: false, macros: editorMode === "tex" }
+        ac: editorMode === "md" ? labMdAcOpts : { slash: false, macros: editorMode === "tex" || editorMode === "typst" }
       });
       labAc = labEditorScope ? labEditorScope.ac : null;
     }
