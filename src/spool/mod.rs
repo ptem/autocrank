@@ -8,7 +8,7 @@ pub mod store;
 pub use builder::{BuiltSpoolSummary, SpoolBuildSpec, build_spool_file};
 pub use import::{SpoolImportOptions, import_spool_from_jsonl};
 pub use lint::{SpoolInspectOptions, inspect_spool_file, lint_spool_file};
-pub use reader::SpoolReader;
+pub use reader::{SpoolReader, SpoolShared, is_sqlite_interrupted};
 pub use schema::*;
 pub use store::{
     download_spool_url_into_store, find_hydrated_spool_blob, find_local_spool_by_sha256,
@@ -333,11 +333,12 @@ where
     F: Fn(&str, &crate::model::SpoolMount, &mut dyn FnMut(&SpoolReader)),
 {
     const MULTI_BROWSE_CAP: usize = 500;
+    let per_spool_cap = offset.saturating_add(lim).clamp(50, MULTI_BROWSE_CAP);
     let mut total = 0usize;
     let mut buckets: Vec<std::collections::VecDeque<SpoolSearchHit>> = Vec::new();
     for &(mount, m) in hydrated_mounts {
         with_reader(mount, m, &mut |reader| {
-            if let Ok(page) = reader.search_fts_filtered(mount, "", filters, 0, MULTI_BROWSE_CAP) {
+            if let Ok(page) = reader.search_fts_filtered(mount, "", filters, 0, per_spool_cap) {
                 total = total.saturating_add(page.total);
                 buckets.push(page.hits.into());
             }
@@ -461,9 +462,29 @@ where
             }
         });
     }
-    let mut ordered = fuse_multi_spool_hits(fused);
-    ordered.truncate(lim);
-    ordered
+    let ordered = fuse_multi_spool_hits(fused);
+    // Per-spool diversity cap when 2+ spools are mounted so one 1M+ spool cannot drown out
+    // smaller reference packs in the 12-item `@` autocomplete popup.
+    let per_mount_cap = lim.div_ceil(2).max(1);
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut primary = Vec::with_capacity(lim);
+    let mut overflow = Vec::new();
+    for h in ordered {
+        let c = counts.entry(h.mount.clone()).or_insert(0);
+        if *c < per_mount_cap {
+            *c += 1;
+            primary.push(h);
+            if primary.len() >= lim {
+                break;
+            }
+        } else {
+            overflow.push(h);
+        }
+    }
+    if primary.len() < lim {
+        primary.extend(overflow.into_iter().take(lim - primary.len()));
+    }
+    primary
 }
 
 /// Suggest symbols from all mounted hydrated spools using a caller-provided reader hook.

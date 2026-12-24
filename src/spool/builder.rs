@@ -3,7 +3,7 @@ use super::schema::*;
 use super::store::hash_file_sha256;
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Input specification for building a deterministic `.spool` SQLite file.
@@ -57,7 +57,7 @@ fn insert_manifest_kv(conn: &Connection, spec: &SpoolBuildSpec) -> Result<()> {
     kv.insert("schema_major", READER_SCHEMA_MAJOR.to_string());
     kv.insert("schema_minor", READER_SCHEMA_MINOR.to_string());
     kv.insert("min_reader_major", READER_SCHEMA_MAJOR.to_string());
-    kv.insert("min_reader_minor", "0".to_string());
+    kv.insert("min_reader_minor", READER_SCHEMA_MINOR.to_string());
     kv.insert("hash_spec", SPOOL_HASH_SPEC.to_string());
     kv.insert("name", spec.name.clone());
     kv.insert("kind", spec.kind.clone());
@@ -99,7 +99,18 @@ fn insert_manifest_kv(conn: &Connection, spec: &SpoolBuildSpec) -> Result<()> {
     Ok(())
 }
 
-fn insert_scopes_and_items(conn: &Connection, spec: &SpoolBuildSpec) -> Result<(usize, usize)> {
+struct InsertedItemsMeta<'a> {
+    exported_items: usize,
+    vendored_items: usize,
+    id_to_seq: HashMap<&'a str, i64>,
+    kind_counts: BTreeMap<String, usize>,
+    chapter_counts: BTreeMap<String, usize>,
+}
+
+fn insert_scopes_and_items<'a>(
+    conn: &Connection,
+    spec: &'a SpoolBuildSpec,
+) -> Result<InsertedItemsMeta<'a>> {
     {
         let mut s_stmt =
             conn.prepare("INSERT INTO scopes (scope_id, standing_assumptions) VALUES (?1, ?2)")?;
@@ -121,21 +132,29 @@ fn insert_scopes_and_items(conn: &Connection, spec: &SpoolBuildSpec) -> Result<(
 
     let mut exported_items = 0usize;
     let mut vendored_items = 0usize;
+    let mut id_to_seq: HashMap<&'a str, i64> = HashMap::with_capacity(spec.items.len());
+    let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut chapter_counts: BTreeMap<String, usize> = BTreeMap::new();
     {
         let mut i_stmt = conn.prepare(
-            "INSERT INTO items (id, slug, kind, title, statement, interface_hash, full_hash, \
+            "INSERT INTO items (seq, id, slug, kind, title, statement, interface_hash, full_hash, \
              exported, origin_pack, origin_id, state, taints_json, scope_id, locator, aliases_text) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )?;
         let mut fts_stmt = conn.prepare(
-            "INSERT INTO fts (item_id, title, aliases_text, statement) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO fts (rowid, title, aliases_text, statement, facet_toks) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
+        let mut seq = 0i64;
         for item in spec.items.values() {
             if !crate::identifiers::is_valid_spool_item_id(&item.id) {
                 bail!("invalid spool item id `{}`", item.id);
             }
+            seq += 1;
+            id_to_seq.insert(item.id.as_str(), seq);
             let tj = serialize_item_taints_json(item)?;
             i_stmt.execute(params![
+                seq,
                 item.id,
                 item.slug,
                 item.kind,
@@ -154,11 +173,20 @@ fn insert_scopes_and_items(conn: &Connection, spec: &SpoolBuildSpec) -> Result<(
             ])?;
             if item.exported {
                 exported_items += 1;
+                *kind_counts.entry(item.kind.clone()).or_insert(0) += 1;
+                let chapter = extract_locator_chapter(&item.locator);
+                let mut facet_toks = fts_facet_token('k', &item.kind.to_ascii_lowercase());
+                if !chapter.is_empty() {
+                    *chapter_counts.entry(chapter.clone()).or_insert(0) += 1;
+                    facet_toks.push(' ');
+                    facet_toks.push_str(&fts_facet_token('c', &chapter));
+                }
                 fts_stmt.execute(params![
-                    item.id,
+                    seq,
                     item.title,
                     item.aliases_text,
-                    item.statement
+                    item.statement,
+                    facet_toks,
                 ])?;
             } else {
                 vendored_items += 1;
@@ -172,10 +200,20 @@ fn insert_scopes_and_items(conn: &Connection, spec: &SpoolBuildSpec) -> Result<(
             b_stmt.execute(params![b.item_id, b.proof_or_prose, b.notes])?;
         }
     }
-    Ok((exported_items, vendored_items))
+    Ok(InsertedItemsMeta {
+        exported_items,
+        vendored_items,
+        id_to_seq,
+        kind_counts,
+        chapter_counts,
+    })
 }
 
-fn insert_edges_and_retired(conn: &Connection, spec: &SpoolBuildSpec) -> Result<()> {
+fn insert_edges_and_retired(
+    conn: &Connection,
+    spec: &SpoolBuildSpec,
+    id_to_seq: &HashMap<&str, i64>,
+) -> Result<usize> {
     let mut deps = spec.deps.clone();
     deps.sort_by(|a, b| {
         a.from_id
@@ -238,7 +276,7 @@ fn insert_edges_and_retired(conn: &Connection, spec: &SpoolBuildSpec) -> Result<
         }
     }
 
-    // Derived unhashed ranking metadata (in-degree across deps + links, and chapter facet).
+    // Derived unhashed ranking metadata (in-degree across deps + links, kind/chapter facets).
     let mut dep_in: BTreeMap<&str, usize> = BTreeMap::new();
     let mut all_in: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
     for d in &deps {
@@ -254,21 +292,67 @@ fn insert_edges_and_retired(conn: &Connection, spec: &SpoolBuildSpec) -> Result<
             .or_default()
             .insert(l.from_id.as_str());
     }
+    let mut max_in_degree = 0usize;
     {
         let mut stmt = conn.prepare(
-            "INSERT INTO item_rank (item_id, in_degree, dep_in_degree, chapter) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO item_rank (item_id, item_rowid, exported, kind, kind_tier, in_degree, dep_in_degree, chapter) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for item in spec.items.values() {
             let in_deg = all_in.get(item.id.as_str()).map_or(0, |s| s.len());
+            if in_deg > max_in_degree {
+                max_in_degree = in_deg;
+            }
             let d_deg = dep_in.get(item.id.as_str()).copied().unwrap_or(0);
             let chapter = extract_locator_chapter(&item.locator);
+            let item_rowid = id_to_seq.get(item.id.as_str()).copied().unwrap_or(0);
+            let kind_low = item.kind.to_ascii_lowercase();
+            let kind_tier = i64::from(is_minor_browse_kind(&kind_low));
             stmt.execute(params![
                 item.id,
+                item_rowid,
+                i64::from(item.exported),
+                kind_low,
+                kind_tier,
                 i64::try_from(in_deg).unwrap_or(0),
                 i64::try_from(d_deg).unwrap_or(0),
                 chapter
             ])?;
         }
+    }
+    Ok(max_in_degree)
+}
+
+fn insert_derived_manifest_stats(
+    conn: &Connection,
+    meta: &InsertedItemsMeta<'_>,
+    max_in_degree: usize,
+) -> Result<()> {
+    let mut kinds: Vec<(&str, usize)> = meta
+        .kind_counts
+        .iter()
+        .map(|(k, &c)| (k.as_str(), c))
+        .collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let chapters: Vec<(&str, usize)> = meta
+        .chapter_counts
+        .iter()
+        .take(500)
+        .map(|(ch, &c)| (ch.as_str(), c))
+        .collect();
+    let stats = [
+        ("stat_exported_count", meta.exported_items.to_string()),
+        ("stat_vendored_count", meta.vendored_items.to_string()),
+        ("stat_max_in_degree", max_in_degree.to_string()),
+        ("stat_facets_kinds_json", serde_json::to_string(&kinds)?),
+        (
+            "stat_facets_chapters_json",
+            serde_json::to_string(&chapters)?,
+        ),
+    ];
+    let mut stmt = conn.prepare("INSERT INTO manifest (key, value) VALUES (?1, ?2)")?;
+    for (k, v) in stats {
+        stmt.execute(params![k, v])?;
     }
     Ok(())
 }
@@ -300,17 +384,20 @@ pub fn build_spool_file(dest_path: &Path, spec: &SpoolBuildSpec) -> Result<Built
     let (exported_items, vendored_items, content_hash) = {
         let conn = Connection::open(&tmp_path)
             .with_context(|| format!("create temporary spool `{}`", tmp_path.display()))?;
-        conn.pragma_update(None, "page_size", 4096i64)?;
+        conn.pragma_update(None, "page_size", 8192i64)?;
+        conn.pragma_update(None, "cache_size", -262_144i64)?;
         conn.pragma_update(None, "journal_mode", "DELETE")?;
         conn.pragma_update(None, "synchronous", "OFF")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.execute_batch(SPOOL_SCHEMA_SQL)?;
+        conn.execute_batch(SPOOL_SCHEMA_TABLES_SQL)?;
         conn.pragma_update(None, "application_id", SPOOL_APPLICATION_ID)?;
 
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         insert_manifest_kv(&conn, spec)?;
-        let (exp_n, vend_n) = insert_scopes_and_items(&conn, spec)?;
-        insert_edges_and_retired(&conn, spec)?;
+        let items_meta = insert_scopes_and_items(&conn, spec)?;
+        let max_in_degree = insert_edges_and_retired(&conn, spec, &items_meta.id_to_seq)?;
+        insert_derived_manifest_stats(&conn, &items_meta, max_in_degree)?;
+        conn.execute_batch(SPOOL_SCHEMA_INDEXES_SQL)?;
 
         let content_hash = compute_connection_content_hash(&conn)?;
         conn.execute(
@@ -318,9 +405,14 @@ pub fn build_spool_file(dest_path: &Path, spec: &SpoolBuildSpec) -> Result<Built
             params![content_hash],
         )?;
         conn.execute("INSERT INTO fts(fts) VALUES('optimize')", [])?;
+        conn.execute_batch("ANALYZE;")?;
         conn.execute_batch("COMMIT;")?;
         conn.execute_batch("VACUUM;")?;
-        (exp_n, vend_n, content_hash)
+        (
+            items_meta.exported_items,
+            items_meta.vendored_items,
+            content_hash,
+        )
     };
 
     tmp.persist(dest_path)

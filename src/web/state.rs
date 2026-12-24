@@ -10,17 +10,209 @@ pub(crate) const MAX_JOB_LOG_LINES: usize = 4_000;
 pub(crate) const MAX_JOB_LOG_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_PDF_PAGE_CACHE_ENTRIES: usize = 256;
 pub(crate) const MAX_SPOOL_READER_CACHE_ENTRIES: usize = 16;
+const MAX_CONNS_PER_SPOOL: usize = 4;
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
-type CachedSpoolReader = Arc<Mutex<crate::spool::SpoolReader>>;
+struct CancelSlot {
+    cancelled: bool,
+    handles: Vec<(u64, rusqlite::InterruptHandle)>,
+    next_id: u64,
+}
+
+/// Shared cancellation handle passed from an Axum async handler into `spawn_blocking` SQLite
+/// workers. Dropping the owning `RequestCancelGuard` interrupts every registered SQLite query.
+#[derive(Clone)]
+pub(crate) struct RequestCancelToken(Arc<Mutex<CancelSlot>>);
+
+impl RequestCancelToken {
+    pub(crate) fn new() -> (Self, RequestCancelGuard) {
+        let token = Self(Arc::new(Mutex::new(CancelSlot {
+            cancelled: false,
+            handles: Vec::new(),
+            next_id: 1,
+        })));
+        let guard = RequestCancelGuard {
+            token: token.clone(),
+            armed: true,
+        };
+        (token, guard)
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+
+    pub(crate) fn register(&self, handle: rusqlite::InterruptHandle) -> Option<ActiveSqlGuard> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.cancelled {
+            return None;
+        }
+        let id = slot.next_id;
+        slot.next_id = slot.next_id.wrapping_add(1);
+        slot.handles.push((id, handle));
+        Some(ActiveSqlGuard {
+            token: self.clone(),
+            id,
+        })
+    }
+}
+
+/// Armed on the async request future; if Axum drops the future (browser abort/disconnect),
+/// immediately calls `sqlite3_interrupt` on every active connection for this request.
+pub(crate) struct RequestCancelGuard {
+    token: RequestCancelToken,
+    armed: bool,
+}
+
+impl RequestCancelGuard {
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RequestCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let handles = {
+            let mut slot = self.token.0.lock().unwrap_or_else(|e| e.into_inner());
+            slot.cancelled = true;
+            std::mem::take(&mut slot.handles)
+        };
+        for (_, h) in handles {
+            h.interrupt();
+        }
+    }
+}
+
+/// RAII guard unregistering a connection's `InterruptHandle` before the connection returns to
+/// the pool, eliminating any race where a late drop could interrupt the next borrower.
+pub(crate) struct ActiveSqlGuard {
+    token: RequestCancelToken,
+    id: u64,
+}
+
+impl Drop for ActiveSqlGuard {
+    fn drop(&mut self) {
+        let mut slot = self.token.0.lock().unwrap_or_else(|e| e.into_inner());
+        slot.handles.retain(|(hid, _)| *hid != self.id);
+    }
+}
+
+/// Per-spool pool of lazy read-only SQLite connections sharing one `Arc<SpoolShared>` cache.
+pub(crate) struct SpoolConnPool {
+    blob_path: PathBuf,
+    shared: Arc<crate::spool::SpoolShared>,
+    idle: Mutex<Vec<crate::spool::SpoolReader>>,
+    conns_sem: Arc<tokio::sync::Semaphore>,
+    facets_sem: Arc<tokio::sync::Semaphore>,
+}
+
+/// Checked-out read-only SQLite connection; returns itself to `SpoolConnPool::idle` on drop.
+pub(crate) struct PooledSpoolReader {
+    pool: Arc<SpoolConnPool>,
+    reader: Option<crate::spool::SpoolReader>,
+    _conn_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _facets_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl std::ops::Deref for PooledSpoolReader {
+    type Target = crate::spool::SpoolReader;
+
+    fn deref(&self) -> &Self::Target {
+        self.reader
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("PooledSpoolReader reader always present until drop"))
+    }
+}
+
+impl Drop for PooledSpoolReader {
+    fn drop(&mut self) {
+        if let Some(r) = self.reader.take() {
+            let mut idle = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < MAX_CONNS_PER_SPOOL {
+                idle.push(r);
+            }
+        }
+    }
+}
+
+impl SpoolConnPool {
+    fn new(blob_path: PathBuf, first: crate::spool::SpoolReader) -> Self {
+        let shared = first.shared();
+        Self {
+            blob_path,
+            shared,
+            idle: Mutex::new(vec![first]),
+            conns_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONNS_PER_SPOOL)),
+            facets_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
+    pub(crate) async fn checkout(
+        self: &Arc<Self>,
+        is_facets: bool,
+    ) -> anyhow::Result<PooledSpoolReader> {
+        let facets_permit = if is_facets {
+            Some(
+                Arc::clone(&self.facets_sem)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("spool facets semaphore closed"))?,
+            )
+        } else {
+            None
+        };
+        let conn_permit = Arc::clone(&self.conns_sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("spool connection semaphore closed"))?;
+        let popped = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let reader = match popped {
+            Some(r) => r,
+            None => {
+                let path = self.blob_path.clone();
+                let shared = Arc::clone(&self.shared);
+                tokio::task::spawn_blocking(move || {
+                    crate::spool::SpoolReader::open_with_shared(&path, shared)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("open pooled spool reader task failed: {e}"))??
+            }
+        };
+        Ok(PooledSpoolReader {
+            pool: Arc::clone(self),
+            reader: Some(reader),
+            _conn_permit: Some(conn_permit),
+            _facets_permit: facets_permit,
+        })
+    }
+
+    pub(crate) fn checkout_blocking(self: &Arc<Self>) -> anyhow::Result<PooledSpoolReader> {
+        let popped = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let reader = match popped {
+            Some(r) => r,
+            None => crate::spool::SpoolReader::open_with_shared(
+                &self.blob_path,
+                Arc::clone(&self.shared),
+            )?,
+        };
+        Ok(PooledSpoolReader {
+            pool: Arc::clone(self),
+            reader: Some(reader),
+            _conn_permit: None,
+            _facets_permit: None,
+        })
+    }
+}
 
 struct SpoolReaderCacheInner {
-    map: HashMap<String, CachedSpoolReader>,
+    map: HashMap<String, Arc<SpoolConnPool>>,
     lru: VecDeque<String>,
 }
 
-/// Bounded LRU cache of read-only SQLite `.spool` readers keyed by `file_sha256`.
-/// Keeps SQLite mmap and page caches warm across repeated search/suggest/navigation calls.
+/// Bounded LRU cache of per-spool read-only SQLite connection pools keyed by `file_sha256`.
 pub(crate) struct SpoolReaderCache {
     max_entries: usize,
     inner: Mutex<SpoolReaderCacheInner>,
@@ -37,11 +229,11 @@ impl SpoolReaderCache {
         }
     }
 
-    pub(crate) fn get_or_open(
+    pub(crate) fn get_or_open_pool(
         &self,
         sha256: &str,
         blob_path: &std::path::Path,
-    ) -> anyhow::Result<CachedSpoolReader> {
+    ) -> anyhow::Result<Arc<SpoolConnPool>> {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.map.get(sha256).cloned() {
@@ -52,34 +244,100 @@ impl SpoolReaderCache {
                 return Ok(existing);
             }
         }
-        let opened = Arc::new(Mutex::new(crate::spool::SpoolReader::open(blob_path)?));
+        let first = crate::spool::SpoolReader::open(blob_path)?;
+        let pool = Arc::new(SpoolConnPool::new(blob_path.to_path_buf(), first));
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.map.get(sha256).cloned() {
             return Ok(existing);
         }
-        guard.map.insert(sha256.to_string(), Arc::clone(&opened));
+        guard.map.insert(sha256.to_string(), Arc::clone(&pool));
         guard.lru.push_back(sha256.to_string());
         while guard.lru.len() > self.max_entries {
             if let Some(evicted) = guard.lru.pop_front() {
                 guard.map.remove(&evicted);
             }
         }
-        Ok(opened)
+        Ok(pool)
+    }
+
+    pub(crate) fn pool_for_mounted(
+        &self,
+        spools: &crate::model::SpoolWorkspaceState,
+        mount: &str,
+    ) -> anyhow::Result<Option<Arc<SpoolConnPool>>> {
+        let Some(m) = spools.get_mount(mount) else {
+            return Ok(None);
+        };
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.map.get(&m.file_sha256).cloned() {
+                if let Some(pos) = guard.lru.iter().position(|k| k == &m.file_sha256) {
+                    guard.lru.remove(pos);
+                }
+                guard.lru.push_back(m.file_sha256.clone());
+                return Ok(Some(existing));
+            }
+        }
+        let Some(blob) = crate::spool::find_hydrated_spool_blob(&m.file_sha256) else {
+            return Ok(None);
+        };
+        self.get_or_open_pool(&m.file_sha256, &blob).map(Some)
     }
 
     pub(crate) fn open_mounted(
         &self,
         spools: &crate::model::SpoolWorkspaceState,
         mount: &str,
-    ) -> anyhow::Result<Option<CachedSpoolReader>> {
-        let Some(m) = spools.get_mount(mount) else {
+    ) -> anyhow::Result<Option<PooledSpoolReader>> {
+        let Some(pool) = self.pool_for_mounted(spools, mount)? else {
             return Ok(None);
         };
-        let Some(blob) = crate::spool::find_hydrated_spool_blob(&m.file_sha256) else {
-            return Ok(None);
-        };
-        self.get_or_open(&m.file_sha256, &blob).map(Some)
+        pool.checkout_blocking().map(Some)
     }
+}
+
+struct SpoolStateCacheEntry {
+    fp: u64,
+    state: Arc<crate::model::SpoolWorkspaceState>,
+}
+
+fn spools_state_fingerprint(root: &std::path::Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let hash_meta = |hasher: &mut std::collections::hash_map::DefaultHasher,
+                     p: &std::path::Path| {
+        if let Ok(md) = std::fs::symlink_metadata(p) {
+            true.hash(hasher);
+            md.len().hash(hasher);
+            if let Ok(mt) = md.modified()
+                && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+            {
+                dur.as_secs().hash(hasher);
+                dur.subsec_nanos().hash(hasher);
+            }
+        } else {
+            false.hash(hasher);
+        }
+    };
+    hash_meta(&mut h, &root.join("spools.toml"));
+    let pins_dir = root.join(".evidence").join("_spools");
+    if let Ok(rd) = std::fs::read_dir(&pins_dir) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| {
+                std::path::Path::new(n)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            name.hash(&mut h);
+            hash_meta(&mut h, &pins_dir.join(&name));
+        }
+    }
+    h.finish()
 }
 
 struct PdfPageCacheInner {
@@ -524,6 +782,7 @@ pub struct AppState {
     pub last_probe: Mutex<Option<crate::sync::UpstreamProbe>>,
     pub(crate) pdf_page_cache: PdfPageCache,
     pub(crate) spool_readers: SpoolReaderCache,
+    spool_state_cache: Mutex<Option<SpoolStateCacheEntry>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: crate::subprocess::ActiveTaskTracker,
     workspace_cache: Mutex<WorkspaceCacheState>,
@@ -562,6 +821,7 @@ impl AppState {
             last_probe: Mutex::new(None),
             pdf_page_cache: PdfPageCache::new(MAX_PDF_PAGE_CACHE_ENTRIES),
             spool_readers: SpoolReaderCache::new(MAX_SPOOL_READER_CACHE_ENTRIES),
+            spool_state_cache: Mutex::new(None),
             shutdown_tx,
             bg_tasks,
             workspace_cache: Mutex::new(WorkspaceCacheState {
@@ -639,6 +899,37 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         cache.epoch = cache.epoch.wrapping_add(1);
         cache.entry = None;
+        *self
+            .spool_state_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Lightweight spool-only workspace state cache (`spools.toml` + `.evidence/_spools/*.json`
+    /// `lstat` fingerprint only, bypassing full workspace directory walks on every search keystroke).
+    pub(crate) fn cached_spools_state(&self) -> Arc<crate::model::SpoolWorkspaceState> {
+        let fp = spools_state_fingerprint(&self.root);
+        {
+            let guard = self
+                .spool_state_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.fp == fp
+            {
+                return Arc::clone(&entry.state);
+            }
+        }
+        let loaded = Arc::new(crate::spool::load_spools_workspace_state(&self.root));
+        let mut guard = self
+            .spool_state_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(SpoolStateCacheEntry {
+            fp,
+            state: Arc::clone(&loaded),
+        });
+        loaded
     }
 
     pub(crate) async fn cached_workspace(&self) -> anyhow::Result<Arc<CachedWorkspace>> {
