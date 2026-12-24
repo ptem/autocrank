@@ -793,12 +793,82 @@
     return sp.innerHTML;
   }
 
-  function layoutDiagram(canvas, model, macros, extraOrigins) {
-    var cRect = canvas.getBoundingClientRect();
-    if (!cRect.width || !cRect.height) return false;
+  function applyDynamicGridTracks(canvas, model, macros, extraOrigins) {
+    var grid = canvas.querySelector(".ac-cd-grid");
+    var labelLayer = canvas.querySelector(".ac-cd-labels");
+    if (!grid || !labelLayer) return;
+    var colGaps = [];
+    for (var c = 0; c < Math.max(0, model.cols - 1); c++) colGaps.push(54);
+    var rowGaps = [];
+    for (var r = 0; r < Math.max(0, model.rows - 1); r++) rowGaps.push(46);
+
+    labelLayer.innerHTML = "";
+    model.arrows.forEach(function (a) {
+      if (!a.labels || !a.labels.length || a.style === "twocell") return;
+      var maxW = 0, maxH = 0;
+      a.labels.forEach(function (lb) {
+        if (!lb.text) return;
+        var probe = document.createElement("div");
+        probe.className = "ac-cd-label";
+        probe.style.visibility = "hidden";
+        probe.style.left = "0px";
+        probe.style.top = "0px";
+        probe.innerHTML = renderTexHtml(lb.text, macros, extraOrigins);
+        labelLayer.appendChild(probe);
+        var pr = probe.getBoundingClientRect();
+        if (pr.width > maxW) maxW = pr.width;
+        if (pr.height > maxH) maxH = pr.height;
+      });
+      var dc = Math.abs((a.c2 || 0) - (a.c1 || 0));
+      var dr = Math.abs((a.r2 || 0) - (a.r1 || 0));
+      if (dc > 0 && maxW > 0) {
+        var minC = Math.min(a.c1, a.c2);
+        var needC = Math.min(440, Math.ceil((maxW + 36) / dc));
+        for (var ci = minC; ci < minC + dc && ci < colGaps.length; ci++) {
+          if (needC > colGaps[ci]) colGaps[ci] = needC;
+        }
+      }
+      if (dr > 0 && maxH > 0) {
+        var minR = Math.min(a.r1, a.r2);
+        var needR = Math.min(220, Math.ceil((maxH + 30) / dr));
+        for (var ri = minR; ri < minR + dr && ri < rowGaps.length; ri++) {
+          if (needR > rowGaps[ri]) rowGaps[ri] = needR;
+        }
+      }
+    });
+    labelLayer.innerHTML = "";
+
+    var colTracks = [];
+    for (var ct = 0; ct < model.cols; ct++) {
+      colTracks.push("auto");
+      if (ct < colGaps.length) colTracks.push(colGaps[ct] + "px");
+    }
+    var rowTracks = [];
+    for (var rt = 0; rt < model.rows; rt++) {
+      rowTracks.push("auto");
+      if (rt < rowGaps.length) rowTracks.push(rowGaps[rt] + "px");
+    }
+    grid.style.columnGap = "0px";
+    grid.style.rowGap = "0px";
+    grid.style.gridTemplateColumns = colTracks.join(" ");
+    grid.style.gridTemplateRows = rowTracks.join(" ");
+  }
+
+  function layoutDiagram(canvas, model, macros, extraOrigins, isRepass) {
+    if (!isRepass) {
+      canvas.style.paddingTop = "";
+      canvas.style.paddingBottom = "";
+    }
+    var initRect = canvas.getBoundingClientRect();
+    if (!initRect.width || !initRect.height) return false;
     var svg = canvas.querySelector(".ac-cd-svg");
     var labelLayer = canvas.querySelector(".ac-cd-labels");
     if (!svg || !labelLayer) return false;
+    if (!isRepass) {
+      applyDynamicGridTracks(canvas, model, macros, extraOrigins);
+    }
+    var cRect = canvas.getBoundingClientRect();
+    if (!cRect.width || !cRect.height) return false;
     svg.setAttribute("width", String(Math.ceil(cRect.width)));
     svg.setAttribute("height", String(Math.ceil(cRect.height)));
     svg.setAttribute("viewBox", "0 0 " + Math.ceil(cRect.width) + " " + Math.ceil(cRect.height));
@@ -1002,11 +1072,32 @@
           var nx = lnx * dirSign;
           var ny = lny * dirSign;
           var pad = (Math.abs(nx) * (lbRect.width / 2) + Math.abs(ny) * (lbRect.height / 2)) + 6;
+          var shaftLen = Math.hypot(ex - sx, ey - sy);
+          if (Math.abs(ny) > 0.5 && lbRect.width > shaftLen - 8) {
+            var minClear = Math.max(b1.hh, b2.hh) + (lbRect.height / 2) + 4;
+            if (pad * Math.abs(ny) < minClear) pad = minClear / Math.abs(ny);
+          }
           el.style.left = (px + nx * pad).toFixed(1) + "px";
           el.style.top = (py + ny * pad).toFixed(1) + "px";
         }
       });
     });
+    if (!isRepass) {
+      var topOver = 0, botOver = 0;
+      labelLayer.querySelectorAll(".ac-cd-label").forEach(function (el) {
+        var lr = el.getBoundingClientRect();
+        if (lr.top < cRect.top + 4) topOver = Math.max(topOver, Math.ceil(cRect.top + 4 - lr.top));
+        if (lr.bottom > cRect.bottom - 4) botOver = Math.max(botOver, Math.ceil(lr.bottom - (cRect.bottom - 4)));
+      });
+      if (topOver > 0 || botOver > 0) {
+        var cs = window.getComputedStyle(canvas);
+        var curTop = parseFloat(cs.paddingTop) || 20;
+        var curBot = parseFloat(cs.paddingBottom) || 20;
+        if (topOver > 0) canvas.style.paddingTop = Math.ceil(curTop + topOver + 4) + "px";
+        if (botOver > 0) canvas.style.paddingBottom = Math.ceil(curBot + botOver + 4) + "px";
+        return layoutDiagram(canvas, model, macros, extraOrigins, true);
+      }
+    }
     return true;
   }
 
@@ -1066,6 +1157,8 @@
         cell.className = "ac-cd-node";
         cell.setAttribute("data-r", String(r));
         cell.setAttribute("data-c", String(c));
+        cell.style.gridRow = String(2 * r + 1);
+        cell.style.gridColumn = String(2 * c + 1);
         var tex = (model.grid[r] && model.grid[r][c]) || "";
         if (tex) cell.innerHTML = renderTexHtml(tex, macros, extraOrigins);
         grid.appendChild(cell);

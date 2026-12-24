@@ -127,6 +127,9 @@
       mount._acExtraOrigins = origins;
     }
     window.Autocrank.renderMath(root, macros, origins);
+    if (typeof window.Autocrank.syncNotationToggles === "function") {
+      window.Autocrank.syncNotationToggles();
+    }
   }
 
   function readEmbeddedState(dlg) {
@@ -172,7 +175,7 @@
     });
     var expBtn = dlg.querySelector('[data-cm-act="toggle-expand"]');
     if (expBtn) {
-      var expandable = name === "diff" || name === "referee" || name === "lean";
+      var expandable = name === "preview" || name === "diff" || name === "referee" || name === "lean";
       expBtn.hidden = !expandable;
       if (!expandable) expandedRight = false;
       expBtn.textContent = expandedRight ? "Split" : "Expand";
@@ -560,6 +563,9 @@
     // Intercept native <dialog> Escape cancel so layered Escape & dirty guards never drop drafts.
     dlg.addEventListener("cancel", function (ev) {
       ev.preventDefault();
+      if (typeof window.Autocrank.dismissSymPop === "function" && window.Autocrank.dismissSymPop()) {
+        return;
+      }
       var unlockSlot = dlg.querySelector('[data-cm-unlock-slot="1"]');
       var ed = editorApi();
       if (ed && ed.handleEscapeBeforeUnlock && ed.handleEscapeBeforeUnlock(dlg)) return;
@@ -570,6 +576,9 @@
       }
       if (ed && ed.handleEscapeAfterUnlock && ed.handleEscapeAfterUnlock(dlg)) return;
       if (dlg.open) dlg.close();
+    });
+    dlg.addEventListener("close", function () {
+      if (typeof window.Autocrank.dismissSymPop === "function") window.Autocrank.dismissSymPop();
     });
 
     domApi().bindDialog(dlg, {

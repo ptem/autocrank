@@ -338,7 +338,7 @@ pub fn page_shell(
                 .is_some_and(|s| !s.is_empty())
         });
     let notation_toggle_html = if has_expandable {
-        r#"<button type="button" id="ac-notation-toggle" class="btn-topbar-notation" aria-pressed="false" title="Toggle compact or expanded math notation (Shift+E)"><span class="notation-glyph" aria-hidden="true">&harr;</span><span class="notation-label">Compact</span></button><span class="vsep"></span>"#
+        r#"<button type="button" id="ac-notation-toggle" class="btn-topbar-notation" data-ac-notation-toggle="1" aria-pressed="false" title="Toggle compact or expanded math notation (Shift+E)"><span class="notation-glyph" aria-hidden="true">&harr;</span><span class="notation-prefix">Notation: </span><span class="notation-label">Compact</span></button><span class="vsep"></span>"#
     } else {
         ""
     };

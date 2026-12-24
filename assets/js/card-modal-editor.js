@@ -696,7 +696,10 @@
     var prevNoteDraft = (editMode === "note" && draft) ? draft.notes : null;
     if (!savedReadHtml) {
       var docCol = dlg.querySelector("[data-cm-doc-col]");
-      if (docCol) savedReadHtml = docCol.innerHTML;
+      if (docCol) {
+        savedReadHtml = docCol.innerHTML;
+        docCol.dataset.acSavedMode = document.documentElement.getAttribute("data-notation-mode") || "compact";
+      }
     }
 
     editMode = mode;
@@ -770,7 +773,12 @@
     if (docCol && savedReadHtml !== null) {
       docCol.classList.remove("is-editing");
       docCol.innerHTML = savedReadHtml;
-      if (cm().renderMathIn) cm().renderMathIn(docCol);
+      var curMode = document.documentElement.getAttribute("data-notation-mode") || "compact";
+      if (docCol.dataset.acSavedMode !== curMode && typeof window.Autocrank.rerenderMathIn === "function") {
+        window.Autocrank.rerenderMathIn(docCol);
+      } else if (cm().renderMathIn) {
+        cm().renderMathIn(docCol);
+      }
     }
     savedReadHtml = null;
     updateFootSlots(dlg);

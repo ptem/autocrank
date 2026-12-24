@@ -238,9 +238,19 @@ fn render_header(ctx: &CardModalCtx<'_>, is_static_page: bool) -> String {
         format!(r#"<h2 class="cm-title" id="card-modal-title">{title_esc}</h2>"#)
     };
 
+    let has_expandable = ctx
+        .ws
+        .effective_conventions(&ctx.td.slug)
+        .values()
+        .any(|(cv, _, _)| cv.normalized_expanded_tex().is_some());
+    let notation_btn = if has_expandable {
+        r#"<button type="button" class="btn ctrl-sm ghost btn-topbar-notation" data-ac-notation-toggle="1" aria-pressed="false" title="Toggle compact or expanded math notation (Shift+E)"><span class="notation-glyph" aria-hidden="true">&harr;</span><span class="notation-label">Compact</span></button>"#
+    } else {
+        ""
+    };
     let head_acts = if is_static_page {
         format!(
-            r#"<a class="btn ctrl-sm ghost" href="/t/{t_esc}/graph" title="Open Board">Board</a>"#
+            r#"{notation_btn}<a class="btn ctrl-sm ghost" href="/t/{t_esc}/graph" title="Open Board">Board</a>"#
         )
     } else {
         let edit_btn = if !ctx.mode.is_read_only() {
@@ -252,7 +262,7 @@ fn render_header(ctx: &CardModalCtx<'_>, is_static_page: bool) -> String {
             r#"<a class="btn ctrl-sm ghost" href="/t/{t_esc}/graph?select={c_esc}" data-cm-show-board="1" title="Focus this card on the Board">Show on Board</a>"#
         );
         format!(
-            r#"{edit_btn}{show_board}<button type="button" class="btn ctrl-sm ghost cm-close-btn" data-cm-close="1" aria-label="Close card modal" title="Close (Esc)">&times;</button>"#
+            r#"{notation_btn}{edit_btn}{show_board}<button type="button" class="btn ctrl-sm ghost cm-close-btn" data-cm-close="1" aria-label="Close card modal" title="Close (Esc)">&times;</button>"#
         )
     };
 

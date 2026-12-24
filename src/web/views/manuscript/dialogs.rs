@@ -148,7 +148,7 @@ pub(super) fn render_manuscript_dialogs(
         out.push_str(&format!(
             r##"<dialog id="ms-format-dialog" class="confirm-dialog ms-modal-wide" aria-labelledby="ms-format-title">
   <h2 id="ms-format-title">Paper formatting ({slug_esc})</h2>
-  <p class="small muted">Overrides project and global paper defaults for this manuscript only. Saving refreshes the fenced preamble without touching prose or cards.</p>
+  <p class="small muted">Overrides project and global paper layout defaults for this manuscript, and sets compiled preamble notation independently of the browser reading toggle. Saving refreshes the fenced preamble without touching prose or cards.</p>
   <form method="post" action="/manuscript/{slug_esc}/format" id="ms-format-form" class="form-stack" data-no-dirty="1">
     <input type="hidden" name="csrf" value="{csrf}" />
     <div class="ms-fmt-grid">
@@ -170,10 +170,10 @@ pub(super) fn render_manuscript_dialogs(
       <label>Bibliography style
         <select name="bib_style">{bib_opts}</select>
       </label>
-      <label>Preamble notation
+      <label>Compiled preamble notation
         <select name="notation">
-          <option value="compact"{not_compact_sel}>Compact (short macro symbols)</option>
-          <option value="expanded"{not_expanded_sel}>Expanded (full expanded_tex macros)</option>
+          <option value="compact"{not_compact_sel}>Compact (short shorthand macros)</option>
+          <option value="expanded"{not_expanded_sel}>Expanded (full expanded notation)</option>
         </select>
       </label>
     </div>
