@@ -528,3 +528,56 @@ fn crystallize_rejects_path_traversal_slugs_and_tampered_fig_rev_index() {
         "got: {rev_err}"
     );
 }
+
+#[test]
+fn route_snippet_preserves_multiline_indentation_and_strips_note_links_cleanly() {
+    let raw = "  Let $G$ be finite.\n  - Step 1: check [my trail](notes/explore-a.md).\n  - Step 2: avoid DEAD:bad-try and notes/scratch.md, then conclude.\n  End.";
+    let routed = route_snippet_for_single_card(raw);
+    assert!(
+        routed.statement.starts_with("  Let $G$ be finite.\n"),
+        "clean indented line must stay verbatim: {:?}",
+        routed.statement
+    );
+    assert!(
+        !routed.statement.contains("[my trail]("),
+        "whole markdown note link must be stripped: {:?}",
+        routed.statement
+    );
+    assert!(
+        !routed.statement.contains("notes/explore-a.md")
+            && !routed.statement.contains("notes/scratch.md")
+            && !routed.statement.contains("DEAD:bad-try"),
+        "forbidden tokens must be stripped: {:?}",
+        routed.statement
+    );
+    assert!(
+        routed.statement.contains("  - Step 1: check .")
+            || routed.statement.contains("  - Step 1: check."),
+        "indentation and trailing punctuation should survive: {:?}",
+        routed.statement
+    );
+    assert!(
+        routed.statement.ends_with("  End."),
+        "final line must be preserved verbatim: {:?}",
+        routed.statement
+    );
+    assert_eq!(routed.routed_tokens.len(), 3);
+
+    // Earlier brackets (math intervals, indexing, wikilinks) on the same line must not be swallowed.
+    let with_interval =
+        "For $x \\in [0, 1]$ and [[other-card]], see [my trail](notes/explore-a.md).";
+    let routed_interval = route_snippet_for_single_card(with_interval);
+    assert!(
+        routed_interval
+            .statement
+            .contains("For $x \\in [0, 1]$ and [[other-card]]"),
+        "math interval and wikilink before a note link must survive intact: {:?}",
+        routed_interval.statement
+    );
+    assert!(
+        !routed_interval.statement.contains("notes/explore-a.md")
+            && !routed_interval.statement.contains("[my trail]"),
+        "note link must still be stripped: {:?}",
+        routed_interval.statement
+    );
+}

@@ -211,12 +211,23 @@ pub async fn save_note_handler(
             return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
     };
-    if crate::merkle::sha256_bytes(&existing) != form.expected_sha256 {
-        return save_err_response(
-            &headers,
-            StatusCode::CONFLICT,
-            "Note changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.",
-        );
+    let disk_sha = crate::merkle::sha256_bytes(&existing);
+    if disk_sha != form.expected_sha256 {
+        let msg = "Note changed on disk since you opened it (possibly by an agent). Review the diff, overwrite, or reload.";
+        if wants_json(&headers) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "conflict": true,
+                    "error": msg,
+                    "disk_sha256": disk_sha,
+                    "disk_raw": String::from_utf8_lossy(&existing),
+                })),
+            )
+                .into_response();
+        }
+        return save_err_response(&headers, StatusCode::CONFLICT, msg);
     }
     let normalized = form.raw_text.replace("\r\n", "\n");
     if let Err(e) = crate::workspace::atomic_write_bytes(&path, normalized.as_bytes()) {
@@ -876,13 +887,21 @@ pub async fn set_trail_status_handler(
             "expected_sha256 is required when flushing unsaved edits",
         );
     }
+    let disk_sha = crate::merkle::sha256_bytes(&bytes);
     if let Some(want) = req.expected_sha256.as_deref().filter(|s| !s.is_empty())
-        && crate::merkle::sha256_bytes(&bytes) != want
+        && disk_sha != want
     {
-        return json_error(
+        return (
             StatusCode::CONFLICT,
-            "note changed on disk; save or reload first",
-        );
+            Json(serde_json::json!({
+                "ok": false,
+                "conflict": true,
+                "error": "note changed on disk; save or reload first",
+                "disk_sha256": disk_sha,
+                "disk_raw": String::from_utf8_lossy(&bytes),
+            })),
+        )
+            .into_response();
     }
     let raw_owned = match req.raw_trail_buffer {
         Some(buf) => buf.replace("\r\n", "\n"),

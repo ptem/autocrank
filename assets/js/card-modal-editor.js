@@ -519,19 +519,17 @@
     var body = dlg && dlg.querySelector("#cm-diff-body");
     if (!st || !draft || !body || !conflictDiskRaw) return;
     var mine = editMode === "raw" ? draft.raw : synthesizeRawMd(st, draft);
-    var diskLines = conflictDiskRaw.replace(/\r\n/g, "\n").split("\n");
-    var myLines = mine.replace(/\r\n/g, "\n").split("\n");
-    var maxN = Math.max(diskLines.length, myLines.length);
+    var ops = cm().domApi().diffLines(conflictDiskRaw, mine);
     if (cm().invalidateDiff) cm().invalidateDiff();
     var out = ['<div class="diff-meta"><strong>Draft vs. disk conflict</strong> &middot; <code>cards/' + esc(st.card) + '.md</code></div><div class="diff-view cm-diff-view">'];
-    for (var i = 0; i < maxN; i++) {
-      var a = i < diskLines.length ? diskLines[i] : null;
-      var b = i < myLines.length ? myLines[i] : null;
-      if (a === b) {
-        out.push('<div class="diff-line"> ' + esc(a) + "</div>");
+    for (var i = 0; i < ops.length; i++) {
+      var op = ops[i];
+      if (op.kind === "eq") {
+        out.push('<div class="diff-line"> ' + esc(op.text) + "</div>");
+      } else if (op.kind === "del") {
+        out.push('<div class="diff-line diff-del">- (disk) ' + esc(op.text) + "</div>");
       } else {
-        if (a !== null) out.push('<div class="diff-line diff-del">- (disk) ' + esc(a) + "</div>");
-        if (b !== null) out.push('<div class="diff-line diff-add">+ (draft) ' + esc(b) + "</div>");
+        out.push('<div class="diff-line diff-add">+ (draft) ' + esc(op.text) + "</div>");
       }
     }
     out.push("</div>");

@@ -1065,4 +1065,59 @@ async fn calm_lab_upload_ac_index_trail_meta_and_closure_brief() {
         .get_ok("/t/t1/notes/brief?file=explore-calm.md&mode=questions")
         .await;
     assert!(qs.contains("Does spectral gap persist?"));
+
+    // 7. Stale SHA returns structured 409 JSON with disk_sha256 and disk_raw for inline diffing.
+    let stale_save = app
+        .post_form_json(
+            "/t/t1/notes/save",
+            &format!(
+                "csrf={}&file=explore-calm.md&expected_sha256=deadbeef&raw_text=My+local+edit",
+                app.state.csrf_token
+            ),
+        )
+        .await;
+    assert_eq!(stale_save.status(), StatusCode::CONFLICT);
+    let stale_save_json = TestApp::body_json(stale_save).await;
+    assert_eq!(stale_save_json["conflict"], true);
+    assert_eq!(stale_save_json["disk_raw"].as_str(), Some(updated.as_str()));
+    assert_eq!(
+        stale_save_json["disk_sha256"].as_str(),
+        Some(crate::merkle::sha256_bytes(updated.as_bytes()).as_str())
+    );
+
+    let stale_status = app
+        .post_json(
+            "/t/t1/notes/status",
+            r#"{"file":"explore-calm.md","status":"succeeded","expected_sha256":"deadbeef"}"#,
+        )
+        .await;
+    assert_eq!(stale_status.status(), StatusCode::CONFLICT);
+    let stale_status_json = TestApp::body_json(stale_status).await;
+    assert_eq!(stale_status_json["conflict"], true);
+    assert_eq!(
+        stale_status_json["disk_raw"].as_str(),
+        Some(updated.as_str())
+    );
+
+    // 8. Excerpt with frontmatter `erratum` (and empty `## Notes`) triggers Lab touchpoint alert.
+    let ex_dir = root.join("library/excerpts/demo-src");
+    fs::create_dir_all(&ex_dir).unwrap();
+    fs::write(
+        root.join("library/index.toml"),
+        "[[source]]\nid = \"demo-src\"\ncitation = \"Demo Source\"\nkind = \"paper\"\nprovenance = \"manual\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ex_dir.join("thm1.md"),
+        "+++\ntitle = \"Demo Theorem\"\nlocator = \"Thm 1\"\nerratum = \"Sign typo in eq (2)\"\n+++\n\n## Statement\n\n$x = 1$.\n",
+    )
+    .unwrap();
+    let trail_with_ex = format!("{updated}\nSee [[demo-src#thm1]].\n");
+    fs::write(&trail_path, &trail_with_ex).unwrap();
+    let app2 = TestApp::local_edit(root);
+    let lab_html = app2.get_ok("/t/t1/notes?file=explore-calm.md").await;
+    assert!(
+        lab_html.contains("demo-src#thm1") && lab_html.contains("Erratum: Sign typo in eq (2)"),
+        "Lab touchpoints must flag excerpts with frontmatter erratum"
+    );
 }

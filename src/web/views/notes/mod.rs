@@ -396,10 +396,10 @@ fn render_manuscript_note_main(
         )
     } else {
         format!(
-            r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col" data-save-form="1" data-inline-save="1" data-dirty-scope="notes">
+            r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col" data-save-form="1" data-dirty-scope="notes">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
-  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
+  <input type="hidden" id="lab-expected-sha" name="expected_sha256" value="{raw_sha}" />
   <div class="col-bar">
     <span><code>notes/{f_esc}</code></span>
     <div style="display:flex;gap:6px">{macros_btn}{compile_btn}<button type="submit" class="primary">{save_label}</button></div>
@@ -564,12 +564,12 @@ fn render_markdown_note_main(ctx: MarkdownMainCtx<'_>) -> (String, String) {
         )
     } else {
         let raw_toml_btn = if is_explore {
-            r#"<button type="button" class="lab-mini-btn" id="lab-raw-toml-btn" title="Show or hide +++ trail frontmatter">Raw TOML</button>"#
+            r#"<button type="button" class="lab-mini-btn" id="lab-raw-toml-btn" title="Jump to +++ trail frontmatter">Frontmatter</button>"#
         } else {
             ""
         };
         format!(
-            r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="preview" data-save-form="1" data-inline-save="1" data-dirty-scope="notes">
+            r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="preview" data-save-form="1" data-dirty-scope="notes">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
   <input type="hidden" name="expected_sha256" id="lab-expected-sha" value="{raw_sha}" />
@@ -1209,11 +1209,13 @@ pub fn render_notes_workbench(req: NotesViewReq<'_>) -> String {
     <div id="lab-conflict-bar" class="lab-conflict-bar" role="alert" hidden>
       <span>Trail changed on disk while you had unsaved edits.</span>
       <div class="lab-banner-actions">
-        <button type="button" class="lab-mini-btn" id="lab-conflict-keep">Keep mine</button>
-        <button type="button" class="lab-mini-btn" id="lab-conflict-take">Take disk</button>
-        <button type="button" class="lab-mini-btn" id="lab-conflict-diff">Copy diff</button>
+        <button type="button" class="lab-mini-btn" id="lab-conflict-diff">View disk diff</button>
+        <button type="button" class="lab-mini-btn" id="lab-conflict-keep">Overwrite disk (keep mine)</button>
+        <button type="button" class="lab-mini-btn" id="lab-conflict-copy">Copy local buffer</button>
+        <button type="button" class="lab-mini-btn" id="lab-conflict-take">Discard &amp; reload</button>
       </div>
     </div>
+    <div id="lab-conflict-diff-body" class="lab-conflict-diff" hidden></div>
     <div id="lab-receipt-bar" class="lab-receipt-bar" role="status" hidden></div>
     {flash_html}
     <div class="center-body">{center_main}</div>

@@ -316,8 +316,44 @@ pub struct RoutedSnippet {
     pub routed_tokens: Vec<String>,
 }
 
+fn strip_forbidden_markdown_links(
+    line: &str,
+    routed_tokens: &mut Vec<String>,
+    notes_lines: &mut Vec<String>,
+) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(lb) = rest.find('[') {
+        out.push_str(&rest[..lb]);
+        let after_lb = &rest[lb + 1..];
+        if let Some(rb) = after_lb.find("](")
+            && !after_lb[..rb].contains(['[', ']'])
+        {
+            let after_lp = &after_lb[rb + 2..];
+            if let Some(rp) = after_lp.find(')') {
+                let target = after_lp[..rp].trim();
+                if target.contains("DEAD:") || target.contains("notes/") {
+                    routed_tokens.push(target.to_string());
+                    if target.contains("DEAD:") {
+                        notes_lines.push(format!("Related dead end: `{target}`"));
+                    } else {
+                        notes_lines.push(format!("Origin note reference: `{target}`"));
+                    }
+                    rest = &after_lp[rp + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('[');
+        rest = after_lb;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Pull raw `DEAD:` and `notes/` tokens out of a highlighted trail snippet strictly into unhashed
 /// `## Notes` lines (never into `deps`, since `DeadEnd` cards attach outward via `targets`).
+/// Lines free of forbidden tokens are preserved verbatim (keeping indentation, lists, and code).
 pub fn route_snippet_for_single_card(raw_snippet: &str) -> RoutedSnippet {
     let norm = raw_snippet.replace("\r\n", "\n");
     let mut statement_lines = Vec::new();
@@ -325,35 +361,56 @@ pub fn route_snippet_for_single_card(raw_snippet: &str) -> RoutedSnippet {
     let mut routed_tokens = Vec::new();
 
     for line in norm.lines() {
-        let mut cleaned_words = Vec::new();
-        for tok in line.split_whitespace() {
+        if !contains_forbidden_hashed_token(line) {
+            statement_lines.push(line.to_string());
+            continue;
+        }
+        let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let indent = &line[..indent_len];
+        let body = strip_forbidden_markdown_links(
+            &line[indent_len..],
+            &mut routed_tokens,
+            &mut notes_lines,
+        );
+        let mut cleaned_words: Vec<String> = Vec::new();
+        for tok in body.split_whitespace() {
             let trimmed = tok.trim_matches(|c: char| {
                 matches!(
                     c,
                     '(' | ')' | '[' | ']' | ',' | ';' | '.' | '`' | '"' | '\''
                 )
             });
-            if trimmed.contains("DEAD:") {
+            if trimmed.contains("DEAD:") || trimmed.contains("notes/") {
                 routed_tokens.push(trimmed.to_string());
-                notes_lines.push(format!("Related dead end: `{trimmed}`"));
-            } else if trimmed.contains("notes/") {
-                routed_tokens.push(trimmed.to_string());
-                notes_lines.push(format!("Origin note reference: `{trimmed}`"));
+                if trimmed.contains("DEAD:") {
+                    notes_lines.push(format!("Related dead end: `{trimmed}`"));
+                } else {
+                    notes_lines.push(format!("Origin note reference: `{trimmed}`"));
+                }
+                // Preserve trailing sentence punctuation if a preceding word exists.
+                if let Some(last_ch) = tok.chars().last()
+                    && matches!(last_ch, '.' | ';' | ':' | ',')
+                    && let Some(prev) = cleaned_words.last_mut()
+                    && !prev.ends_with(last_ch)
+                {
+                    prev.push(last_ch);
+                }
             } else {
-                cleaned_words.push(tok);
+                cleaned_words.push(tok.to_string());
             }
         }
         let joined = cleaned_words.join(" ");
-        if contains_forbidden_hashed_token(&joined) {
+        let joined_clean = joined.trim();
+        if contains_forbidden_hashed_token(joined_clean) {
             routed_tokens.push(line.trim().to_string());
             notes_lines.push(format!("Routed note reference: {}", line.trim()));
-        } else if !joined.trim().is_empty() || line.trim().is_empty() {
-            statement_lines.push(joined);
+        } else if !joined_clean.is_empty() {
+            statement_lines.push(format!("{indent}{joined_clean}"));
         }
     }
 
     RoutedSnippet {
-        statement: demote_h2_outside_fences(statement_lines.join("\n").trim()),
+        statement: demote_h2_outside_fences(statement_lines.join("\n").trim_matches('\n')),
         notes_lines,
         routed_tokens,
     }

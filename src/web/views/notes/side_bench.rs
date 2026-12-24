@@ -349,21 +349,20 @@ pub(super) fn collect_lab_touchpoints(
         let key = format!("{sid}#{ex}");
         let href = format!("/library/{}/e/{}", escape_html(sid), escape_html(ex));
         let is_suspect = ex_doc.frontmatter.suspect;
-        let has_erratum = ex_doc
-            .notes_section
-            .to_ascii_lowercase()
-            .contains("erratum");
+        let fm_erratum = ex_doc.frontmatter.erratum_note();
+        let has_erratum = fm_erratum.is_some()
+            || ex_doc
+                .notes_section
+                .to_ascii_lowercase()
+                .contains("erratum");
         let ex_modal = Some(format!("excerpt:{sid}#{ex}"));
         if is_suspect || has_erratum {
+            let meta = format_excerpt_touchpoint_meta(is_suspect, fm_erratum);
             warnings.push(LabTouchpointItem {
                 kind: LabTouchpointKind::Warning,
                 key: key.clone(),
                 label: ex_doc.frontmatter.title.clone(),
-                meta: if is_suspect {
-                    "SUSPECT excerpt".to_string()
-                } else {
-                    "Published erratum noted".to_string()
-                },
+                meta,
                 href,
                 peek_url: ex_modal,
                 tone: if is_suspect { "error" } else { "warning" },
@@ -387,6 +386,22 @@ pub(super) fn collect_lab_touchpoints(
     warnings.extend(cards);
     warnings.extend(notations);
     warnings
+}
+
+fn format_excerpt_touchpoint_meta(is_suspect: bool, fm_erratum: Option<&str>) -> String {
+    if is_suspect {
+        return "SUSPECT excerpt".to_string();
+    }
+    let Some(note) = fm_erratum else {
+        return "Published erratum noted".to_string();
+    };
+    let first = note.lines().next().unwrap_or(note).trim();
+    let snip: String = first.chars().take(72).collect();
+    if first.chars().count() > 72 {
+        format!("Erratum: {snip}…")
+    } else {
+        format!("Erratum: {snip}")
+    }
 }
 
 pub(super) struct SideBenchCtx<'a> {

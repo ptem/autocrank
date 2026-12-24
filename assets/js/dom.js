@@ -344,6 +344,66 @@
     return { es: es, close: close, appender: appender };
   }
 
+  function diffLines(oldText, newText) {
+    var a = String(oldText || "").replace(/\r\n/g, "\n").split("\n");
+    var b = String(newText || "").replace(/\r\n/g, "\n").split("\n");
+    var n = a.length;
+    var m = b.length;
+    var pre = 0;
+    while (pre < n && pre < m && a[pre] === b[pre]) pre++;
+    var suf = 0;
+    while (suf < (n - pre) && suf < (m - pre) && a[n - 1 - suf] === b[m - 1 - suf]) suf++;
+    var out = [];
+    for (var p = 0; p < pre; p++) out.push({ kind: "eq", text: a[p] });
+    var am = a.slice(pre, n - suf);
+    var bm = b.slice(pre, m - suf);
+    var an = am.length;
+    var bn = bm.length;
+    if (an === 0) {
+      for (var j0 = 0; j0 < bn; j0++) out.push({ kind: "add", text: bm[j0] });
+    } else if (bn === 0) {
+      for (var i0 = 0; i0 < an; i0++) out.push({ kind: "del", text: am[i0] });
+    } else if (an * bn > 400000) {
+      for (var ix = 0; ix < an; ix++) out.push({ kind: "del", text: am[ix] });
+      for (var jx = 0; jx < bn; jx++) out.push({ kind: "add", text: bm[jx] });
+    } else {
+      var w = bn + 1;
+      var dp = new Int32Array((an + 1) * w);
+      for (var i = an - 1; i >= 0; i--) {
+        var row = i * w;
+        var nextRow = (i + 1) * w;
+        for (var j = bn - 1; j >= 0; j--) {
+          if (am[i] === bm[j]) {
+            dp[row + j] = dp[nextRow + j + 1] + 1;
+          } else {
+            var d1 = dp[nextRow + j];
+            var d2 = dp[row + j + 1];
+            dp[row + j] = d1 >= d2 ? d1 : d2;
+          }
+        }
+      }
+      var ci = 0;
+      var cj = 0;
+      while (ci < an && cj < bn) {
+        if (am[ci] === bm[cj]) {
+          out.push({ kind: "eq", text: am[ci] });
+          ci++;
+          cj++;
+        } else if (dp[(ci + 1) * w + cj] >= dp[ci * w + cj + 1]) {
+          out.push({ kind: "del", text: am[ci] });
+          ci++;
+        } else {
+          out.push({ kind: "add", text: bm[cj] });
+          cj++;
+        }
+      }
+      while (ci < an) out.push({ kind: "del", text: am[ci++] });
+      while (cj < bn) out.push({ kind: "add", text: bm[cj++] });
+    }
+    for (var s = n - suf; s < n; s++) out.push({ kind: "eq", text: a[s] });
+    return out;
+  }
+
   window.Autocrank.dom = {
     esc: esc,
     byId: byId,
@@ -353,6 +413,7 @@
     bindDialog: bindDialog,
     bindDragHandle: bindDragHandle,
     createLruCache: createLruCache,
+    diffLines: diffLines,
     csrf: csrf,
     csrfHeaders: csrfHeaders,
     extractHttpError: extractHttpError,

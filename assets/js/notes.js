@@ -24,7 +24,9 @@
 
   var state = {
     noteSha: meta.note_sha256 || "",
-    diskChangedText: null,
+    diskSha: null,
+    diskRaw: null,
+    pendingLocalRaw: null,
     selectedText: "",
     selectedLineEnd: null,
     activeFig: (meta.figures && meta.figures[0]) ? meta.figures[0].rel : "",
@@ -36,6 +38,7 @@
     railLeftWasHidden: null,
     figMtimes: {},
     scriptsByRel: {},
+    scriptRunsByRel: {},
     scriptJob: null,
     activeInlineBar: null,
     pendingNoteReload: false,
@@ -61,10 +64,6 @@
   if (meta.staged_preview_json) {
     try { state.stagedPreview = JSON.parse(meta.staged_preview_json); } catch (_) {}
   }
-
-  try {
-    if (thread && !isStatic) localStorage.setItem("autocrank_last_tab_" + thread, "lab");
-  } catch (_) {}
 
   function ackVersion() {
     if (typeof window.Autocrank.ackWorkspaceVersion === "function") {
@@ -349,9 +348,57 @@
     });
   }
 
+  function syncScriptOutForRel(sRel) {
+    var outBox = document.getElementById("lab-script-out");
+    var outStatus = document.getElementById("lab-script-out-status");
+    var outLog = document.getElementById("lab-script-out-log");
+    var outCue = document.getElementById("lab-script-out-fig-cue");
+    if (!outBox) return;
+    if (state.scriptJob && state.scriptJob.rel === sRel) {
+      outBox.hidden = false;
+      if (outStatus) {
+        outStatus.textContent = state.scriptJob.statusText || "Running...";
+        outStatus.className = "mono small";
+      }
+      if (outLog) {
+        outLog.textContent = state.scriptJob.logText || "";
+        outLog.scrollTop = outLog.scrollHeight;
+      }
+      if (outCue) { outCue.innerHTML = ""; outCue.hidden = true; }
+      return;
+    }
+    var cached = state.scriptRunsByRel[sRel];
+    if (cached && cached.open) {
+      outBox.hidden = false;
+      if (outStatus) {
+        outStatus.textContent = cached.statusText || "";
+        outStatus.className = cached.statusClass || "mono small";
+      }
+      if (outLog) outLog.textContent = cached.logText || "";
+      if (outCue && !cached.hasCue) { outCue.innerHTML = ""; outCue.hidden = true; }
+    } else {
+      outBox.hidden = true;
+    }
+  }
+
   function selectScriptInBench(sRel) {
     var info = state.scriptsByRel[sRel];
     if (!info) return false;
+    if (state.activeScript && (!state.scriptJob || state.scriptJob.rel !== state.activeScript)) {
+      var prevOut = document.getElementById("lab-script-out");
+      if (prevOut && !prevOut.hidden) {
+        var ps = document.getElementById("lab-script-out-status");
+        var pl = document.getElementById("lab-script-out-log");
+        var pc = document.getElementById("lab-script-out-fig-cue");
+        state.scriptRunsByRel[state.activeScript] = {
+          open: true,
+          statusText: ps ? ps.textContent : "",
+          statusClass: ps ? ps.className : "mono small",
+          logText: pl ? pl.textContent : "",
+          hasCue: !!(pc && !pc.hidden),
+        };
+      }
+    }
     state.activeScript = sRel;
     var nEl = document.getElementById("lab-script-name");
     if (nEl) nEl.textContent = "notes/scripts/" + sRel;
@@ -366,6 +413,7 @@
     document.querySelectorAll("[data-lab-select-script]").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-lab-select-script") === sRel);
     });
+    syncScriptOutForRel(sRel);
     return true;
   }
 
@@ -636,6 +684,9 @@
     scriptOutClear.addEventListener("click", function () {
       if (state.scriptJob) return;
       scriptOut.hidden = true;
+      if (state.activeScript && state.scriptRunsByRel[state.activeScript]) {
+        state.scriptRunsByRel[state.activeScript].open = false;
+      }
       var needsReload = state.pendingNoteReload || state.pendingNewFigure;
       state.pendingNoteReload = false;
       state.pendingNewFigure = false;
@@ -673,6 +724,7 @@
         return;
       }
       if (!state.activeScript) return;
+      var runRel = state.activeScript;
       scriptRunBtn.disabled = true;
       if (scriptOut) scriptOut.hidden = false;
       if (scriptOutLog) scriptOutLog.textContent = "";
@@ -681,7 +733,7 @@
         scriptOutStatus.textContent = "Starting...";
         scriptOutStatus.className = "mono small";
       }
-      dom.postJson("/t/" + encThread + "/notes/scripts/run", { rel: state.activeScript })
+      dom.postJson("/t/" + encThread + "/notes/scripts/run", { rel: runRel })
         .then(function (res) {
           if (!res.ok || !res.body || !res.body.stream_url) {
             var errMsg = (res.body && res.body.error) || ("Failed to start script (HTTP " + res.status + ")");
@@ -690,21 +742,57 @@
               scriptOutStatus.className = "mono small t-err";
             }
             if (scriptOutLog) scriptOutLog.textContent = errMsg;
+            state.scriptRunsByRel[runRel] = {
+              open: true,
+              statusText: "Failed",
+              statusClass: "mono small t-err",
+              logText: errMsg,
+              hasCue: false,
+            };
             setScriptButtonRunning(false);
             return;
           }
-          var stream = dom.streamJob(scriptOutLog, {
+          var initStatus = res.body.sandboxed ? "Running (sandboxed)..." : "Running...";
+          var jobState = {
+            rel: runRel,
+            jobId: res.body.job_id,
+            cancelUrl: res.body.cancel_url,
+            stream: null,
+            tail: [],
+            logText: "",
+            statusText: initStatus,
+            done: false,
+          };
+          state.scriptJob = jobState;
+          var stream = dom.streamJob(null, {
             streamUrl: res.body.stream_url,
-            stickToBottom: true,
-            onLine: mirrorInlineScriptLog,
+            onLine: function (line) {
+              var textLine = line == null ? "" : String(line);
+              jobState.logText += textLine + "\n";
+              mirrorInlineScriptLog(textLine);
+              if (state.activeScript === runRel && scriptOutLog) {
+                var atBottom = (scriptOutLog.scrollHeight - scriptOutLog.scrollTop - scriptOutLog.clientHeight) < 36;
+                scriptOutLog.appendChild(document.createTextNode(textLine + "\n"));
+                if (atBottom) scriptOutLog.scrollTop = scriptOutLog.scrollHeight;
+              }
+            },
             onDone: function (line) {
               var summary = line.replace(/^\[done\]\s*/, "");
-              if (state.scriptJob) state.scriptJob.done = true;
+              jobState.done = true;
+              jobState.statusText = summary;
               closeScriptStream();
-              if (scriptOutStatus) {
+              var isViewing = state.activeScript === runRel;
+              if (isViewing && scriptOutStatus) {
                 scriptOutStatus.textContent = summary;
                 scriptOutStatus.className = "mono small t-ok";
               }
+              state.scriptRunsByRel[runRel] = {
+                open: true,
+                statusText: summary,
+                statusClass: "mono small t-ok",
+                logText: jobState.logText,
+                hasCue: isViewing && !!(scriptOutCue && !scriptOutCue.hidden),
+              };
               setInlineBarStatus(summary, true, false);
               state.activeInlineBar = null;
               ackVersion();
@@ -713,12 +801,20 @@
             onError: function (line) {
               var isDisc = line === "[error] stream closed";
               var summary = isDisc ? "Stream disconnected" : line.replace(/^\[error\]\s*/, "");
-              if (state.scriptJob) state.scriptJob.done = true;
+              jobState.done = true;
+              jobState.statusText = summary;
               closeScriptStream();
-              if (scriptOutStatus) {
+              if (state.activeScript === runRel && scriptOutStatus) {
                 scriptOutStatus.textContent = summary;
                 scriptOutStatus.className = "mono small t-err";
               }
+              state.scriptRunsByRel[runRel] = {
+                open: true,
+                statusText: summary,
+                statusClass: "mono small t-err",
+                logText: jobState.logText,
+                hasCue: false,
+              };
               setInlineBarStatus(summary, false, true);
               state.activeInlineBar = null;
               if (!isDisc) {
@@ -727,19 +823,13 @@
               }
             },
           });
-          state.scriptJob = {
-            jobId: res.body.job_id,
-            cancelUrl: res.body.cancel_url,
-            stream: stream,
-            tail: [],
-            done: false,
-          };
+          jobState.stream = stream;
           setScriptButtonRunning(true);
-          if (scriptOutStatus) {
-            scriptOutStatus.textContent = res.body.sandboxed ? "Running (sandboxed)..." : "Running...";
+          if (state.activeScript === runRel && scriptOutStatus) {
+            scriptOutStatus.textContent = initStatus;
             scriptOutStatus.className = "mono small";
           }
-          setInlineBarStatus(res.body.sandboxed ? "Running (sandboxed)..." : "Running...", false, false);
+          setInlineBarStatus(initStatus, false, false);
         })
         .catch(function (err) {
           if (scriptOutStatus) {
@@ -964,31 +1054,74 @@
     });
   }
 
-  // ---------- Save helper (used by inline section edit, quick-jot, steer, upload) ----------
-  function saveNoteBufferAsync(nextRaw) {
+  // ---------- Save helper (used by form submit, inline section edit, quick-jot, steer, upload) ----------
+  function activeLocalRaw() {
+    if (typeof state.pendingLocalRaw === "string") return state.pendingLocalRaw;
+    return editor ? editor.value : "";
+  }
+
+  function saveNoteBufferAsync(nextRaw, overrideExpectedSha) {
+    var expectedSha = typeof overrideExpectedSha === "string" ? overrideExpectedSha : state.noteSha;
+    var isProbe = overrideExpectedSha === "__probe_diff__";
     return dom.postForm("/t/" + encThread + "/notes/save", {
       csrf: dom.csrf(),
       file: activeFile,
-      expected_sha256: state.noteSha,
+      expected_sha256: expectedSha,
       raw_text: nextRaw,
     }, { headers: { Accept: "application/json" } }).then(function (res) {
       if (res.status === 409) {
-        if (conflictBar) conflictBar.hidden = false;
-        return { ok: false, conflict: true, error: "File changed on disk" };
+        var d = res.data || {};
+        if (!isProbe && typeof nextRaw === "string") state.pendingLocalRaw = nextRaw;
+        openLabConflict(d.disk_sha256 || null, typeof d.disk_raw === "string" ? d.disk_raw : null);
+        return { ok: false, conflict: true, error: d.error || "File changed on disk" };
       }
       if (res.ok && res.data && res.data.sha256) {
         state.noteSha = res.data.sha256;
+        state.diskSha = null;
+        state.diskRaw = null;
+        state.pendingLocalRaw = null;
         if (shaInput) shaInput.value = res.data.sha256;
+        if (conflictBar) conflictBar.hidden = true;
+        if (conflictDiffBody) conflictDiffBody.hidden = true;
         if (editor) {
           editor.value = nextRaw;
           if (editor.__acHlSync) editor.__acHlSync();
         }
+        if (state.inlineSec) closeInlineSectionEditor(false);
         window.Autocrank.dirtyScope("notes", false);
         ackVersion();
         triggerPreviewRefresh();
         return { ok: true, sha256: res.data.sha256 };
       }
       return { ok: false, error: res.error || ("HTTP " + res.status) };
+    });
+  }
+
+  var splitForm = document.getElementById("split-ws") || document.querySelector('form[action$="/notes/save"]');
+  var labSaveBtn = document.getElementById("lab-save-btn") || (splitForm ? splitForm.querySelector('button[type="submit"]') : null);
+  if (splitForm && splitForm.tagName === "FORM" && editor && !isReadOnly) {
+    splitForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      if (labSaveBtn && labSaveBtn.disabled) return;
+      if (labSaveBtn) labSaveBtn.disabled = true;
+      state.pendingLocalRaw = null;
+      saveNoteBufferAsync(editor.value)
+        .then(function (res) {
+          if (labSaveBtn) labSaveBtn.disabled = false;
+          if (res.ok) {
+            if (typeof window.Autocrank.showToast === "function") {
+              window.Autocrank.showToast("Saved", "ok");
+            }
+          } else if (!res.conflict && typeof window.Autocrank.showToast === "function") {
+            window.Autocrank.showToast("Save failed: " + (res.error || "error"), "err");
+          }
+        })
+        .catch(function (err) {
+          if (labSaveBtn) labSaveBtn.disabled = false;
+          if (typeof window.Autocrank.showToast === "function") {
+            window.Autocrank.showToast("Save failed: " + String(err || "network error"), "err");
+          }
+        });
     });
   }
 
@@ -1005,7 +1138,14 @@
       if (editor && window.Autocrank.dirty) payload.raw_trail_buffer = editor.value;
       dom.postJson("/t/" + encThread + "/notes/status", payload).then(function (res) {
         goalInp.disabled = false;
-        if (res.status === 409 && conflictBar) { conflictBar.hidden = false; return; }
+        if (res.status === 409) {
+          var b = res.body || {};
+          openLabConflict(b.disk_sha256 || null, typeof b.disk_raw === "string" ? b.disk_raw : null);
+          if (typeof window.Autocrank.showToast === "function") {
+            window.Autocrank.showToast("Goal not saved: file changed on disk. Resolve conflict and retry.", "err");
+          }
+          return;
+        }
         if (!res.ok || !res.body) return;
         goalOrig = (res.body.hunch || "").trim();
         goalInp.value = goalOrig;
@@ -1126,8 +1266,12 @@
       }
       dom.postJson("/t/" + encThread + "/notes/status", payload).then(function (res) {
         statusBtn.disabled = false;
-        if (res.status === 409 && conflictBar) {
-          conflictBar.hidden = false;
+        if (res.status === 409) {
+          var b = res.body || {};
+          openLabConflict(b.disk_sha256 || null, typeof b.disk_raw === "string" ? b.disk_raw : null);
+          if (typeof window.Autocrank.showToast === "function") {
+            window.Autocrank.showToast("Status not updated: file changed on disk. Resolve conflict and retry.", "err");
+          }
           return;
         }
         if (!res.ok || !res.body) return;
@@ -1628,9 +1772,25 @@
       });
     }
     if (!isStatic) {
+      var recoverQuestionTex = function (liEl) {
+        var clone = liEl.cloneNode(true);
+        clone.querySelectorAll(".lab-q-copy, ul, ol").forEach(function (n) { n.remove(); });
+        clone.querySelectorAll(".katex-display, .katex").forEach(function (k) {
+          var tex = k.getAttribute("data-ac-tex");
+          if (!tex) {
+            var ann = k.querySelector('annotation[encoding="application/x-tex"]');
+            if (ann) tex = ann.textContent;
+          }
+          if (tex) {
+            var isDisp = k.classList.contains("katex-display") || k.getAttribute("data-ac-display") === "1";
+            k.replaceWith(document.createTextNode(isDisp ? ("$$" + tex + "$$") : ("$" + tex + "$")));
+          }
+        });
+        return (clone.textContent || "").replace(/\s+/g, " ").trim();
+      };
       pv.querySelectorAll("li").forEach(function (li) {
         if (li.querySelector(".lab-q-copy")) return;
-        var txt = (li.textContent || "").trim();
+        var txt = recoverQuestionTex(li);
         if (txt.indexOf("[?]") === 0) {
           var btn = dom.el("button", {
             type: "button",
@@ -1653,7 +1813,10 @@
   }
   attachPreviewAffordances();
   if (editor && editor.getAttribute("data-preview-url")) {
-    editor.addEventListener("input", schedulePreviewRefresh);
+    editor.addEventListener("input", function () {
+      state.pendingLocalRaw = null;
+      schedulePreviewRefresh();
+    });
   }
   document.addEventListener("click", function (ev) {
     var btn = ev.target && ev.target.closest ? ev.target.closest("[data-compile-pdf-url]") : null;
@@ -2283,14 +2446,19 @@
         ]);
         kindSel.value = row.kind || "claim";
         var titleInp = dom.el("input", { type: "text", class: "lab-batch-title", value: row.title || "", "data-row-idx": String(idx) });
-        var slugInp = dom.el("input", { type: "text", class: "lab-batch-slug mono", value: row.slug || "", "data-row-idx": String(idx) });
+        var slugInp = dom.el("input", { type: "text", class: "lab-batch-slug mono", value: row.slug || "", "data-orig-slug": row.slug || "", "data-row-idx": String(idx) });
         head.appendChild(kindSel);
         head.appendChild(titleInp);
         head.appendChild(slugInp);
         wrap.appendChild(head);
         wrap.appendChild(dom.el("pre", { class: "lab-batch-preview", text: (pr && pr.diff_preview) || row.statement || "" }));
       } else if (row.action === "attach_check") {
-        head.appendChild(dom.el("span", { class: "mono small", text: row.source_script + " -> checks/" + row.dest_name + " (" + (row.kind || "sanity") + ") on " + row.target_slug }));
+        head.appendChild(dom.el("span", {
+          class: "mono small lab-batch-dep-label",
+          "data-orig-target": row.target_slug || "",
+          "data-prefix-text": row.source_script + " -> checks/" + row.dest_name + " (" + (row.kind || "sanity") + ") on ",
+          text: row.source_script + " -> checks/" + row.dest_name + " (" + (row.kind || "sanity") + ") on " + row.target_slug,
+        }));
         wrap.appendChild(head);
         if (pr && pr.diff_preview) wrap.appendChild(dom.el("pre", { class: "lab-batch-preview", text: pr.diff_preview }));
       } else if (row.action === "update_proof") {
@@ -2324,11 +2492,64 @@
       }
       batchRowsEl.appendChild(wrap);
     });
+    syncBatchDepLabels();
+  }
+
+  function syncBatchDepLabels() {
+    if (!batchRowsEl) return;
+    var slugMap = {};
+    var dropped = {};
+    batchRowsEl.querySelectorAll(".lab-batch-row").forEach(function (rowEl) {
+      var slugInp = rowEl.querySelector(".lab-batch-slug");
+      if (!slugInp) return;
+      var orig = slugInp.getAttribute("data-orig-slug") || "";
+      var chk = rowEl.querySelector(".lab-batch-keep");
+      if (chk && !chk.checked) {
+        if (orig) dropped[orig] = true;
+      } else {
+        var next = slugInp.value.trim();
+        if (orig && next) slugMap[orig] = next;
+      }
+    });
+    batchRowsEl.querySelectorAll(".lab-batch-dep-label").forEach(function (lbl) {
+      var orig = lbl.getAttribute("data-orig-target") || "";
+      var pfx = lbl.getAttribute("data-prefix-text") || "";
+      if (!orig) return;
+      if (dropped[orig]) {
+        lbl.textContent = pfx + orig + " (skipped: target card unchecked)";
+      } else {
+        lbl.textContent = pfx + (slugMap[orig] || orig);
+      }
+    });
+  }
+
+  if (batchRowsEl) {
+    batchRowsEl.addEventListener("input", syncBatchDepLabels);
+    batchRowsEl.addEventListener("change", syncBatchDepLabels);
   }
 
   function buildEditedBatchPlan() {
     if (!state.stagedPlan) return null;
     var cloned = JSON.parse(JSON.stringify(state.stagedPlan));
+    var slugRemap = {};
+    var droppedNewSlugs = {};
+    (cloned.rows || []).forEach(function (row, idx) {
+      if (row.action !== "create_new") return;
+      var origSlug = row.slug || "";
+      var rowEl = batchRowsEl ? batchRowsEl.querySelector('.lab-batch-row[data-row-idx="' + idx + '"]') : null;
+      if (!rowEl) return;
+      var chk = rowEl.querySelector(".lab-batch-keep");
+      if (chk && !chk.checked) {
+        if (origSlug) droppedNewSlugs[origSlug] = true;
+        return;
+      }
+      var s = rowEl.querySelector(".lab-batch-slug");
+      var nextSlug = s ? s.value.trim() : origSlug;
+      if (origSlug && nextSlug && nextSlug !== origSlug) {
+        slugRemap[origSlug] = nextSlug;
+      }
+    });
+    var remapSlug = function (s) { return (s && slugRemap[s]) ? slugRemap[s] : s; };
     var kept = [];
     var keptCards = {};
     var keptScripts = {};
@@ -2345,10 +2566,25 @@
         if (k) row.kind = k.value;
         if (t) row.title = t.value.trim();
         if (s) row.slug = s.value.trim();
+        if (Array.isArray(row.deps)) {
+          row.deps = row.deps.filter(function (d) { return !droppedNewSlugs[d]; }).map(remapSlug);
+        }
+        if (Array.isArray(row.targets)) {
+          row.targets = row.targets.filter(function (t) { return !droppedNewSlugs[t]; }).map(remapSlug);
+        }
         if (row.slug) keptAbsent["cards/" + row.slug + ".md"] = true;
-      } else if (row.action === "update_proof" || row.action === "link_existing") {
+      } else if (row.action === "update_proof") {
+        if (row.slug && droppedNewSlugs[row.slug]) return;
+        row.slug = remapSlug(row.slug);
+        if (row.slug) keptCards[row.slug] = true;
+      } else if (row.action === "link_existing") {
+        if ((row.slug && droppedNewSlugs[row.slug]) || (row.target && droppedNewSlugs[row.target])) return;
+        row.slug = remapSlug(row.slug);
+        row.target = remapSlug(row.target);
         if (row.slug) keptCards[row.slug] = true;
       } else if (row.action === "attach_check") {
+        if (row.target_slug && droppedNewSlugs[row.target_slug]) return;
+        row.target_slug = remapSlug(row.target_slug);
         if (row.target_slug) keptCards[row.target_slug] = true;
         if (row.source_script) keptScripts[row.source_script] = true;
         if (row.dest_name) keptAbsent["checks/" + row.dest_name] = true;
@@ -2458,22 +2694,97 @@
   var conflictKeep = document.getElementById("lab-conflict-keep");
   var conflictTake = document.getElementById("lab-conflict-take");
   var conflictDiff = document.getElementById("lab-conflict-diff");
+  var conflictCopy = document.getElementById("lab-conflict-copy");
   var conflictBar = document.getElementById("lab-conflict-bar");
-  if (conflictKeep && conflictBar) {
-    conflictKeep.addEventListener("click", function () { conflictBar.hidden = true; });
+  var conflictDiffBody = document.getElementById("lab-conflict-diff-body");
+
+  function renderLabConflictDiff() {
+    if (!conflictDiffBody || !editor || typeof state.diskRaw !== "string") return;
+    var ops = dom.diffLines(state.diskRaw, activeLocalRaw());
+    var out = ['<div class="diff-meta"><strong>Local buffer vs. disk</strong> &middot; <code>notes/' + dom.esc(activeFile) + '</code></div><div class="diff-view">'];
+    for (var i = 0; i < ops.length; i++) {
+      var op = ops[i];
+      if (op.kind === "eq") out.push('<div class="diff-line"> ' + dom.esc(op.text) + "</div>");
+      else if (op.kind === "del") out.push('<div class="diff-line diff-del">- (disk) ' + dom.esc(op.text) + "</div>");
+      else out.push('<div class="diff-line diff-add">+ (mine) ' + dom.esc(op.text) + "</div>");
+    }
+    out.push("</div>");
+    conflictDiffBody.innerHTML = out.join("");
+    conflictDiffBody.hidden = false;
+  }
+
+  function openLabConflict(diskSha, diskRaw) {
+    var shaChanged = !!(diskSha && diskSha !== state.diskSha);
+    if (diskSha) state.diskSha = diskSha;
+    if (typeof diskRaw === "string") {
+      state.diskRaw = diskRaw;
+    } else if (shaChanged) {
+      state.diskRaw = null;
+      if (conflictDiffBody) conflictDiffBody.hidden = true;
+    }
+    if (conflictBar) conflictBar.hidden = false;
+    if (conflictDiffBody && !conflictDiffBody.hidden && typeof state.diskRaw === "string") {
+      renderLabConflictDiff();
+    }
+  }
+
+  if (conflictKeep && conflictBar && editor) {
+    conflictKeep.addEventListener("click", function () {
+      if (conflictKeep.disabled) return;
+      var localRaw = activeLocalRaw();
+      var doOverwrite = function (confirmedSha) {
+        conflictKeep.disabled = true;
+        saveNoteBufferAsync(localRaw, confirmedSha).then(function (res) {
+          conflictKeep.disabled = false;
+          if (res.ok && typeof window.Autocrank.showToast === "function") {
+            window.Autocrank.showToast("Saved (overwrote disk)", "ok");
+          }
+        }).catch(function () { conflictKeep.disabled = false; });
+      };
+      if (state.diskSha) {
+        doOverwrite(state.diskSha);
+      } else {
+        // Read-only probe to fetch current disk SHA before overwriting.
+        conflictKeep.disabled = true;
+        saveNoteBufferAsync(localRaw, "__probe_diff__").then(function (res) {
+          conflictKeep.disabled = false;
+          if (res.conflict && state.diskSha) doOverwrite(state.diskSha);
+        }).catch(function () { conflictKeep.disabled = false; });
+      }
+    });
   }
   if (conflictTake) {
     conflictTake.addEventListener("click", function () {
+      state.pendingLocalRaw = null;
       window.Autocrank.dirtyScope("notes", false);
       location.reload();
     });
   }
-  if (conflictDiff) {
-    conflictDiff.addEventListener("click", function () {
-      var txt = editor ? editor.value : "";
+  if (conflictCopy) {
+    conflictCopy.addEventListener("click", function () {
+      var txt = activeLocalRaw();
       if (typeof window.Autocrank.copyText === "function") {
-        window.Autocrank.copyText(conflictDiff, txt, "Copied local buffer", 1500);
+        window.Autocrank.copyText(conflictCopy, txt, "Copied local buffer", 1500);
       }
+    });
+  }
+  if (conflictDiff && conflictDiffBody && editor) {
+    conflictDiff.addEventListener("click", function () {
+      if (!conflictDiffBody.hidden) {
+        conflictDiffBody.hidden = true;
+        return;
+      }
+      if (typeof state.diskRaw === "string") {
+        renderLabConflictDiff();
+        return;
+      }
+      conflictDiff.disabled = true;
+      saveNoteBufferAsync(activeLocalRaw(), "__probe_diff__").then(function (res) {
+        conflictDiff.disabled = false;
+        if (res.conflict && typeof state.diskRaw === "string") {
+          renderLabConflictDiff();
+        }
+      }).catch(function () { conflictDiff.disabled = false; });
     });
   }
 
@@ -2586,9 +2897,10 @@
         // 3. Note SHA conflict check: never reload mid-edit or while typing!
         if (data.note_sha256 && state.noteSha && data.note_sha256 !== state.noteSha) {
           if (window.Autocrank.dirty) {
-            if (conflictBar) conflictBar.hidden = false;
+            openLabConflict(data.note_sha256, null);
           } else if (scriptUiBusy) {
             state.pendingNoteReload = true;
+            showLabSyncStrip("Note updated on disk. Reload when ready.");
           } else if (userTyping || document.querySelector("dialog[open]")) {
             showLabSyncStrip("Note updated on disk. Reload when ready.");
           } else if (typeof window.reloadPreservingScroll === "function") {
