@@ -13029,6 +13029,10 @@ textarea.ac-hl-ta::selection {
   min-width: 0;
   overflow: hidden;
 }
+.lib-spool-mount-meta > strong {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 .lib-spool-mount-btns {
   display: flex;
   align-items: center;
@@ -13131,7 +13135,7 @@ textarea.ac-hl-ta::selection {
 }
 @media (max-width: 860px) {
   .lib-spools-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     overflow-y: auto;
   }
 }
@@ -13265,6 +13269,19 @@ textarea.ac-hl-ta::selection {
   text-decoration: none;
   font-size: 12.5px;
 }
+.lib-spool-edge-link > .mono {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.lib-spool-edge-link > .lib-spool-ref {
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lib-spool-edge-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 .lib-spool-edge-link:hover {
   text-decoration: none;
 }
@@ -13327,6 +13344,7 @@ textarea.ac-hl-ta::selection {
   flex-direction: column;
   overflow: clip;
   padding: 0;
+  min-width: 0;
   min-height: 0;
   background: var(--bg);
 }
@@ -13372,7 +13390,9 @@ textarea.ac-hl-ta::selection {
 .lib-spools-detail-body {
   flex: 1 1 auto;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 20px;
+  min-width: 0;
   min-height: 0;
 }
 .lib-spool-detail-head {
@@ -13382,6 +13402,7 @@ textarea.ac-hl-ta::selection {
 }
 .lib-spool-detail-meta {
   margin-bottom: 4px;
+  overflow-wrap: anywhere;
 }
 .lib-spool-detail-title {
   margin: 0 0 6px;

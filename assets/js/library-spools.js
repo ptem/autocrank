@@ -21,6 +21,40 @@
   var itemAbort = null;
   var facetsAbort = null;
   var searchTimer = null;
+  var searchSeq = 0;
+  var facetsSeq = 0;
+  var itemSeq = 0;
+  var searchCache = new Map();
+  var facetsCache = new Map();
+  var itemCache = new Map();
+  var cacheSig = "";
+
+  function lruGet(map, key) {
+    if (!map.has(key)) return undefined;
+    var val = map.get(key);
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  function lruSet(map, key, val, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > maxSize) {
+      map.delete(map.keys().next().value);
+    }
+  }
+
+  function clearSpoolCaches() {
+    searchCache.clear();
+    facetsCache.clear();
+    itemCache.clear();
+  }
+
+  function fmtCount(n) {
+    var v = Number(n) || 0;
+    try { return v.toLocaleString(); } catch (_) { return String(v); }
+  }
 
   function currentSpoolSig(st) {
     return ((st.snap && st.snap.spools) || []).map(function (m) {
@@ -68,6 +102,10 @@
 
   function ensureSpoolState(st) {
     var sig = currentSpoolSig(st);
+    if (cacheSig !== sig) {
+      cacheSig = sig;
+      clearSpoolCaches();
+    }
     if (!st.spoolsUi) {
       var initRef = st.selectedSpoolRef || "";
       var spools = (st.snap && st.snap.spools) || [];
@@ -147,8 +185,20 @@
       return;
     }
     if (ui.facets.cacheKey === key) return;
+    var cachedFacets = lruGet(facetsCache, cacheSig + "|" + key);
+    if (cachedFacets) {
+      ui.facets = {
+        cacheKey: key,
+        kinds: cachedFacets.kinds,
+        chapters: cachedFacets.chapters,
+        chaptersByMount: cachedFacets.chaptersByMount
+      };
+      patchFiltersBar(st);
+      return;
+    }
     if (facetsAbort) { try { facetsAbort.abort(); } catch (_) {} }
     facetsAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var myFacetsSeq = ++facetsSeq;
     var params = new URLSearchParams();
     if (ui.activeMount) params.set("spool", ui.activeMount);
     if (ui.query) params.set("q", ui.query);
@@ -160,11 +210,18 @@
       if (!r.ok) throw new Error("Facets failed");
       return r.json();
     }).then(function (data) {
-      ui.facets = {
-        cacheKey: key,
+      if (myFacetsSeq !== facetsSeq) return;
+      var parsed = {
         kinds: (data && Array.isArray(data.kinds)) ? data.kinds : [],
         chapters: (data && Array.isArray(data.chapters)) ? data.chapters : [],
         chaptersByMount: (data && data.chapters_by_mount && typeof data.chapters_by_mount === "object") ? data.chapters_by_mount : {}
+      };
+      lruSet(facetsCache, cacheSig + "|" + key, parsed, 40);
+      ui.facets = {
+        cacheKey: key,
+        kinds: parsed.kinds,
+        chapters: parsed.chapters,
+        chaptersByMount: parsed.chaptersByMount
       };
       var pruned = false;
       if (ui.kindFilter && !ui.facets.kinds.some(function (k) { return k[0] === ui.kindFilter; })) {
@@ -198,9 +255,33 @@
     }
     if (!force && ui.loadingSearch) return;
     if (searchAbort) { try { searchAbort.abort(); } catch (_) {} }
-    searchAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
-    ui.loadingSearch = true;
+    if (!append && facetsAbort) { try { facetsAbort.abort(); } catch (_) {} facetsAbort = null; facetsSeq += 1; }
     var reqOffset = append ? ui.hits.length : 0;
+    var sCacheKey = cacheSig + "|" + (ui.activeMount || "__all__") + "|" + (ui.query || "") + "|" + (ui.kindFilter || "") + "|" + (ui.chapterFilter || "");
+    if (!append) {
+      var cached = lruGet(searchCache, sCacheKey);
+      if (cached) {
+        searchSeq += 1;
+        ui.loadingSearch = false;
+        ui.searchLoaded = true;
+        ui.hits = cached.hits.slice();
+        ui.total = cached.total;
+        ui.cappedTotal = cached.cappedTotal;
+        ui.hasMore = cached.hasMore;
+        ui.offset = ui.hits.length;
+        patchSummaryBar(st);
+        patchResultsColumn(st, false);
+        fetchSpoolFacets(st);
+        return;
+      }
+    }
+    searchAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var mySearchSeq = ++searchSeq;
+    ui.loadingSearch = true;
+    if (!append) {
+      patchSummaryBar(st);
+      if (!ui.hits.length) patchResultsColumn(st, false);
+    }
     var params = new URLSearchParams();
     if (ui.activeMount && ui.activeMount !== "__cited__") params.set("spool", ui.activeMount);
     if (ui.query) params.set("q", ui.query);
@@ -214,6 +295,7 @@
       if (!r.ok) throw new Error("Search failed");
       return r.json();
     }).then(function (data) {
+      if (mySearchSeq !== searchSeq) return;
       ui.loadingSearch = false;
       ui.searchLoaded = true;
       var newHits = (data && Array.isArray(data.hits)) ? data.hits : [];
@@ -222,14 +304,24 @@
       ui.cappedTotal = (data && typeof data.capped_total === "number") ? data.capped_total : null;
       ui.hasMore = !!(data && data.has_more);
       ui.offset = ui.hits.length;
+      if (!append) {
+        lruSet(searchCache, sCacheKey, {
+          hits: ui.hits.slice(),
+          total: ui.total,
+          cappedTotal: ui.cappedTotal,
+          hasMore: ui.hasMore
+        }, 40);
+      }
       patchSummaryBar(st);
-      patchResultsColumn(st);
+      patchResultsColumn(st, append);
+      if (!append) fetchSpoolFacets(st);
     }).catch(function (err) {
+      if (mySearchSeq !== searchSeq) return;
       if (err && err.name === "AbortError") return;
       ui.loadingSearch = false;
       ui.searchLoaded = true;
       patchSummaryBar(st);
-      patchResultsColumn(st);
+      patchResultsColumn(st, append);
     });
   }
 
@@ -259,8 +351,22 @@
       return;
     }
     pushTrail(ui, refStr, opts);
+    var iCacheKey = cacheSig + "|" + (st.activeThread || "") + "|" + refStr;
+    if (!preserveView) {
+      var cachedItem = lruGet(itemCache, iCacheKey);
+      if (cachedItem) {
+        itemSeq += 1;
+        ui.loadingItem = false;
+        ui.itemDetail = cachedItem;
+        ui.itemError = "";
+        if (typeof L.syncUrl === "function") L.syncUrl({ replace: !pushHist });
+        patchDetailColumn(st, { preserveView: false });
+        return;
+      }
+    }
     if (itemAbort) { try { itemAbort.abort(); } catch (_) {} }
     itemAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var myItemSeq = ++itemSeq;
     ui.itemError = "";
     if (!preserveView) {
       ui.loadingItem = true;
@@ -276,6 +382,8 @@
         return data;
       });
     }).then(function (data) {
+      if (myItemSeq !== itemSeq) return;
+      lruSet(itemCache, iCacheKey, data, 30);
       ui.loadingItem = false;
       ui.itemDetail = data;
       ui.itemError = "";
@@ -286,6 +394,7 @@
       }
       patchDetailColumn(st, { preserveView: preserveView });
     }).catch(function (err) {
+      if (myItemSeq !== itemSeq) return;
       if (err && err.name === "AbortError") return;
       ui.loadingItem = false;
       ui.itemError = String((err && err.message) || err || "Failed to load spool item");
@@ -295,6 +404,7 @@
 
   L.refreshActiveSpoolItem = function () {
     var st = L.state;
+    clearSpoolCaches();
     if (!st || !st.spoolsUi || !st.spoolsUi.selectedRef) return;
     fetchSpoolItem(st, st.spoolsUi.selectedRef, { replaceHistory: true, preserveView: true });
   };
@@ -463,15 +573,19 @@
     }
     var hasFilter = !!(ui.query || ui.kindFilter || ui.chapterFilter);
     var countTxt = "";
-    if (ui.loadingSearch && !ui.searchLoaded) {
-      countTxt = "Searching…";
+    if (ui.loadingSearch && (!ui.searchLoaded || !ui.hits.length)) {
+      countTxt = ui.activeMount ? ("Searching @" + ui.activeMount + "…") : "Searching…";
     } else if (ui.cappedTotal) {
       var scopeHint = ui.activeMount ? " · filter by chapter" : " · pick a spool or search";
-      countTxt = "Top " + ui.cappedTotal + " of " + ui.total + (hasFilter ? " matches" : " items") + scopeHint;
+      countTxt = "Top " + fmtCount(ui.cappedTotal) + " of " + fmtCount(ui.total) + (hasFilter ? " matches" : " items") + scopeHint;
     } else {
-      var sortTag = ui.query ? "Relevance" : "Most cited";
+      var hasCited = ui.hits.some(function (h) { return h && h.in_degree > 0; });
+      var sortTag = ui.query ? "Relevance" : (hasCited ? "Most cited" : "Browse");
       var scopeTag = ui.activeMount ? ("@" + ui.activeMount) : "All spools";
-      countTxt = ui.total + (hasFilter ? (ui.total === 1 ? " match" : " matches") : (ui.total === 1 ? " item" : " items")) + " · " + sortTag + " · " + scopeTag;
+      countTxt = fmtCount(ui.total) + (hasFilter ? (ui.total === 1 ? " match" : " matches") : (ui.total === 1 ? " item" : " items")) + " · " + sortTag + " · " + scopeTag;
+    }
+    if (ui.loadingSearch && ui.hits.length) {
+      countTxt += " · updating…";
     }
     return '<div class="lib-spool-summary">'
       + '<span class="mono small muted truncate">' + esc(countTxt) + "</span>"
@@ -515,7 +629,8 @@
       }).join("");
     }
     if (ui.loadingSearch && !ui.hits.length) {
-      return '<div class="lib-spools-empty small muted">Searching mounted spools…</div>';
+      var loadScope = ui.activeMount ? ("@" + ui.activeMount) : "mounted spools";
+      return '<div class="lib-spools-empty small muted">Searching ' + esc(loadScope) + "…</div>";
     }
     if (!ui.hits.length) {
       return '<div class="lib-spools-empty small muted">'
@@ -527,21 +642,24 @@
     var rowsHtml = ui.hits.map(function (h) {
       var on = ui.selectedRef === h.ref ? " is-selected" : "";
       var susp = h.suspect ? '<span class="mono t-err">SUSPECT</span>' : "";
-      var stateBit = (h.state && h.state !== "corpus") ? (" &middot; " + esc(h.state)) : "";
+      var isCorpus = h.spool_kind === "corpus";
+      var hideState = !h.state || h.state === "corpus" || (isCorpus && h.state === "unverified");
+      var stateBit = hideState ? "" : (" &middot; " + esc(h.state));
       var loc = compactRowLocator(h.locator, h.id);
       var metaParts = [];
       if (loc && loc !== h.title) metaParts.push(esc(loc));
-      if (h.in_degree) metaParts.push("cited " + h.in_degree + "&times; in @" + esc(h.mount));
+      if (h.in_degree) metaParts.push("cited " + fmtCount(h.in_degree) + "&times; in @" + esc(h.mount));
       var locLine = metaParts.length ? ('<div class="small muted truncate">' + metaParts.join(" &middot; ") + "</div>") : "";
       var snip = cleanSnippetText(h.snippet);
       var snipLine = snip ? ('<div class="lib-spool-row-snip small muted truncate">' + highlightSnippetHtml(snip, ui.query) + "</div>") : "";
+      var plainTitle = typeof L.texToPlain === "function" ? L.texToPlain(h.title) : h.title;
       return '<button type="button" class="lib-spool-row' + on + '" data-spool-select="' + esc(h.ref) + '">'
         + '<div class="lib-spool-row-top">'
         + '<span class="mono lib-spool-ref">' + esc(h.ref) + "</span>"
         + '<span class="mono small muted">' + esc(h.kind) + stateBit + "</span>"
         + susp
         + "</div>"
-        + '<div class="lib-spool-row-title">' + esc(h.title) + "</div>"
+        + '<div class="lib-spool-row-title" title="' + esc(plainTitle) + '">' + esc(h.title) + "</div>"
         + locLine
         + snipLine
         + "</button>";
@@ -549,8 +667,8 @@
     var pager = "";
     if (ui.total > ui.hits.length || ui.hasMore) {
       var ofTxt = ui.cappedTotal
-        ? ("Showing " + ui.hits.length + " of top " + ui.cappedTotal + " (" + ui.total + " total)")
-        : ("Showing " + ui.hits.length + " of " + ui.total);
+        ? ("Showing " + fmtCount(ui.hits.length) + " of top " + fmtCount(ui.cappedTotal) + " (" + fmtCount(ui.total) + " total)")
+        : ("Showing " + fmtCount(ui.hits.length) + " of " + fmtCount(ui.total));
       pager = '<div class="lib-spool-pager">'
         + '<span class="small muted mono">' + esc(ofTxt) + "</span>"
         + (ui.hasMore ? '<button type="button" class="ctrl-xs" data-spool-load-more="1"' + (ui.loadingSearch ? " disabled" : "") + ">" + (ui.loadingSearch ? "Loading…" : "Load more") + "</button>" : "")
@@ -786,7 +904,11 @@
       : "";
 
     var showLoc = d.locator && d.locator !== d.title;
-    var stateMeta = (d.state && d.state !== "corpus") ? (" &middot; " + esc(d.state)) : "";
+    var detailSpool = ((st.snap && st.snap.spools) || []).find(function (s) { return s.mount === d.mount; });
+    var detailIsCorpus = (detailSpool && detailSpool.kind === "corpus") || d.spool_kind === "corpus";
+    var stateMeta = (d.state && d.state !== "corpus" && !(detailIsCorpus && d.state === "unverified"))
+      ? (" &middot; " + esc(d.state))
+      : "";
     var footerSections = isWikiKind
       ? (notesHtml + '<div id="lib-spool-links-anchor"></div>' + prereqHtml + scopeHtml + revHtml + linksHtml + usedHtml)
       : (notesHtml + '<div id="lib-spool-links-anchor"></div>' + prereqHtml + linksHtml + scopeHtml + revHtml + usedHtml);
@@ -827,7 +949,6 @@
     if (kSel) {
       kSel.onchange = function () {
         ui.kindFilter = kSel.value || "";
-        fetchSpoolFacets(st);
         fetchSpoolSearch(st, true, false);
       };
     }
@@ -835,16 +956,23 @@
     if (cSel) {
       cSel.onchange = function () {
         ui.chapterFilter = cSel.value || "";
-        fetchSpoolFacets(st);
         fetchSpoolSearch(st, true, false);
       };
     }
   }
 
-  function patchResultsColumn(st) {
+  function patchResultsColumn(st, isAppend) {
     var list = document.getElementById("lib-spools-results");
     if (!list) return;
     list.innerHTML = renderResultsHtml(st);
+    if (typeof window.Autocrank.renderMathLazy === "function") {
+      window.Autocrank.renderMathLazy(list, list.querySelectorAll(".lib-spool-row-title"), {
+        atTop: !isAppend,
+        eagerCount: 15,
+        eagerMargin: 350,
+        rootMargin: "350px 0px"
+      });
+    }
   }
 
   function spoolMacrosFromDetail(d) {
@@ -1275,13 +1403,23 @@
           return;
         }
         if (searchTimer) clearTimeout(searchTimer);
+        var trimmedLen = (ui.query || "").trim().length;
+        var delayMs = trimmedLen === 1 ? 400 : 180;
         searchTimer = setTimeout(function () {
-          fetchSpoolFacets(st);
           fetchSpoolSearch(st, true, false);
-        }, 120);
+        }, delayMs);
       };
       inp.onkeydown = function (ev) {
-        if (ev.key === "Escape") {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+          if (ui.activeMount === "__cited__") {
+            patchSummaryBar(st);
+            patchResultsColumn(st, false);
+          } else {
+            fetchSpoolSearch(st, true, false);
+          }
+        } else if (ev.key === "Escape") {
           ev.stopPropagation();
           if (ui.query) {
             ui.query = "";
@@ -1291,7 +1429,6 @@
               patchSummaryBar(st);
               patchResultsColumn(st);
             } else {
-              fetchSpoolFacets(st);
               fetchSpoolSearch(st, true, false);
             }
           } else {
@@ -1357,7 +1494,6 @@
             patchSummaryBar(st);
             patchResultsColumn(st);
           } else {
-            fetchSpoolFacets(st);
             fetchSpoolSearch(st, true, false);
           }
           return;
@@ -1406,18 +1542,33 @@
         }
         var mBtn = t.closest && t.closest("[data-spool-mount]");
         if (mBtn) {
-          ui.activeMount = mBtn.getAttribute("data-spool-mount") || "";
+          var nextMount = mBtn.getAttribute("data-spool-mount") || "";
+          ui.activeMount = nextMount;
           ui.kindFilter = "";
           ui.chapterFilter = "";
+          if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+          if (searchAbort) { try { searchAbort.abort(); } catch (_) {} searchAbort = null; }
+          if (facetsAbort) { try { facetsAbort.abort(); } catch (_) {} facetsAbort = null; }
+          searchSeq += 1;
+          facetsSeq += 1;
+          ui.hits = [];
+          ui.total = 0;
+          ui.cappedTotal = null;
+          ui.hasMore = false;
+          ui.offset = 0;
+          ui.searchLoaded = false;
+          ui.loadingSearch = (nextMount !== "__cited__");
+          ui.facets = { cacheKey: "__init__", kinds: [], chapters: [], chaptersByMount: {} };
           shell.querySelectorAll("[data-spool-mount]").forEach(function (b) {
             b.classList.toggle("is-active", (b.getAttribute("data-spool-mount") || "") === ui.activeMount);
           });
           var sInp2 = document.getElementById("lib-spools-search-input");
           if (sInp2) sInp2.setAttribute("placeholder", searchPlaceholder(ui));
           patchMountBar(st);
+          patchFiltersBar(st);
           patchSummaryBar(st);
-          fetchSpoolFacets(st);
-          if (ui.activeMount === "__cited__") patchResultsColumn(st);
+          patchResultsColumn(st);
+          if (ui.activeMount === "__cited__") fetchSpoolFacets(st);
           else fetchSpoolSearch(st, true, false);
           return;
         }
@@ -1600,9 +1751,12 @@
       });
     }
 
-    fetchSpoolFacets(st);
-    if (ui.activeMount !== "__cited__" && !ui.searchLoaded) {
+    if (ui.activeMount === "__cited__") {
+      fetchSpoolFacets(st);
+    } else if (!ui.searchLoaded) {
       fetchSpoolSearch(st, true, false);
+    } else {
+      fetchSpoolFacets(st);
     }
     if (ui.selectedRef && (!ui.itemDetail || ui.itemDetail.ref !== ui.selectedRef)) {
       fetchSpoolItem(st, ui.selectedRef, { replaceHistory: true });
