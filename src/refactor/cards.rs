@@ -945,6 +945,7 @@ mod tests {
             slot: None,
             display_title: None,
             backing: Vec::new(),
+            extra: BTreeMap::new(),
         });
         manifest.sections[0].items.push(PaperItem::Card {
             card: "main/lem1".into(),
@@ -953,6 +954,7 @@ mod tests {
             slot: None,
             display_title: None,
             backing: Vec::new(),
+            extra: BTreeMap::new(),
         });
         manifest.ensure_unique_slots();
         save_paper_manifest(root, "paper", &manifest).unwrap();
@@ -1194,6 +1196,7 @@ mod tests {
             slot: None,
             display_title: None,
             backing: Vec::new(),
+            extra: BTreeMap::new(),
         });
         manifest.sections[0].items.push(PaperItem::Card {
             card: "main/mov".into(),
@@ -1202,6 +1205,7 @@ mod tests {
             slot: Some("main/mov:statement#2".into()),
             display_title: None,
             backing: Vec::new(),
+            extra: BTreeMap::new(),
         });
         save_paper_manifest(root, "paper", &manifest).unwrap();
         sync_manuscript_files(

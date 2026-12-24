@@ -724,6 +724,7 @@ fn manuscript_fenced_sync_tracks_rendered_hashes_conflicts_dual_slots_and_stash(
         slot: None,
         display_title: None,
         backing: Vec::new(),
+        extra: BTreeMap::new(),
     });
     manifest.sections[0].items.push(PaperItem::Card {
         card: "t1/main-thm".into(),
@@ -732,6 +733,7 @@ fn manuscript_fenced_sync_tracks_rendered_hashes_conflicts_dual_slots_and_stash(
         slot: None,
         display_title: None,
         backing: Vec::new(),
+        extra: BTreeMap::new(),
     });
     manifest.sections.push(PaperSection {
         id: "sec-app".into(),
@@ -745,8 +747,10 @@ fn manuscript_fenced_sync_tracks_rendered_hashes_conflicts_dual_slots_and_stash(
             slot: None,
             display_title: None,
             backing: Vec::new(),
+            extra: BTreeMap::new(),
         }],
         subsections: Vec::new(),
+        extra: BTreeMap::new(),
     });
     save_paper_manifest(root, "main-paper", &manifest).unwrap();
     sync_manuscript_files(

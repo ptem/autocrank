@@ -193,6 +193,7 @@ pub(super) fn ensure_appendix_section(
         appendix: true,
         items: Vec::new(),
         subsections: Vec::new(),
+        extra: BTreeMap::new(),
     });
     manifest.normalize_headings();
     app_id
@@ -242,6 +243,7 @@ pub fn add_section_op(
             appendix,
             items: Vec::new(),
             subsections: Vec::new(),
+            extra: BTreeMap::new(),
         },
     );
     manifest.normalize_headings();
@@ -290,6 +292,7 @@ fn resolve_or_create_target_items<'a>(
             appendix: false,
             items: Vec::new(),
             subsections: Vec::new(),
+            extra: BTreeMap::new(),
         });
     }
     let target_sec = match sec_id.map(normalize_section_id).filter(|s| !s.is_empty()) {
@@ -337,6 +340,7 @@ pub fn place_card_op(
             slot: None,
             display_title: None,
             backing: Vec::new(),
+            extra: BTreeMap::new(),
         },
     );
     manifest.ensure_unique_slots();
@@ -440,6 +444,7 @@ pub fn place_card_with_prereqs_op(
                 slot: None,
                 display_title: None,
                 backing: Vec::new(),
+                extra: BTreeMap::new(),
             },
         );
     }
@@ -487,6 +492,7 @@ pub fn move_dep_before_op(
         slot: None,
         display_title: None,
         backing: Vec::new(),
+        extra: BTreeMap::new(),
     });
     let Some(items) = container_items_mut(manifest, container) else {
         bail!("unknown container `{container}`");
@@ -754,6 +760,7 @@ pub fn split_heading_op(
             appendix: manifest.sections[pos].appendix,
             items: tail,
             subsections: Vec::new(),
+            extra: BTreeMap::new(),
         },
     );
     manifest.normalize_headings();
@@ -800,6 +807,7 @@ pub fn add_prose_op(
             prose: pid.clone(),
             label: None,
             setup: false,
+            extra: BTreeMap::new(),
         },
     );
     prose_overrides.insert(pid.clone(), String::new());
@@ -847,12 +855,14 @@ pub fn restore_stash_op(
             appendix: false,
             items: Vec::new(),
             subsections: Vec::new(),
+            extra: BTreeMap::new(),
         });
     }
     manifest.sections[0].items.push(PaperItem::Prose {
         prose: pid.clone(),
         label: (!entry.label.is_empty()).then_some(entry.label),
         setup: false,
+        extra: BTreeMap::new(),
     });
     prose_overrides.insert(pid.clone(), entry.text);
     Some(pid)

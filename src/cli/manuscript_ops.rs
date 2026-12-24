@@ -454,6 +454,7 @@ pub(crate) fn run_manuscript_set_prose(
                 prose: args.prose_id.clone(),
                 label: args.label,
                 setup: args.setup.unwrap_or(false),
+                extra: std::collections::BTreeMap::new(),
             },
         );
         manifest_changed = true;

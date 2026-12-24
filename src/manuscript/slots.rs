@@ -102,6 +102,7 @@ fn find_manifest_card_slot<'a>(
                 slot,
                 display_title,
                 backing,
+                ..
             } = it
                 && PaperItem::card_slot_id(card, *mode, slot.as_deref()) == slot_id
             {
@@ -727,6 +728,7 @@ fn apply_manifest_slot_meta(
                 slot,
                 display_title,
                 backing,
+                ..
             } = it
             else {
                 continue;

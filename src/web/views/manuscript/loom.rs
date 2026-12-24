@@ -699,6 +699,7 @@ fn render_loom_document(
                         prose,
                         label,
                         setup,
+                        ..
                     } => {
                         items_html.push_str(&render_prose_beat(
                             &bctx,

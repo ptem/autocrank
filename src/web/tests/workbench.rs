@@ -2842,9 +2842,12 @@ async fn expanded_notation_merkle_locks_referee_manuscript_and_web_invariants() 
                 display_title: None,
                 slot: None,
                 backing: vec![],
+                extra: std::collections::BTreeMap::new(),
             }],
             subsections: vec![],
+            extra: std::collections::BTreeMap::new(),
         }],
+        extra: std::collections::BTreeMap::new(),
     };
     let compact_macros = crate::manuscript::format::collect_manuscript_macros(&ws_after, &manifest);
     assert_eq!(

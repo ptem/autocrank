@@ -125,7 +125,7 @@ pub fn validate_spools_config(cfg: &SpoolsConfig) -> Result<()> {
 pub fn save_spools_config(root: &Path, cfg: &SpoolsConfig) -> Result<()> {
     validate_spools_config(cfg)?;
     let path = root.join("spools.toml");
-    if cfg.spools.is_empty() {
+    if cfg.spools.is_empty() && cfg.extra.is_empty() {
         if path.is_file() {
             fs::remove_file(&path)?;
         }

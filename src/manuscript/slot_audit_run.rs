@@ -1195,11 +1195,13 @@ mod tests {
                     prose: "prose-narrative".into(),
                     label: Some("Narrative".into()),
                     setup: false,
+                    extra: BTreeMap::new(),
                 },
                 PaperItem::Prose {
                     prose: "prose-setup".into(),
                     label: Some("Standing Assumptions".into()),
                     setup: true,
+                    extra: BTreeMap::new(),
                 },
                 PaperItem::Card {
                     card: "t1/base-def".into(),
@@ -1208,6 +1210,7 @@ mod tests {
                     slot: None,
                     display_title: None,
                     backing: Vec::new(),
+                    extra: BTreeMap::new(),
                 },
                 PaperItem::Card {
                     card: "t1/main-thm".into(),
@@ -1216,6 +1219,7 @@ mod tests {
                     slot: None,
                     display_title: None,
                     backing: vec!["t1/helper-lem".into()],
+                    extra: BTreeMap::new(),
                 },
                 PaperItem::Card {
                     card: "t1/main-thm".into(),
@@ -1224,9 +1228,11 @@ mod tests {
                     slot: None,
                     display_title: None,
                     backing: Vec::new(),
+                    extra: BTreeMap::new(),
                 },
             ],
             subsections: Vec::new(),
+            extra: BTreeMap::new(),
         }];
         save_paper_manifest(root, "paper-one", &manifest).unwrap();
         let mut prose = BTreeMap::new();
