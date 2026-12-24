@@ -305,6 +305,80 @@ def run_nav_suites(cdp: SimpleCDPClient, base_url: str, failures: list[str]) -> 
     elif not suite5b_errs:
         print("[PASS] card-modal-notation-toggle-popover -> pinned popover, Compact/Expanded click + Shift+E, 0 KaTeX errors")
 
+    # 5c. shellConfig.acConventions present outside #card-modal + Manuscript macro autocomplete
+    navigate_and_wait(cdp, f"{base_url}/manuscript/sl2-spectral-gap")
+    ms_ac_ready = wait_until(
+        cdp,
+        "document.querySelector('.ms-card-slab[data-ms-slot]') !== null",
+        timeout=5.0,
+    )
+    ac_res = eval_js(
+        cdp,
+        """(() => {
+              const convs = window.Autocrank?.shellConfig?.acConventions;
+              const convCount = Array.isArray(convs) ? convs.length : 0;
+              const slab = document.querySelector('.ms-card-slab[data-ms-slot="spectral-gap/cheeger-inequality:statement"]')
+                || document.querySelector('.ms-card-slab[data-ms-slot]');
+              slab?.click();
+              const edBtn = slab?.querySelector('[data-ms-edit-slot]');
+              edBtn?.click();
+              return { convCount, clickedEdit: !!edBtn };
+            })()""",
+    ) or {}
+    ms_ta_open = wait_until(
+        cdp,
+        "document.querySelector('.ms-slot-editor textarea') !== null",
+        timeout=4.0,
+    )
+    ms_ac_items = 0
+    if ms_ta_open:
+        eval_js(
+            cdp,
+            """(() => {
+                  const ta = document.querySelector('.ms-slot-editor textarea');
+                  if (!ta) return;
+                  ta.focus();
+                  ta.value = 'Check \\\\sg';
+                  ta.selectionStart = ta.selectionEnd = ta.value.length;
+                  ta.dispatchEvent(new Event('input', { bubbles: true }));
+                })()""",
+            return_by_value=False,
+        )
+        wait_until(
+            cdp,
+            "document.querySelectorAll('#ms-ac-pop:not([hidden]) [data-ms-ac-idx]').length >= 1",
+            timeout=3.0,
+        )
+        ms_ac_items = eval_js(
+            cdp,
+            """(() => {
+                  const n = document.querySelectorAll('#ms-ac-pop:not([hidden]) [data-ms-ac-idx]').length;
+                  document.querySelector('.ms-slot-editor [data-ms-cancel-edit]')?.click();
+                  window.Autocrank.dirty = false;
+                  return n;
+                })()""",
+        ) or 0
+    suite5c_errs = _check_errors(cdp, base_url, "shell-ac-conventions-and-manuscript-ac", failures)
+    if (
+        not ms_ac_ready
+        or ac_res.get("convCount", 0) < 6
+        or not ms_ta_open
+        or ms_ac_items < 1
+    ):
+        failures.append(
+            f"shell-ac-conventions-and-manuscript-ac: ready={ms_ac_ready} ac={ac_res!r} "
+            f"ta={ms_ta_open} items={ms_ac_items}"
+        )
+        print(
+            f"[FAIL] shell-ac-conventions-and-manuscript-ac -> ready={ms_ac_ready} ac={ac_res!r} "
+            f"ta={ms_ta_open} items={ms_ac_items}"
+        )
+    elif not suite5c_errs:
+        print(
+            f"[PASS] shell-ac-conventions-and-manuscript-ac -> shellConfig.acConventions={ac_res['convCount']}, "
+            f"Manuscript \\sg autocomplete ({ms_ac_items} hit(s)), 0 JS errors"
+        )
+
     # 6. Card Studio Modal Lean companion tab + navigation to non-Lean card
     navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph?card=quasirandom-multiplicity")
     lean_open = wait_until(

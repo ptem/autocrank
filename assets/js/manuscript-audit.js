@@ -94,7 +94,8 @@
       ? window.Autocrank.attachAc(shell, {
           popId: "ms-ac-pop",
           rowAttr: "data-ms-ac-idx",
-          match: function (_ta, ctx) {
+          match: function (ta, ctx) {
+            if (ctx.inCode) return null;
             var before = ctx.before;
             var pos = ctx.pos;
             var b = bridge();

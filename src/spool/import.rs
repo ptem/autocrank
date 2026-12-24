@@ -430,6 +430,15 @@ fn scan_spec_in_memory(spec: &SpoolBuildSpec) -> Vec<String> {
             &sc.standing_assumptions,
             &mut by_code,
         );
+        for (stem, sym) in &sc.symbols {
+            if !sym.expanded_tex.trim().is_empty() {
+                crate::library::scan_text_field_into_flags(
+                    &format!("scope_symbol/{sid}/{stem}.expanded_tex"),
+                    &sym.expanded_tex,
+                    &mut by_code,
+                );
+            }
+        }
     }
     for (id, it) in &spec.items {
         crate::library::scan_text_field_into_flags(

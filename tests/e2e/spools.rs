@@ -665,8 +665,28 @@ fn spool_store_cli_sha256_add_and_expanded_tex_roundtrip() {
     );
     let sha_ref = format!("sha256:{sha}");
     assert_ok(
-        &run_with_store(consumer2, &["spool", "add", &sha_ref]),
+        &run_with_store(
+            consumer2,
+            &["spool", "add", &sha_ref, "--note", "Keep this note"],
+        ),
         "add via sha256:<hex>",
+    );
+    // Re-adding the exact same SHA must preserve origin_note, trust, sources, and extra keys.
+    let spools_toml_path = consumer2.join("spools.toml");
+    let orig_toml = fs::read_to_string(&spools_toml_path).unwrap();
+    let patched_toml = orig_toml.replace("trust = \"adopted\"", "trust = \"trusted\"")
+        + "future_mount_flag = \"keep-me\"\n";
+    fs::write(&spools_toml_path, patched_toml).unwrap();
+    assert_ok(
+        &run_with_store(consumer2, &["spool", "add", &sha_ref]),
+        "re-add same sha256 preserves metadata",
+    );
+    let after_readd = fs::read_to_string(&spools_toml_path).unwrap();
+    assert!(after_readd.contains("trust = \"trusted\""), "{after_readd}");
+    assert!(after_readd.contains("Keep this note"), "{after_readd}");
+    assert!(
+        after_readd.contains("future_mount_flag = \"keep-me\""),
+        "{after_readd}"
     );
 
     // 5. `spool store prune` in worker mode is refused; dry-run works cleanly outside a workspace.

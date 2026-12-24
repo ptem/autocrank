@@ -694,14 +694,14 @@ fn resolve_spool_math_suggest_symbols(
         }
     };
 
-    let (mut symbols, seen_local_stems) = if mount_filter.is_none() {
+    let (local_symbols, seen_local_stems) = if mount_filter.is_none() {
         collect_local_convention_suggest_symbols(eff_convs, inner_q, lim)
     } else {
         (Vec::new(), std::collections::BTreeSet::new())
     };
 
-    if ws.spools.config.spools.is_empty() || symbols.len() >= lim {
-        return symbols;
+    if ws.spools.config.spools.is_empty() {
+        return local_symbols;
     }
 
     let with_cached = |mount: &str,
@@ -733,6 +733,7 @@ fn resolve_spool_math_suggest_symbols(
             spool_syms = suggest_spool_symbols_with(&ws.spools, "", lim * 2, with_cached);
         }
     }
+    let mut spool_rows = Vec::new();
     for s in spool_syms {
         if let Some(mf) = eff_mount_filter
             && s.mount != mf
@@ -755,7 +756,7 @@ fn resolve_spool_math_suggest_symbols(
         } else {
             crate::tex_scan::detect_tex_macro_arity(&s.tex)
         };
-        symbols.push(serde_json::json!({
+        spool_rows.push(serde_json::json!({
             "source": "spool",
             "mount": s.mount,
             "stem": s.stem,
@@ -774,10 +775,23 @@ fn resolve_spool_math_suggest_symbols(
             "local_expanded_tex": cls.local_expanded_tex,
             "suggested_alias": suggest_spool_symbol_alias(&s.mount, &s.stem),
         }));
-        if symbols.len() >= lim {
+        if spool_rows.len() >= lim {
             break;
         }
     }
+    if spool_rows.is_empty() {
+        return local_symbols;
+    }
+    // Keep mounted spool matches visible even in threads with many local conventions.
+    let local_quota = if local_symbols.len() + spool_rows.len() <= lim {
+        local_symbols.len()
+    } else {
+        let min_spool = (lim / 2).max(1).min(spool_rows.len());
+        lim.saturating_sub(min_spool).min(local_symbols.len())
+    };
+    let mut symbols: Vec<serde_json::Value> = local_symbols.into_iter().take(local_quota).collect();
+    let spool_take = lim.saturating_sub(symbols.len());
+    symbols.extend(spool_rows.into_iter().take(spool_take));
     symbols
 }
 

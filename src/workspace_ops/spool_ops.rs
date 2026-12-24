@@ -200,16 +200,22 @@ pub fn commit_prepared_spool_add(
     }
 
     let ws = Workspace::load(root)?;
-    let mut cfg = ws.spools.config.clone();
-    if let Some(existing) = cfg.spools.get(&mount)
-        && (existing.file_sha256 != file_sha256 || existing.pack_name != mf.name)
-    {
-        bail!(
-            "spool `@{mount}` is already mounted ({} v{}); use `autocrank spool update {mount}` or pass `--as <new-mount>`",
-            existing.pack_name,
-            existing.version
-        );
+    if let Some(ref err) = ws.spools.config_error {
+        bail!("cannot modify `spools.toml` while it has an error: {err}");
     }
+    let mut cfg = ws.spools.config.clone();
+    let existing_same = if let Some(existing) = cfg.spools.get(&mount) {
+        if existing.file_sha256 != file_sha256 || existing.pack_name != mf.name {
+            bail!(
+                "spool `@{mount}` is already mounted ({} v{}); use `autocrank spool update {mount}` or pass `--as <new-mount>`",
+                existing.pack_name,
+                existing.version
+            );
+        }
+        Some(existing.clone())
+    } else {
+        None
+    };
     if cfg
         .spools
         .iter()
@@ -220,6 +226,30 @@ pub fn commit_prepared_spool_add(
             mf.name
         );
     }
+    let clean_note = origin_note
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (trust, merged_sources, final_note, extra) = if let Some(prev) = existing_same {
+        let mut merged = prev.sources;
+        for u in source_urls {
+            if !merged.contains(&u) {
+                merged.push(u);
+            }
+        }
+        (
+            prev.trust,
+            merged,
+            clean_note.or(prev.origin_note),
+            prev.extra,
+        )
+    } else {
+        (
+            SpoolTrust::Adopted,
+            source_urls,
+            clean_note,
+            BTreeMap::new(),
+        )
+    };
     cfg.spools.insert(
         mount.clone(),
         SpoolMount {
@@ -228,13 +258,11 @@ pub fn commit_prepared_spool_add(
             version: mf.version.clone(),
             file_sha256: file_sha256.clone(),
             content_hash: mf.content_hash.clone(),
-            trust: SpoolTrust::Adopted,
-            sources: source_urls,
-            origin_note: origin_note
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            trust,
+            sources: merged_sources,
+            origin_note: final_note,
             scan_flags: scan_flags.clone(),
-            extra: BTreeMap::new(),
+            extra,
         },
     );
     save_spools_config(root, &cfg)?;

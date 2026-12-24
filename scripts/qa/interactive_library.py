@@ -237,11 +237,10 @@ def run_library_read_suites(cdp: SimpleCDPClient, base_url: str, failures: list[
         """(() => {
               const row = document.querySelector('#lib-add-spool-store-list [data-store-sha]');
               if (!row) return { ok: false };
-              row.click();
-              const target = document.getElementById('lib-add-spool-target')?.value || '';
-              const selected = row.classList.contains('is-selected');
+              const mountedDisabled = !!row.disabled && row.classList.contains('is-mounted');
+              const hasMountedBadge = (row.textContent || '').includes('mounted @spectral-ref');
               document.querySelector('#lib-add-dialog [data-lib-add-cancel]')?.click();
-              return { ok: true, target, selected };
+              return { ok: true, mountedDisabled, hasMountedBadge };
             })()""",
     ) or {}
     l3_errs = _check_errors(cdp, base_url, "library-spools-peek-and-store-picker", failures)
@@ -251,8 +250,8 @@ def run_library_read_suites(cdp: SimpleCDPClient, base_url: str, failures: list[
         or not peek_closed
         or not store_loaded
         or not store_pick.get("ok")
-        or not str(store_pick.get("target", "")).startswith("sha256:")
-        or not store_pick.get("selected")
+        or not store_pick.get("mountedDisabled")
+        or not store_pick.get("hasMountedBadge")
     ):
         failures.append(
             f"library-spools-peek-and-store-picker: ready={sp_ready} peek=({peek_open},{peek_closed}) "
