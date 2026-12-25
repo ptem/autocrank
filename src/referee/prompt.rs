@@ -737,13 +737,9 @@ fn render_target_card_body(
                 let body = if ctx.role == PromptRole::Context
                     && trimmed.len() > MAX_INLINED_PROOF_FILE_BYTES
                 {
-                    let mut end = MAX_INLINED_PROOF_FILE_BYTES;
-                    while end > 0 && !trimmed.is_char_boundary(end) {
-                        end -= 1;
-                    }
+                    let prefix = super::truncate_utf8_prefix(trimmed, MAX_INLINED_PROOF_FILE_BYTES);
                     format!(
-                        "{}\n% ... [truncated external proof_file after {MAX_INLINED_PROOF_FILE_BYTES} bytes of {} total]",
-                        &trimmed[..end],
+                        "{prefix}\n% ... [truncated external proof_file after {MAX_INLINED_PROOF_FILE_BYTES} bytes of {} total]",
                         trimmed.len()
                     )
                 } else {
@@ -937,17 +933,6 @@ fn render_audited_excerpt_provenance(ctx: &PromptCtx<'_>, claim: &ClaimDoc, out:
         out.push('\n');
     }
     out.push('\n');
-}
-
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 fn push_excerpt_blockquote(
@@ -1545,7 +1530,7 @@ fn render_cited_sources_and_excerpts(
 
         inlined_nodes += 1;
         if total_bytes > remaining_bytes {
-            let prefix = truncate_utf8_prefix(excerpt_text, remaining_bytes);
+            let prefix = super::truncate_utf8_prefix(excerpt_text, remaining_bytes);
             let inc = prefix.len();
             remaining_bytes = 0;
             budget.record("excerpt", format!("{cur_sid}#{cur_slug}"), inc, total_bytes);
@@ -1726,12 +1711,9 @@ fn render_local_lean_imports(
             rendered
         } else {
             let capped = if imp_src.len() > slice_budget {
-                let mut cut = slice_budget;
-                while cut > 0 && !imp_src.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                budget.record("lean_import", &imp_rel, cut, imp_src.len());
-                format!("{}\n-- [truncated]\n", &imp_src[..cut])
+                let prefix = super::truncate_utf8_prefix(&imp_src, slice_budget);
+                budget.record("lean_import", &imp_rel, prefix.len(), imp_src.len());
+                format!("{prefix}\n-- [truncated]\n")
             } else {
                 imp_src
             };

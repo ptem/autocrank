@@ -581,45 +581,17 @@ fn resolve_convention_at_oid(
         .map(|cv| (cv.clone(), true))
 }
 
-/// Collect convention definitions referenced by a transitive `DEF` closure, resolving from
-/// `head_oid` (strictly git-revision isolated when `Some`) or live `ws` with `base_oid` fallback.
-pub(super) fn extend_fidelity_conventions_from_closure(
-    q: &DefRevisionQuery<'_>,
+fn extend_fidelity_conventions_with_resolver(
     closure: &TransitiveDefClosure,
+    card_thread: &str,
     seen_ids: &mut BTreeSet<String>,
     out: &mut Vec<(String, String, String, Option<String>)>,
     macro_defs: &mut Vec<(String, String, String)>,
-    reader: &mut GitBatchReader,
+    mut resolve: impl FnMut(&str, &str) -> Option<(Convention, bool)>,
 ) {
-    let mut oid_cache = BTreeMap::new();
     for def in &closure.all_defs {
         for ck in &def.conventions {
-            let resolved = match q.head_oid {
-                Some(h) => resolve_convention_at_oid(reader, h, &def.thread, ck, &mut oid_cache)
-                    .or_else(|| {
-                        resolve_convention_at_oid(
-                            reader,
-                            q.base_oid,
-                            &def.thread,
-                            ck,
-                            &mut oid_cache,
-                        )
-                    }),
-                None => {
-                    q.ws.resolve_convention(&def.thread, ck)
-                        .map(|(cv, shared)| (cv.clone(), shared))
-                        .or_else(|| {
-                            resolve_convention_at_oid(
-                                reader,
-                                q.base_oid,
-                                &def.thread,
-                                ck,
-                                &mut oid_cache,
-                            )
-                        })
-                }
-            };
-            let Some((cv, is_shared)) = resolved else {
+            let Some((cv, is_shared)) = resolve(&def.thread, ck) else {
                 continue;
             };
             let scope_label = if is_shared {
@@ -634,7 +606,7 @@ pub(super) fn extend_fidelity_conventions_from_closure(
                     format_macro_with_expanded(&exp, cv.normalized_expanded_tex()),
                 ));
             }
-            let label = if is_shared || def.thread == q.thread {
+            let label = if is_shared || def.thread == card_thread {
                 ck.clone()
             } else {
                 format!("{}:{ck}", def.thread)
@@ -649,51 +621,60 @@ pub(super) fn extend_fidelity_conventions_from_closure(
     }
 }
 
-/// Collect convention definitions referenced by a card's transitive `DEF` closure in the live
+/// Collect convention definitions referenced by a transitive `DEF` closure, resolving from
+/// `head_oid` (strictly git-revision isolated when `Some`) or live `ws` with `base_oid` fallback.
+pub(super) fn extend_fidelity_conventions_from_closure(
+    q: &DefRevisionQuery<'_>,
+    closure: &TransitiveDefClosure,
+    seen_ids: &mut BTreeSet<String>,
+    out: &mut Vec<(String, String, String, Option<String>)>,
+    macro_defs: &mut Vec<(String, String, String)>,
+    reader: &mut GitBatchReader,
+) {
+    let mut oid_cache = BTreeMap::new();
+    extend_fidelity_conventions_with_resolver(
+        closure,
+        q.thread,
+        seen_ids,
+        out,
+        macro_defs,
+        |def_thread, ck| match q.head_oid {
+            Some(h) => resolve_convention_at_oid(reader, h, def_thread, ck, &mut oid_cache)
+                .or_else(|| {
+                    resolve_convention_at_oid(reader, q.base_oid, def_thread, ck, &mut oid_cache)
+                }),
+            None => q
+                .ws
+                .resolve_convention(def_thread, ck)
+                .map(|(cv, shared)| (cv.clone(), shared))
+                .or_else(|| {
+                    resolve_convention_at_oid(reader, q.base_oid, def_thread, ck, &mut oid_cache)
+                }),
+        },
+    );
+}
+
+/// Collect convention definitions referenced by a precomputed transitive `DEF` closure in the live
 /// workspace (deduplicating against `seen_ids` for statement-fidelity packets).
-pub(super) fn extend_fidelity_conventions_from_defs(
+pub(super) fn extend_fidelity_conventions_from_workspace_closure(
     ws: &Workspace,
     thread: &str,
-    card: &str,
-    deps: &[String],
+    closure: &TransitiveDefClosure,
     seen_ids: &mut BTreeSet<String>,
     out: &mut Vec<(String, String, String, Option<String>)>,
     macro_defs: &mut Vec<(String, String, String)>,
 ) {
-    let closure = collect_transitive_defs_workspace(ws, thread, card, deps);
-    for def in &closure.all_defs {
-        for ck in &def.conventions {
-            let Some((cv, is_shared)) = ws.resolve_convention(&def.thread, ck) else {
-                continue;
-            };
-            let scope_label = if is_shared {
-                "shared".to_string()
-            } else {
-                format!("thread `{}`", def.thread)
-            };
-            if let Some((cmd, exp)) = cv.effective_tex_macro(ck) {
-                macro_defs.push((
-                    scope_label,
-                    cmd,
-                    format_macro_with_expanded(&exp, cv.normalized_expanded_tex()),
-                ));
-            }
-            let label = if is_shared || def.thread == thread {
-                ck.clone()
-            } else {
-                format!("{}:{ck}", def.thread)
-            };
-            if !seen_ids.insert(label.clone()) {
-                continue;
-            }
-            out.push((
-                label,
-                cv.display_symbol(ck),
-                format_convention_def_with_expanded(cv),
-                cv.source_notation.clone(),
-            ));
-        }
-    }
+    extend_fidelity_conventions_with_resolver(
+        closure,
+        thread,
+        seen_ids,
+        out,
+        macro_defs,
+        |def_thread, ck| {
+            ws.resolve_convention(def_thread, ck)
+                .map(|(cv, shared)| (cv.clone(), shared))
+        },
+    );
 }
 
 #[cfg(test)]

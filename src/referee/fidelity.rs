@@ -2,12 +2,12 @@ use super::defs::{
     DefRevisionQuery, TransitiveDefClosure, collect_cited_source_metas,
     collect_fidelity_def_closure, collect_tex_control_sequences, collect_transitive_defs_workspace,
     compute_transitive_def_diffs_vs_oid, extend_fidelity_conventions_from_closure,
-    extend_fidelity_conventions_from_defs, has_any_transitive_def_diff_vs_oid,
+    extend_fidelity_conventions_from_workspace_closure, has_any_transitive_def_diff_vs_oid,
 };
 use super::{
     FIDELITY_SYSTEM_PROMPT, MAX_CHECK_DIFF_BYTES, MAX_INLINED_EXCERPT_BYTES,
     is_empty_finding_field, is_inside_git_work_tree, parse_single_verdict_token,
-    render_unified_diff, resolve_git_commit_oid,
+    render_unified_diff, resolve_git_commit_oid, truncate_utf8_prefix,
 };
 use crate::drivers::{DriverConfig, DriverInvocation};
 use crate::git::{GitBatchReader, read_head_oid_fast};
@@ -468,13 +468,10 @@ fn push_bounded_fidelity_excerpt(
         return;
     }
     if verbatim.len() > *remaining_bytes {
-        let mut end = *remaining_bytes;
-        while end > 0 && !verbatim.is_char_boundary(end) {
-            end -= 1;
-        }
+        let prefix = truncate_utf8_prefix(verbatim, *remaining_bytes);
+        let end = prefix.len();
         let clipped = format!(
-            "{}\n... [truncated; included {end} of {} bytes]",
-            &verbatim[..end],
+            "{prefix}\n... [truncated; included {end} of {} bytes]",
             verbatim.len()
         );
         truncated.push(format!("`{label}` ({end} of {} bytes)", verbatim.len()));
@@ -608,6 +605,144 @@ fn git_log_oids_for_paths(root: &Path, rel_paths: &[String], limit: usize) -> Ve
         .collect()
 }
 
+struct GitBaselineCore<'a> {
+    thread: &'a str,
+    card: &'a str,
+    base_oid: &'a str,
+    head_oid: Option<&'a str>,
+    target_macro_scope: &'static str,
+    label: String,
+    to_git_sha: Option<String>,
+    old_doc: &'a ClaimDoc,
+    new_doc: &'a ClaimDoc,
+    new_convs: &'a BTreeMap<String, Convention>,
+    new_scope: &'a crate::conventions::EffectiveAmbientScope,
+    context_excerpts: Vec<(String, String, String)>,
+    truncated_excerpts: Vec<String>,
+    git_index: Option<&'a LibraryIndex>,
+}
+
+fn build_git_fidelity_baseline(
+    ws: &Workspace,
+    inp: GitBaselineCore<'_>,
+    reader: &mut GitBatchReader,
+) -> FidelityBaseline {
+    let before_stmt = inp.old_doc.statement_section.trim().to_string();
+    let after_stmt = inp.new_doc.statement_section.trim().to_string();
+    let from_sh =
+        compute_card_statement_hash(inp.old_doc.frontmatter.kind, &inp.old_doc.statement_section);
+    let to_sh =
+        compute_card_statement_hash(inp.new_doc.frontmatter.kind, &inp.new_doc.statement_section);
+
+    let (old_convs, old_scope) =
+        load_effective_conventions_and_scope_at_oid(reader, inp.base_oid, inp.thread);
+    let mut convention_diffs = compute_ambient_scope_diffs(&old_scope, inp.new_scope);
+    convention_diffs.extend(compute_convention_diffs(
+        &inp.old_doc.frontmatter.conventions,
+        &inp.new_doc.frontmatter.conventions,
+        &old_convs,
+        inp.new_convs,
+    ));
+    let def_query = DefRevisionQuery {
+        ws,
+        base_oid: inp.base_oid,
+        head_oid: inp.head_oid,
+        thread: inp.thread,
+        card: inp.card,
+        old_deps: &inp.old_doc.frontmatter.deps,
+        cur_deps: &inp.new_doc.frontmatter.deps,
+    };
+    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query, reader);
+
+    let mut conv_ids: BTreeSet<String> = inp
+        .new_doc
+        .frontmatter
+        .conventions
+        .iter()
+        .cloned()
+        .collect();
+    conv_ids.extend(inp.old_doc.frontmatter.conventions.iter().cloned());
+    let mut linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
+        .iter()
+        .filter_map(|id| {
+            inp.new_convs
+                .get(id)
+                .or_else(|| old_convs.get(id))
+                .map(|c| {
+                    (
+                        id.clone(),
+                        c.display_symbol(id),
+                        super::defs::format_convention_def_with_expanded(c),
+                        c.source_notation.clone(),
+                    )
+                })
+        })
+        .collect();
+    let mut macro_defs = Vec::new();
+    push_conv_macros(&old_convs, &conv_ids, "baseline", &mut macro_defs);
+    push_conv_macros(
+        inp.new_convs,
+        &conv_ids,
+        inp.target_macro_scope,
+        &mut macro_defs,
+    );
+    let def_closure = collect_fidelity_def_closure(&def_query, reader);
+    extend_fidelity_conventions_from_closure(
+        &def_query,
+        &def_closure,
+        &mut conv_ids,
+        &mut linked_conventions,
+        &mut macro_defs,
+        reader,
+    );
+    let linked_def_deps = def_closure.as_fidelity_tuples();
+
+    let cited_sources = collect_fidelity_cited_sources(
+        ws,
+        inp.thread,
+        &[inp.old_doc, inp.new_doc],
+        &inp.context_excerpts,
+        inp.git_index,
+    );
+    filter_fidelity_linked_conventions(&mut linked_conventions, &cited_sources);
+    let used_macros = collect_fidelity_used_macros(
+        &macro_defs,
+        &linked_conventions,
+        &before_stmt,
+        &after_stmt,
+        &linked_def_deps,
+        &inp.context_excerpts,
+    );
+
+    FidelityBaseline {
+        thread: inp.thread.to_string(),
+        card: inp.card.to_string(),
+        title: inp.new_doc.frontmatter.title.clone(),
+        label: inp.label,
+        before_kind: inp.old_doc.frontmatter.kind,
+        before_statement: before_stmt,
+        from_statement_hash: from_sh,
+        after_kind: inp.new_doc.frontmatter.kind,
+        after_statement: after_stmt,
+        to_statement_hash: to_sh,
+        to_git_sha: inp.to_git_sha,
+        convention_diffs,
+        dep_def_diffs,
+        linked_conventions,
+        linked_def_deps,
+        context_excerpts: inp.context_excerpts,
+        used_macros,
+        truncated_excerpts: inp.truncated_excerpts,
+    }
+}
+
+fn audited_excerpt_skip_pair(doc: &ClaimDoc) -> Option<(&str, &str)> {
+    doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
+        let (s, e) = parse_source_ref(ae);
+        e.map(|ex| (s, ex))
+    })
+}
+
 fn build_git_ref_baseline(
     ws: &Workspace,
     thread: &str,
@@ -633,12 +768,6 @@ fn build_git_ref_baseline(
         })?;
     let old_doc = parse_claim_file(&old_raw)?;
 
-    let before_stmt = old_doc.statement_section.trim().to_string();
-    let after_stmt = cur_doc.statement_section.trim().to_string();
-    let from_sh = compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section);
-    let to_sh = compute_card_statement_hash(cur_doc.frontmatter.kind, &cur_doc.statement_section);
-
-    let (old_convs, old_scope) = load_effective_conventions_and_scope_at_oid(reader, oid, thread);
     let mut cur_convs = ws.conventions.symbols.clone();
     for (k, v) in &ws.threads[thread].conventions.symbols {
         cur_convs.insert(k.clone(), v.clone());
@@ -647,95 +776,30 @@ fn build_git_ref_baseline(
         &ws.conventions,
         Some(&ws.threads[thread].conventions),
     );
-    let mut convention_diffs = compute_ambient_scope_diffs(&old_scope, &cur_scope);
-    convention_diffs.extend(compute_convention_diffs(
-        &old_doc.frontmatter.conventions,
-        &cur_doc.frontmatter.conventions,
-        &old_convs,
-        &cur_convs,
-    ));
-    let def_query = DefRevisionQuery {
-        ws,
-        base_oid: oid,
-        head_oid: None,
-        thread,
-        card,
-        old_deps: &old_doc.frontmatter.deps,
-        cur_deps: &cur_doc.frontmatter.deps,
-    };
-    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query, reader);
-
-    let mut conv_ids: BTreeSet<String> = cur_doc.frontmatter.conventions.iter().cloned().collect();
-    conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
-    let mut linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
-        .iter()
-        .filter_map(|id| {
-            cur_convs.get(id).or_else(|| old_convs.get(id)).map(|c| {
-                (
-                    id.clone(),
-                    c.display_symbol(id),
-                    super::defs::format_convention_def_with_expanded(c),
-                    c.source_notation.clone(),
-                )
-            })
-        })
-        .collect();
-    let mut macro_defs = Vec::new();
-    push_conv_macros(&old_convs, &conv_ids, "baseline", &mut macro_defs);
-    push_conv_macros(&cur_convs, &conv_ids, "current", &mut macro_defs);
-    let def_closure = collect_fidelity_def_closure(&def_query, reader);
-    extend_fidelity_conventions_from_closure(
-        &def_query,
-        &def_closure,
-        &mut conv_ids,
-        &mut linked_conventions,
-        &mut macro_defs,
-        reader,
-    );
-
-    let linked_def_deps = def_closure.as_fidelity_tuples();
-    let skip_self = cur_doc
-        .frontmatter
-        .audited_excerpt
-        .as_deref()
-        .and_then(|ae| {
-            let (s, e) = parse_source_ref(ae);
-            e.map(|ex| (s, ex))
-        });
+    let skip_self = audited_excerpt_skip_pair(cur_doc);
     let (context_excerpts, truncated_excerpts) =
         collect_context_excerpts_for_fidelity(ws, &cur_doc.frontmatter.sources, skip_self);
-    let cited_sources =
-        collect_fidelity_cited_sources(ws, thread, &[&old_doc, cur_doc], &context_excerpts, None);
-    filter_fidelity_linked_conventions(&mut linked_conventions, &cited_sources);
-    let used_macros = collect_fidelity_used_macros(
-        &macro_defs,
-        &linked_conventions,
-        &before_stmt,
-        &after_stmt,
-        &linked_def_deps,
-        &context_excerpts,
-    );
 
-    Ok(FidelityBaseline {
-        thread: thread.to_string(),
-        card: card.to_string(),
-        title: cur_doc.frontmatter.title.clone(),
-        label: format!("git:{}", &oid[..7.min(oid.len())]),
-        before_kind: old_doc.frontmatter.kind,
-        before_statement: before_stmt,
-        from_statement_hash: from_sh,
-        after_kind: cur_doc.frontmatter.kind,
-        after_statement: after_stmt,
-        to_statement_hash: to_sh,
-        to_git_sha,
-        convention_diffs,
-        dep_def_diffs,
-        linked_conventions,
-        linked_def_deps,
-        context_excerpts,
-        used_macros,
-        truncated_excerpts,
-    })
+    Ok(build_git_fidelity_baseline(
+        ws,
+        GitBaselineCore {
+            thread,
+            card,
+            base_oid: oid,
+            head_oid: None,
+            target_macro_scope: "current",
+            label: format!("git:{}", &oid[..7.min(oid.len())]),
+            to_git_sha,
+            old_doc: &old_doc,
+            new_doc: cur_doc,
+            new_convs: &cur_convs,
+            new_scope: &cur_scope,
+            context_excerpts,
+            truncated_excerpts,
+            git_index: None,
+        },
+        reader,
+    ))
 }
 
 fn build_excerpt_baseline(
@@ -831,18 +895,17 @@ fn build_excerpt_baseline(
     let mut macro_defs = Vec::new();
     push_conv_macros(shared_convs, &seen_ids, "shared", &mut macro_defs);
     push_conv_macros(cur_convs, &seen_ids, "thread", &mut macro_defs);
-    extend_fidelity_conventions_from_defs(
+    let def_closure =
+        collect_transitive_defs_workspace(ws, thread, card, &cur_doc.frontmatter.deps);
+    extend_fidelity_conventions_from_workspace_closure(
         ws,
         thread,
-        card,
-        &cur_doc.frontmatter.deps,
+        &def_closure,
         &mut seen_ids,
         &mut linked_conventions,
         &mut macro_defs,
     );
-    let linked_def_deps =
-        collect_transitive_defs_workspace(ws, thread, card, &cur_doc.frontmatter.deps)
-            .as_fidelity_tuples();
+    let linked_def_deps = def_closure.as_fidelity_tuples();
     let cited_sources =
         collect_fidelity_cited_sources(ws, thread, &[cur_doc], &context_excerpts, None);
     filter_fidelity_linked_conventions(&mut linked_conventions, &cited_sources);
@@ -901,73 +964,9 @@ pub(super) fn build_git_pair_baseline(
     let old_doc = read_card(&mut reader, &base_oid, "base")?;
     let new_doc = read_card(&mut reader, &head_oid, "branch")?;
 
-    let before_stmt = old_doc.statement_section.trim().to_string();
-    let after_stmt = new_doc.statement_section.trim().to_string();
-    let from_sh = compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section);
-    let to_sh = compute_card_statement_hash(new_doc.frontmatter.kind, &new_doc.statement_section);
-
-    let (old_convs, old_scope) =
-        load_effective_conventions_and_scope_at_oid(&mut reader, &base_oid, thread);
     let (new_convs, new_scope) =
         load_effective_conventions_and_scope_at_oid(&mut reader, &head_oid, thread);
-    let mut convention_diffs = compute_ambient_scope_diffs(&old_scope, &new_scope);
-    convention_diffs.extend(compute_convention_diffs(
-        &old_doc.frontmatter.conventions,
-        &new_doc.frontmatter.conventions,
-        &old_convs,
-        &new_convs,
-    ));
-    let def_query = DefRevisionQuery {
-        ws,
-        base_oid: &base_oid,
-        head_oid: Some(&head_oid),
-        thread,
-        card,
-        old_deps: &old_doc.frontmatter.deps,
-        cur_deps: &new_doc.frontmatter.deps,
-    };
-    let dep_def_diffs = compute_transitive_def_diffs_vs_oid(&def_query, &mut reader);
-
-    let mut conv_ids: BTreeSet<String> = new_doc.frontmatter.conventions.iter().cloned().collect();
-    conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
-    let mut linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
-        .iter()
-        .filter_map(|id| {
-            new_convs.get(id).or_else(|| old_convs.get(id)).map(|c| {
-                (
-                    id.clone(),
-                    c.display_symbol(id),
-                    super::defs::format_convention_def_with_expanded(c),
-                    c.source_notation.clone(),
-                )
-            })
-        })
-        .collect();
-
-    // Load transitive Definition dep statements and conventions from committed `head_oid`
-    // (falling back to `base_oid` for unlinked definitions removed from the card).
-    let mut macro_defs = Vec::new();
-    push_conv_macros(&old_convs, &conv_ids, "baseline", &mut macro_defs);
-    push_conv_macros(&new_convs, &conv_ids, "branch", &mut macro_defs);
-    let def_closure = collect_fidelity_def_closure(&def_query, &mut reader);
-    extend_fidelity_conventions_from_closure(
-        &def_query,
-        &def_closure,
-        &mut conv_ids,
-        &mut linked_conventions,
-        &mut macro_defs,
-        &mut reader,
-    );
-    let linked_def_deps = def_closure.as_fidelity_tuples();
-
-    let skip_self = new_doc
-        .frontmatter
-        .audited_excerpt
-        .as_deref()
-        .and_then(|ae| {
-            let (s, e) = parse_source_ref(ae);
-            e.map(|ex| (s, ex))
-        });
+    let skip_self = audited_excerpt_skip_pair(&new_doc);
     let (context_excerpts, truncated_excerpts) = collect_context_excerpts_from_git_oid(
         &mut reader,
         &head_oid,
@@ -979,43 +978,27 @@ pub(super) fn build_git_pair_baseline(
         .read_workspace_blob(&head_oid, "library/index.toml")
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|raw| toml::from_str(raw).ok());
-    let cited_sources = collect_fidelity_cited_sources(
-        ws,
-        thread,
-        &[&old_doc, &new_doc],
-        &context_excerpts,
-        git_index.as_ref(),
-    );
-    filter_fidelity_linked_conventions(&mut linked_conventions, &cited_sources);
-    let used_macros = collect_fidelity_used_macros(
-        &macro_defs,
-        &linked_conventions,
-        &before_stmt,
-        &after_stmt,
-        &linked_def_deps,
-        &context_excerpts,
-    );
 
-    Ok(FidelityBaseline {
-        thread: thread.to_string(),
-        card: card.to_string(),
-        title: new_doc.frontmatter.title,
-        label: label.to_string(),
-        before_kind: old_doc.frontmatter.kind,
-        before_statement: before_stmt,
-        from_statement_hash: from_sh,
-        after_kind: new_doc.frontmatter.kind,
-        after_statement: after_stmt,
-        to_statement_hash: to_sh,
-        to_git_sha: Some(head_oid),
-        convention_diffs,
-        dep_def_diffs,
-        linked_conventions,
-        linked_def_deps,
-        context_excerpts,
-        used_macros,
-        truncated_excerpts,
-    })
+    Ok(build_git_fidelity_baseline(
+        ws,
+        GitBaselineCore {
+            thread,
+            card,
+            base_oid: &base_oid,
+            head_oid: Some(&head_oid),
+            target_macro_scope: "branch",
+            label: label.to_string(),
+            to_git_sha: Some(head_oid.clone()),
+            old_doc: &old_doc,
+            new_doc: &new_doc,
+            new_convs: &new_convs,
+            new_scope: &new_scope,
+            context_excerpts,
+            truncated_excerpts,
+            git_index: git_index.as_ref(),
+        },
+        &mut reader,
+    ))
 }
 
 struct AutoScanState<'a> {
@@ -1784,5 +1767,88 @@ mod tests {
             "expected thread-shadowed convention warning, got {:?}",
             base.convention_diffs
         );
+    }
+
+    #[test]
+    fn git_ref_and_git_pair_baselines_preserve_macro_scope_labels_and_swarm_branch_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "fid-pair", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            root.join("threads/t1/conventions.toml"),
+            "[symbols.gap]\nsymbol = \"\\\\gap\"\ndefinition = \"Old gap.\"\ntex = \"\\\\lambda_1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim One\"\nconventions = [\"gap\"]\n+++\n\n## Statement\n\nWe have $\\gap > 0$.\n\n## Proof\n\nDirect.\n",
+        )
+        .unwrap();
+        crate::test_support::init_git_repo_and_commit(root, "base");
+        let base_sha = crate::test_support::git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+
+        // Update macro expansion + statement on a separate branch (`swarm-branch`) so `current`
+        // vs `branch` scope labels and cross-revision isolation are directly tested.
+        crate::test_support::git_ok(root, &["checkout", "-b", "swarm-branch"]);
+        fs::write(
+            root.join("threads/t1/conventions.toml"),
+            "[symbols.gap]\nsymbol = \"\\\\gap\"\ndefinition = \"New gap.\"\ntex = \"\\\\lambda_2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim One\"\nconventions = [\"gap\"]\n+++\n\n## Statement\n\nWe have $\\gap \\ge 1$.\n\n## Proof\n\nDirect.\n",
+        )
+        .unwrap();
+        crate::test_support::git_ok(root, &["add", "-A"]);
+        crate::test_support::git_ok(root, &["commit", "-m", "branch edit"]);
+        let head_sha = crate::test_support::git_ok(root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+
+        // 1. Live git-ref baseline (`base_sha` -> live working tree on swarm-branch) emits `current`.
+        let ws_live = Workspace::load(root).unwrap();
+        let (ref_prompt, _) = compose_fidelity_prompt(
+            &ws_live,
+            "t1",
+            "c1",
+            &FidelityTarget::GitRef(base_sha.clone()),
+            15,
+        )
+        .unwrap();
+        assert!(
+            ref_prompt.contains(
+                "[CONFLICT across scopes]: `\\lambda_1` [baseline] vs `\\lambda_2` [current]"
+            ),
+            "git_ref prompt must label live macro scope as `current`: {ref_prompt}"
+        );
+
+        // 2. Switch back to `main` and remove `t1` from live workspace to prove `build_git_pair_baseline`
+        // never indexes `ws.threads[thread]` and labels the target macro scope as `branch`.
+        crate::test_support::git_ok(root, &["checkout", "main"]);
+        let mut ws_no_thread = Workspace::load(root).unwrap();
+        ws_no_thread.threads.remove("t1");
+        let (pair_prompt, pair_base) = compose_fidelity_prompt(
+            &ws_no_thread,
+            "t1",
+            "c1",
+            &FidelityTarget::GitPair {
+                base_oid: base_sha,
+                head_oid: head_sha.clone(),
+                label: "swarm:test".into(),
+            },
+            15,
+        )
+        .unwrap();
+        assert!(
+            pair_prompt.contains(
+                "[CONFLICT across scopes]: `\\lambda_1` [baseline] vs `\\lambda_2` [branch]"
+            ),
+            "git_pair prompt must label committed target macro scope as `branch`: {pair_prompt}"
+        );
+        assert_eq!(pair_base.to_git_sha.as_deref(), Some(head_sha.as_str()));
+        assert_eq!(pair_base.label, "swarm:test");
     }
 }

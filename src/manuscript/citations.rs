@@ -633,22 +633,7 @@ impl WorkspaceManuscriptCitations {
         slugs.sort();
 
         // Precompute lowercase citation-key -> library source_id map (slug + BibTeX cite keys).
-        let mut lib_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (sid, src) in &ws.library.index.sources {
-            lib_key_map
-                .entry(sid.to_ascii_lowercase())
-                .or_default()
-                .push(sid.clone());
-            if let Some(ref bib) = src.bibtex {
-                for bk in extract_bibtex_cite_keys(bib) {
-                    let low = bk.to_ascii_lowercase();
-                    let entry = lib_key_map.entry(low).or_default();
-                    if !entry.contains(sid) {
-                        entry.push(sid.clone());
-                    }
-                }
-            }
-        }
+        let lib_key_map = build_library_cite_key_map(ws);
 
         for slug in slugs {
             let Ok(manifest) = super::load_paper_manifest(&ws.root, &slug) else {
@@ -711,13 +696,10 @@ impl WorkspaceManuscriptCitations {
             if let Ok(abs_src) = safe_join(&ws.root, &rel_src)
                 && let Ok(raw) = fs::read_to_string(&abs_src)
             {
-                let cites: Vec<(usize, String)> = if rel_src.to_ascii_lowercase().ends_with(".typ")
-                {
-                    extract_typst_citation_data(&raw).0
-                } else {
-                    let body = crate::tex_scan::extract_document_body(&raw);
-                    extract_tex_citation_data(&raw, body, 1).cites
-                };
+                let cites = extract_document_cite_keys(
+                    &raw,
+                    rel_src.to_ascii_lowercase().ends_with(".typ"),
+                );
                 for (_, key) in cites {
                     let low = key.to_ascii_lowercase();
                     if let Some(sids) = lib_key_map.get(&low) {
@@ -763,6 +745,62 @@ struct CitationIndex<'a> {
     thread_cited_excerpts: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
 
+pub(super) fn build_library_cite_key_map(ws: &Workspace) -> BTreeMap<String, Vec<String>> {
+    let mut lib_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (sid, src) in &ws.library.index.sources {
+        let low = sid.to_ascii_lowercase();
+        let direct = lib_key_map.entry(low).or_default();
+        if !direct.contains(sid) {
+            direct.push(sid.clone());
+        }
+        if let Some(ref bib) = src.bibtex {
+            for bk in extract_bibtex_cite_keys(bib) {
+                let bk_low = bk.to_ascii_lowercase();
+                let entry = lib_key_map.entry(bk_low).or_default();
+                if !entry.contains(sid) {
+                    entry.push(sid.clone());
+                }
+            }
+        }
+    }
+    lib_key_map
+}
+
+pub(super) fn build_spool_cite_key_map(
+    ws: &Workspace,
+) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, String>) {
+    let mut spool_key_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut spool_canonical_keys: BTreeMap<String, String> = BTreeMap::new();
+    for (mount, m) in &ws.spools.config.spools {
+        let mut candidates = vec![
+            mount.clone(),
+            format!("spool-{}", m.pack_name),
+            format!("spool-{mount}"),
+        ];
+        let mut canonical_key = format!("spool-{}", m.pack_name);
+        if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
+            let mf = reader.manifest();
+            canonical_key = mf.effective_cite_key();
+            candidates.push(canonical_key.clone());
+            if let Some(ref bib) = mf.bibtex {
+                candidates.extend(extract_bibtex_cite_keys(bib));
+            }
+        }
+        spool_canonical_keys.insert(mount.clone(), canonical_key);
+        for ck in candidates {
+            let low = ck.to_ascii_lowercase();
+            if low.is_empty() {
+                continue;
+            }
+            let entry = spool_key_map.entry(low).or_default();
+            if !entry.contains(mount) {
+                entry.push(mount.clone());
+            }
+        }
+    }
+    (spool_key_map, spool_canonical_keys)
+}
+
 fn build_citation_index<'a>(
     bibitems: BTreeSet<String>,
     bib_paths: &[String],
@@ -778,49 +816,12 @@ fn build_citation_index<'a>(
     let mut thread_src_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     if let Some(ws) = ws {
-        for (sid, src) in &ws.library.index.sources {
-            let low = sid.to_ascii_lowercase();
-            known_keys.insert(low.clone());
-            lib_key_map.entry(low).or_default().push(sid.clone());
-            if let Some(ref bib) = src.bibtex {
-                for bk in extract_bibtex_cite_keys(bib) {
-                    let bk_low = bk.to_ascii_lowercase();
-                    known_keys.insert(bk_low.clone());
-                    let entry = lib_key_map.entry(bk_low).or_default();
-                    if !entry.contains(sid) {
-                        entry.push(sid.clone());
-                    }
-                }
-            }
-        }
-        for (mount, m) in &ws.spools.config.spools {
-            let mut candidates = vec![
-                mount.clone(),
-                format!("spool-{}", m.pack_name),
-                format!("spool-{mount}"),
-            ];
-            let mut canonical_key = format!("spool-{}", m.pack_name);
-            if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
-                let mf = reader.manifest();
-                canonical_key = mf.effective_cite_key();
-                candidates.push(canonical_key.clone());
-                if let Some(ref bib) = mf.bibtex {
-                    candidates.extend(extract_bibtex_cite_keys(bib));
-                }
-            }
-            spool_canonical_keys.insert(mount.clone(), canonical_key);
-            for ck in candidates {
-                let low = ck.to_ascii_lowercase();
-                if low.is_empty() {
-                    continue;
-                }
-                known_keys.insert(low.clone());
-                let entry = spool_key_map.entry(low).or_default();
-                if !entry.contains(mount) {
-                    entry.push(mount.clone());
-                }
-            }
-        }
+        lib_key_map = build_library_cite_key_map(ws);
+        known_keys.extend(lib_key_map.keys().cloned());
+        let (sp_map, sp_canon) = build_spool_cite_key_map(ws);
+        known_keys.extend(sp_map.keys().cloned());
+        spool_key_map = sp_map;
+        spool_canonical_keys = sp_canon;
         known_keys.extend(collect_local_bib_keys(
             ws, td, rel_path, bib_paths, is_typst,
         ));

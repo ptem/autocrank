@@ -366,29 +366,21 @@ pub(super) fn classify_diff_scope(old_body: &str, new_body: &str) -> String {
     .to_string()
 }
 
-pub(super) fn build_structured_hunks(old_body: &str, new_body: &str) -> (String, Vec<DiffHunk>) {
+pub(super) fn build_structured_hunks(old_body: &str, new_body: &str) -> Vec<DiffHunk> {
     let (old_s, old_p) = split_statement_and_proof_from_tex(old_body);
     let (new_s, new_p) = split_statement_and_proof_from_tex(new_body);
-    let stmt_changed = old_s != new_s;
-    let proof_changed = old_p != new_p;
     let mut hunks = Vec::new();
-    if stmt_changed {
+    if old_s != new_s {
         hunks.push(DiffHunk {
             section: "Statement".to_string(),
             lines: compute_line_diff(old_s, new_s),
         });
     }
-    if proof_changed {
+    if old_p != new_p {
         hunks.push(DiffHunk {
             section: "Proof".to_string(),
             lines: compute_line_diff(old_p, new_p),
         });
     }
-    let scope = match (stmt_changed, proof_changed) {
-        (true, true) => "Statement + Proof",
-        (true, false) => "Statement only",
-        (false, true) => "Proof only",
-        (false, false) => "Formatting",
-    };
-    (scope.to_string(), hunks)
+    hunks
 }

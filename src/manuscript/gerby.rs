@@ -1,5 +1,7 @@
-use super::bib::render_bib_for_sources_and_spools;
-use super::format::{detect_tex_macro_arity, workspace_katex_macros_map};
+use super::bib::{
+    collect_card_bib_sources, collect_cited_bib_sources, render_bib_for_sources_and_spools,
+};
+use super::format::workspace_katex_macros_map;
 use super::model::{CardEnvKind, CardRenderMode, ManuscriptEngine, PaperItem};
 use super::render::{
     CardRenderOpts, escape_tex_title_preserving_math, render_card_block_with_opts,
@@ -7,7 +9,6 @@ use super::render::{
 };
 use super::render_md::RenderLinkContext;
 use super::sync::inspect_manuscript;
-use crate::library::parse_source_ref;
 use crate::merkle::WorkspaceEvaluation;
 use crate::model::CardKind;
 use crate::workspace::{ThreadData, Workspace, atomic_write_bytes, slugify};
@@ -180,14 +181,7 @@ fn render_gerby_preamble(macros: &BTreeMap<String, String>) -> String {
             "% Shared notation macros from conventions.toml ({} symbol(s))",
             macros.len()
         ));
-        for (cmd, exp) in macros {
-            let arity = detect_tex_macro_arity(exp);
-            if arity > 0 {
-                lines.push(format!("\\providecommand{{{cmd}}}[{arity}]{{{exp}}}"));
-            } else {
-                lines.push(format!("\\providecommand{{{cmd}}}{{{exp}}}"));
-            }
-        }
+        crate::conventions::push_tex_macro_defs(&mut lines, macros);
     }
     lines.push(String::new());
     lines.join("\n")
@@ -216,42 +210,6 @@ pdflatex -no-shell-escape document.tex\n\
 pdflatex -no-shell-escape document.tex\n\
 ```\n"
     )
-}
-
-fn collect_card_sources(
-    ws: &Workspace,
-    td: &ThreadData,
-    cid: &str,
-    out: &mut BTreeSet<String>,
-    spool_mounts: &mut BTreeSet<String>,
-) {
-    if let Some(card) = td.claims.get(cid) {
-        for raw in &card.frontmatter.deps {
-            if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw)
-                && ws.spools.get_mount(mount).is_some()
-            {
-                spool_mounts.insert(mount.to_string());
-            }
-        }
-        for raw in &card.frontmatter.sources {
-            if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw) {
-                if ws.spools.get_mount(mount).is_some() {
-                    spool_mounts.insert(mount.to_string());
-                }
-                continue;
-            }
-            let (sid, _) = parse_source_ref(raw);
-            if ws.library.index.sources.contains_key(sid) {
-                out.insert(sid.to_string());
-            }
-        }
-        if let Some(ref ae) = card.frontmatter.audited_excerpt {
-            let (sid, _) = parse_source_ref(ae);
-            if ws.library.index.sources.contains_key(sid) {
-                out.insert(sid.to_string());
-            }
-        }
-    }
 }
 
 struct GerbyCardRenderOpts<'a> {
@@ -487,13 +445,7 @@ impl GerbyManuscriptExporter<'_> {
             self.cards_skipped_unverified += 1;
             return Ok(());
         }
-        collect_card_sources(
-            self.ws,
-            td,
-            cid,
-            &mut self.source_ids,
-            &mut self.spool_mounts,
-        );
+        collect_card_bib_sources(self.ws, claim, &mut self.source_ids, &mut self.spool_mounts);
         let (env_name, _, _) = env.resolve(claim.frontmatter.kind, &claim.frontmatter.title);
         let g_lbl_opt = if mode == CardRenderMode::Proof {
             None
@@ -583,41 +535,7 @@ fn collect_prose_cited_sources(
             }
         }
     }
-    if cited_low.is_empty() {
-        return;
-    }
-
-    for (sid, src) in &ws.library.index.sources {
-        if cited_low.contains(&sid.to_ascii_lowercase()) {
-            source_ids.insert(sid.clone());
-        } else if let Some(ref bib) = src.bibtex
-            && crate::bibtex::extract_bibtex_cite_keys(bib)
-                .iter()
-                .any(|k| cited_low.contains(&k.to_ascii_lowercase()))
-        {
-            source_ids.insert(sid.clone());
-        }
-    }
-    for (mount, m) in &ws.spools.config.spools {
-        let mut candidates = vec![
-            mount.clone(),
-            format!("spool-{}", m.pack_name),
-            format!("spool-{mount}"),
-        ];
-        if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
-            let mf = reader.manifest();
-            candidates.push(mf.effective_cite_key());
-            if let Some(ref bib) = mf.bibtex {
-                candidates.extend(crate::bibtex::extract_bibtex_cite_keys(bib));
-            }
-        }
-        if candidates
-            .iter()
-            .any(|k| cited_low.contains(&k.to_ascii_lowercase()))
-        {
-            spool_mounts.insert(mount.clone());
-        }
-    }
+    collect_cited_bib_sources(ws, &cited_low, source_ids, spool_mounts);
 }
 
 /// Export a workspace manuscript (`manuscripts/<slug>/`) to a one-way Gerby / Stacks Project
@@ -863,7 +781,7 @@ pub fn export_workspace_to_gerby(
                 cards_skipped_unverified += 1;
                 continue;
             }
-            collect_card_sources(ws, td, cid, &mut source_ids, &mut spool_mounts);
+            collect_card_bib_sources(ws, card, &mut source_ids, &mut spool_mounts);
             let (env_name, _, _) =
                 CardEnvKind::Auto.resolve(card.frontmatter.kind, &card.frontmatter.title);
             let g_lbl = unique_label(env_name, &format!("{th}-{cid}"), &mut used_in_run);

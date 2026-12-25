@@ -202,6 +202,58 @@ fn collect_card_and_def_conventions(
     }
 }
 
+fn push_slot_conventions_and_defs(
+    out: &mut String,
+    convs: &[(String, String, String, Option<String>)],
+    defs: &[(String, String, String)],
+    defs_heading: &str,
+) {
+    if !convs.is_empty() {
+        out.push_str("## Canonical card conventions\n");
+        for (id, sym, def, sn) in convs {
+            match sn.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(s) => {
+                    out.push_str(&format!("- `{id}` ({sym}): {def} [source notation: {s}]\n"))
+                }
+                None => out.push_str(&format!("- `{id}` ({sym}): {def}\n")),
+            }
+        }
+        out.push('\n');
+    }
+
+    if !defs.is_empty() {
+        out.push_str(defs_heading);
+        out.push('\n');
+        for (qid, title, stmt) in defs {
+            let fenced = crate::model::fence_markdown_block("markdown", stmt);
+            out.push_str(&format!("### `{qid}` — {title}\n{fenced}\n\n"));
+        }
+    }
+}
+
+fn push_slot_preamble_and_setup(
+    out: &mut String,
+    fp: &SlotAuditFingerprints,
+    fence_lang: &str,
+    setup_heading: &str,
+) {
+    if !fp.preamble_macros.is_empty() {
+        let macros = fp.preamble_macros.join("\n");
+        out.push_str("## Manuscript preamble macros\n");
+        out.push_str(&crate::model::fence_markdown_block("", &macros));
+        out.push_str("\n\n");
+    }
+
+    if !fp.preceding_setup_blocks.is_empty() {
+        out.push_str(setup_heading);
+        out.push('\n');
+        for (label, body) in &fp.preceding_setup_blocks {
+            let fenced = crate::model::fence_markdown_block(fence_lang, body);
+            out.push_str(&format!("### `{label}`\n{fenced}\n\n"));
+        }
+    }
+}
+
 /// Compose the blind per-slot Statement Fidelity prompt (zero card `## Notes`, zero dead ends).
 pub fn compose_slot_fidelity_prompt(
     ws: &Workspace,
@@ -253,18 +305,12 @@ pub fn compose_slot_fidelity_prompt(
         fp.preceding_defs_sha12
     ));
 
-    if !convs.is_empty() {
-        out.push_str("## Canonical card conventions\n");
-        for (id, sym, def, sn) in &convs {
-            match sn.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(s) => {
-                    out.push_str(&format!("- `{id}` ({sym}): {def} [source notation: {s}]\n"))
-                }
-                None => out.push_str(&format!("- `{id}` ({sym}): {def}\n")),
-            }
-        }
-        out.push('\n');
-    }
+    push_slot_conventions_and_defs(
+        &mut out,
+        &convs,
+        &defs,
+        "## Transitive Definition dependencies of canonical card (statement only)",
+    );
 
     let fence_lang = if insp.manifest.engine == super::model::ManuscriptEngine::Typst {
         "typst"
@@ -272,30 +318,12 @@ pub fn compose_slot_fidelity_prompt(
         "latex"
     };
 
-    if !defs.is_empty() {
-        out.push_str("## Transitive Definition dependencies of canonical card (statement only)\n");
-        for (qid, title, stmt) in &defs {
-            let fenced = crate::model::fence_markdown_block("markdown", stmt);
-            out.push_str(&format!("### `{qid}` — {title}\n{fenced}\n\n"));
-        }
-    }
-
-    if !fp.preamble_macros.is_empty() {
-        let macros = fp.preamble_macros.join("\n");
-        out.push_str("## Manuscript preamble macros\n");
-        out.push_str(&crate::model::fence_markdown_block("", &macros));
-        out.push_str("\n\n");
-    }
-
-    if !fp.preceding_setup_blocks.is_empty() {
-        out.push_str(
-            "## Preceding manuscript setup & definitions (standing context before this slot)\n",
-        );
-        for (label, body) in &fp.preceding_setup_blocks {
-            let fenced = crate::model::fence_markdown_block(fence_lang, body);
-            out.push_str(&format!("### `{label}`\n{fenced}\n\n"));
-        }
-    }
+    push_slot_preamble_and_setup(
+        &mut out,
+        &fp,
+        fence_lang,
+        "## Preceding manuscript setup & definitions (standing context before this slot)",
+    );
 
     let mut canon_anchored = String::new();
     push_anchored(&mut canon_anchored, "CANONICAL", &doc.statement_section);
@@ -392,32 +420,18 @@ pub fn compose_slot_proof_prompt(
         fp.backing_merkle_hashes.len()
     ));
 
-    if !convs.is_empty() {
-        out.push_str("## Canonical card conventions\n");
-        for (id, sym, def, sn) in &convs {
-            match sn.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(s) => {
-                    out.push_str(&format!("- `{id}` ({sym}): {def} [source notation: {s}]\n"))
-                }
-                None => out.push_str(&format!("- `{id}` ({sym}): {def}\n")),
-            }
-        }
-        out.push('\n');
-    }
+    push_slot_conventions_and_defs(
+        &mut out,
+        &convs,
+        &defs,
+        "## Transitive Definition dependencies of canonical card",
+    );
 
     let fence_lang = if insp.manifest.engine == super::model::ManuscriptEngine::Typst {
         "typst"
     } else {
         "latex"
     };
-
-    if !defs.is_empty() {
-        out.push_str("## Transitive Definition dependencies of canonical card\n");
-        for (qid, title, stmt) in &defs {
-            let fenced = crate::model::fence_markdown_block("markdown", stmt);
-            out.push_str(&format!("### `{qid}` — {title}\n{fenced}\n\n"));
-        }
-    }
 
     out.push_str(
         "## Verified CANONICAL card (statement + proof; no notes)\n### Canonical statement\n",
@@ -465,20 +479,12 @@ pub fn compose_slot_proof_prompt(
         }
     }
 
-    if !fp.preamble_macros.is_empty() {
-        let macros = fp.preamble_macros.join("\n");
-        out.push_str("## Manuscript preamble macros\n");
-        out.push_str(&crate::model::fence_markdown_block("", &macros));
-        out.push_str("\n\n");
-    }
-
-    if !fp.preceding_setup_blocks.is_empty() {
-        out.push_str("## Preceding manuscript setup & definitions\n");
-        for (label, body) in &fp.preceding_setup_blocks {
-            let fenced = crate::model::fence_markdown_block(fence_lang, body);
-            out.push_str(&format!("### `{label}`\n{fenced}\n\n"));
-        }
-    }
+    push_slot_preamble_and_setup(
+        &mut out,
+        &fp,
+        fence_lang,
+        "## Preceding manuscript setup & definitions",
+    );
 
     if !fp.preceding_placed_statements.is_empty() {
         out.push_str("## Preceding placed manuscript results (statements only)\n");
@@ -659,30 +665,33 @@ fn persist_slot_receipt(
     Ok(())
 }
 
-fn record_slot_audit_ledger(
-    opts: &SlotAuditExecOptions<'_>,
-    task_type: &str,
-    slug: &str,
-    slot_id: &str,
-    hash: &str,
-    outcome: &str,
-    inv: &DriverInvocation,
-) {
-    let entry = crate::ledger::build_ledger_entry(
-        crate::ledger::LedgerEntryInput {
-            task_type,
-            role: "referee",
-            thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
-            card: Some(&format!("{slug}:{slot_id}")),
-            claim_hash_before: Some(hash),
-            claim_hash_after: Some(hash),
-            driver: opts.driver_name,
-            effort: Some(opts.effort.as_str()),
-            raw_outcome: outcome,
-        },
-        inv,
-    );
-    crate::ledger::record_run_ledger_best_effort(opts.ws_root, &entry);
+struct SlotLedger<'a> {
+    opts: &'a SlotAuditExecOptions<'a>,
+    task_type: &'static str,
+    slug: &'a str,
+    slot_id: &'a str,
+    hash: &'a str,
+}
+
+impl SlotLedger<'_> {
+    fn record(&self, outcome: &str, inv: &DriverInvocation) {
+        let card = format!("{}:{}", self.slug, self.slot_id);
+        let entry = crate::ledger::build_ledger_entry(
+            crate::ledger::LedgerEntryInput {
+                task_type: self.task_type,
+                role: "referee",
+                thread: super::model::WORKSPACE_MANUSCRIPT_NAMESPACE,
+                card: Some(&card),
+                claim_hash_before: Some(self.hash),
+                claim_hash_after: Some(self.hash),
+                driver: self.opts.driver_name,
+                effort: Some(self.opts.effort.as_str()),
+                raw_outcome: outcome,
+            },
+            inv,
+        );
+        crate::ledger::record_run_ledger_best_effort(self.opts.ws_root, &entry);
+    }
 }
 
 fn slot_audit_invoke_params<'a>(
@@ -728,6 +737,13 @@ pub async fn run_slot_fidelity_with_driver(
         );
     }
     let (slot_id, prompt, fp) = compose_slot_fidelity_prompt(ws, ws_eval, insp, raw_slot)?;
+    let ledger = SlotLedger {
+        opts,
+        task_type: "manuscript_slot_fidelity",
+        slug: &insp.slug,
+        slot_id: &slot_id,
+        hash: &fp.slot_stmt_sha12,
+    };
     let (parsed, inv) = match invoke_blind_audit_with_repair(
         slot_audit_invoke_params(&prompt, SLOT_FIDELITY_SYSTEM_PROMPT, "slot fidelity", opts),
         parse_fidelity_output,
@@ -751,15 +767,7 @@ pub async fn run_slot_fidelity_with_driver(
     {
         BlindAuditRepairOutcome::Cancelled { invocation } => {
             if let Some(inv) = invocation {
-                record_slot_audit_ledger(
-                    opts,
-                    "manuscript_slot_fidelity",
-                    &insp.slug,
-                    &slot_id,
-                    &fp.slot_stmt_sha12,
-                    "cancelled",
-                    &inv,
-                );
+                ledger.record("cancelled", &inv);
             }
             return Ok(SlotFidelityRunResult::Cancelled);
         }
@@ -768,15 +776,7 @@ pub async fn run_slot_fidelity_with_driver(
             error,
             invocation,
         } => {
-            record_slot_audit_ledger(
-                opts,
-                "manuscript_slot_fidelity",
-                &insp.slug,
-                &slot_id,
-                &fp.slot_stmt_sha12,
-                ledger_outcome,
-                &invocation,
-            );
+            ledger.record(ledger_outcome, &invocation);
             let msg = error
                 .to_string()
                 .replace("[BEFORE:L]", "[CANONICAL:L]")
@@ -800,15 +800,7 @@ pub async fn run_slot_fidelity_with_driver(
         extra: BTreeMap::new(),
     };
     let outcome_str = verdict.to_string();
-    record_slot_audit_ledger(
-        opts,
-        "manuscript_slot_fidelity",
-        &insp.slug,
-        &slot_id,
-        &fp.slot_stmt_sha12,
-        &outcome_str,
-        &inv,
-    );
+    ledger.record(&outcome_str, &inv);
 
     let _guard = match opts.evidence_lock {
         Some(m) => Some(m.lock().await),
@@ -842,6 +834,13 @@ pub async fn run_slot_proof_audit_with_driver(
         );
     }
     let (slot_id, prompt, fp) = compose_slot_proof_prompt(ws, ws_eval, insp, raw_slot)?;
+    let ledger = SlotLedger {
+        opts,
+        task_type: "manuscript_slot_proof",
+        slug: &insp.slug,
+        slot_id: &slot_id,
+        hash: &fp.slot_proof_sha12,
+    };
     let (parsed, inv) = match invoke_blind_audit_with_repair(
         slot_audit_invoke_params(&prompt, SLOT_PROOF_SYSTEM_PROMPT, "slot proof audit", opts),
         parse_slot_proof_output,
@@ -862,15 +861,7 @@ pub async fn run_slot_proof_audit_with_driver(
     {
         BlindAuditRepairOutcome::Cancelled { invocation } => {
             if let Some(inv) = invocation {
-                record_slot_audit_ledger(
-                    opts,
-                    "manuscript_slot_proof",
-                    &insp.slug,
-                    &slot_id,
-                    &fp.slot_proof_sha12,
-                    "cancelled",
-                    &inv,
-                );
+                ledger.record("cancelled", &inv);
             }
             return Ok(SlotProofRunResult::Cancelled);
         }
@@ -879,15 +870,7 @@ pub async fn run_slot_proof_audit_with_driver(
             error,
             invocation,
         } => {
-            record_slot_audit_ledger(
-                opts,
-                "manuscript_slot_proof",
-                &insp.slug,
-                &slot_id,
-                &fp.slot_proof_sha12,
-                ledger_outcome,
-                &invocation,
-            );
+            ledger.record(ledger_outcome, &invocation);
             return Err(error);
         }
         BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
@@ -908,15 +891,7 @@ pub async fn run_slot_proof_audit_with_driver(
         extra: BTreeMap::new(),
     };
     let outcome_str = parsed.verdict.to_string();
-    record_slot_audit_ledger(
-        opts,
-        "manuscript_slot_proof",
-        &insp.slug,
-        &slot_id,
-        &fp.slot_proof_sha12,
-        &outcome_str,
-        &inv,
-    );
+    ledger.record(&outcome_str, &inv);
 
     let _guard = match opts.evidence_lock {
         Some(m) => Some(m.lock().await),

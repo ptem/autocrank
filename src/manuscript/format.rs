@@ -128,9 +128,6 @@ pub fn is_valid_tex_macro_name(cmd: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-/// Detect the highest `#1`..`#9` parameter slot referenced in a TeX macro body (ignoring `\#` and `##`).
-pub use crate::tex_scan::detect_tex_macro_arity;
-
 fn pick_manuscript_tex_macro(
     key: &str,
     cv: &crate::model::Convention,
@@ -371,8 +368,13 @@ fn render_tex_preamble(
     let fsize = fmt.font_size.as_str();
     let eq = fmt.eq_numbering.as_str();
     match fmt.preset {
-        PaperPreset::Amsart => {
-            lines.push(format!("\\documentclass[{fsize},{eq}]{{amsart}}"));
+        PaperPreset::Amsart | PaperPreset::Article => {
+            let doc_class = if fmt.preset == PaperPreset::Amsart {
+                "amsart"
+            } else {
+                "article"
+            };
+            lines.push(format!("\\documentclass[{fsize},{eq}]{{{doc_class}}}"));
             lines.push("\\usepackage[T1]{fontenc}".into());
             lines.push("\\usepackage{lmodern}".into());
             let m = match fmt.margins {
@@ -403,23 +405,6 @@ fn render_tex_preamble(
             lines.push(
                 "\\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black,bookmarksnumbered=true]{hyperref}".into(),
             );
-        }
-        PaperPreset::Article => {
-            lines.push(format!("\\documentclass[{fsize},{eq}]{{article}}"));
-            lines.push("\\usepackage[T1]{fontenc}".into());
-            lines.push("\\usepackage{lmodern}".into());
-            let m = match fmt.margins {
-                PaperMargins::Default => "1in",
-                other => other.as_str(),
-            };
-            lines.push(format!("\\usepackage[margin={m}]{{geometry}}"));
-            lines.push("\\usepackage{amsmath,amssymb,amsthm,mathtools}".into());
-            lines.push("\\usepackage{microtype}".into());
-            lines.push("\\usepackage{xcolor}".into());
-            lines.push(
-                "\\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black,bookmarksnumbered=true]{hyperref}".into(),
-            );
-            lines.push("\\allowdisplaybreaks[1]".into());
         }
         PaperPreset::Custom => {
             if fmt.extra_preamble.trim().is_empty() {
@@ -457,14 +442,7 @@ fn render_tex_preamble(
             "% Shared macros from conventions.toml ({} symbol(s))",
             macros.macros.len()
         ));
-        for (cmd, exp) in &macros.macros {
-            let arity = detect_tex_macro_arity(exp);
-            if arity > 0 {
-                lines.push(format!("\\providecommand{{{cmd}}}[{arity}]{{{exp}}}"));
-            } else {
-                lines.push(format!("\\providecommand{{{cmd}}}{{{exp}}}"));
-            }
-        }
+        crate::conventions::push_tex_macro_defs(&mut lines, &macros.macros);
     }
 
     if !fmt.extra_preamble.trim().is_empty() {

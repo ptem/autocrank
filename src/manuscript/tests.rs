@@ -570,12 +570,15 @@ fn manuscript_format_cascade_and_macros_handle_arity_and_cross_thread_conflicts(
     assert_eq!(eff.extra_preamble, "\\usepackage{microtype}");
 
     // Macro arity detection and validation.
-    assert_eq!(format::detect_tex_macro_arity("\\mathcal{O}"), 0);
+    assert_eq!(crate::tex_scan::detect_tex_macro_arity("\\mathcal{O}"), 0);
     assert_eq!(
-        format::detect_tex_macro_arity("\\left\\|#1\\right\\|_{#2}"),
+        crate::tex_scan::detect_tex_macro_arity("\\left\\|#1\\right\\|_{#2}"),
         2
     );
-    assert_eq!(format::detect_tex_macro_arity("\\def\\foo##1{#1}"), 1);
+    assert_eq!(
+        crate::tex_scan::detect_tex_macro_arity("\\def\\foo##1{#1}"),
+        1
+    );
     assert!(format::is_valid_tex_macro_name("\\cO"));
     assert!(!format::is_valid_tex_macro_name("\\c_1"));
     assert!(!format::is_valid_tex_macro_name("bare"));
@@ -1091,5 +1094,97 @@ Second.
         bad_parsed.unclosed_fences.is_empty(),
         "stray/duplicate diagnostics must not populate unclosed_fences: {:?}",
         bad_parsed.unclosed_fences
+    );
+}
+
+#[test]
+fn export_manuscript_bib_retains_all_sources_on_bibtex_key_collision_and_presets_emit_distinct_classes()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(
+        root,
+        "bibcol",
+        "t1",
+        crate::model::VerificationMode::Informal,
+    )
+    .unwrap();
+    for (id, citation, bib) in [
+        (
+            "knuth",
+            "Knuth (1968). TAOCP.",
+            "@book{knuth, author={Knuth}, title={TAOCP}, year={1968}}",
+        ),
+        (
+            "zzz",
+            "Zzz (2024). Commentary.",
+            "@article{knuth, author={Zzz}, title={Commentary}, year={2024}}",
+        ),
+    ] {
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some(id),
+                kind: crate::model::SourceKind::Paper,
+                citation,
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: Some(bib),
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let ws = Workspace::load(root).unwrap();
+    let eval = crate::merkle::evaluate_workspace(&ws);
+    create_manuscript(
+        &ws,
+        &eval,
+        "paper",
+        "Collision Test",
+        vec!["Author".into()],
+        ManuscriptEngine::Tex,
+    )
+    .unwrap();
+    let mut manifest = load_paper_manifest(root, "paper").unwrap();
+    let paper_tex = root.join("manuscripts/paper/paper.tex");
+    let raw = fs::read_to_string(&paper_tex).unwrap();
+    assert!(
+        raw.contains("\\documentclass[11pt,reqno]{amsart}"),
+        "default Amsart preset must emit amsart documentclass: {raw}"
+    );
+    fs::write(
+        &paper_tex,
+        raw.replace("\\end{document}", "See \\cite{knuth}.\n\\end{document}"),
+    )
+    .unwrap();
+
+    let (bib_path, count) = export_manuscript_bib(&ws, "paper", &manifest).unwrap();
+    let bib_raw = fs::read_to_string(&bib_path).unwrap();
+    assert_eq!(count, 2, "both colliding library sources must be exported");
+    assert!(bib_raw.contains("TAOCP"), "missing knuth entry: {bib_raw}");
+    assert!(
+        bib_raw.contains("Commentary"),
+        "missing zzz entry: {bib_raw}"
+    );
+
+    manifest.format = Some(ManuscriptFormatConfig {
+        preset: Some(PaperPreset::Article),
+        ..Default::default()
+    });
+    let fmt_article = resolve_manuscript_format(
+        &ManuscriptFormatConfig::default(),
+        None,
+        manifest.format.as_ref(),
+    );
+    let macros = super::format::collect_manuscript_macros(&ws, &manifest);
+    let preamble_article = super::format::render_preamble_block(&manifest, &fmt_article, &macros);
+    assert!(
+        preamble_article.contains("\\documentclass[11pt,reqno]{article}"),
+        "Article preset must emit article documentclass: {preamble_article}"
     );
 }

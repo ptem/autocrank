@@ -397,6 +397,23 @@ pub async fn verify_manuscript_with_options(
     };
     let clean_body = strip_autocrank_fence_comments(raw_body, is_typst);
     let prompt = compose_manuscript_prompt(rel_path, &clean_body);
+    let record_verify_ledger = |outcome: &str, inv: &DriverInvocation| {
+        let entry = crate::ledger::build_ledger_entry(
+            crate::ledger::LedgerEntryInput {
+                task_type: "manuscript_verify",
+                role: "referee",
+                thread: thread_slug,
+                card: Some(rel_path),
+                claim_hash_before: Some(&file_hash),
+                claim_hash_after: Some(&file_hash),
+                driver: driver_name,
+                effort: Some(effort.as_str()),
+                raw_outcome: outcome,
+            },
+            inv,
+        );
+        crate::ledger::record_run_ledger_best_effort(&ws.root, &entry);
+    };
     let (parsed, inv) = match invoke_blind_audit_with_repair(
         BlindAuditInvokeParams {
             driver_name,
@@ -429,21 +446,7 @@ pub async fn verify_manuscript_with_options(
     {
         BlindAuditRepairOutcome::Cancelled { invocation } => {
             if let Some(inv) = invocation {
-                let cancel_entry = crate::ledger::build_ledger_entry(
-                    crate::ledger::LedgerEntryInput {
-                        task_type: "manuscript_verify",
-                        role: "referee",
-                        thread: thread_slug,
-                        card: Some(rel_path),
-                        claim_hash_before: Some(&file_hash),
-                        claim_hash_after: Some(&file_hash),
-                        driver: driver_name,
-                        effort: Some(effort.as_str()),
-                        raw_outcome: "cancelled",
-                    },
-                    &inv,
-                );
-                crate::ledger::record_run_ledger_best_effort(&ws.root, &cancel_entry);
+                record_verify_ledger("cancelled", &inv);
             }
             bail!("manuscript referee `{driver_name}` cancelled");
         }
@@ -452,41 +455,13 @@ pub async fn verify_manuscript_with_options(
             error,
             invocation,
         } => {
-            let err_entry = crate::ledger::build_ledger_entry(
-                crate::ledger::LedgerEntryInput {
-                    task_type: "manuscript_verify",
-                    role: "referee",
-                    thread: thread_slug,
-                    card: Some(rel_path),
-                    claim_hash_before: Some(&file_hash),
-                    claim_hash_after: Some(&file_hash),
-                    driver: driver_name,
-                    effort: Some(effort.as_str()),
-                    raw_outcome: ledger_outcome,
-                },
-                &invocation,
-            );
-            crate::ledger::record_run_ledger_best_effort(&ws.root, &err_entry);
+            record_verify_ledger(ledger_outcome, &invocation);
             return Err(error);
         }
         BlindAuditRepairOutcome::Parsed { parsed, invocation } => (parsed, invocation),
     };
     let verdict_str = parsed.verdict.to_string();
-    let ledger_entry = crate::ledger::build_ledger_entry(
-        crate::ledger::LedgerEntryInput {
-            task_type: "manuscript_verify",
-            role: "referee",
-            thread: thread_slug,
-            card: Some(rel_path),
-            claim_hash_before: Some(&file_hash),
-            claim_hash_after: Some(&file_hash),
-            driver: driver_name,
-            effort: Some(effort.as_str()),
-            raw_outcome: &verdict_str,
-        },
-        &inv,
-    );
-    crate::ledger::record_run_ledger_best_effort(&ws.root, &ledger_entry);
+    record_verify_ledger(&verdict_str, &inv);
 
     let mut ignorable = parsed.ignorable;
     for w in &pre.warnings {

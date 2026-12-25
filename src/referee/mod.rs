@@ -136,11 +136,8 @@ impl AuditCorpus {
     ) -> (String, Option<(usize, usize)>) {
         let total_bytes = raw.len();
         let (slice, truncated) = if total_bytes > max_bytes {
-            let mut cut = max_bytes;
-            while cut > 0 && !raw.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            (&raw[..cut], Some((cut, total_bytes)))
+            let s = truncate_utf8_prefix(raw, max_bytes);
+            (s, Some((s.len(), total_bytes)))
         } else {
             (raw, None)
         };
@@ -202,14 +199,21 @@ pub(super) fn fence_lang_for_path(path: &str) -> &'static str {
     }
 }
 
+pub(super) fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub(super) fn format_numbered_source(raw: &str) -> String {
     let total_bytes = raw.len();
     let (slice, truncated) = if total_bytes > MAX_INLINED_CHECK_BYTES {
-        let mut cut = MAX_INLINED_CHECK_BYTES;
-        while cut > 0 && !raw.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        (&raw[..cut], true)
+        (truncate_utf8_prefix(raw, MAX_INLINED_CHECK_BYTES), true)
     } else {
         (raw, false)
     };
@@ -417,13 +421,8 @@ pub(super) fn render_unified_diff_tracked(
 
     let total_bytes = out.len();
     let truncated = if total_bytes > max_bytes {
-        let mut cut = max_bytes;
-        while cut > 0 && !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        if let Some(nl) = out[..cut].rfind('\n') {
-            cut = nl + 1;
-        }
+        let prefix = truncate_utf8_prefix(&out, max_bytes);
+        let cut = prefix.rfind('\n').map_or(prefix.len(), |nl| nl + 1);
         out.truncate(cut);
         out.push_str(&format!("... [diff truncated after {max_bytes} bytes]\n"));
         Some((cut, total_bytes))

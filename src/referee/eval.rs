@@ -107,11 +107,8 @@ fn bound_scratch_note(lines: &[&str]) -> String {
     if trimmed.len() <= MAX_PRIOR_SCRATCH_NOTE_BYTES {
         return trimmed.to_string();
     }
-    let mut cut = MAX_PRIOR_SCRATCH_NOTE_BYTES;
-    while cut > 0 && !trimmed.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{} ...", trimmed[..cut].trim_end())
+    let prefix = super::truncate_utf8_prefix(trimmed, MAX_PRIOR_SCRATCH_NOTE_BYTES);
+    format!("{} ...", prefix.trim_end())
 }
 
 /// Top-level CommonMark backtick/tilde fence scanner distinguishing `autocrank-verdict` from

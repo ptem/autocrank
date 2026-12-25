@@ -261,9 +261,7 @@ fn populate_spool_link_context(ws: &Workspace, ctx: &mut RenderLinkContext) {
 }
 
 impl RenderLinkContext {
-    /// Build a workspace-wide link context for all exported `(thread, card)` pairs (used by
-    /// `export_workspace_to_gerby` so `[[...]]` wiki-links and cross-thread labels resolve cleanly).
-    pub fn build_for_workspace(ws: &Workspace, exported_cards: &[(String, String)]) -> Self {
+    fn base_for_workspace(ws: &Workspace) -> Self {
         let mut ctx = Self::default();
         for (th, td) in &ws.threads {
             for (cid, doc) in &td.claims {
@@ -280,6 +278,13 @@ impl RenderLinkContext {
             ctx.source_cite_keys.insert(sid.clone(), key);
         }
         populate_spool_link_context(ws, &mut ctx);
+        ctx
+    }
+
+    /// Build a workspace-wide link context for all exported `(thread, card)` pairs (used by
+    /// `export_workspace_to_gerby` so `[[...]]` wiki-links and cross-thread labels resolve cleanly).
+    pub fn build_for_workspace(ws: &Workspace, exported_cards: &[(String, String)]) -> Self {
+        let mut ctx = Self::base_for_workspace(ws);
         let mut threads_per_slug: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (th, cid) in exported_cards {
             threads_per_slug
@@ -311,22 +316,7 @@ impl RenderLinkContext {
     }
 
     pub fn build(ws: &Workspace, manifest: &PaperManifest) -> Self {
-        let mut ctx = Self::default();
-        for (th, td) in &ws.threads {
-            for (cid, doc) in &td.claims {
-                ctx.card_titles
-                    .insert(format!("{th}/{cid}"), doc.frontmatter.title.clone());
-            }
-        }
-        for (sid, src) in &ws.library.index.sources {
-            let key = src
-                .bibtex
-                .as_deref()
-                .and_then(|b| extract_bibtex_cite_keys(b).into_iter().next())
-                .unwrap_or_else(|| sid.clone());
-            ctx.source_cite_keys.insert(sid.clone(), key);
-        }
-        populate_spool_link_context(ws, &mut ctx);
+        let mut ctx = Self::base_for_workspace(ws);
         for b in manifest.backing_cards() {
             ctx.backing_cards.insert(b);
         }

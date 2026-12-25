@@ -1,11 +1,10 @@
 use super::model::{PaperManifest, manuscript_dir};
 use super::render::escape_tex_title_preserving_math;
-use crate::bibtex::extract_bibtex_cite_keys;
 use crate::library::parse_source_ref;
-use crate::model::LibrarySource;
+use crate::model::{ClaimDoc, LibrarySource};
 use crate::workspace::{Workspace, atomic_write_bytes};
 use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -124,6 +123,62 @@ pub(crate) fn render_bib_for_sources_and_spools(
     (content, chunks.len())
 }
 
+pub(super) fn collect_card_bib_sources(
+    ws: &Workspace,
+    card: &ClaimDoc,
+    source_ids: &mut BTreeSet<String>,
+    spool_mounts: &mut BTreeSet<String>,
+) {
+    for raw_dep in &card.frontmatter.deps {
+        if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw_dep)
+            && ws.spools.get_mount(mount).is_some()
+        {
+            spool_mounts.insert(mount.to_string());
+        }
+    }
+    for raw_src in &card.frontmatter.sources {
+        if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw_src) {
+            if ws.spools.get_mount(mount).is_some() {
+                spool_mounts.insert(mount.to_string());
+            }
+            continue;
+        }
+        let (sid, _) = parse_source_ref(raw_src);
+        if ws.library.index.sources.contains_key(sid) {
+            source_ids.insert(sid.to_string());
+        }
+    }
+    if let Some(ref ae) = card.frontmatter.audited_excerpt {
+        let (sid, _) = parse_source_ref(ae);
+        if ws.library.index.sources.contains_key(sid) {
+            source_ids.insert(sid.to_string());
+        }
+    }
+}
+
+pub(super) fn collect_cited_bib_sources(
+    ws: &Workspace,
+    cited_low: &BTreeSet<String>,
+    source_ids: &mut BTreeSet<String>,
+    spool_mounts: &mut BTreeSet<String>,
+) {
+    if cited_low.is_empty() {
+        return;
+    }
+    let lib_key_map = super::citations::build_library_cite_key_map(ws);
+    for key_low in cited_low {
+        if let Some(sids) = lib_key_map.get(key_low) {
+            source_ids.extend(sids.iter().cloned());
+        }
+    }
+    let (spool_key_map, _) = super::citations::build_spool_cite_key_map(ws);
+    for key_low in cited_low {
+        if let Some(mounts) = spool_key_map.get(key_low) {
+            spool_mounts.extend(mounts.iter().cloned());
+        }
+    }
+}
+
 /// Export deterministic `manuscripts/<slug>/references.bib` from `library/index.toml` for all
 /// sources cited by placed cards or referenced in `paper.tex` / `paper.typ`.
 pub fn export_manuscript_bib(
@@ -147,31 +202,7 @@ pub fn export_manuscript_bib(
             && let Some(td) = ws.threads.get(th)
             && let Some(card) = td.claims.get(cid)
         {
-            for raw_dep in &card.frontmatter.deps {
-                if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw_dep)
-                    && ws.spools.get_mount(mount).is_some()
-                {
-                    spool_mounts.insert(mount.to_string());
-                }
-            }
-            for raw_src in &card.frontmatter.sources {
-                if let Some((mount, _)) = crate::identifiers::parse_spool_ref(raw_src) {
-                    if ws.spools.get_mount(mount).is_some() {
-                        spool_mounts.insert(mount.to_string());
-                    }
-                    continue;
-                }
-                let (sid, _) = parse_source_ref(raw_src);
-                if ws.library.index.sources.contains_key(sid) {
-                    source_ids.insert(sid.to_string());
-                }
-            }
-            if let Some(ref ae) = card.frontmatter.audited_excerpt {
-                let (sid, _) = parse_source_ref(ae);
-                if ws.library.index.sources.contains_key(sid) {
-                    source_ids.insert(sid.to_string());
-                }
-            }
+            collect_card_bib_sources(ws, card, &mut source_ids, &mut spool_mounts);
         }
     }
 
@@ -184,41 +215,7 @@ pub fn export_manuscript_bib(
                 .into_iter()
                 .map(|(_, k)| k.to_ascii_lowercase())
                 .collect();
-        if !parsed_keys.is_empty() {
-            let mut bib_key_to_sid: BTreeMap<String, String> = BTreeMap::new();
-            for (sid, src) in &ws.library.index.sources {
-                bib_key_to_sid.insert(sid.to_ascii_lowercase(), sid.clone());
-                if let Some(ref bib) = src.bibtex {
-                    for key in extract_bibtex_cite_keys(bib) {
-                        bib_key_to_sid.insert(key.to_ascii_lowercase(), sid.clone());
-                    }
-                }
-            }
-            for key_low in &parsed_keys {
-                if let Some(sid) = bib_key_to_sid.get(key_low) {
-                    source_ids.insert(sid.clone());
-                }
-            }
-            for (mount, m) in &ws.spools.config.spools {
-                let mut candidates = vec![
-                    mount.to_ascii_lowercase(),
-                    format!("spool-{}", m.pack_name).to_ascii_lowercase(),
-                    format!("spool-{mount}").to_ascii_lowercase(),
-                ];
-                if let Ok(Some(reader)) = crate::spool::open_mounted_spool(&ws.spools, mount) {
-                    let mf = reader.manifest();
-                    candidates.push(mf.effective_cite_key().to_ascii_lowercase());
-                    if let Some(ref bib) = mf.bibtex {
-                        for k in extract_bibtex_cite_keys(bib) {
-                            candidates.push(k.to_ascii_lowercase());
-                        }
-                    }
-                }
-                if candidates.iter().any(|c| parsed_keys.contains(c)) {
-                    spool_mounts.insert(mount.clone());
-                }
-            }
-        }
+        collect_cited_bib_sources(ws, &parsed_keys, &mut source_ids, &mut spool_mounts);
     }
 
     let (content, count) = render_bib_for_sources_and_spools(ws, &source_ids, &spool_mounts);

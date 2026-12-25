@@ -18,17 +18,6 @@ fn sanitize_inline_meta(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn clip_spool_body(
     raw: &str,
     item_cap: usize,
@@ -51,7 +40,7 @@ fn clip_spool_body(
         *used_bytes = used_bytes.saturating_add(trimmed.len());
         return Some(trimmed.to_string());
     }
-    let prefix = truncate_utf8_prefix(trimmed, eff_cap);
+    let prefix = super::truncate_utf8_prefix(trimmed, eff_cap);
     let inc = prefix.len();
     *used_bytes = used_bytes.saturating_add(inc);
     budget.record(kind, label, inc, trimmed.len());

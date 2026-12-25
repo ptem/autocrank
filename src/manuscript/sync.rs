@@ -867,5 +867,5 @@ pub fn compute_slot_diff_hunks(
             link_ctx: Some(&link_ctx),
         },
     );
-    build_structured_hunks(&slot.current_body_raw, &rendered.body).1
+    build_structured_hunks(&slot.current_body_raw, &rendered.body)
 }
