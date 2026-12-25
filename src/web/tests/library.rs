@@ -2884,3 +2884,87 @@ async fn library_spools_page_and_suggest_routes_work_and_render_board_portals() 
     let r_store_ro = ro_app.get("/api/spools/store").await;
     assert_eq!(r_store_ro.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn library_standing_setup_scope_and_excerpt_verify_hash_roundtrip() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_serre_excerpt_workspace(root);
+    let app = TestApp::local_edit(root);
+
+    let before_html = app.get_ok("/library/serre1979?t=t2").await;
+    let before_boot = extract_library_boot_json(&before_html);
+    let before_etag = before_boot["snapshot"]["sources"][0]["version_etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Source standing setup saves via POST /library/{source}/scope and bumps ETag.
+    let r_scope = app
+        .post_json(
+            "/library/serre1979/scope",
+            r#"{"standing_assumptions":"All fields are complete discrete valuation fields.","defaults_text":"frobenius = geometric"}"#,
+        )
+        .await;
+    assert_eq!(r_scope.status(), StatusCode::OK);
+    let after_html = app.get_ok("/library/serre1979?t=t2").await;
+    let after_boot = extract_library_boot_json(&after_html);
+    let src0 = &after_boot["snapshot"]["sources"][0];
+    assert_ne!(src0["version_etag"].as_str().unwrap(), before_etag);
+    assert_eq!(
+        src0["standing_assumptions"].as_str(),
+        Some("All fields are complete discrete valuation fields.")
+    );
+    assert_eq!(src0["defaults"]["frobenius"].as_str(), Some("geometric"));
+
+    // 2. Excerpt standing setup saves inside Hash-Boundary Editor and returns excerpt_verify_hash.
+    let ex0 = find_boot_excerpt(&after_boot, "serre1979", "ramification-bound");
+    let raw_sha = ex0["raw_sha256"].as_str().unwrap().to_string();
+    let r_ex = app
+        .post_json(
+            "/library/serre1979/e/ramification-bound/edit",
+            &serde_json::json!({
+                "expected_sha256": raw_sha,
+                "verbatim": ex0["verbatim_text"].as_str().unwrap(),
+                "standing_assumptions": "Residue field is finite.",
+                "defaults_text": "ring = commutative_unital",
+                "verify": false
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(r_ex.status(), StatusCode::OK);
+    let ex_res = TestApp::body_json(r_ex).await;
+    let lib = crate::library::load_library(root);
+    let doc = &lib.excerpts["serre1979"]["ramification-bound"];
+    assert_eq!(
+        ex_res["body_hash"].as_str(),
+        Some(crate::library::excerpt_verify_hash(doc).as_str()),
+        "edit response body_hash must match excerpt_verify_hash when inline scope is set"
+    );
+    assert_ne!(
+        ex_res["body_hash"].as_str(),
+        Some(crate::library::excerpt_body_hash(&doc.verbatim_body).as_str()),
+        "inline excerpt standing setup must change verification hash"
+    );
+    assert_eq!(
+        doc.frontmatter.standing_assumptions.as_deref(),
+        Some("Residue field is finite.")
+    );
+
+    // 3. Locking a citing definition card blocks POST /library/{source}/scope with 409 Conflict.
+    std::fs::write(
+        root.join("threads/t2/cards/locked-citer.md"),
+        "+++\ntitle = \"Locked Citer\"\nkind = \"definition\"\nsources = [\"serre1979#ramification-bound\"]\n+++\n\n## Definition\n\nUses Serre.\n",
+    )
+    .unwrap();
+    let ws_locked = Workspace::load(root).unwrap();
+    crate::workspace_ops::lock_card_statement(&ws_locked, "t2", "locked-citer", false).unwrap();
+    let r_locked = app
+        .post_json(
+            "/library/serre1979/scope",
+            r#"{"standing_assumptions":"Different assumption.","defaults_text":""}"#,
+        )
+        .await;
+    assert_eq!(r_locked.status(), StatusCode::CONFLICT);
+}

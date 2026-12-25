@@ -718,6 +718,21 @@ pub(crate) struct SourceEditExcerptArgs {
     /// Append a bullet into unhashed `## Notes` (preserves verification receipts)
     #[arg(long = "append-note")]
     pub append_note: Option<String>,
+    /// Set inline standing assumptions on this excerpt (hashed into verification receipt)
+    #[arg(
+        long = "standing-assumptions",
+        conflicts_with = "clear_standing_assumptions"
+    )]
+    pub standing_assumptions: Option<String>,
+    /// Clear inline standing assumptions on this excerpt
+    #[arg(long = "clear-standing-assumptions")]
+    pub clear_standing_assumptions: bool,
+    /// Set inline convention default (`key=value`, repeatable; hashed into verification receipt)
+    #[arg(long = "default")]
+    pub set_defaults: Vec<String>,
+    /// Remove inline convention default key (repeatable)
+    #[arg(long = "unset-default")]
+    pub unset_defaults: Vec<String>,
 }
 
 pub(super) fn run_source_edit_excerpt(root: &Path, mut args: SourceEditExcerptArgs) -> Result<()> {
@@ -727,6 +742,12 @@ pub(super) fn run_source_edit_excerpt(root: &Path, mut args: SourceEditExcerptAr
         std::io::stdin().read_to_string(&mut buf)?;
         args.body = Some(buf);
     }
+    let parsed_defaults = super::parse_cli_default_pairs(&args.set_defaults)?;
+    let sa_patch = if args.clear_standing_assumptions {
+        Some(None)
+    } else {
+        args.standing_assumptions.as_deref().map(Some)
+    };
     let any_edit = args.title.is_some()
         || args.pages.is_some()
         || args.page.is_some()
@@ -736,10 +757,13 @@ pub(super) fn run_source_edit_excerpt(root: &Path, mut args: SourceEditExcerptAr
         || !args.rm_context.is_empty()
         || !args.add_conv.is_empty()
         || !args.rm_conv.is_empty()
-        || args.append_note.is_some();
+        || args.append_note.is_some()
+        || sa_patch.is_some()
+        || !parsed_defaults.is_empty()
+        || !args.unset_defaults.is_empty();
     if !any_edit {
         bail!(
-            "no edits specified; pass at least one of --title, --pages, --page, --locator, --body/--stdin, --add-context, --rm-context, --add-conv, --rm-conv, --append-note"
+            "no edits specified; pass at least one of --title, --pages, --page, --locator, --body/--stdin, --add-context, --rm-context, --add-conv, --rm-conv, --append-note, --standing-assumptions, --clear-standing-assumptions, --default, --unset-default"
         );
     }
     let out = edit_excerpt(
@@ -757,6 +781,9 @@ pub(super) fn run_source_edit_excerpt(root: &Path, mut args: SourceEditExcerptAr
             add_conv: &args.add_conv,
             rm_conv: &args.rm_conv,
             append_note: args.append_note.as_deref(),
+            standing_assumptions: sa_patch,
+            set_defaults: &parsed_defaults,
+            unset_defaults: &args.unset_defaults,
         },
     )?;
     let status_tag = if out.auto_verified {

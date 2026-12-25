@@ -190,6 +190,10 @@ pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, S
             (form, format!("csrf={csrf}&title=T"))
         }
         "/library/{source}/clear-flags" | "/library/{source}/hydrate" => (json, "{}".into()),
+        "/library/{source}/scope" => (
+            json,
+            r#"{"standing_assumptions":"Fix p","defaults_text":"frobenius = geometric"}"#.into(),
+        ),
         "/library/{source}/e/{excerpt}/edit" => (
             json,
             r#"{"expected_sha256":"x","verbatim":"x","notes":"","conventions":[]}"#.into(),

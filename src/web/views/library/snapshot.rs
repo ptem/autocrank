@@ -1,7 +1,7 @@
 use crate::library::{
     EffectiveExcerptStatus, IndexedTexEnvs, MAX_TRANSCRIPT_BYTES, ParsedSourceMeta, TexDiffLine,
     cached_pdf_page_count, clean_tex_env_inner, compute_canonical_ref_codes,
-    compute_tex_diff_lines, excerpt_body_hash, excerpt_canonical_url,
+    compute_tex_diff_lines, excerpt_canonical_url, excerpt_verify_hash,
     extract_latest_suspect_reason, has_doubt_marker, is_formatting_only_tex_diff, is_stub_excerpt,
     list_source_tex_envs_for_source, parse_rosetta_for_source, parse_scan_flag, parse_source_meta,
     parse_source_ref, parse_transcript_page_coverage, pdftoppm_available,
@@ -87,6 +87,9 @@ pub struct ExcerptIndexItem {
     pub superseded_by: Option<String>,
     pub context: Vec<String>,
     pub conventions: Vec<String>,
+    pub standing_assumptions: Option<String>,
+    pub standing_assumptions_html: Option<String>,
+    pub defaults: BTreeMap<String, String>,
     pub used_by: Vec<CardRefItem>,
     pub audited_by: Vec<CardRefItem>,
     pub manuscripts: Vec<String>,
@@ -120,6 +123,9 @@ pub struct SourceIndexItem {
     pub canonical_url: Option<String>,
     pub identifier: Option<String>,
     pub ref_note: String,
+    pub standing_assumptions: Option<String>,
+    pub standing_assumptions_html: Option<String>,
+    pub defaults: BTreeMap<String, String>,
     pub bibtex: Option<String>,
     pub has_pdf: bool,
     pub expects_pdf: bool,
@@ -393,15 +399,24 @@ fn collect_reverse_citation_maps(
     maps
 }
 
+struct SourceIndexBuildCtx<'a> {
+    ws: &'a Workspace,
+    active_thread: &'a str,
+    maps: &'a ReverseCitationMaps,
+    ms_cites: &'a WorkspaceManuscriptCitations,
+    source_dependents: &'a BTreeMap<String, (usize, usize, bool)>,
+}
+
 fn build_source_index_item(
-    ws: &Workspace,
+    ctx: &SourceIndexBuildCtx<'_>,
     sid: &str,
     src: &LibrarySource,
-    maps: &ReverseCitationMaps,
-    ms_cites: &WorkspaceManuscriptCitations,
-    source_dependents: &BTreeMap<String, (usize, usize, bool)>,
     etag_buf: &mut String,
 ) -> (SourceIndexItem, Vec<String>) {
+    let ws = ctx.ws;
+    let maps = ctx.maps;
+    let ms_cites = ctx.ms_cites;
+    let source_dependents = ctx.source_dependents;
     let meta = parse_source_meta(sid, src);
     let has_pdf = resolve_local_pdf_blob(&ws.root, sid, src).is_ok();
     let expects_pdf = src.expects_pdf_blob();
@@ -457,8 +472,18 @@ fn build_source_index_item(
                         .excerpt_receipts
                         .get(sid)
                         .and_then(|m| m.get(ex_slug));
-                    let body_hash = excerpt_body_hash(&doc.verbatim_body);
+                    let body_hash = excerpt_verify_hash(doc);
                     let raw_sha256 = crate::merkle::sha256_bytes(doc.raw_text.as_bytes());
+                    let ex_sa = doc
+                        .frontmatter
+                        .standing_assumptions
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let ex_sa_html = ex_sa
+                        .as_deref()
+                        .map(|s| render_markdown_in_workspace(s, ws, ctx.active_thread));
                     let context: Vec<String> = doc
                         .frontmatter
                         .context
@@ -508,6 +533,9 @@ fn build_source_index_item(
                         superseded_by: doc.frontmatter.superseded_by_card().map(str::to_string),
                         context,
                         conventions: doc.frontmatter.conventions.clone(),
+                        standing_assumptions: ex_sa,
+                        standing_assumptions_html: ex_sa_html,
+                        defaults: doc.frontmatter.defaults.clone(),
                         used_by,
                         audited_by,
                         manuscripts: ms_list,
@@ -582,8 +610,23 @@ fn build_source_index_item(
         .as_ref()
         .map(|(_, text)| crate::merkle::sha256_bytes(text.as_bytes()))
         .unwrap_or_default();
+    let src_sa = src
+        .standing_assumptions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let src_sa_html = src_sa
+        .as_deref()
+        .map(|s| render_markdown_in_workspace(s, ws, ctx.active_thread));
+    let src_defs_sig: String = src
+        .defaults
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
     src_etag_buf.push_str(&format!(
-        "S:{sid}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",
+        "S:{sid}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",
         src.citation,
         src.effective_kind().label(),
         src.provenance.label(),
@@ -591,6 +634,8 @@ fn build_source_index_item(
         src.url.as_deref().unwrap_or(""),
         src.identifier.as_deref().unwrap_or(""),
         src.ref_note,
+        src_sa.as_deref().unwrap_or(""),
+        src_defs_sig,
         src.bibtex.as_deref().unwrap_or(""),
         has_pdf,
         has_tex,
@@ -626,6 +671,9 @@ fn build_source_index_item(
             canonical_url,
             identifier: src.identifier.clone(),
             ref_note: src.ref_note.clone(),
+            standing_assumptions: src_sa,
+            standing_assumptions_html: src_sa_html,
+            defaults: src.defaults.clone(),
             bibtex: src.bibtex.clone(),
             has_pdf,
             expects_pdf,
@@ -754,16 +802,15 @@ fn build_library_snapshot_inner(
     let mut etag_buf = String::new();
     let mut sources = Vec::with_capacity(ws.library.index.sources.len());
     let mut surnames_per_source = Vec::with_capacity(ws.library.index.sources.len());
+    let src_ctx = SourceIndexBuildCtx {
+        ws,
+        active_thread: &active_thread.slug,
+        maps: &maps,
+        ms_cites,
+        source_dependents: &source_dependents,
+    };
     for (sid, src) in &ws.library.index.sources {
-        let (item, surnames) = build_source_index_item(
-            ws,
-            sid,
-            src,
-            &maps,
-            ms_cites,
-            &source_dependents,
-            &mut etag_buf,
-        );
+        let (item, surnames) = build_source_index_item(&src_ctx, sid, src, &mut etag_buf);
         sources.push(item);
         surnames_per_source.push(surnames);
     }
@@ -1024,7 +1071,7 @@ pub fn build_source_detail(
                     &active_thread.slug,
                 ))
             };
-            let body_hash = excerpt_body_hash(&doc.verbatim_body);
+            let body_hash = excerpt_verify_hash(doc);
             let raw_sha256 = crate::merkle::sha256_bytes(doc.raw_text.as_bytes());
             excerpts.insert(
                 ex_slug.clone(),

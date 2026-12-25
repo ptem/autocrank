@@ -116,6 +116,11 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
             post(library_sources::library_edit_source_handler),
         ),
         (
+            "/library/{source}/scope",
+            Method::POST,
+            post(library_sources::library_save_source_scope_handler),
+        ),
+        (
             "/library/{source}/clear-flags",
             Method::POST,
             post(library_api::library_clear_flags_handler),

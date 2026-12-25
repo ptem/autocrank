@@ -452,3 +452,111 @@ pub async fn library_edit_source_handler(
         }
     }
 }
+
+#[derive(Deserialize)]
+pub struct SaveSourceScopePayload {
+    #[serde(default)]
+    pub standing_assumptions: String,
+    #[serde(default)]
+    pub defaults_text: String,
+}
+
+/// `POST /library/{source}/scope`: update source-level `standing_assumptions` and `[defaults]`
+/// via the canonical `conventions_ops` ambient-scope path (rejecting locked citing cards).
+pub async fn library_save_source_scope_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(source): AxPath<String>,
+    axum::Json(payload): axum::Json<SaveSourceScopePayload>,
+) -> Response {
+    if let Err((code, msg)) = verify_mutation(&state, &headers, None) {
+        return json_error(code, msg);
+    }
+    if !is_valid_slug(&source) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid source slug");
+    }
+    let mut defaults = std::collections::BTreeMap::new();
+    for (idx, raw_line) in payload
+        .defaults_text
+        .replace("\r\n", "\n")
+        .lines()
+        .enumerate()
+    {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Line {} in defaults must be `key = value`", idx + 1),
+            );
+        };
+        let kt = k.trim();
+        let vt = v.trim().trim_matches('"');
+        if let Err(e) = crate::conventions::validate_default_assignment(kt, vt, true) {
+            return json_error(StatusCode::BAD_REQUEST, format!("Line {}: {e}", idx + 1));
+        }
+        defaults.insert(kt.to_string(), vt.to_string());
+    }
+    let sa_clean = payload.standing_assumptions.replace("\r\n", "\n");
+    let sa_trimmed = sa_clean.trim();
+    if !sa_trimmed.is_empty()
+        && let Err(e) = crate::fsutil::validate_no_control_bytes(sa_trimmed, "Standing assumptions")
+    {
+        return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let patch = crate::workspace_ops::AmbientScopePatch {
+        standing_assumptions: Some((!sa_trimmed.is_empty()).then(|| sa_trimmed.to_string())),
+        replace_root_assumptions: None,
+        replace_defaults: Some(defaults),
+        set_default: None,
+    };
+    let target = crate::workspace_ops::AmbientScopeTarget::Source(&source);
+    let _g = state.evidence_lock.lock().await;
+    if let Ok(ws_loaded) = crate::workspace::Workspace::load(&state.root)
+        && let Ok(prev) =
+            crate::workspace_ops::preview_ambient_scope_edit(&ws_loaded, target, &patch)
+        && prev.locked_cards > 0
+    {
+        let msg = if prev.locked_cards == 1 {
+            format!(
+                "Cannot modify standing setup while 1 citing card is statement-locked ({}); unlock it first.",
+                prev.locked_samples.join(", ")
+            )
+        } else {
+            format!(
+                "Cannot modify standing setup while {} citing cards are statement-locked ({}); unlock them first.",
+                prev.locked_cards,
+                prev.locked_samples.join(", ")
+            )
+        };
+        return json_error(StatusCode::CONFLICT, msg);
+    }
+    match crate::workspace_ops::apply_ambient_scope_edit(&state.root, target, &patch) {
+        Ok(impact) => {
+            let msg = if impact.affected_cards > 0 {
+                let card_w = if impact.affected_cards == 1 {
+                    "card"
+                } else {
+                    "cards"
+                };
+                format!(
+                    "Saved source standing setup ({} {card_w} affected, {} stale)",
+                    impact.affected_cards, impact.stale_cards
+                )
+            } else {
+                "Saved source standing setup".to_string()
+            };
+            axum::Json(serde_json::json!({
+                "ok": true,
+                "source": source,
+                "affected_cards": impact.affected_cards,
+                "stale_cards": impact.stale_cards,
+                "msg": msg,
+            }))
+            .into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}

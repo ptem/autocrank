@@ -234,6 +234,10 @@ pub struct EditExcerptOpts<'a> {
     pub add_conv: &'a [String],
     pub rm_conv: &'a [String],
     pub append_note: Option<&'a str>,
+    /// `None` = unchanged, `Some(None)` = clear, `Some(Some(text))` = set.
+    pub standing_assumptions: Option<Option<&'a str>>,
+    pub set_defaults: &'a [(String, String)],
+    pub unset_defaults: &'a [String],
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +292,32 @@ pub fn edit_excerpt(
         fm.conventions
             .retain(|c| !opts.rm_conv.iter().any(|r| r.trim() == c));
     }
+    if let Some(sa_patch) = opts.standing_assumptions {
+        match sa_patch {
+            None => fm.standing_assumptions = None,
+            Some(raw_sa) => {
+                let cleaned = raw_sa.replace("\r\n", "\n");
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    fm.standing_assumptions = None;
+                } else {
+                    crate::fsutil::validate_no_control_bytes(trimmed, "standing assumptions")
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    fm.standing_assumptions = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    for (k, v) in opts.set_defaults {
+        let kt = k.trim();
+        let vt = v.trim();
+        crate::conventions::validate_default_assignment(kt, vt, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        fm.defaults.insert(kt.to_string(), vt.to_string());
+    }
+    for k in opts.unset_defaults {
+        fm.defaults.remove(k.trim());
+    }
 
     let mut new_body = if let Some(b_raw) = opts.body {
         super::edit::build_and_verify_body(b_raw, &old_notes).map_err(|e| match e {
@@ -321,7 +351,12 @@ pub fn edit_excerpt(
     let body_changed = new_hash != old_hash;
     let mut auto_verified = false;
     if body_changed {
-        if !fm.suspect && excerpt_matches_source_tex(root, source_id, &new_verbatim) {
+        let inline_scope_empty =
+            crate::conventions::resolve_excerpt_ambient_scope(None, &fm).is_empty();
+        if !fm.suspect
+            && inline_scope_empty
+            && excerpt_matches_source_tex(root, source_id, &new_verbatim)
+        {
             fm.status = ExcerptStatus::Verified;
             auto_verified = true;
             super::write_excerpt_verify_receipt_with_hash(

@@ -193,6 +193,39 @@
           : "");
   };
 
+  function formatDefaultsMapText(defs) {
+    var d = defs || {};
+    return Object.keys(d).sort().map(function (k) { return k + " = " + d[k]; }).join("\n");
+  }
+
+  function renderScopeMetaHtml(saHtml, saRaw, defs) {
+    var d = defs || {};
+    var keys = Object.keys(d).sort();
+    var hasSa = !!(saRaw && String(saRaw).trim());
+    if (!hasSa && !keys.length) return "";
+    var out = "";
+    if (hasSa) {
+      out += '<div class="lib-scope-sa prose">' + (saHtml || esc(saRaw)) + "</div>";
+    }
+    if (keys.length) {
+      out += '<div class="lib-scope-defs">' + keys.map(function (k) {
+        return '<span class="lib-scope-pair mono"><code>' + esc(k) + "</code> = " + esc(d[k]) + "</span>";
+      }).join("") + "</div>";
+    }
+    return out;
+  }
+
+  L.renderSourceScopeBlock = function (src) {
+    if (!src) return "";
+    var inner = renderScopeMetaHtml(src.standing_assumptions_html, src.standing_assumptions, src.defaults);
+    if (!inner) return "";
+    var st = L.state;
+    return '<div class="lib-scope-box">'
+      + '<div class="lib-scope-head"><span class="mono small muted">Standing setup</span>'
+      + (!st.readOnly ? '<button type="button" class="lib-txt-link" data-act="src-edit-scope" data-sid="' + esc(src.id) + '">Edit</button>' : "")
+      + "</div>" + inner + "</div>";
+  };
+
   function renderHashBoundaryEditor(src, ex, mode) {
     var st = L.state;
     var k = L.exKey(src.id, ex.slug);
@@ -201,12 +234,15 @@
       : {
           exKey: k, baseSha: ex.raw_sha256, baseHash: ex.body_hash,
           locator: ex.locator || "", pages: ex.pages || (ex.page_start ? String(ex.page_start) : ""),
-          stmt: ex.verbatim_text || "", notes: ex.notes_text || "", convs: (ex.conventions || []).slice()
+          stmt: ex.verbatim_text || "", notes: ex.notes_text || "", convs: (ex.conventions || []).slice(),
+          standing_assumptions: ex.standing_assumptions || "",
+          defaults_text: formatDefaultsMapText(ex.defaults)
         };
     var drifted = draft.baseSha && draft.baseSha !== ex.raw_sha256;
     var isVerify = mode === "verify";
     var actionUrl = "/library/" + encodeURIComponent(src.id) + "/e/" + encodeURIComponent(ex.slug) + "/edit";
     var canStage = isVerify && L.canStageExcerpt(src, ex).ok;
+    var scopeOpen = !!(draft.standing_assumptions || draft.defaults_text);
 
     var mdEd = window.Autocrank.mdEditor;
     var toolsHtml = mdEd
@@ -222,6 +258,12 @@
       + '<textarea class="lib-ed-ta" id="lib-he-stmt" name="verbatim" data-draft-field="stmt" data-draft-ex="' + esc(k) + '">' + esc(draft.stmt) + "</textarea>"
       + '<div class="lib-ed-preview prose" id="lib-he-preview">' + esc(draft.stmt) + "</div>"
       + ((st.snap.conventions && st.snap.conventions.length) ? '<div class="lib-ed-conv-sec" id="lib-he-conv-row">' + L.renderDraftConvsInner(src, k, draft.convs) + "</div>" : "")
+      + '<details class="lib-he-scope-det"' + (scopeOpen ? " open" : "") + '>'
+      + '<summary class="lib-ed-lbl"><span>Standing setup &amp; defaults <span class="muted">&middot; Hashed into verification receipt</span></span></summary>'
+      + '<div class="lib-he-scope-body">'
+      + '<label class="small muted">Standing assumptions (KaTeX Markdown)<textarea class="lib-ed-ta sm" id="lib-he-sa" name="standing_assumptions" data-draft-field="standing_assumptions" data-draft-ex="' + esc(k) + '" placeholder="Local hypotheses assumed throughout this theorem…">' + esc(draft.standing_assumptions || "") + "</textarea></label>"
+      + '<label class="small muted">Defaults (<code>key = value</code>, one per line)<textarea class="lib-ed-ta sm mono" id="lib-he-defs" name="defaults_text" data-draft-field="defaults_text" data-draft-ex="' + esc(k) + '" placeholder="ring = commutative_unital">' + esc(draft.defaults_text || "") + "</textarea></label>"
+      + "</div></details>"
       + '<div class="lib-ed-lbl"><span>Note (safe to edit anytime)</span><span class="t-ok">Does not reset verification</span></div>'
       + '<textarea class="lib-ed-ta sm" id="lib-he-notes" name="notes" data-draft-field="notes" data-draft-ex="' + esc(k) + '" placeholder="Notes, errata, or [? open questions]…">' + esc(draft.notes) + "</textarea>"
       + '<div class="lib-ed-foot"><span class="subtle" id="lib-ed-status">' + (window.Autocrank.dirty ? "Unsaved changes" : "Cmd/Ctrl+Enter saves · Esc cancels") + "</span>"
@@ -269,12 +311,16 @@
     var bodyHtml = isFullEdit
       ? renderHashBoundaryEditor(src, ex, mode)
       : '<div class="lib-ex-stmt prose" data-stop-dbl="1">' + L.excerptHtml(src.id, ex) + "</div>";
+    var exScopeInner = !isFullEdit ? renderScopeMetaHtml(ex.standing_assumptions_html, ex.standing_assumptions, ex.defaults) : "";
+    var exScopeHtml = exScopeInner
+      ? '<div class="lib-ex-scope"><span class="mono xs muted">Standing setup:</span>' + exScopeInner + "</div>"
+      : "";
 
     var noteHtml = "";
     if (!isFullEdit) {
       if (isNoteEdit) {
         var noteTools = window.Autocrank.mdEditor
-          ? window.Autocrank.mdEditor.renderToolbarHtml({ tools: ["link", "macro", "math", "question"] })
+          ? window.Autocrank.mdEditor.renderToolbarHtml({ tools: ["link", "spool", "macro", "math", "question"] })
           : "";
         noteHtml = '<form method="post" action="/library/' + esc(encodeURIComponent(src.id)) + "/e/" + esc(encodeURIComponent(ex.slug)) + '/edit" data-save-form="1" data-js-submit="1" data-dirty-scope="library" class="lib-note-ed" data-note-form="' + esc(k) + '" data-stop="1">'
           + '<div class="lib-ed-lbl"><span>Note <span class="t-ok">&middot; safe to edit anytime</span></span>' + noteTools + "</div>"
@@ -395,7 +441,7 @@
       + statusTxt
       + "</div>"
       + '<div class="lib-ex-acts" data-stop="1">' + actsHtml + "</div></div>"
-      + bodyHtml + noteHtml + changedHtml + erratumHtml + suspectHtml + texHtml + footHtml + depPeekHtml
+      + bodyHtml + exScopeHtml + noteHtml + changedHtml + erratumHtml + suspectHtml + texHtml + footHtml + depPeekHtml
       + "</article>";
   };
 
@@ -584,9 +630,11 @@
       + '<button type="button" class="lib-rel-btn" data-copy-cite="' + esc(src.cite_key || src.id) + '">\\cite{' + esc(src.cite_key || src.id) + "}</button>"
       + (src.manuscripts && src.manuscripts.length ? '<span>&middot; Manuscript: ' + esc(src.manuscripts.join(", ")) + "</span>" : "")
       + (!st.readOnly ? '<button type="button" class="lib-txt-link" data-act="src-edit-meta" data-sid="' + esc(src.id) + '">Edit metadata</button>' : "")
+      + (!st.readOnly ? '<button type="button" class="lib-txt-link" data-act="src-edit-scope" data-sid="' + esc(src.id) + '">Standing setup</button>' : "")
       + "</div></div>"
       + noDocBar
       + (src.scan_flags.length ? '<div class="lib-reader-alert"><div class="lib-notice-bar err"><span><strong>Scan note:</strong> ' + esc(src.scan_flags.map(function (f) { return f.label; }).join(", ")) + "</span>" + (!st.readOnly ? '<button type="button" class="ctrl-xs err-b" data-confirm-clear-flags="' + esc(src.id) + '">Clear scan note</button>' : "") + "</div></div>" : "")
+      + L.renderSourceScopeBlock(src)
       + L.renderNotationBlock(src)
       + (ordered.length
           ? ordered.map(function (e) { return L.renderExcerptCard(src, e, "reader"); }).join("")
@@ -1417,6 +1465,51 @@
     });
   };
 
+  /* ---------- Source Standing Setup Modal ---------- */
+  L.openSourceScopeModal = function (sid) {
+    var src = L.findSource(sid);
+    if (!src) return;
+    var defsTxt = formatDefaultsMapText(src.defaults);
+    var body = '<form id="lib-src-scope-form" class="form-stack" data-no-dirty="1" data-js-submit="1">'
+      + '<div class="small muted">Standing assumptions and defaults on <code>' + esc(src.id) + '</code> enter the hashes of cards citing this source and appear in blind referee prompts.</div>'
+      + '<label>Standing assumptions (KaTeX Markdown)<textarea class="lib-ed-ta" id="lib-src-scope-sa" name="standing_assumptions" rows="3" placeholder="e.g. All varieties are over an algebraically closed field of characteristic 0.">' + esc(src.standing_assumptions || "") + "</textarea></label>"
+      + '<label>Defaults (<code>key = value</code>, one per line)<textarea class="lib-ed-ta sm mono" id="lib-src-scope-defs" name="defaults_text" rows="3" placeholder="ring = commutative_unital&#10;frobenius = geometric">' + esc(defsTxt) + "</textarea></label>"
+      + '<div id="lib-src-scope-err" class="alert error" hidden></div></form>';
+    var foot = '<span></span><div class="lib-btn-row"><button type="button" class="ctrl-sm ghost" id="lib-src-scope-cancel">Cancel</button>'
+      + '<button type="submit" form="lib-src-scope-form" class="ctrl-sm primary" id="lib-src-scope-submit">Save standing setup</button></div>';
+
+    L.openGenericModal("Source standing setup", '<code class="mono small muted">' + esc(src.id) + "</code>", body, foot, function () {
+      var cBtn = L.byId("lib-src-scope-cancel"); if (cBtn) cBtn.onclick = L.closeGenericModal;
+      destroyModalMdEditor();
+      var saEl = L.byId("lib-src-scope-sa");
+      if (saEl && window.Autocrank.mdEditor) {
+        modalMdScope = window.Autocrank.mdEditor.mount(saEl, { autoHeight: true, ac: { slash: false, macros: true } });
+      }
+      var form = L.byId("lib-src-scope-form");
+      if (form) form.onsubmit = function (ev) {
+        ev.preventDefault();
+        var sub = L.byId("lib-src-scope-submit"); if (sub) sub.disabled = true;
+        var eb = L.byId("lib-src-scope-err"); if (eb) eb.hidden = true;
+        dom.postJson("/library/" + encodeURIComponent(src.id) + "/scope", {
+          standing_assumptions: (L.byId("lib-src-scope-sa") || {}).value || "",
+          defaults_text: (L.byId("lib-src-scope-defs") || {}).value || ""
+        }).then(function (res) {
+          if (res.ok && res.body && res.body.ok) {
+            L.closeGenericModal();
+            L.showToast(res.body.msg || "Saved source standing setup");
+            L.fetchSnapshotState({ force: true });
+          } else {
+            if (eb) { eb.hidden = false; eb.textContent = (res.body && res.body.error) || res.error || "Failed to save standing setup."; }
+            if (sub) sub.disabled = false;
+          }
+        }).catch(function () {
+          if (eb) { eb.hidden = false; eb.textContent = "Network error while saving standing setup."; }
+          if (sub) sub.disabled = false;
+        });
+      };
+    });
+  };
+
   /* ---------- Keyboard Shortcuts Modal ---------- */
   L.openShortcutsModal = function () {
     var rows = [
@@ -1943,6 +2036,8 @@
     var pages = (L.byId("lib-he-pages") || {}).value;
     var stmt = (L.byId("lib-he-stmt") || {}).value || "";
     var notes = (L.byId("lib-he-notes") || {}).value;
+    var saEl = L.byId("lib-he-sa");
+    var defsEl = L.byId("lib-he-defs");
     var convs = (st.activeDraft && st.activeDraft.exKey === k && st.activeDraft.convs) ? st.activeDraft.convs : ex.conventions;
     var payload = {
       expected_sha256: ex.raw_sha256,
@@ -1953,6 +2048,8 @@
       conventions: convs,
       verify: false
     };
+    if (saEl) payload.standing_assumptions = saEl.value;
+    if (defsEl) payload.defaults_text = defsEl.value;
     dom.postJson(form.getAttribute("action"), payload).then(function (res) {
       if (res.ok && res.body && res.body.ok) {
         window.Autocrank.dirtyScope("library", false);

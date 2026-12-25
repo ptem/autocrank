@@ -121,6 +121,12 @@ pub(crate) enum SourceAction {
         /// Workspace-root shared convention key(s) from root `conventions.toml` (repeatable)
         #[arg(long = "conv")]
         conventions: Vec<String>,
+        /// Optional inline standing assumptions scoped to this excerpt (hashed into verification receipt)
+        #[arg(long = "standing-assumptions")]
+        standing_assumptions: Option<String>,
+        /// Optional inline convention default (`key=value`, repeatable; hashed into verification receipt)
+        #[arg(long = "default")]
+        defaults: Vec<String>,
     },
     /// Edit metadata, links, notes, or verbatim statement on an existing excerpt
     EditExcerpt(SourceEditExcerptArgs),
@@ -481,6 +487,23 @@ struct SourceAddExcerptArgs {
     note: Option<String>,
     context: Vec<String>,
     conventions: Vec<String>,
+    standing_assumptions: Option<String>,
+    defaults: Vec<String>,
+}
+
+pub(super) fn parse_cli_default_pairs(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some((k, v)) = entry.split_once('=') else {
+            bail!("invalid `--default` `{entry}` (expected `key=value`)");
+        };
+        let kt = k.trim();
+        let vt = v.trim();
+        crate::conventions::validate_default_assignment(kt, vt, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        out.push((kt.to_string(), vt.to_string()));
+    }
+    Ok(out)
 }
 
 fn run_source_add_excerpt(root: &Path, args: SourceAddExcerptArgs) -> Result<()> {
@@ -489,6 +512,7 @@ fn run_source_add_excerpt(root: &Path, args: SourceAddExcerptArgs) -> Result<()>
     } else {
         ExcerptStatus::Draft
     };
+    let parsed_defaults = parse_cli_default_pairs(&args.defaults)?;
     let content_body = if let Some(ref sel) = args.from_tex {
         let env = extract_tex_env_by_selector(root, &args.source, sel)?;
         Some(env.full_block)
@@ -513,6 +537,8 @@ fn run_source_add_excerpt(root: &Path, args: SourceAddExcerptArgs) -> Result<()>
             note: args.note.as_deref(),
             context: &args.context,
             conventions: &args.conventions,
+            standing_assumptions: args.standing_assumptions.as_deref(),
+            defaults: &parsed_defaults,
         },
     )?;
     let lib = load_library(root);
@@ -603,6 +629,8 @@ pub(crate) async fn run_source_command(
             note,
             context,
             conventions,
+            standing_assumptions,
+            defaults,
         } => {
             run_source_add_excerpt(
                 &root,
@@ -620,6 +648,8 @@ pub(crate) async fn run_source_command(
                     note,
                     context,
                     conventions,
+                    standing_assumptions,
+                    defaults,
                 },
             )?;
         }

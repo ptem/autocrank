@@ -665,6 +665,7 @@ pub fn load_library(root: &Path) -> LibraryData {
     data
 }
 
+#[cfg(test)]
 pub fn write_excerpt_verify_receipt(
     root: &Path,
     source_id: &str,
@@ -765,11 +766,11 @@ pub fn backfill_excerpt_receipts(root: &Path) -> Result<usize> {
                 .get(src_id)
                 .is_some_and(|m| m.contains_key(ex_slug));
             if !has_receipt && !lib.has_invalid_excerpt_receipt(src_id, ex_slug) {
-                write_excerpt_verify_receipt(
+                write_excerpt_verify_receipt_with_hash(
                     root,
                     src_id,
                     ex_slug,
-                    &doc.verbatim_body,
+                    excerpt_verify_hash(doc),
                     ExcerptVerifyMethod::HumanVerified,
                     None,
                 )?;
@@ -1611,6 +1612,8 @@ pub struct CreateExcerptOpts<'a> {
     pub note: Option<&'a str>,
     pub context: &'a [String],
     pub conventions: &'a [String],
+    pub standing_assumptions: Option<&'a str>,
+    pub defaults: &'a [(String, String)],
 }
 
 #[cfg(test)]
@@ -1653,10 +1656,29 @@ pub fn create_excerpt_with_meta(
         note,
         context,
         conventions,
+        standing_assumptions,
+        defaults,
     } = opts;
     if !is_valid_slug(source_id) {
         bail!("invalid source id `{source_id}`");
     }
+    let clean_sa = standing_assumptions
+        .map(|s| s.replace("\r\n", "\n"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref sa) = clean_sa {
+        crate::fsutil::validate_no_control_bytes(sa, "standing assumptions")
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    let mut clean_defaults = BTreeMap::new();
+    for (k, v) in defaults {
+        let kt = k.trim();
+        let vt = v.trim();
+        crate::conventions::validate_default_assignment(kt, vt, true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        clean_defaults.insert(kt.to_string(), vt.to_string());
+    }
+    let inline_scope_empty = clean_sa.is_none() && clean_defaults.is_empty();
     let lib = load_library(root);
     let Some(src_entry) = lib.index.sources.get(source_id) else {
         bail!("unknown library source `{source_id}` (add it first via `autocrank source add`)");
@@ -1675,6 +1697,7 @@ pub fn create_excerpt_with_meta(
                 );
             }
             let matched = initial_status != ExcerptStatus::Verified
+                && inline_scope_empty
                 && excerpt_matches_source_tex(root, source_id, b);
             (format!("{b}\n"), matched)
         }
@@ -1722,8 +1745,8 @@ pub fn create_excerpt_with_meta(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
-        standing_assumptions: None,
-        defaults: BTreeMap::new(),
+        standing_assumptions: clean_sa,
+        defaults: clean_defaults,
     };
     let mut rendered_body = format!("\n{text}");
     if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1782,7 +1805,14 @@ pub fn create_excerpt_with_meta(
                 resolve_git_user_name(root),
             )
         };
-        write_excerpt_verify_receipt(root, source_id, &slug, &verbatim, method, signed_by)?;
+        write_excerpt_verify_receipt_with_hash(
+            root,
+            source_id,
+            &slug,
+            excerpt_verify_hash_parts(&fm, &verbatim),
+            method,
+            signed_by,
+        )?;
     }
     Ok((slug, path))
 }
@@ -2020,7 +2050,9 @@ pub fn save_excerpt_raw(
             "Cannot verify suspect excerpt; clear suspect flag with a reason or escalate via Audit as claim.".into(),
         ));
     }
-    let matches_tex = excerpt_matches_source_tex(root, source_id, &body);
+    let inline_scope_empty =
+        crate::conventions::resolve_excerpt_ambient_scope(None, &fm).is_empty();
+    let matches_tex = inline_scope_empty && excerpt_matches_source_tex(root, source_id, &body);
     let auto_verified = !fm.suspect && fm.status != ExcerptStatus::Verified && matches_tex;
     let need_rewrite_fm = auto_verified || (want_verify && fm.status != ExcerptStatus::Verified);
     let to_write = if need_rewrite_fm {

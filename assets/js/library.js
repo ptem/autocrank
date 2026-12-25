@@ -209,6 +209,8 @@
     }
     var notBody = host.querySelector(".lib-not-body");
     if (notBody) renderMath(notBody);
+    var scopeBox = host.querySelector(".lib-scope-box");
+    if (scopeBox) renderMath(scopeBox);
     host.querySelectorAll(".lib-paper-title, .lib-rail-paper-title, .lib-outline-item, .lib-center-paper-title").forEach(function (el) {
       var t = el.textContent || "";
       if (t.indexOf("$") !== -1 || t.indexOf("\\") !== -1) renderMath(el);
@@ -224,6 +226,19 @@
       var trScroll = host.querySelector("#lib-doc-canvas") || trBody.closest(".lib-doc-canvas, .lib-pane-scroll") || host;
       window.Autocrank.renderMathLazy(trScroll, trBody.children, { atTop: atTop, eagerCount: 10, eagerMargin: 450, rootMargin: "450px 0px" });
     }
+  }
+
+  function makeExcerptDraft(ek, ex) {
+    var defsMap = ex.defaults || {};
+    var defsStr = Object.keys(defsMap).sort().map(function (dk) { return dk + " = " + defsMap[dk]; }).join("\n");
+    return {
+      exKey: ek, baseSha: ex.raw_sha256, baseHash: ex.body_hash,
+      locator: ex.locator || "", pages: ex.pages || "",
+      stmt: ex.verbatim_text || "", notes: ex.notes_text || "",
+      convs: (ex.conventions || []).slice(),
+      standing_assumptions: ex.standing_assumptions || "",
+      defaults_text: defsStr
+    };
   }
 
   function copyText(text, label) {
@@ -501,7 +516,7 @@
     parsePageRange: parsePageRange, isReceiptBroken: isReceiptBroken,
     statusBadgeLabel: statusBadgeLabel, isMissingPdf: isMissingPdf,
     isExternalOnly: isExternalOnly, hasDoc: hasDoc, hasSevereScanFlag: hasSevereScanFlag,
-    renderMath: renderMath, renderPaneMathLazy: renderPaneMathLazy, copyText: copyText, formatBibtexEntry: formatBibtexEntry,
+    renderMath: renderMath, renderPaneMathLazy: renderPaneMathLazy, makeExcerptDraft: makeExcerptDraft, copyText: copyText, formatBibtexEntry: formatBibtexEntry,
     uniqueCitedCards: uniqueCitedCards, renderWordDiffPair: renderWordDiffPair,
     swapPdfFrame: swapPdfFrame, swapPdfStage: swapPdfStage, mountPdfPageStack: mountPdfPageStack,
     state: null, detailCache: dom.createLruCache(32), detailPending: new Map(), dismissedTexDiffs: new Set()
@@ -1677,12 +1692,7 @@
       var ek = t.getAttribute("data-draft-ex"), found = L.findExcerptByKey(ek);
       if (!found) return;
       if (!st.activeDraft || st.activeDraft.exKey !== ek) {
-        st.activeDraft = {
-          exKey: ek, baseSha: found.ex.raw_sha256, baseHash: found.ex.body_hash,
-          locator: found.ex.locator || "", pages: found.ex.pages || "",
-          stmt: found.ex.verbatim_text || "", notes: found.ex.notes_text || "",
-          convs: (found.ex.conventions || []).slice()
-        };
+        st.activeDraft = L.makeExcerptDraft(ek, found.ex);
       }
       st.activeDraft[df] = t.value;
       window.Autocrank.dirtyScope("library", true);
@@ -1706,7 +1716,7 @@
         var found = L.findExcerptByKey(addConvEx);
         if (found) {
           if (!st.activeDraft || st.activeDraft.exKey !== addConvEx) {
-            st.activeDraft = { exKey: addConvEx, baseSha: found.ex.raw_sha256, baseHash: found.ex.body_hash, locator: found.ex.locator || "", pages: found.ex.pages || "", stmt: found.ex.verbatim_text || "", notes: found.ex.notes_text || "", convs: (found.ex.conventions || []).slice() };
+            st.activeDraft = L.makeExcerptDraft(addConvEx, found.ex);
           }
           if (st.activeDraft.convs.indexOf(t.value) === -1) st.activeDraft.convs.push(t.value);
           window.Autocrank.dirtyScope("library", true);
@@ -1958,7 +1968,7 @@
         var dfound = L.findExcerptByKey(dex);
         if (dfound) {
           if (!st.activeDraft || st.activeDraft.exKey !== dex) {
-            st.activeDraft = { exKey: dex, baseSha: dfound.ex.raw_sha256, baseHash: dfound.ex.body_hash, locator: dfound.ex.locator || "", pages: dfound.ex.pages || "", stmt: dfound.ex.verbatim_text || "", notes: dfound.ex.notes_text || "", convs: (dfound.ex.conventions || []).slice() };
+            st.activeDraft = L.makeExcerptDraft(dex, dfound.ex);
           }
           var ci = st.activeDraft.convs.indexOf(dk);
           if (ci >= 0) st.activeDraft.convs.splice(ci, 1); else st.activeDraft.convs.push(dk);
@@ -2264,6 +2274,7 @@
       L.saveOpenPapers();
       if (scoped[0]) L.openInReader(scoped[0].id, null, null, false);
     } else if (a === "src-edit-meta") { L.openEditSourceModal(el.getAttribute("data-sid")); }
+    else if (a === "src-edit-scope") { L.openSourceScopeModal(el.getAttribute("data-sid")); }
     else if (a === "toggle-notation") {
       var nsid = el.getAttribute("data-sid");
       st.notOpenBySource[nsid] = !st.notOpenBySource[nsid];

@@ -188,6 +188,11 @@ pub fn preview_ambient_scope_edit(
                 } else if new_st.state == EpistemicState::Stale {
                     impact.stale_cards += 1;
                 }
+            } else if old_st.merkle_hash != new_st.merkle_hash {
+                impact.affected_cards += 1;
+                if new_st.state == EpistemicState::Stale {
+                    impact.stale_cards += 1;
+                }
             }
         }
     }

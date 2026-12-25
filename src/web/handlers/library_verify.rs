@@ -1,6 +1,6 @@
 use crate::library::{
-    BatchVerifyError, BatchVerifyItem, SaveExcerptError, StructuredExcerptEdit, excerpt_body_hash,
-    load_library,
+    BatchVerifyError, BatchVerifyItem, SaveExcerptError, StructuredExcerptEdit,
+    excerpt_verify_hash, load_library,
 };
 use crate::web::http::{json_error, verify_mutation};
 use crate::web::state::AppState;
@@ -37,7 +37,33 @@ pub struct StructuredEditPayload {
     #[serde(default)]
     pub conventions: Option<Vec<String>>,
     #[serde(default)]
+    pub standing_assumptions: Option<String>,
+    #[serde(default)]
+    pub defaults_text: Option<String>,
+    #[serde(default)]
     pub verify: bool,
+}
+
+fn parse_defaults_lines(raw: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (idx, raw_line) in raw.replace("\r\n", "\n").lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!(
+                "Line {} in defaults must be `key = value`",
+                idx + 1
+            ));
+        };
+        let kt = k.trim();
+        let vt = v.trim().trim_matches('"');
+        crate::conventions::validate_default_assignment(kt, vt, true)
+            .map_err(|e| format!("Line {}: {e}", idx + 1))?;
+        out.insert(kt.to_string(), vt.to_string());
+    }
+    Ok(out)
 }
 
 /// `POST /library/{source}/e/{excerpt}/edit`: structured Hash-Boundary Editor save.
@@ -58,6 +84,13 @@ pub async fn library_edit_excerpt_handler(
     let ex_bg = excerpt.clone();
     let sha = payload.expected_sha256;
     let want_verify = payload.verify;
+    let parsed_defaults = match payload.defaults_text.as_deref() {
+        Some(raw) => match parse_defaults_lines(raw) {
+            Ok(m) => Some(m),
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+        },
+        None => None,
+    };
     let fields = StructuredExcerptEdit {
         title: payload.title,
         locator: payload.locator,
@@ -67,6 +100,8 @@ pub async fn library_edit_excerpt_handler(
         notes: payload.notes,
         context: payload.context,
         conventions: payload.conventions,
+        standing_assumptions: payload.standing_assumptions,
+        defaults: parsed_defaults,
     };
     let res = state
         .run_evidence_blocking(move || {
@@ -83,9 +118,7 @@ pub async fn library_edit_excerpt_handler(
             let new_raw_sha = doc
                 .map(|d| crate::merkle::sha256_bytes(d.raw_text.as_bytes()))
                 .unwrap_or_default();
-            let new_body_hash = doc
-                .map(|d| excerpt_body_hash(&d.verbatim_body))
-                .unwrap_or_default();
+            let new_body_hash = doc.map(excerpt_verify_hash).unwrap_or_default();
             let eff_status = lib.effective_excerpt_status(&src_bg, &ex_bg).prompt_tag();
             Ok::<_, SaveExcerptError>((out, new_raw_sha, new_body_hash, eff_status))
         })

@@ -7,6 +7,7 @@ use crate::fsutil::{
 };
 use crate::model::{ExcerptStatus, SourceProvenance};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -23,6 +24,10 @@ pub struct StructuredExcerptEdit {
     pub context: Option<Vec<String>>,
     #[serde(default)]
     pub conventions: Option<Vec<String>>,
+    #[serde(default)]
+    pub standing_assumptions: Option<String>,
+    #[serde(default)]
+    pub defaults: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +149,27 @@ pub fn edit_excerpt_structured(
             }
         }
         fm.conventions = clean;
+    }
+    if let Some(ref sa_raw) = fields.standing_assumptions {
+        let sa_norm = sa_raw.replace("\r\n", "\n");
+        let sa_trim = sa_norm.trim();
+        if sa_trim.is_empty() {
+            fm.standing_assumptions = None;
+        } else {
+            check_no_control_bytes(sa_trim, "Standing assumptions")?;
+            fm.standing_assumptions = Some(sa_trim.to_string());
+        }
+    }
+    if let Some(ref def_map) = fields.defaults {
+        let mut clean = BTreeMap::new();
+        for (k, v) in def_map {
+            let kt = k.trim();
+            let vt = v.trim();
+            crate::conventions::validate_default_assignment(kt, vt, true)
+                .map_err(|e| SaveExcerptError::BadInput(e.to_string()))?;
+            clean.insert(kt.to_string(), vt.to_string());
+        }
+        fm.defaults = clean;
     }
 
     let effective_notes = fields.notes.as_deref().unwrap_or(&old_notes);
