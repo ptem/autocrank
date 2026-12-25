@@ -222,7 +222,6 @@ pub(crate) fn run_command_bounded_sync(
             kill_process_group_id(pgid);
             let _ = child.kill();
             let _ = child.wait();
-            let _ = rx.recv_timeout(Duration::from_millis(250));
             let _ = reader_handle.join();
             Ok(None)
         }

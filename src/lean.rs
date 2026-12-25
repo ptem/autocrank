@@ -30,7 +30,6 @@ pub struct LeanImportClosure {
 pub struct LeanDeclLocation {
     pub fqn: String,
     pub short_name: String,
-    pub kind: String,
     /// 1-based line number in the `.lean` source file.
     pub line: usize,
 }
@@ -39,12 +38,6 @@ pub struct LeanDeclLocation {
 pub struct LeanDeclOwner {
     pub thread: String,
     pub card_id: String,
-    pub card_title: String,
-    pub card_kind: CardKind,
-    /// Canonical workspace-relative path (`/`-normalized), if the bound file exists inside workspace.
-    pub ws_rel_file: Option<String>,
-    /// 1-based line number where the declaration appears in `ws_rel_file`, if located.
-    pub line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -635,10 +628,6 @@ fn normalize_rel_str(p: &Path) -> Option<String> {
     }
 }
 
-/// Resolve the full local Lean import closure at a historical `git_ref` (via `git show`),
-/// returning `(closure_hash, ws_rel_path -> raw_utf8_text)` for the main file and every local
-/// imported `.lean` file. Used by `referee.rs::render_check_modified_section` so `CHECK_MODIFIED`
-/// verifies historical closure hashes and emits diffs for changed imported Lean files.
 /// Collect workspace-relative paths of all Lean/Lake config files (`lakefile.toml`,
 /// `lakefile.lean`, `lean-toolchain`) governing `check_abs` (its resolved Lake workdir, thread dir,
 /// workspace root, and confined 1-hop `[[require]]` sub-lakefiles).
@@ -690,6 +679,10 @@ pub(crate) fn collect_lean_config_rel_paths(
     rels.into_iter().collect()
 }
 
+/// Resolve the full local Lean import closure at a historical `git_ref` (via `git show`),
+/// returning `(closure_hash, ws_rel_path -> raw_utf8_text)` for the main file and every local
+/// imported `.lean` file. Used by `referee::prompt::render_check_modified_section` so
+/// `CHECK_MODIFIED` verifies historical closure hashes and emits diffs for changed Lean files.
 pub fn resolve_git_lean_closure(
     ws_root: &Path,
     thread_slug: &str,
@@ -1140,7 +1133,6 @@ fn extract_lean_declarations_from_cleaned(cleaned: &str) -> Vec<LeanDeclLocation
         out.push(LeanDeclLocation {
             fqn,
             short_name,
-            kind: kw.to_string(),
             line: line_no,
         });
     }
@@ -1172,7 +1164,7 @@ pub fn find_decl_line(decls: &[LeanDeclLocation], target: &str) -> Option<usize>
 
 /// Collect a card's deduplicated declared Lean symbols `(decl_name, abs_file, module)` from
 /// `formal_proof` check targets and `frontmatter.lean_decls` (shared by `LeanDeclIndex::build`
-/// and `collect_card_lean_advisories`).
+/// and `collect_card_lean_advisories_cached`).
 fn card_declared_lean_symbols(
     td: &ThreadData,
     doc: &ClaimDoc,
@@ -1262,8 +1254,8 @@ impl LeanAdvisoryCache {
 }
 
 impl LeanDeclIndex {
-    /// Build a `LeanDeclIndex` while sharing `cache` for subsequent advisory/export lookups.
-    pub fn build_with_cache(ws: &Workspace, cache: &mut LeanAdvisoryCache) -> Self {
+    /// Build a `LeanDeclIndex` mapping declared Lean symbols and files to active owner cards.
+    pub fn build(ws: &Workspace) -> Self {
         let mut idx = Self::default();
 
         for (t_slug, td) in &ws.threads {
@@ -1275,17 +1267,9 @@ impl LeanDeclIndex {
                     let ws_rel = abs_opt
                         .as_deref()
                         .and_then(|p| workspace_rel_path(&ws.root, p));
-                    let line = abs_opt
-                        .as_deref()
-                        .filter(|p| p.is_file())
-                        .and_then(|p| find_decl_line(cache.decls_for(p), &decl));
                     let owner = LeanDeclOwner {
                         thread: t_slug.clone(),
                         card_id: c_id.clone(),
-                        card_title: doc.frontmatter.title.clone(),
-                        card_kind: doc.frontmatter.kind,
-                        ws_rel_file: ws_rel.clone(),
-                        line,
                     };
                     idx.by_decl
                         .entry(decl.clone())
@@ -1695,7 +1679,7 @@ fn collect_card_lean_advisories_cached(
 /// Collect all non-blocking Lean advisories across the workspace (deterministic card order).
 pub fn collect_workspace_lean_advisories(ws: &Workspace) -> Vec<LeanAdvisory> {
     let mut cache = LeanAdvisoryCache::default();
-    let index = LeanDeclIndex::build_with_cache(ws, &mut cache);
+    let index = LeanDeclIndex::build(ws);
     let mut out = Vec::new();
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {

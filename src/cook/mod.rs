@@ -217,7 +217,7 @@ async fn run_cook_bound_check(
     check_id: &str,
     step_timeout: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
-) -> Result<BoundCheckOutcome> {
+) -> Result<Option<Box<crate::model::CheckReceipt>>> {
     let pre_check_sha = run_git(wt_dir, &["rev-parse", "HEAD"]).await?;
     let outcome = execute_bound_check_with_options(
         ws,
@@ -248,9 +248,9 @@ async fn run_cook_bound_check(
                 }
             }
             persist_check_receipt_with_lock(ws, thread, claim, &rec, None).await?;
-            Ok(BoundCheckOutcome::Completed(rec))
+            Ok(Some(rec))
         }
-        BoundCheckOutcome::Cancelled => Ok(BoundCheckOutcome::Cancelled),
+        BoundCheckOutcome::Cancelled => Ok(None),
         BoundCheckOutcome::TimedOut(d) => {
             bail!("bound check `{check_id}` timed out after {}s", d.as_secs())
         }
@@ -730,6 +730,17 @@ enum DevelopStageOutcome {
     Stagnated,
 }
 
+struct RefereePassSpec<'a> {
+    step_thread: &'a str,
+    target_claim: &'a str,
+    driver_name: &'a str,
+    driver: &'a crate::drivers::DriverConfig,
+    model: Option<&'a str>,
+    effort: crate::model::EffortLevel,
+    cancel_log: &'static str,
+    commit_prefix: &'static str,
+}
+
 enum SecondOpinionOutcome {
     Skipped,
     Cancelled,
@@ -904,7 +915,7 @@ impl CookRunCtx<'_> {
                 self.log_tx,
                 format!("[cook] {log_prefix} `{}` ({}) ...", ch.id, ch.kind.label()),
             );
-            let rec = match run_cook_bound_check(
+            let Some(rec) = run_cook_bound_check(
                 self.wt_dir,
                 &ws_cur,
                 step_thread,
@@ -914,15 +925,9 @@ impl CookRunCtx<'_> {
                 self.cancel_rx.clone(),
             )
             .await?
-            {
-                BoundCheckOutcome::Completed(rec) => rec,
-                BoundCheckOutcome::Cancelled => {
-                    emit(self.log_tx, "[cook] cancelled during bound checks.".into());
-                    return Ok(ChecksStageOutcome::Cancelled);
-                }
-                BoundCheckOutcome::TimedOut(d) => {
-                    bail!("bound check `{}` timed out after {}s", ch.id, d.as_secs())
-                }
+            else {
+                emit(self.log_tx, "[cook] cancelled during bound checks.".into());
+                return Ok(ChecksStageOutcome::Cancelled);
             };
             emit(
                 self.log_tx,
@@ -1038,64 +1043,28 @@ impl CookRunCtx<'_> {
                 prepared_ref.snapshot.short_hash
             ),
         );
-        let eff_eval = crate::settings::load_effective_settings(&Workspace::load(self.ws_root)?);
-        let enable_eval = eff_eval.referee_eval != crate::settings::RefereeEvalMode::Off
-            && eff_eval.referee_eval_max_rounds > 0;
-        let so_exec_opts = RefereeExecOptions {
-            ws_root: self.wt_dir,
-            ledger_root: self.ws_root,
-            driver_name: so_name,
-            driver: so_drv,
-            model: self.drivers.second_opinion_model.clone(),
-            effort: so_effort,
-            step_timeout: Some(self.step_dur),
-            log_tx: self.log_tx.as_ref(),
-            cancel_rx: self.cancel_rx.clone(),
-            evidence_lock: None,
-            enable_eval,
-            max_eval_rounds: eff_eval.referee_eval_max_rounds,
-        };
         // Reuse the exact pre-primary blind `&prepared_ref` so the second opinion stays
         // strictly blind to the primary PASS and still sees any `CHECK_MODIFIED` diff.
-        let so_out = match execute_prepared_referee_pass(prepared_ref, &so_exec_opts).await {
-            Ok(RefereeExecResult::Completed(o)) => o,
-            Ok(RefereeExecResult::Cancelled) => {
-                emit(
-                    self.log_tx,
-                    "[cook] cancelled during second-opinion referee step.".into(),
-                );
-                return Ok(SecondOpinionOutcome::Cancelled);
-            }
-            Err(e) => {
-                if e.downcast_ref::<crate::referee::RefereeParseError>()
-                    .is_some()
-                {
-                    return Err(e);
-                }
-                return Err(wrap_driver_err(
-                    so_name,
-                    self.drivers.second_opinion_model.as_deref(),
-                    e,
-                ));
-            }
+        let Some(so_out) = self
+            .execute_and_commit_referee_pass(
+                prepared_ref,
+                RefereePassSpec {
+                    step_thread,
+                    target_claim,
+                    driver_name: so_name,
+                    driver: so_drv,
+                    model: self.drivers.second_opinion_model.as_deref(),
+                    effort: so_effort,
+                    cancel_log: "[cook] cancelled during second-opinion referee step.",
+                    commit_prefix: "second-opinion ",
+                },
+                last_refereed_sha,
+            )
+            .await?
+        else {
+            return Ok(SecondOpinionOutcome::Cancelled);
         };
-        for w in &so_out.invocation.warnings {
-            emit(self.log_tx, format!("[warn] {w}"));
-        }
         let verdict = so_out.governing_verdict;
-        commit_card_evidence(
-            self.wt_dir,
-            step_thread,
-            target_claim,
-            &format!("referee({step_thread}): second-opinion {verdict} on {target_claim}"),
-        )
-        .await?;
-        if let Ok(head_after_so) = run_git(self.wt_dir, &["rev-parse", "HEAD"]).await {
-            last_refereed_sha.insert(
-                (step_thread.to_string(), target_claim.to_string()),
-                head_after_so,
-            );
-        }
         emit(
             self.log_tx,
             format!(
@@ -1104,6 +1073,67 @@ impl CookRunCtx<'_> {
             ),
         );
         Ok(SecondOpinionOutcome::Verdict(verdict))
+    }
+
+    async fn execute_and_commit_referee_pass(
+        &self,
+        prepared_ref: &crate::referee::PreparedRefereePass,
+        spec: RefereePassSpec<'_>,
+        last_refereed_sha: &mut BTreeMap<(String, String), String>,
+    ) -> Result<Option<Box<crate::referee::RefereePassOutcome>>> {
+        let eff_eval = crate::settings::load_effective_settings(&Workspace::load(self.ws_root)?);
+        let enable_eval = eff_eval.referee_eval != crate::settings::RefereeEvalMode::Off
+            && eff_eval.referee_eval_max_rounds > 0;
+        let exec_opts = RefereeExecOptions {
+            ws_root: self.wt_dir,
+            ledger_root: self.ws_root,
+            driver_name: spec.driver_name,
+            driver: spec.driver,
+            model: spec.model.map(str::to_string),
+            effort: spec.effort,
+            step_timeout: Some(self.step_dur),
+            log_tx: self.log_tx.as_ref(),
+            cancel_rx: self.cancel_rx.clone(),
+            evidence_lock: None,
+            enable_eval,
+            max_eval_rounds: eff_eval.referee_eval_max_rounds,
+        };
+        let out = match execute_prepared_referee_pass(prepared_ref, &exec_opts).await {
+            Ok(RefereeExecResult::Completed(o)) => o,
+            Ok(RefereeExecResult::Cancelled) => {
+                emit(self.log_tx, spec.cancel_log.into());
+                return Ok(None);
+            }
+            Err(e) => {
+                if e.downcast_ref::<crate::referee::RefereeParseError>()
+                    .is_some()
+                {
+                    return Err(e);
+                }
+                return Err(wrap_driver_err(spec.driver_name, spec.model, e));
+            }
+        };
+        for w in &out.invocation.warnings {
+            emit(self.log_tx, format!("[warn] {w}"));
+        }
+        let verdict = out.governing_verdict;
+        commit_card_evidence(
+            self.wt_dir,
+            spec.step_thread,
+            spec.target_claim,
+            &format!(
+                "referee({}): {}{verdict} on {}",
+                spec.step_thread, spec.commit_prefix, spec.target_claim
+            ),
+        )
+        .await?;
+        if let Ok(head_after) = run_git(self.wt_dir, &["rev-parse", "HEAD"]).await {
+            last_refereed_sha.insert(
+                (spec.step_thread.to_string(), spec.target_claim.to_string()),
+                head_after,
+            );
+        }
+        Ok(Some(out))
     }
 
     async fn run_develop_and_gate_stage(
@@ -1341,59 +1371,29 @@ impl CookRunCtx<'_> {
                 self.opts.referee_driver, prepared_ref.snapshot.short_hash
             ),
         );
-        let eff_eval = crate::settings::load_effective_settings(&Workspace::load(self.ws_root)?);
-        let enable_eval = eff_eval.referee_eval != crate::settings::RefereeEvalMode::Off
-            && eff_eval.referee_eval_max_rounds > 0;
-        let exec_opts = RefereeExecOptions {
-            ws_root: self.wt_dir,
-            ledger_root: self.ws_root,
-            driver_name: &self.opts.referee_driver,
-            driver: &self.drivers.ref_drv,
-            model: self.opts.referee_model.clone(),
-            effort: self.opts.referee_effort,
-            step_timeout: Some(self.step_dur),
-            log_tx: self.log_tx.as_ref(),
-            cancel_rx: self.cancel_rx.clone(),
-            evidence_lock: None,
-            enable_eval,
-            max_eval_rounds: eff_eval.referee_eval_max_rounds,
+        let Some(out) = self
+            .execute_and_commit_referee_pass(
+                &prepared_ref,
+                RefereePassSpec {
+                    step_thread,
+                    target_claim,
+                    driver_name: &self.opts.referee_driver,
+                    driver: &self.drivers.ref_drv,
+                    model: self.opts.referee_model.as_deref(),
+                    effort: self.opts.referee_effort,
+                    cancel_log: "[cook] cancelled during referee step.",
+                    commit_prefix: "",
+                },
+                last_refereed_sha,
+            )
+            .await?
+        else {
+            return Ok(RefereeStageOutcome::Break {
+                final_phase: CookPhase::Stopped,
+                summary: "Cancelled".into(),
+            });
         };
-        let out = match execute_prepared_referee_pass(&prepared_ref, &exec_opts).await {
-            Ok(RefereeExecResult::Completed(o)) => o,
-            Ok(RefereeExecResult::Cancelled) => {
-                emit(self.log_tx, "[cook] cancelled during referee step.".into());
-                return Ok(RefereeStageOutcome::Break {
-                    final_phase: CookPhase::Stopped,
-                    summary: "Cancelled".into(),
-                });
-            }
-            Err(e) => {
-                if e.downcast_ref::<crate::referee::RefereeParseError>()
-                    .is_some()
-                {
-                    return Err(e);
-                }
-                return Err(wrap_driver_err(
-                    &self.opts.referee_driver,
-                    self.opts.referee_model.as_deref(),
-                    e,
-                ));
-            }
-        };
-        for w in &out.invocation.warnings {
-            emit(self.log_tx, format!("[warn] {w}"));
-        }
         let mut verdict = out.governing_verdict;
-        commit_card_evidence(
-            self.wt_dir,
-            step_thread,
-            target_claim,
-            &format!("referee({step_thread}): {verdict} on {target_claim}"),
-        )
-        .await?;
-        if let Ok(head_after_ref) = run_git(self.wt_dir, &["rev-parse", "HEAD"]).await {
-            last_refereed_sha.insert(target_key.clone(), head_after_ref);
-        }
         if out.verdict != out.governing_verdict {
             emit(
                 self.log_tx,

@@ -146,10 +146,18 @@ pub fn inspect_targets_env_preflight(
             match spec.kind {
                 CheckKind::FormalProof => {
                     let key = spec.runner.clone().unwrap_or_else(|| "lean".into());
-                    let cmd = ws
-                        .resolve_runner(td, &key)
-                        .unwrap_or_else(|| vec!["lake".into(), "env".into(), "lean".into()]);
-                    if let Some(bin) = cmd.first().filter(|b| !b.trim().is_empty()) {
+                    let cmd = match ws.resolve_runner(td, &key) {
+                        Some(c) => Some(c),
+                        None if spec.runner.is_none() || key == "lean" => {
+                            Some(vec!["lake".into(), "env".into(), "lean".into()])
+                        }
+                        None => None,
+                    };
+                    if let Some(bin) = cmd
+                        .as_ref()
+                        .and_then(|c| c.first())
+                        .filter(|b| !b.trim().is_empty())
+                    {
                         runner_cards
                             .entry((key, bin.clone()))
                             .or_default()

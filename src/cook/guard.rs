@@ -694,7 +694,15 @@ pub(super) async fn touched_paths_under(
     }
     let committed = run_git_raw_stdout(
         worktree,
-        &["diff", "--name-only", "-z", before_sha, "--", scope],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            before_sha,
+            "--",
+            scope,
+        ],
     )
     .await
     .with_context(|| format!("git diff failed while auditing `{scope}`"))?;
@@ -877,39 +885,21 @@ pub(super) async fn verify_no_role_or_provenance_tampering(
                 }
             },
         };
-        for (sid, old_src) in &old_sf.sources {
-            match now_sf.sources.get(sid) {
-                None => {
-                    revert_rel_path(worktree, before_sha, &rel).await;
-                    bail!(
-                        "agent attempted to delete source `{sid}` from `{rel}` (reverted and halted)"
-                    );
-                }
-                Some(now_src) if old_src.provenance != now_src.provenance => {
-                    revert_rel_path(worktree, before_sha, &rel).await;
-                    bail!(
-                        "agent attempted to change source `{sid}` provenance from `{}` to `{}` in `{rel}` (reverted and halted)",
-                        old_src.provenance.label(),
-                        now_src.provenance.label()
-                    );
-                }
-                Some(_) => {}
-            }
-        }
-        for (sid, now_src) in &now_sf.sources {
-            if !old_sf.sources.contains_key(sid)
-                && matches!(
-                    now_src.provenance,
-                    crate::model::SourceProvenance::LocalPdf
-                        | crate::model::SourceProvenance::OpenedTex
-                )
-            {
-                revert_rel_path(worktree, before_sha, &rel).await;
-                bail!(
-                    "agent attempted to mint `{}` source `{sid}` in `{rel}` (reverted and halted)",
-                    now_src.provenance.label()
-                );
-            }
+        let old_provs: BTreeMap<String, crate::model::SourceProvenance> = old_sf
+            .sources
+            .into_iter()
+            .map(|(k, v)| (k, v.provenance))
+            .collect();
+        let now_provs: BTreeMap<String, crate::model::SourceProvenance> = now_sf
+            .sources
+            .into_iter()
+            .map(|(k, v)| (k, v.provenance))
+            .collect();
+        if let Err(reason) =
+            crate::library::validate_sources_provenance_transition(&old_provs, &now_provs, &rel)
+        {
+            revert_rel_path(worktree, before_sha, &rel).await;
+            bail!("agent attempted to {reason} (reverted and halted)");
         }
     }
     Ok(())

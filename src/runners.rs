@@ -151,39 +151,15 @@ fn module_matches_check_path(
     }
 }
 
-fn strip_toml_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut escaped = false;
-        let mut cut = line.len();
-        for (idx, ch) in line.char_indices() {
-            if in_double {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_double = false;
-                }
-            } else if in_single {
-                if ch == '\'' {
-                    in_single = false;
-                }
-            } else if ch == '"' {
-                in_double = true;
-            } else if ch == '\'' {
-                in_single = true;
-            } else if ch == '#' {
-                cut = idx;
-                break;
-            }
-        }
-        out.push_str(&line[..cut]);
-        out.push('\n');
+fn toml_value_contains_skip_kernel_tc(val: &toml::Value) -> bool {
+    match val {
+        toml::Value::String(s) => s.contains("skipKernelTC"),
+        toml::Value::Array(items) => items.iter().any(toml_value_contains_skip_kernel_tc),
+        toml::Value::Table(map) => map
+            .iter()
+            .any(|(k, v)| k.contains("skipKernelTC") || toml_value_contains_skip_kernel_tc(v)),
+        _ => false,
     }
-    out
 }
 
 const MAX_LOCAL_LEAN_SCAN_FILES: usize = 2048;
@@ -430,8 +406,15 @@ fn scan_lean_sources_for_bypass_with_cap(
                     ));
                 }
             };
-            let cleaned = strip_toml_comments(&raw);
-            if cleaned.contains("skipKernelTC") {
+            let parsed: toml::Value = match toml::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Some(format!(
+                        "cannot parse `lakefile.toml` during Lean bypass scan: {e}"
+                    ));
+                }
+            };
+            if toml_value_contains_skip_kernel_tc(&parsed) {
                 return Some("`lakefile.toml` enables forbidden `skipKernelTC` Lean option".into());
             }
         }
@@ -995,9 +978,15 @@ async fn run_lean_formal_check(
         }
     }
     let runner_key = spec.runner.as_deref().unwrap_or("lean");
-    let cmd_parts = ws
-        .resolve_runner(thread, runner_key)
-        .unwrap_or_else(|| vec!["lake".into(), "env".into(), "lean".into()]);
+    let cmd_parts = match ws.resolve_runner(thread, runner_key) {
+        Some(cmd) => cmd,
+        None if spec.runner.is_none() || runner_key == "lean" => {
+            vec!["lake".into(), "env".into(), "lean".into()]
+        }
+        None => bail!(
+            "no runner configured for `{runner_key}` (add `[runners]` entry in `project.toml`)"
+        ),
+    };
     crate::settings::verify_or_require_runner_trust(&ws.root, runner_key, &cmd_parts, true)?;
     let (bin, args) = cmd_parts
         .split_first()
@@ -1427,33 +1416,23 @@ pub(crate) struct CompilerSandboxCtx<'a> {
     pub override_mode: SandboxOverride,
 }
 
-/// Execute a single PDF compiler pass with OS sandbox isolation, scrubbed env, `openin_any=p`,
-/// `openout_any=p`, `-no-shell-escape` enforcement on TeX engines, and `--` argument guard on Typst.
-pub(crate) async fn run_pdf_compiler_pass(
+/// Execute a sandboxed PDF toolchain command (`pdflatex`, `xelatex`, `lualatex`, `typst`, `bibtex`)
+/// under `SandboxSurface::PdfCompilers` with scrubbed env, ephemeral tempdir, `openin_any=p`, and
+/// `openout_any=p`. Returns `(ok, exit_code, combined_output, sandboxed, allow_network)`.
+pub(crate) async fn run_sandboxed_pdf_tool_step(
     bin: &str,
-    args: &[String],
-    is_typst: bool,
+    full_args: &[String],
     dir: &Path,
-    guarded_fname: &Path,
     sandbox_ctx: CompilerSandboxCtx<'_>,
+    tmp_prefix: &str,
     cancel_rx: Option<watch::Receiver<bool>>,
-) -> Result<(bool, Option<i32>, String)> {
-    let mut full_args = if is_typst {
-        args.to_vec()
-    } else {
-        sanitize_tex_compiler_args(bin, args)?
-    };
-    if is_typst {
-        full_args.push("--".to_string());
-    }
-    full_args.push(guarded_fname.to_string_lossy().into_owned());
-
+) -> Result<(bool, Option<i32>, String, bool, bool)> {
     let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let ws_root_canon = sandbox_ctx
         .ws_root
         .map(|r| r.canonicalize().unwrap_or_else(|_| r.to_path_buf()));
     let run_tmp = tempfile::Builder::new()
-        .prefix("autocrank-pdf-")
+        .prefix(tmp_prefix)
         .tempdir()
         .context("failed to create ephemeral PDF compiler tempdir")?;
     let run_tmp_canon = run_tmp
@@ -1499,13 +1478,8 @@ pub(crate) async fn run_pdf_compiler_pass(
         env_profile: RunnerEnvProfile::PdfCompiler,
         env_root,
     };
-    let mut prepared = prepare_sandboxed_command(
-        &sb_spec,
-        &sb_cfg,
-        sandbox_ctx.override_mode,
-        bin,
-        &full_args,
-    )?;
+    let mut prepared =
+        prepare_sandboxed_command(&sb_spec, &sb_cfg, sandbox_ctx.override_mode, bin, full_args)?;
     for notice in &prepared.notices {
         eprintln!("[autocrank] {notice}");
     }
@@ -1515,9 +1489,41 @@ pub(crate) async fn run_pdf_compiler_pass(
         .env("openin_any", "p");
     let sandboxed = prepared.backend != SandboxBackend::None;
     let allow_net = prepared.allow_network;
-    let (ok, code, mut combined) =
-        run_bounded_compiler_step(prepared.command, bin, cancel_rx).await?;
+    let (ok, code, combined) = run_bounded_compiler_step(prepared.command, bin, cancel_rx).await?;
     drop(run_tmp);
+    Ok((ok, code, combined, sandboxed, allow_net))
+}
+
+/// Execute a single PDF compiler pass with OS sandbox isolation, scrubbed env, `openin_any=p`,
+/// `openout_any=p`, `-no-shell-escape` enforcement on TeX engines, and `--` argument guard on Typst.
+pub(crate) async fn run_pdf_compiler_pass(
+    bin: &str,
+    args: &[String],
+    is_typst: bool,
+    dir: &Path,
+    guarded_fname: &Path,
+    sandbox_ctx: CompilerSandboxCtx<'_>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<(bool, Option<i32>, String)> {
+    let mut full_args = if is_typst {
+        args.to_vec()
+    } else {
+        sanitize_tex_compiler_args(bin, args)?
+    };
+    if is_typst {
+        full_args.push("--".to_string());
+    }
+    full_args.push(guarded_fname.to_string_lossy().into_owned());
+
+    let (ok, code, mut combined, sandboxed, allow_net) = run_sandboxed_pdf_tool_step(
+        bin,
+        &full_args,
+        dir,
+        sandbox_ctx,
+        "autocrank-pdf-",
+        cancel_rx,
+    )
+    .await?;
     if !ok
         && !is_typst
         && (combined.contains("openin_any")
@@ -1545,22 +1551,6 @@ pub async fn compile_pdf(
     rel_source: &str,
 ) -> Result<(PathBuf, String)> {
     compile_pdf_with_sandbox(ws, thread_slug, rel_source, SandboxOverride::Default, None).await
-}
-
-pub(crate) async fn compile_pdf_cancellable(
-    ws: &Workspace,
-    thread_slug: &str,
-    rel_source: &str,
-    cancel_rx: Option<watch::Receiver<bool>>,
-) -> Result<(PathBuf, String)> {
-    compile_pdf_with_sandbox(
-        ws,
-        thread_slug,
-        rel_source,
-        SandboxOverride::Default,
-        cancel_rx,
-    )
-    .await
 }
 
 fn sync_lab_macro_sidecar(
@@ -1871,30 +1861,24 @@ pub fn resolve_lab_script_path(
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if !is_lab_script_runnable(ws, td, &ext) {
+    if ext.is_empty() || ext == "lean" {
         return Err(LabScriptResolveError::Invalid(format!(
             "unsupported or unconfigured script extension `.{ext}`"
         )));
     }
-    let runner_cmd = ws.resolve_runner(td, &ext).ok_or_else(|| {
-        LabScriptResolveError::Invalid(format!("no runner configured for `.{ext}`"))
-    })?;
-    if runner_cmd.first().is_none_or(|b| b.trim().is_empty()) {
+    let Some(runner_cmd) = ws
+        .resolve_runner(td, &ext)
+        .filter(|cmd| cmd.first().is_some_and(|b| !b.trim().is_empty()))
+    else {
         return Err(LabScriptResolveError::Invalid(format!(
-            "empty runner configured for `.{ext}`"
+            "unsupported or unconfigured script extension `.{ext}`"
         )));
-    }
+    };
     Ok(ResolvedLabScript {
         norm_rel,
         script_canon,
         runner_cmd,
     })
-}
-
-/// True when an OS-enforced sandbox (`bwrap` on Linux or `sandbox-exec` on macOS) is available.
-#[cfg(test)]
-pub fn bwrap_sandbox_available() -> bool {
-    crate::sandbox::is_sandbox_available()
 }
 
 fn prepare_safe_notes_and_figures(
@@ -3738,7 +3722,7 @@ Formalized in Lean.
         let resolved = resolve_lab_script_path(&ws, td, "./probe.sh").unwrap();
         assert_eq!(resolved.norm_rel, "probe.sh");
 
-        if !bwrap_sandbox_available() {
+        if !crate::sandbox::is_sandbox_available() {
             // Fail closed by default when `bwrap` is unavailable.
             let err = run_lab_script(&ws, td, &resolved, LabScriptRunOpts::default(), |_, _| {})
                 .await
@@ -3757,7 +3741,7 @@ Formalized in Lean.
             td,
             &resolved,
             LabScriptRunOpts {
-                allow_unsandboxed: !bwrap_sandbox_available(),
+                allow_unsandboxed: !crate::sandbox::is_sandbox_available(),
                 ..LabScriptRunOpts::default()
             },
             move |tag, line| {
@@ -4024,7 +4008,7 @@ Formalized in Lean.
     #[cfg(unix)]
     #[tokio::test]
     async fn live_sandbox_executes_python_and_sage_and_blocks_workspace_and_net() {
-        if !bwrap_sandbox_available() {
+        if !crate::sandbox::is_sandbox_available() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -4354,5 +4338,59 @@ Formalized in Lean.
                 "untouched"
             );
         }
+    }
+
+    #[test]
+    fn lakefile_toml_skip_kernel_tc_scan_catches_multiline_and_unicode_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lean_file = root.join("Check.lean");
+        std::fs::write(&lean_file, "theorem ok : True := trivial\n").unwrap();
+
+        let bad_cases = [
+            (
+                "multiline basic string with # before skipKernelTC",
+                "name = \"t\"\nmoreLeanArgs = [\"\"\"\\\n-Dtrace.profiler.output=#\"\"\", \"-Ddebug.skipKernelTC=true\"]\n",
+            ),
+            (
+                "multiline literal string with # before skipKernelTC",
+                "name = \"t\"\nmoreLeanArgs = ['''\n#''', \"-Ddebug.skipKernelTC=true\"]\n",
+            ),
+            (
+                "unicode-escaped value",
+                "name = \"t\"\nmoreLeanArgs = [\"-Ddebug.\\u0073kipKernelTC=true\"]\n",
+            ),
+            (
+                "unicode-escaped key",
+                "name = \"t\"\n[leanOptions]\n\"debug.\\u0073kipKernelTC\" = true\n",
+            ),
+            (
+                "line-ending backslash continuation split",
+                "name = \"t\"\nmoreLeanArgs = [\"\"\"-Ddebug.skip\\\nKernelTC=true\"\"\"]\n",
+            ),
+            (
+                "unparseable lakefile fails closed",
+                "name = [unterminated\n",
+            ),
+        ];
+        for (label, content) in bad_cases {
+            std::fs::write(root.join("lakefile.toml"), content).unwrap();
+            let reason = scan_lean_sources_for_bypass(&lean_file, root, &[], false, false);
+            assert!(
+                reason.is_some(),
+                "expected lakefile.toml bypass rejection for `{label}`, got None"
+            );
+        }
+
+        // Benign comment mentioning `skipKernelTC` must still be allowed.
+        std::fs::write(
+            root.join("lakefile.toml"),
+            "name = \"t\"\n# Never enable skipKernelTC\nmoreLeanArgs = [\"-DautoImplicit=false\"]\n",
+        )
+        .unwrap();
+        assert!(
+            scan_lean_sources_for_bypass(&lean_file, root, &[], false, false).is_none(),
+            "comment-only mention of skipKernelTC must not trigger false positive"
+        );
     }
 }

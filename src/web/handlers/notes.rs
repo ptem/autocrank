@@ -9,7 +9,7 @@ use crate::manuscript::{VerifyManuscriptOptions, verify_manuscript_with_options}
 use crate::markdown::escape_html;
 use crate::model::{CardKind, CheckKind};
 use crate::runners::{
-    LabScriptOutcome, LabScriptResolveError, LabScriptRunOpts, compile_pdf_cancellable,
+    LabScriptOutcome, LabScriptResolveError, LabScriptRunOpts, compile_pdf_with_sandbox,
     resolve_lab_script_path, run_lab_script,
 };
 use crate::web::http::{
@@ -265,7 +265,15 @@ pub async fn compile_pdf_handler(
         return Err((StatusCode::BAD_REQUEST, "invalid thread slug").into_response());
     }
     let ws = load_ws_api(&state).await?;
-    match compile_pdf_cancellable(&ws, &thread, &form.source, Some(state.shutdown_rx())).await {
+    match compile_pdf_with_sandbox(
+        &ws,
+        &thread,
+        &form.source,
+        crate::sandbox::SandboxOverride::Default,
+        Some(state.shutdown_rx()),
+    )
+    .await
+    {
         Ok((pdf, _)) => {
             let pdf_rel = ws
                 .threads

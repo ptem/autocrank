@@ -253,6 +253,7 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
         &[
             "diff",
             "--name-status",
+            "--no-renames",
             "-z",
             &format!("{merge_base}..{branch_ref}"),
             "--",
@@ -269,6 +270,11 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
         if status.starts_with('D') {
             findings.push(format!("Evidence file `{path1}` was deleted on branch"));
             continue;
+        }
+        if status.starts_with('R') {
+            findings.push(format!(
+                "Evidence file `{path1}` was renamed/deleted on branch (moved to `{rel}`)"
+            ));
         }
         let kind =
             if allowed_card.is_some_and(|(th, cid)| rel == format!(".evidence/{th}/{cid}.json")) {

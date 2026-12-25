@@ -239,43 +239,112 @@ fn is_forbidden_bind_root(
 }
 
 /// Collect existing read-only user TeX, font, and Typst `@preview` package cache directories so
-/// offline builds keep working when `$HOME` is masked.
-pub(crate) fn collect_compiler_cache_ro_binds(mask_paths: &[PathBuf]) -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
-    };
-    let home_canon = home.canonicalize().ok();
+/// offline builds keep working when `$HOME` and `$XDG_CACHE_HOME` are redirected to scratch.
+pub(crate) fn collect_compiler_cache_dirs(mask_paths: &[PathBuf]) -> super::env::CompilerCacheDirs {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home_canon = home.as_deref().and_then(|h| h.canonicalize().ok());
     let config_root_canon = crate::fsutil::autocrank_config_root()
         .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
-    let rels = [
-        "texmf",
-        "Library/texmf",
-        ".local/share/fonts",
-        "Library/Fonts",
-        ".cache/typst/packages",
-        ".local/share/typst/packages",
-        "Library/Caches/typst/packages",
-        "Library/Application Support/typst/packages",
-    ];
-    let mut out = Vec::new();
-    for rel in rels {
-        let cand = home.join(rel);
+    let validate = |cand: &Path| -> Option<PathBuf> {
         if !cand.is_dir() {
-            continue;
+            return None;
         }
-        let Ok(canon) = cand.canonicalize() else {
-            continue;
-        };
+        let canon = cand.canonicalize().ok()?;
         if is_forbidden_bind_root(
             &canon,
             home_canon.as_deref(),
             config_root_canon.as_deref(),
             mask_paths,
         ) {
-            continue;
+            return None;
         }
-        if !out.contains(&canon) {
-            out.push(canon);
+        Some(canon)
+    };
+
+    let mut out = super::env::CompilerCacheDirs::default();
+    let mut record_ro = |p: &Path| {
+        if !out.ro_binds.iter().any(|b| b == p) {
+            out.ro_binds.push(p.to_path_buf());
+        }
+    };
+
+    // Include host-configured compiler cache/font env dirs so paths inside `$HOME` remain bound.
+    for key in [
+        "TEXMFHOME",
+        "TYPST_PACKAGE_CACHE_PATH",
+        "TYPST_PACKAGE_PATH",
+        "TYPST_FONT_PATHS",
+        "OSFONTDIR",
+    ] {
+        if let Some(raw) = std::env::var_os(key) {
+            for entry in std::env::split_paths(&raw) {
+                if let Some(canon) = validate(&entry) {
+                    record_ro(&canon);
+                }
+            }
+        }
+    }
+
+    let xdg_cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let mut texmf_cands: Vec<PathBuf> = Vec::new();
+    let mut typst_cache_cands: Vec<PathBuf> = Vec::new();
+    let mut typst_pkg_cands: Vec<PathBuf> = Vec::new();
+    let mut font_cands: Vec<PathBuf> = Vec::new();
+
+    if let Some(ref xc) = xdg_cache {
+        typst_cache_cands.push(xc.join("typst/packages"));
+    }
+    if let Some(ref xd) = xdg_data {
+        typst_pkg_cands.push(xd.join("typst/packages"));
+        font_cands.push(xd.join("fonts"));
+    }
+    if let Some(ref h) = home {
+        texmf_cands.push(h.join("texmf"));
+        texmf_cands.push(h.join("Library/texmf"));
+        typst_cache_cands.push(h.join(".cache/typst/packages"));
+        typst_cache_cands.push(h.join("Library/Caches/typst/packages"));
+        typst_pkg_cands.push(h.join(".local/share/typst/packages"));
+        typst_pkg_cands.push(h.join("Library/Application Support/typst/packages"));
+        font_cands.push(h.join(".local/share/fonts"));
+        font_cands.push(h.join("Library/Fonts"));
+    }
+
+    for cand in texmf_cands {
+        if let Some(canon) = validate(&cand) {
+            record_ro(&canon);
+            if out.texmf_home.is_none() {
+                out.texmf_home = Some(canon);
+            }
+        }
+    }
+    for cand in typst_cache_cands {
+        if let Some(canon) = validate(&cand) {
+            record_ro(&canon);
+            if out.typst_package_cache.is_none() {
+                out.typst_package_cache = Some(canon);
+            }
+        }
+    }
+    for cand in typst_pkg_cands {
+        if let Some(canon) = validate(&cand) {
+            record_ro(&canon);
+            if out.typst_package_path.is_none() {
+                out.typst_package_path = Some(canon);
+            }
+        }
+    }
+    for cand in font_cands {
+        if let Some(canon) = validate(&cand) {
+            record_ro(&canon);
+            if !out.font_dirs.contains(&canon) {
+                out.font_dirs.push(canon);
+            }
         }
     }
     out

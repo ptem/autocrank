@@ -12,7 +12,8 @@ pub use config::{
     sandbox_nonzero_exit_hint, wrapped_command_notice,
 };
 pub(crate) use env::{
-    RunnerEnvProfile, SandboxEnvRoot, apply_scrubbed_env, apply_scrubbed_env_target,
+    CompilerCacheDirs, RunnerEnvProfile, SandboxEnvRoot, apply_scrubbed_env,
+    apply_scrubbed_env_target,
 };
 
 use anyhow::{Result, bail};
@@ -170,6 +171,7 @@ struct SandboxInvocation {
     allow_network: bool,
     env_profile: RunnerEnvProfile,
     env_root: Option<SandboxEnvRoot>,
+    compiler_caches: Option<CompilerCacheDirs>,
     notices: Vec<String>,
 }
 
@@ -217,6 +219,7 @@ fn build_unsandboxed_invocation(
         allow_network: true,
         env_profile: spec.env_profile,
         env_root,
+        compiler_caches: None,
         notices,
     }
 }
@@ -288,13 +291,13 @@ fn resolve_sandbox_invocation(
 
     let mut extra_ro: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut extra_rw: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if spec.surface == SandboxSurface::PdfCompilers {
-        extra_ro.extend(
-            bwrap::collect_compiler_cache_ro_binds(&spec.mask_paths)
-                .into_iter()
-                .map(|p| (p.clone(), p)),
-        );
-    }
+    let compiler_caches = if spec.surface == SandboxSurface::PdfCompilers {
+        let caches = bwrap::collect_compiler_cache_dirs(&spec.mask_paths);
+        extra_ro.extend(caches.ro_binds.iter().map(|p| (p.clone(), p.clone())));
+        Some(caches)
+    } else {
+        None
+    };
     if spec.surface.allows_extra_paths() && !cfg.extra_ro_paths.is_empty() {
         let (paths, warns) = config::resolve_validated_extra_paths(
             &cfg.extra_ro_paths,
@@ -380,6 +383,7 @@ fn resolve_sandbox_invocation(
         allow_network: network == NetworkPolicy::AllowAll,
         env_profile: eff_spec.env_profile,
         env_root: eff_spec.env_root,
+        compiler_caches,
         notices,
     })
 }
@@ -399,7 +403,12 @@ pub fn prepare_sandboxed_command(
     if let Some(ref dir) = inv.chdir {
         command.current_dir(dir);
     }
-    apply_scrubbed_env_target(&mut command, inv.env_profile, inv.env_root.as_ref())?;
+    apply_scrubbed_env_target(
+        &mut command,
+        inv.env_profile,
+        inv.env_root.as_ref(),
+        inv.compiler_caches.as_ref(),
+    )?;
     Ok(PreparedSandboxCommand {
         command,
         backend: inv.backend,
@@ -422,7 +431,12 @@ pub fn prepare_sandboxed_std_command(
     if let Some(ref dir) = inv.chdir {
         command.current_dir(dir);
     }
-    apply_scrubbed_env_target(&mut command, inv.env_profile, inv.env_root.as_ref())?;
+    apply_scrubbed_env_target(
+        &mut command,
+        inv.env_profile,
+        inv.env_root.as_ref(),
+        inv.compiler_caches.as_ref(),
+    )?;
     Ok(command)
 }
 
@@ -948,6 +962,105 @@ mod tests {
             )
             .is_err(),
             "--sandbox strict must refuse env-wrapper bypass"
+        );
+    }
+
+    #[test]
+    fn pdf_compiler_sandbox_derives_validated_cache_envs_and_respects_masks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let texmf = tmp.path().join("texmf");
+        let typst_cache = tmp.path().join("typst_cache");
+        let typst_pkg = tmp.path().join("typst_pkg");
+        let fonts = tmp.path().join("fonts");
+        let scratch = tmp.path().join("scratch");
+        for d in [&texmf, &typst_cache, &typst_pkg, &fonts] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let caches = CompilerCacheDirs {
+            ro_binds: vec![
+                texmf.clone(),
+                typst_cache.clone(),
+                typst_pkg.clone(),
+                fonts.clone(),
+            ],
+            texmf_home: Some(texmf.clone()),
+            typst_package_cache: Some(typst_cache.clone()),
+            typst_package_path: Some(typst_pkg.clone()),
+            font_dirs: vec![fonts.clone()],
+        };
+        let mut cmd = std::process::Command::new("pdflatex");
+        let env_root = SandboxEnvRoot::Host(scratch.clone());
+        apply_scrubbed_env_target(
+            &mut cmd,
+            RunnerEnvProfile::PdfCompiler,
+            Some(&env_root),
+            Some(&caches),
+        )
+        .unwrap();
+        let envs: std::collections::BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(
+            envs.get("HOME").map(String::as_str),
+            Some(scratch.join("home").to_str().unwrap())
+        );
+        assert_eq!(
+            envs.get("XDG_CACHE_HOME").map(String::as_str),
+            Some(scratch.join("cache").to_str().unwrap())
+        );
+        assert_eq!(
+            envs.get("TEXMFVAR").map(String::as_str),
+            Some(scratch.join("texmf_var").to_str().unwrap())
+        );
+        if std::env::var_os("TEXMFHOME")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            assert_eq!(
+                envs.get("TEXMFHOME").map(String::as_str),
+                Some(texmf.to_str().unwrap())
+            );
+        }
+        if std::env::var_os("TYPST_PACKAGE_CACHE_PATH")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            assert_eq!(
+                envs.get("TYPST_PACKAGE_CACHE_PATH").map(String::as_str),
+                Some(typst_cache.to_str().unwrap())
+            );
+        }
+        if std::env::var_os("TYPST_PACKAGE_PATH")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            assert_eq!(
+                envs.get("TYPST_PACKAGE_PATH").map(String::as_str),
+                Some(typst_pkg.to_str().unwrap())
+            );
+        }
+        assert!(
+            envs.get("OSFONTDIR")
+                .is_some_and(|v| std::env::split_paths(v).any(|p| p == fonts)),
+            "OSFONTDIR must include mounted font dir: {envs:?}"
+        );
+        assert!(
+            envs.get("TYPST_FONT_PATHS")
+                .is_some_and(|v| std::env::split_paths(v).any(|p| p == fonts)),
+            "TYPST_FONT_PATHS must include mounted font dir: {envs:?}"
+        );
+
+        // Masking a candidate cache path (or its ancestor) must exclude it from ro_binds.
+        let masked_caches = bwrap::collect_compiler_cache_dirs(&[tmp.path().to_path_buf()]);
+        let tmp_canon = tmp.path().canonicalize().unwrap();
+        assert!(
+            !masked_caches
+                .ro_binds
+                .iter()
+                .any(|p| p == &tmp_canon || tmp_canon.starts_with(p)),
+            "masked ancestor must never be RO-bound: {:?}",
+            masked_caches.ro_binds
         );
     }
 }

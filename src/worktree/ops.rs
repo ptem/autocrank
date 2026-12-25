@@ -68,9 +68,7 @@ pub enum LandResult {
     Conflict(String),
 }
 
-pub(crate) type GitOut = crate::git::GitOutput;
-
-pub(crate) async fn run_git_raw(dir: &Path, args: &[&str]) -> Result<GitOut> {
+pub(crate) async fn run_git_raw(dir: &Path, args: &[&str]) -> Result<crate::git::GitOutput> {
     crate::git::run_git_raw(dir, args, None).await
 }
 

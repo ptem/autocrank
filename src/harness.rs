@@ -1307,9 +1307,6 @@ fn autocrank_subcommand_block_reason(seg_tokens: &[&str]) -> Option<&'static str
         (Some("spool"), Some("store"), Some("prune")) if seg_tokens.contains(&"--apply") => Some(
             "Blocked by autocrank hook: `autocrank spool store prune --apply` is human-only. Preview without `--apply` and ask the repository owner to delete blobs from the shared machine spool store.\n",
         ),
-        (Some("suspect"), _, _) if seg_tokens.contains(&"--clear") => Some(
-            "Blocked by autocrank hook: `autocrank suspect --clear` is human-only. Leave suspect flags for the repository owner to clear.\n",
-        ),
         _ => None,
     }
 }

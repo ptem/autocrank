@@ -1,13 +1,10 @@
 use super::bib::export_manuscript_bib;
 use super::model::{ManuscriptEngine, load_paper_manifest, manuscript_dir};
 use crate::runners::{
-    CompilerSandboxCtx, RunnerEnvProfile, SandboxOverride, resolve_pdf_compiler_cmd,
-    run_bounded_compiler_step, run_pdf_compiler_pass,
+    CompilerSandboxCtx, SandboxOverride, resolve_pdf_compiler_cmd, run_pdf_compiler_pass,
+    run_sandboxed_pdf_tool_step,
 };
-use crate::sandbox::{
-    NetworkPolicy, SandboxBackend, SandboxEnvRoot, SandboxSpec, SandboxSurface,
-    load_effective_sandbox_config, prepare_sandboxed_command, sandbox_nonzero_exit_hint,
-};
+use crate::sandbox::sandbox_nonzero_exit_hint;
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsStr;
@@ -256,65 +253,18 @@ async fn run_bibtex_pass(
     let mut full_args: Vec<String> = bib_args.to_vec();
     full_args.push(stem.to_string());
 
-    let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let ws_root_canon = ws_root
-        .canonicalize()
-        .unwrap_or_else(|_| ws_root.to_path_buf());
-    let run_tmp = tempfile::Builder::new()
-        .prefix("autocrank-bib-")
-        .tempdir()
-        .context("failed to create ephemeral bibtex tempdir")?;
-    let run_tmp_canon = run_tmp
-        .path()
-        .canonicalize()
-        .unwrap_or_else(|_| run_tmp.path().to_path_buf());
-    let sb_cfg = load_effective_sandbox_config(Some(ws_root));
-    let use_bwrap_tmpfs = crate::sandbox::resolve_backend(sb_cfg.backend) == SandboxBackend::Bwrap;
-    let (rw_paths, work_tmpfs, env_root) = if use_bwrap_tmpfs {
-        let sw = PathBuf::from("/tmp/work");
-        (
-            vec![dir_canon.clone()],
-            Some((
-                sw.clone(),
-                128 * 1024 * 1024,
-                vec!["tmp", "home", "cache", "texmf_var"],
-            )),
-            Some(SandboxEnvRoot::InSandbox(sw)),
-        )
-    } else {
-        (
-            vec![dir_canon.clone(), run_tmp_canon.clone()],
-            None,
-            Some(SandboxEnvRoot::Host(run_tmp_canon)),
-        )
-    };
-    let sb_spec = SandboxSpec {
-        surface: SandboxSurface::PdfCompilers,
-        network: NetworkPolicy::Deny,
-        chdir: dir_canon,
-        ws_root_canon: Some(ws_root_canon.clone()),
-        ro_paths: vec![ws_root_canon],
-        rw_paths,
-        ro_file_mounts: Vec::new(),
-        mask_paths: Vec::new(),
-        work_tmpfs,
-        env_profile: RunnerEnvProfile::PdfCompiler,
-        env_root,
-    };
-    let mut prepared =
-        prepare_sandboxed_command(&sb_spec, &sb_cfg, override_mode, bib_bin, &full_args)?;
-    for notice in &prepared.notices {
-        eprintln!("[autocrank] {notice}");
-    }
-    prepared
-        .command
-        .env("openout_any", "p")
-        .env("openin_any", "p");
-    let sandboxed = prepared.backend != SandboxBackend::None;
-    let allow_net = prepared.allow_network;
-    let (bok, bcode, mut bout) =
-        run_bounded_compiler_step(prepared.command, bib_bin, cancel_rx).await?;
-    drop(run_tmp);
+    let (bok, bcode, mut bout, sandboxed, allow_net) = run_sandboxed_pdf_tool_step(
+        bib_bin,
+        &full_args,
+        dir,
+        CompilerSandboxCtx {
+            ws_root: Some(ws_root),
+            override_mode,
+        },
+        "autocrank-bib-",
+        cancel_rx,
+    )
+    .await?;
     if !bok {
         if sandboxed {
             bout.push_str(&format!(
@@ -352,9 +302,6 @@ pub(crate) async fn compile_manuscript_pdf_with_sandbox(
     if !src_path.is_file() {
         bail!("manuscript source not found: {}", src_path.display());
     }
-    if src_name.starts_with('-') {
-        bail!("refusing to compile source starting with `-`: `{src_name}`");
-    }
 
     // Refresh references.bib before TeX/Typst compilation (fail closed on write/export error).
     export_manuscript_bib(ws, slug, &manifest)
@@ -388,12 +335,7 @@ pub(crate) async fn compile_manuscript_pdf_with_sandbox(
             .file_stem()
             .and_then(OsStr::to_str)
             .ok_or_else(|| anyhow!("invalid manuscript stem"))?;
-        if !stem.is_empty()
-            && !stem.starts_with('-')
-            && !stem.contains('/')
-            && !stem.contains('\\')
-            && aux_needs_bibtex(&dir, stem)
-        {
+        if aux_needs_bibtex(&dir, stem) {
             if let Some(bout) = run_bibtex_pass(
                 &ws.root,
                 &dir,

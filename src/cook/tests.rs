@@ -2172,7 +2172,7 @@ fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_
     let mint_err = rt
         .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
         .unwrap_err();
-    assert!(format!("{mint_err:#}").contains("mint `local_pdf`"));
+    assert!(format!("{mint_err:#}").contains("provenance `local_pdf`"));
 
     // 4. Non-ASCII card filename (`lema-é.md`) kind tamper is caught via `-z` NUL-delimited Git.
     std::fs::write(
@@ -2460,5 +2460,99 @@ async fn cook_guards_catch_nested_formal_lakefile_and_block_worker_opened_tex_ce
     assert!(
         ex_err.contains("status = \"verified\""),
         "expected excerpt self-verification rejection, got: {ex_err}"
+    );
+}
+
+#[tokio::test]
+async fn evidence_and_guard_rename_detection_cannot_bypass_tampering_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "rename-guard", "t1", VerificationMode::Informal)
+        .unwrap();
+    crate::workspace::create_card(root, "t1", "old", "Old Claim", CardKind::Claim).unwrap();
+    crate::workspace::create_card(root, "t1", "new", "New Claim", CardKind::Claim).unwrap();
+    std::fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+    let old_ev = serde_json::json!({
+        "card_id": "old",
+        "locked_statement_hash": "deadbeef1234",
+        "locked_interface_hash": "cafebabe5678",
+        "checks": {
+            "sanity": {
+                "passed": false,
+                "ran_at": "2026-01-01T00:00:00Z",
+                "output": "failed on boundary case"
+            }
+        },
+        "referee_history": [
+            {
+                "verdict": "GAP",
+                "audited_hash": "deadbeef1234",
+                "recorded_at": "2026-01-01T00:00:00Z",
+                "driver": "test",
+                "notes": "missing hypothesis"
+            }
+        ]
+    });
+    std::fs::write(
+        root.join(".evidence/t1/old.json"),
+        serde_json::to_string_pretty(&old_ev).unwrap(),
+    )
+    .unwrap();
+    init_git_repo_and_commit(root, "base");
+    let base_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // Delete `old.json` and create a >=50% line-similar `new.json` so default `git diff` detects
+    // an `R<score>` rename rather than `D` + `A`.
+    git_ok(root, &["checkout", "-q", "-b", "cook/rename-bypass"]);
+    std::fs::remove_file(root.join(".evidence/t1/old.json")).unwrap();
+    let mut new_ev = old_ev.clone();
+    new_ev["card_id"] = serde_json::json!("new");
+    std::fs::write(
+        root.join(".evidence/t1/new.json"),
+        serde_json::to_string_pretty(&new_ev).unwrap(),
+    )
+    .unwrap();
+    git_ok(root, &["add", "-A"]);
+    git_ok(root, &["commit", "-q", "-m", "rename evidence"]);
+    let head_sha = git_ok(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let findings_all =
+        detect_unauthorized_evidence_tampering_for_card(root, &base_sha, &head_sha, None)
+            .await
+            .unwrap();
+    assert!(
+        findings_all
+            .iter()
+            .any(|f| f.contains(".evidence/t1/old.json") && f.contains("deleted")),
+        "branch evidence audit must catch deleted old.json despite rename similarity: {findings_all:?}"
+    );
+    let findings_scoped = detect_unauthorized_evidence_tampering_for_card(
+        root,
+        &base_sha,
+        &head_sha,
+        Some(("t1", "new")),
+    )
+    .await
+    .unwrap();
+    assert!(
+        findings_scoped
+            .iter()
+            .any(|f| f.contains(".evidence/t1/old.json") && f.contains("deleted")),
+        "single-card swarm evidence audit must still catch deleted old.json: {findings_scoped:?}"
+    );
+
+    // Sibling guard `verify_no_evidence_tampering` uses `touched_paths_under`; verify renaming
+    // `.evidence/t1/old.json` -> `.evidence/t1/new.json` both fails AND restores `old.json`.
+    let guard_err = verify_no_evidence_tampering(root, &base_sha)
+        .await
+        .expect_err("verify_no_evidence_tampering must reject renamed .evidence file")
+        .to_string();
+    assert!(
+        guard_err.contains(".evidence/t1/old.json"),
+        "expected error mentioning old.json, got: {guard_err}"
+    );
+    assert!(
+        root.join(".evidence/t1/old.json").is_file(),
+        "reverted worktree must restore deleted old.json"
     );
 }
