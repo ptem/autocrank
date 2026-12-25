@@ -1329,8 +1329,13 @@ fn build_validated_convention(key: &str, input: ConventionEntryInput<'_>) -> Res
             "convention `{key}` requires `--def` (and `--symbol`), or a macro expansion via `--tex`/`--typst`/`--macro`"
         );
     }
-    if !def.is_empty() && sym.is_empty() && clean_tex.is_none() && clean_macro.is_none() {
-        bail!("convention `{key}` with `--def` also requires `--symbol` or `--tex`");
+    if !def.is_empty()
+        && sym.is_empty()
+        && clean_tex.is_none()
+        && clean_typst.is_none()
+        && clean_macro.is_none()
+    {
+        bail!("convention `{key}` with `--def` also requires `--symbol`, `--tex`, or `--typst`");
     }
     let cv = Convention {
         symbol: sym.to_string(),

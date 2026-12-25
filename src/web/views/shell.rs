@@ -122,6 +122,7 @@ fn build_ac_convention_entry(
         "typst_name": typst_name,
         "typst": typst_exp,
         "expanded_tex": cv.normalized_expanded_tex().unwrap_or(""),
+        "expanded_typst": cv.expanded_typst.as_deref().map(str::trim).unwrap_or(""),
         "definition": cv.definition.trim(),
         "arity": arity,
         "scope": if is_shared { "shared" } else { "thread" },
@@ -290,7 +291,7 @@ pub fn render_empty_workspace_page(ws: &Workspace, csrf_token: &str, mode: Acces
         r#"<main class="center-pane" style="padding:36px 28px">
   <div class="prose" style="margin:0 auto;max-width:64ch">
     <h1 style="margin:0 0 8px">{proj}</h1>
-    <p class="muted">No threads exist in this workspace yet. Create your first thread below or run <code>autocrank new-thread &lt;slug&gt;</code> from your terminal.</p>
+    <p class="muted">No threads exist in this workspace yet. Create your first thread below or run <code>autocrank new-thread "&lt;title&gt;" --slug &lt;slug&gt;</code> from your terminal.</p>
     {create_form}
   </div>
 </main>"#

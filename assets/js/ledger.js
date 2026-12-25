@@ -602,6 +602,12 @@
         esc(cur.expanded_tex.replace(/(\\[#\\]|##)|#[1-9]/g, function (m, keep) { return keep || "{\\bullet}"; })) + '$</div><div class="xs mono muted"><code>' +
         esc(cur.expanded_tex) + '</code></div></div>'
       : "";
+    var typstLineHtml = (cur.typst || cur.expanded_typst)
+      ? '<div class="conv-det-sec"><div class="conv-det-label">Typst</div>' +
+        (cur.typst ? '<div class="small mono"><code>' + esc(cur.typst) + '</code></div>' : "") +
+        (cur.expanded_typst ? '<div class="xs mono muted">Expanded: <code>' + esc(cur.expanded_typst) + '</code></div>' : "") +
+        '</div>'
+      : "";
 
     var copyTexPayload = (cur.raw_symbol_tex && cur.raw_symbol_tex.trim()) ? cur.raw_symbol_tex : (texExp || cur.symbol_tex);
     var actionBtns =
@@ -669,7 +675,7 @@
       '</div>' +
       originHtml +
       '<div class="conv-det-def">' + cur.definition_html + '</div>' +
-      texLineHtml + expandedLineHtml + shadowHtml + srcHtml +
+      texLineHtml + expandedLineHtml + typstLineHtml + shadowHtml + srcHtml +
       '<div class="conv-det-actions">' + actionBtns + '</div>' +
       '<div class="conv-det-sec conv-det-impact">' + impactHtml + '</div>';
 
@@ -841,11 +847,13 @@
     }
 
     if (formEditorScope) formEditorScope.syncAll();
+    if (expTexEditorScope) expTexEditorScope.syncAll();
     updateFormPreview(symEl, defEl, macEl, expEl, document.getElementById("conv-edit-preview"));
   }
 
   var sandboxEditorScope = null;
   var formEditorScope = null;
+  var expTexEditorScope = null;
 
   function renderMacrosPanel() {
     var panel = document.getElementById("conv-macros-panel");
@@ -1054,6 +1062,7 @@
       var cardWord = act === 1 ? "active card" : "active cards";
       impEl.textContent = "Scope covers " + act + " " + cardWord + (lck ? " (" + lck + " locked)" : "") + ". Changing standing setup or defaults marks verified proofs in scope stale.";
     }
+    if (formEditorScope) formEditorScope.syncAll();
   }
 
   function renderConflictsPanel() {
@@ -1263,6 +1272,7 @@
     ensureRightRailOpen();
     syncTabs();
     if (formEditorScope) formEditorScope.syncAll();
+    if (expTexEditorScope) expTexEditorScope.syncAll();
     var sym = document.getElementById("conv-edit-symbol");
     if (sym) sym.focus();
   }
@@ -1275,6 +1285,7 @@
     ensureRightRailOpen();
     syncTabs();
     if (formEditorScope) formEditorScope.syncAll();
+    if (expTexEditorScope) expTexEditorScope.syncAll();
     syncSelectedRow();
     var k = document.getElementById("conv-new-key");
     if (k) k.focus();
@@ -1484,9 +1495,15 @@
     if (!readOnly && window.Autocrank.mdEditor) {
       var railRoot = document.getElementById("conv-inspector") || document.body;
       formEditorScope = window.Autocrank.mdEditor.mount(railRoot, {
-        selector: "#conv-edit-symbol, #conv-edit-def, #conv-new-symbol, #conv-new-def",
+        selector: "#conv-edit-symbol, #conv-edit-def, #conv-new-symbol, #conv-new-def, #conv-setup-sa",
         autoHeight: true,
         ac: { slash: false, macros: true }
+      });
+      expTexEditorScope = window.Autocrank.mdEditor.mount(railRoot, {
+        selector: "#conv-edit-expanded-tex, #conv-new-expanded-tex",
+        mode: "tex",
+        autoHeight: true,
+        ac: { slash: false, macros: true, forceInMath: true }
       });
     }
     syncTabs();

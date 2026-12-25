@@ -619,6 +619,7 @@ fn collect_local_convention_suggest_symbols(
             typst_name.clone()
         };
         let exp_tex = cv.normalized_expanded_tex().unwrap_or("");
+        let exp_typst = cv.expanded_typst.as_deref().map(str::trim).unwrap_or("");
         let def_trim = cv.definition.trim();
         let rank = if ql.is_empty()
             || stem.to_ascii_lowercase().starts_with(&ql)
@@ -629,6 +630,7 @@ fn collect_local_convention_suggest_symbols(
         {
             1
         } else if exp_tex.to_ascii_lowercase().contains(&ql)
+            || exp_typst.to_ascii_lowercase().contains(&ql)
             || def_trim.to_ascii_lowercase().contains(&ql)
         {
             2
@@ -652,6 +654,7 @@ fn collect_local_convention_suggest_symbols(
                 "typst": typst_exp,
                 "typst_name": typst_name,
                 "expanded_tex": exp_tex,
+                "expanded_typst": exp_typst,
                 "definition": def_trim,
                 "arity": arity,
                 "origin": cv.origin.as_deref().unwrap_or(""),
@@ -747,6 +750,7 @@ fn resolve_spool_math_suggest_symbols(
             &s.tex,
             &s.definition,
             &s.expanded_tex,
+            &s.expanded_typst,
         );
         if matches!(cls.status, "matched") && seen_local_stems.contains(&s.stem) {
             continue;
@@ -763,6 +767,7 @@ fn resolve_spool_math_suggest_symbols(
             "tex": s.tex,
             "typst": s.typst,
             "expanded_tex": s.expanded_tex,
+            "expanded_typst": s.expanded_typst,
             "definition": s.definition,
             "arity": arity,
             "origin": format!("@{}/{}", s.mount, s.stem),
@@ -773,6 +778,7 @@ fn resolve_spool_math_suggest_symbols(
             "local_tex": cls.local_tex,
             "local_definition": cls.local_def,
             "local_expanded_tex": cls.local_expanded_tex,
+            "local_expanded_typst": cls.local_expanded_typst,
             "suggested_alias": suggest_spool_symbol_alias(&s.mount, &s.stem),
         }));
         if spool_rows.len() >= lim {
@@ -851,6 +857,7 @@ struct SymbolAdoptionClass {
     local_tex: String,
     local_def: String,
     local_expanded_tex: String,
+    local_expanded_typst: String,
 }
 
 fn classify_symbol_adoption(
@@ -860,6 +867,7 @@ fn classify_symbol_adoption(
     spool_tex: &str,
     spool_def: &str,
     spool_expanded_tex: &str,
+    spool_expanded_typst: &str,
 ) -> SymbolAdoptionClass {
     let expected_origin = format!("@{mount}/{stem}");
     if let Some((cv, is_shared, _)) = eff_convs.get(stem) {
@@ -870,10 +878,12 @@ fn classify_symbol_adoption(
         let local_tex_t = local_tex.trim();
         let local_def = cv.definition.trim();
         let local_exp = cv.normalized_expanded_tex().unwrap_or("");
+        let local_exp_typ = cv.expanded_typst.as_deref().map(str::trim).unwrap_or("");
         let same_tex = local_tex_t == spool_tex.trim();
         let same_def = local_def == spool_def.trim() || spool_def.trim().is_empty();
         let same_exp = local_exp == spool_expanded_tex.trim();
-        if same_tex && same_def && same_exp {
+        let same_exp_typ = local_exp_typ == spool_expanded_typst.trim();
+        if same_tex && same_def && same_exp && same_exp_typ {
             return SymbolAdoptionClass {
                 status: "matched",
                 adopted_key: stem.to_string(),
@@ -881,6 +891,7 @@ fn classify_symbol_adoption(
                 local_tex: local_tex_t.to_string(),
                 local_def: local_def.to_string(),
                 local_expanded_tex: local_exp.to_string(),
+                local_expanded_typst: local_exp_typ.to_string(),
             };
         }
         // Check if already resolved via an alias carrying origin = "@<mount>/<stem>".
@@ -899,6 +910,12 @@ fn classify_symbol_adoption(
                 local_tex: a_tex.trim().to_string(),
                 local_def: acv.definition.trim().to_string(),
                 local_expanded_tex: acv.normalized_expanded_tex().unwrap_or("").to_string(),
+                local_expanded_typst: acv
+                    .expanded_typst
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string(),
             };
         }
         return SymbolAdoptionClass {
@@ -908,6 +925,7 @@ fn classify_symbol_adoption(
             local_tex: local_tex_t.to_string(),
             local_def: local_def.to_string(),
             local_expanded_tex: local_exp.to_string(),
+            local_expanded_typst: local_exp_typ.to_string(),
         };
     }
     if let Some((alias_k, (acv, a_shared, _))) = eff_convs
@@ -925,6 +943,12 @@ fn classify_symbol_adoption(
             local_tex: a_tex.trim().to_string(),
             local_def: acv.definition.trim().to_string(),
             local_expanded_tex: acv.normalized_expanded_tex().unwrap_or("").to_string(),
+            local_expanded_typst: acv
+                .expanded_typst
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
         };
     }
     SymbolAdoptionClass {
@@ -934,6 +958,7 @@ fn classify_symbol_adoption(
         local_tex: String::new(),
         local_def: String::new(),
         local_expanded_tex: String::new(),
+        local_expanded_typst: String::new(),
     }
 }
 
@@ -1123,12 +1148,14 @@ fn build_spool_item_json(
                             &s.tex,
                             &s.definition,
                             &s.expanded_tex,
+                            &s.expanded_typst,
                         );
                         serde_json::json!({
                             "stem": s.stem,
                             "tex": s.tex,
                             "typst": s.typst,
                             "expanded_tex": s.expanded_tex,
+                            "expanded_typst": s.expanded_typst,
                             "definition": s.definition,
                             "already_adopted": matches!(cls.status, "matched" | "aliased"),
                             "adoption_status": cls.status,
@@ -1137,6 +1164,7 @@ fn build_spool_item_json(
                             "local_tex": cls.local_tex,
                             "local_definition": cls.local_def,
                             "local_expanded_tex": cls.local_expanded_tex,
+                            "local_expanded_typst": cls.local_expanded_typst,
                             "suggested_alias": suggest_spool_symbol_alias(mount, &s.stem),
                         })
                     }).collect::<Vec<_>>(),
@@ -1512,6 +1540,7 @@ fn render_drawer_scope_bits(
                 &sym.tex,
                 &sym.definition,
                 &sym.expanded_tex,
+                &sym.expanded_typst,
             );
             if cls.status == "conflict" {
                 conflicts_html.push_str(&format!(
@@ -2194,6 +2223,7 @@ pub async fn adopt_spool_symbol_handler(
             &sym.tex,
             &sym.definition,
             &sym.expanded_tex,
+            &sym.expanded_typst,
         );
         if cls.status == "conflict" {
             let suggested = suggest_spool_symbol_alias(mount_t, stem_t);
@@ -2207,9 +2237,11 @@ pub async fn adopt_spool_symbol_handler(
                     "local_tex": cls.local_tex,
                     "local_definition": cls.local_def,
                     "local_expanded_tex": cls.local_expanded_tex,
+                    "local_expanded_typst": cls.local_expanded_typst,
                     "spool_tex": sym.tex,
                     "spool_definition": sym.definition,
                     "spool_expanded_tex": sym.expanded_tex,
+                    "spool_expanded_typst": sym.expanded_typst,
                     "suggested_alias": suggested,
                 })),
             )

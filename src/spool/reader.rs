@@ -15,6 +15,7 @@ pub struct SpoolShared {
     item_rank_v2: bool,
     fts_contentless_v2: bool,
     has_scope_expanded_tex: bool,
+    has_scope_expanded_typst: bool,
     has_vendored: bool,
     max_in_degree: usize,
     exported_count: OnceLock<usize>,
@@ -505,6 +506,7 @@ impl SpoolReader {
         let item_rank_v2 = has_item_rank && table_has_column(&conn, "item_rank", "item_rowid");
         let fts_contentless_v2 = table_has_column(&conn, "fts", "facet_toks");
         let has_scope_expanded_tex = table_has_column(&conn, "scope_symbols", "expanded_tex");
+        let has_scope_expanded_typst = table_has_column(&conn, "scope_symbols", "expanded_typst");
         let max_in_degree: usize = manifest
             .extra
             .get("stat_max_in_degree")
@@ -560,6 +562,7 @@ impl SpoolReader {
             item_rank_v2,
             fts_contentless_v2,
             has_scope_expanded_tex,
+            has_scope_expanded_typst,
             has_vendored,
             max_in_degree,
             exported_count,
@@ -809,12 +812,20 @@ impl SpoolReader {
 
         let mut symbols = BTreeMap::new();
         {
-            let sql = if self.shared.has_scope_expanded_tex {
-                "SELECT stem, tex, typst, definition, expanded_tex FROM scope_symbols WHERE scope_id = ?1 ORDER BY stem"
+            let exp_tex_col = if self.shared.has_scope_expanded_tex {
+                "expanded_tex"
             } else {
-                "SELECT stem, tex, typst, definition, '' FROM scope_symbols WHERE scope_id = ?1 ORDER BY stem"
+                "''"
             };
-            let mut stmt = self.conn.prepare(sql)?;
+            let exp_typ_col = if self.shared.has_scope_expanded_typst {
+                "expanded_typst"
+            } else {
+                "''"
+            };
+            let sql = format!(
+                "SELECT stem, tex, typst, definition, {exp_tex_col}, {exp_typ_col} FROM scope_symbols WHERE scope_id = ?1 ORDER BY stem"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params![scope_id], |r| {
                 Ok(SpoolSymbol {
                     scope_id: scope_id.to_string(),
@@ -823,6 +834,7 @@ impl SpoolReader {
                     typst: r.get(2)?,
                     definition: r.get(3)?,
                     expanded_tex: r.get(4)?,
+                    expanded_typst: r.get(5)?,
                 })
             })?;
             for row in rows {
@@ -2663,18 +2675,31 @@ impl SpoolReader {
         let q = query.trim().trim_start_matches('\\').to_ascii_lowercase();
         let pattern = format!("%{q}%");
         let prefix_pat = format!("{q}%");
-        let sql = if self.shared.has_scope_expanded_tex {
-            "SELECT scope_id, stem, tex, typst, definition, expanded_tex FROM scope_symbols \
-             WHERE lower(stem) LIKE ?1 OR lower(definition) LIKE ?1 OR lower(expanded_tex) LIKE ?1 \
-             ORDER BY (CASE WHEN lower(stem) = ?2 THEN 0 WHEN lower(stem) LIKE ?3 THEN 1 ELSE 2 END), stem \
-             LIMIT ?4"
+        let exp_tex_col = if self.shared.has_scope_expanded_tex {
+            "expanded_tex"
         } else {
-            "SELECT scope_id, stem, tex, typst, definition, '' FROM scope_symbols \
-             WHERE lower(stem) LIKE ?1 OR lower(definition) LIKE ?1 \
-             ORDER BY (CASE WHEN lower(stem) = ?2 THEN 0 WHEN lower(stem) LIKE ?3 THEN 1 ELSE 2 END), stem \
-             LIMIT ?4"
+            "''"
         };
-        let mut stmt = self.conn.prepare(sql)?;
+        let exp_typ_col = if self.shared.has_scope_expanded_typst {
+            "expanded_typst"
+        } else {
+            "''"
+        };
+        let mut where_parts = vec!["lower(stem) LIKE ?1", "lower(definition) LIKE ?1"];
+        if self.shared.has_scope_expanded_tex {
+            where_parts.push("lower(expanded_tex) LIKE ?1");
+        }
+        if self.shared.has_scope_expanded_typst {
+            where_parts.push("lower(expanded_typst) LIKE ?1");
+        }
+        let sql = format!(
+            "SELECT scope_id, stem, tex, typst, definition, {exp_tex_col}, {exp_typ_col} FROM scope_symbols \
+             WHERE {} \
+             ORDER BY (CASE WHEN lower(stem) = ?2 THEN 0 WHEN lower(stem) LIKE ?3 THEN 1 ELSE 2 END), stem \
+             LIMIT ?4",
+            where_parts.join(" OR ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![pattern, q, prefix_pat, lim], |r| {
             Ok(SpoolSymbolHit {
                 mount: mount.to_string(),
@@ -2684,6 +2709,7 @@ impl SpoolReader {
                 typst: r.get(3)?,
                 definition: r.get(4)?,
                 expanded_tex: r.get(5)?,
+                expanded_typst: r.get(6)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2731,6 +2757,27 @@ impl SpoolReader {
                 let (sid, stem, exp) = row?;
                 crate::library::scan_text_field_into_flags(
                     &format!("scope_symbol/{sid}/{stem}.expanded_tex"),
+                    &exp,
+                    &mut by_code,
+                );
+            }
+        }
+        if self.shared.has_scope_expanded_typst {
+            let mut stmt = self.conn.prepare(
+                "SELECT scope_id, stem, expanded_typst FROM scope_symbols \
+                 WHERE expanded_typst != '' ORDER BY scope_id, stem",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (sid, stem, exp) = row?;
+                crate::library::scan_text_field_into_flags(
+                    &format!("scope_symbol/{sid}/{stem}.expanded_typst"),
                     &exp,
                     &mut by_code,
                 );
@@ -2843,13 +2890,20 @@ pub(crate) fn compute_connection_content_hash(conn: &Connection) -> Result<Strin
         }
     }
     {
-        let has_exp = table_has_column(conn, "scope_symbols", "expanded_tex");
-        let sql = if has_exp {
-            "SELECT scope_id, stem, tex, typst, definition, expanded_tex FROM scope_symbols ORDER BY scope_id, stem"
+        let exp_tex_col = if table_has_column(conn, "scope_symbols", "expanded_tex") {
+            "expanded_tex"
         } else {
-            "SELECT scope_id, stem, tex, typst, definition, '' FROM scope_symbols ORDER BY scope_id, stem"
+            "''"
         };
-        let mut stmt = conn.prepare(sql)?;
+        let exp_typ_col = if table_has_column(conn, "scope_symbols", "expanded_typst") {
+            "expanded_typst"
+        } else {
+            "''"
+        };
+        let sql = format!(
+            "SELECT scope_id, stem, tex, typst, definition, {exp_tex_col}, {exp_typ_col} FROM scope_symbols ORDER BY scope_id, stem"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -2858,13 +2912,17 @@ pub(crate) fn compute_connection_content_hash(conn: &Connection) -> Result<Strin
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?;
         for row in rows {
-            let (a, b, c, d, e, f) = row?;
+            let (a, b, c, d, e, f, g) = row?;
             feed(&mut h, b"SS:", &[&a, &b, &c, &d, &e]);
             if !f.is_empty() {
                 feed(&mut h, b"SS_EXP:", &[&a, &b, &f]);
+            }
+            if !g.is_empty() {
+                feed(&mut h, b"SS_EXP_TYPST:", &[&a, &b, &g]);
             }
         }
     }

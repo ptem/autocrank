@@ -53,6 +53,8 @@ struct SymbolInput {
     definition: String,
     #[serde(default)]
     expanded_tex: String,
+    #[serde(default)]
+    expanded_typst: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -264,6 +266,7 @@ fn apply_scope_record(
                 typst: s.typst,
                 definition: s.definition,
                 expanded_tex: s.expanded_tex,
+                expanded_typst: s.expanded_typst,
             },
         );
     }
@@ -322,6 +325,7 @@ fn apply_scope_patch(
                 typst: s.typst,
                 definition: s.definition,
                 expanded_tex: s.expanded_tex,
+                expanded_typst: s.expanded_typst,
             },
         );
     }
@@ -435,6 +439,13 @@ fn scan_spec_in_memory(spec: &SpoolBuildSpec) -> Vec<String> {
                 crate::library::scan_text_field_into_flags(
                     &format!("scope_symbol/{sid}/{stem}.expanded_tex"),
                     &sym.expanded_tex,
+                    &mut by_code,
+                );
+            }
+            if !sym.expanded_typst.trim().is_empty() {
+                crate::library::scan_text_field_into_flags(
+                    &format!("scope_symbol/{sid}/{stem}.expanded_typst"),
+                    &sym.expanded_typst,
                     &mut by_code,
                 );
             }

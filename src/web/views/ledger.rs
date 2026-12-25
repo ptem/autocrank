@@ -565,7 +565,13 @@ fn collect_spool_symbol_conflicts(
         let spool_def = sym.definition.trim();
         let same_tex = local_tex_t == spool_tex_t;
         let same_def = local_def == spool_def || spool_def.is_empty();
-        if same_tex && same_def {
+        let local_exp = cv.normalized_expanded_tex().unwrap_or("");
+        let spool_exp = sym.expanded_tex.trim();
+        let same_exp = local_exp == spool_exp;
+        let local_exp_typ = cv.expanded_typst.as_deref().map(str::trim).unwrap_or("");
+        let spool_exp_typ = sym.expanded_typst.trim();
+        let same_exp_typ = local_exp_typ == spool_exp_typ;
+        if same_tex && same_def && same_exp && same_exp_typ {
             continue;
         }
         let expected_origin = format!("@{mount}/{}", sym.stem);
@@ -580,20 +586,31 @@ fn collect_spool_symbol_conflicts(
         } else {
             format!("conv-{}", sym.stem)
         };
-        let left_val = if !local_tex_t.is_empty() && !local_def.is_empty() && same_tex {
-            format!("{local_tex_t} ({local_def})")
-        } else if !local_tex_t.is_empty() {
-            local_tex_t.to_string()
-        } else {
-            local_def.to_string()
+        let format_side = |tex: &str, def: &str, exp: &str, exp_typ: &str| -> String {
+            if same_tex && same_def {
+                if !same_exp {
+                    return if exp.is_empty() {
+                        "(no expanded_tex)".to_string()
+                    } else {
+                        format!("expanded_tex = {exp}")
+                    };
+                }
+                return if exp_typ.is_empty() {
+                    "(no expanded_typst)".to_string()
+                } else {
+                    format!("expanded_typst = {exp_typ}")
+                };
+            }
+            if !tex.is_empty() && !def.is_empty() && same_tex {
+                format!("{tex} ({def})")
+            } else if !tex.is_empty() {
+                tex.to_string()
+            } else {
+                def.to_string()
+            }
         };
-        let right_val = if !spool_tex_t.is_empty() && !spool_def.is_empty() && same_tex {
-            format!("{spool_tex_t} ({spool_def})")
-        } else if !spool_tex_t.is_empty() {
-            spool_tex_t.to_string()
-        } else {
-            spool_def.to_string()
-        };
+        let left_val = format_side(local_tex_t, local_def, local_exp, local_exp_typ);
+        let right_val = format_side(spool_tex_t, spool_def, spool_exp, spool_exp_typ);
         out.push(LedgerConflictPayload {
             kind: "symbol",
             key: format!("\\{}", sym.stem),
@@ -1067,8 +1084,6 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
     <input type="hidden" name="scope" id="conv-edit-scope" value="shared" />
     <input type="hidden" name="key" id="conv-edit-key" value="" />
     <input type="hidden" name="tex" id="conv-edit-tex" value="" />
-    <input type="hidden" name="typst" id="conv-edit-typst" value="" />
-    <input type="hidden" name="expanded_typst" id="conv-edit-expanded-typst" value="" />
     <input type="hidden" name="origin" id="conv-edit-origin" value="" />
     <div class="conv-form-head">
       <code id="conv-edit-key-label"></code>
@@ -1079,8 +1094,16 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
       <input type="text" name="katex_macro" id="conv-edit-macro" class="mono" placeholder="\cL=\mathcal{{L}}" />
     </label>
     <label>Expanded TeX (optional, bare TeX without $...$; requires KaTeX macro)
-      <input type="text" name="expanded_tex" id="conv-edit-expanded-tex" class="mono" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})" />
+      <textarea name="expanded_tex" id="conv-edit-expanded-tex" class="mono conv-singleline-ta" rows="1" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})"></textarea>
     </label>
+    <div class="conv-form-row2">
+      <label>Typst (optional)
+        <input type="text" name="typst" id="conv-edit-typst" class="mono" placeholder="cal(L)" />
+      </label>
+      <label>Expanded Typst (optional; requires Typst)
+        <input type="text" name="expanded_typst" id="conv-edit-expanded-typst" class="mono" placeholder="op(IndCoh)_(op(Nilp))" />
+      </label>
+    </div>
     <label>Definition (KaTeX supported; optional for macro shorthands)
       <textarea name="definition" id="conv-edit-def" rows="3"></textarea>
     </label>
@@ -1122,8 +1145,16 @@ fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
       <input type="text" name="katex_macro" id="conv-new-macro" class="mono" placeholder="\cG=\mathcal{{G}}" />
     </label>
     <label>Expanded TeX (optional, bare TeX without $...$; requires KaTeX macro)
-      <input type="text" name="expanded_tex" id="conv-new-expanded-tex" class="mono" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})" />
+      <textarea name="expanded_tex" id="conv-new-expanded-tex" class="mono conv-singleline-ta" rows="1" placeholder="\mathrm{{IndCoh}}_{{\mathrm{{Nilp}}}}(\mathrm{{LocSys}})"></textarea>
     </label>
+    <div class="conv-form-row2">
+      <label>Typst (optional)
+        <input type="text" name="typst" id="conv-new-typst" class="mono" placeholder="cal(G)" />
+      </label>
+      <label>Expanded Typst (optional; requires Typst)
+        <input type="text" name="expanded_typst" id="conv-new-expanded-typst" class="mono" placeholder="op(IndCoh)_(op(Nilp))" />
+      </label>
+    </div>
     <label>Definition (KaTeX supported; optional for macro shorthands)
       <textarea name="definition" id="conv-new-def" rows="3" placeholder="Self-contained mathematical definition"></textarea>
     </label>

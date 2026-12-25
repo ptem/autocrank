@@ -891,6 +891,12 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                 .map(|(_, e)| e)
                 .unwrap_or_default();
             let expanded_tex = cv.normalized_expanded_tex().unwrap_or("").to_string();
+            let expanded_typst = cv
+                .expanded_typst
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
             symbols.insert(
                 k.clone(),
                 SpoolSymbol {
@@ -900,6 +906,7 @@ pub fn spool_pack(root: &Path, opts: &SpoolPackOptions) -> Result<SpoolPackOutco
                     typst: typst_exp,
                     definition: cv.definition.clone(),
                     expanded_tex,
+                    expanded_typst,
                 },
             );
         }
@@ -1287,6 +1294,7 @@ pub fn adopt_spool_symbol(
     let tex_str = sym.tex.trim().to_string();
     let typst_str = sym.typst.trim().to_string();
     let exp_tex_str = sym.expanded_tex.trim().to_string();
+    let exp_typst_str = sym.expanded_typst.trim().to_string();
     if !tex_str.is_empty() && !key.bytes().all(|b| b.is_ascii_alphabetic()) {
         bail!(
             "macro alias `{key}` must contain only ASCII letters (A-Z, a-z) so LaTeX and KaTeX can parse \\{key}"
@@ -1301,10 +1309,16 @@ pub fn adopt_spool_symbol(
             .effective_tex_macro(&key)
             .map(|(_, e)| e)
             .unwrap_or_else(|| existing.tex.clone().unwrap_or_default());
+        let existing_exp_typst = existing
+            .expanded_typst
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
         let same_def = existing.definition.trim() == sym.definition.trim();
         let same_tex = existing_tex.trim() == tex_str;
         let same_exp = existing.normalized_expanded_tex().unwrap_or("") == exp_tex_str;
-        if !same_def || !same_tex || !same_exp {
+        let same_exp_typst = existing_exp_typst == exp_typst_str;
+        if !same_def || !same_tex || !same_exp || !same_exp_typst {
             bail!(
                 "convention `{key}` already exists with a different definition; pass an explicit alias instead of overwriting it"
             );
@@ -1322,7 +1336,7 @@ pub fn adopt_spool_symbol(
             tex: (!tex_str.is_empty()).then_some(tex_str.clone()),
             expanded_tex: (!exp_tex_str.is_empty()).then_some(exp_tex_str),
             typst: (!typst_str.is_empty()).then_some(typst_str.clone()),
-            expanded_typst: None,
+            expanded_typst: (!exp_typst_str.is_empty()).then_some(exp_typst_str),
             origin: Some(format!("@{mount}/{stem}")),
         },
     )?;

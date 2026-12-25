@@ -82,21 +82,22 @@
       // 2. \ LaTeX & convention macros (and Typst stems in math or #stem in prose)
       if (allowMacros && typeof window.Autocrank.buildMacroAcItems === "function") {
         var edMode = cfg.mode || "md";
+        var effInMath = cfg.forceInMath ? true : ctx.inMath;
         if (edMode === "typst") {
-          var typM = ctx.inMath
+          var typM = effInMath
             ? /(?:^|[\s(\[{,;:="'$^_+\-*/&|])([A-Za-z][A-Za-z0-9_-]*)$/.exec(before)
             : /#([A-Za-z][A-Za-z0-9_-]*)$/.exec(before);
           if (typM) {
             var tItems = window.Autocrank.buildMacroAcItems(typM[1], {
               mode: "typst",
-              inMath: ctx.inMath,
+              inMath: effInMath,
               ta: ta
             });
             if (tItems.length) {
               return {
                 kind: "macro",
                 header: "CONVENTIONS (Typst)",
-                start: pos - typM[1].length - (ctx.inMath ? 0 : 1),
+                start: pos - typM[1].length - (effInMath ? 0 : 1),
                 end: pos,
                 items: tItems,
                 enterAccepts: false
@@ -108,13 +109,13 @@
           if (macM) {
             var mItems = window.Autocrank.buildMacroAcItems(macM[1], {
               mode: edMode,
-              inMath: ctx.inMath,
+              inMath: effInMath,
               ta: ta
             });
             if (mItems.length) {
               return {
                 kind: "macro",
-                header: ctx.inMath ? "MACROS (\\)" : "CONVENTIONS (\\ · wraps $…$)",
+                header: effInMath ? "MACROS (\\)" : "CONVENTIONS (\\ · wraps $…$)",
                 start: pos - macM[1].length - 1,
                 end: pos,
                 items: mItems,
@@ -267,12 +268,17 @@
 
   function handleEditorKeydown(ev, ta, acCtrl) {
     if (!ta || ta.readOnly || ta.disabled) return;
+    var singleLine = (ta.classList && ta.classList.contains("conv-singleline-ta")) || ta.getAttribute("rows") === "1";
+    if (singleLine && ev.key === "Enter" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      return;
+    }
     if (acCtrl && acCtrl.isOpen && acCtrl.isOpen()) return;
     var ins = window.Autocrank.insertTextareaText;
     if (!ins) return;
 
-    // Tab / Shift+Tab line indent/dedent (preserve native undo)
-    if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    // Tab / Shift+Tab line indent/dedent (preserve native undo; let single-line inputs tab naturally)
+    if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !singleLine) {
       ev.preventDefault();
       var val = ta.value;
       var s = ta.selectionStart != null ? ta.selectionStart : 0;
@@ -369,6 +375,7 @@
       var acAttachOpts = isSingleTa
         ? { match: matchFn, mode: mode }
         : { selector: selector, match: matchFn, mode: mode };
+      if (cfg.ac && cfg.ac.forceInMath) acAttachOpts.forceInMath = true;
       if (typeof cfg.onAccept === "function") acAttachOpts.onAccept = cfg.onAccept;
       else if (cfg.ac && typeof cfg.ac.onAccept === "function") acAttachOpts.onAccept = cfg.ac.onAccept;
       acCtrl = window.Autocrank.attachAc(root, acAttachOpts);

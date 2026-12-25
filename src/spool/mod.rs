@@ -631,6 +631,7 @@ mod tests {
                     typst: "cal(O)".to_string(),
                     definition: "Structure sheaf".to_string(),
                     expanded_tex: String::new(),
+                    expanded_typst: String::new(),
                 },
             )]),
         };
@@ -872,6 +873,7 @@ mod tests {
                             typst: "cal(F)".to_string(),
                             definition: "Perverse sheaf".to_string(),
                             expanded_tex: expanded_tex.to_string(),
+                            expanded_typst: String::new(),
                         },
                     )]),
                 },
@@ -1002,5 +1004,90 @@ mod tests {
         assert_eq!(applied.matched.len(), 1);
         assert!(!bad_dest.exists());
         assert!(valid_dest.is_file());
+    }
+
+    #[test]
+    fn expanded_typst_hashes_scans_and_persistent_digest_cache_works() {
+        assert_eq!(store::MAX_SPOOL_DOWNLOAD_BYTES, 8 * 1024 * 1024 * 1024);
+
+        let dir = tempfile::tempdir().unwrap();
+        let p_plain = dir.path().join("plain.spool");
+        let p_typ = dir.path().join("with-typst.spool");
+
+        let make_spec = |exp_typ: &str| {
+            let mut spec = SpoolBuildSpec {
+                name: "typst-pack".to_string(),
+                kind: "cards".to_string(),
+                version: "1.0.0".to_string(),
+                built_at: "2026-01-01T00:00:00Z".to_string(),
+                ..Default::default()
+            };
+            spec.scopes.insert(
+                "root".to_string(),
+                SpoolScope {
+                    scope_id: "root".to_string(),
+                    standing_assumptions: String::new(),
+                    defaults: BTreeMap::new(),
+                    symbols: BTreeMap::from([(
+                        "cF".to_string(),
+                        SpoolSymbol {
+                            scope_id: "root".to_string(),
+                            stem: "cF".to_string(),
+                            tex: "\\mathcal{F}".to_string(),
+                            typst: "cal(F)".to_string(),
+                            definition: "Perverse sheaf".to_string(),
+                            expanded_tex: String::new(),
+                            expanded_typst: exp_typ.to_string(),
+                        },
+                    )]),
+                },
+            );
+            spec
+        };
+
+        let b1 = build_spool_file(&p_plain, &make_spec("")).unwrap();
+        let b2 = build_spool_file(&p_typ, &make_spec("op(Perv)(op(Bun)_G)")).unwrap();
+        assert_ne!(
+            b1.content_hash, b2.content_hash,
+            "non-empty expanded_typst must change logical content_hash"
+        );
+        let rdr = SpoolReader::open(&p_typ).unwrap();
+        let sc = rdr.get_scope("root").unwrap();
+        assert_eq!(
+            sc.symbols.get("cF").map(|s| s.expanded_typst.as_str()),
+            Some("op(Perv)(op(Bun)_G)")
+        );
+        let hits = rdr.suggest_symbols("tp", "bun)_g", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].expanded_typst, "op(Perv)(op(Bun)_G)");
+
+        // Persistent digest cache under explicit store root: install seeds it, clearing mem cache
+        // still returns the cached digest, and prune evicts the removed blob.
+        let store_dir = dir.path().join("store");
+        let (sha, dest) = store::install_spool_file_into_store_in(&store_dir, &p_typ).unwrap();
+        let cache_file = store_dir.join("digest-cache.json");
+        assert!(
+            cache_file.is_file(),
+            "install must seed persistent digest-cache.json"
+        );
+        let cache_txt = std::fs::read_to_string(&cache_file).unwrap();
+        assert!(cache_txt.contains(&sha));
+
+        store::clear_mem_digest_cache_for_test();
+        let cached_sha = store::hash_file_sha256_cached_in(Some(&store_dir), &dest).unwrap();
+        assert_eq!(cached_sha, sha);
+
+        let pruned = store::prune_cached_spools_in(
+            &store_dir,
+            &SpoolPruneTarget::Explicit(vec![sha.clone()]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(pruned.matched.len(), 1);
+        let cache_after = std::fs::read_to_string(&cache_file).unwrap();
+        assert!(
+            !cache_after.contains(&sha),
+            "prune must evict deleted blob from digest-cache.json"
+        );
     }
 }

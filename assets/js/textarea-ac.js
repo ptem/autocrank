@@ -271,15 +271,18 @@
         if (!name || seenTyp[name]) return;
         var nameLow = name.toLowerCase();
         var keyLow = String((c && c.key) || "").toLowerCase();
-        var expLow = String((c && c.expanded_tex) || "").toLowerCase();
+        var expTexLow = String((c && c.expanded_tex) || "").toLowerCase();
+        var expTyp = String((c && c.expanded_typst) || "").trim();
+        var expTypLow = expTyp.toLowerCase();
         var defLow = String((c && c.definition) || "").toLowerCase();
         var rank = 99;
         if (!q || nameLow.indexOf(q) === 0 || keyLow.indexOf(q) === 0) rank = 0;
         else if (nameLow.indexOf(q) !== -1 || keyLow.indexOf(q) !== -1) rank = 1;
-        else if (expLow.indexOf(q) !== -1 || defLow.indexOf(q) !== -1) rank = 2;
+        else if (expTypLow.indexOf(q) !== -1 || expTexLow.indexOf(q) !== -1 || defLow.indexOf(q) !== -1) rank = 2;
         else return;
         seenTyp[name] = true;
-        var subRaw = (c.definition || c.typst || "").trim();
+        var defTxt = String((c && c.definition) || "").trim();
+        var subRaw = expTyp ? (defTxt ? (expTyp + " · " + defTxt) : expTyp) : (defTxt || String(c.typst || "").trim());
         var ins = inMath ? name : ("#" + name);
         out.push({
           lead: ins,
@@ -578,15 +581,16 @@
 
     function matchAtTrigger(ta, ctx) {
       if (ctx.inCode || ctx.inFrontmatter) return null;
-      var m = ctx.inMath
+      var effInMath = opts.forceInMath ? true : !!ctx.inMath;
+      var m = effInMath
         ? /(?:^|[\s(\[{,;:="'$^_+\-*/&|\\])@([A-Za-z0-9_.:/-]*)$/.exec(ctx.before)
         : /(?:^|[\s(\[{,;:="'$^_+\-*/&|\\])@([A-Za-z0-9_.:/-][A-Za-z0-9_.:/\- ]{0,42}|)$/.exec(ctx.before);
       if (!m) return null;
       var q = m[1] || "";
-      if (!ctx.inMath && (q.indexOf("  ") !== -1 || q.trim().split(/\s+/).length > 5)) return null;
+      if (!effInMath && (q.indexOf("  ") !== -1 || q.trim().split(/\s+/).length > 5)) return null;
       var start = ctx.pos - q.length - 1;
       if (start < 0) return null;
-      return { q: q.trim(), start: start, end: ctx.pos, inMath: !!ctx.inMath };
+      return { q: q.trim(), start: start, end: ctx.pos, inMath: effInMath };
     }
 
     function buildAtItems(data, mode, inMath) {
@@ -604,9 +608,11 @@
           var insObj = mode === "typst"
             ? { insert: typName, cursorBack: 0 }
             : formatMacroInsert("\\" + effectiveKey, arity, false);
-          var expTex = String(s.expanded_tex || "").trim();
-          var subTxt = expTex
-            ? (s.definition ? (expTex + " · " + s.definition) : expTex)
+          var expPreferred = mode === "typst"
+            ? String(s.expanded_typst || s.expanded_tex || "").trim()
+            : String(s.expanded_tex || "").trim();
+          var subTxt = expPreferred
+            ? (s.definition ? (expPreferred + " · " + s.definition) : expPreferred)
             : (s.definition
               ? (s.tex ? (s.definition + " (" + s.tex + ")") : s.definition)
               : (s.tex || s.typst || ""));

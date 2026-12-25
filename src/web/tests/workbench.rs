@@ -2928,4 +2928,19 @@ async fn expanded_notation_merkle_locks_referee_manuscript_and_web_invariants() 
         .await;
     let sp_val: serde_json::Value = serde_json::from_str(&suggest_prose).unwrap();
     assert!(sp_val["items"].as_array().unwrap().is_empty());
+
+    // 12. Ledger form saves Typst-only convention with definition and `expanded_typst` cleanly.
+    let save_typ = app
+        .post_form(
+            "/t/t1/conventions/save",
+            "csrf=test-csrf&scope=thread&key=typ_op&symbol=&definition=Typst+operator&typst=cal(T)&expanded_typst=op(TypstOp)",
+        )
+        .await;
+    assert_eq!(save_typ.status(), StatusCode::SEE_OTHER);
+    let ws_typ = Workspace::load(root).unwrap();
+    let typ_cv = &ws_typ.threads["t1"].conventions.symbols["typ_op"];
+    assert_eq!(typ_cv.typst.as_deref(), Some("cal(T)"));
+    assert_eq!(typ_cv.expanded_typst.as_deref(), Some("op(TypstOp)"));
+    let board3 = app.get_ok("/t/t1/graph").await;
+    assert!(board3.contains("\"expanded_typst\":\"op(TypstOp)\""));
 }

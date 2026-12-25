@@ -200,11 +200,14 @@ pub async fn save_convention_handler(
             let raw = e.to_string();
             let friendly = if raw.contains("sets `expanded_tex` without a base TeX macro") {
                 "Expanded TeX requires a KaTeX macro (for example \\cI=\\mathcal{I}).".to_string()
+            } else if raw.contains("sets `expanded_typst` without a base `typst` binding") {
+                "Expanded Typst requires a base Typst binding (for example cal(I)).".to_string()
             } else if raw.contains("has arity mismatch:") {
                 raw.replace("`tex`", "KaTeX macro")
                     .replace("`expanded_tex`", "Expanded TeX")
-            } else if raw.contains("with `--def` also requires `--symbol` or `--tex`") {
-                "Add a Symbol override or a KaTeX macro alongside the definition.".to_string()
+            } else if raw.contains("with `--def` also requires `--symbol`") {
+                "Add a Symbol override, a KaTeX macro, or a Typst binding alongside the definition."
+                    .to_string()
             } else {
                 raw
             };
