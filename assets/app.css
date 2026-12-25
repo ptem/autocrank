@@ -6362,7 +6362,7 @@ button:disabled,
 }
 .conv-legacy-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 14px;
   padding: 8px 12px;
@@ -10349,6 +10349,7 @@ input[type="checkbox"].lib-chk:indeterminate::after { content: ""; width: 8px; h
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   display: flex;
+  align-items: center;
   justify-content: space-between;
 }
 .lib-pop-row {
@@ -10618,7 +10619,7 @@ input[type="checkbox"].lib-chk:indeterminate::after { content: ""; width: 8px; h
 .lib-prev-ex { padding: 10px 0 10px 10px; border-top: 1px solid var(--border); border-left: 2px solid transparent; }
 .lib-prev-ex.warn { border-left-color: var(--warning); }
 .lib-prev-ex.err { border-left-color: var(--error); }
-.lib-prev-ex-head { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); }
+.lib-prev-ex-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); }
 .lib-prev-ex-title { font-weight: 600; font-size: 12.5px; margin: 2px 0 3px; }
 .lib-prev-ex-susp { font-size: 12px; margin-bottom: 3px; }
 .lib-prev-ex-stmt { font-family: var(--serif); font-size: 12.5px; color: var(--fg-soft); }
@@ -10870,7 +10871,7 @@ input[type="checkbox"].lib-chk:indeterminate::after { content: ""; width: 8px; h
 }
 .lib-ed-row-2 { display: grid; grid-template-columns: 1fr 120px; gap: 8px; }
 .lib-ed-row-2 input { width: 100%; }
-.lib-ed-lbl { font-size: 11px; font-weight: 600; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+.lib-ed-lbl { font-size: 11px; font-weight: 600; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .lib-ed-ta {
   width: 100%; min-height: 82px; padding: 8px 10px; border: 1px solid var(--border);
   border-radius: var(--radius); background: var(--bg); color: var(--fg);
@@ -10937,9 +10938,11 @@ input[type="checkbox"].lib-chk:indeterminate::after { content: ""; width: 8px; h
 .lib-ed-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11.5px; }
 
 .lib-suspect-box, .lib-changed-box {
-  margin-top: 10px; padding: 9px 12px; font-size: 12.5px;
-  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  margin-top: 10px; padding: 8px 12px; font-size: 12.5px; line-height: 1.4;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
 }
+.lib-suspect-box > :first-child, .lib-changed-box > :first-child { min-width: 0; }
+.lib-suspect-box .lib-btn-row, .lib-changed-box .lib-txt-link { flex-shrink: 0; }
 .lib-suspect-box { border: 1px solid color-mix(in srgb, var(--error) 38%, var(--border)); border-left: 3px solid var(--error); background: var(--error-bg); }
 .lib-changed-box { border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border)); border-left: 3px solid var(--warning); background: var(--warning-bg); }
 .lib-tex-hint { margin-top: 8px; font-size: 12px; color: var(--muted); }
@@ -13814,7 +13817,7 @@ html[data-notation-mode="expanded"] .conv-entry-exp {
 }
 .ac-conflict-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
   padding: 4px 6px;
