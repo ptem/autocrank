@@ -381,11 +381,11 @@ fn strip_tex_proof_wrapper(masked_proof: &str) -> String {
     if let Some(rest) = s.strip_prefix("\\begin") {
         let rest_b = rest.as_bytes();
         let j = skip_ws(rest_b, 0);
-        if let Some((_, close_excl)) = parse_balanced_group(rest_b, j, b'{', b'}') {
+        if let Some(close_excl) = find_balanced_delim_end(rest_b, j, b'{', b'}') {
             let mut k = skip_ws(rest_b, close_excl);
             if k < rest_b.len()
                 && rest_b[k] == b'['
-                && let Some((_, opt_end)) = parse_balanced_group(rest_b, k, b'[', b']')
+                && let Some(opt_end) = find_balanced_delim_end(rest_b, k, b'[', b']')
             {
                 k = opt_end;
             }
@@ -403,17 +403,18 @@ fn strip_tex_proof_wrapper(masked_proof: &str) -> String {
 fn strip_typst_proof_wrapper(masked_proof: &str) -> String {
     let s = masked_proof.trim();
     if let Some(rest) = s.strip_prefix("#proof") {
+        // `mask_typst_math_and_escapes` already blanks `\(` / `\)` / `\[` / `\]` escapes.
         let dmask = mask_typst_math_and_escapes(rest.as_bytes());
         let mut i = skip_ws(&dmask, 0);
         if i < dmask.len()
             && dmask[i] == b'('
-            && let Some((_, ce)) = parse_balanced_group(&dmask, i, b'(', b')')
+            && let Some(ce) = find_balanced_delim_end(&dmask, i, b'(', b')')
         {
             i = skip_ws(&dmask, ce);
         }
         if i < dmask.len()
             && dmask[i] == b'['
-            && let Some((_, ce)) = parse_balanced_group(&dmask, i, b'[', b']')
+            && let Some(ce) = find_balanced_delim_end(&dmask, i, b'[', b']')
         {
             return rest[i + 1..ce - 1].trim().to_string();
         }
@@ -422,8 +423,8 @@ fn strip_typst_proof_wrapper(masked_proof: &str) -> String {
 }
 
 use crate::tex_scan::{
-    is_escaped_by_backslashes, mask_tex_comments, mask_typst_comments, mask_typst_math_and_escapes,
-    parse_balanced_group, parse_tex_cs,
+    find_balanced_delim_end, is_escaped_by_backslashes, mask_tex_comments, mask_typst_comments,
+    mask_typst_math_and_escapes, parse_tex_cs,
 };
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
@@ -460,7 +461,7 @@ fn collect_tex_envs(masked: &str) -> Vec<TexEnvSpan> {
         {
             if cs == "\\begin" || cs == "\\end" {
                 let j = skip_ws(bytes, after_cs);
-                if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}') {
+                if let Some(close_excl) = find_balanced_delim_end(bytes, j, b'{', b'}') {
                     let name = masked[j + 1..close_excl - 1].trim().to_string();
                     if cs == "\\begin" {
                         stack.push((name, i, close_excl));
@@ -522,11 +523,11 @@ fn collect_tex_sections(masked: &str) -> Vec<TexSectionHeading> {
                 }
                 if j < bytes.len()
                     && bytes[j] == b'['
-                    && let Some((_, opt_end)) = parse_balanced_group(bytes, j, b'[', b']')
+                    && let Some(opt_end) = find_balanced_delim_end(bytes, j, b'[', b']')
                 {
                     j = skip_ws(bytes, opt_end);
                 }
-                if let Some((_, title_end)) = parse_balanced_group(bytes, j, b'{', b'}') {
+                if let Some(title_end) = find_balanced_delim_end(bytes, j, b'{', b'}') {
                     out.push(TexSectionHeading {
                         level,
                         start: i,
@@ -562,7 +563,7 @@ fn tex_between_has_only_labels_or_ws(masked: &str, start: usize, end: usize) -> 
                 i = after_cs;
                 continue;
             }
-            if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}')
+            if let Some(close_excl) = find_balanced_delim_end(bytes, j, b'{', b'}')
                 && close_excl <= end
             {
                 i = close_excl;
@@ -588,7 +589,7 @@ fn parse_tex_macro_name_arg(masked: &str, start: usize) -> Option<(String, usize
         return None;
     }
     if bytes[j] == b'{' {
-        let (_, close_excl) = parse_balanced_group(bytes, j, b'{', b'}')?;
+        let close_excl = find_balanced_delim_end(bytes, j, b'{', b'}')?;
         let inner = masked[j + 1..close_excl - 1].trim();
         if inner.starts_with('\\') {
             return Some((inner.to_string(), close_excl));
@@ -621,17 +622,8 @@ fn normalize_thread_rel_candidate(path: &Path) -> Option<String> {
     }
 }
 
-fn load_tex_include(
-    current_file: &Path,
-    thread_dir: Option<&Path>,
-    include_reader: Option<&TexIncludeReader<'_>>,
-    raw_inc: &str,
-) -> Option<(PathBuf, String)> {
-    let clean = raw_inc.trim();
-    if clean.is_empty() || clean.starts_with('/') {
-        return None;
-    }
-    let rel_dir: PathBuf = if let Some(td) = thread_dir {
+fn thread_rel_dir(current_file: &Path, thread_dir: Option<&Path>) -> PathBuf {
+    if let Some(td) = thread_dir {
         let parent = current_file.parent().unwrap_or_else(|| Path::new(""));
         parent
             .strip_prefix(td)
@@ -648,21 +640,17 @@ fn load_tex_include(
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default()
-    };
-    let mut raw_candidates = Vec::new();
-    raw_candidates.push(rel_dir.join(clean));
-    if !clean.to_ascii_lowercase().ends_with(".tex") {
-        raw_candidates.push(rel_dir.join(format!("{clean}.tex")));
     }
-    // Also allow paths relative to thread_dir directly (common when `\input{notes/macros}`)
-    raw_candidates.push(PathBuf::from(clean));
-    if !clean.to_ascii_lowercase().ends_with(".tex") {
-        raw_candidates.push(PathBuf::from(format!("{clean}.tex")));
-    }
+}
 
+fn read_first_thread_candidate(
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
+    raw_candidates: &[PathBuf],
+) -> Option<(PathBuf, String)> {
     let mut seen_cands = BTreeSet::new();
     for cand_path in raw_candidates {
-        let Some(cand) = normalize_thread_rel_candidate(&cand_path) else {
+        let Some(cand) = normalize_thread_rel_candidate(cand_path) else {
             continue;
         };
         if !seen_cands.insert(cand.clone()) {
@@ -681,6 +669,30 @@ fn load_tex_include(
         }
     }
     None
+}
+
+fn load_tex_include(
+    current_file: &Path,
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
+    raw_inc: &str,
+) -> Option<(PathBuf, String)> {
+    let clean = raw_inc.trim();
+    if clean.is_empty() || clean.starts_with('/') {
+        return None;
+    }
+    let rel_dir = thread_rel_dir(current_file, thread_dir);
+    let mut raw_candidates = Vec::new();
+    raw_candidates.push(rel_dir.join(clean));
+    if !clean.to_ascii_lowercase().ends_with(".tex") {
+        raw_candidates.push(rel_dir.join(format!("{clean}.tex")));
+    }
+    // Also allow paths relative to thread_dir directly (common when `\input{notes/macros}`)
+    raw_candidates.push(PathBuf::from(clean));
+    if !clean.to_ascii_lowercase().ends_with(".tex") {
+        raw_candidates.push(PathBuf::from(format!("{clean}.tex")));
+    }
+    read_first_thread_candidate(thread_dir, include_reader, &raw_candidates)
 }
 
 fn parse_single_tex_macro_def(
@@ -703,14 +715,14 @@ fn parse_single_tex_macro_def(
             for _ in 0..2 {
                 let t = skip_ws(bytes, k);
                 if t < limit && bytes[t] == b'[' {
-                    let (_, opt_end) = parse_balanced_group(bytes, t, b'[', b']')?;
+                    let opt_end = find_balanced_delim_end(bytes, t, b'[', b']')?;
                     k = opt_end;
                 } else {
                     break;
                 }
             }
             let body_open = skip_ws(bytes, k);
-            let (_, end) = parse_balanced_group(bytes, body_open, b'{', b'}')?;
+            let end = find_balanced_delim_end(bytes, body_open, b'{', b'}')?;
             if end > limit {
                 return None;
             }
@@ -729,9 +741,9 @@ fn parse_single_tex_macro_def(
         | "\\DeclareDocumentCommand" => {
             let (name, k) = parse_tex_macro_name_arg(masked, after_cs)?;
             let spec_open = skip_ws(bytes, k);
-            let (_, spec_end) = parse_balanced_group(bytes, spec_open, b'{', b'}')?;
+            let spec_end = find_balanced_delim_end(bytes, spec_open, b'{', b'}')?;
             let body_open = skip_ws(bytes, spec_end);
-            let (_, end) = parse_balanced_group(bytes, body_open, b'{', b'}')?;
+            let end = find_balanced_delim_end(bytes, body_open, b'{', b'}')?;
             if end > limit {
                 return None;
             }
@@ -751,7 +763,7 @@ fn parse_single_tex_macro_def(
             }
             let (name, k) = parse_tex_macro_name_arg(masked, j)?;
             let body_open = skip_ws(bytes, k);
-            let (_, end) = parse_balanced_group(bytes, body_open, b'{', b'}')?;
+            let end = find_balanced_delim_end(bytes, body_open, b'{', b'}')?;
             if end > limit {
                 return None;
             }
@@ -767,9 +779,9 @@ fn parse_single_tex_macro_def(
         "\\DeclarePairedDelimiter" => {
             let (name, k) = parse_tex_macro_name_arg(masked, after_cs)?;
             let l_open = skip_ws(bytes, k);
-            let (_, l_end) = parse_balanced_group(bytes, l_open, b'{', b'}')?;
+            let l_end = find_balanced_delim_end(bytes, l_open, b'{', b'}')?;
             let r_open = skip_ws(bytes, l_end);
-            let (_, end) = parse_balanced_group(bytes, r_open, b'{', b'}')?;
+            let end = find_balanced_delim_end(bytes, r_open, b'{', b'}')?;
             if end > limit {
                 return None;
             }
@@ -786,7 +798,7 @@ fn parse_single_tex_macro_def(
             let (name, mut k) = parse_tex_macro_name_arg(masked, after_cs)?;
             let t = skip_ws(bytes, k);
             if t < limit && bytes[t] == b'[' {
-                let (_, opt_end) = parse_balanced_group(bytes, t, b'[', b']')?;
+                let opt_end = find_balanced_delim_end(bytes, t, b'[', b']')?;
                 k = opt_end;
             }
             let group_count = if cs == "\\DeclarePairedDelimiterX" {
@@ -797,7 +809,7 @@ fn parse_single_tex_macro_def(
             let first_group = skip_ws(bytes, k);
             for _ in 0..group_count {
                 let g_open = skip_ws(bytes, k);
-                let (_, g_end) = parse_balanced_group(bytes, g_open, b'{', b'}')?;
+                let g_end = find_balanced_delim_end(bytes, g_open, b'{', b'}')?;
                 k = g_end;
             }
             if k > limit {
@@ -819,13 +831,13 @@ fn parse_single_tex_macro_def(
             }
             let (name_str, mut k) = parse_tex_cs(masked, j)?;
             // Parameter text up to unescaped `{` (staying on reasonable span before next `\def`/`\begin`)
-            while k < limit && bytes[k] != b'{' {
+            while k < limit && (bytes[k] != b'{' || is_escaped_by_backslashes(bytes, k)) {
                 if bytes[k] == b'\n' && k + 1 < limit && bytes[k + 1] == b'\n' {
                     return None;
                 }
                 k += 1;
             }
-            let (_, end) = parse_balanced_group(bytes, k, b'{', b'}')?;
+            let end = find_balanced_delim_end(bytes, k, b'{', b'}')?;
             if end > limit {
                 return None;
             }
@@ -977,14 +989,15 @@ fn parse_typst_call_forward(bytes: &[u8], start: usize) -> Option<usize> {
     if i == ident_start {
         return None;
     }
+    // `bytes` comes from `mask_typst_math_and_escapes`, which already blanks `\(`/`\)`/`\[`/`\]`.
     let mut end = i;
     loop {
         let j = skip_hws(bytes, end);
         if j < bytes.len() && bytes[j] == b'(' {
-            let (_, ce) = parse_balanced_group(bytes, j, b'(', b')')?;
+            let ce = find_balanced_delim_end(bytes, j, b'(', b')')?;
             end = ce;
         } else if j < bytes.len() && bytes[j] == b'[' {
-            let (_, ce) = parse_balanced_group(bytes, j, b'[', b']')?;
+            let ce = find_balanced_delim_end(bytes, j, b'[', b']')?;
             end = ce;
         } else {
             break;
@@ -1019,47 +1032,9 @@ fn load_typst_import(
     if clean.is_empty() || clean.starts_with('/') || clean.starts_with('@') {
         return None;
     }
-    let rel_dir: PathBuf = if let Some(td) = thread_dir {
-        let parent = current_file.parent().unwrap_or_else(|| Path::new(""));
-        parent
-            .strip_prefix(td)
-            .ok()
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                fs::canonicalize(td)
-                    .ok()
-                    .and_then(|c| parent.strip_prefix(&c).ok().map(Path::to_path_buf))
-            })
-            .unwrap_or_default()
-    } else {
-        current_file
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default()
-    };
-
+    let rel_dir = thread_rel_dir(current_file, thread_dir);
     let raw_candidates = [rel_dir.join(clean), PathBuf::from(clean)];
-    let mut seen_cands = BTreeSet::new();
-    for cand_path in raw_candidates {
-        let Some(cand) = normalize_thread_rel_candidate(&cand_path) else {
-            continue;
-        };
-        if !seen_cands.insert(cand.clone()) {
-            continue;
-        }
-        if let Some(reader) = include_reader {
-            if let Some(found) = reader(&cand) {
-                return Some(found);
-            }
-        } else if let Some(td) = thread_dir
-            && let Ok(p) = safe_join(td, &cand)
-            && p.is_file()
-            && let Ok(text) = fs::read_to_string(&p)
-        {
-            return Some((p, text));
-        }
-    }
-    None
+    read_first_thread_candidate(thread_dir, include_reader, &raw_candidates)
 }
 
 #[expect(
@@ -2175,5 +2150,30 @@ Compute over $\LateHelper$ directly.
         assert!(typ_res.preamble_macros.contains("#let CycVal"));
         assert_eq!(typ_res.included_paths.len(), 1);
         assert!(typ_res.included_paths[0].ends_with("notes/b.typ"));
+    }
+
+    #[test]
+    fn tex_def_skips_escaped_open_brace_and_handles_malformed_escaped_opener() {
+        let src_ok = r"\def\set\{#1\}{\{#1\}}";
+        let (def, end) = parse_single_tex_macro_def(src_ok, src_ok, 0, "\\def", 4, src_ok.len())
+            .expect("escaped open brace in parameter text must still parse macro body");
+        assert_eq!(def.name, "\\set");
+        assert_eq!(def.raw_def, src_ok);
+        assert_eq!(def.body_for_deps, r"{\{#1\}}");
+        assert_eq!(end, src_ok.len());
+
+        // Even backslashes before `{` still start the macro body.
+        let src_even = r"\def\foo#1\\{#1}";
+        let (def_even, end_even) =
+            parse_single_tex_macro_def(src_even, src_even, 0, "\\def", 4, src_even.len())
+                .expect("even-backslash brace starts macro body");
+        assert_eq!(def_even.body_for_deps, "{#1}");
+        assert_eq!(end_even, src_even.len());
+
+        // Malformed `\def\x\{}` must return None cleanly instead of panicking on depth underflow.
+        let src_bad = r"\def\x\{}";
+        assert!(
+            parse_single_tex_macro_def(src_bad, src_bad, 0, "\\def", 4, src_bad.len()).is_none()
+        );
     }
 }

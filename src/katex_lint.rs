@@ -36,6 +36,7 @@ pub(crate) struct ScannedMathSpan {
 }
 
 pub(crate) use crate::tex_scan::is_escaped_by_backslashes as is_escaped_backslash_parity;
+use crate::tex_scan::{find_balanced_delim_end, parse_tex_cs};
 
 /// Parse a CommonMark fenced code opener at line start `pos` (0..=3 leading spaces + >=3 `` ` `` or `~`).
 /// Returns `Some((fence_byte, fence_len, line_end_after_nl))`.
@@ -420,61 +421,12 @@ const KATEX_SCRIPT_FORBIDDEN_ATOMS: &[&str] = &[
     "\\relax",
 ];
 
-fn parse_math_cs(src: &str, bs_pos: usize) -> Option<(&str, usize)> {
-    let bytes = src.as_bytes();
-    if bs_pos >= bytes.len() || bytes[bs_pos] != b'\\' {
-        return None;
-    }
-    let next = bs_pos + 1;
-    if next >= bytes.len() {
-        return None;
-    }
-    if bytes[next].is_ascii_alphabetic() || bytes[next] == b'@' {
-        let mut end = next + 1;
-        while end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'@') {
-            end += 1;
-        }
-        Some((&src[bs_pos..end], end))
-    } else {
-        let ch_len = src[next..].chars().next()?.len_utf8();
-        Some((&src[bs_pos..next + ch_len], next + ch_len))
-    }
-}
-
-fn find_balanced_delim_in_math(src: &str, open_pos: usize, open: u8, close: u8) -> Option<usize> {
-    let bytes = src.as_bytes();
-    if open_pos >= bytes.len() || bytes[open_pos] != open {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut i = open_pos;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if i + 1 < bytes.len() {
-                let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
-                i += 1 + ch_len;
-                continue;
-            }
-        } else if bytes[i] == open {
-            depth += 1;
-        } else if bytes[i] == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i + 1);
-            }
-        }
-        let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-    }
-    None
-}
-
 fn find_balanced_braces_in_math(src: &str, open_pos: usize) -> Option<usize> {
-    find_balanced_delim_in_math(src, open_pos, b'{', b'}')
+    find_balanced_delim_end(src.as_bytes(), open_pos, b'{', b'}')
 }
 
 fn find_balanced_brackets_in_math(src: &str, open_pos: usize) -> Option<usize> {
-    find_balanced_delim_in_math(src, open_pos, b'[', b']')
+    find_balanced_delim_end(src.as_bytes(), open_pos, b'[', b']')
 }
 
 fn is_text_mode_command(cs: &str) -> bool {
@@ -765,7 +717,7 @@ impl<'a> MathLintState<'a> {
             return n;
         }
         if self.bytes[j] == b'\\'
-            && let Some((arg_cs, mut after_arg_cs)) = parse_math_cs(self.expr, j)
+            && let Some((arg_cs, mut after_arg_cs)) = parse_tex_cs(self.expr, j)
         {
             if arg_cs == "\\sqrt" {
                 let k = skip_ascii_ws(self.bytes, after_arg_cs);
@@ -851,7 +803,7 @@ impl<'a> MathLintState<'a> {
 
     fn handle_control_seq(&mut self, i: usize) -> usize {
         let n = self.bytes.len();
-        let Some((cs, after_cs)) = parse_math_cs(self.expr, i) else {
+        let Some((cs, after_cs)) = parse_tex_cs(self.expr, i) else {
             return i + 1;
         };
 
@@ -907,7 +859,7 @@ impl<'a> MathLintState<'a> {
                     }
                 }
                 if self.bytes[k] == b'\\' {
-                    parse_math_cs(self.expr, k).map_or(k + 1, |(_, e)| e)
+                    parse_tex_cs(self.expr, k).map_or(k + 1, |(_, e)| e)
                 } else {
                     k + self.expr[k..].chars().next().map_or(1, char::len_utf8)
                 }

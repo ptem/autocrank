@@ -6,7 +6,7 @@ use super::{
 };
 use crate::fsutil::safe_join;
 use crate::tex_scan::{
-    is_escaped_by_backslashes, mask_tex_comments, parse_balanced_group, parse_tex_cs,
+    find_balanced_delim_end, is_escaped_by_backslashes, mask_tex_comments, parse_tex_cs,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -116,7 +116,7 @@ fn collect_all_tex_labels(masked: &str) -> HashMap<String, Vec<(usize, usize)>> 
         {
             if cs == "\\label" {
                 let j = skip_ws(bytes, after_cs);
-                if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}') {
+                if let Some(close_excl) = find_balanced_delim_end(bytes, j, b'{', b'}') {
                     let lbl = masked[j + 1..close_excl - 1].trim();
                     map.entry(lbl.to_string())
                         .or_default()
@@ -140,7 +140,7 @@ fn collect_proof_header_ref_labels(masked: &str, span: &TexEnvSpan) -> BTreeSet<
     if j >= span.end || bytes[j] != b'[' {
         return labels;
     }
-    let Some((_, opt_end)) = parse_balanced_group(bytes, j, b'[', b']') else {
+    let Some(opt_end) = find_balanced_delim_end(bytes, j, b'[', b']') else {
         return labels;
     };
     let header = &masked[j + 1..opt_end - 1];
@@ -156,7 +156,7 @@ fn collect_proof_header_ref_labels(masked: &str, span: &TexEnvSpan) -> BTreeSet<
                 "\\ref" | "\\eqref" | "\\cref" | "\\Cref" | "\\autoref" | "\\nameref" | "\\pageref"
             ) {
                 let k = skip_ws(hbytes, after_cs);
-                if let Some((_, close_excl)) = parse_balanced_group(hbytes, k, b'{', b'}') {
+                if let Some(close_excl) = find_balanced_delim_end(hbytes, k, b'{', b'}') {
                     let inner = header[k + 1..close_excl - 1].trim();
                     for part in inner.split(',') {
                         let t = part.trim();
@@ -169,7 +169,7 @@ fn collect_proof_header_ref_labels(masked: &str, span: &TexEnvSpan) -> BTreeSet<
                 }
             } else if cs == "\\hyperref" {
                 let k = skip_ws(hbytes, after_cs);
-                if let Some((_, close_excl)) = parse_balanced_group(hbytes, k, b'[', b']') {
+                if let Some(close_excl) = find_balanced_delim_end(hbytes, k, b'[', b']') {
                     let t = header[k + 1..close_excl - 1].trim();
                     if !t.is_empty() {
                         labels.insert(t.to_string());
@@ -200,7 +200,7 @@ fn scan_tex_top_items(src: &str, masked: &str) -> Vec<TexTopItem> {
             if matches!(cs, "\\input" | "\\include") {
                 let j = skip_ws(bytes, after_cs);
                 let (inc_raw, next_i) = if j < limit && bytes[j] == b'{' {
-                    if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}') {
+                    if let Some(close_excl) = find_balanced_delim_end(bytes, j, b'{', b'}') {
                         (Some(masked[j + 1..close_excl - 1].trim()), close_excl)
                     } else {
                         (None, after_cs)

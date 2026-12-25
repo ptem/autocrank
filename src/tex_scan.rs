@@ -108,37 +108,6 @@ pub(crate) fn slice_before_end_document(raw: &str) -> &str {
     raw
 }
 
-/// Find `(start, close_excl)` for a balanced `open..close` group starting at `bytes[start] == open`.
-/// For `{` and `[`, honors odd-backslash escapes (`\{`, `\[`).
-pub(crate) fn parse_balanced_group(
-    bytes: &[u8],
-    start: usize,
-    open: u8,
-    close: u8,
-) -> Option<(usize, usize)> {
-    if start >= bytes.len() || bytes[start] != open {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let escaped = (open == b'{' || open == b'[') && is_escaped_by_backslashes(bytes, i);
-        if !escaped {
-            if b == open {
-                depth += 1;
-            } else if b == close {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((start, i + 1));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Parse a TeX delimited optional argument (`[...]` or `(...)`) closing at the first unescaped
 /// `close` at `{...}` brace depth 0, returning the inner `(start + 1, close_pos)` byte span.
 pub(crate) fn parse_tex_delim_arg_at_brace_zero(
@@ -217,7 +186,7 @@ fn try_mask_tex_verbatim_env(src: &str, i: usize, out: &mut [u8]) -> Option<usiz
     if j >= len || bytes[j] != b'{' {
         return None;
     }
-    let (_, close_excl) = parse_balanced_group(bytes, j, b'{', b'}')?;
+    let close_excl = find_balanced_delim_end(bytes, j, b'{', b'}')?;
     let env = src[j + 1..close_excl - 1].trim();
     if !matches!(env, "verbatim" | "verbatim*" | "comment" | "lstlisting") {
         return None;
@@ -377,23 +346,13 @@ pub(crate) fn mask_typst_math_and_escapes(masked_bytes: &[u8]) -> Vec<u8> {
 
 /// Strip TeX `%` comments to end-of-line while preserving escaped `\%` and line-break `\\`.
 pub(crate) fn strip_tex_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for line in s.replace("\r\n", "\n").split_inclusive('\n') {
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                out.push(c);
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            } else if c == '%' {
-                if line.ends_with('\n') {
-                    out.push('\n');
-                }
-                break;
-            } else {
-                out.push(c);
-            }
+    let normalized = s.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for line in normalized.split_inclusive('\n') {
+        let stripped = strip_tex_comment_line(line);
+        out.push_str(stripped);
+        if line.ends_with('\n') && !stripped.ends_with('\n') {
+            out.push('\n');
         }
     }
     out

@@ -1,5 +1,5 @@
 use crate::katex_lint::{
-    advance_code_or_fence, is_escaped_backslash_parity, scan_markdown_math_spans,
+    ScannedMathSpan, advance_code_or_fence, is_escaped_backslash_parity, scan_markdown_math_spans,
 };
 pub use crate::katex_lint::{
     lint_card_markdown_file, lint_katex_conventions, lint_note_markdown_file,
@@ -679,33 +679,14 @@ fn percent_encode_asset_segment(seg: &str) -> String {
     out
 }
 
-fn validate_note_figure_rel(dest: &str) -> Option<&str> {
-    let rel = dest
-        .trim()
+fn validate_note_asset_rel<'a>(dest: &'a str, prefix: &str, allow_slash: bool) -> Option<&'a str> {
+    let trimmed = dest.trim();
+    let rel = trimmed
         .strip_prefix("./")
-        .unwrap_or(dest.trim())
-        .strip_prefix("figures/")?;
+        .unwrap_or(trimmed)
+        .strip_prefix(prefix)?;
     if rel.is_empty()
-        || rel.contains("..")
-        || rel.contains('%')
-        || rel.contains('\\')
-        || rel.contains('?')
-        || rel.contains('#')
-        || rel.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
-        return None;
-    }
-    Some(rel)
-}
-
-fn validate_note_script_rel(dest: &str) -> Option<&str> {
-    let rel = dest
-        .trim()
-        .strip_prefix("./")
-        .unwrap_or(dest.trim())
-        .strip_prefix("scripts/")?;
-    if rel.is_empty()
-        || rel.contains('/')
+        || (!allow_slash && rel.contains('/'))
         || rel.contains("..")
         || rel.contains('%')
         || rel.contains('\\')
@@ -838,7 +819,7 @@ fn try_extract_standalone_script_para<'a>(
     let Event::Start(Tag::Link { dest_url, .. }) = events.get(start_idx + 1)? else {
         return None;
     };
-    let rel = validate_note_script_rel(dest_url)?.to_string();
+    let rel = validate_note_asset_rel(dest_url, "scripts/", false)?.to_string();
     let mut label = String::new();
     let mut j = start_idx + 2;
     while j < events.len() {
@@ -880,7 +861,7 @@ fn rewrite_note_figure_events<'a>(
                 title,
                 id,
             }) => {
-                if let Some(rel) = validate_note_script_rel(dest_url) {
+                if let Some(rel) = validate_note_asset_rel(dest_url, "scripts/", false) {
                     let rel_owned = rel.to_string();
                     let mut label = String::new();
                     idx += 1;
@@ -939,9 +920,11 @@ fn rewrite_note_figure_events<'a>(
                 idx += 1;
             }
             Event::Start(Tag::Image { dest_url, .. })
-                if validate_note_figure_rel(dest_url).is_some() =>
+                if validate_note_asset_rel(dest_url, "figures/", true).is_some() =>
             {
-                let rel_owned = validate_note_figure_rel(dest_url).unwrap_or("").to_string();
+                let rel_owned = validate_note_asset_rel(dest_url, "figures/", true)
+                    .unwrap_or("")
+                    .to_string();
                 let mut caption = String::new();
                 let mut depth = 1usize;
                 idx += 1;
@@ -1232,6 +1215,38 @@ fn match_top_level_math_env(src: &str, start: usize) -> Option<usize> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectedSpanKind {
+    Math,
+    Code,
+}
+
+fn next_protected_span(
+    src: &str,
+    i: usize,
+    spans: &[ScannedMathSpan],
+    span_idx: &mut usize,
+    fence: &mut Option<(u8, usize)>,
+) -> Option<(ProtectedSpanKind, usize)> {
+    while *span_idx < spans.len() && spans[*span_idx].start < i {
+        *span_idx += 1;
+    }
+    if *span_idx < spans.len() && i == spans[*span_idx].start {
+        let end = spans[*span_idx].end;
+        *span_idx += 1;
+        return Some((ProtectedSpanKind::Math, end));
+    }
+    if let Some(next_i) = advance_code_or_fence(src, i, fence) {
+        return Some((ProtectedSpanKind::Code, next_i));
+    }
+    if !is_escaped_backslash_parity(src.as_bytes(), i)
+        && let Some(env_end) = match_top_level_math_env(src, i)
+    {
+        return Some((ProtectedSpanKind::Math, env_end));
+    }
+    None
+}
+
 fn protect_math_and_wikilinks(
     src: &str,
     sentinel: &str,
@@ -1249,42 +1264,21 @@ fn protect_math_and_wikilinks(
     let mut fence: Option<(u8, usize)> = None;
 
     while i < n {
-        if span_idx < spans.len() && i == spans[span_idx].start {
-            let sp = &spans[span_idx];
-            let idx = math_slots.len();
-            let raw = &src[sp.start..sp.end];
-            let collapsed_nls = raw.bytes().filter(|&b| b == b'\n').count();
-            if collapsed_nls > 0 {
-                nl_deltas.push((out.len(), collapsed_nls));
+        if let Some((kind, end)) = next_protected_span(src, i, &spans, &mut span_idx, &mut fence) {
+            match kind {
+                ProtectedSpanKind::Math => {
+                    let idx = math_slots.len();
+                    let raw = &src[i..end];
+                    let collapsed_nls = raw.bytes().filter(|&b| b == b'\n').count();
+                    if collapsed_nls > 0 {
+                        nl_deltas.push((out.len(), collapsed_nls));
+                    }
+                    math_slots.push((raw.to_string(), escape_html(raw)));
+                    out.push_str(&format!("{sentinel}M{idx}E"));
+                }
+                ProtectedSpanKind::Code => out.push_str(&src[i..end]),
             }
-            math_slots.push((raw.to_string(), escape_html(raw)));
-            out.push_str(&format!("{sentinel}M{idx}E"));
-            i = sp.end;
-            span_idx += 1;
-            continue;
-        }
-        while span_idx < spans.len() && spans[span_idx].start < i {
-            span_idx += 1;
-        }
-
-        if let Some(next_i) = advance_code_or_fence(src, i, &mut fence) {
-            out.push_str(&src[i..next_i]);
-            i = next_i;
-            continue;
-        }
-
-        if !is_escaped_backslash_parity(bytes, i)
-            && let Some(env_end) = match_top_level_math_env(src, i)
-        {
-            let idx = math_slots.len();
-            let raw = &src[i..env_end];
-            let collapsed_nls = raw.bytes().filter(|&b| b == b'\n').count();
-            if collapsed_nls > 0 {
-                nl_deltas.push((out.len(), collapsed_nls));
-            }
-            math_slots.push((raw.to_string(), escape_html(raw)));
-            out.push_str(&format!("{sentinel}M{idx}E"));
-            i = env_end;
+            i = end;
             continue;
         }
 
@@ -1340,25 +1334,9 @@ pub fn extract_trail_refs(raw: &str) -> Vec<String> {
     let mut fence: Option<(u8, usize)> = None;
 
     while i < n {
-        if span_idx < spans.len() && i == spans[span_idx].start {
+        if let Some((_, end)) = next_protected_span(body, i, &spans, &mut span_idx, &mut fence) {
             prose.push(' ');
-            i = spans[span_idx].end;
-            span_idx += 1;
-            continue;
-        }
-        while span_idx < spans.len() && spans[span_idx].start < i {
-            span_idx += 1;
-        }
-        if let Some(next_i) = advance_code_or_fence(body, i, &mut fence) {
-            prose.push(' ');
-            i = next_i;
-            continue;
-        }
-        if !is_escaped_backslash_parity(bytes, i)
-            && let Some(env_end) = match_top_level_math_env(body, i)
-        {
-            prose.push(' ');
-            i = env_end;
+            i = end;
             continue;
         }
         if body[i..].starts_with("[[")
@@ -1850,5 +1828,56 @@ mod tests {
         // Math-safe ref extraction skips math matrices and power series.
         let refs = extract_trail_refs(md);
         assert_eq!(refs, vec!["dead-one".to_string()]);
+    }
+
+    #[test]
+    fn protected_span_scanner_preserves_asymmetric_wikilinks_and_catches_up_after_math_env() {
+        // 1. Unresolved `[[foo $x$]]` falls through so `$x$` stays math-protected.
+        let mut math_slots = Vec::new();
+        let mut wiki_slots = Vec::new();
+        let mut nl_deltas = Vec::new();
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "scan", "t1", VerificationMode::Informal).unwrap();
+        let ws = Workspace::load(dir.path()).unwrap();
+        let ctx = WikiCtx {
+            ws: &ws,
+            active_thread: "t1",
+            eval: None,
+            active_deps: &[],
+            interactive_peeks: false,
+            active_spool_mount: None,
+        };
+        let protected = protect_math_and_wikilinks(
+            "See [[foo $x$]] here.",
+            "ZZ",
+            Some(ctx),
+            &mut math_slots,
+            &mut wiki_slots,
+            &mut nl_deltas,
+        );
+        assert_eq!(math_slots.len(), 1);
+        assert_eq!(math_slots[0].0, "$x$");
+        assert!(protected.contains("[[foo ZZM0E]]"));
+
+        // 2. Invalid `[[invalid DEF:foo]]` is consumed in extract_trail_refs so `DEF:foo` does not leak.
+        assert!(extract_trail_refs("Note [[invalid DEF:foo]] text.").is_empty());
+
+        // 3. Math span `$b$` immediately after `\end{align}` (which contained `$a$`) stays protected.
+        let mut math_slots2 = Vec::new();
+        let mut wiki_slots2 = Vec::new();
+        let mut nl_deltas2 = Vec::new();
+        let env_then_math = "\\begin{align}\n$a$\n\\end{align}$b$";
+        let out2 = protect_math_and_wikilinks(
+            env_then_math,
+            "ZZ",
+            None,
+            &mut math_slots2,
+            &mut wiki_slots2,
+            &mut nl_deltas2,
+        );
+        assert_eq!(out2, "ZZM0EZZM1E");
+        assert_eq!(math_slots2.len(), 2);
+        assert_eq!(math_slots2[1].0, "$b$");
+        assert!(extract_trail_refs("\\begin{align}\n$a$\n\\end{align}$[[T]]$").is_empty());
     }
 }
