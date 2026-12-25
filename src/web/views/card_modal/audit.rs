@@ -1169,7 +1169,6 @@ pub(super) fn render_lean_panel(ctx: &CardModalCtx<'_>) -> String {
     };
     let lf_esc = escape_html(lf);
     let src_res = crate::workspace::safe_join(&ctx.td.dir, lf)
-        .or_else(|_| crate::workspace::safe_join(&ctx.ws.root, lf))
         .and_then(|p| std::fs::read_to_string(&p).map_err(Into::into));
 
     let (status_tone, status_lbl, code_html) = match src_res {

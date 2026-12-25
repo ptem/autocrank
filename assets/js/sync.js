@@ -1,13 +1,8 @@
 (function () {
-  function copySyncCmd(btn, text) {
-    if (!btn) return;
-    window.Autocrank.copyText(btn, text, "Copied", 1400);
-  }
-
   document.addEventListener("click", function (ev) {
     var btn = ev.target && ev.target.closest ? ev.target.closest("[data-copy-cmd]") : null;
     if (!btn) return;
-    copySyncCmd(btn, btn.getAttribute("data-copy-cmd") || "");
+    window.Autocrank.copyText(btn, btn.getAttribute("data-copy-cmd") || "", "Copied", 1400);
   });
 
   (function () {

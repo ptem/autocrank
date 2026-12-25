@@ -2379,9 +2379,16 @@ async fn library_suspect_guard_clear_flags_state_etag_and_unicode_search() {
     let susp_path = root.join("library/excerpts/spec25/suspect-bound.md");
     let susp_raw = fs::read_to_string(&susp_path).unwrap();
     let susp_sha = crate::merkle::sha256_bytes(susp_raw.as_bytes());
+    let susp_err =
+        crate::library::save_excerpt_raw(root, &sid, "suspect-bound", &susp_raw, &susp_sha, true)
+            .expect_err("save_excerpt_raw must reject want_verify=true on suspect excerpts");
     assert!(
-        crate::library::save_excerpt_raw(root, &sid, "suspect-bound", &susp_sha, &susp_raw, true)
-            .is_err()
+        matches!(
+            susp_err,
+            crate::library::SaveExcerptError::BadInput(ref msg)
+                if msg.to_ascii_lowercase().contains("suspect")
+        ),
+        "expected BadInput mentioning suspect, got: {susp_err:?}"
     );
     let (v_all_n, _) = crate::library::verify_all_source_excerpts(root, &sid).unwrap();
     assert_eq!(v_all_n, 1);

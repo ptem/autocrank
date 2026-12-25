@@ -352,7 +352,6 @@ pub fn render_signoff_modal_fragment(
     ws_eval: &WorkspaceEvaluation,
     scope: SignoffModalScope<'_>,
     mode: AccessMode,
-    _csrf_token: &str,
 ) -> String {
     match scope {
         SignoffModalScope::Card { thread, card } => {

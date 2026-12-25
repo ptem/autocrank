@@ -7,7 +7,7 @@ use crate::web::types::{
     percent_encode_query,
 };
 use crate::workspace::{ThreadData, Workspace};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -276,23 +276,19 @@ pub(super) fn collect_lab_touchpoints(
     let mut warnings = Vec::new();
     let mut cards = Vec::new();
     let mut notations = Vec::new();
-    let mut dedup: BTreeMap<String, ()> = BTreeMap::new();
 
     for (t_slug, c_slug) in &seen_cards {
         let Some(doc) = ws.card(t_slug, c_slug) else {
             continue;
         };
         let key = format!("{t_slug}/{c_slug}");
-        if dedup.insert(key.clone(), ()).is_some() {
-            continue;
-        }
         let st = ws_eval
             .threads
             .get(t_slug)
             .and_then(|te| te.states.get(c_slug));
         let status_lbl = st.map(|s| s.label.as_str()).unwrap_or("draft");
         let href = format!("/t/{}/c/{}", escape_html(t_slug), escape_html(c_slug));
-        let peek = Some(format!("{}/{}", escape_html(t_slug), escape_html(c_slug)));
+        let peek = Some(format!("{t_slug}/{c_slug}"));
         let is_dead = doc.frontmatter.kind == CardKind::DeadEnd;
         let is_bad = st.is_some_and(|s| {
             s.has_failed_check

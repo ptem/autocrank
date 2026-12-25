@@ -60,16 +60,29 @@ impl LibraryExportCatalog {
             );
         }
         for src in &mut snap.sources {
+            src.standing_assumptions_html = src
+                .standing_assumptions_html
+                .as_deref()
+                .map(|h| rewrite_html_links(h, depth));
             for c in &mut src.used_by {
                 c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
             }
             for ex in &mut src.excerpts {
+                ex.standing_assumptions_html = ex
+                    .standing_assumptions_html
+                    .as_deref()
+                    .map(|h| rewrite_html_links(h, depth));
                 for c in &mut ex.used_by {
                     c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
                 }
                 for c in &mut ex.audited_by {
                     c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
                 }
+            }
+        }
+        for sp in &mut snap.cited_spools {
+            for c in &mut sp.used_by {
+                c.href = format!("{prefix}t/{}/c/{}/index.html", c.thread, c.card);
             }
         }
         self.depth_snapshots

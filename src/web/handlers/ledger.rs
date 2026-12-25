@@ -1,7 +1,7 @@
 use crate::refactor::promote_convention;
 use crate::web::http::{
-    FlashQuery, form_error_response, load_ws, load_ws_cached, require_thread, save_err_response,
-    save_ok_response, verify_mutation, verify_mutation_json, wants_json,
+    FlashQuery, form_error_response, load_ws, load_ws_api, load_ws_cached, require_thread,
+    save_err_response, save_ok_response, verify_mutation, verify_mutation_json, wants_json,
 };
 use crate::web::state::AppState;
 use crate::web::types::percent_encode_query;
@@ -358,9 +358,17 @@ pub async fn delete_convention_handler(
             "Convention key is required",
         );
     }
-    let ws = match load_ws(&state).await {
-        Ok(ws) => ws,
-        Err(resp) => return resp,
+    let is_json = wants_json(&headers);
+    let ws = if is_json {
+        match load_ws_api(&state).await {
+            Ok(ws) => ws,
+            Err(resp) => return resp,
+        }
+    } else {
+        match load_ws(&state).await {
+            Ok(ws) => ws,
+            Err(resp) => return resp,
+        }
     };
     if let Err(resp) = require_thread(&ws, &thread) {
         return resp;
@@ -373,6 +381,11 @@ pub async fn delete_convention_handler(
         remove_convention(&state.root, &thread, key)
     };
     match res {
+        Ok(out) if is_json => axum::Json(serde_json::json!({
+            "ok": true,
+            "reverted_override": out.reverted_override,
+        }))
+        .into_response(),
         Ok(out) if out.reverted_override => Redirect::to(&format!(
             "/t/{thread}/ledger?msg=Reverted%20override%20to%20shared#shared-conv-{}",
             percent_encode_query(key)

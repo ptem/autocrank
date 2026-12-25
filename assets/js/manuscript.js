@@ -876,12 +876,14 @@
       if (!ta) return Promise.resolve();
       var stEl = blk.querySelector('[data-ms-prose-status="' + CSS.escape(proseId) + '"]');
       if (stEl) stEl.textContent = "saving...";
+      var savedText = ta.value;
       return ctx.postJson("/manuscript/" + encodeURIComponent(ctx.getSlug()) + "/prose/save", {
         prose_id: proseId,
-        text: ta.value,
+        text: savedText,
         expected_source_sha256: ctx.getSourceSha()
       }).then(function (res) {
         if (res.ok && res.body) {
+          ta.dataset.msOrigText = savedText;
           if (res.body.source_sha256) ctx.setSourceSha(res.body.source_sha256);
           if (res.body.history) ctx.syncHistory(res.body.history);
           window.Autocrank.dirtyScope("manuscript", !!shell.querySelector('.is-editing:not([data-ms-prose-id="' + CSS.escape(proseId) + '"])'));

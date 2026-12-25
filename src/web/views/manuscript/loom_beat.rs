@@ -348,20 +348,13 @@ pub(super) fn render_card_beat(
         }
     };
 
-    let body_sig = crate::merkle::sha256_bytes(
-        format!(
-            "{}|{}|{}|{}",
-            slot.mode.as_str(),
-            slot.current_statement_tex,
-            slot.current_proof_tex,
-            has_deferred_proof
-        )
-        .as_bytes(),
-    )[..12]
-        .to_string();
-
     let eval_opt = ctx.slot_evals.get(&slot.slot);
     let audit_bar = render_slot_audit_bar(slot, eval_opt, ctx.mode, ctx.has_drivers);
+
+    let body_sig = crate::merkle::sha256_bytes(
+        format!("{stmt_html}\0{proof_divider}\0{proof_html}\0{audit_bar}").as_bytes(),
+    )[..12]
+        .to_string();
 
     // Focused footer band: highlight-only USES pin chips, USED BY chips, order-knot Fix button, missing dep button.
     let footer_html = render_focused_footer(ctx, ckey, idx, slot);

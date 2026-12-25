@@ -119,13 +119,9 @@ pub(super) fn render_char_cap_ctrl(
         .unwrap_or_default();
     let cur_str = cur.map(|n| n.to_string()).unwrap_or_default();
     let btn = |val: &str, lbl: &str, active: bool| -> String {
-        let cls = if active {
-            "settings-seg-btn active"
-        } else {
-            "settings-seg-btn"
-        };
+        let cls = if active { r#" class="active""# } else { "" };
         format!(
-            r#"<button type="button" class="{cls}" data-cap-preset="{val}">{}</button>"#,
+            r#"<button type="button"{cls} data-cap-preset="{val}">{}</button>"#,
             escape_html(lbl)
         )
     };
@@ -138,7 +134,7 @@ pub(super) fn render_char_cap_ctrl(
         btn("0", "Unlimited", cur == Some(0)),
     );
     format!(
-        r#"<div class="settings-cap-ctrl" data-cap-ctrl="1"><div class="settings-seg-bar" role="group" aria-label="Manuscript audit character cap presets">{btns}</div><input type="text" inputmode="numeric" class="settings-cap-input mono" name="manuscript_char_cap"{fa} value="{cur_val}" placeholder="{ph}" aria-label="Manuscript audit character cap (0 for unlimited)" data-cap-input="1" /></div>"#,
+        r#"<div class="settings-cap-ctrl" data-cap-ctrl="1"><div class="seg seg-sm" role="group" aria-label="Manuscript audit character cap presets">{btns}</div><input type="text" inputmode="numeric" class="settings-cap-input mono" name="manuscript_char_cap"{fa} value="{cur_val}" placeholder="{ph}" aria-label="Manuscript audit character cap (0 for unlimited)" data-cap-input="1" /></div>"#,
         cur_val = escape_html(&cur_str),
         ph = escape_html(placeholder),
     )
@@ -587,7 +583,7 @@ fn render_settings_shell_inner(
     </div>
     <div class="settings-topbar-right">
       <div class="settings-scope-wrap" data-settings-scope-wrap="1"{scope_hidden}>
-        <div class="settings-scope-bar" aria-label="Settings scope">
+        <div class="seg seg-sm" aria-label="Settings scope">
           <a href="/settings?t={slug}&amp;section={sec}&amp;scope=global" class="{global_cls}" data-settings-scope="global">Global</a>
           <a href="/settings?t={slug}&amp;section={sec}&amp;scope=repo" class="{repo_cls}" data-settings-scope="repo">This repo{ovr_count_html}</a>
         </div>

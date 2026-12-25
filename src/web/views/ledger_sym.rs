@@ -267,9 +267,10 @@ pub(super) fn substitute_tex_arg_placeholders(e: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            preview.push(bytes[i] as char);
-            preview.push(bytes[i + 1] as char);
-            i += 2;
+            preview.push('\\');
+            let next_ch = e[i + 1..].chars().next().unwrap_or(' ');
+            preview.push(next_ch);
+            i += 1 + next_ch.len_utf8();
         } else if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'#' {
             preview.push_str("##");
             i += 2;
@@ -338,5 +339,13 @@ mod tests {
         assert_eq!(html.matches(r#"<div class="conv-sym-line">"#).count(), 2);
         assert!(html.contains("$G_k(q, u)$"));
         assert!(html.contains("$F_k(q, u)$"));
+    }
+
+    #[test]
+    fn substitute_tex_arg_placeholders_handles_non_ascii_after_backslash() {
+        assert_eq!(
+            substitute_tex_arg_placeholders(r"\α + #1 + \ #2"),
+            r"\α + {\bullet} + \ {\bullet}"
+        );
     }
 }

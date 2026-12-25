@@ -35,7 +35,6 @@ pub(super) fn render_inline_code(s: &str) -> String {
     out
 }
 
-/// Conflict-safe `/sync` page. Renders inside the full `page_shell` whenever `Workspace::load`
 fn render_sync_bar(
     status: &crate::sync::SyncStatus,
     conflict_views: &[SyncConflictView],

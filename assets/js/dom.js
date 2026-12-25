@@ -109,10 +109,25 @@
   function postForm(url, params, opts) {
     var o = opts || {};
     var body = new URLSearchParams();
-    Object.keys(params || {}).forEach(function (k) {
-      if (params[k] !== undefined && params[k] !== null) body.set(k, String(params[k]));
-    });
-    var csrf = o.csrf != null ? o.csrf : (params && params.csrf != null ? params.csrf : undefined);
+    var isSearchParams = typeof URLSearchParams !== "undefined" && params instanceof URLSearchParams;
+    var isFormData = typeof FormData !== "undefined" && params instanceof FormData;
+    if (isSearchParams) {
+      params.forEach(function (v, k) {
+        if (v !== undefined && v !== null) body.append(k, String(v));
+      });
+    } else if (isFormData) {
+      params.forEach(function (v, k) {
+        if (v !== undefined && v !== null) body.append(k, String(v));
+      });
+    } else {
+      Object.keys(params || {}).forEach(function (k) {
+        if (params[k] !== undefined && params[k] !== null) body.set(k, String(params[k]));
+      });
+    }
+    var paramCsrf = (isSearchParams || isFormData)
+      ? params.get("csrf")
+      : (params && params.csrf != null ? params.csrf : null);
+    var csrf = o.csrf != null ? o.csrf : (paramCsrf != null ? paramCsrf : undefined);
     var headers = csrfHeaders(csrf, Object.assign({ "Content-Type": "application/x-www-form-urlencoded" }, o.headers));
     return fetch(url, { method: "POST", headers: headers, body: body.toString(), signal: o.signal }).then(function (resp) {
       return resp.text().then(function (txt) {
@@ -404,6 +419,99 @@
     return out;
   }
 
+  function bindPanZoom(opts) {
+    var vp = opts.vp;
+    var stage = opts.stage;
+    var minScale = opts.minScale != null ? opts.minScale : 0.1;
+    var maxScale = opts.maxScale != null ? opts.maxScale : 2.2;
+    var dragging = false, startX = 0, startY = 0, origTx = 0, origTy = 0, moved = false, resetTimer = 0;
+
+    function apply() {
+      var st = opts.getState();
+      stage.style.transform =
+        "translate(" + st.tx.toFixed(1) + "px," + st.ty.toFixed(1) + "px) scale(" + st.scale.toFixed(4) + ")";
+      var pct = typeof opts.getZoomPctEl === "function" ? opts.getZoomPctEl() : opts.zoomPctEl;
+      if (pct) pct.textContent = Math.round(st.scale * 100) + "%";
+    }
+
+    function zoomAt(factor, cx, cy) {
+      var st = opts.getState();
+      var next = Math.min(maxScale, Math.max(minScale, st.scale * factor));
+      var ratio = next / st.scale;
+      opts.setState({
+        tx: cx - (cx - st.tx) * ratio,
+        ty: cy - (cy - st.ty) * ratio,
+        scale: next
+      });
+      apply();
+    }
+
+    vp.addEventListener("mousedown", function (ev) {
+      if (resetTimer) {
+        clearTimeout(resetTimer);
+        resetTimer = 0;
+      }
+      moved = false;
+      if (ev.button !== 0) return;
+      if (opts.isPanIgnored && opts.isPanIgnored(ev)) return;
+      var st = opts.getState();
+      dragging = true;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      origTx = st.tx;
+      origTy = st.ty;
+      if (opts.panClass) vp.classList.add(opts.panClass);
+    });
+    window.addEventListener("mousemove", function (ev) {
+      if (!dragging) return;
+      var dx = ev.clientX - startX;
+      var dy = ev.clientY - startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+      var st = opts.getState();
+      opts.setState({ tx: origTx + dx, ty: origTy + dy, scale: st.scale });
+      apply();
+    });
+    window.addEventListener("mouseup", function () {
+      if (!dragging) return;
+      dragging = false;
+      if (opts.panClass) vp.classList.remove(opts.panClass);
+      if (moved) {
+        resetTimer = setTimeout(function () {
+          moved = false;
+          resetTimer = 0;
+        }, 0);
+      }
+    });
+    vp.addEventListener(
+      "wheel",
+      function (ev) {
+        if (opts.isWheelIgnored && opts.isWheelIgnored(ev)) return;
+        if (opts.isWheelScrollBox && opts.isWheelScrollBox(ev)) return;
+        ev.preventDefault();
+        if (ev.ctrlKey || ev.metaKey) {
+          if (!ev.deltaY) return;
+          var r = vp.getBoundingClientRect();
+          var factor = ev.deltaMode !== 0
+            ? (ev.deltaY < 0 ? 1.12 : 0.89)
+            : Math.exp(-Math.max(-60, Math.min(60, ev.deltaY)) * 0.01);
+          zoomAt(factor, ev.clientX - r.left, ev.clientY - r.top);
+        } else {
+          var mult = ev.deltaMode === 1 ? 28 : (ev.deltaMode === 2 ? 240 : 1);
+          var st = opts.getState();
+          opts.setState({ tx: st.tx - ev.deltaX * mult, ty: st.ty - ev.deltaY * mult, scale: st.scale });
+          apply();
+        }
+      },
+      { passive: false }
+    );
+
+    return {
+      apply: apply,
+      zoomAt: zoomAt,
+      wasDragged: function () { return moved; }
+    };
+  }
+
   window.Autocrank.dom = {
     esc: esc,
     byId: byId,
@@ -412,6 +520,7 @@
     copyText: copyText,
     bindDialog: bindDialog,
     bindDragHandle: bindDragHandle,
+    bindPanZoom: bindPanZoom,
     createLruCache: createLruCache,
     diffLines: diffLines,
     csrf: csrf,

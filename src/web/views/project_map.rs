@@ -63,20 +63,9 @@ pub fn render_board_scope_hud(
     if ws.threads.len() <= 1 {
         return String::new();
     }
-    let slug_esc = escape_html(active_slug);
-    let (this_href, active_href, map_href) = if mode.is_static_export() {
-        (
-            format!("/t/{slug_esc}/graph"),
-            "/graph".to_string(),
-            "/graph/map".to_string(),
-        )
-    } else {
-        (
-            urls::thread_board_url(active_slug),
-            urls::active_threads_board_url().to_string(),
-            urls::project_map_url().to_string(),
-        )
-    };
+    let this_href = urls::thread_board_url(active_slug);
+    let active_href = urls::active_threads_board_url();
+    let map_href = urls::project_map_url();
     let c_this = if zoom == BoardZoomLevel::ThisThread {
         " is-active"
     } else {
@@ -174,8 +163,8 @@ pub fn render_board_scope_hud(
       {extra}
     </div>"#,
         this_href_e = escape_html(&this_href),
-        active_href_e = escape_html(&active_href),
-        map_href_e = escape_html(&map_href),
+        active_href_e = escape_html(active_href),
+        map_href_e = escape_html(map_href),
     )
 }
 

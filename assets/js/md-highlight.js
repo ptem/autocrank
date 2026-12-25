@@ -251,7 +251,6 @@
       if (fenceM) {
         var mark = fenceM[2].charAt(0);
         var minLen = fenceM[2].length;
-        var closeStart = -1;
         var closeEnd = -1;
         var fPos = hasNl ? segEnd + 1 : len;
         while (fPos < len) {
@@ -259,7 +258,6 @@
           var fEnd = fNl === -1 ? len : fNl;
           var fLine = text.slice(fPos, fEnd).trim();
           if (fLine.length >= minLen && fLine.charAt(0) === mark && new RegExp("^" + mark + "{" + minLen + ",}\\s*$").test(fLine)) {
-            closeStart = fPos;
             closeEnd = fEnd;
             break;
           }

@@ -128,7 +128,7 @@
           i += 2;
           continue;
         }
-        if (mathKind === "$$" && ch === "$" && text[i + 1] === "$") {
+        if (mathKind === "$$" && ch === "$" && i + 1 < limit && text[i + 1] === "$") {
           mathKind = null; i += 2; continue;
         }
         if (mathKind === "$" && ch === "$") {
@@ -138,10 +138,10 @@
         continue;
       }
 
-      if (ch === "$" && text[i + 1] === "$") {
+      if (ch === "$" && i + 1 < limit && text[i + 1] === "$") {
         mathKind = "$$"; i += 2; continue;
       }
-      if (ch === "$" && (i === 0 || text[i - 1] !== "\\")) {
+      if (ch === "$") {
         mathKind = "$"; i++; continue;
       }
       if (ch === "\\" && i + 1 < limit) {
@@ -503,6 +503,7 @@
 
     function adoptSymbolInBackground(ta, it, startPos, insertedText, aliasOverride) {
       var cfg = window.Autocrank.shellConfig || {};
+      var mode = detectEditorMode(ta);
       var th = activeThreadFor(ta);
       if (!th || !it.mount || !it.stem || !window.Autocrank.csrf) return;
       var payload = { mount: it.mount, stem: it.stem };
@@ -533,11 +534,14 @@
             ta,
             "\\" + conflictKey + " already exists locally with a different definition.",
             function () {
-              var newText = insertedText.charAt(0) === "\\" ? ("\\" + alias) : alias;
+              var arity = typeof it.arity === "number" ? it.arity : detectTexArity(it.tex || "");
+              var insObj = mode === "typst"
+                ? { insert: alias, cursorBack: 0 }
+                : formatMacroInsert("\\" + alias, arity, false);
               if (ta && ta.value.slice(startPos, startPos + insertedText.length) === insertedText) {
-                insertTextareaText(ta, startPos, startPos + insertedText.length, newText, 0);
+                insertTextareaText(ta, startPos, startPos + insertedText.length, insObj.insert, insObj.cursorBack);
               }
-              adoptSymbolInBackground(ta, it, startPos, newText, alias);
+              adoptSymbolInBackground(ta, it, startPos, insObj.insert, alias);
             },
             "Adopt as \\" + alias
           );
@@ -556,8 +560,9 @@
           }
         }
         showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to threads/" + th + "/conventions.toml", function () {
-          if (ta && it.tex && ta.value.slice(startPos, startPos + insertedText.length) === insertedText) {
-            insertTextareaText(ta, startPos, startPos + insertedText.length, it.tex, 0);
+          var undoRaw = mode === "typst" ? it.typst : it.tex;
+          if (ta && undoRaw && ta.value.slice(startPos, startPos + insertedText.length) === insertedText) {
+            insertTextareaText(ta, startPos, startPos + insertedText.length, undoRaw, 0);
           }
           if (th && data.key && window.Autocrank.csrf) {
             var body = new URLSearchParams({ csrf: window.Autocrank.csrf, scope: "thread", key: data.key });
@@ -565,13 +570,26 @@
               method: "POST",
               headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
               body: body.toString()
-            }).then(function () {
-              if (window.Autocrank.macros) delete window.Autocrank.macros["\\" + data.key];
-              if (cfg.symbolOrigins) delete cfg.symbolOrigins["\\" + data.key];
-              if (ta && ta.isConnected) {
-                try { ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
+            }).then(function (r) {
+              var redirectedSync = r.redirected && /\/sync(?:$|[?#])/.test(r.url);
+              if (redirectedSync) {
+                throw new Error("Could not remove \\" + data.key + " while a Git merge conflict is active.");
               }
-            }).catch(function () {});
+              return window.Autocrank.dom.parseJsonResponse(r).then(function (res) {
+                if (!res.ok) {
+                  throw new Error(
+                    (res.body && res.body.error) || ("Could not remove \\" + data.key + " from conventions.toml")
+                  );
+                }
+                if (window.Autocrank.macros) delete window.Autocrank.macros["\\" + data.key];
+                if (cfg.symbolOrigins) delete cfg.symbolOrigins["\\" + data.key];
+                if (ta && ta.isConnected) {
+                  try { ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
+                }
+              });
+            }).catch(function (err) {
+              showAcToast(ta, (err && err.message) || ("Could not remove \\" + data.key + " from conventions.toml"));
+            });
           }
         });
       }).catch(function (err) {
@@ -631,6 +649,8 @@
             mount: s.mount || "",
             stem: s.stem,
             tex: s.tex || "",
+            typst: s.typst || "",
+            arity: arity,
             spoolDef: s.definition || "",
             alreadyAdopted: !!s.already_adopted,
             adoptionStatus: s.adoption_status || (s.already_adopted ? "matched" : "none"),
@@ -725,6 +745,7 @@
           var items = buildAtItems(data, mode, trig.inMath);
           if (!items.length) {
             if (!trig.q) { close(); return; }
+            state.conflictMode = false;
             state.ta = ta;
             state.kind = trig.inMath ? "at-symbol" : "at-item";
             state.header = trig.inMath ? "SYMBOLS (@)" : "SPOOL REFS (@)";
@@ -798,6 +819,9 @@
       var localDesc = it.localTex || it.localDef || "(custom local definition)";
       var spoolDesc = it.tex || it.spoolDef || ("\\" + it.stem);
       var destNote = th ? ("Saves to <code>threads/" + escHtml(th) + "/conventions.toml</code>") : "";
+      var rawInsertVal = mode === "typst" ? it.typst : it.tex;
+      var rawBtnLabel = mode === "typst" ? "Insert raw Typst" : "Insert raw TeX";
+      var arity = typeof it.arity === "number" ? it.arity : detectTexArity(it.tex || "");
       pop.innerHTML = '<div class="ms-pop-head mono">CONFLICT ON \\' + escHtml(it.stem) + ' (@' + escHtml(it.mount) + ')</div>'
         + '<div class="ac-conflict-card">'
         + '<div class="ac-conflict-row"><span class="mono small muted">Local</span><code class="mono small truncate">' + escHtml(localDesc) + '</code></div>'
@@ -808,7 +832,7 @@
         + '<div class="small t-err" data-ac-conflict-err="1" hidden></div>'
         + '<div class="ac-conflict-acts">'
         + '<button type="button" class="ctrl-xs primary" data-ac-conflict-act="alias">Adopt alias</button>'
-        + (it.tex ? '<button type="button" class="ctrl-xs" data-ac-conflict-act="raw">Insert raw TeX</button>' : '')
+        + (rawInsertVal ? ('<button type="button" class="ctrl-xs" data-ac-conflict-act="raw">' + rawBtnLabel + '</button>') : '')
         + '<button type="button" class="ctrl-xs ghost" data-ac-conflict-act="cancel">Cancel</button>'
         + '</div></div>';
       pop.hidden = false;
@@ -828,10 +852,12 @@
           if (errEl) { errEl.hidden = false; errEl.textContent = "TeX macro names must use ASCII letters only, e.g. " + defAlias + "."; }
           return;
         }
-        var insTxt = mode === "typst" ? raw : ("\\" + raw);
+        var insObj = mode === "typst"
+          ? { insert: raw, cursorBack: 0 }
+          : formatMacroInsert("\\" + raw, arity, false);
         if (!th || !window.Autocrank.csrf) {
           close();
-          insertTextareaText(ta, startPos, endPos, insTxt, 0);
+          insertTextareaText(ta, startPos, endPos, insObj.insert, insObj.cursorBack);
           return;
         }
         if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
@@ -861,7 +887,7 @@
             }
           }
           close();
-          insertTextareaText(ta, startPos, endPos, insTxt, 0);
+          insertTextareaText(ta, startPos, endPos, insObj.insert, insObj.cursorBack);
           showAcToast(ta, "Added \\" + data.key + " from @" + it.mount + " to threads/" + th + "/conventions.toml");
         }).catch(function (err) {
           if (bAlias) { bAlias.disabled = false; bAlias.textContent = "Adopt alias"; }
@@ -869,7 +895,7 @@
         });
       };
       var runRaw = function () {
-        var rawTxt = it.tex || ("\\" + it.stem);
+        var rawTxt = rawInsertVal || (mode === "typst" ? it.stem : ("\\" + it.stem));
         close();
         insertTextareaText(ta, startPos, endPos, rawTxt, 0);
       };
@@ -923,6 +949,7 @@
 
     function render() {
       if (!state.items.length || !state.ta) { close(); return; }
+      state.conflictMode = false;
       ensureMounted(state.ta);
       var hint = state.enterAccepts ? "Tab / Enter" : "Tab";
       var hdr = escHtml(state.header || "SUGGESTIONS");
@@ -978,6 +1005,7 @@
     }
 
     function refresh(ta) {
+      if (state.conflictMode) state.conflictMode = false;
       if (!matchesTa(ta) || ta.readOnly || ta.disabled) { close(); return; }
       var pos = ta.selectionStart;
       if (pos == null || pos !== ta.selectionEnd) { close(); return; }

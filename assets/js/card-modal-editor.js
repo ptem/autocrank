@@ -18,12 +18,10 @@
   var previewSeq = 0;
   var editorScope = null;
   var saving = false;
-  var editorSetDirty = false;
 
   function syncGlobalDirty(st) {
     var isDirty = !!(editMode && draft && st && analyzeChanges(st).dirty);
     window.Autocrank.dirtyScope("card-modal", isDirty);
-    editorSetDirty = isDirty;
   }
 
   function cm() { return window.Autocrank._cm || {}; }
@@ -886,7 +884,7 @@
         draft.notes = el.value;
         var st = cm().getState && cm().getState();
         var sb = dlg.querySelector('.cm-quick-note-ed [data-cm-act="save-edit"]');
-        if (sb && st) sb.disabled = !analyzeChanges(st).dirty;
+        if (sb && st) sb.disabled = !!conflictDiskRaw || saving || !analyzeChanges(st).dirty;
         syncGlobalDirty(st);
         return;
       }
@@ -1032,7 +1030,10 @@
     if (act === "copy-draft" && draft && st) {
       ev.preventDefault();
       var fullMd = editMode === "raw" ? draft.raw : synthesizeRawMd(st, draft);
-      dom.copyText(fullMd).then(function () { cm().showToast("Copied full .md draft"); }).catch(function () {});
+      var dom = window.Autocrank.dom;
+      if (dom && dom.copyText) {
+        dom.copyText(fullMd).then(function () { cm().showToast("Copied full .md draft"); }).catch(function () {});
+      }
       return true;
     }
     if (act === "reload-disk") {

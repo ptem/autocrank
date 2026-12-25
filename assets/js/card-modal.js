@@ -651,7 +651,9 @@
       if (el.hasAttribute("data-cm-copy-text")) {
         ev.preventDefault();
         var txt = el.getAttribute("data-cm-copy-text");
-        dom.copyText(txt).then(function () { showToast("Copied " + txt); }).catch(function () {});
+        if (domApi().copyText) {
+          domApi().copyText(txt).then(function () { showToast("Copied " + txt); }).catch(function () {});
+        }
         return;
       }
       if (el.hasAttribute("data-cm-run-check")) {

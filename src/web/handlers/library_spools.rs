@@ -707,19 +707,24 @@ fn resolve_spool_math_suggest_symbols(
         return local_symbols;
     }
 
-    let with_cached = |mount: &str,
-                       _m: &crate::model::SpoolMount,
-                       f: &mut dyn FnMut(&crate::spool::SpoolReader)| {
-        if tok_bg.is_cancelled() {
-            return;
-        }
-        if let Ok(Some(reader)) = state_bg.spool_readers.open_mounted(&ws.spools, mount)
-            && let Some(_sql_guard) = tok_bg.register(reader.interrupt_handle())
-        {
-            f(&reader);
-        }
+    let query_cached = |only_mount: Option<&str>, q_str: &str| {
+        suggest_spool_symbols_with(&ws.spools, q_str, lim * 2, |mount, _m, f| {
+            if tok_bg.is_cancelled() {
+                return;
+            }
+            if let Some(mf) = only_mount
+                && mount != mf
+            {
+                return;
+            }
+            if let Ok(Some(reader)) = state_bg.spool_readers.open_mounted(&ws.spools, mount)
+                && let Some(_sql_guard) = tok_bg.register(reader.interrupt_handle())
+            {
+                f(&reader);
+            }
+        })
     };
-    let mut spool_syms = suggest_spool_symbols_with(&ws.spools, inner_q, lim * 2, with_cached);
+    let mut spool_syms = query_cached(mount_filter, inner_q);
     let mut eff_mount_filter = mount_filter;
     if spool_syms.is_empty() && eff_mount_filter.is_none() && inner_q.len() >= 2 {
         let lower = inner_q.to_ascii_lowercase();
@@ -733,7 +738,7 @@ fn resolve_spool_math_suggest_symbols(
             && prefix_matches.next().is_none()
         {
             eff_mount_filter = Some(first.as_str());
-            spool_syms = suggest_spool_symbols_with(&ws.spools, "", lim * 2, with_cached);
+            spool_syms = query_cached(eff_mount_filter, "");
         }
     }
     let mut spool_rows = Vec::new();

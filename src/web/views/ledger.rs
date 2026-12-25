@@ -140,10 +140,6 @@ struct LedgerPayload {
 
 use super::ledger_sym::{render_convention_entry_symbol_html, substitute_tex_arg_placeholders};
 
-fn render_conv_symbol(cv: &Convention, key: &str) -> String {
-    render_convention_entry_symbol_html(cv, key)
-}
-
 fn origin_mount_name(origin: Option<&str>) -> Option<&str> {
     let raw = origin?.trim().strip_prefix('@')?;
     let (mount, _) = raw.split_once('/')?;
@@ -192,7 +188,7 @@ fn build_shadowed(
     ConvShadowedShared {
         raw_symbol_tex: cv.symbol.clone(),
         symbol_tex: disp_sym,
-        symbol_html: render_conv_symbol(cv, key),
+        symbol_html: render_convention_entry_symbol_html(cv, key),
         definition_tex: cv.definition.clone(),
         definition_html: maybe_rewrite(render_markdown_in_workspace(
             &cv.definition,
@@ -516,7 +512,7 @@ fn build_ledger_items_and_sources(
             anchor,
             raw_symbol_tex: cv.symbol.clone(),
             symbol_tex: disp_sym,
-            symbol_html: render_conv_symbol(cv, &key),
+            symbol_html: render_convention_entry_symbol_html(cv, &key),
             definition_tex: cv.definition.clone(),
             definition_html: maybe_rewrite(render_markdown_in_workspace(
                 &cv.definition,
@@ -637,6 +633,23 @@ fn collect_spool_symbol_conflicts(
     }
 }
 
+fn ledger_scope_link(abs: &str, thread_slug: &str, is_static: bool) -> String {
+    if is_static {
+        let path_only = abs.split('?').next().unwrap_or(abs);
+        if path_only == "/library/spools" || path_only.starts_with("/library/@") {
+            "../../../library/index.html".to_string()
+        } else {
+            format!("../../../{}/index.html", path_only.trim_start_matches('/'))
+        }
+    } else {
+        let sep = if abs.contains('?') { '&' } else { '?' };
+        format!(
+            "{abs}{sep}t={}",
+            crate::web::types::percent_encode_query(thread_slug)
+        )
+    }
+}
+
 fn build_ambient_scope_payload(
     ws: &Workspace,
     td: &ThreadData,
@@ -668,16 +681,7 @@ fn build_ambient_scope_payload(
         render_md(root_assumptions_raw.trim())
     };
 
-    let link_for = |abs: String| -> String {
-        if is_static {
-            format!("../../../{}/index.html", abs.trim_start_matches('/'))
-        } else {
-            format!(
-                "{abs}?t={}",
-                crate::web::types::percent_encode_query(&td.slug)
-            )
-        }
-    };
+    let link_for = |abs: String| -> String { ledger_scope_link(&abs, &td.slug, is_static) };
 
     let eff_convs = ws.effective_conventions(&td.slug);
     let mut cited_scopes: Vec<(String, crate::conventions::EffectiveAmbientScope)> = Vec::new();

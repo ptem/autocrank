@@ -1560,7 +1560,9 @@
 
       var activeId = ctx.getFocusedSlot();
       var hasGhosts = !!canvas.querySelector(".ms-ghost-beat");
-      var hasKnots = !!(graph && graph.order_knots && graph.order_knots.length);
+      var hasKnots = !!(graph && Array.isArray(graph.slots) && graph.slots.some(function (s) {
+        return s && Array.isArray(s.outOfOrderSlots) && s.outOfOrderSlots.length > 0;
+      }));
       if (scrollOnly && !loomLayoutDirty && !activeId && !hasGhosts && !hasKnots && svg.childNodes.length === 0) {
         return;
       }

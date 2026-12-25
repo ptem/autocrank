@@ -690,7 +690,6 @@
       var selectedSet = Object.create(null);
       for (var s = 0; s < selectedList.length; s++) selectedSet[selectedList[s]] = true;
       var depsMap = DATA.cardDeps || null;
-      var ancMap = DATA.cardAncestors || {};
       for (var i = 0; i < selectedList.length; i++) {
         var desc = selectedList[i];
         var hitAnc = null;
@@ -708,11 +707,6 @@
               if (selectedSet[nxt]) { hitAnc = nxt; break; }
               q.push(nxt);
             }
-          }
-        } else {
-          var ancs = ancMap[desc] || [];
-          for (var j = 0; j < selectedList.length; j++) {
-            if (i !== j && ancs.indexOf(selectedList[j]) !== -1) { hitAnc = selectedList[j]; break; }
           }
         }
         if (hitAnc) {

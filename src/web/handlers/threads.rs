@@ -183,8 +183,14 @@ pub async fn settle_thread_handler(
         form.allow_unrefereed.as_deref(),
         Some("1" | "true" | "on" | "yes")
     );
-    match settle_thread(&state.root, &thread, allow_unrefereed) {
-        Ok(rep) => {
+    let root = state.root.clone();
+    let thread_for_job = thread.clone();
+    let outcome = state
+        .run_evidence_blocking(move || settle_thread(&root, &thread_for_job, allow_unrefereed))
+        .await;
+    state.invalidate_workspace_cache();
+    match outcome {
+        Ok(Ok(rep)) => {
             let msg = if rep.already_settled {
                 format!("Thread `{thread}` is already settled.")
             } else {
@@ -195,9 +201,14 @@ pub async fn settle_thread_handler(
             };
             Json(serde_json::json!({ "ok": true, "message": msg, "report": rep })).into_response()
         }
-        Err(e) => (
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("settle task failed: {e}") })),
         )
             .into_response(),
     }
@@ -226,16 +237,27 @@ pub async fn reopen_thread_handler(
         form.unlock_statements.as_deref(),
         Some("1" | "true" | "on" | "yes")
     );
-    match reopen_thread(&state.root, &thread, unlock) {
-        Ok(rep) => Json(serde_json::json!({
+    let root = state.root.clone();
+    let thread_for_job = thread.clone();
+    let outcome = state
+        .run_evidence_blocking(move || reopen_thread(&root, &thread_for_job, unlock))
+        .await;
+    state.invalidate_workspace_cache();
+    match outcome {
+        Ok(Ok(rep)) => Json(serde_json::json!({
             "ok": true,
             "message": format!("Reopened `{thread}`."),
             "report": rep
         }))
         .into_response(),
-        Err(e) => (
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("reopen task failed: {e}") })),
         )
             .into_response(),
     }
@@ -264,15 +286,26 @@ pub async fn park_thread_handler(
         form.parked.as_deref(),
         Some("1" | "true" | "on" | "yes") | None
     );
-    match set_thread_parked(&state.root, &thread, parked) {
-        Ok(()) => {
+    let root = state.root.clone();
+    let thread_for_job = thread.clone();
+    let outcome = state
+        .run_evidence_blocking(move || set_thread_parked(&root, &thread_for_job, parked))
+        .await;
+    state.invalidate_workspace_cache();
+    match outcome {
+        Ok(Ok(())) => {
             let verb = if parked { "Parked" } else { "Unparked" };
             Json(serde_json::json!({ "ok": true, "message": format!("{verb} `{thread}`.") }))
                 .into_response()
         }
-        Err(e) => (
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("park task failed: {e}") })),
         )
             .into_response(),
     }
@@ -299,21 +332,30 @@ pub async fn toggle_thread_export_handler(
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
     let remove = form.action.eq_ignore_ascii_case("remove");
-    match update_thread_exports(
-        &state.root,
-        &thread,
-        std::slice::from_ref(&form.card),
-        remove,
-    ) {
-        Ok(exports) => Json(serde_json::json!({
+    let root = state.root.clone();
+    let thread_for_job = thread.clone();
+    let card = form.card.clone();
+    let outcome = state
+        .run_evidence_blocking(move || {
+            update_thread_exports(&root, &thread_for_job, std::slice::from_ref(&card), remove)
+        })
+        .await;
+    state.invalidate_workspace_cache();
+    match outcome {
+        Ok(Ok(exports)) => Json(serde_json::json!({
             "ok": true,
             "exports": exports,
             "exported": !remove,
         }))
         .into_response(),
-        Err(e) => (
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("export task failed: {e}") })),
         )
             .into_response(),
     }

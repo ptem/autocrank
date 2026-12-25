@@ -294,7 +294,8 @@ pub fn build_library_snapshot(
     static_depth: usize,
 ) -> LibraryWorkspaceSnapshot {
     let ms = WorkspaceManuscriptCitations::collect(ws);
-    build_library_snapshot_with_ms(ws, active_thread, &ms, mode, static_depth)
+    let eval = evaluate_workspace(ws);
+    build_library_snapshot_inner(ws, &eval, active_thread, &ms, mode, static_depth)
 }
 
 pub fn build_library_snapshot_with_eval(
@@ -692,17 +693,6 @@ fn build_source_index_item(
         },
         surnames,
     )
-}
-
-pub fn build_library_snapshot_with_ms(
-    ws: &Workspace,
-    active_thread: &ThreadData,
-    ms_cites: &WorkspaceManuscriptCitations,
-    mode: AccessMode,
-    static_depth: usize,
-) -> LibraryWorkspaceSnapshot {
-    let eval = evaluate_workspace(ws);
-    build_library_snapshot_inner(ws, &eval, active_thread, ms_cites, mode, static_depth)
 }
 
 fn build_library_snapshot_inner(

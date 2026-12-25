@@ -638,6 +638,26 @@ fn try_consume_inline_cmd(
     sentinel: &str,
     ref_slots: &mut Vec<String>,
 ) -> Option<usize> {
+    // 2b. Escaped backslash / LaTeX line break (`\\` or `\\*[...]` / `\\[...]`) so a following
+    //     `(note)` or `[4pt]` never falls into `\(` / `\[` math detection.
+    if let Some(after_br) = rest.strip_prefix("\\\\") {
+        let mut consumed = 2;
+        if let Some(after_star) = after_br.strip_prefix('*') {
+            consumed += 1;
+            let (opt, rem) = strip_optional_bracket_arg(after_star);
+            if opt.is_some() {
+                consumed += after_star.len() - rem.len();
+            }
+        } else {
+            let (opt, rem) = strip_optional_bracket_arg(after_br);
+            if opt.is_some() {
+                consumed += after_br.len() - rem.len();
+            }
+        }
+        out.push_str(&rest[..consumed]);
+        return Some(consumed);
+    }
+
     // 3. `\cite[opt]{keys}` (with optional bracket note).
     if let Some(after_cite) = rest.strip_prefix("\\cite")
         && after_cite
@@ -750,17 +770,24 @@ fn try_consume_inline_cmd(
 
 fn consume_math_span(input: &str, start: usize) -> Option<usize> {
     let bytes = input.as_bytes();
-    if start + 1 < bytes.len() && bytes[start] == b'$' && bytes[start + 1] == b'$' {
+    if start + 1 < bytes.len()
+        && bytes[start] == b'$'
+        && bytes[start + 1] == b'$'
+        && !crate::tex_scan::is_escaped_by_backslashes(bytes, start)
+    {
         let mut i = start + 2;
         while i + 1 < bytes.len() {
-            if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            if bytes[i] == b'$'
+                && bytes[i + 1] == b'$'
+                && !crate::tex_scan::is_escaped_by_backslashes(bytes, i)
+            {
                 return Some(i + 2);
             }
             i += input[i..].chars().next().map_or(1, char::len_utf8);
         }
         return Some(bytes.len());
     }
-    if bytes[start] == b'$' && (start == 0 || bytes[start - 1] != b'\\') {
+    if bytes[start] == b'$' && !crate::tex_scan::is_escaped_by_backslashes(bytes, start) {
         let mut i = start + 1;
         while i < bytes.len() {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
@@ -778,11 +805,15 @@ fn consume_math_span(input: &str, start: usize) -> Option<usize> {
     if bytes[start] == b'\\'
         && start + 1 < bytes.len()
         && (bytes[start + 1] == b'(' || bytes[start + 1] == b'[')
+        && !crate::tex_scan::is_escaped_by_backslashes(bytes, start)
     {
         let close = if bytes[start + 1] == b'(' { b')' } else { b']' };
         let mut i = start + 2;
         while i + 1 < bytes.len() {
-            if bytes[i] == b'\\' && bytes[i + 1] == close {
+            if bytes[i] == b'\\'
+                && bytes[i + 1] == close
+                && !crate::tex_scan::is_escaped_by_backslashes(bytes, i)
+            {
                 return Some(i + 2);
             }
             i += input[i..].chars().next().map_or(1, char::len_utf8);

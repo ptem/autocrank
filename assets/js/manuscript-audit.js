@@ -34,14 +34,7 @@
     function bridge() { return window.Autocrank.manuscript || null; }
     var esc = window.Autocrank.dom.esc;
 
-    // ---- 1. Undo-safe textarea insertion (shared via textarea-ac.js) ----
-    function insertTextareaText(ta, start, end, text) {
-      if (typeof window.Autocrank.insertTextareaText === "function") {
-        window.Autocrank.insertTextareaText(ta, start, end, text);
-      }
-    }
-
-    // ---- 2. Unified Ctrl/Cmd+S save across all Manuscript editors ----
+    // ---- 1. Unified Ctrl/Cmd+S save across all Manuscript editors ----
     document.addEventListener("keydown", function (ev) {
       if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
       if ((ev.key || "").toLowerCase() !== "s") return;
@@ -89,7 +82,7 @@
       }
     });
 
-    // ---- 4. Inline \ref{, \cite{, and \ macro autocomplete via shared textarea-ac.js ----
+    // ---- 2. Inline \ref{, \cite{, and \ macro autocomplete via shared textarea-ac.js ----
     var msAc = typeof window.Autocrank.attachAc === "function"
       ? window.Autocrank.attachAc(shell, {
           popId: "ms-ac-pop",
@@ -263,7 +256,9 @@
         var ta = shell.querySelector('textarea[data-ms-prose-ta="' + CSS.escape(pid) + '"]');
         if (ta) {
           var prefix = kind === "cite" ? "\\cite{" : "\\ref{";
-          insertTextareaText(ta, ta.selectionStart, ta.selectionEnd, prefix);
+          if (typeof window.Autocrank.insertTextareaText === "function") {
+            window.Autocrank.insertTextareaText(ta, ta.selectionStart, ta.selectionEnd, prefix);
+          }
           if (msAc) msAc.refresh(ta);
         }
         return;
@@ -1084,7 +1079,7 @@
         return;
       }
 
-      // 4. Stage-3 Edit LaTeX open / cancel / save / split preview / tabs / splice backing
+      // 4. Slot editor open / cancel / save / split preview / tabs / splice backing
       var editBtn = target.closest("[data-ms-edit-slot]");
       if (editBtn) {
         ev.stopPropagation();
@@ -1226,7 +1221,7 @@
       }
     });
 
-    // Expose Stage-3 opener for double-click shortcut in manuscript.js
+    // Expose slot editor opener for double-click shortcut in manuscript.js
     window.Autocrank.openManuscriptSlotEditor = function (slab) {
       setSlotEditing(slab, true);
     };
@@ -1398,7 +1393,7 @@
 
     function notify(msg, isErr) {
       var b = bridge();
-      if (b && typeof b.toast === "function") b.toast(msg, isErr);
+      if (b && typeof b.showToast === "function") b.showToast(msg, isErr);
       else if (window.Autocrank && typeof window.Autocrank.toast === "function") {
         window.Autocrank.toast(msg, isErr);
       }

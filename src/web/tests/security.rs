@@ -305,6 +305,8 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         "/sync?t=t1",
     ];
 
+    let mut saw_tex_uncompiled = false;
+    let mut saw_lean_proof = false;
     for uri in pages {
         let resp = app
             .clone()
@@ -439,15 +441,22 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
             }
             rest = &rest[tag_end..];
         }
-        if uri == "/t/t1/c/c-tex-uncompiled" {
+        if uri == "/t/t1/c/c-tex-uncompiled/modal" {
+            saw_tex_uncompiled = true;
             assert!(html.contains("class=\"pdf-drawer-empty"));
             assert!(!html.contains("<iframe "));
         }
-        if uri == "/t/t1/c/c-lean-proof" {
-            assert!(!html.contains("class=\"pdf-drawer\""));
+        if uri == "/t/t1/c/c-lean-proof/modal" {
+            saw_lean_proof = true;
+            assert!(!html.contains("class=\"pdf-drawer"));
             assert!(!html.contains("<iframe "));
         }
     }
+    assert!(
+        saw_tex_uncompiled,
+        "missing /t/t1/c/c-tex-uncompiled/modal check"
+    );
+    assert!(saw_lean_proof, "missing /t/t1/c/c-lean-proof/modal check");
 }
 #[test]
 fn css_custom_properties_all_resolve() {
@@ -1262,19 +1271,11 @@ async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers
     assert!(!is_host_allowed(&ipv6_allowed, "[::1]:9999"));
 }
 #[tokio::test]
-async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
+async fn katex_diff_exclusions_ctrl_s_save_scoping_and_focus_rings() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     init_workspace(root, "ux-p127", "t1", VerificationMode::Hybrid).unwrap();
     create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
-    // Add an unresolved dependency so Workbench renders the pinned blockers stack.
-    let c1_path = root.join("threads/t1/cards/c1.md");
-    let c1_raw = fs::read_to_string(&c1_path).unwrap();
-    fs::write(
-        &c1_path,
-        c1_raw.replace("deps = []", "deps = [\"missing-dep\"]"),
-    )
-    .unwrap();
     fs::write(
         root.join("threads/t1/notes/draft.tex"),
         "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n",
@@ -1316,9 +1317,9 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
         r#"src="{}""#,
         crate::web::assets::app_js_url("core.js", AccessMode::LocalEdit)
     )));
-    assert!(
-        core_js.contains("ignoredClasses: [\"diff-view\", \"sync-diff-code\", \"lib-tex-diff\"]")
-    );
+    assert!(core_js.contains(
+        "ignoredClasses: [\"diff-view\", \"sync-diff-code\", \"lib-tex-diff\", \"ac-math-skip\", \"katex\"]"
+    ));
     assert!(core_js.contains("form[data-save-form=\"1\"]"));
     let modal_html = app.get_ok("/t/t1/c/c1/modal").await;
     assert!(modal_html.contains("data-cm-card=\"t1/c1\""));

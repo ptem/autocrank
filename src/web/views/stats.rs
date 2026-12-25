@@ -890,11 +890,11 @@ pub fn render_stats_page(
   <div class="stats-inner">
     <div class="stats-toolbar">
       <div class="stats-toolbar-left">
-        <div class="settings-scope-bar" aria-label="Stats scope">
+        <div class="seg seg-sm" aria-label="Stats scope">
           <a href="/stats?t={slug_esc}&amp;scope=all&amp;detail={detail_param}" class="{all_cls}">All threads ({n_threads})</a>
           <a href="/stats?t={slug_esc}&amp;scope=thread&amp;detail={detail_param}" class="{th_cls}">This thread ({slug_esc})</a>
         </div>
-        <div class="settings-scope-bar" aria-label="Detail level">
+        <div class="seg seg-sm" aria-label="Detail level">
           <a href="/stats?t={slug_esc}&amp;scope={scope_param}&amp;detail=summary" class="{sum_cls}">Summary</a>
           <a href="/stats?t={slug_esc}&amp;scope={scope_param}&amp;detail=full" class="{det_cls}">Detailed</a>
         </div>

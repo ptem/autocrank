@@ -41,7 +41,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
     let r_local = app
         .post_form(
             "/settings/local",
-            "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=custom&custom_live=%2322d3ee&custom_error=%23ef4444&color_scheme=dark&editor_default=preview&preview_width=full&show_full_model_slugs=1&board_group_sources=0",
+            "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=custom&custom_dark_live=%2322d3ee&custom_dark_error=%23ef4444&color_scheme=dark&editor_default=preview&preview_width=full&show_full_model_slugs=1&board_group_sources=0",
         )
         .await;
     assert_eq!(r_local.status(), StatusCode::SEE_OTHER);
@@ -74,7 +74,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
     let r_bad_hex = app
         .post_form(
             "/settings/local",
-            "csrf=tok&thread=t1&scope=repo&theme=custom&custom_live=red%3Bbackground%3Aurl(x)",
+            "csrf=tok&thread=t1&scope=repo&theme=custom&custom_dark_live=red%3Bbackground%3Aurl(x)",
         )
         .await;
     assert_eq!(r_bad_hex.status(), StatusCode::SEE_OTHER);

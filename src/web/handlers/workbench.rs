@@ -206,7 +206,6 @@ pub async fn card_signoff_modal_handler(
             card: &claim,
         },
         state.mode,
-        &state.csrf_token,
     );
     Ok(Html(html).into_response())
 }
@@ -227,7 +226,6 @@ pub async fn thread_signoff_modal_handler(
         &ws_eval,
         views::SignoffModalScope::Thread(&thread),
         state.mode,
-        &state.csrf_token,
     );
     Ok(Html(html).into_response())
 }
@@ -243,7 +241,6 @@ pub async fn workspace_signoff_modal_handler(
         &ws_eval,
         views::SignoffModalScope::Workspace,
         state.mode,
-        &state.csrf_token,
     );
     Ok(Html(html).into_response())
 }
@@ -925,8 +922,9 @@ pub async fn edit_claim_handler(
     let c_bg = claim.clone();
     let res = state
         .run_evidence_blocking(move || {
-            let out = edit_card_structured(&root, &t_bg, &c_bg, &payload)?;
+            let mut out = edit_card_structured(&root, &t_bg, &c_bg, &payload)?;
             // Auto-wire body `[[@mount/id]]` citations and pin any `@mount/id` spool references.
+            let mut auto_wired = false;
             if let Ok(ws) = Workspace::load(&root)
                 && let Some(doc) = ws.card(&t_bg, &c_bg)
             {
@@ -971,9 +969,21 @@ pub async fn edit_claim_handler(
                         .is_ok()
                         {
                             existing.insert(full_ref);
+                            auto_wired = true;
                         }
                     }
                 }
+            }
+            if auto_wired {
+                let card_path = root
+                    .join("threads")
+                    .join(&t_bg)
+                    .join("cards")
+                    .join(format!("{c_bg}.md"));
+                if let Ok(bytes) = std::fs::read(&card_path) {
+                    out.raw_sha256 = crate::merkle::sha256_bytes(&bytes);
+                }
+                out.hash_changed = true;
             }
             Ok(out)
         })

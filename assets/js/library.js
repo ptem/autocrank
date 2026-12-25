@@ -150,25 +150,6 @@
     } catch (_) {}
   }
 
-  function parsePageRange(ex) {
-    if (!ex) return [];
-    var raw = String(ex.pages || "").trim();
-    if (!raw) return ex.page_start != null ? [ex.page_start] : [];
-    var m = raw.match(/(\d+)\s*[–-]\s*(\d+)/);
-    if (m) {
-      var a = parseInt(m[1], 10), b = parseInt(m[2], 10);
-      if (!isNaN(a) && !isNaN(b) && b >= a && b - a <= 12) {
-        var arr = [];
-        for (var p = a; p <= b; p++) arr.push(p);
-        return arr;
-      }
-      return !isNaN(a) ? [a] : [];
-    }
-    var n = parseInt(raw.replace(/[^\d]/g, ""), 10);
-    if (!isNaN(n) && n > 0) return [n];
-    return ex.page_start != null ? [ex.page_start] : [];
-  }
-
   function isReceiptBroken(eff) {
     return eff === "modified_after_verify" || eff === "missing_receipt" || eff === "unreadable_receipt";
   }
@@ -513,7 +494,7 @@
     normalizeSearch: normalizeSearch, matchesTokens: matchesTokens,
     shortRef: shortRef, texToPlain: texToPlain, formatExcerptLoc: formatExcerptLoc,
     locHasPage: locHasPage, readPref: readPref, savePref: savePref,
-    parsePageRange: parsePageRange, isReceiptBroken: isReceiptBroken,
+    isReceiptBroken: isReceiptBroken,
     statusBadgeLabel: statusBadgeLabel, isMissingPdf: isMissingPdf,
     isExternalOnly: isExternalOnly, hasDoc: hasDoc, hasSevereScanFlag: hasSevereScanFlag,
     renderMath: renderMath, renderPaneMathLazy: renderPaneMathLazy, makeExcerptDraft: makeExcerptDraft, copyText: copyText, formatBibtexEntry: formatBibtexEntry,
@@ -582,7 +563,6 @@
       shelfExpanded: readPref("autocrank_lib_shelf_exp", (snap.sources || []).length <= 15),
       shelfShowLimit: 40,
       sortKey: readPref("autocrank_lib_sort_key", "attention"),
-      sortDir: readPref("autocrank_lib_sort_dir", "asc"),
       previewSourceId: null, // Zero default selection on Sources!
       selectedSources: new Set(),
       filterPopOpen: false,
@@ -1058,13 +1038,12 @@
       var h = L.sourceHealth(scoped[i]);
       groups[h.bucket].push({ src: scoped[i], h: h });
     }
-    var dir = st.sortDir === "desc" ? -1 : 1;
     var cmp = function (a, b) {
       switch (st.sortKey) {
-        case "ref": return dir * (a.src._ref || a.src.id).localeCompare(b.src._ref || b.src.id);
-        case "title": return dir * (a.src.title || a.src.citation).localeCompare(b.src.title || b.src.citation);
-        case "year": return dir * ((parseInt(b.src.year, 10) || 0) - (parseInt(a.src.year, 10) || 0));
-        case "cites": return dir * (b.h.total - a.h.total);
+        case "ref": return (a.src._ref || a.src.id).localeCompare(b.src._ref || b.src.id);
+        case "title": return (a.src.title || a.src.citation).localeCompare(b.src.title || b.src.citation);
+        case "year": return (parseInt(b.src.year, 10) || 0) - (parseInt(a.src.year, 10) || 0);
+        case "cites": return b.h.total - a.h.total;
         default:
           return ((b.h.attention * 100 + b.h.unverified) - (a.h.attention * 100 + a.h.unverified))
             || (a.src._ref || a.src.id).localeCompare(b.src._ref || b.src.id);

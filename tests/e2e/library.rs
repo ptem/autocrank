@@ -696,7 +696,35 @@ fn e2e_source_merge_rename_remove_guard_and_rewire_excerpt_cli() {
 
     let urls = run_ac(root, &["source", "verify-excerpt", "--print-urls"]);
     assert!(urls.status.success());
+    assert!(
+        String::from_utf8_lossy(&urls.stdout).contains("No pending excerpts to verify."),
+        "expected no pending excerpts before adding draft: {}",
+        String::from_utf8_lossy(&urls.stdout)
+    );
     let ctx = run_ac(root, &["context"]);
     assert!(ctx.status.success());
     assert!(String::from_utf8_lossy(&ctx.stdout).contains("Library: 1 source(s), 1 excerpt(s)"));
+
+    // Add a draft excerpt so `--print-urls` exercises pending URL formatting.
+    let add_draft = run_ac(
+        root,
+        &[
+            "source",
+            "add-excerpt",
+            "lps88",
+            "Draft Corollary",
+            "--locator",
+            "Cor. 2.2",
+            "--body",
+            "Every Ramanujan graph has optimal spectral expansion.",
+        ],
+    );
+    assert!(add_draft.status.success());
+    let pending_urls = run_ac(root, &["source", "verify-excerpt", "--print-urls"]);
+    assert!(pending_urls.status.success());
+    let pending_stdout = String::from_utf8_lossy(&pending_urls.stdout);
+    assert!(
+        pending_stdout.contains("/library/lps88/e/draft-corollary"),
+        "expected pending verify URL in stdout, got:\n{pending_stdout}"
+    );
 }

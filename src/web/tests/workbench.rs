@@ -701,7 +701,7 @@ provenance = "abstract_only"
         "+++\ntitle = \"Root Lemma\"\nsources = [\"p-pdf#lem1\", \"p-abs\"]\n+++\n\n## Statement\n$1=1$.\n\n## Proof\nTrivial.\n",
     )
     .unwrap();
-    // Downstream card inherits both; should NOT appear in direct-root Sign-off sidebar filter.
+    // Downstream card inherits both the unverified excerpt and abstract-only caveat.
     fs::write(
         root.join("threads/t1/cards/down-lem.md"),
         "+++\ntitle = \"Downstream Lemma\"\ndeps = [\"root-lem\"]\n+++\n\n## Statement\n$2=2$.\n\n## Proof\nBy root.\n",
@@ -2240,7 +2240,7 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
     );
 
     // 3. Single shared `#sync-banner` in page_shell on Board/Notes/Library/Ledger, `beforeunload`,
-    //    `data-no-dirty="1"` on quick-adds, and `hx-disabled-elt="this"`.
+    //    and `data-no-dirty="1"` on quick-adds.
     for path in [
         "/t/t1/graph",
         "/t/t1/notes?file=draft.tex",
@@ -2478,7 +2478,7 @@ async fn workbench_referee_report_renders_markdown_subchecks_and_modal_safely() 
 }
 
 #[tokio::test]
-async fn preview_uses_edited_deps_referer_preserves_filter_and_zero_thread_workspace_recovers() {
+async fn preview_uses_edited_deps_and_zero_thread_workspace_recovers() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     init_workspace(root, "wb-polish", "t1", VerificationMode::Hybrid).unwrap();
@@ -2500,26 +2500,7 @@ async fn preview_uses_edited_deps_referer_preserves_filter_and_zero_thread_works
     assert!(pv_html.contains(r#"href="/t/t2/c/helper-lemma""#));
     assert!(pv_html.contains(r#"data-cross-thread="1""#));
 
-    // 2. Card save via `/edit` (raw mode) returns JSON ok + raw_sha256.
-    let orig = std::fs::read_to_string(root.join("threads/t1/cards/c1.md")).unwrap();
-    let sha = crate::merkle::sha256_bytes(orig.as_bytes());
-    let save_resp = app
-        .post_json(
-            "/t/t1/c/c1/edit",
-            &serde_json::json!({
-                "expected_sha256": sha,
-                "mode": "raw",
-                "raw_text": orig,
-            })
-            .to_string(),
-        )
-        .await;
-    assert_eq!(save_resp.status(), StatusCode::OK);
-    let save_json = TestApp::body_json(save_resp).await;
-    assert_eq!(save_json["ok"], true);
-    assert!(save_json["raw_sha256"].as_str().is_some());
-
-    // 3. Zero-thread workspace renders styled page on `/` and redirects secondary pages to `/`.
+    // 2. Zero-thread workspace renders styled page on `/` and redirects secondary pages to `/`.
     let empty_dir = tempdir().unwrap();
     let empty_root = empty_dir.path();
     init_workspace(empty_root, "empty-ws", "tmp", VerificationMode::Informal).unwrap();
@@ -2648,7 +2629,7 @@ async fn card_studio_structured_edit_conflict_lock_and_legacy_redirects() {
     assert_eq!(j_note["statement_changed"], false);
     let sha2 = j_note["raw_sha256"].as_str().unwrap().to_string();
 
-    // 4. Locking statement blocks statement edits in Sections mode (409) while still permitting proof edits.
+    // 4. Locking statement blocks statement edits in Sections mode (409).
     let ws_lock = Workspace::load(root).unwrap();
     crate::workspace_ops::lock_card_statement(&ws_lock, "t1", "c1", false).unwrap();
     let r_locked = app

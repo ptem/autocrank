@@ -191,8 +191,7 @@
         var f = sorted[j];
         var g = pan.slots[f.idx];
         var target = f.flying ? pan.wrd : pan.loc;
-        if (g.parentNode !== target) target.appendChild(g);
-        else target.appendChild(g);
+        target.appendChild(g);
         var lift = f.flying ? f.y : 0;
         var near = 1 / (1 - (f.z * 0.014 + Math.max(0, lift) * 0.002));
         var sx = cfg.cx + f.x * near;

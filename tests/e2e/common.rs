@@ -26,6 +26,11 @@ pub(super) fn ac_raw_cmd(root: &Path) -> Command {
     let mut cmd = Command::new(bin_path());
     cmd.env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join(".xdg"))
+        .env_remove("AUTOCRANK_CONFIG_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("AUTOCRANK_SPOOL_DIR")
+        .env_remove("AUTOCRANK_STATE_DIR")
         .env("GIT_AUTHOR_NAME", "autocrank-test")
         .env("GIT_AUTHOR_EMAIL", "test@autocrank.local")
         .env("GIT_COMMITTER_NAME", "autocrank-test")

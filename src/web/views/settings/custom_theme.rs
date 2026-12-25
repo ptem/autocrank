@@ -186,8 +186,16 @@ pub(super) fn render_custom_theme_panel(
     } else {
         (" hidden", String::new())
     };
-    let dark_cls = if active_pal == "dark" { " active" } else { "" };
-    let light_cls = if active_pal == "light" { " active" } else { "" };
+    let dark_cls = if active_pal == "dark" {
+        r#" class="active""#
+    } else {
+        ""
+    };
+    let light_cls = if active_pal == "light" {
+        r#" class="active""#
+    } else {
+        ""
+    };
     let dark_hidden = if active_pal == "dark" { "" } else { " hidden" };
     let light_hidden = if active_pal == "light" { "" } else { " hidden" };
     let tab_warn = |pal: &str, count: usize| {
@@ -207,9 +215,9 @@ pub(super) fn render_custom_theme_panel(
     format!(
         r#"<div id="settings-custom-theme" class="settings-custom-theme" data-active-palette="{active_pal}"{custom_panel_style}>
   <div class="settings-custom-bar">
-    <div class="settings-seg-bar" role="tablist" aria-label="Custom hex palette">
-      <button type="button" class="settings-seg-btn{dark_cls}" data-hex-tab="dark">Dark palette (#181b21){dark_warn_dot}</button>
-      <button type="button" class="settings-seg-btn{light_cls}" data-hex-tab="light">Light palette (#f7f8fa){light_warn_dot}</button>
+    <div class="seg seg-sm" role="tablist" aria-label="Custom hex palette">
+      <button type="button"{dark_cls} data-hex-tab="dark">Dark palette (#181b21){dark_warn_dot}</button>
+      <button type="button"{light_cls} data-hex-tab="light">Light palette (#f7f8fa){light_warn_dot}</button>
     </div>
     <div class="settings-custom-presets">
       <button type="button" class="ctrl-sm" data-hex-preset="default">Reset Default</button>

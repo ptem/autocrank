@@ -287,7 +287,7 @@
         ins(ta, s, e, "  ");
         return;
       }
-      var lineStart = val.lastIndexOf("\n", Math.max(0, s - 1)) + 1;
+      var lineStart = s === 0 ? 0 : (val.lastIndexOf("\n", s - 1) + 1);
       var block = val.slice(lineStart, e);
       var lines = block.split("\n");
       var nextLines = lines.map(function (ln) {

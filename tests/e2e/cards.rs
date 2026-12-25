@@ -1585,7 +1585,17 @@ fn e2e_multi_thread_lifecycle_and_refactor() {
 
     // 5. Park and unpark `main`, then merge empty `main` into `scratch` with `--delete-src --json`.
     assert!(run_ac(root, &["thread", "park", "main"]).status.success());
+    let parked_toml = fs::read_to_string(root.join("threads/main/thread.toml")).unwrap();
+    assert!(
+        parked_toml.contains(r#"status = "parked""#),
+        "expected parked status in thread.toml:\n{parked_toml}"
+    );
     assert!(run_ac(root, &["thread", "unpark", "main"]).status.success());
+    let unparked_toml = fs::read_to_string(root.join("threads/main/thread.toml")).unwrap();
+    assert!(
+        !unparked_toml.contains(r#"status = "parked""#),
+        "expected parked status cleared after unpark:\n{unparked_toml}"
+    );
     let merge_out = run_ac(
         root,
         &[
@@ -1828,6 +1838,12 @@ fn e2e_context_link_convention_and_lifecycle_cli() {
         )
         .status
         .success()
+    );
+    let unlinked_md =
+        fs::read_to_string(root.join("threads/main/cards/logarithmic-mixing-time.md")).unwrap();
+    assert!(
+        !unlinked_md.contains("cheeger-base-lemma"),
+        "expected --unlink to remove cheeger-base-lemma dep:\n{unlinked_md}"
     );
 }
 

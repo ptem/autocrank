@@ -1,4 +1,4 @@
-use super::{CardModalCtx, CardModalRenderReq, render_card_studio_inner};
+use super::{CardModalCtx, render_card_studio_inner};
 use crate::merkle::WorkspaceEvaluation;
 use crate::web::types::CardModalActiveJobs;
 use crate::web::views::shell::{PageChrome, page_shell};
@@ -14,18 +14,6 @@ pub fn render_static_card_page(
     chrome: PageChrome<'_>,
 ) -> String {
     let empty_jobs = CardModalActiveJobs::default();
-    let req = CardModalRenderReq {
-        ws,
-        td,
-        ws_eval,
-        card_id,
-        mode: chrome.mode,
-        drivers: None,
-        default_referee_driver: None,
-        active_jobs: &empty_jobs,
-        auto_fidelity_label: None,
-        manuscript_slots: 0,
-    };
     let Some(doc) = td.claims.get(card_id) else {
         return page_shell(
             ws,
@@ -47,16 +35,16 @@ pub fn render_static_card_page(
         );
     };
     let ctx = CardModalCtx {
-        ws: req.ws,
-        td: req.td,
-        ws_eval: req.ws_eval,
+        ws,
+        td,
+        ws_eval,
         doc,
         st,
         card_id,
-        mode: req.mode,
+        mode: chrome.mode,
         drivers: None,
         default_referee_driver: None,
-        active_jobs: req.active_jobs,
+        active_jobs: &empty_jobs,
         auto_fidelity_label: None,
         manuscript_slots: 0,
     };

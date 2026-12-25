@@ -509,6 +509,7 @@
       if (isOverlay && overlayCtx && typeof overlayCtx.reload === "function") {
         overlayCtx.reload(meta.thread, sec, sc, flashText);
       } else {
+        Object.keys(sharedDirty).forEach(function (k) { sharedDirty[k] = false; });
         var url = "/settings?t=" + encodeURIComponent(meta.thread || "") + "&section=" + encodeURIComponent(sec) + "&scope=" + encodeURIComponent(sc);
         if (flashText) url += "&msg=" + encodeURIComponent(flashText);
         location.assign(url);
@@ -708,6 +709,7 @@
       ev.preventDefault();
       if (form.id === "settings-local-form") { queueLocalSave(0); return; }
       if (form.hasAttribute("data-settings-reset-form")) {
+        if (hasSharedDirty() && !window.confirm("You have unsaved edits to Workspace, Active thread, or Manuscript formatting. Discard them and clear repo overrides?")) return;
         setStatus("Clearing...", "", 0);
         postFormJson(form.getAttribute("action") || "/settings/local", serializeFormPairs(form)).then(function (res) {
           if (res.ok && res.body && res.body.ok) {

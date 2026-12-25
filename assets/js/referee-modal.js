@@ -48,27 +48,6 @@
     if (!el) return;
     if (typeof window.Autocrank.renderMath === "function") {
       window.Autocrank.renderMath(el);
-    } else if (typeof window.renderMathInElement === "function") {
-      try {
-        window.renderMathInElement(el, {
-          delimiters: [
-            { left: "$$", right: "$$", display: true },
-            { left: "$", right: "$", display: false }
-          ],
-          macros: Object.assign({}, window.Autocrank.macros || {}),
-          trust: false,
-          maxSize: 20,
-          maxExpand: 500,
-          throwOnError: false
-        });
-      } catch (_) {}
-    }
-  }
-
-  function copyWithFeedback(btn, text, doneLabel) {
-    if (!text) return;
-    if (typeof window.Autocrank.copyText === "function") {
-      window.Autocrank.copyText(btn, text, doneLabel || "Copied", 1200);
     }
   }
 
@@ -205,7 +184,10 @@
     }
     if (copyBtn) {
       copyBtn.onclick = function () {
-        copyWithFeedback(copyBtn, formatReportMarkdown(data, activeTarget), "Copied");
+        var txt = formatReportMarkdown(data, activeTarget);
+        if (txt && typeof window.Autocrank.copyText === "function") {
+          window.Autocrank.copyText(copyBtn, txt, "Copied", 1200);
+        }
       };
     }
     if (closeBtn) {

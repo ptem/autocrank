@@ -110,6 +110,7 @@
       .then(function (res) {
         if (seq !== previewSeq || !pv.isConnected) return;
         if (!res.ok) {
+          state.mathPending = false;
           var box = document.createElement("span");
           box.className = "small";
           box.style.color = "var(--error)";
@@ -128,12 +129,16 @@
           } catch (_) {}
         }
         pv.innerHTML = res.text || "";
-        if (typeof window.Autocrank.renderMath === "function") {
+        if (typeof window.Autocrank.renderMath === "function" && typeof window.renderMathInElement === "function") {
           window.Autocrank.renderMath(pv);
+        } else {
+          state.mathPending = false;
         }
         attachPreviewAffordances();
       })
-      .catch(function () {});
+      .catch(function () {
+        if (seq === previewSeq) state.mathPending = false;
+      });
   }
 
   function schedulePreviewRefresh() {
@@ -516,10 +521,11 @@
         state.activeInlineBar = barEl || null;
         if (barEl) {
           var trayEl = barEl.querySelector(".lab-script-bar-tray");
-          var logEl = barEl.querySelector(".lab-script-bar-log");
           var stEl = barEl.querySelector(".lab-script-bar-st");
-          if (trayEl) trayEl.hidden = false;
-          if (logEl) logEl.textContent = "";
+          if (trayEl) {
+            trayEl.hidden = false;
+            trayEl.textContent = "";
+          }
           if (stEl) stEl.textContent = "Starting...";
         }
         if (scriptRunBtn) scriptRunBtn.click();
@@ -647,7 +653,7 @@
     tail.push(line);
     if (tail.length > 40) tail.shift();
     if (state.activeInlineBar) {
-      var barLog = state.activeInlineBar.querySelector(".lab-script-bar-log");
+      var barLog = state.activeInlineBar.querySelector(".lab-script-bar-tray");
       if (barLog) {
         barLog.textContent = tail.join("\n");
         barLog.scrollTop = barLog.scrollHeight;
@@ -1109,17 +1115,17 @@
         .then(function (res) {
           if (labSaveBtn) labSaveBtn.disabled = false;
           if (res.ok) {
-            if (typeof window.Autocrank.showToast === "function") {
-              window.Autocrank.showToast("Saved", "ok");
+            if (typeof window.Autocrank.toast === "function") {
+              window.Autocrank.toast("Saved", false);
             }
-          } else if (!res.conflict && typeof window.Autocrank.showToast === "function") {
-            window.Autocrank.showToast("Save failed: " + (res.error || "error"), "err");
+          } else if (!res.conflict && typeof window.Autocrank.toast === "function") {
+            window.Autocrank.toast("Save failed: " + (res.error || "error"), true);
           }
         })
         .catch(function (err) {
           if (labSaveBtn) labSaveBtn.disabled = false;
-          if (typeof window.Autocrank.showToast === "function") {
-            window.Autocrank.showToast("Save failed: " + String(err || "network error"), "err");
+          if (typeof window.Autocrank.toast === "function") {
+            window.Autocrank.toast("Save failed: " + String(err || "network error"), true);
           }
         });
     });
@@ -1141,8 +1147,8 @@
         if (res.status === 409) {
           var b = res.body || {};
           openLabConflict(b.disk_sha256 || null, typeof b.disk_raw === "string" ? b.disk_raw : null);
-          if (typeof window.Autocrank.showToast === "function") {
-            window.Autocrank.showToast("Goal not saved: file changed on disk. Resolve conflict and retry.", "err");
+          if (typeof window.Autocrank.toast === "function") {
+            window.Autocrank.toast("Goal not saved: file changed on disk. Resolve conflict and retry.", true);
           }
           return;
         }
@@ -1269,8 +1275,8 @@
         if (res.status === 409) {
           var b = res.body || {};
           openLabConflict(b.disk_sha256 || null, typeof b.disk_raw === "string" ? b.disk_raw : null);
-          if (typeof window.Autocrank.showToast === "function") {
-            window.Autocrank.showToast("Status not updated: file changed on disk. Resolve conflict and retry.", "err");
+          if (typeof window.Autocrank.toast === "function") {
+            window.Autocrank.toast("Status not updated: file changed on disk. Resolve conflict and retry.", true);
           }
           return;
         }
@@ -2736,8 +2742,8 @@
         conflictKeep.disabled = true;
         saveNoteBufferAsync(localRaw, confirmedSha).then(function (res) {
           conflictKeep.disabled = false;
-          if (res.ok && typeof window.Autocrank.showToast === "function") {
-            window.Autocrank.showToast("Saved (overwrote disk)", "ok");
+          if (res.ok && typeof window.Autocrank.toast === "function") {
+            window.Autocrank.toast("Saved (overwrote disk)", false);
           }
         }).catch(function () { conflictKeep.disabled = false; });
       };
@@ -2757,6 +2763,7 @@
     conflictTake.addEventListener("click", function () {
       state.pendingLocalRaw = null;
       window.Autocrank.dirtyScope("notes", false);
+      window.Autocrank.dirtyScope("lab-inline-sec", false);
       location.reload();
     });
   }
@@ -2795,6 +2802,7 @@
   if (syncReloadBtn) {
     syncReloadBtn.addEventListener("click", function () {
       window.Autocrank.dirtyScope("notes", false);
+      window.Autocrank.dirtyScope("lab-inline-sec", false);
       if (typeof window.reloadPreservingScroll === "function") window.reloadPreservingScroll();
       else location.reload();
     });

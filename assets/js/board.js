@@ -469,9 +469,10 @@
       .finally(scheduleRefPoll);
   }
 
+  var panZoom = null;
+
   function applyTransform() {
-    stage.style.transform = "translate(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px) scale(" + scale.toFixed(4) + ")";
-    if (zoomPct) zoomPct.textContent = Math.round(scale * 100) + "%";
+    if (panZoom) panZoom.apply();
   }
 
   function drawerLeftInset() {
@@ -505,7 +506,7 @@
     var info = DATA.nodes[id];
     if (!info) return;
     if (info.kind === "dead_end") {
-      var anchorCard = (info.downstream && info.downstream[0]) || (info.upstream && info.upstream[0]) || null;
+      var anchorCard = (info.dependents && info.dependents[0]) || (info.prereqs && info.prereqs[0]) || null;
       if (layers) layers.focusDeadEndAnchor(id, anchorCard);
       if (anchorCard && nodeById[anchorCard]) {
         var aEl = nodeById[anchorCard];
@@ -558,12 +559,7 @@
   }
 
   function zoomAt(factor, cx, cy) {
-    var next = Math.min(2.2, Math.max(0.10, scale * factor));
-    var ratio = next / scale;
-    tx = cx - (cx - tx) * ratio;
-    ty = cy - (cy - ty) * ratio;
-    scale = next;
-    applyTransform();
+    if (panZoom) panZoom.zoomAt(factor, cx, cy);
   }
 
   function syncNodeAriaPressed() {
@@ -2354,31 +2350,30 @@
       renderEmptyPreview: function () { if (overlays) overlays.renderEmptyPreview(); }
   });
 
-  // Pan on drag
-  var dragging = false, startX = 0, startY = 0, origTx = 0, origTy = 0, moved = false;
-  vp.addEventListener("mousedown", function (ev) {
-    if (ev.button !== 0) return;
-    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer"))) return;
-    dragging = true; moved = false;
-    startX = ev.clientX; startY = ev.clientY;
-    origTx = tx; origTy = ty;
-    vp.classList.add("is-panning");
-  });
-  window.addEventListener("mousemove", function (ev) {
-    if (!dragging) return;
-    var dx = ev.clientX - startX, dy = ev.clientY - startY;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
-    tx = origTx + dx; ty = origTy + dy;
-    applyTransform();
-  });
-  window.addEventListener("mouseup", function () {
-    if (!dragging) return;
-    dragging = false;
-    vp.classList.remove("is-panning");
+  // Pan on drag + wheel pan/pinch-zoom
+  panZoom = window.Autocrank.dom.bindPanZoom({
+    vp: vp,
+    stage: stage,
+    zoomPctEl: zoomPct,
+    minScale: 0.10,
+    maxScale: 2.2,
+    panClass: "is-panning",
+    getState: function () { return { tx: tx, ty: ty, scale: scale }; },
+    setState: function (s) { tx = s.tx; ty = s.ty; scale = s.scale; },
+    isPanIgnored: function (ev) {
+      return !!(ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer")));
+    },
+    isWheelIgnored: function (ev) {
+      return !!(ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer")));
+    },
+    isWheelScrollBox: function (ev) {
+      var scrollBox = ev.target.closest && (ev.target.closest(".cb-src-group-scroll") || ev.target.closest(".cb-dead-pop"));
+      return !!(scrollBox && scrollBox.scrollHeight > scrollBox.clientHeight + 1);
+    }
   });
   vp.addEventListener("click", function (ev) {
     if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer"))) return;
-    if (!moved) {
+    if (!panZoom.wasDragged()) {
       if (layers) layers.closeDeadPopovers();
       if (pinnedId || hoveredId) {
         pinnedId = null;
@@ -2392,25 +2387,6 @@
     if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer"))) return;
     fitBoard();
   });
-  vp.addEventListener("wheel", function (ev) {
-    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-dead-unattached") || ev.target.closest(".cb-cards-drawer"))) return;
-    var scrollBox = ev.target.closest && (ev.target.closest(".cb-src-group-scroll") || ev.target.closest(".cb-dead-pop"));
-    if (scrollBox && scrollBox.scrollHeight > scrollBox.clientHeight + 1) return;
-    ev.preventDefault();
-    if (ev.ctrlKey || ev.metaKey) {
-      if (!ev.deltaY) return;
-      var r = vp.getBoundingClientRect();
-      var factor = ev.deltaMode !== 0
-        ? (ev.deltaY < 0 ? 1.12 : 0.89)
-        : Math.exp(-Math.max(-60, Math.min(60, ev.deltaY)) * 0.01);
-      zoomAt(factor, ev.clientX - r.left, ev.clientY - r.top);
-    } else {
-      var mult = ev.deltaMode === 1 ? 28 : (ev.deltaMode === 2 ? 240 : 1);
-      tx -= ev.deltaX * mult;
-      ty -= ev.deltaY * mult;
-      applyTransform();
-    }
-  }, { passive: false });
 
   var zIn = document.getElementById("cb-zoom-in");
   var zOut = document.getElementById("cb-zoom-out");

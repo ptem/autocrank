@@ -258,16 +258,6 @@ pub struct SaveLocalSettingsForm {
     #[serde(default)]
     pub theme: String,
     #[serde(default)]
-    pub custom_live: String,
-    #[serde(default)]
-    pub custom_success: String,
-    #[serde(default)]
-    pub custom_warning: String,
-    #[serde(default)]
-    pub custom_error: String,
-    #[serde(default)]
-    pub custom_brand: String,
-    #[serde(default)]
     pub custom_dark_live: String,
     #[serde(default)]
     pub custom_dark_success: String,
@@ -499,19 +489,16 @@ fn parse_local_settings_form(
         "" | "inherit" => None,
         raw => normalize_theme(Some(raw)),
     };
-    fn pick<'a>(p: &'a str, l: &'a str) -> &'a str {
-        if !p.trim().is_empty() { p } else { l }
-    }
     let is_custom = theme.as_deref() == Some("custom");
     let custom_theme_dark = parse_palette(
         "dark",
         is_custom,
         [
-            pick(&form.custom_dark_live, &form.custom_live),
-            pick(&form.custom_dark_success, &form.custom_success),
-            pick(&form.custom_dark_warning, &form.custom_warning),
-            pick(&form.custom_dark_error, &form.custom_error),
-            pick(&form.custom_dark_brand, &form.custom_brand),
+            &form.custom_dark_live,
+            &form.custom_dark_success,
+            &form.custom_dark_warning,
+            &form.custom_dark_error,
+            &form.custom_dark_brand,
         ],
     )?;
     let custom_theme_light = parse_palette(

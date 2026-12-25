@@ -901,7 +901,7 @@ async fn oversized_manuscript_gates_seam_audit_tab_only_and_clears_via_settings(
     let export_start2 = html_unlim.find(r#"data-ms-rpanel="export""#).unwrap();
     let seam_panel2 = &html_unlim[seam_start2..export_start2];
     assert!(
-        !seam_panel2.contains("oversized_manuscript"),
+        !seam_panel2.contains("oversized manuscript"),
         "Unlimited cap should clear the Seam Audit gate"
     );
     assert!(
@@ -1357,4 +1357,75 @@ async fn manuscript_missing_slug_typst_labels_and_aligned_split_diff() {
     assert!(diff_html.contains("ms-dsline is-empty"));
     assert!(diff_html.contains("View in Typst"));
     assert!(diff_html.contains("paper.typ"));
+
+    // 4. Slot partial-refresh signatures (`data-ms-body-sig` and `data-ms-slab-sig`) must change
+    //    when a locally overridden slot receives a slot audit receipt in `.evidence/`.
+    let extract_slot_attr = |html: &str, slot_id: &str, attr: &str| -> String {
+        let marker = format!(r#"data-ms-slot="{slot_id}""#);
+        let start = html
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing slot {slot_id}"));
+        let slice = &html[start..];
+        let needle = format!(r#"{attr}=""#);
+        let pos = slice
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {attr} on slot {slot_id}"));
+        let rest = &slice[pos + needle.len()..];
+        let end = rest.find('"').expect("closing quote");
+        rest[..end].to_string()
+    };
+    crate::manuscript::update_slot_block_in_file(
+        &cw.ws,
+        &eval,
+        "typ-paper",
+        crate::manuscript::SlotEditRequest {
+            slot_id: &slot.slot,
+            statement: Some("Locally polished Typst wording for the statement."),
+            proof: None,
+            raw_body: None,
+            expected_source_sha256: None,
+            advance_local_baseline: false,
+        },
+    )
+    .unwrap();
+    app.state.invalidate_workspace_cache();
+
+    let before_html = app.get_ok("/manuscript/typ-paper").await;
+    assert!(before_html.contains("Statement: unchecked"));
+    let body_sig_before = extract_slot_attr(&before_html, &slot.slot, "data-ms-body-sig");
+    let slab_sig_before = extract_slot_attr(&before_html, &slot.slot, "data-ms-slab-sig");
+
+    let cw2 = app.state.cached_workspace().await.unwrap();
+    let eval2 = cw2.eval().await;
+    let insp2 = crate::manuscript::inspect_manuscript(&cw2.ws, &eval2, "typ-paper").unwrap();
+    crate::manuscript::record_slot_fidelity(
+        &cw2.ws,
+        &eval2,
+        &insp2,
+        &slot.slot,
+        &crate::manuscript::ManualSlotRecordInput {
+            verdict_override: Some("EQUIVALENT"),
+            raw_output: None,
+            summary: Some("Verified equivalent."),
+            notes: None,
+            driver: "subagent",
+            model: None,
+            effort: None,
+        },
+    )
+    .unwrap();
+    app.state.invalidate_workspace_cache();
+
+    let after_html = app.get_ok("/manuscript/typ-paper").await;
+    assert!(after_html.contains("Statement: EQUIVALENT"));
+    let body_sig_after = extract_slot_attr(&after_html, &slot.slot, "data-ms-body-sig");
+    let slab_sig_after = extract_slot_attr(&after_html, &slot.slot, "data-ms-slab-sig");
+    assert_ne!(
+        body_sig_before, body_sig_after,
+        "data-ms-body-sig must change after recording a slot audit receipt"
+    );
+    assert_ne!(
+        slab_sig_before, slab_sig_after,
+        "data-ms-slab-sig must change after recording a slot audit receipt"
+    );
 }

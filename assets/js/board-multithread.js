@@ -357,16 +357,22 @@
     var scale = 1.0;
     var tx = 0;
     var ty = 0;
-    var dragging = false;
-    var dragStartX = 0;
-    var dragStartY = 0;
-    var dragMoved = false;
+
+    var panZoom = window.Autocrank.dom.bindPanZoom({
+      vp: vp,
+      stage: stage,
+      getZoomPctEl: function () { return qs("#pm-zoom-pct"); },
+      minScale: 0.35,
+      maxScale: 1.6,
+      getState: function () { return { tx: tx, ty: ty, scale: scale }; },
+      setState: function (s) { tx = s.tx; ty = s.ty; scale = s.scale; },
+      isPanIgnored: function (ev) {
+        return !!(ev.target.closest && ev.target.closest("#cb-scope-hud, #cb-canvas-hud, button, a, input"));
+      }
+    });
 
     function applyTransform() {
-      stage.style.transform =
-        "translate(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px) scale(" + scale.toFixed(4) + ")";
-      var pct = qs("#pm-zoom-pct");
-      if (pct) pct.textContent = Math.round(scale * 100) + "%";
+      panZoom.apply();
     }
 
     function fitMap() {
@@ -529,7 +535,7 @@
 
     qsa("[data-pm-node]", stage).forEach(function (el) {
       el.addEventListener("click", function (ev) {
-        if (dragMoved) return;
+        if (panZoom.wasDragged()) return;
         ev.stopPropagation();
         selectThread(el.getAttribute("data-pm-node"));
       });
@@ -544,55 +550,9 @@
       });
     });
 
-    vp.addEventListener("mousedown", function (ev) {
-      if (ev.button !== 0) return;
-      if (ev.target.closest("#cb-scope-hud, #cb-canvas-hud, button, a, input")) return;
-      dragging = true;
-      dragMoved = false;
-      dragStartX = ev.clientX - tx;
-      dragStartY = ev.clientY - ty;
-    });
-    window.addEventListener("mousemove", function (ev) {
-      if (!dragging) return;
-      var nx = ev.clientX - dragStartX;
-      var ny = ev.clientY - dragStartY;
-      if (Math.abs(nx - tx) > 3 || Math.abs(ny - ty) > 3) dragMoved = true;
-      tx = nx;
-      ty = ny;
-      applyTransform();
-    });
-    window.addEventListener("mouseup", function () {
-      dragging = false;
-    });
     function zoomAt(factor, cx, cy) {
-      var next = Math.max(0.35, Math.min(1.6, scale * factor));
-      var ratio = next / scale;
-      tx = cx - (cx - tx) * ratio;
-      ty = cy - (cy - ty) * ratio;
-      scale = next;
-      applyTransform();
+      panZoom.zoomAt(factor, cx, cy);
     }
-
-    vp.addEventListener(
-      "wheel",
-      function (ev) {
-        ev.preventDefault();
-        if (ev.ctrlKey || ev.metaKey) {
-          if (!ev.deltaY) return;
-          var rect = vp.getBoundingClientRect();
-          var factor = ev.deltaMode !== 0
-            ? (ev.deltaY < 0 ? 1.12 : 0.89)
-            : Math.exp(-Math.max(-60, Math.min(60, ev.deltaY)) * 0.01);
-          zoomAt(factor, ev.clientX - rect.left, ev.clientY - rect.top);
-        } else {
-          var mult = ev.deltaMode === 1 ? 28 : (ev.deltaMode === 2 ? 240 : 1);
-          tx -= ev.deltaX * mult;
-          ty -= ev.deltaY * mult;
-          applyTransform();
-        }
-      },
-      { passive: false }
-    );
 
     var zin = qs("#pm-zoom-in");
     var zout = qs("#pm-zoom-out");

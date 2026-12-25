@@ -1003,9 +1003,23 @@
   var dom = window.Autocrank.dom || {};
   var triggerStack = [];
 
+  function bindOneDialog(dlg) {
+    if (!dlg || !dom.bindDialog) return;
+    dom.bindDialog(dlg, {
+      onBackdropClose: function () {
+        if (dlg.id === "lib-full-modal") L.closeFullSourceModal();
+        else closeDialogEl(dlg);
+      },
+      onClose: function () {
+        if (dlg.id === "lib-full-modal" && L.state) L.state.fullModal = null;
+        if (dlg.id === "lib-modal") destroyModalMdEditor();
+      }
+    });
+  }
+
   function openDialogEl(dlg) {
     if (!dlg) return;
-    if (dom.bindDialog) dom.bindDialog(dlg, { onBackdropClose: function () { closeDialogEl(dlg); } });
+    bindOneDialog(dlg);
     if (document.activeElement && document.activeElement !== document.body) triggerStack.push(document.activeElement);
     if (typeof dlg.showModal === "function") { if (!dlg.open) dlg.showModal(); }
     else dlg.setAttribute("open", "");
@@ -1781,14 +1795,7 @@
 
   L.bindStaticDialogs = function () {
     ["lib-add-dialog", "lib-edit-dialog", "lib-suspect-dialog", "lib-erratum-dialog", "lib-full-modal", "lib-modal"].forEach(function (id) {
-      var d = L.byId(id);
-      if (!d) return;
-      d.addEventListener("click", function (ev) {
-        if (ev.target === d) {
-          if (id === "lib-full-modal") L.closeFullSourceModal();
-          else closeDialogEl(d);
-        }
-      });
+      bindOneDialog(L.byId(id));
     });
 
     var bindClose = function (btnId, dlgId) {
